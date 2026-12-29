@@ -171,9 +171,9 @@ function BrowserProfileSettingsSection({
                 <HelpTooltip content={PIN_IP_TOOLTIP} />
               </div>
               <p className="text-xs text-muted-foreground">
-                Some sites sign you out when the network changes. This reserves
-                a dedicated IP for this agent’s runs so the saved session stays
-                valid.
+                Some sites sign you out when the network changes. This keeps the
+                same IP address for this agent’s runs, so the saved session
+                stays valid.
               </p>
             </div>
             <Switch

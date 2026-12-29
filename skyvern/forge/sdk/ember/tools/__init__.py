@@ -1067,7 +1067,7 @@ async def list_credentials_tool(
     result = await _list_credentials(arguments, ember_ctx)
     data = result.get("data") or {}
     if data.get("status") == "resolved" and (resolved_id := data["credential"].get("credential_id")):
-        result.update(await restart_browser_for_login(ember_ctx, resolved_id, _originating_call_id(ctx)))
+        result.update(await restart_browser_for_login(ember_ctx, resolved_id))
     record_tool_step_result_for_ctx(ember_ctx, "list_credentials", arguments, result)
     sanitized = sanitize_tool_result_for_llm("list_credentials", result)
     return json.dumps(sanitized)
@@ -1159,7 +1159,7 @@ async def request_credential_tool(
         if not ember_ctx.credential_ask_in_flight:
             release_credential_pause_gate(ember_ctx)
     if result.get("status") == "connected" and (connected_id := result.get("credential_id")):
-        result.update(await restart_browser_for_login(ember_ctx, connected_id, _originating_call_id(ctx)))
+        result.update(await restart_browser_for_login(ember_ctx, connected_id))
     record_tool_step_result_for_ctx(ember_ctx, "request_credential", arguments, result)
     return json.dumps(result)
 
@@ -2692,7 +2692,7 @@ async def fill_credential_field_tool(
         return json.dumps({"ok": False, "error": binding.unavailable_reason, **binding.provenance()})
     find_restart = None
     if binding.session_id_override is None:
-        find_restart = partial(find_login_restart, ctx.context, _originating_call_id(ctx))
+        find_restart = partial(find_login_restart, ctx.context)
     with bound_call_browser_session(binding.session_id_override):
         result = await fill_credential_field(
             ctx.context, selector, credential_id, field, submit_selector, find_restart=find_restart

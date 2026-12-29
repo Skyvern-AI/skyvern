@@ -74,7 +74,8 @@ LEGACY_TOOL_MANIFEST_DIGESTS = {
     "skyvern_har_start": "b2f70d8ead9b17caf850651f6846195b790308f25b979807c07c51c6ce182f4e",
     "skyvern_har_stop": "8055b6b0e6d802436b8e92a3838eb0f000d00d2d6eb53b4a9316e7a1a103b5f6",
     "skyvern_hover": "f70ab88acb034caf0c20edd08b9f601a00ad31710ed6ff60935c5163e8c152ab",
-    "skyvern_login": "16d39b5015531fe80cbfd5c40cd3b699c5c325a48c2bd5416a0a4b0b151a9074",
+    # Re-frozen for SKY-23986: the description says nobody has to paste a password into the chat. Description text only.
+    "skyvern_login": "ee1471886e2796270e1a2be4e52b26a208a7a37bc913deec5d3c3e625d03106f",
     "skyvern_navigate": "c59ad7604d90a5c62caf89e779cd4cd7002a17067dfed1622a03c9987c62945b",
     "skyvern_navigate_and_screenshot": "c07c89e60429c0f2e10e53e6ea493de8438357b09437dafe652b5af83432f391",
     "skyvern_navigate_extract_and_screenshot": "1b700d5a6d082a91664376adb95284f2f8c7f30a74e7f73e39ef287006fd73a1",

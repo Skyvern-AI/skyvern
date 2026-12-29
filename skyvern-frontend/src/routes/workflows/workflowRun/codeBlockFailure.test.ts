@@ -261,6 +261,7 @@ describe("describeCodeBlockFailure", () => {
       ...[
         "codeblock.page_operation_broker.PageOperationLimitExceeded",
         "codeblock.page_operation_broker.HandleLimitExceeded",
+        "codeblock.page_operation_broker.ArgumentLimitExceeded",
         "codeblock.page_operation_broker.BlockedEgressError",
       ].map((runnerClass) =>
         describeCodeBlockFailure(
@@ -563,7 +564,7 @@ describe("findRunCodeBlockFailure", () => {
 });
 
 describe("guard denials under unsupported_page_operation", () => {
-  // All five guards report the same error code, so the code alone cannot pick the remedy.
+  // All six guards report the same error code, so the code alone cannot pick the remedy.
   // The regression these guard against: telling someone who exhausted the per-run operation
   // budget, or who navigated somewhere refused, to "use a supported page method" instead.
   const denial = (exceptionClass: string | null): FailedBlock =>

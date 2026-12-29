@@ -5,6 +5,7 @@ type ActiveCredentialTest = {
   credentialId: string;
   workflowRunId: string;
   url: string;
+  userContext?: string;
   startTime: number;
 };
 

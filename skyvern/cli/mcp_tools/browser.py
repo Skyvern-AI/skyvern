@@ -3447,7 +3447,7 @@ async def skyvern_login(
     totp_url: Annotated[str | None, Field(description="URL to fetch TOTP codes")] = None,
     timeout_seconds: Annotated[int, Field(description="Timeout in seconds (default 180)", ge=10, le=600)] = 180,
 ) -> dict[str, Any]:
-    """Log into a website using stored credentials. AI handles the full login flow including 2FA. Passwords never exposed.
+    """Log into a website using stored credentials, so nobody has to paste a password into the chat. AI handles the full login flow including 2FA.
     Create credentials via CLI: skyvern credentials add."""
     # Validate credential_type
     try:

@@ -876,7 +876,8 @@ async def test_finalise_normal_turn_applies_a_verified_proposal_with_auto_accept
         has_staged_proposal=True,
     )
     _, workflow_params = setup_new_ember_mocks(monkeypatch, chat, original_workflow, agent_result)
-    commit = AsyncMock(return_value=updated_workflow)
+    saved = _make_ember_workflow("Saved workflow", _NOW).model_copy(update={"version": 5})
+    commit = AsyncMock(return_value=saved)
     monkeypatch.setattr(ember_route, "_commit_staged_workflow", commit)
     stream = MagicMock(send=AsyncMock(return_value=True))
     audit_writer = AsyncMock()
@@ -895,6 +896,9 @@ async def test_finalise_normal_turn_applies_a_verified_proposal_with_auto_accept
     assert isinstance(response_frame, EmberStreamResponseUpdate)
     commit.assert_awaited_once()
     assert response_frame.workflow_applied is True
+    # The draft says version 1; the editor's next save names the version that it reads here.
+    assert response_frame.updated_workflow is not None
+    assert response_frame.updated_workflow["version"] == 5
     audit_writer.assert_awaited_once()
     _principal, event = audit_writer.await_args.args
     assert event.action == "workflow.update"
@@ -3739,9 +3743,10 @@ async def test_route_error_after_staged_commit_clears_stale_proposal_despite_kee
     restore_mock, _ = setup_new_ember_mocks(monkeypatch, chat, original_workflow, agent_result)
     commits: list[object] = []
 
-    async def record_commit(*args: object, **kwargs: object) -> None:
+    async def record_commit(*args: object, **kwargs: object) -> Workflow:
         del args
         commits.append(kwargs)
+        return _make_ember_workflow("Saved workflow", _NOW)
 
     monkeypatch.setattr(ember_route, "_commit_staged_workflow", record_commit)
 
@@ -3868,9 +3873,10 @@ async def test_route_error_after_a_landed_commit_does_not_tell_the_user_nothing_
 
     commits: list[object] = []
 
-    async def record_commit(*args: object, **kwargs: object) -> None:
+    async def record_commit(*args: object, **kwargs: object) -> Workflow:
         del args
         commits.append(kwargs)
+        return _make_ember_workflow("Saved workflow", _NOW)
 
     monkeypatch.setattr(ember_route, "_commit_staged_workflow", record_commit)
     workflow_params.create_ember_chat_message = AsyncMock(
@@ -3936,11 +3942,12 @@ async def test_route_error_after_a_landed_commit_clears_the_stale_card_even_if_a
 
     commits: list[object] = []
 
-    async def record_commit(*args: object, **kwargs: object) -> None:
+    async def record_commit(*args: object, **kwargs: object) -> Workflow:
         del args
         commits.append(kwargs)
         # The user clicks Turn off after canonical has already been overwritten.
         chat.auto_accept = False
+        return _make_ember_workflow("Saved workflow", _NOW)
 
     monkeypatch.setattr(ember_route, "_commit_staged_workflow", record_commit)
 
@@ -4163,10 +4170,11 @@ async def test_route_error_recovery_keeps_the_committed_workflow_and_other_turns
 
     canonical: dict[str, str] = {original_workflow.workflow_id: original_workflow.title}
 
-    async def update_workflow_definition(**kwargs: Any) -> None:
+    async def update_workflow_definition(**kwargs: Any) -> Workflow:
         canonical[kwargs["workflow_id"]] = kwargs["title"]
         if newer_candidate_lands_during_commit and kwargs["title"] == committed.title:
             chat_row["proposed_workflow"] = _candidate_owned_by("turn-newer")
+        return original_workflow.model_copy(update={"title": kwargs["title"]})
 
     monkeypatch.setattr(app, "WORKFLOW_SERVICE", SimpleNamespace(update_workflow_definition=update_workflow_definition))
 

@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import functools
+from dataclasses import replace
 from types import SimpleNamespace
 from typing import Any
 from unittest.mock import AsyncMock
@@ -23,7 +24,7 @@ from skyvern.forge.taskv3.loop import ActivityRecency, ToolResult, ToolSpec, mak
 from skyvern.forge.taskv3.tools import RequestRecord, apply_request_record, reading_passively
 from skyvern.webeye.utils import captcha_solver as captcha_solver_module
 from skyvern.webeye.utils.captcha_solver import ChallengeOutcome, ChallengeStatus
-from skyvern.webeye.utils.challenge_signature import SolverExtensionCheck
+from skyvern.webeye.utils.challenge_signature import LandedPage, SolverExtensionCheck
 from tests.unit.conftest import (
     OcrRecordingAgentFunction,
     ScopeRecordingAgentFunction,
@@ -350,7 +351,7 @@ async def test_solve_captcha_unsolved_is_error(monkeypatch: pytest.MonkeyPatch, 
     if mode in ("unavailable", "empty"):
         record = RequestRecord(_provider(object()))
 
-        def lines(tool: str, call: int | None) -> tuple[list[str], list[int], bool, frozenset[Any]]:
+        def lines(tool: str, call: int | None, *, waiting: bool) -> tuple[list[str], list[int], bool, frozenset[Any]]:
             if page == 2:
                 return ["POST hidden-fixture-value answered 422"], [422], False, frozenset()
             return [], [], False, frozenset()
@@ -444,8 +445,8 @@ async def test_solve_captcha_threads_ids(monkeypatch: pytest.MonkeyPatch) -> Non
         "workflow_run_id": "wr_9",
         "browser_session_id": "bs_9",
         "probe_child_frames": True,
-        "report_no_target": False,
-        "describe_no_target": False,
+        "report_no_target": True,
+        "describe_no_target": True,
     }
 
 
@@ -557,43 +558,64 @@ class _MarkerOnlyPage:
 
     def __init__(self) -> None:
         self.url = "https://app.example/login"
+        self.main_frame = object()
         self.frames: list[Any] = []
+        self.markers = 1
 
     def locator(self, selector: str) -> _MarkerOnlyLocator:
-        return _MarkerOnlyLocator(1 if selector == captcha_solver_module._CAPTCHA_MARKER_SELECTOR else 0)
+        return _MarkerOnlyLocator(self.markers if selector == captcha_solver_module._CAPTCHA_MARKER_SELECTOR else 0)
 
     async def wait_for_timeout(self, _milliseconds: int) -> None:
         await asyncio.sleep(0)
+
+
+def _recaptcha_frame() -> SimpleNamespace:
+    element = SimpleNamespace(evaluate=AsyncMock(return_value=[304, 78]))
+    return SimpleNamespace(
+        url="https://www.google.com/recaptcha/api2/anchor?k=fixture&size=normal",
+        parent_frame=SimpleNamespace(parent_frame=None),
+        frame_element=AsyncMock(return_value=element),
+    )
+
+
+_CHECK_UNREAD = SolverExtensionCheck(found=False, solved=False, label="Cloudflare", unfinished=True)
+_CHECK_REMAINS = replace(_CHECK_UNREAD, found=True)
+_CHECK_GONE = replace(_CHECK_UNREAD, landed_on=LandedPage("https://app.example/denied", 403))
 
 
 class _SwitchableExtensionAgentFunction(ScopeRecordingAgentFunction):
     def __init__(self) -> None:
         super().__init__(record_arms=False)
         self.check: SolverExtensionCheck | None = None
+        self.second_look: SolverExtensionCheck | None = _CHECK_GONE
+        self.challenge_leaves = False
 
-    async def solver_extension_check(self, page: object) -> SolverExtensionCheck | None:
+    async def solver_extension_check(self, page: Any, **_kwargs: object) -> SolverExtensionCheck | None:
+        if self.check is not None and self.check.unfinished:
+            page.markers = 0 if self.challenge_leaves else 1
+            page.frames = [_recaptcha_frame()] if self.check.landed_on else []
         return self.check
+
+    async def page_after_challenge(self, page: Any) -> SolverExtensionCheck | None:
+        return self.second_look
 
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize(
-    ("no_target_arm", "target_on_screen", "no_target_reports"),
-    [(False, None, 0), (False, False, 0), (True, None, 0), (True, True, 0), (True, False, 2)],
-    ids=["control", "control_no_target", "treatment_unrecorded", "treatment_on_screen", "treatment_no_target"],
+    ("target_on_screen", "no_target_reports"),
+    [(None, 0), (True, 0), (False, 2)],
+    ids=["unrecorded", "on_screen", "no_target"],
 )
 async def test_capped_solve_never_enters_lifecycle_scope(
-    monkeypatch: pytest.MonkeyPatch, no_target_arm: bool, target_on_screen: bool | None, no_target_reports: int
+    monkeypatch: pytest.MonkeyPatch, target_on_screen: bool | None, no_target_reports: int
 ) -> None:
     # Each real solve opens the shared lifecycle scope once; once the failure cap trips, the tool
     # fast-fails BEFORE the ladder, so the vendor lifecycle is never entered again.
     agent_function = _SwitchableExtensionAgentFunction()
     monkeypatch.setattr(app, "AGENT_FUNCTION", agent_function)
-    monkeypatch.setattr(settings, "TASK_V3_CAPTCHA_NO_TARGET", no_target_arm)
     monkeypatch.setattr(settings, "TASK_V3_GPT6_MIGRATION", True)
-    counts = captcha_tools.CaptchaToolCounts()
-    tools, _ = captcha_tools.build_captcha_tools(
-        _task(), _provider(_MarkerOnlyPage()), organization_id="o_1", counts=counts
-    )
+    page = _MarkerOnlyPage()
+    tools, _ = captcha_tools.build_captcha_tools(_task(), _provider(page), organization_id="o_1")
     handler = tools[0].handler
 
     # The presence check found the marker but no solver applied: the text claims only that nothing a solver could
@@ -603,19 +625,32 @@ async def test_capped_solve_never_enters_lifecycle_scope(
         assert result.status == "error"
         assert "its probes found no captcha checkbox or widget to act on." in result.content
         assert "Not finished" not in result.content
-    # An extension check that did not finish is reported as unfinished, never as "found none", and spends no cap.
-    agent_function.check = SolverExtensionCheck(found=False, solved=False, unfinished=True)
-    for _ in range(captcha_tools._MAX_SOLVE_ATTEMPTS + 1):
+    # An extension check that did not finish is reported as unfinished, never as "found none". A full-page check that is
+    # still there, and a page that could not be read, are named even when no marker is left. None spends the cap.
+    unread = "a check for a checkbox or widget a solver acts on ran out of time or failed"
+    for check, second_look, marker_leaves, facts in (
+        (_CHECK_UNREAD, None, False, ("nothing was clicked", unread)),
+        (_CHECK_REMAINS, _CHECK_GONE, True, ("No checkbox was clicked", "it is still there")),
+        (_CHECK_UNREAD, _CHECK_REMAINS, True, ("No checkbox was clicked", "it is still there", unread)),
+        (_CHECK_UNREAD, _CHECK_UNREAD, True, ("nothing was clicked", "the page's document could not be read")),
+    ):
+        page.markers = 1
+        agent_function.check, agent_function.second_look = check, second_look
+        agent_function.challenge_leaves = marker_leaves
         result = await handler({})
-        assert "a check for a checkbox or widget a solver acts on ran out of time or failed" in result.content
+        assert result.status == "error"
+        assert [fact for fact in facts if fact not in result.content] == []
+        assert ("often passes on its own" in result.content) is not marker_leaves
         assert "found none" not in result.content
-    agent_function.check = SolverExtensionCheck(
-        found=True, solved=False, label="Cloudflare", target_on_screen=target_on_screen
-    )
-    # On treatment a check with nothing on screen is no act, at most twice per task; then, and on control, it is a
-    # failed solve that spends the cap.
+    page.markers = 1
+    agent_function.second_look, agent_function.challenge_leaves = _CHECK_GONE, False
+    # A check with nothing on screen is no act, at most twice per task; after that it is a failed solve that spends
+    # the cap.
     no_target_content = None
     for call in range(no_target_reports + captcha_tools._MAX_SOLVE_ATTEMPTS):
+        agent_function.check = SolverExtensionCheck(
+            found=True, solved=False, label="Cloudflare", target_on_screen=target_on_screen
+        )
         with capture_logs() as logs:
             result = await handler({})
         assert result.status == "error"
@@ -630,8 +665,26 @@ async def test_capped_solve_never_enters_lifecycle_scope(
             assert result.content == no_target_content
         else:
             assert line["solve_attempts"] == "extension:not_solved"
-    assert counts.no_target == no_target_reports
-    assert agent_function.events == ["enter", "exit"] * (3 * captcha_tools._MAX_SOLVE_ATTEMPTS + 2 + no_target_reports)
+        if call == no_target_reports:
+            # A challenge that has left is no solve and no failed try, so the count of failures goes on from here. The
+            # page behind it can have a captcha of its own.
+            for landed_on, did in (
+                (None, "clicked nothing"),
+                (LandedPage("https://app.example/denied", 403, after_click=True, same_page=True), "clicked a checkbox"),
+            ):
+                page.markers = 1
+                agent_function.challenge_leaves = landed_on is not None
+                agent_function.check = replace(_CHECK_UNREAD, landed_on=landed_on)
+                result = await handler({})
+                assert (result.status, result.ok_class) == ("ok", "check_incomplete")
+                for fact in (did, "https://app.example/denied", "HTTP status 403"):
+                    assert fact in result.content
+                assert ("the page did not change" in result.content) is (landed_on is not None)
+                assert "the challenge is gone" not in result.content
+                assert "often passes on its own" not in result.content
+            assert "'captcha' 304x78 px" in result.content
+            page.markers, page.frames = 1, []
+    assert agent_function.events == ["enter", "exit"] * (3 * captcha_tools._MAX_SOLVE_ATTEMPTS + 4 + no_target_reports)
 
     events_at_cap = list(agent_function.events)
     result = await handler({})

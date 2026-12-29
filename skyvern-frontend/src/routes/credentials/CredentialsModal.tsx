@@ -17,6 +17,12 @@ import {
 } from "./PasswordCredentialContent";
 import { SecretCredentialContent } from "./SecretCredentialContent";
 import { CredentialFolderSelector } from "./CredentialFolderSelector";
+import {
+  GmailReconnectButton,
+  GmailReconnectDescription,
+  GmailReconnectTitle,
+} from "./GmailReconnect";
+import { closeGmailReconnectToast } from "./showGmailReconnectToast";
 import type { CredentialFolder } from "./types/credentialFolderTypes";
 import { useState, useEffect, useCallback, useRef } from "react";
 import { Button } from "@/components/ui/button";
@@ -26,6 +32,7 @@ import {
 } from "./CreditCardCredentialContent";
 import { useMutation, useQueryClient } from "@tanstack/react-query";
 import {
+  type AccountToReconnect,
   type CreateCredentialRequest,
   type CreditCardBillingAddress,
   type CreditCardCredential,
@@ -592,6 +599,8 @@ function CredentialsModal({
   const [testFailureReason, setTestFailureReason] = useState<string | null>(
     null,
   );
+  const [accountToReconnect, setAccountToReconnect] =
+    useState<AccountToReconnect | null>(null);
   // The temporary credential ID and workflow run ID created by the test-login endpoint
   const [testCredentialId, setTestCredentialId] = useState<string | null>(null);
   // Workflow run ID used to render the "watch live" link — must be state so the
@@ -831,6 +840,7 @@ function CredentialsModal({
     setAttempted(false);
     setTestStatus("idle");
     setTestFailureReason(null);
+    setAccountToReconnect(null);
     setTestCredentialId(null);
     setTestWorkflowRunId(null);
     testCredentialIdRef.current = null;
@@ -848,7 +858,11 @@ function CredentialsModal({
   }
 
   const pollTestStatus = useCallback(
-    async (credentialId: string, workflowRunId: string) => {
+    async (
+      credentialId: string,
+      workflowRunId: string,
+      lastAccount?: AccountToReconnect | null,
+    ) => {
       // Bail out if test was canceled/closed while this request was in-flight
       if (pollCancelledRef.current) return;
 
@@ -859,15 +873,19 @@ function CredentialsModal({
       ) {
         pollIntervalRef.current = null;
         setTestStatus("failed");
-        setTestFailureReason(
-          "The test timed out after 10 minutes. The login may be taking too long or requires manual interaction.",
-        );
-        toast({
-          title: "Credential test timed out",
-          description:
-            "The test did not complete within 10 minutes. Please try again.",
-          variant: "destructive",
-        });
+        if (lastAccount) {
+          setAccountToReconnect(lastAccount);
+        } else {
+          setTestFailureReason(
+            "The test timed out after 10 minutes. The login may be taking too long or requires manual interaction.",
+          );
+          toast({
+            title: "Credential test timed out",
+            description:
+              "The test did not complete within 10 minutes. Please try again.",
+            variant: "destructive",
+          });
+        }
         // Cancel the backend workflow run so it stops consuming resources
         getClient(credentialGetter, "sans-api-v1")
           .then((client) =>
@@ -929,6 +947,10 @@ function CredentialsModal({
         ) {
           pollIntervalRef.current = null;
           setTestStatus("failed");
+          if (data.account_to_reconnect) {
+            setAccountToReconnect(data.account_to_reconnect);
+            return;
+          }
           setTestFailureReason(data.failure_reason ?? "Unknown error");
           const failedHost =
             (data.tested_url ? getHostname(data.tested_url) : null) ??
@@ -946,7 +968,11 @@ function CredentialsModal({
         }
         // Still running — schedule next poll
         pollIntervalRef.current = setTimeout(() => {
-          pollTestStatus(credentialId, workflowRunId);
+          pollTestStatus(
+            credentialId,
+            workflowRunId,
+            data.account_to_reconnect,
+          );
         }, 3000);
       } catch {
         pollErrorCountRef.current++;
@@ -966,7 +992,7 @@ function CredentialsModal({
         }
         // Network error — retry after delay
         pollIntervalRef.current = setTimeout(() => {
-          pollTestStatus(credentialId, workflowRunId);
+          pollTestStatus(credentialId, workflowRunId, lastAccount);
         }, 3000);
       }
     },
@@ -974,6 +1000,7 @@ function CredentialsModal({
   );
 
   const startTest = useCallback(async () => {
+    closeGmailReconnectToast();
     setAuthenticatorSaveError(null);
     try {
       const client = await getClient(credentialGetter, "sans-api-v1");
@@ -1990,7 +2017,22 @@ function CredentialsModal({
               </div>
             )}
             {supportsInlineTest &&
-              (testStatus === "profile_failed" || testStatus === "failed") && (
+              (testStatus === "profile_failed" || testStatus === "failed") &&
+              (accountToReconnect ? (
+                <div className="cw-step cw-error" role="alert">
+                  <div className="flex items-center gap-2">
+                    <CrossCircledIcon className="size-4 shrink-0" />
+                    <GmailReconnectTitle account={accountToReconnect} />
+                  </div>
+                  <p>
+                    <GmailReconnectDescription account={accountToReconnect} />
+                  </p>
+                  <GmailReconnectButton
+                    account={accountToReconnect}
+                    onConnected={() => handleTest()}
+                  />
+                </div>
+              ) : (
                 <div className="cw-step cw-error" role="alert">
                   <div className="flex items-center gap-2">
                     <CrossCircledIcon className="size-4" />
@@ -2004,7 +2046,7 @@ function CredentialsModal({
                   </div>
                   {testFailureReason && <p>{testFailureReason}</p>}
                 </div>
-              )}
+              ))}
           </>
         ))}
       <Setting
@@ -2213,6 +2255,7 @@ function CredentialsModal({
     pollCancelledRef.current = false;
     setTestStatus("testing");
     setTestFailureReason(null);
+    setAccountToReconnect(null);
     setTestCredentialId(null);
     startTest();
   };

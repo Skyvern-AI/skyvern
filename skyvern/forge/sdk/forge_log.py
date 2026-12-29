@@ -1280,6 +1280,7 @@ def redact_bearer_tokens(logger: logging.Logger, method_name: str, event_dict: E
 _RUN_TEXT_LOG_KEYS = frozenset(
     {
         "data_extraction_goal",
+        "dialog_message",
         "display_reason",
         "error_code_mapping",
         "evaluation_error",
@@ -1292,9 +1293,12 @@ _RUN_TEXT_LOG_KEYS = frozenset(
         "marker",
         "navigation_goal",
         "navigation_payload",
+        "original_expression",
+        "patched_expression",
         "prompt",
         "raw_reason",
         "reasoning",
+        "rendered_expression",
         "termination_reason",
         "thoughts",
         "user_errors",
@@ -1346,12 +1350,12 @@ def replace_run_text(logger: logging.Logger, method_name: str, event_dict: Event
 # Free-text fields that carry a failing request's URL: Playwright and aiohttp errors and rendered tracebacks.
 _URL_TEXT_LOG_KEYS = frozenset({"error", "exception", "error_message", "failure_reason"})
 _PRINTED_OBJECT_LOG_KEYS = frozenset({"locator", "element"})
-# Rendered from run parameters, so it can hold any value a cache-key template names; a short hash still groups lines.
-_HASHED_LOG_KEYS = frozenset({"cache_key_value"})
+# Rendered from run parameters, so each can hold any value that its template names; a short hash still groups lines.
+_HASHED_LOG_KEYS = frozenset({"cache_key_value", "previous_sequential_key", "sequential_key"})
 
 
 def strip_url_query_strings(logger: logging.Logger, method_name: str, event_dict: EventDict) -> EventDict:
-    """Keep only query key names in top-level URL fields and in URLs inside error text, and hash cache-key values;
+    """Keep only query key names in top-level URL fields and in URLs inside error text, and hash rendered keys;
     runs before ``skyvern_logs_processor``, so the emitted line and the run's context.log carry the same text."""
     for key, value in list(event_dict.items()):
         try:

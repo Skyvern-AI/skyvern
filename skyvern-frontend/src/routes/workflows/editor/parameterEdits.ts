@@ -1,4 +1,9 @@
 import type { Node } from "@xyflow/react";
+import {
+  changeUnshownInputTexts,
+  removeJinjaReference,
+  replaceJinjaReference,
+} from "./jinjaReferences";
 import type { ParametersState } from "./types";
 import { replaceJinjaReferenceInNodes } from "./workflowEditorUtils";
 
@@ -46,14 +51,20 @@ export function validateParameterKey(key: string): string | null {
   return null;
 }
 
-/** Replaces the parameter saved under `oldKey`; context inputs read from it follow a key change. */
+/**
+ * Replaces the parameter saved under `oldKey`, which keeps its loaded settings; context inputs read from it and
+ * `{{ oldKey }}` in the unseen settings of other inputs follow a key change.
+ */
 export function replaceParameter(
   parameters: ParametersState,
   oldKey: string,
   edited: ParametersState[number],
 ): ParametersState {
-  return parameters.map((parameter) => {
-    if (parameter.key === oldKey) return edited;
+  const replaced = parameters.map((parameter) => {
+    if (parameter.key === oldKey)
+      return parameter.loadedSettings
+        ? { ...edited, loadedSettings: parameter.loadedSettings }
+        : edited;
     if (
       parameter.parameterType === "context" &&
       parameter.sourceParameterKey === oldKey
@@ -61,6 +72,20 @@ export function replaceParameter(
       return { ...parameter, sourceParameterKey: edited.key };
     return parameter;
   });
+  if (!oldKey || !edited.key || oldKey === edited.key) return replaced;
+  return changeUnshownInputTexts(replaced, (text) =>
+    replaceJinjaReference(text, oldKey, edited.key),
+  );
+}
+
+export function removeParameter(
+  parameters: ParametersState,
+  key: string,
+): ParametersState {
+  return changeUnshownInputTexts(
+    parameters.filter((parameter) => parameter.key !== key),
+    (text) => removeJinjaReference(text, key),
+  );
 }
 
 /** Every `{{ oldKey }}` and `parameterKeys` entry in the steps follows a renamed input. */

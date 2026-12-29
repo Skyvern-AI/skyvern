@@ -157,6 +157,7 @@ async def test_anthropic_response_log_contains_metadata_but_not_response_content
     caller.openai_client = None
     caller._custom_openrouter = False
     caller._router = None
+    caller._uses_anthropic_client = True
 
     with capture_logs() as events:
         result = await caller._dispatch_llm_call([], prompt_name="extract-actions")
@@ -558,8 +559,10 @@ def _stub_successful_llm_caller(
     parse_error: Exception | None = None,
     llm_key: str = "TEST_LLM_CALLER_USAGE",
     supports_vision: bool = False,
+    llm_config: LLMConfig | LLMRouterConfig | None = None,
+    use_anthropic_client: bool = False,
 ) -> tuple[LLMCaller, DummyLogger]:
-    llm_config = LLMConfig(
+    llm_config = llm_config or LLMConfig(
         model_name="gpt-4",
         required_env_vars=[],
         supports_vision=supports_vision,
@@ -578,7 +581,7 @@ def _stub_successful_llm_caller(
     response.usage.completion_tokens = 3
     response.usage.prompt_tokens_details.cached_tokens = 0
     response.usage.prompt_tokens_details.cache_write_tokens = 2
-    caller = LLMCaller(llm_key)
+    caller = LLMCaller(llm_key, use_anthropic_client=use_anthropic_client)
     monkeypatch.setattr(caller, "_dispatch_llm_call", AsyncMock(return_value=response))
     monkeypatch.setattr(
         caller,
@@ -2543,20 +2546,24 @@ async def test_llm_caller_logs_the_served_leg_and_where_the_tier_came_from(
     assert metrics["service_tier"] == "flex"
 
 
-@pytest.mark.parametrize(("routed", "image_block_type"), [(True, "image_url"), (False, "image")])
+@pytest.mark.parametrize(
+    ("routed", "use_anthropic_client", "image_block_type"),
+    [(True, True, "image_url"), (False, False, "image_url"), (False, True, "image")],
+)
 @pytest.mark.asyncio
 async def test_llm_caller_image_blocks_follow_the_dispatch_path_not_the_key_name(
-    monkeypatch: pytest.MonkeyPatch, routed: bool, image_block_type: str
+    monkeypatch: pytest.MonkeyPatch, routed: bool, use_anthropic_client: bool, image_block_type: str
 ) -> None:
-    """A router key named *ANTHROPIC* reaches litellm, which rejects Anthropic-native image blocks; only
-    the raw Anthropic SDK branch takes them. Every Task V3 turn carries a screenshot."""
+    """Only the native Anthropic client takes image blocks. LiteLLM takes image_url for direct and router keys."""
     real_builder = api_handler_factory.llm_messages_builder_with_history
     caller, _ = _stub_successful_llm_caller(
-        monkeypatch, llm_key="BEDROCK_ANTHROPIC_TEST_WITH_ANTHROPIC_FALLBACK", supports_vision=True
+        monkeypatch,
+        llm_key="ANTHROPIC_TEST",
+        supports_vision=True,
+        llm_config=_flex_fallback_router() if routed else None,
+        use_anthropic_client=use_anthropic_client,
     )
     monkeypatch.setattr(api_handler_factory, "llm_messages_builder_with_history", real_builder)
-    if routed:
-        caller._router = MagicMock(name="litellm_router")  # type: ignore[assignment]
     screenshot = io.BytesIO()
     Image.new("RGB", (4, 4)).save(screenshot, format="PNG")
     caller.message_history = [{"role": "user", "content": [{"type": "text", "text": "goal"}]}]
@@ -3199,8 +3206,7 @@ def test_supports_tool_choice_follows_dispatch_order_for_anthropic_keys(monkeypa
 
     assert LLMCaller("BEDROCK_ANTHROPIC_CLAUDE5_OPUS_WITH_FALLBACK").supports_tool_choice() is True
 
-    # A direct ANTHROPIC key reaches _call_anthropic, which builds its provider kwargs from an
-    # explicit allowlist and would discard the parameter while the run still reported it applied.
+    # LiteLLM forwards tool_choice for this direct Claude model. _call_anthropic omits it.
     direct_config = LLMConfig(
         model_name="anthropic/claude-sonnet-4-6",
         required_env_vars=[],
@@ -3210,7 +3216,8 @@ def test_supports_tool_choice_follows_dispatch_order_for_anthropic_keys(monkeypa
     monkeypatch.setattr(api_handler_factory.LLMConfigRegistry, "get_config", lambda _: direct_config)
     monkeypatch.setattr(api_handler_factory.skyvern_context, "current", lambda: None)
 
-    assert LLMCaller("ANTHROPIC_CLAUDE4.6_SONNET").supports_tool_choice() is False
+    assert LLMCaller("ANTHROPIC_CLAUDE4.6_SONNET").supports_tool_choice() is True
+    assert LLMCaller("ANTHROPIC_CLAUDE4.6_SONNET", use_anthropic_client=True).supports_tool_choice() is False
 
 
 def test_supports_tool_choice_denies_unrecognized_direct_model(monkeypatch: pytest.MonkeyPatch) -> None:

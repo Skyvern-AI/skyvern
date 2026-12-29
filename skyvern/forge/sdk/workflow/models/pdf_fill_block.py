@@ -19,7 +19,7 @@ from pypdf import PdfReader, PdfWriter
 from pypdf.generic import DecodedStreamObject, DictionaryObject, NameObject
 
 from skyvern.config import settings
-from skyvern.constants import GET_DOWNLOADED_FILES_TIMEOUT
+from skyvern.constants import GET_DOWNLOADED_FILES_TIMEOUT, MAX_IN_MEMORY_FILE_MB
 from skyvern.exceptions import DownloadSaveIncompleteError, PDFParsingError
 from skyvern.forge import app
 from skyvern.forge.prompts import prompt_engine
@@ -261,7 +261,13 @@ class PdfFillBlock(Block):
                 parse_uri_to_path(self.file_url)
             )
             return resolved, is_temp
-        return await download_file(self.file_url, organization_id=organization_id), True
+        path = await download_file(
+            self.file_url,
+            max_size_mb=MAX_IN_MEMORY_FILE_MB,
+            organization_id=organization_id,
+            limit_managed_file_size=True,
+        )
+        return path, True
 
     @staticmethod
     def _dereference(value: Any) -> Any:

@@ -44,11 +44,13 @@ if TYPE_CHECKING:
     # Deferred for the same reason: the experimentation module reads this context, so importing it
     # here at runtime would cycle. String annotation below.
     from skyvern.forge.sdk.experimentation.workflow_block_engine import WorkflowBlockEngineArmDecision
+    from skyvern.forge.sdk.workflow.models.run_limits import LimitReached
 
     # Deferred import: skyvern_context.py sits below the service layer and
     # must not pull a service module at import time. String annotation below.
     from skyvern.services.script_reviewer_v3.budget import RunBudget
     from skyvern.webeye.actions.actions import Action
+    from skyvern.webeye.browser_state import BrowserState
     from skyvern.webeye.typed_logins import TypingBlock
     from skyvern.webeye.utils.challenge_solve_record import ChallengeSolveReceipt
 
@@ -786,6 +788,14 @@ class SkyvernContext:
     # calls, so a run-scoped external allocation under it must never be an owner-terminal early-reap
     # input — unlike workflow_run_is_synthetic, this stays true for the supplied-run reuse path too.
     is_sdk_inline_action: bool = False
+    # Set by run_sdk_action when the route itself minted this run, on this call or an earlier one whose run id the
+    # client sent back; only that run's completed status is bookkeeping rather than a stop for its blocks.
+    workflow_run_minted_by_sdk_action: bool = False
+    # The task id under which an inline action's network traffic is recorded. A block inside the action changes task_id.
+    recorded_task_id: str | None = None
+    # The open browser that records it. It is kept here because the browser manager can have another one for the run, or
+    # none, when the action ends its recording.
+    recorded_browser_state: BrowserState | None = field(default=None, repr=False, compare=False)
     browser_runtime: str | None = None
     browser_address_is_server_assigned: bool = False
     browser_health: BrowserHealth = field(default_factory=BrowserHealth)
@@ -805,6 +815,7 @@ class SkyvernContext:
     # keyed by task id. Keyed rather than last-one-wins because one browser state serves every block
     # in a run: a later block that fails without navigating must not inherit an earlier block's code.
     task_nav_error_codes: dict[str, str] = field(default_factory=dict)
+    task_limits_reached: dict[str, LimitReached] = field(default_factory=dict)
     download_failure_reasons: dict[str, list[str]] = field(default_factory=dict)
     download_failure_reasons_by_key: dict[str, dict[str, list[str]]] = field(default_factory=dict, repr=False)
     # The browser reports every refused CONNECT as the same tunnel failure; this keeps the upstream's own answers.
@@ -935,6 +946,8 @@ class SkyvernContext:
     # with a different id re-resolves. Written and read only through skyvern.forge.taskv3.run_arms.
     run_arms: dict[str, tuple[str, RunArm]] = field(default_factory=dict)
     run_arms_lock: asyncio.Lock = field(default_factory=asyncio.Lock)
+    # (run id, whether the agent-skills flag is on for it), asked once per run so that every block gets one answer.
+    task_v3_skills_enabled: tuple[str, bool] | None = None
 
     # Run-level SLIM_LLM_OUTPUT_PROMPTS assignment, resolved once by slim_llm_output.
     # The lock makes first-use resolution single-flight under parallel prompt builds.

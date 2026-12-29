@@ -10,8 +10,10 @@ is non-empty but glyph-scrambled needs the same OCR fallback; scrambled_text_lay
 identifies it.
 """
 
+import os
+import threading
 import time
-from collections.abc import Callable, Collection
+from collections.abc import Callable, Collection, Mapping
 from dataclasses import dataclass
 from functools import partial
 from typing import Any, NamedTuple, TypeVar, TypeVarTuple, Unpack
@@ -62,12 +64,18 @@ class _ResultLimit(NamedTuple):
 
 
 # A result is capped in pickled bytes, but the parent holds it decoded: word dicts take 5.9x for real words and up to
-# 6.4x for crafted ones on Python 3.11, text with astral characters up to 6x, and page images 1x because they are read
-# straight into their final buffer.
+# 6.4x for crafted ones on Python 3.11, word tuples up to 12.7x, text with astral characters up to 6x, and page images
+# 1x because they are read straight into their final buffer.
 _PAGE_COUNT_RESULT = _ResultLimit(64 * 1024, 6)
 _TEXT_RESULT = _ResultLimit(32 * 1024 * 1024, 6)
 _UPRIGHT_WORDS_RESULT = _ResultLimit(32 * 1024 * 1024, 7)
 _PAGE_IMAGES_MEMORY_FACTOR = 1
+_VIEWER_PAGES_RESULT = _ResultLimit(16 * 1024 * 1024, 13)
+# 150 dpi for a letter page.
+_VIEWER_LONG_EDGE_PIXELS = 1650
+_VIEWER_BUDGET_SECONDS = 30.0
+# The API draws these pages itself, so the child gets what an interpreter needs to start and none of its credentials.
+_VIEWER_ENV_NAMES = ("PATH", "LD_LIBRARY_PATH", "SYSTEMROOT")
 # Fallback text is read up to this many characters; the child also stops before a page that would push the pickled
 # text past _TEXT_RESULT, so the page that crosses a limit is cut instead of failing the whole parse.
 _TEXT_CHAR_LIMIT = _TEXT_RESULT.max_bytes // 4
@@ -191,6 +199,8 @@ def _run_parser_child(
     started_at: float,
     budget_seconds: float | None = None,
     memory_limit_bytes: int | None = None,
+    cancel_event: threading.Event | None = None,
+    env: Mapping[str, str] | None = None,
 ) -> _T:
     # A crafted document can grow a parser's memory until the pod is OOM-killed (pdfminer decodes PDF streams with no
     # size limit, and a .docx is a zip). The child is capped and gets what is left of the caller's parse budget.
@@ -210,6 +220,8 @@ def _run_parser_child(
             - (time.monotonic() - started_at),
         ),
         log_fields={"file_identifier": log_identifier},
+        cancel_event=cancel_event,
+        env=env,
     )
 
 
@@ -618,6 +630,25 @@ def render_pdf_pages_as_images(
     """Return one PNG per page at the requested resolution. Pass max_pages=None to render every page."""
     log_identifier = (file_identifier or file_path).partition("?")[0]
     return _render_pdf_pages(file_path, log_identifier, max_pages, resolution, for_model=False).pictures
+
+
+def render_pdf_pages_for_viewer(
+    file_path: str, first_page: int, count: int, file_id: str, cancel_event: threading.Event
+) -> tuple[list[pdfplumber_child.PagePicture], int]:
+    """Return the pictures of up to count pages, starting at first_page, and the document's page count."""
+    return _run_parser_child(
+        pdfplumber_child.pages_as_pictures,
+        file_path,
+        first_page,
+        count,
+        _VIEWER_LONG_EDGE_PIXELS,
+        result=_VIEWER_PAGES_RESULT,
+        log_identifier=file_id,
+        started_at=time.monotonic(),
+        budget_seconds=_VIEWER_BUDGET_SECONDS,
+        cancel_event=cancel_event,
+        env={name: os.environ[name] for name in _VIEWER_ENV_NAMES if name in os.environ},
+    )
 
 
 def render_pdf_pages_for_model(

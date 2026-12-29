@@ -15,10 +15,13 @@ vi.mock("@/hooks/useAuthDiagnostics", () => ({
   useAuthDiagnostics: () => diagnosticsState,
 }));
 
+import { useAuthIssueStore } from "@/store/AuthIssueStore";
+
 import { SelfHealApiKeyBanner } from "./SelfHealApiKeyBanner";
 
 afterEach(() => {
   cleanup();
+  useAuthIssueStore.getState().clearUiSessionFailure();
   vi.clearAllMocks();
 });
 
@@ -30,5 +33,20 @@ describe("SelfHealApiKeyBanner", () => {
     expect(
       screen.queryByRole("button", { name: "Regenerate API key" }),
     ).toBeNull();
+  });
+
+  it("explains an unsupported sign-in instead of the credential it left missing", () => {
+    useAuthIssueStore.getState().reportUiSessionFailure({
+      statusCode: 401,
+      reason: "sign_in_not_supported",
+      detail: "Unset OIDC_ISSUER_URL",
+    });
+
+    render(<SelfHealApiKeyBanner />);
+
+    screen.getByText("This Skyvern server does not support sign-in");
+    screen.getByText("Unset OIDC_ISSUER_URL");
+    expect(screen.queryByText("UI credential missing")).toBeNull();
+    expect(screen.queryByText("skyvern doctor --fix")).toBeNull();
   });
 });

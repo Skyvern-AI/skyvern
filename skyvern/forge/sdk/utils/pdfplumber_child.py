@@ -3,8 +3,9 @@ Every call pays for these imports in a fresh interpreter."""
 
 import io
 import math
+from collections.abc import Callable
 from contextlib import closing, nullcontext
-from itertools import islice
+from itertools import groupby, islice
 from typing import Any
 
 import pdfplumber
@@ -13,6 +14,10 @@ from pdfplumber.page import Page
 
 from skyvern.forge.sdk.utils.capped_subprocess_child import collect_texts
 from skyvern.forge.sdk.utils.model_pictures import MAX_PICTURE_PIXELS, page_pictures
+
+# A word with its left, top, right and bottom in the picture of its page.
+PageWord = tuple[str, int, int, int, int]
+PagePicture = tuple[int, int, int, bytes, list[PageWord]]
 
 
 class PageImagesTooLarge(Exception):
@@ -90,6 +95,43 @@ def page_images(
             pictures.extend(page_parts)
             grids.append(grid)
     return pictures, grids, total_pages
+
+
+def _words_in_picture(page: pypdfium2.PdfPage, to_picture: Callable[[float, float], tuple[int, int]]) -> list[PageWord]:
+    words: list[PageWord] = []
+    with closing(page.get_textpage()) as text:
+        letters = [chr(pypdfium2.raw.FPDFText_GetUnicode(text, index)) for index in range(text.count_chars())]
+        # PDFium gives the hyphen that splits a word at the end of a line as \x02.
+        for is_gap, chars in groupby(range(len(letters)), key=lambda i: letters[i].isspace() or letters[i] == "\x02"):
+            if is_gap:
+                continue
+            indexes = list(chars)
+            lefts, bottoms, rights, tops = zip(*(text.get_charbox(index) for index in indexes))
+            xs, ys = zip(to_picture(min(lefts), max(tops)), to_picture(max(rights), min(bottoms)))
+            # A broken font can give half of a surrogate pair, which no JSON can hold.
+            word = "".join(letters[index] for index in indexes).encode("utf-16", "surrogatepass")
+            words.append((word.decode("utf-16", "ignore"), min(xs), min(ys), max(xs), max(ys)))
+    return words
+
+
+def pages_as_pictures(file_path: str, first_page: int, count: int, long_edge: int) -> tuple[list[PagePicture], int]:
+    pictures: list[PagePicture] = []
+    with pypdfium2.PdfDocument(file_path) as document:
+        document.init_forms()
+        total_pages = len(document)
+        for index in range(first_page - 1, min(first_page - 1 + count, total_pages)):
+            with closing(document[index]) as page:
+                scale = long_edge / max(page.get_size())
+                with closing(page.render(scale=scale, may_draw_forms=True)) as bitmap, bitmap.to_pil() as image:
+                    buffer = io.BytesIO()
+                    image.save(buffer, format="WEBP", quality=90)
+                    if page.formenv:
+                        # Only now the text of the page holds the values of its form fields.
+                        page.flatten()
+                    with closing(document[index]) as filled_page:
+                        words = _words_in_picture(filled_page, bitmap.get_posconv(page).to_bitmap)
+                    pictures.append((index + 1, image.width, image.height, buffer.getvalue(), words))
+    return pictures, total_pages
 
 
 def upright_words(file_path: str, page_indexes: list[int]) -> dict[int, list[dict[str, Any]]]:

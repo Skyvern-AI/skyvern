@@ -20,6 +20,7 @@ import {
   BITWARDEN_CLIENT_SECRET_AWS_SECRET_KEY,
   BITWARDEN_MASTER_PASSWORD_AWS_SECRET_KEY,
 } from "./constants";
+import { loadedSettingsOf, restoreLoadedSettings } from "./loadedSettings";
 import {
   ParametersState,
   parameterIsAzureVaultCredential,
@@ -151,8 +152,10 @@ function applySkyvernCredentialEdit(
 }
 
 const getInitialParameters = (workflow: WorkflowApiResponse) => {
-  return workflow.workflow_definition.parameters
-    .filter((parameter) => isDisplayedInWorkflowEditor(parameter))
+  const saved = workflow.workflow_definition.parameters.filter((parameter) =>
+    isDisplayedInWorkflowEditor(parameter),
+  );
+  const initial = saved
     .map((parameter) => {
       if (parameter.parameter_type === WorkflowParameterTypes.Workflow) {
         if (
@@ -260,9 +263,27 @@ const getInitialParameters = (workflow: WorkflowApiResponse) => {
       return undefined;
     })
     .filter(Boolean) as ParametersState;
+  const written = buildParametersYAML(initial);
+  return initial.map((parameter) => {
+    const isThis = ({ key }: { key: string }) => key === parameter.key;
+    const loadedSettings = loadedSettingsOf(
+      { ...saved.find(isThis) },
+      { ...written.find(isThis) },
+    );
+    return loadedSettings ? { ...parameter, loadedSettings } : parameter;
+  });
 };
 
-function convertToParametersYAML(
+function convertToParametersYAML(parameters: ParametersState) {
+  const loaded = new Map(
+    parameters.map(({ key, loadedSettings }) => [key, loadedSettings]),
+  );
+  return buildParametersYAML(parameters).map((built) =>
+    restoreLoadedSettings(built, loaded.get(built.key)),
+  );
+}
+
+function buildParametersYAML(
   parameters: ParametersState,
 ): Array<
   | WorkflowParameterYAML

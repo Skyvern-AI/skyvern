@@ -20,7 +20,7 @@ keywords:
   - Workato
 ---
 
-Open **Integrations** in the sidebar to connect outside services to your agents. Integrations you connect through Google or Microsoft sign-in move to the top, under **Connected**, once they have an account. Every other integration, including a password vault you have configured, stays under **Available**. An integration with no working account appears in **Needs attention**, above **Connected**, and the **Connected** count includes only working accounts. Each section is one list. A row shows the integration's logo, name, category and, where it has one, a status badge. Rows under **Available** carry their button; rows under **Connected** open to the accounts on them. Search by an app's name or description, or by the name of one of its actions or triggers, or filter with the category chips, such as **Workspace**, **Communication** or **Credentials**.
+Open **Integrations** in the sidebar to connect outside services to your agents. Integrations you sign in to, such as Google or Microsoft accounts and Asana, move to the top, under **Connected**, once they have an account. Every other integration, including a password vault you have configured, stays under **Available**. An integration with no working account appears in **Needs attention**, above **Connected**, and the **Connected** count includes only working accounts. Each section is one list. A row shows the integration's logo, name, category and, where it has one, a status badge. Rows under **Available** carry their button; rows under **Connected** open to the accounts on them. Search by an app's name or description, or by the name of one of its actions or triggers, or filter with the category chips, such as **Workspace**, **Communication** or **Credentials**.
 
 <img src="/images/cloud/cloud-integrations-page.png" alt="Integrations page with the search box, category filters, connected Google Sheets and Gmail cards, and the Available grid" />
 
@@ -61,7 +61,7 @@ Google Sheets, Google Drive, Gmail, Google Calendar and Outlook connect through 
     Enter a name, such as "Finance Gmail", or leave **Name** blank. You pick the account by this name in your agent's blocks. A blank name of a Google account comes from its address: `claims.team@yourcompany.com` becomes "Claims Team", and the next account with that name becomes "Claims Team 2". A blank name of an Outlook account becomes the integration's name, as in "Outlook", or "Outlook 2" for a second account you add with **Add another Outlook account**. Where a picker lists the account's address, it shows only the address for a name like "Outlook 2". For Gmail, choose what agents may do: **Read inbox** (on by default) and **Send email**. Click **Continue to Google** (or **Continue to Microsoft** for Outlook).
   </Step>
   <Step title="Approve access">
-    Sign in and approve every permission on the consent screen. Skyvern sends you back to Integrations, where the account appears under **Connected**.
+    Sign in and approve every permission on the consent screen. Skyvern sends you back to Integrations, where the account appears under **Connected**. If Microsoft shows an approval page, ask your Microsoft 365 administrator to approve Skyvern, then connect again.
   </Step>
 </Steps>
 
@@ -103,7 +103,7 @@ Block settings are in the [blocks reference](/reference/blocks).
 
 To let agents label, archive, move or mark email read, click **Enable email organization** on the Gmail account's row and approve the extra permission. The row then shows **Organize email**. An account that needs reconnecting, or has no Google account on record, reads **Connect a new Gmail account, then enable email organization.** instead.
 
-The organize actions use a personal account only in runs that [act for the person who connected it](#who-a-run-acts-for). They also take only literal text: no parameter references in the account, folder, sender or subject, and no message ID. A label you label or move email to must already exist in Gmail. Field details are in the [blocks reference](/reference/blocks#gmail).
+The organize actions use a personal account only in runs that [act for the person who connected it](#who-a-run-acts-for). They also take only literal text, with no parameter references; the [blocks reference](/reference/blocks#gmail) lists the fields. A label you label or move email to must already exist in Gmail.
 
 ### Email spam filter
 
@@ -113,7 +113,7 @@ The email spam filter archives spam in a Gmail inbox. You see the spam before an
 
 <Steps>
   <Step>
-    Click **Connect Gmail** and approve the permissions on Google's screen. If a Gmail account is already connected, pick it under **Gmail account** and click **Show me the spam**. Only an admin of your organization can connect Gmail.
+    Click **Connect Gmail** and approve the permissions on Google's screen. If a Gmail account is already connected, pick it under **Gmail account** and click **Show me the spam**. With [role-based access control](/cloud/account#roles) on, a role that may not connect Google accounts sees **Connect Gmail** disabled, with **Only an admin of your organization can connect Gmail.** under it.
   </Step>
   <Step>
     Skyvern reads your last 50 emails. This takes about 20 seconds. The page then shows your inbox with the spam in orange.
@@ -134,9 +134,9 @@ The email spam filter archives spam in a Gmail inbox. You see the spam before an
 
 **Unsubscribe from newsletters**
 
-Turn on **Also unsubscribe me from newsletters** and Skyvern lists up to 25 newsletters you have not opened in the last 30 days, the ones with the most emails first. Each row shows how many of its emails are unread. Untick a newsletter to keep it. Skyvern unsubscribes from the ticked ones using the newsletter's own one-click unsubscribe, an email to the unsubscribe address in the message, or a browser run on the newsletter's unsubscribe page, in that order. It never unsubscribes from a cold pitch or a discussion group: those are archived only.
+Turn on **Also unsubscribe me from newsletters** and Skyvern looks through your newest 300 unread emails and lists the newsletters you have not opened in the last 30 days, the ones with the most emails first. Each row shows how many of its emails are unread. Untick a newsletter to keep it: you stay subscribed, and its emails stay in your inbox. Unticking it also puts its sender on **Senders that stay in your inbox** when you click **Clean my inbox**, so the running filter leaves its later emails there and never unsubscribes you from it. Its emails in the **Inbox** on the page then read **Kept**, with an **Undo** that ticks the newsletter again. Skyvern unsubscribes from the ticked ones using the newsletter's own one-click unsubscribe, an email to the unsubscribe address in the message, or a browser run on the newsletter's unsubscribe page, in that order. It never unsubscribes from a cold pitch or a discussion group: those are archived only.
 
-The running filter's page carries the same switch, named **Unsubscribe me from newsletters**, and lists each newsletter with its state: **In progress**, **Unsubscribed**, **Did not work** or **Still sends emails**. The last two offer **Try again**. While the switch is on, Skyvern unsubscribes from a new newsletter after it archives two of its emails.
+The running filter's page carries the same switch, named **Unsubscribe me from newsletters**, and lists each newsletter with its state: **In progress**, **Unsubscribed**, **Did not work** or **Still sends emails**. The last two offer **Try again**. While the switch is on, Skyvern also unsubscribes from a newsletter that you don't open once it has archived two of its emails.
 
 **Daily summary**
 
@@ -146,7 +146,7 @@ While **Send me a daily summary at** is ticked, Skyvern puts one summary into yo
 - The other lines are grouped by kind, for example **Job seekers and recruiters**.
 - **Fakes that use your name or a teammate's** also shows each sender's address.
 
-**Open** shows the email in Gmail on a computer, and **Phone** on a phone. **Not spam** returns it to your inbox. Fakes have no **Not spam** link. If the sender has an unsubscribe page, **Unsubscribe** opens it.
+**Open** shows the email in Gmail on a computer, and **Phone** on a phone. **Not spam** returns it to your inbox. If the sender has an unsubscribe page, **Unsubscribe** opens it. Emails that use your name or a teammate's, but were not sent from that person's own account, have no **Unsubscribe**. Their **Not spam** returns only that one email.
 
 **See all archived emails** opens the filter's page, and **Stop this daily email** turns the summary off, which the page confirms with **Daily email stopped** and an **Undo**. On a day with nothing archived, the summary says so and tells you how many new emails Skyvern checked and left in your inbox. Its link then reads **See what Skyvern kept and why**.
 
@@ -162,7 +162,7 @@ While **Send me a daily summary at** is ticked, Skyvern puts one summary into yo
 
 **What Skyvern reads and keeps**
 
-Skyvern reads the sender, subject and text of new emails in your inbox. Skyvern's language model providers may process this content only to check which emails match your instructions. Skyvern does not use Gmail data to develop, improve or train AI models.
+Skyvern reads the sender, subject and text of new emails in your inbox. Skyvern's language model providers may process this content only to check which emails match your instructions and to write the daily summary. Skyvern does not use Gmail data to develop, improve or train AI models.
 
 Archived emails stay in Gmail. The running filter uses Gmail labels to record which emails it checked and which it archived.
 
@@ -178,7 +178,7 @@ When you click **Connect Gmail**, Skyvern asks for three permissions.
 
 **Correct it**
 
-- An email that is not spam: in the list, click **Move to inbox** on the archived email. The email returns to your inbox, and emails from that sender stay in your inbox from then on. **Undo** reverses this.
+- An email that is not spam: in the list, click **Move to inbox** on the archived email. The email returns to your inbox, and emails from that sender stay in your inbox from then on. **Undo** reverses this. A few emails carry a sender address Skyvern can't keep as a rule, such as one whose domain has no dot, or `"john doe"@example.com` with a space in the quoted name. In the list, such an email shows the sender's name, or **Unknown sender**. When you open it, **No address** stands where the sender's address would be, and **Move to inbox** returns that one email without keeping the sender.
 - Spam that the filter missed: in the list, click **Archive** on the kept email. Skyvern archives that one email. For other emails in your inbox, click **Archive missed emails**, then click **Archive** on the email.
 - Other rules: edit **Your instructions**. The filter uses the new text for new email.
 
@@ -217,7 +217,7 @@ Open an integration's row under **Connected** to see its accounts. The badge on 
 - **Rename** or **Disconnect**: open the **...** menu on the account row. The name you set is what agent blocks show in their account picker. A picker that lists addresses shows an account that has its integration's name, such as "Outlook 2", by its address alone. Renaming still needs a name.
 - **Share with organization** (a personal Google or Microsoft account): the **...** menu shows it only to the person who connected the account. With role-based access control on, their role also needs the right to share. After you confirm, every run in the organization can use the account: runs other members start, runs started with an API key or by a schedule made with one, and runs of an agent any member saved last. With a Google account, those runs may read, send and organize its mail and change its Drive and Sheets files. With a Microsoft account, they may use every permission the account was granted, including sending email as the mailbox if you turned sending on. A Power BI account is never shared. Sharing doesn't reveal the account's sign-in or change who connected it. An admin can't share an account that someone else connected.
 - **Make personal** (a Google or Microsoft account shared with the organization): the **...** menu shows it only to the member who connected the account. **Make this account personal?** warns that runs you didn't start, including runs started with an API key, can no longer use the account. The change applies from the run's next step. You can share the account again with **Share with organization**.
-- **Turn on reading or sending** (Gmail): the account row shows **Read inbox** and **Send email**. Click the one that isn't on yet and approve the extra permission. **Send email** stays disabled for an account with no address on record; hovering it shows **Reconnect this account before enabling sending.** Reconnect the account first.
+- **Turn on reading or sending** (Gmail): the account row shows **Read inbox** and **Send email**. Click the one that isn't on yet and approve the extra permission. An account with no address on record shows **Reconnect to enable sending** in place of **Send email**. Click it to reconnect the account, as described under **Reconnect** below, then click **Send email**.
 - To organize mail in [Gmail](#gmail) or [Outlook](#outlook), click **Enable email organization**.
 - **Turn on sending** (Outlook): click **Enable sending**. See [Outlook](#outlook).
 - **Reconnect** (Google and Microsoft accounts connected with the steps above): if the row shows **Needs reconnect**, the authorization expired or, for a Google account, you didn't approve every permission. Click **Reconnect** and sign in with the same account. Skyvern updates the same connection, so agents that use the account work again without edits. Sign in with a different account, or leave a permission unapproved, and the previous connection is left unchanged. For a Google account, Skyvern also asks for any permission the connection is missing. A Google connection with no account on record asks **Set Google account?** first, and records the account you then sign in with as the one agents use. A Microsoft connection with no account on record can't be reconnected. Connect the account again and pick it in your agents' blocks. Earlier **Connected Gmail** and **Connected Google Drive** accounts are no longer listed and can't be reconnected. Replace them as described in [Google and Microsoft accounts](#google-and-microsoft-accounts).
@@ -242,7 +242,7 @@ Disconnecting cannot be undone. Agents that use the account fail on their next r
 
 ### Google Calendar
 
-A Google Calendar account offers four agent steps. Each takes a **Calendar**: pick one of the account's calendars from the list, or type `primary` for the account's own calendar or a calendar ID.
+A Google Calendar account offers four agent steps. Each takes a **Calendar**: pick one of the account's calendars from the list, or type `primary` for the account's own calendar or a calendar ID. The list for **Create event** and **Add guests** has only the calendars the account can edit.
 
 - **Find events**: events whose title, description, location or guests contain your **Search text**, between **Ends after** (now if empty) and **Starts before**, soonest first.
 - **Get event**: one event and its guests, by its ID or its Google Calendar link.

@@ -5,7 +5,7 @@ record, and starlette ships only in the ``local``/``server`` extras, so importin
 it from here would break logging on a core ``pip install skyvern``.
 
 Public surface (imported by ``forge_log``, ``request_logging`` and the copilot
-tracing modules): ``REDACTED``, ``SENSITIVE_HEADERS``, ``SENSITIVE_FIELDS``,
+modules): ``REDACTED``, ``SENSITIVE_FIELDS``,
 ``is_sensitive_key``, ``strip_artifact_url_query``, ``redact_bearer_tokens_in_text``,
 ``redact_sensitive_fields``, ``llm_response_log_metadata``, ``is_proxy_observability_key``,
 ``register_proxy_observability_renderer`` and ``redact_proxy_observability_value``.
@@ -32,8 +32,8 @@ from skyvern.utils.action_redaction import redact_action_payload_for_log
 
 REDACTED = "****"
 
-# Request headers dropped wholesale from request logs.  proxy-authorization and
-# set-cookie carry credentials too and are classified as such by other modules.
+# Headers that carry a credential: a log field with one of these names is masked.
+# The request log keeps only the headers in ``request_logging._LOGGED_HEADERS``.
 SENSITIVE_HEADERS = {
     "authorization",
     "proxy-authorization",

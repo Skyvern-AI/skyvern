@@ -1070,7 +1070,7 @@ async def test_a_legacy_cancel_leaves_the_registration_leased_until_the_worker_r
 ) -> None:
     session_id = (await register_external(stack.client)).json()["browser_session_id"]
     generation = await begin_lease(stack.manager, session_id, "wr_a")
-    run = SimpleNamespace(workflow_run_id="wr_a", browser_session_id=session_id)
+    run = SimpleNamespace(workflow_run_id="wr_a", browser_session_id=session_id, status="running")
     route_app = SimpleNamespace(
         DATABASE=SimpleNamespace(
             workflow_runs=SimpleNamespace(get_workflow_run=AsyncMock(return_value=run)),

@@ -70,7 +70,7 @@ from skyvern.forge.sdk.core.http_request_authorization import (
     RunScopedRedirectHopAuthorizer,
     deny_unenrolled_redirect_hop,
 )
-from skyvern.forge.sdk.core.skyvern_context import SkyvernContext, current, ensure_context
+from skyvern.forge.sdk.core.skyvern_context import SkyvernContext, _file_identity, current, ensure_context
 from skyvern.forge.sdk.services.file_download_utils import publish_unique_download
 from skyvern.schemas.runs import ProxyLocation, ProxyLocationInput, get_tzinfo_from_proxy
 from skyvern.utils.url_validators import redact_url_query, redacted_url_origin, signed_url_ttl_remaining_seconds
@@ -95,6 +95,7 @@ from skyvern.webeye.cdp_connection import (
 from skyvern.webeye.cdp_download_interceptor import (
     CDPDownloadInterceptor,
     bind_download_interceptor_to_context,
+    browser_saved_download_name,
     monitor_saved_download_name,
 )
 from skyvern.webeye.dialog_handler import set_dialog_handler
@@ -110,7 +111,10 @@ from skyvern.webeye.native_downloads import (
     DOWNLOAD_FAILURE_READ_TIMEOUT_SECONDS,
     NativeDownloadAttempt,
     NativeDownloads,
-    record_suggested_download_name,
+    SavedDownload,
+    native_downloads_for_context,
+    record_listener_save,
+    record_named_download,
 )
 from skyvern.webeye.playwright_input import register_playwright_input_context
 from skyvern.webeye.profile_cookie_merge import clear_banked_cookies
@@ -120,6 +124,7 @@ from skyvern.webeye.session_cookies import (
     restore_session_cookies,
     restore_signin_cookies,
 )
+from skyvern.webeye.site_storage import restore_signin_storage
 
 LOG = structlog.get_logger()
 
@@ -461,13 +466,18 @@ def _url_file_suffix(url: str) -> str:
     return next(filter(None, map(_completed_file_suffix, [*names, parsed.path])), "")
 
 
-def _rename_completed_download(file_path: Path, download: Download, *, use_website_name: bool) -> Path:
+def _rename_completed_download(
+    file_path: Path, download: Download, *, use_website_name: bool, browser_spelling: bool
+) -> Path:
     """Give a finished ``<guid>`` file the name the website sent, or only its extension when that name is not wanted or
     not usable."""
     suffix = _completed_file_suffix(download.suggested_filename) or _url_file_suffix(download.url)
-    name = monitor_saved_download_name(download.suggested_filename) if use_website_name else ""
-    if name and not Path(name).suffix:
-        name = f"{name}{suffix}"
+    if use_website_name and browser_spelling:
+        name = browser_saved_download_name(download.suggested_filename)
+    else:
+        name = monitor_saved_download_name(download.suggested_filename) if use_website_name else ""
+        if name and not Path(name).suffix:
+            name = f"{name}{suffix}"
     # A storage address loses a "?" at its end, so `a.pdf?` and `a.pdf` would be stored as one file.
     name = name.rstrip("?")
     if name and not name.endswith(BROWSER_DOWNLOADING_SUFFIX):
@@ -491,7 +501,8 @@ def set_download_file_listener(
         residential_egress: bool,
         observer: NativeDownloads | None,
         attempt: NativeDownloadAttempt | None,
-    ) -> None:
+        bound_dirs: tuple[Path, ...],
+    ) -> SavedDownload | None:
         download_started_at = time.monotonic()
         failed = False
         self_cancelled = False
@@ -522,11 +533,11 @@ def set_download_file_listener(
                 await download.cancel()
                 self_cancelled = await read_download_failure(download) is not None
                 settled = self_cancelled
-                return
+                return None
             resolved = True
             if context and owner_task_id:
                 context.download_completed_task_ids.add(owner_task_id)
-            file_path = Path(resolved_path)
+            file_path = observer.locate(Path(resolved_path)) if observer is not None else Path(resolved_path)
             if not file_path.exists():
                 # On an adopted persistent session the bytes live on the run connection, not
                 # this worker connection; saving is the run side's job, so skip rather than crash.
@@ -536,12 +547,20 @@ def set_download_file_listener(
                     task_id=task_id,
                     suggested_filename_fp=diagnostic_fingerprint(download.suggested_filename),
                 )
-                return
+                return None
             if file_path.suffix:
-                return
+                return SavedDownload(file_path, _file_identity(str(file_path)))
 
-            named_path = _rename_completed_download(file_path, download, use_website_name=use_website_name)
-            record_suggested_download_name(browser_context, named_path, download.suggested_filename)
+            named_path = _rename_completed_download(
+                file_path,
+                download,
+                use_website_name=use_website_name,
+                browser_spelling=file_path.parent in bound_dirs,
+            )
+            saved = SavedDownload(named_path, _file_identity(str(named_path)))
+            record_named_download(
+                browser_context, named_path, browser_name=file_path.name, suggested_name=download.suggested_filename
+            )
             LOG.info(
                 "Renamed a completed download",
                 workflow_run_id=workflow_run_id,
@@ -550,6 +569,7 @@ def set_download_file_listener(
                 filename_fp=diagnostic_fingerprint(named_path.name),
                 url=redact_url_query(download.url),
             )
+            return saved
 
         except asyncio.CancelledError:
             settled = False
@@ -584,19 +604,20 @@ def set_download_file_listener(
                     url_origin=redacted_url_origin(download.url),
                     signed_url_ttl_remaining_s=signed_url_ttl_remaining_seconds(download.url, datetime.now(UTC)),
                 )
-                return
+                return None
             settled = resolved
             LOG.exception(
                 "Failed to add file extension name to downloaded file",
                 workflow_run_id=workflow_run_id,
                 task_id=task_id,
             )
+            return None
 
         finally:
             if observer is not None and settled:
                 observer.finished(download, attempt, failed=failed, self_cancelled=self_cancelled)
 
-    def on_download(download: Download) -> asyncio.Task[None]:
+    def on_download(download: Download) -> asyncio.Task[SavedDownload | None]:
         # Snapshot the task synchronously at event delivery; the context can change before the coroutine runs.
         # Callback kwargs can belong to an older task or run and cannot establish ownership.
         context = current()
@@ -616,10 +637,14 @@ def set_download_file_listener(
         observer = browser_artifacts.native_downloads if browser_artifacts is not None else None
         if observer is not None and observer.context is not browser_context:
             observer = None
+        bound_dirs = observer.bound_dirs if observer is not None else ()
         attempt = observer.started(download) if observer is not None else None
-        return asyncio.create_task(
-            save_download(download, context, owner_task_id, residential_egress, observer, attempt)
+        task = asyncio.create_task(
+            save_download(download, context, owner_task_id, residential_egress, observer, attempt, bound_dirs)
         )
+        if observer is not None:
+            record_listener_save(download, task)
+        return task
 
     def listen_to_new_page(page: Page) -> None:
         page.on("download", on_download)
@@ -771,13 +796,21 @@ async def rebind_download_dir(browser: Browser | None, run_id: str | None, *, pa
             cdp_session = await page.context.new_cdp_session(page)
         else:
             return
+        observers = []
+        for context in rebind_contexts:
+            observer = native_downloads_for_context(context)
+            if observer is not None:
+                observers.append(observer)
+        behavior = "allowAndName" if observers else "allow"
         await cdp_session.send(
             "Browser.setDownloadBehavior",
             {
-                "behavior": "allow",
+                "behavior": behavior,
                 "downloadPath": download_dir,
             },
         )
+        for observer in observers:
+            observer.bound_to(download_dir)
         # Deliberately never detached: Chromium scopes setDownloadBehavior to the session that set
         # it and reverts the binding when that session detaches, so this session must outlive the
         # run's downloads. The interceptor's monitor_owns_binding is the same invariant.
@@ -796,6 +829,7 @@ async def rebind_download_dir(browser: Browser | None, run_id: str | None, *, pa
 
     LOG.info(
         "setDownloadBehavior applied",
+        behavior=behavior,
         download_dir=download_dir,
         run_id=run_id,
         rebound_interceptors=rebound_interceptors,
@@ -1081,6 +1115,7 @@ class BrowserContextFactory:
             apply_banked_cookies = False
             if relaunch is None:
                 await restore_signin_cookies(browser_context, browser_artifacts.browser_session_dir, **restore_options)
+                await restore_signin_storage(browser_context, browser_artifacts.browser_session_dir)
                 # Banked login state takes precedence over older saved cookies at the initial launch.
                 apply_banked_cookies = await app.AGENT_FUNCTION.should_apply_banked_cookies(profile_org_id)
                 if apply_banked_cookies:

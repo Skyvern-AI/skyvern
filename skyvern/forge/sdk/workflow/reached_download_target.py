@@ -350,7 +350,9 @@ class DownloadClaimHelperContract:
         "and the click times out."
     )
     return_type: str = "string"
-    return_value: str = "sanitized_suggested_filename"
+    return_value: str = (
+        "the file's name in the run, or the website's suggested name in browser sessions and attached browsers"
+    )
     expect_download_call: str = (
         "async with page.expect_download() as download_info:\n"
         "    await page.frame_locator(iframe_selector).locator(selector).click()\n"
@@ -359,7 +361,8 @@ class DownloadClaimHelperContract:
     expect_download_registration: str = (
         "A saved block can use page.expect_download, although run_browser_code cannot. It captures the download "
         "its body fires on this page, whether from a control inside an iframe, several steps, or a script. Both "
-        "saved-block engines register that file; download.suggested_filename is its name."
+        "saved-block engines register that file; download.suggested_filename is its name, but can lack the number of "
+        "a repeated name, as in 'statement (1).pdf'. click_and_claim_download returns the name with its number."
     )
 
     def to_tool_data(self) -> dict[str, Any]:

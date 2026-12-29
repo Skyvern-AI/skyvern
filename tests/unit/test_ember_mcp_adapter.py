@@ -4472,6 +4472,42 @@ class TestPageRequestFailures:
         assert BODY_SENTINEL not in json.dumps(after_failure)
         assert "page_request_failures" not in next_call
 
+    @skip_no_browser
+    @pytest.mark.asyncio
+    async def test_console_messages_reads_errors_the_page_logged_before_the_call(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """Without the pre-hook Ember reads its call's own empty buffer and tells the user the page has no errors."""
+        ctx = make_ember_ctx(browser_session_id="pbs_failures", api_key="test-api-key")
+        register_secret_scrub_value(ctx, "registered-value")
+        overlay = _build_skyvern_mcp_overlays()["console_messages"]
+        server = _make_server(ctx, {"ok": True, "data": {"messages": [], "count": 0}}, overlay)
+        server._overlays = {"console_messages": overlay}
+        async with socket_closing_fixture_page() as (page, origin, _):
+            await page.goto(f"{origin}/")
+            _attach_mocked_browser_session(monkeypatch, page)
+            await page.evaluate(
+                """() => {
+                    document.querySelector('#view').onclick = () => {
+                        console.error('x'.repeat(490) + 'registered-value');
+                        console.error('{"password":"hunter22"} at //shop.test/a?email=a@b.test&token=t0ken');
+                        console.error('left http://shop.test/a?bare-code for /app#/reset/hash-code');
+                        null.total;
+                    };
+                }"""
+            )
+            async with page.expect_event("pageerror"):
+                await page.click("#view")
+            shown = (await server.call_tool("console_messages", {"level": "error"})).content[0].text
+
+        data = json.loads(shown)["data"]
+        assert [error["text"] for error in data["uncaught_errors"]] == [
+            "TypeError: Cannot read properties of null (reading 'total')"
+        ]
+        assert [message.get("source") for message in data["messages"]] == ["/broken.png", None, None, None]
+        leaks = ("registered", "hunter22", "a@b.test", "t0ken", "bare-code", "hash-code")
+        assert not [leak for leak in leaks if leak in shown]
+
     @pytest.mark.usefixtures("_stub_browser_session")
     @pytest.mark.asyncio
     async def test_model_results_drain_only_the_tab_they_read_and_internal_calls_drain_nothing(

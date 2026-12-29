@@ -13,7 +13,12 @@ from playwright.async_api import Page
 from skyvern.config import settings
 from skyvern.constants import SKYVERN_PAGE_MAX_SCRAPING_RETRIES, SPECIAL_FIELD_VERIFICATION_CODE
 from skyvern.core.script_generations.skyvern_page_ai import SYSTEM_PROMPT_UNSET, SkyvernPageAi
-from skyvern.exceptions import NoTOTPSecretFound, SkyvernActionFailed, WorkflowRunContextNotInitialized
+from skyvern.exceptions import (
+    GmailNeedsReconnect,
+    NoTOTPSecretFound,
+    SkyvernActionFailed,
+    WorkflowRunContextNotInitialized,
+)
 from skyvern.forge import app
 from skyvern.forge.prompts import prompt_engine
 from skyvern.forge.sdk.api.files import validate_download_url
@@ -178,7 +183,7 @@ def _render_template_with_label(template: str, label: str | None = None) -> str:
     try:
         return render_template(template, data=template_data)
     except Exception:
-        LOG.exception("Failed to render template", template=template, data=template_data)
+        LOG.exception("Failed to render template", original_expression=template)
         return template
 
 
@@ -524,6 +529,8 @@ class RealSkyvernPageAi(SkyvernPageAi):
                         actions = parse_actions(task, step.step_id, step.order, self.scraped_page, actions_json)
                         if actions and isinstance(actions[0], InputTextAction):
                             action = cast(InputTextAction, actions[0])
+            except GmailNeedsReconnect:
+                raise
             except Exception:
                 LOG.exception("Failed to adapt value for input text action", selector=selector)
 
@@ -1603,6 +1610,13 @@ class RealSkyvernPageAi(SkyvernPageAi):
             model=model,
             notes_label=context.cached_block_label if context else None,
         )
+        # A skipped or refused check can end as terminated too, the status of a no, but only one that ran has an output.
+        answered = (
+            result.status in (BlockStatus.completed, BlockStatus.terminated)
+            and result.output_parameter_value is not None
+        )
+        if not answered and context is not None and context.is_sdk_inline_action:
+            raise SkyvernActionFailed(result.failure_reason or "The validation did not run")
         return result.status == BlockStatus.completed
 
     async def ai_locate_element(

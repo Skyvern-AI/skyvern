@@ -82,6 +82,7 @@ from skyvern.forge.sdk.artifact.storage.base import (
     artifact_filename_from_uri,
 )
 from skyvern.forge.sdk.core import skyvern_context
+from skyvern.forge.sdk.core.client_disconnect import cancel_on_disconnect
 from skyvern.forge.sdk.core.curl_converter import curl_to_http_request_block_params
 from skyvern.forge.sdk.core.permissions.permission_checker_factory import PermissionCheckerFactory
 from skyvern.forge.sdk.core.run_submission_gate import OPENAPI_SHED_RESPONSE, run_submission_slot
@@ -152,7 +153,7 @@ from skyvern.forge.sdk.routes.trigger_type import (
     workflow_run_trigger_type_from_user_agent,
 )
 from skyvern.forge.sdk.schemas.ai_suggestions import AISuggestionBase, AISuggestionRequest
-from skyvern.forge.sdk.schemas.files import UploadedFileSignedUrl
+from skyvern.forge.sdk.schemas.files import FilePages, UploadedFileSignedUrl
 from skyvern.forge.sdk.schemas.organizations import (
     GetOrganizationAPIKeysResponse,
     GetOrganizationsResponse,
@@ -206,9 +207,15 @@ from skyvern.forge.sdk.services.request_principal import (
     human_user_id,
     reject_non_admin_api_key_secret_access,
 )
-from skyvern.forge.sdk.services.request_reads import RunStatusLinkCapture, capture_run_status_links, note_artifact_reads
+from skyvern.forge.sdk.services.request_reads import (
+    RunStatusLinkCapture,
+    capture_run_status_links,
+    note_artifact_reads,
+    note_read,
+)
 from skyvern.forge.sdk.services.route_authorization import require_request_actions
 from skyvern.forge.sdk.settings_manager import SettingsManager
+from skyvern.forge.sdk.workflow.block_inputs import get_open_approval, record_answer
 from skyvern.forge.sdk.workflow.browser_profile_key import build_workflow_browser_session_storage_key_from_digest
 from skyvern.forge.sdk.workflow.code_block_warnings import code_block_warnings
 from skyvern.forge.sdk.workflow.definition_limits import WorkflowDefinitionLimitError, validate_identity_template_source
@@ -335,12 +342,14 @@ from skyvern.schemas.workflows import (
 )
 from skyvern.services import (
     block_service,
+    file_pages_service,
     run_service,
     task_v1_service,
     task_v2_service,
     uploaded_file_service,
     workflow_service,
 )
+from skyvern.services.file_pages_service import FILE_NO_LONGER_AVAILABLE
 from skyvern.services.pdf_import_service import pdf_import_service
 from skyvern.services.strict_otp_terminalization import fail_unclaimed_strict_task_v2
 from skyvern.utils.content_disposition import build_attachment_disposition
@@ -4206,6 +4215,25 @@ async def get_artifact_content(
     )
 
 
+@base_router.get("/artifacts/{artifact_id}/pages", response_model=FilePages, include_in_schema=False)
+@base_router.get("/artifacts/{artifact_id}/pages/", response_model=FilePages, include_in_schema=False)
+async def get_artifact_pages(
+    request: Request,
+    artifact_id: str,
+    current_org: Organization = Depends(org_auth_service.get_current_org),
+    first_page: Annotated[int, Query(ge=1)] = 1,
+) -> FilePages:
+    artifact = await app.DATABASE.artifacts.get_artifact_by_id(
+        artifact_id=artifact_id, organization_id=current_org.organization_id
+    )
+    if not artifact:
+        raise HTTPException(status_code=404, detail=FILE_NO_LONGER_AVAILABLE)
+    await _authorize_artifact_read(artifact)
+    pages = await cancel_on_disconnect(request, file_pages_service.get_pages(artifact, first_page))
+    note_artifact_reads((artifact,))
+    return pages
+
+
 @base_router.get(
     "/artifacts/{artifact_id}/signed-url",
     tags=["Artifacts"],
@@ -4951,6 +4979,13 @@ async def _cancel_workflow_run(
             detail=f"Workflow run not found {workflow_run_id}",
         )
 
+    # Looked up first, because the worker closes the step once its browser or its run is gone.
+    approval = (
+        await get_open_approval(workflow_run_id, organization_id)
+        if workflow_run.status == WorkflowRunStatus.paused
+        else None
+    )
+
     # A caller's registered browser is freed only by the worker's own release, so no new run can drive it while
     # the canceled worker is still attached.
     if workflow_run.browser_session_id and not is_external_cdp_session(
@@ -4977,6 +5012,7 @@ async def _cancel_workflow_run(
     except asyncio.CancelledError:
         await asyncio.shield(completion)
         raise
+    await record_answer(approval, organization_id, audit_actor)
 
 
 async def _continue_workflow_run(workflow_run_id: str, organization_id: str) -> None:
@@ -4992,7 +5028,10 @@ async def _continue_workflow_run(workflow_run_id: str, organization_id: str) -> 
             detail=f"Workflow run not found {workflow_run_id}",
         )
 
+    # Read before the run goes on, because its next step can be an approval too.
+    approval = await get_open_approval(workflow_run_id, organization_id)
     await app.WORKFLOW_SERVICE.mark_workflow_run_as_running(workflow_run_id)
+    await record_answer(approval, organization_id, get_request_principal())
 
 
 def _workflow_run_request_from_workflow_request(
@@ -7266,6 +7305,12 @@ async def _workflows_for_reader(workflows: Sequence[Workflow], organization_id: 
     return [mask_workflow_for_api(workflow) for workflow in visible]
 
 
+async def client_visible_workflow(workflow: Workflow) -> Workflow:
+    """A copy of a saved agent as its own organization reads it."""
+    [visible] = await _workflows_for_reader([workflow.model_copy(deep=True)], workflow.organization_id)
+    return visible
+
+
 async def _redact_inaccessible_workflow_credential_ids(workflows: Sequence[Workflow]) -> None:
     workflow_parameters = [
         (
@@ -7983,7 +8028,20 @@ async def delete_file(
     return Response(status_code=204)
 
 
-FILE_NO_LONGER_AVAILABLE = "File is no longer available"
+@base_router.get("/files/{file_id}/pages", response_model=FilePages, include_in_schema=False)
+@base_router.get("/files/{file_id}/pages/", response_model=FilePages, include_in_schema=False)
+async def get_file_pages(
+    request: Request,
+    file_id: str,
+    workflow_run_id: str,
+    current_org: Organization = Depends(org_auth_service.get_current_org),
+    first_page: Annotated[int, Query(ge=1)] = 1,
+) -> FilePages:
+    with browser_session_artifact_read(get_request_principal()):
+        upload = await file_pages_service.get_run_upload(file_id, workflow_run_id, current_org.organization_id)
+    pages = await cancel_on_disconnect(request, file_pages_service.get_pages(upload, first_page))
+    note_read("workflow_run", workflow_run_id, "uploaded_file", artifact_id=file_id)
+    return pages
 
 
 @base_router.get(

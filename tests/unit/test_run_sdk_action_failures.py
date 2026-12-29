@@ -30,19 +30,25 @@ from skyvern.forge import app as forge_app
 from skyvern.forge.sdk.api.llm.exceptions import LLMProviderErrorRetryableTask
 from skyvern.forge.sdk.artifact.storage.local import LocalStorage
 from skyvern.forge.sdk.core import skyvern_context
-from skyvern.forge.sdk.db.enums import TaskType
+from skyvern.forge.sdk.db.enums import TaskType, WorkflowRunStatus
 from skyvern.forge.sdk.routes.sdk import _sdk_action_context_refcounts, run_sdk_action
 from skyvern.forge.sdk.schemas.sdk_actions import (
     ActAction,
     ClickAction,
     InputTextAction,
+    RunSdkActionRequest,
     SdkAction,
     SelectOptionAction,
     UploadFileAction,
+    ValidateAction,
 )
 from skyvern.forge.sdk.schemas.tasks import TaskStatus
+from skyvern.forge.sdk.workflow.context_manager import WorkflowRunContext
+from skyvern.forge.sdk.workflow.models.block import Block, ValidationBlock
+from skyvern.schemas.workflows import BlockResult, BlockStatus
 from skyvern.webeye.real_browser_manager import RealBrowserManager
 from tests.unit.conftest import LEGACY_DOWNLOAD_ESCAPE_CASES
+from tests.unit.force_stub_app import admit_block_dispatch
 
 
 @pytest.fixture
@@ -83,6 +89,10 @@ def mock_app() -> Any:
     app.DATABASE.tasks.create_task = AsyncMock(return_value=task)
     app.DATABASE.tasks.create_step = AsyncMock(return_value=step)
     app.DATABASE.tasks.update_task = AsyncMock()
+    app.DATABASE.tasks.workflow_run_has_synthetic_sdk_action_task = AsyncMock(return_value=False)
+    app.WORKFLOW_SERVICE.create_empty_workflow = AsyncMock(return_value=workflow)
+    app.WORKFLOW_SERVICE.setup_workflow_run = AsyncMock(return_value=workflow_run)
+    app.WORKFLOW_SERVICE.mark_workflow_run_as_completed = AsyncMock(return_value=workflow_run)
     app.DATABASE.observer.create_workflow_run_block = AsyncMock()
     app.WORKFLOW_CONTEXT_MANAGER.initialize_workflow_run_context = AsyncMock()
     return app
@@ -493,17 +503,22 @@ async def test_client_provided_context_retained_while_sibling_in_flight(
 
 
 @pytest.mark.asyncio
-async def test_minted_workflow_run_is_marked_synthetic_on_context(
-    mock_request: Any, mock_organization: Any, mock_app: Any
+@pytest.mark.parametrize(
+    ("sent_run_id", "is_synthetic"),
+    [
+        # SKY-13518: the minted run never begins the browser session, so downstream browser acquisition must not
+        # present it as the expected session owner.
+        (None, True),
+        # A client-provided run may genuinely own the session (it can have begun it), so ownership must still be
+        # asserted for it.
+        ("wr_test", False),
+    ],
+    ids=["minted", "client-provided"],
+)
+async def test_only_a_minted_workflow_run_is_marked_synthetic_on_context(
+    mock_request: Any, mock_organization: Any, mock_app: Any, sent_run_id: str | None, is_synthetic: bool
 ) -> None:
-    # SKY-13518: the minted run never begins the browser session, so the context must mark it
-    # synthetic — downstream browser acquisition must not present it as the expected session owner.
-    mock_request.workflow_run_id = None
-    workflow = MagicMock(workflow_id="w_test", workflow_permanent_id="wpid_test", title="t")
-    workflow_run = MagicMock(workflow_run_id="wr_owned", workflow_id="w_test")
-    mock_app.WORKFLOW_SERVICE.create_empty_workflow = AsyncMock(return_value=workflow)
-    mock_app.WORKFLOW_SERVICE.setup_workflow_run = AsyncMock(return_value=workflow_run)
-    mock_app.WORKFLOW_SERVICE.mark_workflow_run_as_completed = AsyncMock(return_value=workflow_run)
+    mock_request.workflow_run_id = sent_run_id
     with (
         patch("skyvern.forge.sdk.routes.sdk.app", mock_app),
         patch("skyvern.forge.sdk.routes.sdk.skyvern_context") as mock_ctx,
@@ -518,34 +533,83 @@ async def test_minted_workflow_run_is_marked_synthetic_on_context(
             await run_sdk_action(mock_request, organization=mock_organization)
 
     replaced_context = mock_ctx.replace.call_args.args[0]
-    assert replaced_context.workflow_run_is_synthetic is True
+    assert replaced_context.workflow_run_is_synthetic is is_synthetic
+    # The caller drives either run inline, so its allocation must classify client_owned (never an early-reap input).
     assert replaced_context.is_sdk_inline_action is True
 
 
 @pytest.mark.asyncio
-async def test_client_provided_workflow_run_is_not_marked_synthetic(
-    mock_request: Any, mock_organization: Any, mock_app: Any
+@pytest.mark.parametrize(
+    ("sent_run_id", "made_by_route", "run_status", "check_status", "expected"),
+    [
+        (None, False, WorkflowRunStatus.completed, BlockStatus.completed, True),
+        ("wr_test", True, WorkflowRunStatus.completed, BlockStatus.completed, True),
+        ("wr_test", True, WorkflowRunStatus.completed, BlockStatus.terminated, False),
+        ("wr_test", True, WorkflowRunStatus.completed, BlockStatus.failed, 422),
+        ("wr_test", True, WorkflowRunStatus.canceled, BlockStatus.completed, 422),
+        ("wr_test", True, WorkflowRunStatus.terminated, BlockStatus.completed, 422),
+        ("wr_test", False, WorkflowRunStatus.completed, BlockStatus.completed, 422),
+    ],
+    ids=["first-action", "later-action", "answer-no", "broken-check", "canceled-run", "terminated-run", "other-run"],
+)
+async def test_validate_answers_only_from_a_check_that_ran(
+    monkeypatch: pytest.MonkeyPatch,
+    mock_app: Any,
+    sent_run_id: str | None,
+    made_by_route: bool,
+    run_status: WorkflowRunStatus,
+    check_status: BlockStatus,
+    expected: bool | int,
 ) -> None:
-    # A client-provided run may genuinely own the session (it can have begun it), so ownership
-    # must still be asserted for it.
-    with (
-        patch("skyvern.forge.sdk.routes.sdk.app", mock_app),
-        patch("skyvern.forge.sdk.routes.sdk.skyvern_context") as mock_ctx,
-        patch(
-            "skyvern.core.script_generations.script_skyvern_page.ScriptSkyvernPage.create_scraped_page",
-            new_callable=AsyncMock,
-            side_effect=RuntimeError("stop inside try"),
-        ),
-    ):
-        mock_ctx.ensure_context.return_value = MagicMock(request_id="req_test", tz_info=None, prompt=None)
-        with pytest.raises(RuntimeError, match="stop inside try"):
-            await run_sdk_action(mock_request, organization=mock_organization)
+    """Catches page.validate saying no on every page: the route completes its run first, so the check was skipped."""
 
-    replaced_context = mock_ctx.replace.call_args.args[0]
-    assert replaced_context.workflow_run_is_synthetic is False
-    # Even though the reused run is not synthetic, it is still an inline SDK action the caller drives,
-    # so the context must mark it so its allocation classifies client_owned (never an early-reap input).
-    assert replaced_context.is_sdk_inline_action is True
+    async def check(block: Block, workflow_run_id: str, workflow_run_block_id: str, **_: Any) -> BlockResult:
+        broken = check_status == BlockStatus.failed
+        return await block.build_block_result(
+            success=check_status == BlockStatus.completed,
+            failure_reason="The model did not answer" if broken else None,
+            output_parameter_value=None if broken else {"status": check_status},
+            status=check_status,
+            workflow_run_block_id=workflow_run_block_id,
+        )
+
+    workflow = SimpleNamespace(get_output_parameter=lambda _label: None)
+    run_context = WorkflowRunContext("t", "w_test", "wpid_test", "wr_test", aws_client=None)
+    mock_app.DATABASE.tasks.workflow_run_has_synthetic_sdk_action_task = AsyncMock(return_value=made_by_route)
+    monkeypatch.setattr(forge_app.DATABASE.workflows, "get_workflow", AsyncMock(return_value=workflow))
+    monkeypatch.setattr(
+        forge_app.DATABASE.observer,
+        "create_workflow_run_block",
+        AsyncMock(return_value=SimpleNamespace(workflow_run_block_id="wrb_test")),
+    )
+    monkeypatch.setattr(
+        forge_app.DATABASE.workflow_runs, "admit_workflow_run_block_dispatch", admit_block_dispatch(run_status)
+    )
+    monkeypatch.setattr(
+        forge_app.WORKFLOW_CONTEXT_MANAGER, "get_workflow_run_context", MagicMock(return_value=run_context)
+    )
+    monkeypatch.setattr(Block, "_generate_workflow_run_block_description", AsyncMock())
+    monkeypatch.setattr(ValidationBlock, "execute", check)
+    monkeypatch.setattr("skyvern.forge.sdk.routes.sdk.app", mock_app)
+    monkeypatch.setattr(
+        "skyvern.core.script_generations.script_skyvern_page.ScriptSkyvernPage.create_scraped_page",
+        AsyncMock(return_value=MagicMock(_browser_state=MagicMock(must_get_working_page=AsyncMock()))),
+    )
+    organization = SimpleNamespace(
+        organization_id="o_test", created_at=None, default_llm_key=None, default_secondary_llm_key=None
+    )
+    request = RunSdkActionRequest(
+        url="https://example.com", workflow_run_id=sent_run_id, action=ValidateAction(prompt="A form is shown")
+    )
+    skyvern_context.set(skyvern_context.SkyvernContext())
+    try:
+        answer = (await run_sdk_action(request, organization=organization)).result
+    except HTTPException as refused:
+        answer = refused.status_code
+    finally:
+        skyvern_context.reset()
+
+    assert answer == expected
 
 
 @pytest.mark.asyncio

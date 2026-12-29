@@ -1100,7 +1100,10 @@ class EmberStreamResponseUpdate(BaseModel):
         return self.workflow_copilot_chat_id
 
     message: str = Field(..., description="The message sent to the user")
-    updated_workflow: ClientVisibleProposedWorkflow | None = Field(None, description="The updated workflow")
+    updated_workflow: ClientVisibleProposedWorkflow | None = Field(
+        None,
+        description="The turn's draft, or the saved workflow with its version when workflow_applied is true",
+    )
     response_time: datetime = Field(..., description="When the assistant message was created")
     total_tokens: int | None = Field(
         None,

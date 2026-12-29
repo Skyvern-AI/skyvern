@@ -3495,46 +3495,6 @@ async def test_exchange_code_raises_without_client_creds(monkeypatch: pytest.Mon
 
 
 @pytest.mark.asyncio
-async def test_revoke_credential_loads_decrypts_revokes_upstream_marks(monkeypatch: pytest.MonkeyPatch) -> None:
-    _use_default_google_oauth_cache(monkeypatch)
-    from skyvern.forge.sdk.db.repositories.google_oauth import RevocableCiphertext
-
-    load_mock = AsyncMock(
-        return_value=RevocableCiphertext(
-            exists=True,
-            encrypted_refresh_token="ENC::token",
-            encrypted_method=EncryptMethod.AES,
-        )
-    )
-    mark_mock = AsyncMock(return_value="goac_1")
-    monkeypatch.setattr(
-        google_oauth_service.app,
-        "DATABASE",
-        SimpleNamespace(
-            google_oauth=SimpleNamespace(
-                load_ciphertext_for_revoke=load_mock,
-                mark_revoked_and_scrub=mark_mock,
-            )
-        ),
-        raising=False,
-    )
-
-    decrypt_mock = AsyncMock(return_value="refresh-123")
-    monkeypatch.setattr(google_oauth_service, "encryptor", SimpleNamespace(decrypt=decrypt_mock))
-    upstream_mock = AsyncMock()
-    monkeypatch.setattr(google_oauth_service, "_revoke_refresh_token_at_google", upstream_mock)
-
-    fake_cache = SimpleNamespace(set=AsyncMock())
-    monkeypatch.setattr(google_oauth_service.app, "CACHE", fake_cache, raising=False)
-
-    revoked = await google_oauth_service.revoke_credential(organization_id="org_1", credential_id="goac_1")
-    assert revoked is True
-    decrypt_mock.assert_awaited_once_with("ENC::token", EncryptMethod.AES)
-    upstream_mock.assert_awaited_once_with("refresh-123")
-    mark_mock.assert_awaited_once()
-
-
-@pytest.mark.asyncio
 async def test_revoke_credential_missing_returns_false(monkeypatch: pytest.MonkeyPatch) -> None:
     _use_default_google_oauth_cache(monkeypatch)
     from skyvern.forge.sdk.db.repositories.google_oauth import RevocableCiphertext

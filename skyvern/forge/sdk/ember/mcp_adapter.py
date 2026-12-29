@@ -352,6 +352,11 @@ def _scrubbed_url(ctx: AgentContext, url: str, secret_markers: set[str]) -> str:
     return "" if any(marker in lowered for marker in secret_markers) else scrubbed
 
 
+def reported_source_url(ctx: AgentContext, url: str, page_url: str) -> str | None:
+    markers = _secret_url_markers(ctx)
+    return _reported_request_url(_scrubbed_url(ctx, url, markers), _scrubbed_url(ctx, page_url, markers))
+
+
 def _with_scrubbed_urls(ctx: AgentContext, entry: RequestFailure, secret_markers: set[str]) -> RequestFailure:
     scrubbed = entry.copy()
     scrubbed["url"] = _scrubbed_url(ctx, entry["url"], secret_markers)
@@ -2350,6 +2355,8 @@ class SkyvernOverlayMCPServer(MCPServer):
                     hook_result = _project_browser_call_outcome(outcome, display_tool_name=tool_name)
                 else:
                     hook_result = scrub_model_facing_tool_result(ember_ctx, hook_result, tool_name=mcp_name)
+                    if overlay.requires_browser:
+                        hook_result.update(binding.provenance())
                 await _stamp_page_state(hook_result)
                 record_tool_step_result_for_ctx(ember_ctx, tool_name, arguments, hook_result)
                 return _ember_to_call_tool_result(hook_result, tool_name)

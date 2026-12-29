@@ -148,6 +148,8 @@ _request_principal: ContextVar[tuple[_ResolutionKey, RequestPrincipal, BearerIde
 
 # Set by the route authorization dependency, which FastAPI resolves before the route's auth dependency.
 pending_route_action: ContextVar[str | None] = ContextVar("pending_route_action", default=None)
+# The route's handler as "module.function": a check that must name single routes cannot go by an action many share.
+pending_route_handler: ContextVar[str | None] = ContextVar("pending_route_handler", default=None)
 pending_stream_authorization: ContextVar[bool] = ContextVar("pending_stream_authorization", default=False)
 
 

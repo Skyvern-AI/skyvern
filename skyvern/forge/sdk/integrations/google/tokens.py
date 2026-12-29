@@ -99,12 +99,13 @@ async def resolve_drive_picker_token(
         return DrivePickerToken(DrivePickerTokenStatus.DATABASE_UNAVAILABLE)
     except google_oauth_service.InvalidScopeError:
         return DrivePickerToken(DrivePickerTokenStatus.PICKER_RECONNECT_REQUIRED)
-    except google_oauth_service.ExpiredRefreshTokenError:
+    except google_oauth_service.ExpiredRefreshTokenError as exc:
         try:
             await google_oauth_service.mark_credential_expired(
                 organization_id,
                 credential_id,
                 expected_version=credential.modified_at,
+                error=exc,
             )
         except SQLAlchemyError:
             return DrivePickerToken(DrivePickerTokenStatus.DATABASE_UNAVAILABLE)
@@ -235,11 +236,12 @@ async def _resolve_google_token(
         result = await operation(credential_id, load)
     except _GoogleTokenFailure as exc:
         result = exc.result
-    except google_oauth_service.ExpiredRefreshTokenError:
+    except google_oauth_service.ExpiredRefreshTokenError as exc:
         await google_oauth_service.mark_credential_expired(
             organization_id,
             credential_id,
             expected_version=secrets.credential_version if secrets is not None else None,
+            error=exc,
             **({"authorization_context": authorization_context} if authorization_context else {}),
         )
         result = GoogleTokenResult(GoogleTokenStatus.RECONNECT_REQUIRED)

@@ -85,7 +85,8 @@ export function approvedDestinationsFromText(
         .filter(Boolean);
       return entries.length > 0 ? [[field, entries] as const] : [];
     });
-    return tools.includes(tool) && lists.length > 0
+    const isLoadedEmpty = Object.keys(fields).length === 0;
+    return tools.includes(tool) && (lists.length > 0 || isLoadedEmpty)
       ? [[tool, Object.fromEntries(lists)] as const]
       : [];
   });

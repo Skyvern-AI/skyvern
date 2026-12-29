@@ -10,6 +10,7 @@ type AuthIssue = {
 type UiSessionFailure = {
   statusCode: number;
   detail?: string;
+  reason?: string;
   seenAt: number;
 };
 

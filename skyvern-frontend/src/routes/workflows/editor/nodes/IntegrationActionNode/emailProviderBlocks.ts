@@ -1,5 +1,9 @@
 import type { AppNode } from "..";
-import { splitEmailList } from "../../workflowEditorUtils";
+import {
+  attachmentsFromText,
+  attachmentsToText,
+  splitEmailList,
+} from "../../workflowEditorUtils";
 import {
   emailInboxNodeDefaultData,
   TRIGGER_EMAIL_ID,
@@ -23,6 +27,12 @@ import {
 
 const camel = (key: string) =>
   key.replace(/_([a-z])/g, (_, letter: string) => letter.toUpperCase());
+
+const listFromText = (key: string, text: string) =>
+  key === "file_attachments" ? attachmentsFromText(text) : splitEmailList(text);
+
+const listToText = (key: string, list: Array<string>) =>
+  key === "file_attachments" ? attachmentsToText(list) : list.join(", ");
 
 function isEmailAction(
   entry: IntegrationCatalogEntryWithActions,
@@ -79,7 +89,7 @@ export function providerBlockFromStoredEmail(
             key,
             schemaType(fieldSchema(schema, match.action.inputs.$defs)) ===
               "array" && typeof value === "string"
-              ? splitEmailList(value)
+              ? listFromText(key, value)
               : value,
           ],
         ];
@@ -128,7 +138,7 @@ function emailDataFromAction(
           camel(key),
           schemaType(fieldSchema(schema, action.inputs.$defs)) === "array" &&
           Array.isArray(value)
-            ? value.join(", ")
+            ? listToText(key, value)
             : value,
         ],
       ];

@@ -69,9 +69,9 @@ from skyvern.forge.taskv3.goal_composition import (
     GoalSources,
     StartingPage,
     build_user_prompt,
-    mint_presented,
     typed_value_rows,
 )
+from skyvern.forge.taskv3.handoff_redaction import string_leaves
 from skyvern.forge.taskv3.intercepted_submission import InterceptedSubmission
 from skyvern.forge.taskv3.llm_call_params import build_call_kwargs
 from skyvern.forge.taskv3.loop import (
@@ -93,6 +93,7 @@ from skyvern.forge.taskv3.loop import (
     TurnStart,
     UnsavedDownloads,
     UnseenPageText,
+    UntoldDownloads,
     VerificationBlocker,
     make_finish_tool,
     run_agent_tool_loop,
@@ -105,7 +106,6 @@ from skyvern.forge.taskv3.pre_submit_capture import UrlDisplay, hide_url_query
 from skyvern.forge.taskv3.run_arms import (
     ANSWER_AUDIT_LOG_ONLY_FLAG,
     APPLICATION_CONTEXT_FLAG,
-    CAPTCHA_NO_TARGET_FLAG,
     CHOICE_GROUP_READBACK_FLAG,
     GPT6_MIGRATION_FLAG,
     INVISIBLE_CAPTCHA_ABSENT_FLAG,
@@ -113,15 +113,18 @@ from skyvern.forge.taskv3.run_arms import (
     current_run_arm,
     run_arm_enabled,
 )
+from skyvern.forge.taskv3.skills import TaskV3Skills
 from skyvern.forge.taskv3.tools import (
     BlankWorkingPageGuard,
     DownloadFailureWatch,
+    FilePickerWatch,
     HeldDownloadCopies,
     PageProvider,
     RequestRecord,
     TotpPlaceholderResolver,
     apply_blank_page_guard,
     apply_request_record,
+    apply_told_session_downloads,
     build_browser_tools,
     driver_error_detail,
     read_page_passively,
@@ -134,6 +137,7 @@ from skyvern.utils.prompt_engine import PROMPT_HARD_CEILING_TOKENS
 from skyvern.utils.token_counter import approx_count_tokens, count_tokens
 from skyvern.webeye.cdp_download_interceptor import DownloadTally
 from skyvern.webeye.native_downloads import NativeDownloadAttempt
+from skyvern.webeye.session_downloads import SessionDownloadWatch
 
 LOG = structlog.get_logger()
 
@@ -189,7 +193,7 @@ How to work:
 - Act by ref: pass the printed `ref=N` exactly as printed as the `selector` argument of `type`, `select_option`, `select_combobox`, `click`, `hover`, `press_key`, `scroll`, `wait`, `file_upload`, `get_html`. A real CSS selector is still accepted, for the rare element only `get_html` revealed.
 - Be efficient — this is the whole point of the engine. After observing a form once, fill every field you can before doing anything that reloads the page. Minimize tool calls and turns.
 - Batch aggressively: in ONE turn you can `type` into many fields AND `click` many radio/checkbox options AND `select_option` on several dropdowns. Answer a whole form section in a single turn — never spend a separate turn on each click.
-- Autocomplete / typeahead / combobox fields (location, school, employer lookups) render suggestions only AFTER you type, and the raw text you type is NOT accepted until you pick a suggestion. Use the `select_combobox` tool (selector + value) for these — it types, waits for the suggestions to render, selects the best-matching one, and verifies the field committed. Do NOT `type` into them or press keys on your own initiative. If `select_combobox` returns an error, the field is genuinely unfilled — never treat it as done. Act on what that error tells you rather than substituting a value of your own: this field commits only the suggestions the page itself offers, and those are often coarser than the value you hold.
+- Autocomplete / typeahead / combobox fields (location, school, employer lookups) render suggestions only AFTER you type, and the raw text you type is NOT accepted until you pick a suggestion. Use the `select_combobox` tool (selector + value) for these — it types, waits for the suggestions to render, selects the best-matching one, and verifies the field committed. Do NOT `type` into them or press keys on your own initiative. If `select_combobox` returns an error, the field is genuinely unfilled — never treat it as done — unless the error says the field may already hold the value: then check what the page shows. Act on what that error tells you rather than substituting a value of your own: this field commits only the suggestions the page itself offers, and those are often coarser than the value you hold.
 - `observe` already gives you everything you need to fill a field (ref, label, type, current value, options, and the surrounding question text) — act on it directly. `get_html` markup is a rare last resort for ONE specific element `observe` failed to describe: NEVER read a whole page/form/section's markup, NEVER re-read the same element, and NEVER inspect more than once before acting. Its text format (the page's visible text) is the one whole-page read that is cheap and honest — use it when the goal is about what the page shows, not where a control is. A read that reports being cut is the one case where calling `get_html` again is right: it names the total size and the `offset` that continues it, so read on until you have the part you need — that is finishing ONE read, not inspecting twice. Your reads stay in this conversation until they add up to about two full-size reads; past that the oldest are replaced by a one-line note naming the read, so as you go, write down in your own words what each part told you — that is what you will still have when the earlier part is gone. A read that returns exactly the bytes of a read still shown above is replaced by a short note saying so: look at that earlier read.
 - `look` is a separate last resort for when the TEXT tools are not enough: you can't tell what the page looks like, a control you expect isn't in `observe` (custom or shadow-DOM widgets), or an action isn't taking and you can't tell why. It returns ONE screenshot with every visible control boxed and numbered; then act on a number with `click(mark=N)` or `type(mark=N, text=...)`. Do NOT call `look` to double-check what `observe` already told you, and do not call it every turn — it is for when you are genuinely stuck on something visual.
 - Inspecting the page does NOT progress the task — only `type`/`select_option`/`click` do. If your recent turns were mostly `observe`/`get_html` with little typing or clicking, you are stuck inspecting: stop, and fill every field you can from the latest `observe` snapshot using its refs before doing anything else.
@@ -388,6 +392,8 @@ async def run_task_v3_agent_loop(
     # `starting_url` was read off the page an earlier block left rather than asked for, so its query may hold values a
     # form submitted there.
     starting_url_from_page: bool = False,
+    # False for each address read off a page, also if the browser has left that page since.
+    starting_url_given: bool = True,
     downloads_dir: str | None = None,
     organization_id: str | None = None,
     max_turns: int = DEFAULT_MAX_TURNS,
@@ -407,6 +413,7 @@ async def run_task_v3_agent_loop(
     on_page_action: Callable[[], None] | None = None,
     extra_tools: list[ToolSpec] | None = None,
     extra_system_guidance: str = "",
+    skills: TaskV3Skills | None = None,
     max_tokens: int | None = DEFAULT_MAX_TOKENS,
     deadline_seconds: float | None = DEFAULT_DEADLINE_SECONDS,
     resolve_typed_text: Callable[[str], Any] | None = None,
@@ -417,15 +424,18 @@ async def run_task_v3_agent_loop(
     page_fingerprint: Callable[[], Awaitable[str | None]] | None = None,
     settle_fingerprint: Callable[[], Awaitable[str | None]] | None = None,
     action_effect_fingerprint: Callable[[], Awaitable[str | None]] | None = None,
+    page_content: Callable[[], Awaitable[str | None]] | None = None,
     max_settle_deferrals: int = DEFAULT_MAX_SETTLE_DEFERRALS,
     pending_marker: Callable[[str], Awaitable[str | None]] | None = None,
     download_wait: DownloadWait | None = None,
     download_until: DownloadUntil | None = None,
     download_baseline: Collection[str] = (),
     uses_cell_downloads: Callable[[], bool] | None = None,
+    session_downloads: SessionDownloadWatch | None = None,
     download_settle: DownloadSettle | None = None,
     held_download_copies: HeldDownloadCopies | None = None,
     unsaved_downloads: UnsavedDownloads | None = None,
+    untold_downloads: UntoldDownloads | None = None,
     hold_completed_on_landed_file: bool = False,
     download_tally_before: DownloadTally | None = None,
     native_download_attempt: NativeDownloadAttempt | None = None,
@@ -448,7 +458,6 @@ async def run_task_v3_agent_loop(
     open_tabs: Callable[[], Awaitable[list[Any]]] | None = None,
     restore_page_url: Callable[[Any, str], Awaitable[None]] | None = None,
     download_attempts: Callable[[], int | None] | None = None,
-    captcha_no_target_calls: Callable[[], int] | None = None,
     block_type: str | None = None,
     has_navigation_goal: bool = False,
     error_code_mapping: dict[str, str] | None = None,
@@ -466,9 +475,6 @@ async def run_task_v3_agent_loop(
     # The workflow system prompt reads a page-derived value: the re-ask shows it as untrusted data, and the answer
     # audit reads it with the page text, never as the owner's instructions.
     unlisted_reask_instructions_untrusted: bool = False,
-    # The acting model's goal when a goal field read a page-derived value, with those parts presented; every other
-    # reader keeps `goal`.
-    presented_goal: str | None = None,
     # The goal by author, for the answer audit, when a goal field read a page-derived value.
     goal_sources: GoalSources | None = None,
     # Off on a customer's own model key: the check is only our measurement, so it must not bill theirs.
@@ -512,10 +518,10 @@ async def run_task_v3_agent_loop(
     else:
         refs = mask_opaque_urls(parameters)
         model_goal = refs.mint_in_text(goal)
-        if presented_goal is not None:
-            presented_goal = mint_presented(presented_goal, refs.mint_in_text)
         extra_system_guidance = refs.mint_in_text(extra_system_guidance)
         goal_instructions = refs.mint_in_text(goal_instructions)
+        if skills:
+            skills.mint_urls(refs.mint_in_text)
         if unlisted_reask_criteria is not None:
             complete, terminate = unlisted_reask_criteria
             unlisted_reask_criteria = (
@@ -622,6 +628,7 @@ async def run_task_v3_agent_loop(
         )
     )
     download_facts = failure_watch.facts if failure_watch is not None and download_settle is not None else None
+    file_pickers = FilePickerWatch()
     browser_tools = (
         []
         if page_free
@@ -630,6 +637,12 @@ async def run_task_v3_agent_loop(
             downloads_dir=downloads_dir,
             organization_id=organization_id,
             resolve_typed_text=resolve_typed_text,
+            task_texts=[
+                model_goal,
+                goal_instructions,
+                *([model_starting_url] if model_starting_url and starting_url_given else []),
+                *string_leaves([refs.masked, error_code_mapping]),
+            ],
             credential_release_guard=credential_release_guard,
             swapped_literal_tokens=swapped_literal_tokens,
             resolve_totp_placeholder=resolve_totp_placeholder,
@@ -643,9 +656,11 @@ async def run_task_v3_agent_loop(
             download_until=download_until,
             download_baseline=download_baseline,
             uses_cell_downloads=uses_cell_downloads,
+            session_downloads=session_downloads,
             recover_page=_recover if recover_page is not None else None,
             url_display=display,
             open_tabs=open_tabs,
+            file_pickers=file_pickers,
         )
     )
     last_submission_evidence: str | None = None
@@ -722,6 +737,9 @@ async def run_task_v3_agent_loop(
     tool_trail = ToolTrail() if reask_on or premise_on or block_check_on else None
     reasks: list[UnlistedReask] = []
 
+    def _instructions() -> str:
+        return "\n\n".join(text for text in (goal_instructions, *(skills.loaded if skills else ())) if text)
+
     async def _judge_goal(judge: GoalJudge, *, secret_entered: bool, failure_log: str) -> GoalVerdict:
         assert tool_trail is not None
         timeout = GOAL_CHECK_TIMEOUT_SECONDS
@@ -742,7 +760,7 @@ async def run_task_v3_agent_loop(
                 trail=tool_trail,
                 judge=judge,
                 timeout_seconds=timeout,
-                instructions=goal_instructions,
+                instructions=_instructions(),
                 redact=redact,
                 failure_log=failure_log,
             )
@@ -799,7 +817,7 @@ async def run_task_v3_agent_loop(
                 excluded={otp.value for otp in iter_totp_from_navigation_inputs(parameters)} if parameters else (),
             )
             result = await run_unlisted_reask(
-                # The raw goal, not the acting model's presented copy, minus code-typed rows; fenced whole.
+                # The goal as the loop's model read it, minus code-typed rows; the re-ask fences it whole.
                 goal=model_goal,
                 complete_criterion=unlisted_reask_criteria[0],
                 terminate_criterion=unlisted_reask_criteria[1],
@@ -809,7 +827,7 @@ async def run_task_v3_agent_loop(
                 judge=functools.partial(_reask_judge, reask_caller, UNLISTED_REASK_PROMPT_NAME),
                 timeout_seconds=timeout,
                 entered_values=entered,
-                instructions=goal_instructions,
+                instructions=_instructions(),
                 redact=redact,
                 criteria_untrusted=unlisted_reask_criteria_untrusted,
                 instructions_untrusted=unlisted_reask_instructions_untrusted,
@@ -841,7 +859,7 @@ async def run_task_v3_agent_loop(
                     judge=functools.partial(_reask_judge, caller, TERMINATE_PREMISE_PROMPT_NAME),
                     timeout_seconds=timeout,
                     prior_checks=prior_checks,
-                    instructions=goal_instructions,
+                    instructions=_instructions(),
                     redact=redact,
                     criteria_untrusted=unlisted_reask_criteria_untrusted,
                     instructions_untrusted=unlisted_reask_instructions_untrusted,
@@ -894,8 +912,10 @@ async def run_task_v3_agent_loop(
         error_code_mapping=error_code_mapping,
         intercepted_submissions=block_submissions,
         justify_stops=justify_on,
+        skills_listed=skills is not None,
         file_landed_hold=file_landed_hold,
         unsaved_downloads=unsaved_downloads,
+        untold_downloads=untold_downloads,
         hold_completed_on_landed_file=hold_completed_on_landed_file,
     )
     # An extraction block cannot enter input, so a yes has nothing to act on there and offering the tool cost a turn.
@@ -927,6 +947,7 @@ async def run_task_v3_agent_loop(
     # The COMPLETE dispatch list, not just the browser tools: auth / captcha / code tools and finish
     # are appended here and would otherwise be able to inspect and act on a blank page.
     apply_blank_page_guard(tools, blank_page_guard)
+    apply_told_session_downloads(tools, session_downloads)
     base_system_prompt = PAGE_FREE_SYSTEM_PROMPT if page_free else SYSTEM_PROMPT
     system_prompt = base_system_prompt + extra_system_guidance
     system_prompt += datetime.now(ctx.tz_info if ctx and ctx.tz_info else UTC).strftime(
@@ -1006,9 +1027,13 @@ async def run_task_v3_agent_loop(
         log_fields={**arm_fields, "answer_audit_trigger": "declaration"} if declaration_only_audit else arm_fields,
         armed=armed,
     )
+    if skills:
+        # After the wrappers above: a skill call touches no page, and the request record would stop at it.
+        tools += skills.tools
+        defaults_text = "\n\n".join(text for text in (defaults_text, skills.list_text) if text)
     # Only the acting model gets typed rows: the judge and re-ask read `model_goal` on their own model, and an oversized
     # judge prompt fails open. Rows stay unminted because resolve_typed_text was chained to refs above.
-    prompt_goal = presented_goal if presented_goal is not None and not page_free else model_goal
+    prompt_goal = model_goal
     if code_typed_values:
         # The goal is message 1 of every turn and an over-limit request is refused without retry, so typed rows get
         # what the smallest dispatchable model's input limit leaves after the rest of the request, the tool schemas,
@@ -1103,6 +1128,7 @@ async def run_task_v3_agent_loop(
             page_probe=None if page_free else page_probe,
             page_fingerprint=None if page_free else page_fingerprint,
             action_effect_fingerprint=None if page_free else action_effect_fingerprint,
+            page_content=None if page_free else page_content,
             reload_page=None if page_free else reload_page,
             settle_reload_signal=None if page_free else settle_reload_signal,
             submission_evidence=_submission_news,
@@ -1122,6 +1148,7 @@ async def run_task_v3_agent_loop(
     finally:
         loop_ended = True
         try:
+            file_pickers.close()
             if failure_watch is not None:
                 failure_watch.close()
             if request_record is not None:
@@ -1207,12 +1234,12 @@ async def run_task_v3_agent_loop(
         application_defaults_reason=application_defaults_reason,
         application_payload_qualified=application_payload_qualified,
         application_context_arm=current_run_arm(APPLICATION_CONTEXT_FLAG),
+        skills_enabled=ctx.task_v3_skills_enabled[1] if ctx and ctx.task_v3_skills_enabled else None,
+        skills_listed=skills is not None,
         gpt6_migration_arm=current_run_arm(GPT6_MIGRATION_FLAG),
         invisible_captcha_absent_arm=current_run_arm(INVISIBLE_CAPTCHA_ABSENT_FLAG),
         upload_readback_arm=current_run_arm(UPLOAD_READBACK_FLAG),
         choice_group_readback_arm=current_run_arm(CHOICE_GROUP_READBACK_FLAG),
-        captcha_no_target_arm=current_run_arm(CAPTCHA_NO_TARGET_FLAG),
-        captcha_no_target_calls=captcha_no_target_calls() if captcha_no_target_calls is not None else None,
         application_context=application_context.final_state if application_context else None,
         application_defaults_delivered=application_context.delivered if application_context else None,
         **arm_fields,

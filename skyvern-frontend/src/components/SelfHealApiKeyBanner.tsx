@@ -8,6 +8,7 @@ import { useAuthIssueStore } from "@/store/AuthIssueStore";
 type BannerStatus =
   | Exclude<AuthStatusValue, "ok">
   | "ui_session_failed"
+  | "sign_in_not_supported"
   | "request_auth_error"
   | "error";
 
@@ -45,6 +46,12 @@ function getCopy(status: BannerStatus): { title: string; description: string } {
         description:
           "The UI holds a short-lived session token rather than the organization API key, and the UI server was unable to issue one. Until it can, every request from this page is unauthenticated.",
       };
+    case "sign_in_not_supported":
+      return {
+        title: "This Skyvern server does not support sign-in",
+        description:
+          "Sign-in is turned on for this UI, but the Skyvern API it connects to cannot verify it. Signing in again will not help. Contact the person who runs this Skyvern server.",
+      };
     case "request_auth_error":
       return {
         title: "Skyvern API requests are unauthorized",
@@ -69,17 +76,21 @@ function SelfHealApiKeyBanner() {
   const { data, error } = diagnosticsQuery;
 
   const rawStatus = data?.status;
+  const signInNotSupported =
+    uiSessionFailure?.reason === "sign_in_not_supported";
   // A failed mint is the cause and a rejected request is only its symptom, so it outranks
   // the generic unauthorized banner.
-  const bannerStatus: BannerStatus | null = error
-    ? "error"
-    : rawStatus && rawStatus !== "ok"
-      ? rawStatus
-      : uiSessionFailure
-        ? "ui_session_failed"
-        : authIssue
-          ? "request_auth_error"
-          : null;
+  const bannerStatus: BannerStatus | null = signInNotSupported
+    ? "sign_in_not_supported"
+    : error
+      ? "error"
+      : rawStatus && rawStatus !== "ok"
+        ? rawStatus
+        : uiSessionFailure
+          ? "ui_session_failed"
+          : authIssue
+            ? "request_auth_error"
+            : null;
 
   if (!bannerStatus) {
     return null;
@@ -92,6 +103,7 @@ function SelfHealApiKeyBanner() {
   const isLocalDiagnosticsStatus =
     bannerStatus !== "error" &&
     bannerStatus !== "ui_session_failed" &&
+    bannerStatus !== "sign_in_not_supported" &&
     bannerStatus !== "request_auth_error";
 
   return (
@@ -114,20 +126,20 @@ function SelfHealApiKeyBanner() {
               </>
             ) : null}
           </p>
-          {data?.detail ? (
+          {data?.detail && !signInNotSupported ? (
             <p className="text-xs text-slate-300">{data.detail}</p>
           ) : null}
           {uiSessionFailure?.detail ? (
             <p className="text-xs text-slate-300">{uiSessionFailure.detail}</p>
           ) : null}
-          {authIssue ? (
+          {authIssue && !signInNotSupported ? (
             <p className="text-xs text-slate-300">
               Last failed request: HTTP {authIssue.statusCode}
               {authIssue.path ? ` at ${authIssue.path}` : ""}
               {authIssue.detail ? ` (${authIssue.detail})` : ""}
             </p>
           ) : null}
-          {queryErrorMessage ? (
+          {queryErrorMessage && !signInNotSupported ? (
             <p className="text-xs text-rose-200">{queryErrorMessage}</p>
           ) : null}
         </AlertDescription>

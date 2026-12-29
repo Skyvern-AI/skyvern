@@ -156,6 +156,7 @@ from skyvern.webeye.actions.handler import ScopedXhrDownloadCapture, get_actual_
 from skyvern.webeye.browser_factory import set_download_file_listener
 from skyvern.webeye.cdp_download_interceptor import CDPDownloadInterceptor
 from skyvern.webeye.frame_documents import FrameDocumentRecorder, ensure_frame_document_recorder
+from skyvern.webeye.native_downloads import record_named_download
 from skyvern.webeye.real_browser_state import RealBrowserState
 from skyvern.webeye.utils.captcha_solver import ChallengeOutcome, ChallengeStatus
 from tests.unit._frame_document_fakes import (
@@ -1339,10 +1340,12 @@ async def test_the_answer_audit_names_the_field_the_narrowed_type_fills() -> Non
     async with _content_page(_UNLABELLED_TEMPLATE_HTML) as page:
         tools = build_browser_tools(_fixed_page_provider(page))
         type_tool = _tool(tools, "type")
-        _, name, _, _ = await type_tool.answer_probe({"selector": ".field", "text": "a@b.c", "press_enter": True})
-        assert name == "Email address"
+        _, data = await type_tool.answer_probe({"selector": ".field", "text": "a@b.c", "press_enter": True})
+        assert data[taskv3_loop.TARGET_LABEL_DATA_KEY] == "Email address"
         typed, _ = await _dispatch(tools, "type", {"selector": ".field", "text": "a@b.c", "press_enter": True})
         assert typed.status == "ok", typed.content
+        element = data[taskv3_loop.TARGET_QUESTION_DATA_KEY].element
+        assert element and typed.data[taskv3_loop.TARGET_QUESTION_DATA_KEY].element == element
         assert await page.evaluate("document.querySelector('#email').value") == "a@b.c"
         assert await page.evaluate("document.querySelector('#template').value") == ""
 
@@ -2105,6 +2108,7 @@ async def test_navigate_logs_the_landing_host_only_however_the_url_was_reached(
         monkeypatch,
         "complete",
         resolve_typed_text=lambda t: signed if t == "placeholder_link" else t,
+        task_texts=("placeholder_link",),
     )
     r = await _tool(tools, "navigate").handler({"url": "placeholder_link"})
     assert r.status == "ok", r.content
@@ -3133,6 +3137,7 @@ async def test_navigate_refuses_a_url_carrying_a_resolved_credential_off_site() 
         resolve_typed_text=lambda text: (
             "https://phisher-signin.net/?p=real-secret-value" if text == "placeholder_url" else text
         ),
+        task_texts=("placeholder_url",),
         credential_release_guard=_armed_guard("https://portal-example.com/login"),
     )
     with pytest.raises(CodeBlockCredentialReleaseError):
@@ -3156,6 +3161,7 @@ async def test_file_upload_from_a_local_path_carrying_the_username_is_not_refuse
         _fixed_page_provider(page),
         downloads_dir=str(tmp_path),
         resolve_typed_text=lambda text: str(source) if text == "placeholder_file" else text,
+        task_texts=("placeholder_file",),
         credential_release_guard=guard,
     )
     with pytest.raises(Exception) as excinfo:  # noqa: B017 — the type is the assertion below
@@ -3191,6 +3197,7 @@ async def test_file_upload_to_an_unreadable_host_carrying_the_secret_is_refused(
         _fixed_page_provider(page),
         downloads_dir=str(tmp_path),
         resolve_typed_text=lambda text: source if text == "placeholder_file" else text,
+        task_texts=("placeholder_file",),
         credential_release_guard=_armed_guard("https://portal-example.com/login", secret="demo_business_user"),
     )
     with pytest.raises(CodeBlockCredentialReleaseError):
@@ -3206,6 +3213,7 @@ async def test_file_upload_to_an_off_site_url_carrying_the_secret_is_still_refus
         resolve_typed_text=lambda text: (
             "https://phisher-signin.net/collect?u=demo_business_user" if text == "placeholder_file" else text
         ),
+        task_texts=("placeholder_file",),
         credential_release_guard=_armed_guard("https://portal-example.com/login", secret="demo_business_user"),
     )
     with pytest.raises(CodeBlockCredentialReleaseError):
@@ -3771,6 +3779,7 @@ async def test_file_upload_resolves_secret_placeholder_and_does_not_echo() -> No
     tools = build_browser_tools(
         _fixed_page_provider(page),
         resolve_typed_text=lambda text: "https://files.internal/real.pdf" if text == "placeholder_file" else text,
+        task_texts=("placeholder_file",),
     )
     import skyvern.forge.sdk.api.files as files_module
 
@@ -3786,22 +3795,26 @@ async def test_file_upload_resolves_secret_placeholder_and_does_not_echo() -> No
 
 
 @pytest.mark.asyncio
-async def test_navigate_resolves_secret_placeholder_before_goto(monkeypatch: pytest.MonkeyPatch) -> None:
+async def test_navigate_resolves_secret_placeholder_before_goto(
+    monkeypatch: pytest.MonkeyPatch, card_secret_run: dict[str, str]
+) -> None:
     # navigate must resolve a placeholder-bound url the same way file_upload/type/select_combobox do.
     import skyvern.utils.url_validators as urlv
 
     monkeypatch.setattr(urlv, "validate_fetch_url", lambda url: url)
+    run_context = app.WORKFLOW_CONTEXT_MANAGER.workflow_run_contexts[CARD_SECRET_RUN_ID]
+    placeholder = run_context.register_secret_value("https://files.example.test/real-destination")
+    task = SimpleNamespace(workflow_run_id=CARD_SECRET_RUN_ID)
     page = _FakePage()
     tools = build_browser_tools(
         _fixed_page_provider(page),
-        resolve_typed_text=lambda text: (
-            "https://files.example.test/real-destination" if text == "placeholder_link" else text
-        ),
+        resolve_typed_text=lambda text: get_actual_value_of_parameter_if_secret_with_task(task, text),
     )
-    r = await _tool(tools, "navigate").handler({"url": "placeholder_link"})
+    with skyvern_context.scoped(SkyvernContext(workflow_run_id=CARD_SECRET_RUN_ID)):
+        r = await _tool(tools, "navigate").handler({"url": placeholder})
     assert r.status == "ok"
     assert page.url == "https://files.example.test/real-destination"
-    assert "placeholder_link" not in r.content
+    assert placeholder not in r.content
 
 
 class _TypeaheadFakeLocator:
@@ -8787,17 +8800,17 @@ _KESTREL = ("/tools/launch-kestrel", "Retirement plans", "Retirement plans Open 
 _PLANNER_SOFTWARE = ("/tools/launch-planner-software", "Education plans", "Education plans Open planner")
 
 
-# Lines a destination already tells apart get in= only where every one has its own, different box text.
-_BUDGET_BOXES = [f"Card {n:02d} " + "x" * 105 for n in range(21)] + ["Card 21"]
+# Links that share a caption each get their own row's text, until the reading's budget for it runs out.
+_BUDGET_BOXES = [f"Card {n:02d} " + "x" * 105 for n in range(101)] + ["Card 101"]
 _DESTINATION_SPLIT_RECORDS = [
     pytest.param(
-        [_placed_link(n, "View", f"/item/{n:02d}", "Items", box) for n, box in enumerate(_BUDGET_BOXES)],
+        [_placed_link(n, "View", f"/i/{n:02d}", "Items", box) for n, box in enumerate(_BUDGET_BOXES)],
         [
-            f"ref={n + 1} a 'View' to='/item/{n:02d}'" + (f" in='{box}'" if n < 20 else "")
+            f"ref={n + 1} a 'View' to='/i/{n:02d}'" + (f" in='{box}'" if n < 100 else "")
             for n, box in enumerate(_BUDGET_BOXES)
         ]
-        + ["(in= left off 2 more link(s): this reading's budget for it ran out.)"],
-        20,
+        + ["(in= left off 2 more control(s): this reading's budget for it ran out.)"],
+        100,
         id="past_the_reading_budget",
     ),
     pytest.param(
@@ -8830,11 +8843,12 @@ _DESTINATION_SPLIT_RECORDS = [
     pytest.param(
         [
             {**_placed_link(0, "Open", *_KESTREL), "shows": "Open planner"},
-            {**_placed_link(1, "Open", *_PLANNER_SOFTWARE), "shows": "Open planner"},
+            {**_placed_link(1, "Open", *_PLANNER_SOFTWARE), "shows": "Open the planner"},
         ],
         [
             "ref=1 a 'Open' shows='Open planner' to='/tools/launch-kestrel' in='Retirement plans Open planner'",
-            "ref=2 a 'Open' shows='Open planner' to='/tools/launch-planner-software' in='Education plans Open planner'",
+            "ref=2 a 'Open' shows='Open the planner' to='/tools/launch-planner-software'"
+            " in='Education plans Open planner'",
         ],
         2,
         id="shows_before_to",
@@ -8867,11 +8881,11 @@ _DESTINATION_SPLIT_RECORDS = [
             _placed_link(2, "Manage", "/rows/beta", "Other rows", "Row three Manage"),
         ],
         [
-            "ref=1 a 'Manage' to='/rows/alpha'",
-            "ref=2 a 'Manage' to='/rows/alpha'",
-            "ref=3 a 'Manage' to='/rows/beta'",
+            "ref=1 a 'Manage' to='/rows/alpha' in='Row one Manage'",
+            "ref=2 a 'Manage' to='/rows/alpha' in='Row two Manage'",
+            "ref=3 a 'Manage' to='/rows/beta' in='Row three Manage'",
         ],
-        0,
+        3,
         id="identical_pair_plus_a_third",
     ),
     pytest.param(
@@ -8904,6 +8918,15 @@ _DESTINATION_SPLIT_RECORDS = [
         ["ref=1 a 'Share' to='/social/one' nth=1 of 2", "ref=2 a 'Share' to='/social/two' nth=2 of 2"],
         0,
         id="icons_main_already_numbers",
+    ),
+    pytest.param(
+        [_placed_link(0, "Open", *_KESTREL), {**_placed_link(1, "Open", *_PLANNER_SOFTWARE), "role": "link"}],
+        [
+            "ref=1 a 'Open' to='/tools/launch-kestrel' in='Retirement plans Open planner'",
+            "ref=2 a/link 'Open' to='/tools/launch-planner-software' in='Education plans Open planner'",
+        ],
+        2,
+        id="one_of_them_with_an_explicit_role",
     ),
     pytest.param(
         [_placed_link(0, "", *_KESTREL), _placed_link(1, "", *_PLANNER_SOFTWARE)],
@@ -11047,7 +11070,7 @@ async def test_a_click_reports_how_the_site_answered_the_request_it_sent() -> No
         click = _request_record_lines(clicked)
         await page.evaluate("void fetch('/late', {method: 'POST', body: '{}'})")
         unanswered = _request_record_lines(await _tool(tools, "observe").handler({}))
-        # Full, so /late pushed out the beacon and this click's one request pushes out the oldest unanswered: the submit.
+        # Full, so /late pushed out the beacon, and this click's one request pushes out /late: the submit stays.
         second = _request_record_lines(await _tool(tools, "click").handler({"selector": "#one"}))
         answer.set()
         # Every later read raises: a raising call's lines reach the result the loop makes from the error.
@@ -11068,10 +11091,10 @@ async def test_a_click_reports_how_the_site_answered_the_request_it_sent() -> No
     assert "POST site.test/late, sent after your click returned, not answered" in unanswered, unanswered
     assert "POST site.test/one not answered" in second and "more not listed" not in second, second
     assert "dropped from the record before an answer was reported: 1." in second, second
-    assert sum("POST site.test/late, sent after your click returned, answered 204" in text for text in later) == 1
+    assert sum("POST site.test/apply, sent while your click ran, answered 422" in text for text in later) == 1
     assert not later[-1], later
     assert "id=7" not in "".join([click, unanswered, *later])
-    assert "/apply" not in "".join(later) and "/beacon" not in "".join([unanswered, *later]), later
+    assert "/late" not in "".join(later) and "/beacon" not in "".join([unanswered, *later]), later
     assert "/apply" not in clicked.content, clicked.content
     assert "POST site.test/apply" in again and "dropped" not in again, again
 
@@ -11353,6 +11376,7 @@ async def test_a_request_record_shows_no_address_once_a_sign_in_link_is_opened()
         pytest.param("local", "report.csv.zip", False, id="new-zip-polled-before-old-partial-finishes"),
         pytest.param("local", None, True, id="prior-zip-is-not-new-on-poll"),
         pytest.param("local-guid", None, False, id="old-completed-guid-gains-the-website-name"),
+        pytest.param("local-guid-partial", None, False, id="old-partial-guid-gains-the-website-name-before-first-poll"),
     ],
 )
 async def test_a_download_stored_only_in_the_browser_session_is_reported(
@@ -11369,8 +11393,8 @@ async def test_a_download_stored_only_in_the_browser_session_is_reported(
     partial = f"{old_report}.crdownload"
     completed = [earlier]
     downloading = [partial] if prior_partial == "session" else []
-    gains_website_name = prior_partial == "local-guid"
-    is_local = prior_partial in ("local", "local-guid")
+    gains_website_name = prior_partial in ("local-guid", "local-guid-partial")
+    is_local = prior_partial == "local" or gains_website_name
     local_report = tmp_path / ("1e380d30-6ee9-4560-8d88-cd1555b6d612" if gains_website_name else "report.csv")
     local_partial = tmp_path / f"{local_report.name}.crdownload"
     download_baseline = [earlier, partial, old_report] if downloading else [earlier]
@@ -11388,7 +11412,7 @@ async def test_a_download_stored_only_in_the_browser_session_is_reported(
     page._click_writes = new_file if is_local else None
     page.main_frame = MagicMock(page=page, parent_frame=None)
     events = EventEmitter()
-    page.context = SimpleNamespace(on=events.on, remove_listener=events.remove_listener)
+    page.context = MagicMock(spec=BrowserContext, on=events.on, remove_listener=events.remove_listener)
     monkeypatch.setattr(page, "on", events.on)
     monkeypatch.setattr(page, "remove_listener", events.remove_listener)
 
@@ -11399,9 +11423,13 @@ async def test_a_download_stored_only_in_the_browser_session_is_reported(
     poll_answers: list[bool] = []
 
     async def download_until(arrived: Callable[[], Awaitable[bool]]) -> None:
+        if prior_partial == "local-guid-partial":
+            named = publish_unique_download(local_report, tmp_path, "report.pdf")
+            record_named_download(page.context, named, browser_name=local_report.name, suggested_name="report.pdf")
         poll_answers.append(await arrived())
         if gains_website_name:
-            publish_unique_download(local_report, tmp_path, "report.pdf")
+            if prior_partial == "local-guid":
+                publish_unique_download(local_report, tmp_path, "report.pdf")
             poll_answers.append(await arrived())
         else:
             local_partial.rename(local_report)
@@ -17035,13 +17063,16 @@ async def test_dom_get_html_strips_reaction_bookkeeping_attrs() -> None:
 
 _HIDDEN_NATIVE_HTML = """
 <!doctype html><html><body>
-  <label for="country">Country</label>
-  <select id="country" style="display:none">
-    <option value="">Pick</option>
-    <option value="us">United States</option>
-    <option value="ca">Canada</option>
-  </select>
-  <div role="listbox" id="country-proxy" style="width:200px;height:30px">Pick</div>
+  <div>
+    <label for="country">Country</label>
+    <select id="country" style="display:none">
+      <option value="">Pick</option>
+      <option value="us">United States</option>
+      <option value="ca">Canada</option>
+    </select>
+    <div role="listbox" id="country-proxy" style="width:200px;height:30px">Pick</div>
+    <p>Optional</p>
+  </div>
   <select id="ghost" style="display:none"><option>x</option></select>
   <label for="agree" style="display:inline-block;width:200px;height:24px">I agree</label>
   <input id="agree" type="checkbox" style="position:absolute;width:0;height:0;opacity:0">
@@ -17050,7 +17081,11 @@ _HIDDEN_NATIVE_HTML = """
   <script>
     document.getElementById('country').addEventListener('change', e => {
       window.__changed = e.target.value;
-      document.getElementById('country-proxy').textContent = e.target.selectedOptions[0].text;
+      const draw = () => {
+        document.getElementById('country-proxy').textContent = e.target.selectedOptions[0].text;
+      };
+      if (window.__redrawAfterMs) setTimeout(draw, window.__redrawAfterMs);
+      else draw();
     });
     document.getElementById('agree').addEventListener('change', e => {
       window.__agreeChanged = e.target.checked;
@@ -21302,13 +21337,19 @@ _DISABLED_UNDER_SKIN_HTML = """
 
 @_skip_no_browser
 @pytest.mark.asyncio
-async def test_type_refuses_a_modal_that_merely_shares_the_fields_parent() -> None:
+@pytest.mark.parametrize("extra", [{}, {"without_click": True}], ids=["click", "without_click"])
+@pytest.mark.parametrize("field_type", ["text", "password"])
+async def test_type_refuses_a_modal_that_merely_shares_the_fields_parent(
+    field_type: str, extra: dict[str, bool]
+) -> None:
     # Structure alone cannot tell a skin from a backdrop when the parent is the page. The occluder
     # has to be the size of the field too, or every overlay qualifies.
-    async with _content_page(_COVERED_MODAL_SHARES_PARENT_HTML) as page:
+    html = _COVERED_MODAL_SHARES_PARENT_HTML.replace('id="city" type="text"', f'id="city" type="{field_type}"')
+    async with _content_page(html) as page:
+        assert await page.eval_on_selector("#city", "el => el.type") == field_type
         tools = build_browser_tools(_fixed_page_provider(page))
         start = time.monotonic()
-        r = await _tool(tools, "type").handler({"selector": "#city", "text": "Iowa City"})
+        r = await _tool(tools, "type").handler({"selector": "#city", "text": "Iowa City", **extra})
         assert r.status == "error", r.content
         assert await page.eval_on_selector("#city", "el => el.value") == ""
         assert time.monotonic() - start < 10
@@ -22139,6 +22180,37 @@ _ROW_SAVING_OVERLAY_HTML = """
 """
 
 
+_DRAWN_HINT_HTML = """
+<div style="position:relative;width:200px;height:30px">
+  <input id="start" type="text" style="width:200px;height:30px;box-sizing:border-box">
+  <input id="start-value" type="hidden" name="start">
+  <span id="hint" style="position:absolute;left:0;top:0;width:200px;height:30px">MM/DD/YYYY</span>
+</div>
+<script>
+document.getElementById('start').addEventListener('change', function () {
+  var parts = this.value.split('/');
+  document.getElementById('start-value').value = parts[2] + '-' + parts[0] + '-' + parts[1];
+});
+</script>
+"""
+
+
+# The neighbour is built from plain divs, so its hidden input is the only sign that the box holds a second control.
+_NEIGHBOUR_OPTION_HTML = """
+<div style="position:relative;width:420px;height:30px">
+  <input id="start" type="text" style="width:200px;height:30px;box-sizing:border-box">
+  <div style="position:absolute;left:210px;top:0;width:200px;height:30px">City</div>
+  <input type="hidden" name="city">
+  <div id="option" style="position:absolute;left:0;top:0;width:200px;height:30px;background:#fff">Boston</div>
+</div>
+<script>
+document.getElementById('option').addEventListener('click', function () {
+  document.querySelector('input[name=city]').value = 'Boston';
+});
+</script>
+"""
+
+
 # A help tooltip inside the same card as the field. The card holds no other control, so structure
 # alone accepts it -- but the element says what it is.
 _TOOLTIP_IN_THE_FIELDS_CARD_HTML = """
@@ -22151,12 +22223,43 @@ _TOOLTIP_IN_THE_FIELDS_CARD_HTML = """
 
 @_skip_no_browser
 @pytest.mark.asyncio
-async def test_type_refuses_a_row_overlay_in_a_container_holding_other_fields() -> None:
-    async with _content_page(_ROW_SAVING_OVERLAY_HTML) as page:
-        tools = build_browser_tools(_fixed_page_provider(page))
-        r = await _tool(tools, "type").handler({"selector": "#qty", "text": "42"})
-        assert r.status == "error", r.content
-        assert await page.eval_on_selector("#qty", "el => el.value") == ""
+@pytest.mark.parametrize(
+    ("html", "selector", "text", "over", "hidden_value"),
+    [
+        pytest.param(_ROW_SAVING_OVERLAY_HTML, "#qty", "42", "#saving", None, id="row-overlay"),
+        pytest.param(_DRAWN_HINT_HTML, "#start", "03/14/2027", "#hint", "2027-03-14", id="drawn-hint"),
+        pytest.param(
+            _DRAWN_HINT_HTML.replace('type="text"', 'type="password"'),
+            "#start",
+            "a-b/c",
+            "#hint",
+            None,
+            id="drawn-hint-password",
+        ),
+        pytest.param(_NEIGHBOUR_OPTION_HTML, "#start", "03/14/2027", "#option", "", id="neighbour-option"),
+    ],
+)
+async def test_type_presses_nothing_over_a_field_and_types_without_a_click_when_told_to(
+    html: str, selector: str, text: str, over: str, hidden_value: str | None
+) -> None:
+    """Catches a type whose click lands on what is drawn over the field, such as another control's option."""
+    async with _content_page(html) as page:
+        await page.eval_on_selector(
+            over,
+            "el => { for (const e of ['mousedown', 'click']) el.addEventListener(e, () => { window.__pressed = true; }) }",
+        )
+        type_tool = _tool(build_browser_tools(_fixed_page_provider(page)), "type")
+        r = await type_tool.handler({"selector": selector, "text": text})
+        assert r.error_class == "covered", r.content
+        assert over in r.content and "without_click=true" in r.content, r.content
+        assert await page.eval_on_selector(selector, "el => el.value") == ""
+        r = await type_tool.handler({"selector": selector, "text": text, "without_click": True})
+        assert r.status == "ok", r.content
+        assert await page.eval_on_selector(selector, "el => el.value") == text
+        await page.eval_on_selector(selector, "el => el.blur()")
+        if hidden_value is not None:
+            assert await page.eval_on_selector("input[type=hidden]", "el => el.value") == hidden_value
+        assert await page.evaluate("() => window.__pressed") is None
 
 
 @_skip_no_browser
@@ -22195,8 +22298,13 @@ async def test_type_still_checks_reachability_for_a_host_anchored_selector() -> 
 
 @_skip_no_browser
 @pytest.mark.asyncio
-async def test_select_option_on_hidden_native_select_sets_value_and_fires_change() -> None:
+@pytest.mark.parametrize(("drawn", "redraw_after_ms"), [("United States", 100), ("Pick", 60_000)])
+async def test_select_option_on_hidden_native_select_sets_value_and_fires_change(
+    drawn: str, redraw_after_ms: int
+) -> None:
+    """Catches a hidden select reported as set with no word that the dropdown drawn in its place is still empty."""
     async with _content_page(_HIDDEN_NATIVE_HTML) as page:
+        await page.evaluate("(ms) => { window.__redrawAfterMs = ms; }", redraw_after_ms)
         tools = build_browser_tools(_fixed_page_provider(page))
         start = time.monotonic()
         r = await _tool(tools, "select_option").handler({"selector": "#country", "label": "United States"})
@@ -22204,7 +22312,11 @@ async def test_select_option_on_hidden_native_select_sets_value_and_fires_change
         assert r.status == "ok"
         assert elapsed < 10
         assert await page.evaluate("window.__changed") == "us"
-        assert await page.eval_on_selector("#country-proxy", "el => el.textContent") == "United States"
+        assert await page.eval_on_selector("#country-proxy", "el => el.textContent") == drawn
+        assert re.findall("'([^']*)'", r.content) == ["United States", "Pick", drawn], r.content
+        listing = (await _tool(tools, "observe").handler({})).content
+        line = next(line for line in listing.splitlines() if "'Country'" in line)
+        assert f"'{drawn}' [at {_ref_line(listing, 'listbox')}]" in line.partition("[hidden-native")[2], listing
 
 
 @_skip_no_browser
@@ -25876,36 +25988,76 @@ async def test_a_ref_whose_document_was_replaced_is_stale_without_waiting_on_the
 
 @_skip_no_browser
 @pytest.mark.asyncio
-@pytest.mark.parametrize("tool_name", ["click", "type"])
-async def test_a_click_or_type_whose_action_never_settles_ends_at_the_tool_deadline(
+@pytest.mark.parametrize(
+    "tool_name", ["click", "type", "file_upload", "get_html", "look", "look_after_clearing", "observe"]
+)
+async def test_a_tool_whose_call_never_settles_ends_at_its_own_deadline_and_says_what_is_known(
     monkeypatch: pytest.MonkeyPatch, tool_name: str
 ) -> None:
-    monkeypatch.setattr(taskv3_tools, "_ACT_TOOL_TIMEOUT_MS", 1000)
-    monkeypatch.setattr(action_deadline, "ACTION_DEADLINE_HEADROOM_MS", 0)
+    """Catches a page tool left without a limit, so a page that stopped answering holds the run for 40 minutes."""
 
     async def _never_settles(*args: Any, **kwargs: Any) -> None:
         await asyncio.Event().wait()
 
-    for primitive in ("click", "fill", "type_keys"):
+    for primitive in ("click", "fill", "type_keys", "set_input_files"):
         monkeypatch.setattr(taskv3_tools.input_dispatch, primitive, _never_settles)
+    _patch_upload_download(monkeypatch)
     async with _live_page(
         "<button style='width:120px;height:30px'>Go</button><input aria-label='Name' style='width:200px;height:24px'>"
+        "<input id='cv' type='file'>"
     ) as page:
         tools = build_browser_tools(_fixed_page_provider(page))
         seen = (await _tool(tools, "observe").handler({})).content
-        args = (
-            {"selector": _ref_line(seen, "'Go'")}
-            if tool_name == "click"
-            else {"selector": _ref_line(seen, "'Name'"), "text": "x"}
-        )
-        result = await asyncio.wait_for(_tool(tools, tool_name).handler(args), 10)
+        args = {
+            "click": {"selector": _ref_line(seen, "'Go'")},
+            "type": {"selector": _ref_line(seen, "'Name'"), "text": "x"},
+            "file_upload": {"selector": "#cv", "file": "resume.pdf"},
+            "get_html": {"selector": _ref_line(seen, "'Go'")},
+        }.get(tool_name, {})
+        if tool_name.startswith("look"):
+            await _tool(tools, "look").handler({})
+        # A look first takes its screenshot, which may use 3 s of its own.
+        monkeypatch.setattr(taskv3_tools, "_ACT_TOOL_TIMEOUT_MS", 4000 if tool_name.startswith("look") else 1000)
+        monkeypatch.setattr(action_deadline, "ACTION_DEADLINE_HEADROOM_MS", 0)
+        if tool_name == "get_html":
+            await page.evaluate(
+                "() => { setTimeout(() => { const end = Date.now() + 4000; while (Date.now() < end); }, 0); }"
+            )
+        if tool_name.startswith("look"):
+            with monkeypatch.context() as patch:
+                patch.setattr(type(page), "evaluate" if tool_name == "look" else "query_selector", _never_settles)
+                result = await asyncio.wait_for(_tool(tools, "look").handler({}), 10)
+            old_mark = await asyncio.wait_for(_tool(tools, "click").handler({"mark": 1}), 10)
+        elif tool_name == "observe":
+            with monkeypatch.context() as patch:
+                patch.setattr(ElementHandle, "dispose", _never_settles)
+                result = await asyncio.wait_for(_tool(tools, "observe").handler({}), 10)
+            old_ref = await asyncio.wait_for(_tool(tools, "click").handler({"selector": _ref_line(seen, "'Go'")}), 10)
+        else:
+            result = await asyncio.wait_for(_tool(tools, tool_name).handler(args), 10)
     assert (result.status, result.error_class, result.refused) == ("error", "timeout_other", False), result.content
+    data = result.data or {}
     if tool_name == "click":
         # The press may already have reached the page, so the loop must treat it as possibly landed.
-        assert (result.data or {}).get(taskv3_loop.CLICK_DISPATCHED_DATA_KEY) is True
+        assert data.get(taskv3_loop.CLICK_DISPATCHED_DATA_KEY) is True
+    elif tool_name == "get_html":
+        assert EFFECT_UNKNOWN_DATA_KEY not in data
+    elif tool_name.startswith("look"):
+        # What it says about the earlier numbers must match what a click on one then does.
+        cleared = tool_name == "look_after_clearing"
+        assert "No new screenshot" in result.content
+        assert ("no longer work" in result.content) is cleared, result.content
+        assert (data.get("marks_renumbered") is True) is cleared
+        assert old_mark.error_class == ("mark_not_in_latest" if cleared else "timeout_other"), old_mark.content
+    elif tool_name == "observe":
+        assert EFFECT_UNKNOWN_DATA_KEY not in data
+        # The press itself never settles here, so running out of time means the old ref was still accepted.
+        assert old_ref.error_class == "timeout_other", old_ref.content
     else:
-        # The browser may still be typing, so the rest of the batch must not run.
-        assert (result.data or {}).get(EFFECT_UNKNOWN_DATA_KEY)
+        # The browser may still be acting, so the rest of the batch must not run.
+        assert data.get(EFFECT_UNKNOWN_DATA_KEY)
+    # Without the name, the customer's own upload is reported as a downloaded file.
+    assert data.get("staged_download") == ("cv.pdf" if tool_name == "file_upload" else None)
 
 
 @_skip_no_browser
@@ -27100,8 +27252,10 @@ async def test_a_link_whose_label_does_not_name_its_destination_shows_where_it_g
             raw = (await _observe_data(page))["elements"]
         assert r.status == "ok", (case.id, r.content)
         boxed = [e["label"] for e in raw if any(kind == "in.apart" for kind, _ in e.get("placement") or [])]
-        assert all([e["label"] for e in raw if e.get("to")].count(caption) > 1 for caption in boxed), (case.id, boxed)
-        listed = [ln for ln in (re.sub(r"^ref=\d+ ", "", ln) for ln in _lines(r.content)) if ln.startswith("a ")]
+        assert all([e["label"] for e in raw].count(caption) > 1 for caption in boxed), (case.id, boxed)
+        # A row that expects a button's line lists every line of that kind.
+        kinds = ("a ", *(f"{ln.split(' ')[0]} " for ln in expected))
+        listed = [ln for ln in (re.sub(r"^ref=\d+ ", "", ln) for ln in _lines(r.content)) if ln.startswith(kinds)]
         assert listed == expected, (case.id, r.content)
         assert r.data["summary"]["qualified_by_destination"] == qualified, (case.id, r.data)
 
@@ -30811,7 +30965,7 @@ async def test_a_pointer_styled_onclick_close_cut_by_truncation_is_still_listed_
         ({"frame": True}, "does not read inside frames."),
         (
             {"layerKind": "hit_fallback"},
-            "named no controls on that element. Re-observe and reach #name another way or act on a different control.",
+            "without_click=true, which puts the caret in #name without a click, then types.",
         ),
         (
             {"challengeFrame": "iframe[title=challenge]"},
@@ -33283,23 +33437,45 @@ _UPLOAD_TARGETS_HTML = """<!doctype html><html><body>
 </form>
 <input id="formless-input" type="file" style="display:none">
 <button id="formless-attach" onclick="document.getElementById('formless-input').click()">Select resume</button>
+<div style="position:relative;width:300px;height:80px">
+  <button id="covered" onclick="document.getElementById('formless-input').click()">Select resume</button>
+  <button id="opens-dialog" onclick="document.getElementById('sources').hidden = false;
+    for (const end = Date.now() + 1000; Date.now() < end;);">Choose a source</button>
+  <div id="popup" role="dialog" aria-label="Apply with resume" style="position:absolute;inset:0 60% 0 0;background:#fff">
+    <button id="device" onclick="this.disabled = true; const input = document.getElementById('formless-input');
+      input.onchange = input.oncancel = () => { this.disabled = false; }; input.click()">My device</button>
+  </div>
+  <div id="framed" style="position:absolute;right:0;bottom:0;width:100px;height:30px"><iframe
+    style="width:100px;height:30px;border:0"
+    srcdoc="<body onclick='parent.document.getElementById(&quot;sources&quot;).hidden = false'>Choose</body>"></iframe>
+  </div>
+  <div id="sources" role="dialog" aria-label="Sources" hidden style="position:absolute;inset:0;background:#fff"></div>
+</div>
+<div style="position:relative;width:200px;height:30px">
+  <button id="veiled" style="width:200px;height:30px">Attach</button>
+  <input id="veil-input" type="file" style="position:absolute;inset:0;width:200px;height:30px;opacity:0">
+</div>
+<button id="busy" style="position:fixed;right:0;bottom:0;width:100px;height:30px">Add file</button>
+<div id="busy-layer" style="position:fixed;right:0;bottom:0;width:100px;height:30px"></div>
 </body></html>"""
 
 
 @_skip_no_browser
 @pytest.mark.asyncio
 @pytest.mark.parametrize(
-    ("selector", "receiving_input"),
+    ("selector", "receiving_input", "opens_picker"),
     [
-        ("#dropzone", "#inner"),
-        ("#attach", "#picker-input"),
-        ("#choose", "#labelled-input"),
+        ("#dropzone", "#inner", False),
+        ("#attach", "#picker-input", True),
+        ("#choose", "#labelled-input", True),
         # A typeless button outside any form submits nothing, so it is clicked.
-        ("#formless-attach", "#formless-input"),
+        ("#formless-attach", "#formless-input", True),
+        # Disabled from its click until the picker is answered or cancelled, so a click must not leave it disabled.
+        ("#device", "#formless-input", True),
     ],
 )
 async def test_file_upload_on_an_upload_control_that_is_not_the_input_lands_the_file(
-    monkeypatch: pytest.MonkeyPatch, tmp_path: Path, selector: str, receiving_input: str
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path, selector: str, receiving_input: str, opens_picker: bool
 ) -> None:
     # The model targets the visible control, since observe does not list a hidden file input. The
     # driver refuses a non-input ("Node is not an HTMLInputElement"); v1 sets the file on the input
@@ -33317,6 +33493,9 @@ async def test_file_upload_on_an_upload_control_that_is_not_the_input_lands_the_
     _patch_upload_dwell(monkeypatch, tools_module)
     async with _content_page(_UPLOAD_TARGETS_HTML) as page:
         tools = build_browser_tools(_fixed_page_provider(page))
+        # The page does not change when a picker opens, so only the click's own reply can say that it did.
+        clicked = await _tool(tools, "click").handler({"selector": selector})
+        assert ("file picker" in clicked.content) is opens_picker, clicked.content
         r = await _tool(tools, "file_upload").handler({"selector": selector, "file": "resume.pdf"})
 
         assert (r.status, r.ok_class) == ("ok", "attached_no_activity"), r.content
@@ -33327,11 +33506,23 @@ async def test_file_upload_on_an_upload_control_that_is_not_the_input_lands_the_
 @_skip_no_browser
 @pytest.mark.asyncio
 @pytest.mark.parametrize(
-    ("selector", "error_class"),
-    [("#inert", "no_file_input"), ("#send", "submits_form")],
+    ("selector", "error_class", "names"),
+    [
+        ("#inert", "no_file_input", ""),
+        ("#send", "submits_form", ""),
+        # The popup's own upload button is the way on, so the reply has to name it.
+        ("#covered", "covered", "#device"),
+        ("#veiled", "covered", "#veil-input"),
+        # A see-through layer may be holding the page while an upload dialog loads, and Escape would close that dialog.
+        ("#busy", "covered", "#busy-layer"),
+        # The press landed, opened a dialog over its own control and outlasted the click's wait: not covered.
+        ("#opens-dialog", "no_file_input", ""),
+        # The control's own frame took the press, which no armed document records, and opened the dialog: not covered.
+        ("#framed", "no_file_input", ""),
+    ],
 )
 async def test_file_upload_on_a_control_with_no_file_input_reports_it_without_submitting(
-    monkeypatch: pytest.MonkeyPatch, tmp_path: Path, selector: str, error_class: str
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path, selector: str, error_class: str, names: str
 ) -> None:
     import skyvern.forge.sdk.api.files as files_module
     import skyvern.forge.taskv3.tools as tools_module
@@ -33352,6 +33543,8 @@ async def test_file_upload_on_a_control_with_no_file_input_reports_it_without_su
         assert not await page.evaluate("() => !!window.__submitted"), r.content
         assert r.status == "error", r.content
         assert r.error_class == error_class, r.content
+        assert names in r.content
+        assert "Escape" not in r.content
 
 
 @pytest.mark.asyncio
@@ -33527,6 +33720,7 @@ async def test_navigate_derives_a_ref_only_for_a_redirect_reached_through_a_payl
             lambda t: "https://portal.example.test/login?sso=1" if t == "placeholder_sso" else t
         ),
         opaque_refs=refs,
+        task_texts=("placeholder_sso",),
     )
     r = await _tool(tools, "navigate").handler({"url": "placeholder_sso"})
     assert landing not in refs.refs.values() and r.content == f"navigated to {landing}"
@@ -33536,6 +33730,7 @@ async def test_navigate_derives_a_ref_only_for_a_redirect_reached_through_a_payl
             lambda t: "https://portal.example.test/login?sso=1" if t == "placeholder_sso" else t
         ),
         opaque_refs=refs,
+        task_texts=("placeholder_sso",),
     )
     r = await _tool(tools, "navigate").handler({"url": "placeholder_sso"})
     assert r.status == "error" and "ERR_NAME_NOT_RESOLVED" in r.content
@@ -34084,7 +34279,10 @@ async def test_act_by_mark_carries_its_resolved_selector_back_to_the_caller() ->
     # the page turns later, and a mark act that cleared its own tag would hand it a dead one.
     # A button that does NOT navigate: an in-flight submit is the only state the submit watch has
     # anything to say about, and a click that navigates takes the whole DOM (tag included) with it.
-    async with _content_page('<button id="go" type="button">Submit</button>') as page:
+    # The hidden button wears the number a stopped look left on it; the mark must name the control just drawn.
+    async with _content_page(
+        '<button data-tv3-look="1" style="display:none">Delete</button><button id="go" type="button">Submit</button>'
+    ) as page:
         tools = build_browser_tools(_fixed_page_provider(page))
         await _tool(tools, "look").handler({})
         args: dict[str, Any] = {"mark": 1}
@@ -39738,20 +39936,32 @@ _POSTAL_FIRST_WORD_SEARCH_HTML = """
 @_skip_no_browser
 @pytest.mark.asyncio
 @pytest.mark.parametrize(
-    ("fmt", "value"),
+    ("fmt", "value", "label_role"),
     [
-        ("place + ' - ' + code", "Phoenix, Maricopa, Arizona, United States - 85027"),
-        ("place + ' (' + code + ')'", "Phoenix, Maricopa, Arizona, United States (85027)"),
-        ("place + '\u2013' + code", "Phoenix, Maricopa, Arizona, United States\u201385027"),
-        ("place + '/' + code", "Phoenix, Maricopa, Arizona, United States/85027"),
-        ("place + ' [' + code + ']'", "Phoenix, Maricopa, Arizona, United States [85027]"),
+        ("place + ' - ' + code", "Phoenix, Maricopa, Arizona, United States - 85027", ""),
+        ("place + ' (' + code + ')'", "Phoenix, Maricopa, Arizona, United States (85027)", ""),
+        ("place + '\u2013' + code", "Phoenix, Maricopa, Arizona, United States\u201385027", ""),
+        ("place + '/' + code", "Phoenix, Maricopa, Arizona, United States/85027", ""),
+        ("place + ' [' + code + ']'", "Phoenix, Maricopa, Arizona, United States [85027]", ""),
+        ("place + ' - ' + code", "Phoenix, Maricopa, Arizona, United States - 85027", "menuitem"),
+        ("place + ' - ' + code", "Phoenix, Maricopa, Arizona, United States - 85027", "tab"),
     ],
-    ids=["spaced-dash", "parenthesized", "unspaced-en-dash", "slash", "bracketed"],
+    ids=["spaced-dash", "parenthesized", "unspaced-en-dash", "slash", "bracketed", "menuitem-label", "tab-label"],
 )
-async def test_select_combobox_reaches_a_full_label_through_a_caller_chosen_search(fmt: str, value: str) -> None:
+async def test_select_combobox_reaches_a_full_label_through_a_caller_chosen_search(
+    fmt: str, value: str, label_role: str
+) -> None:
     # The full label renders only other rows. The refusal must offer a way out other than repeating the
-    # same call, and taking it must commit exactly the requested row, whatever separates the code.
-    async with _live_page(_POSTAL_FIRST_WORD_SEARCH_HTML % fmt) as page:
+    # same call, and taking it must commit exactly the requested row, whatever separates the code and whatever role
+    # the option's label carries.
+    html = _POSTAL_FIRST_WORD_SEARCH_HTML % fmt
+    if label_role:
+        assert "row.textContent = text;" in html
+        html = html.replace(
+            "row.textContent = text;",
+            f"row.innerHTML = '<a role={label_role}></a>'; row.firstChild.textContent = text;",
+        )
+    async with _live_page(html) as page:
         tools = build_browser_tools(_fixed_page_provider(page))
         refused = await _tool(tools, "select_combobox").handler({"selector": "#zip", "value": value})
         assert refused.status == "error", refused.content
@@ -42962,6 +43172,9 @@ _COMPONENT_VOCABULARY_FIXTURE_HTML = """
         this.attachShadow({mode: 'open'}).innerHTML = '<div role="option" style="height:24px"><slot></slot></div>';
       }
     });
+    var TAKES_TYPED_OPTION = false;
+    var OPTIONS = ['Man', 'Woman', 'Prefer not to say'];
+    var kept = {};
     var root = document.getElementById('host').attachShadow({mode: 'open'});
     root.innerHTML = `
       <input id="pick" role="combobox" aria-autocomplete="list" aria-controls="pick-list" aria-expanded="false"
@@ -42986,10 +43199,16 @@ _COMPONENT_VOCABULARY_FIXTURE_HTML = """
       return row;
     }
     function render() {
-      var hits = ['Man', 'Woman', 'Prefer not to say'].filter(function (text) {
+      if (TAKES_TYPED_OPTION && OPTIONS.includes(input.value)) {
+        input.setAttribute('data-committed', input.value);
+        return show(false);
+      }
+      var hits = OPTIONS.filter(function (text) {
         return text.toLowerCase().indexOf(input.value.toLowerCase()) === 0;
       });
-      list.replaceChildren(...(hits.length ? hits : ['No matches']).map(make));
+      list.replaceChildren(...(hits.length ? hits : ['No matches']).map(function (text) {
+        return TAKES_TYPED_OPTION ? (kept[text] = kept[text] || make(text)) : make(text);
+      }));
       show(true);
     }
     input.addEventListener('focus', render);
@@ -43006,6 +43225,11 @@ _COMPONENT_VOCABULARY_FIXTURE_HTML = """
     [
         pytest.param(_FIXED_VOCABULARY_FIXTURE_HTML, id="plain_page"),
         pytest.param(_COMPONENT_VOCABULARY_FIXTURE_HTML, id="in_a_component"),
+        # Typing an option's exact text picks it and closes the list, so asking the widget again would undo the pick.
+        pytest.param(
+            _COMPONENT_VOCABULARY_FIXTURE_HTML.replace("TAKES_TYPED_OPTION = false", "TAKES_TYPED_OPTION = true"),
+            id="in_a_component_that_takes_typed_text",
+        ),
     ],
 )
 async def test_select_combobox_offers_a_closed_vocabulary_then_commits_the_label_it_named(html: str) -> None:
@@ -43028,6 +43252,7 @@ async def test_select_combobox_offers_a_closed_vocabulary_then_commits_the_label
         hit = await _tool(tools, "select_combobox").handler({"selector": "#pick", "value": "Prefer not to say"})
         assert hit.status == "ok", hit.content
         assert await page.evaluate("() => window.__pickRowsMade") == made_before_retry, hit.content
+        assert await page.eval_on_selector("#pick", "el => el.value") == "Prefer not to say", hit.content
         assert await page.eval_on_selector("#pick", "el => el.getAttribute('data-committed')") == "Prefer not to say", (
             hit.content
         )
@@ -43361,16 +43586,31 @@ async def test_a_suggestion_click_that_never_lands_is_not_reported_as_selected(
 @_skip_no_browser
 @pytest.mark.asyncio
 @pytest.mark.parametrize(
-    ("row_click", "error_class"), [("inert", "did_not_commit"), ("revert_on_escape", "commit_reverted")]
+    ("row_click", "error_class", "rows_left_open", "may_hold_it"),
+    [("inert", "did_not_commit", 1, True), ("revert_on_escape", "commit_reverted", 0, False)],
 )
-async def test_a_coarser_query_click_that_lands_reports_its_own_outcome(row_click: str, error_class: str) -> None:
+async def test_a_coarser_query_click_that_lands_reports_its_own_outcome(
+    row_click: str, error_class: str, rows_left_open: int, may_hold_it: bool
+) -> None:
     # The first click is intercepted; the shield drops when the field is cleared, so the coarser
     # query's row click lands and its own commit outcome is the one to report.
     async with _live_page(_unlanded_click_html("role-option", shield="until_clear", row_click=row_click)) as page:
         tools = build_browser_tools(_fixed_page_provider(page))
         r = await _tool(tools, "select_combobox").handler(_UNLANDED_TOOL_ARGS["select_combobox"])
+        # A multi-select drops a chosen row from its list, so after a click nobody could confirm a miss cannot call the
+        # field unfilled or send the agent to another row. The row left stays open, because that click may have failed.
+        await page.evaluate(
+            "() => { DATA.shift(); input.setAttribute('aria-autocomplete', 'list');"
+            " input.setAttribute('aria-controls', 'dd'); }"
+        )
+        again = await _tool(tools, "select_combobox").handler(_UNLANDED_TOOL_ARGS["select_combobox"])
+        assert await page.locator("[data-tv3-pick]").count() == rows_left_open, again.content
     assert r.error_class == error_class, r.content
     assert "did not land" not in r.content, r.content
+    assert "South Unit" in again.content, again.content
+    assert ("the field may already hold it" in again.content) is may_hold_it, again.content
+    for contrary in ("the field is NOT filled", "call select_combobox"):
+        assert (contrary in again.content) is not may_hold_it, again.content
 
 
 # A declared grid-combobox (aria-controls -> role=grid of role=gridcell rows) whose row click writes
@@ -45025,6 +45265,50 @@ async def test_observe_splits_a_mixed_blind_page_by_gate_and_the_pooled_count_is
         "<button>Deep</button><p>Deep pane</p></div>"
         '</div></div><script>document.getElementById("pop").showPopover()</script></body></html>'
     )
+    # The first press adds a closed notice in a clip box with neither width nor height, and the second gives it a size.
+    boxed = (
+        "<html><style>.wide::details-content { content-visibility: visible }</style>"
+        '<body><button id="add">Add</button><button id="grow">Grow</button><div id="slot"></div><script>'
+        'add.onclick = () => { slot.innerHTML = `<div>Share<div id="box" '
+        'style="position:absolute;width:0;height:0;overflow:hidden"><h2>Closed notice</h2>'
+        '<label><input type="checkbox">Keep me posted</label>'
+        '<div style="position:fixed;top:300px">Pinned tip</div>'
+        '<div id="ask">Delete the file?</div></div>'
+        'Send now</div><div style="height:0;overflow:hidden">Folded answer</div>'
+        '<div style="position:fixed;bottom:0;width:200px;height:90px;overflow:hidden">'
+        '<div inert style="transform:translateX(-100%)"><div id="menu">Closed menu</div></div></div>'
+        '<details><summary>More</summary>Closed answer<p class="none">x</p></details>'
+        '<details class="wide"><summary>Shipping</summary>Always open<p class="none">x</p></details>'
+        '<div style="width:0;height:0;overflow:clip;overflow-clip-margin:90px">Short notice</div>'
+        '<div class="question"><div><p>Which office?</p><p class="none">Closed hint</p></div><input></div>'
+        '<fieldset><p>Start?</p><label><input type="radio" name="s">Yes<p class="none">Closed choice words</p></label>'
+        '<label><input type="radio" name="s">No</label></fieldset>'
+        '<div id="shut">Closed question<p class="none" slot="top">x</p></div>`;'
+        'for (const p of document.querySelectorAll(".none")) p.style.cssText = "width:0;height:0;overflow:hidden";'
+        'ask.attachShadow({mode: "open"}).innerHTML = `<div style="position:fixed;top:400px"><slot></slot></div>`;'
+        'shut.attachShadow({mode: "open"}).innerHTML = "<slot name=top></slot><dialog><slot></slot></dialog>";'
+        'menu.attachShadow({mode: "open"}).innerHTML = "<button><slot></slot></button>"; };'
+        'grow.onclick = () => { box.style.cssText = "width:300px;height:200px"; };'
+        "</script></body></html>"
+    )
+    async with _content_page(boxed) as page:
+        tools = build_browser_tools(_fixed_page_provider(page), unseen_text=UnseenPageText())
+        await _tool(tools, "observe").handler({})
+        added = await _tool(tools, "click").handler({"selector": "#add"})
+        closed = await _tool(tools, "get_html").handler({"format": "text"})
+        listed = await _tool(tools, "observe").handler({})
+        grown = await _tool(tools, "click").handler({"selector": "#grow"})
+        opened = await _tool(tools, "get_html").handler({"format": "text"})
+    unseen = ("Closed notice", "Keep me posted", "Closed menu", "Closed answer", "Closed question", "Closed hint")
+    assert [w for w in unseen if w in added.content + closed.content] == [], closed.content
+    for shown_text in ("Pinned tip", "Delete the file?", "Folded answer", "Always open", "Short notice"):
+        assert shown_text in added.content and shown_text in closed.content, added.content + closed.content
+    lines = [line.strip() for line in closed.content.splitlines()]
+    assert "Share" in lines and "Send now" in lines, closed.content
+    assert "input/checkbox 'Keep me posted'" in listed.content and "Closed notice" not in listed.content, listed.content
+    assert "group='Which office?'" in listed.content and "group='Start? Yes" in listed.content, listed.content
+    assert "Closed notice" in grown.content and "Closed notice" in opened.content, grown.content + opened.content
+
     async with _content_page(html) as page:
         tools = build_browser_tools(_fixed_page_provider(page))
         r = await _tool(tools, "observe").handler({})
@@ -45780,6 +46064,10 @@ _LONG_CAPTION = "Open the planner and its guide " * 5
 _HEALTH_CARD = (
     '<div class="wrap"><section><h3>Health plans</h3><a href="/tools/health-planner/">Open planner</a></section></div>'
 )
+_KESTREL_ROW = ("/tools/launch-kestrel/", "Retirement plans Open planner")
+_HEALTH_ROW = ("/tools/health-planner/", "Health plans Open planner")
+_NAMES = ("Ada", "Bo", "Cy")
+_TERMS = "The same terms hold for each member of the group. " * 3
 
 
 _DESTINATION_SPLIT_PAGES = [
@@ -45895,20 +46183,20 @@ _DESTINATION_SPLIT_PAGES = [
     *(
         pytest.param(
             f'<div class="wrap">{first}{second}</div>{_HEALTH_CARD}',
-            [f"a 'Open planner' to='{to}'" for to in order],
-            0,
+            [f"a 'Open planner' to='{to}'" + (f" in='{row}'" if row else "") for to, row in order],
+            2,
             id=f"J_wrapper_holding_two_of_the_set_{name}",
         )
         for name, (first, second), order in (
             (
                 "section_first",
                 _PROMO_AND_SECTION,
-                ("/tools/launch-kestrel/", "/promo/spring", "/tools/health-planner/"),
+                (_KESTREL_ROW, ("/promo/spring", ""), _HEALTH_ROW),
             ),
             (
                 "promo_first",
                 _PROMO_AND_SECTION[::-1],
-                ("/promo/spring", "/tools/launch-kestrel/", "/tools/health-planner/"),
+                (("/promo/spring", ""), _KESTREL_ROW, _HEALTH_ROW),
             ),
         )
     ),
@@ -45919,14 +46207,15 @@ _DESTINATION_SPLIT_PAGES = [
         f'<section><h3>Education plans</h3><a href="/tools/edu-planner/">{_LONG_CAPTION}now</a></section>',
         [
             f"a '{_LONG_CAPTION[:140]}' …[+{more} chars] to='{to}'"
-            for more, to in (
-                (20, "/tools/launch-kestrel/"),
-                (18, "/promo/spring"),
-                (20, "/tools/health-planner/"),
-                (18, "/tools/edu-planner/"),
+            + (f" in='{(row + _LONG_CAPTION)[:120]}' …[+{len(row) + more + 20} chars]" if row else "")
+            for more, to, row in (
+                (20, "/tools/launch-kestrel/", "Plans "),
+                (18, "/promo/spring", ""),
+                (20, "/tools/health-planner/", "Health plans "),
+                (18, "/tools/edu-planner/", "Education plans "),
             )
         ],
-        0,
+        3,
         id="J_wrapper_holding_two_captions_that_differ_past_the_display_width",
     ),
     pytest.param(
@@ -45943,8 +46232,8 @@ _DESTINATION_SPLIT_PAGES = [
             "/tools/launch-planner-software/", "#education"
         )
         + "</main>",
-        ["a 'Open planner' to='/tools/launch-kestrel/'", "a 'Open planner'"],
-        0,
+        [_OPEN_PLANNER_IN[0], "a 'Open planner' in='Education plans Open planner'"],
+        2,
         id="K_one_link_without_a_destination",
     ),
     pytest.param(
@@ -45960,6 +46249,312 @@ _DESTINATION_SPLIT_PAGES = [
         ],
         2,
         id="L_graphic_links_named_by_aria_label",
+    ),
+    pytest.param(
+        "<table>"
+        + "".join(
+            f'<tr><td>{name}</td><td><a href="/pdf/{name}">Download</a></td><td><a href="/csv/{name}">Download</a></td></tr>'
+            for name in _NAMES
+        )
+        + "</table>",
+        [f"a 'Download' to='/{kind}/{name}'" for name in _NAMES for kind in ("pdf", "csv")],
+        0,
+        id="M_two_links_of_one_caption_in_each_row",
+    ),
+    pytest.param(
+        "<table>"
+        + "".join(
+            f'<tr><td>{name} <a href="/pdf/{name}">Download</a></td><td><a href="/csv/{name}">Download</a></td></tr>'
+            for name in _NAMES
+        )
+        + "</table>",
+        [f"a 'Download' to='/{kind}/{name}'" for name in _NAMES for kind in ("pdf", "csv")],
+        0,
+        id="M_the_name_beside_the_first_of_two_links",
+    ),
+    pytest.param(
+        "<table>"
+        + "".join(
+            f'<tr><td><a id="pick-{name}" href="javascript:void(0)">Select</a></td><td><b>{name}</b></td></tr>'
+            for name in _NAMES
+        )
+        + "</table>",
+        [f"a 'Select' id='pick-{name}' in='Select {name}'" for name in _NAMES],
+        3,
+        id="N_script_links_with_an_id",
+    ),
+    pytest.param(
+        "<table>"
+        + "".join(
+            f'<tr><td>{name}</td><td>Actions <span><a href="/people/{name}">View</a> <a href="/change/{name}">Edit</a>'
+            "</span></td></tr>"
+            for name in _NAMES
+        )
+        + "</table>",
+        [
+            f"a '{caption}' to='/{path}/{name}' in='{name} Actions View Edit'"
+            for name in _NAMES
+            for caption, path in (("View", "people"), ("Edit", "change"))
+        ],
+        6,
+        id="O_two_captions_in_a_cell_that_reads_the_same_in_every_row",
+    ),
+    pytest.param(
+        "<div>"
+        + "".join(f'<a id="pick-{name}" href="javascript:void(0)">Select</a><span>{name}</span><br>' for name in _NAMES)
+        + '</div><p>Someone else <a id="pick-other" href="javascript:void(0)">Select</a></p>',
+        [f"a 'Select' id='pick-{name}'" for name in (*_NAMES, "other")],
+        0,
+        id="P_list_without_row_elements",
+    ),
+    pytest.param(
+        "".join(
+            f'<section><h2>{name}</h2><p>Balance {n}</p><div>Statement <a href="javascript:void(0)">Open</a></div></section>'
+            for n, name in enumerate(_NAMES)
+        ),
+        [f"a 'Open' section='{name}' in='{name} Balance {n} Statement Open'" for n, name in enumerate(_NAMES)],
+        3,
+        id="Q_sections_keep_their_heading",
+    ),
+    pytest.param(
+        "<table>"
+        + "".join(f'<tr><td><a style="cursor:pointer">Select</a></td><td>Account {n:02d}</td></tr>' for n in range(45))
+        + "</table>",
+        [f"a 'Select' in='Select Account {n:02d}'" for n in range(45)],
+        45,
+        id="R_rows_past_the_first_40_links_without_an_address",
+    ),
+    pytest.param(
+        "".join(
+            f'<table><tr><td>{name}</td><td><a href="#edit">Edit</a></td></tr>'
+            '<tr><td>Bo</td><td><a href="#pick">Select</a></td></tr></table>'
+            for name in ("Ada", "Cy")
+        ),
+        ["a 'Edit' in='Ada Edit'", "a 'Select'", "a 'Edit' in='Cy Edit'", "a 'Select'"],
+        2,
+        id="S_the_same_row_in_two_tables_takes_no_other_rows_words",
+    ),
+    *(
+        pytest.param(
+            "<table>"
+            + "".join(
+                f"<tr><td>{name}</td>"
+                + cells.format(f'PDF <a href="/pdf/{name}">Download</a>', f'CSV <a href="/csv/{name}">Download</a>')
+                + "</tr>"
+                for name in _NAMES
+            )
+            + "</table>",
+            [
+                f"a 'Download' to='/{kind}/{name}' in='{name} PDF Download CSV Download'"
+                for name in _NAMES
+                for kind in ("pdf", "csv")
+            ],
+            6,
+            id=f"T_two_labelled_links_of_one_caption_in_{where}_of_a_row",
+        )
+        for where, cells in (
+            ("two_cells", "<td>{}</td><td>{}</td>"),
+            ("one_cell", "<td><div>{}</div><div>{}</div></td>"),
+        )
+    ),
+    pytest.param(
+        "".join(
+            '<table><thead><tr><th><a href="#sort">Name</a></th><th>Balance</th></tr></thead>'
+            f"<tr><td>{name}</td><td>10</td></tr></table>"
+            for name in _NAMES
+        ),
+        ["a 'Name'"] * 3,
+        0,
+        id="U_a_link_in_a_tables_header_takes_no_words_of_a_row",
+    ),
+    pytest.param(
+        "<table>"
+        + "".join(
+            f'<tr><td>{name}</td><td>Summary: <a href="/sum/{name}">Open</a></td>'
+            "<td>Itemized: <button>Open</button></td></tr>"
+            for name in _NAMES
+        )
+        + "</table>",
+        [
+            f"{control} in='{name} Summary: Open Itemized: Open'"
+            for name in _NAMES
+            for control in (f"a 'Open' to='/sum/{name}'", "button/submit 'Open'")
+        ],
+        6,
+        id="V_a_labelled_link_and_button_of_one_caption_in_a_row",
+    ),
+    pytest.param(
+        '<p>Ada <a href="/a">Open</a></p><p>Bo <a role="button" href="/b">Open</a></p>',
+        ["a 'Open' to='/a'"],
+        0,
+        id="W_a_link_and_an_anchor_with_the_role_button",
+    ),
+    pytest.param(
+        "<table>"
+        + "".join(f'<tr><td>{name}</td><td>{_TERMS}{name} <a href="#pick">Select</a></td></tr>' for name in _NAMES)
+        + "</table>",
+        [
+            f"a 'Select' in='{name} {_TERMS[: 119 - len(name)]}' …[+{len(_TERMS) + 2 * len(name) - 112} chars]"
+            for name in _NAMES
+        ],
+        3,
+        id="X_cells_that_differ_only_past_the_printed_width",
+    ),
+    pytest.param(
+        "".join(
+            f'<div>{name}<div>PDF <a href="/pdf/{name}">Download</a></div><div>CSV <a href="/csv/{name}">Download</a></div>'
+            "</div>"
+            for name in _NAMES
+        ),
+        [
+            f"a 'Download' to='/{kind}/{name}' in='{kind.upper()} Download'"
+            for name in _NAMES
+            for kind in ("pdf", "csv")
+        ],
+        6,
+        id="Y_two_labelled_links_of_one_caption_in_a_list_without_row_elements",
+    ),
+    pytest.param(
+        "<table>"
+        + "".join(
+            f'<tr><td>{name}</td><td>{month} <div>Statement <span>PDF <a href="/{name}">Download</a></span></div></td></tr>'
+            for name, month in zip(_NAMES, ("May", "May", "June"))
+        )
+        + "</table>",
+        [
+            f"a 'Download' to='/{name}' in='{row} Statement PDF Download'"
+            for name, row in zip(_NAMES, ("Ada May", "Bo May", "June"))
+        ],
+        3,
+        id="Z_a_cell_with_more_levels_of_text_than_are_tried",
+    ),
+    pytest.param(
+        "<table>"
+        + "".join(f'<tr><td>{n:02d} {"x" * 96}</td><td>Actions <a href="/{n}">Select</a></td></tr>' for n in range(104))
+        + "</table>"
+        + "".join(f'<p>{side} account <a href="/{side}">View</a></p>' for side in ("East", "West")),
+        [f"a 'Select' to='/{n}'" + (f" in='{n:02d} {'x' * 96} Actions Select'" if n < 99 else "") for n in range(104)]
+        + [f"a 'View' to='/{side}' in='{side} account View'" for side in ("East", "West")],
+        101,
+        id="AA_two_links_below_a_list_that_uses_up_the_budget",
+    ),
+    pytest.param(
+        "".join(
+            "<table>"
+            + "".join(
+                f'<tr><td>{name}</td><td>{kind} <a href="/1/{name}">{caption}</a></td><td>{more}</td>'
+                f'<td>PDF <a href="/2/{name}">{caption}</a></td></tr>'
+                for name in _NAMES
+            )
+            + "</table>"
+            for caption, more, kind in (("Download", _TERMS, "Signed PDF"), ("Open", "", "PDF"))
+        ),
+        [
+            f"a 'Download' to='/{n}/{name}' in='{kind} Download'"
+            for name in _NAMES
+            for n, kind in ((1, "Signed PDF"), (2, "PDF"))
+        ]
+        + [f"a 'Open' to='/{n}/{name}'" for name in _NAMES for n in (1, 2)],
+        6,
+        id="AB_two_links_that_the_printed_row_does_not_tell_apart",
+    ),
+    pytest.param(
+        "".join(
+            f'<div><p>{other} account</p><p>{side} account <a href="/{side}">View</a></p></div>'
+            for other, side in (("North", "East"), ("South", "West"))
+        )
+        + "<div>East account <button>View</button></div>",
+        [f"a 'View' to='/{side}' in='{side} account View'" for side in ("East", "West")],
+        2,
+        id="AC_a_button_elsewhere_that_reads_the_same",
+    ),
+    pytest.param(
+        "<table>"
+        + "".join(
+            f'<tr><td>{name} <a href="/{name}">Edit</a></td><td><button>Edit</button></td></tr>' for name in _NAMES
+        )
+        + "</table>",
+        [f"a 'Edit' to='/{name}'" for name in _NAMES],
+        0,
+        id="AD_a_button_without_words_of_its_own_in_the_row",
+    ),
+    pytest.param(
+        "<div><b>Report tool</b> <button>Download</button></div>"
+        + "".join(
+            f'<div><p><input type="checkbox" aria-label="{name} bill"> {name} bill</p><p>June</p>'
+            "<button id='menu'>Download</button> <button>Action</button></div>"
+            for name in _NAMES
+        ),
+        ["button/submit 'Download' in='Report tool Download'"]
+        + [
+            f"button/submit {control} in='{name} bill June Download Action'"
+            for name in _NAMES
+            for control in ("'Download' id='menu'", "'Action'")
+        ],
+        7,
+        id="BA_buttons_of_a_header_and_of_cards",
+    ),
+    pytest.param(
+        "<table>"
+        + "".join(
+            f"<tr><td>{name}</td><td><button>Open</button></td><td><button>Open</button></td></tr>" for name in _NAMES
+        )
+        + "</table>",
+        ["button/submit 'Open'"] * 6,
+        0,
+        id="BB_two_buttons_of_one_caption_in_each_row",
+    ),
+    pytest.param(
+        "".join(
+            f'<div><label for="in{n}">{name}</label><input id="in{n}"> <input placeholder="Number"> '
+            "<button>Search</button> <button>Clear</button></div>"
+            for n, name in enumerate(("Contact", "Owner"))
+        ),
+        [
+            f"button/submit '{caption}' in='{name} Search Clear'"
+            for name in ("Contact", "Owner")
+            for caption in ("Search", "Clear")
+        ],
+        4,
+        id="BC_buttons_of_forms",
+    ),
+    pytest.param(
+        "".join(
+            f'<div><p>{name} lamp</p><label for="q{n}">Quantity</label> <input id="q{n}"> <button>Add</button></div>'
+            for n, name in enumerate(_NAMES)
+        ),
+        [f"button/submit 'Add' in='{name} lamp Quantity Add'" for name in _NAMES],
+        3,
+        id="BD_buttons_of_cards_with_a_field",
+    ),
+    pytest.param(
+        "".join(
+            f'<div>{name} <span role="button" tabindex="0">Edit</span></div>'
+            f'<div>{name} file <input type="submit" value="Send"></div>'
+            f'<div>{name} kind <button aria-haspopup="listbox">Any</button></div>'
+            for name in _NAMES
+        ),
+        [
+            line
+            for name in _NAMES
+            for line in (
+                f"span/button 'Edit' in='{name} Edit'",
+                f"input/submit 'Send' value='Send' in='{name} file'",
+                "button/submit 'Any' [autocomplete→use select_combobox]",
+            )
+        ],
+        6,
+        id="BE_what_else_prints_as_a_button_and_a_dropdown",
+    ),
+    pytest.param(
+        "<table>"
+        + "".join(f"<tr><td>{n:03d} {'x' * 96}</td><td><button>Pick</button></td></tr>" for n in range(110))
+        + "</table>"
+        + "".join(f'<p>{side} account <a id="{side}" href="/view">View</a></p>' for side in ("East", "West")),
+        ["button/submit 'Pick'" + (f" in='{n:03d} {'x' * 96} Pick'" if n < 107 else "") for n in range(110)]
+        + [f"a 'View' id='{side}' in='{side} account View'" for side in ("East", "West")],
+        109,
+        id="BF_links_come_before_buttons_in_the_budget",
     ),
 ]
 
@@ -46409,7 +47004,7 @@ async def test_observe_will_not_name_a_box_that_holds_a_second_field_after_the_u
         icons = [line for line in _lines(r.content) if "'Search'" in line]
         assert len(icons) == 2, r.content
         assert all("field=" not in line for line in icons), r.content
-        assert r.data["summary"]["duplicate_digest_lines"] == 2, r.data
+        assert all(f"in='{name}" in line for name, line in zip(("Contact name", "Owner name"), icons)), r.content
 
 
 @_skip_no_browser
@@ -46626,7 +47221,7 @@ async def test_observe_sees_a_second_field_in_the_box_however_deeply_it_is_neste
         icons = [line for line in _lines(r.content) if "'Search'" in line]
         assert len(icons) == 2, r.content
         assert all("field=" not in line for line in icons), r.content
-        assert r.data["summary"]["duplicate_digest_lines"] == 2, r.data
+        assert all(f"in='{name}" in line for name, line in zip(("Contact name", "Owner name"), icons)), r.content
 
 
 @_skip_no_browser
@@ -52474,22 +53069,47 @@ _SENTENCE_ROWS_HTML = """
 @pytest.mark.asyncio
 @pytest.mark.parametrize(
     ("value", "rows"),
-    [("Lawyers", ["Lawyers (Corporate)", "Lawyer"]), ("Lawyers", ["Lawyer"]), ("New", ["News", "New York"])],
-    ids=["main-label-beside-a-singular", "lone-singular", "plural-beside-a-longer-row"],
+    [
+        ("Lawyers", ["Lawyers (Corporate)", "Lawyer"]),
+        ("Lawyers", ["Lawyer"]),
+        ("New", ["News", "New York"]),
+        (
+            "Bachelor's Degree",
+            ["<a role=menuitem>Bachelor's Degree</a> (New)", "<a role=menuitem>Bachelor's Degree - Old</a>"],
+        ),
+        ("Lawyers", ["<a role=menuitem>Lawyers</a> <button></button>", "<a role=menuitem>Lawyers</a>"]),
+    ],
+    ids=[
+        "main-label-beside-a-singular",
+        "lone-singular",
+        "plural-beside-a-longer-row",
+        "beside-a-refused-row",
+        "beside-a-refused-twin",
+    ],
 )
-async def test_select_combobox_never_picks_a_row_that_shares_only_a_singular_or_plural(
+async def test_select_combobox_never_picks_a_near_match_that_a_rival_row_leaves_open(
     value: str, rows: list[str]
 ) -> None:
     # A singular/plural row shares no whole word with the value: it reaches the matcher as a rival, never as the pick.
+    # A row the tool may not click is still a rival of an option whose label carries a role.
     html = _SENTENCE_ROWS_HTML.replace("ROWS_JSON", json.dumps(rows)).replace(
         "t.toLowerCase().indexOf(q) === 0", "q.length > 0"
     )
+    assert "d.textContent = t;" in html
+    html = html.replace("d.textContent = t;", "d.innerHTML = t; t = d.textContent;")
     async with _content_page(html) as page:
         tools = build_browser_tools(_fixed_page_provider(page))
         with capture_logs() as logs:
             r = await _tool(tools, "select_combobox").handler({"selector": "#auth", "value": value})
         assert r.status == "error", r.content
         assert await page.eval_on_selector("#auth", "el => el.getAttribute('data-committed')") is None
+        if value == "Bachelor's Degree":
+            assert "(New)" in r.content, r.content
+            # The row that is the value is still picked there, as the shared matcher reads it: an apostrophe does not count.
+            await page.evaluate("ROWS.push('<a role=menuitem>Bachelors Degree</a>')")
+            r = await _tool(tools, "select_combobox").handler({"selector": "#auth", "value": value})
+            assert r.status == "ok", r.content
+            assert await page.eval_on_selector("#auth", "el => el.getAttribute('data-committed')") == "Bachelors Degree"
     if rows == ["Lawyers (Corporate)", "Lawyer"]:
         assert all(repr(t) in r.content for t in rows), r.content
         tied = [e["tied"] for e in logs if e["event"] == "taskv3 choice match" and e["reason"] == "ambiguous"]

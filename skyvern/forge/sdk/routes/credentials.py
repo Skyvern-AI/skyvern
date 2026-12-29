@@ -58,6 +58,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from skyvern.config import settings
 from skyvern.exceptions import (
     BITWARDEN_VERIFICATION_REQUIRED_MESSAGE,
+    GMAIL_NEEDS_RECONNECT_REASON,
     BitwardenCredentialsRejectedError,
     BitwardenUnlockError,
     BitwardenVerificationRequiredError,
@@ -107,6 +108,7 @@ from skyvern.forge.sdk.routes.routers import base_router, legacy_base_router
 from skyvern.forge.sdk.routes.trigger_type import workflow_run_trigger_type_from_user_agent
 from skyvern.forge.sdk.schemas.credentials import (
     ONEPASSWORD_CREDENTIALS_REQUEST_LIMIT,
+    AccountToReconnect,
     BitwardenItemsResponse,
     CancelTestResponse,
     CreateCredentialRequest,
@@ -220,9 +222,11 @@ from skyvern.schemas.workflows import (
     WorkflowParameterYAML,
     WorkflowStatus,
 )
+from skyvern.services.otp_email import gmail_address_matches, gmail_otp_connections
 from skyvern.services.otp_service import (
     OTPValue,
     parse_otp_login,
+    read_code_wait_inbox_facts,
     redact_otp_identifier_for_log,
 )
 from skyvern.services.run_service import cancel_workflow_run
@@ -611,6 +615,7 @@ async def send_totp_code(
     # validate task_id, workflow_id, workflow_run_id are valid ids in db if provided
     task = None
     task_v2 = None
+    workflow = None
     workflow_run = None
     resolved_task_id = data.task_id
     resolved_workflow_run_id = data.workflow_run_id
@@ -634,10 +639,6 @@ async def send_totp_code(
                 raise HTTPException(status_code=400, detail="OTP request marker does not match the task owner")
             if data.otp_request_id is not None and task.status.is_final():
                 raise HTTPException(status_code=409, detail="Strict OTP delivery task owner is terminal")
-    if data.workflow_id:
-        workflow = await app.DATABASE.workflows.get_workflow(data.workflow_id, curr_org.organization_id)
-        if not workflow:
-            raise HTTPException(status_code=400, detail=f"Invalid workflow id: {data.workflow_id}")
     if data.workflow_run_id:
         if resolved_workflow_run_id is not None and resolved_workflow_run_id != data.workflow_run_id:
             raise HTTPException(status_code=400, detail="Task and workflow-run owners do not match")
@@ -664,9 +665,22 @@ async def send_totp_code(
                 raise HTTPException(
                     status_code=400, detail="OTP request marker does not match the task's workflow owner"
                 )
-    resolved_workflow_id = data.workflow_id
+    resolved_workflow_id = None
+    if data.workflow_id:
+        if workflow_run and data.workflow_id in (workflow_run.workflow_id, workflow_run.workflow_permanent_id):
+            # A shared template belongs to another organization, so the lookup below would miss the agent of its run.
+            resolved_workflow_id = workflow_run.workflow_id
+        else:
+            workflow = await app.DATABASE.workflows.get_workflow(data.workflow_id, curr_org.organization_id)
+            if workflow is None:
+                workflow = await app.DATABASE.workflows.get_workflow_by_permanent_id(
+                    data.workflow_id, curr_org.organization_id
+                )
+            if not workflow:
+                raise HTTPException(status_code=400, detail=f"Invalid workflow id: {data.workflow_id}")
+            resolved_workflow_id = workflow.workflow_id
     if data.otp_request_id is not None and workflow_run is not None:
-        if resolved_workflow_id is not None and resolved_workflow_id != workflow_run.workflow_id:
+        if workflow is not None and workflow.workflow_permanent_id != workflow_run.workflow_permanent_id:
             raise HTTPException(status_code=400, detail="Workflow and workflow-run owners do not match")
         resolved_workflow_id = workflow_run.workflow_id
     workflow_references = {
@@ -741,7 +755,7 @@ async def send_totp_code(
             totp_identifier=totp_identifier,
             content=data.content,
             task_id=resolved_task_id,
-            workflow_id=data.workflow_id,
+            workflow_id=resolved_workflow_id,
             workflow_run_id=data.workflow_run_id,
             source=data.source,
             expired_at=data.expired_at,
@@ -754,6 +768,8 @@ async def send_totp_code(
             content_length=len(data.content),
         )
         pending = RawTOTPCodeAccepted.from_raw_row(raw_row)
+        if data.workflow_id:
+            pending.workflow_id = data.workflow_id
         return Response(  # type: ignore[return-value]
             content=pending.model_dump_json(), status_code=200, media_type="application/json"
         )
@@ -776,6 +792,8 @@ async def send_totp_code(
     )
     if created is None:
         raise HTTPException(status_code=409, detail="Strict OTP delivery is a duplicate")
+    if data.workflow_id:
+        created.workflow_id = data.workflow_id
     return created
 
 
@@ -1616,6 +1634,9 @@ def _humanize_test_failure(raw_reason: str | None) -> str:
     if not raw_reason:
         return "The login test failed. The credentials may be incorrect or the login page may have changed."
 
+    if GMAIL_NEEDS_RECONNECT_REASON in raw_reason:
+        return GMAIL_NEEDS_RECONNECT_REASON
+
     reason_lower = raw_reason.lower()
 
     # Log the raw reason for debugging, return friendly message
@@ -1653,6 +1674,30 @@ def _humanize_test_failure(raw_reason: str | None) -> str:
 
     # Generic fallback — strip technical details
     return "The login test was unsuccessful. Please verify your credentials and the login URL, then try again."
+
+
+async def _gmail_to_reconnect(
+    organization_id: str, credential_id: str, workflow_run: WorkflowRun
+) -> AccountToReconnect | None:
+    """The lost Gmail that this login test waits for, or that ended it; None once it is connected again."""
+    is_running = workflow_run.status == WorkflowRunStatus.running
+    if is_running:
+        if not await read_code_wait_inbox_facts(organization_id, workflow_run.workflow_run_id):
+            return None
+    elif GMAIL_NEEDS_RECONNECT_REASON not in (workflow_run.failure_reason or ""):
+        return None
+    # A failed test of a login that was never saved has already deleted it.
+    logins = await app.DATABASE.credentials.get_credentials_by_ids(
+        [credential_id], organization_id, include_deleted=True
+    )
+    address = logins[0].totp_identifier if logins else None
+    if not address:
+        return None
+    _, lost = await gmail_otp_connections(organization_id)
+    connection = next((row for row in lost if gmail_address_matches(address, row.email_address)), None)
+    if connection is None or (is_running and await app.DATABASE.otp.has_other_otp_delivery(organization_id, address)):
+        return None
+    return AccountToReconnect(connection_id=connection.id, email_address=address)
 
 
 async def _get_credential_test_run(credential_id: str, workflow_run_id: str, organization_id: str) -> Any:
@@ -1729,6 +1774,7 @@ async def get_test_credential_status(
             workflow_run_id=workflow_run_id,
             status=status_str,
             failure_reason=_humanize_test_failure(workflow_run.failure_reason),
+            account_to_reconnect=await _gmail_to_reconnect(organization_id, credential_id, workflow_run),
             browser_profile_id=None,
             tested_url=None,
             browser_profile_failure_reason=None,
@@ -1737,7 +1783,7 @@ async def get_test_credential_status(
         raise HTTPException(status_code=404, detail=f"Credential {credential_id} not found")
 
     failure_reason: str | None = None
-    if status == WorkflowRunStatus.failed:
+    if status == WorkflowRunStatus.failed or GMAIL_NEEDS_RECONNECT_REASON in (workflow_run.failure_reason or ""):
         failure_reason = _humanize_test_failure(workflow_run.failure_reason)
     elif status == WorkflowRunStatus.timed_out:
         failure_reason = "The login page took too long to respond. Please check the URL and try again."
@@ -1775,6 +1821,7 @@ async def get_test_credential_status(
         workflow_run_id=workflow_run_id,
         status=status_str,
         failure_reason=failure_reason,
+        account_to_reconnect=await _gmail_to_reconnect(organization_id, credential_id, workflow_run),
         browser_profile_id=browser_profile_id,
         tested_url=tested_url,
         browser_profile_failure_reason=browser_profile_failure_reason,

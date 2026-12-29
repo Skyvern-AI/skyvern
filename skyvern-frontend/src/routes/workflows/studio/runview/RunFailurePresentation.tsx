@@ -5,6 +5,7 @@ import {
   useRef,
   useState,
 } from "react";
+import { Link } from "react-router-dom";
 import { cn } from "@/util/utils";
 import { MagicWandIcon, ReloadIcon } from "@radix-ui/react-icons";
 
@@ -13,19 +14,28 @@ import { runIsRetryWaiting } from "@/routes/workflows/workflowRun/runRetryState"
 import { Button } from "@/components/ui/button";
 
 import { type RunErrorCode } from "../runProjections";
-// Fix leads when it is offered; Retry is the primary only when it stands alone.
+// Reconnect or Fix leads when it is offered; Retry is the primary only when it stands alone.
 export function FailureRecoveryActions({
+  reconnectGmail = false,
   onFix,
   onRetry,
 }: {
+  reconnectGmail?: boolean;
   onFix?: () => void;
   onRetry?: () => void;
 }) {
-  if (!onFix && !onRetry) {
+  if (!reconnectGmail && !onFix && !onRetry) {
     return null;
   }
   return (
     <>
+      {reconnectGmail ? (
+        <Button size="sm" asChild>
+          <Link to="/integrations" state={{ connectedIntegrationId: "gmail" }}>
+            Reconnect Gmail
+          </Link>
+        </Button>
+      ) : null}
       {onFix ? (
         <Button size="sm" onClick={onFix}>
           <MagicWandIcon className="mr-1.5 h-3.5 w-3.5" aria-hidden="true" />
@@ -35,7 +45,7 @@ export function FailureRecoveryActions({
       {onRetry ? (
         <Button
           size="sm"
-          variant={onFix ? "secondary" : "default"}
+          variant={reconnectGmail || onFix ? "secondary" : "default"}
           onClick={onRetry}
         >
           <ReloadIcon className="mr-1.5 h-3.5 w-3.5" aria-hidden="true" />
@@ -75,7 +85,8 @@ export function RunFailureLine({
 }: {
   workflowRun?: WorkflowRunStatusApiResponseWithWorkflow;
   errorCodes: Array<RunErrorCode>;
-  headline: string;
+  // Null while the big pane states the reason.
+  headline: string | null;
   detail: string | null;
   tips: Array<string>;
   children: ReactNode;
@@ -117,33 +128,35 @@ export function RunFailureLine({
   const hiddenCodes = errorCodes.length - shownCodes.length;
   return (
     <div data-testid="run-failure-line" className="flex flex-col gap-1.5">
-      <div className="flex flex-col items-start gap-0.5">
-        <p
-          ref={headlineRef}
-          id={headlineId}
-          tabIndex={expanded ? 0 : undefined}
-          className={cn(
-            "text-sm text-foreground",
-            expanded
-              ? "max-h-40 w-full overflow-y-auto focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-ring"
-              : "line-clamp-2",
-          )}
-          title={detail ?? undefined}
-        >
-          {headline}
-        </p>
-        {overflows || expanded ? (
-          <button
-            type="button"
-            aria-expanded={expanded}
-            aria-controls={headlineId}
-            onClick={() => setExpandedRunKey(expanded ? null : runKey)}
-            className="rounded-sm text-xs text-muted-foreground hover:text-foreground focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring focus-visible:ring-offset-2 focus-visible:ring-offset-background"
+      {headline ? (
+        <div className="flex flex-col items-start gap-0.5">
+          <p
+            ref={headlineRef}
+            id={headlineId}
+            tabIndex={expanded ? 0 : undefined}
+            className={cn(
+              "text-sm text-foreground",
+              expanded
+                ? "max-h-40 w-full overflow-y-auto focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-ring"
+                : "line-clamp-2",
+            )}
+            title={detail ?? undefined}
           >
-            {expanded ? "Show less" : "Show more"}
-          </button>
-        ) : null}
-      </div>
+            {headline}
+          </p>
+          {overflows || expanded ? (
+            <button
+              type="button"
+              aria-expanded={expanded}
+              aria-controls={headlineId}
+              onClick={() => setExpandedRunKey(expanded ? null : runKey)}
+              className="rounded-sm text-xs text-muted-foreground hover:text-foreground focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring focus-visible:ring-offset-2 focus-visible:ring-offset-background"
+            >
+              {expanded ? "Show less" : "Show more"}
+            </button>
+          ) : null}
+        </div>
+      ) : null}
       {shownCodes.length > 0 ? (
         <div className="flex flex-wrap items-center gap-x-2 text-xs text-muted-foreground">
           {shownCodes.map((entry) => (

@@ -59,6 +59,7 @@ from skyvern.schemas.browser_settings import BrowserSettings, require_known_time
 from skyvern.schemas.emails import (
     CHECKED_LABEL_NAME_REASON,
     CHECKED_LABEL_REASON,
+    DEFAULT_EMAIL_SENDER,
     EMAIL_SENDER_OR_DOMAIN,
     GMAIL_IMMUTABLE_LABELS,
     GMAIL_ORGANIZE_FORBIDDEN_TARGETS,
@@ -1792,7 +1793,7 @@ class HumanInteractionBlockYAML(BlockYAML):
     negative_descriptor: str = "Reject"
     timeout_seconds: int = 60 * 60 * 2
 
-    sender: str = "hello@skyvern.com"
+    sender: str = DEFAULT_EMAIL_SENDER
     recipients: list[str]
     subject: str = "Human interaction required for workflow run"
     body: str = "Your interaction is required for a workflow run!"

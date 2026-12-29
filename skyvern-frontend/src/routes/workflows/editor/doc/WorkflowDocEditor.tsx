@@ -1,3 +1,5 @@
+import { useDocEmphasisStore } from "./docEmphasisStore";
+import { DocSummaryCard } from "./DocSummaryText";
 import { graphNoteReadings } from "./noteSequences";
 import type { EmberDemonstrationInsertion } from "../../ember/emberTypes";
 import {
@@ -88,7 +90,6 @@ import { useWorkflowPermanentId } from "../../WorkflowPermanentIdContext";
 import { useEmberProposalStore } from "@/store/EmberProposalStore";
 import { useRecordingLauncherStore } from "@/store/useRecordingLauncherStore";
 import { DocSidePanel } from "./DocSidePanel";
-import { DocText } from "./DocText";
 import { DocEditBar } from "./DocEditing";
 import {
   createDocEditApi,
@@ -248,6 +249,8 @@ export function WorkflowDocEditor({
     (s) => s.demonstration !== null,
   );
   const editable = !scopeReadOnly && !locked && !proposal && !demonstrating;
+  // A lock leaves the Summary mounted and its draft kept; the field turns read-only until it lifts.
+  const summaryEditable = !scopeReadOnly && !proposal && !demonstrating;
   const showingProposal = proposal !== null;
   const setDocMounted = useWorkflowPresentationStore((s) => s.setDocMounted);
   useEffect(() => {
@@ -289,6 +292,7 @@ export function WorkflowDocEditor({
   const [branches, setBranches] = useState<Record<string, string>>({});
   const [stepsOpen, setStepsOpen] = useState(true);
   const { workflowDocStartsWhen: StartsWhen } = usePageSlots();
+  const setEmphasizedStep = useDocEmphasisStore((state) => state.setStepId);
   const workflowPermanentId = useWorkflowPermanentId();
   // The chat republishes a proposal on gate changes but keeps its workflow object, so this opens once per proposal.
   const pendingWorkflow = useEmberProposalStore((s) => s.proposal?.proposed);
@@ -977,6 +981,7 @@ export function WorkflowDocEditor({
       });
     // A jump to a step (search, outline, problems, Locate, the proposal card, a step or output link) opens its text.
     setStepTextOpen(id, true);
+    setEmphasizedStep(id);
     // A step whose line is being typed in only moved (Tab).
     if (details && focusIdRef.current !== id)
       setStepDetailsOpen(id, details === "open" ? true : undefined);
@@ -1446,7 +1451,17 @@ export function WorkflowDocEditor({
               />
             </div>
             <DocTitle editable={editable} />
-            <hr className="mb-6 mt-3 border-border" />
+            {/* Under the title the Summary always shows, inviting one when it is empty; clicking it mutes every step. */}
+            {description?.trim() || summaryEditable ? (
+              <DocSummaryCard
+                value={description}
+                editable={summaryEditable}
+                className="mb-8 mt-6"
+                onActivate={() => setEmphasizedStep(null)}
+              />
+            ) : (
+              <div aria-hidden className="h-8" />
+            )}
             {StartsWhen && workflowPermanentId && !proposal && !emptyStart && (
               <StartsWhen
                 workflowPermanentId={workflowPermanentId}
@@ -1508,19 +1523,6 @@ export function WorkflowDocEditor({
                   <p key={`${problem.code}:${index}`}>{problem.message}</p>
                 ))}
               </div>
-            )}
-            {description?.trim() && (
-              <section
-                aria-label="Summary"
-                className="mb-4 rounded-lg bg-slate-elevation2 px-5 py-4"
-              >
-                <p className="text-xs font-medium text-muted-foreground">
-                  Summary
-                </p>
-                <p className="mt-2 text-sm leading-relaxed text-muted-foreground">
-                  <DocText value={description} />
-                </p>
-              </section>
             )}
             {proposal && <DocProposalCard proposal={proposal} goTo={goTo} />}
             {emberNudge && (

@@ -556,6 +556,11 @@ async def set_files(chooser: FileChooser, files: str | Sequence[str] | list[File
     await chooser.set_files(files)
 
 
+async def cancel_picker(chooser: FileChooser) -> None:
+    """Send the event a person's Cancel would, which the browser leaves out for a picker a listener intercepted."""
+    await chooser.element.dispatch_event("cancel")
+
+
 async def set_input_files(target: Locator | ElementHandle, files: str | Sequence[str] | list[FilePayload]) -> None:
     await target.set_input_files(files)
 

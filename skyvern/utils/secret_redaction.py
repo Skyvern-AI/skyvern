@@ -25,6 +25,7 @@ from skyvern.utils.raw_secret_redaction import (
     check_scan_budget,
     has_credential_shape,
     is_hex_credential,
+    is_password_input_name,
     is_private_key_block,
     iter_artifact_credential_spans,
     iter_auth_scheme_credentials,
@@ -54,6 +55,24 @@ MIN_UNANCHORED_SECRET_LENGTH = 8
 # header a customer authored, so the two cannot be merged.
 SENSITIVE_HEADER_NAMES: frozenset[str] = frozenset(
     {"authorization", "proxy-authorization", "cookie", "set-cookie", "x-api-key"}
+)
+SENSITIVE_HEADER_NAME_ENDINGS: tuple[str, ...] = (
+    "auth",
+    "authentication",
+    "code-verifier",
+    "key",
+    "mfa-code",
+    "otp",
+    "passcode",
+    "passphrase",
+    "passwd",
+    "password",
+    "pwd",
+    "secret",
+    "sessid",
+    "session",
+    "session-id",
+    "token",
 )
 SENSITIVE_QUERY_PARAM_NAMES: frozenset[str] = frozenset(
     {
@@ -85,6 +104,9 @@ SENSITIVE_QUERY_PARAM_NAMES: frozenset[str] = frozenset(
 SENSITIVE_FORM_FIELD_NAMES: frozenset[str] = SENSITIVE_QUERY_PARAM_NAMES | frozenset(
     {
         "pass",
+        "pw",
+        "psw",
+        "pswd",
         "j_password",
         "cvv",
         "cvc",
@@ -108,7 +130,9 @@ def _normalized_name(name: str) -> str:
 
 
 # Names compare without case, `_` or `-`, so `accessToken` and `access-token` match `access_token`.
-_NORMALIZED_HEADER_NAMES = frozenset(_normalized_name(name) for name in SENSITIVE_HEADER_NAMES)
+_NORMALIZED_HEADER_NAME_ENDINGS = tuple(
+    _normalized_name(name) for name in (*SENSITIVE_HEADER_NAMES, *SENSITIVE_HEADER_NAME_ENDINGS)
+)
 _NORMALIZED_QUERY_PARAM_NAMES = frozenset(_normalized_name(name) for name in SENSITIVE_QUERY_PARAM_NAMES)
 _NORMALIZED_FORM_FIELD_NAMES = frozenset(_normalized_name(name) for name in SENSITIVE_FORM_FIELD_NAMES)
 _URL_HEADER_NAMES = frozenset({"referer", "location", "contentlocation", ":path"})
@@ -174,15 +198,19 @@ def _is_listed_or_twin(normalized: str, normalized_names: frozenset[str]) -> boo
 
 def _is_sensitive_name(name: str, normalized_names: frozenset[str]) -> bool:
     decoded = percent_decoded(name)
-    return _is_listed_or_twin(_normalized_name(decoded), normalized_names) or _is_listed_or_twin(
-        _normalized_name(_leaf_name(decoded)), normalized_names
+    leaf = _leaf_name(decoded)
+    return (
+        _is_listed_or_twin(_normalized_name(decoded), normalized_names)
+        or _is_listed_or_twin(_normalized_name(leaf), normalized_names)
+        or (len(leaf) <= _MAX_TWIN_NAME_CHARS and is_password_input_name(leaf))
     )
 
 
 def _is_sensitive_header_name(name: str) -> bool:
-    # A header also carries a field name such as `token` or `x-access-token`, as the truncated-HAR scrub already reads.
+    # Any words can stand in front of a credential's name, as in `x-csrf-token` or `x-upstream-api-key-2`. A header also
+    # carries a form field's name such as `x-pin`.
     unprefixed = name[2:] if name.lower().startswith("x-") else name
-    return _normalized_name(name) in _NORMALIZED_HEADER_NAMES or _is_sensitive_name(
+    return _normalized_name(name).rstrip("0123456789").endswith(_NORMALIZED_HEADER_NAME_ENDINGS) or _is_sensitive_name(
         unprefixed, _NORMALIZED_FORM_FIELD_NAMES
     )
 
@@ -229,6 +257,8 @@ _COOKIES_ARRAY_START_RE = re.compile(r'"cookies"\s*:\s*\[')
 _JSON_STRING_RE = re.compile(r'"(?P<body>[^"\\]*(?:\\.[^"\\]*)*)(?P<end>"|\\?\Z)')
 _URL_DELIMITER_RE = re.compile(r"([/?&=#;])")
 _JSON_DELIMITER_RE = re.compile(r'((?:\\+(?:u[0-9A-Fa-f]{4}|[bfnrt/])?|[\[\]{}",:])+\s*)')
+_HAR_ENTRIES_START_RE = re.compile(r'"entries"\s*:\s*\[')
+_JSON_LIST_GAP_RE = re.compile(r"[\s,]*")
 _JSON_ARRAY_TOKEN_RE = re.compile(r'"' + _JSON_STRING_BODY + r'"?|[\[\]]|[^"\[\]]+')
 
 # Source constants: BitwardenConstants.TOTP, OnePasswordConstants.TOTP, AzureVaultConstants.TOTP.
@@ -928,6 +958,22 @@ def _redact_json_string_tokens(text: str, scrub: _JsonScrub, depth: int) -> str:
     return _JSON_TOKEN.sub(replace, text)
 
 
+def _close_after_last_whole_request(har_data: bytes) -> bytes | None:
+    """A HAR that breaks off, without the request that it breaks off in. None if that is not what is wrong with it."""
+    text = har_data.decode("utf-8", errors="ignore")
+    if (entries := _HAR_ENTRIES_START_RE.search(text)) is None:
+        return None
+    decoder, end = json.JSONDecoder(), entries.end()
+    try:
+        while (gap := _JSON_LIST_GAP_RE.match(text, end)) is not None:
+            _, end = decoder.raw_decode(text, gap.end())
+    except (ValueError, RecursionError):
+        pass
+    # The driver writes the entries last.
+    closed = f"{text[:end]}]}}}}".encode()
+    return None if closed == har_data else closed
+
+
 def redact_har_bytes(
     har_data: bytes,
     secret_values: Collection[str],
@@ -953,7 +999,16 @@ def redact_har_bytes(
             # A number holding a secret becomes the placeholder string, so the stored HAR still parses.
             har, numbers_replaced = _load_json_for_redaction(har_data, number_redact, reject_duplicate_keys=False)
     except Exception:
-        # A HAR cut short (a killed browser or worker) still holds header and cookie values.
+        # A driver that is stopped while it writes the file leaves a part of it.
+        if (closed := _close_after_last_whole_request(har_data)) is not None:
+            LOG.warning("HAR breaks off; storing it up to its last whole request", artifact_type="har")
+            return redact_har_bytes(
+                closed,
+                secret_values,
+                saved_values=saved_values,
+                multi_field_totp=multi_field_totp,
+                placeholder_ids=placeholder_ids,
+            )
         LOG.warning("HAR is not valid JSON; storing it with a pattern scrub", artifact_type="har")
         # Exact values go first: the name scrub stops at a space or quote and would split a registered value.
         scrubbed = redact_secrets_from_bytes(
@@ -1220,7 +1275,7 @@ def _is_sensitive_pair(name: Any, value: Any, normalized_names: frozenset[str]) 
     if value == REDACTED_SECRET_PLACEHOLDER:
         return False
     if isinstance(name, str) and _is_sensitive_name(name, normalized_names):
-        return True
+        return not _is_bare_credential_name(name, value)
     return isinstance(value, str) and has_credential_shape(value)
 
 
@@ -1256,9 +1311,8 @@ def _is_cut_json(params: list[Any]) -> bool:
 def _redact_form_fields(params: Any) -> None:
     if not isinstance(params, list):
         return
-    state = _HAR_REDACTION_STATE.get()
-    if state is not None and state.saved_value_scrub is not None and _is_cut_json(params):
-        # The cut can go through a saved value, and no field holds all of it then.
+    if _is_cut_json(params):
+        # The cut can go through a secret, and no field holds all of it then.
         for field in params:
             if isinstance(field, dict):
                 field.update({key: REDACTED_SECRET_PLACEHOLDER for key in ("name", "value") if field.get(key)})

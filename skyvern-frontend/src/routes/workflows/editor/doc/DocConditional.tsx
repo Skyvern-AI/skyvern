@@ -1,3 +1,4 @@
+import { useDocEmphasisStore } from "./docEmphasisStore";
 import { useContext, useEffect, useRef, useState, type ReactNode } from "react";
 import {
   ArrowRightIcon,
@@ -23,6 +24,7 @@ import {
   DocStepControls,
   DocStepNumber,
   DocTag,
+  FIRST_LINE,
   type DocStepPlace,
 } from "./DocStep";
 import { runStepByKey, type LineSplit } from "./docKeys";
@@ -167,6 +169,8 @@ export function DocConditional({
   ) => ReactNode;
 }) {
   const actions = useContext(WorkflowDocActionsContext);
+  const emphasizedId = useDocEmphasisStore((state) => state.stepId);
+  const setEmphasizedId = useDocEmphasisStore((state) => state.setStepId);
   const open = actions.conditionalOpen(node.id);
   const conditions = item.branches.filter((b) => b.kind !== "otherwise");
   const otherwise = item.branches.find((b) => b.kind === "otherwise");
@@ -209,13 +213,38 @@ export function DocConditional({
     if (outsideUsers().length) setConfirmingRemove(true);
     else branchEdits.removeBranch(node.id, selected.branchId);
   };
+  const muted = emphasizedId !== node.id;
+  // The If's own lines below its title fade with it; the steps in its branches fade on their own.
+  const ifLines = cn("transition-opacity duration-150", muted && "opacity-60");
   return (
-    <div className="rounded py-[3px]">
+    <div
+      className="rounded py-[3px]"
+      onPointerDownCapture={(event) => {
+        // A step inside a branch takes the emphasis itself.
+        if (!(event.target as HTMLElement).closest("[data-doc-branch-steps]"))
+          setEmphasizedId(node.id);
+      }}
+      onFocusCapture={(event) => {
+        if (!(event.target as HTMLElement).closest("[data-doc-branch-steps]"))
+          setEmphasizedId(node.id);
+      }}
+    >
       {/* The hover group is the header only: the steps inside a branch show their own controls. */}
-      <div className="group/line">
-        <div className="relative flex min-h-[26px] flex-wrap items-center gap-2">
-          <DocStepNumber number={number} />
-          <DocTag node={node} place={editable ? place : undefined} />
+      <div
+        className={cn(
+          "group/line transition-opacity duration-150",
+          muted && "opacity-60 hover:opacity-85",
+        )}
+      >
+        {/* A wrapped title keeps the number, chip and controls on its first line. */}
+        <div className="relative flex min-h-[26px] flex-wrap items-start gap-2">
+          <span className={FIRST_LINE}>
+            <DocStepNumber number={number} />
+            <DocTag node={node} place={editable ? place : undefined} />
+          </span>
+          <div className="min-w-0 max-w-full [&_h3>button]:w-auto [&_h3]:mt-0 [&_h3]:w-auto">
+            <DocStepName node={node} editable={editable} />
+          </div>
           <button
             type="button"
             aria-label={`${open ? "Collapse" : "Expand"} ${docStepTitle(node)}`}
@@ -240,20 +269,27 @@ export function DocConditional({
             showRunControl={showRunControl}
           />
         </div>
-        <DocStepName node={node} editable={editable} />
       </div>
       {open && (
         <>
           {typeof node.data.description === "string" &&
             node.data.description.trim() && (
-              <p className="mb-1.5 text-base font-normal leading-[1.55]">
+              <p
+                className={cn(
+                  "mb-1.5 text-base font-normal leading-[1.55]",
+                  ifLines,
+                )}
+              >
                 <DocText value={node.data.description} />
               </p>
             )}
           <div
             role="tablist"
             aria-label={`Branches of ${node.data.label}`}
-            className="mb-1 mt-1 flex flex-wrap items-center gap-x-3 gap-y-1"
+            className={cn(
+              "mb-1 mt-1 flex flex-wrap items-center gap-x-3 gap-y-1",
+              ifLines,
+            )}
           >
             {visible.map((branch) => (
               <BranchTab
@@ -374,7 +410,12 @@ export function DocConditional({
             )}
           </div>
           <div role="tabpanel" data-doc-branch-id={selected.branchId}>
-            <p className="flex gap-1.5 text-[13.5px] leading-[1.55] text-muted-foreground">
+            <p
+              className={cn(
+                "flex gap-1.5 text-[13.5px] leading-[1.55] text-muted-foreground",
+                ifLines,
+              )}
+            >
               {selected.kind === "otherwise" ? (
                 "Runs when no condition before it matches."
               ) : (
@@ -421,7 +462,12 @@ export function DocConditional({
                 </>
               )}
             </p>
-            <div className="my-0.5 flex items-center gap-[5px] text-xs leading-[1.55] text-muted-foreground">
+            <div
+              className={cn(
+                "my-0.5 flex items-center gap-[5px] text-xs leading-[1.55] text-muted-foreground",
+                ifLines,
+              )}
+            >
               {selected.check === "exact" ? (
                 <>
                   <CodeIcon className="size-[11px]" />
@@ -434,7 +480,10 @@ export function DocConditional({
                 </>
               ) : null}
             </div>
-            <div className="mb-1 ml-[11px] mt-0.5 border-l border-border pl-4">
+            <div
+              data-doc-branch-steps
+              className="mb-1 ml-[11px] mt-0.5 border-l border-border pl-4"
+            >
               {renderChildren(
                 selected.children,
                 selected.synthetic || selected.jumpTo

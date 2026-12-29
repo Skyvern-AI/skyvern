@@ -89,6 +89,7 @@ SKYVERN_ENTRY_IDS = [
     "twilio",
     "google_drive",
     "google_calendar",
+    "onedrive",
     "mcp",
     "onepassword",
     "bitwarden",

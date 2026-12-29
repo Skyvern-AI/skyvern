@@ -11,6 +11,7 @@ import copy
 import hashlib
 import json
 from collections.abc import Callable
+from dataclasses import replace
 from pathlib import Path
 from types import SimpleNamespace
 from typing import Any
@@ -25,6 +26,7 @@ from structlog.testing import capture_logs
 from skyvern.config import settings
 from skyvern.exceptions import FailedToNavigateToUrl, MissingBrowserStatePage
 from skyvern.forge import app
+from skyvern.forge.sdk.agents.skills import SkillSession
 from skyvern.forge.sdk.api.llm import api_handler_factory
 from skyvern.forge.sdk.api.llm.api_handler_factory import (
     LLM_RETRY_CHAIN_EXHAUSTED_MESSAGE,
@@ -69,12 +71,14 @@ from skyvern.forge.taskv3.loop import (
 )
 from skyvern.forge.taskv3.opaque_refs import OpaqueUrlRefs, mask_opaque_urls
 from skyvern.forge.taskv3.run_arms import ANSWER_AUDIT_LOG_ONLY_FLAG, APPLICATION_CONTEXT_FLAG
+from skyvern.forge.taskv3.skills import TaskV3Skills
 from skyvern.forge.taskv3.tools import PAGE_UNAVAILABLE_ERROR, DownloadFailureWatch
 from skyvern.forge.taskv3.turn_dom import TurnDomCapture
 from skyvern.schemas.llm import LLMConfig, LLMRouterConfig, LLMRouterModelConfig
 from skyvern.schemas.workflows import BlockType
 from skyvern.utils.prompt_engine import PROMPT_HARD_CEILING_TOKENS
 from skyvern.utils.token_counter import count_tokens
+from tests.unit.ember_test_helpers import available_skill
 from tests.unit.helpers import fallback_receipts
 from tests.unit.scoped_asyncio import ScopedAsyncio
 from tests.unit.test_taskv3_loop import _ScriptedCaller
@@ -1090,10 +1094,13 @@ async def test_engine_reads_the_observe_screenshot_width_only_when_the_model_rec
 
 
 @pytest.mark.asyncio
-async def test_signed_payload_url_reaches_model_only_as_a_token(monkeypatch: pytest.MonkeyPatch) -> None:
-    # A presigned file URL reaches the model only as its opaque_url_ token in the payload; the tools
+@pytest.mark.parametrize("in_skill", [False, True], ids=["payload", "skill"])
+async def test_signed_url_reaches_model_only_as_a_token(monkeypatch: pytest.MonkeyPatch, in_skill: bool) -> None:
+    # A presigned file URL reaches the model only as its opaque_url_ token in the payload or a loaded skill; the tools
     # resolve that token to the untouched bytes (navigate's goto, file_upload's download), and the
-    # finish output is un-masked so the customer never sees the token.
+    # finish output is un-masked so the customer never sees the token. An address that a text of the task holds is
+    # filled in, also cut at a separator; one on another host, cut inside a name or the host, or with the token inside
+    # goes out as the model wrote it, and for the token the reply says so. A token at the start gets its link back.
     segment = ("0123456789abcdef" * 3)[:40]
     host_and_path = f"https://files.example.test/uploads/{segment}/resume.pdf"
     credential_value = "AKIAEXAMPLE0123456%2F20260824%2Fus-east-1%2Fs3%2Faws4_request"
@@ -1102,9 +1109,32 @@ async def test_signed_payload_url_reaches_model_only_as_a_token(monkeypatch: pyt
         f"{host_and_path}?X-Amz-Algorithm=AWS4-HMAC-SHA256&X-Amz-Credential={credential_value}"
         f"&X-Amz-Date=20260824T000000Z&X-Amz-Expires=3600&X-Amz-SignedHeaders=host&X-Amz-Signature={signature}"
     )
-    plain_url = "https://portfolio.example.test/jo"
-    parameters = {"first_name": "Jo", "resume_url": signed_url, "portfolio_url": plain_url}
-    token = next(iter(mask_opaque_urls(parameters).refs))
+    plain_url = "https://portfolio.example.test/placeholder_ab12_x?y=placeholder_ab12_y"
+    folder_url = f"https://files.example.test/uploads/{segment}/"
+    long_url = "https://placeholder_ab12_u:placeholder_ab12_v@site.example.test:8443/placeholder_ab12_w_old?z=1"
+    parameters = {
+        "first_name": "Jo",
+        "resume_url": signed_url,
+        "folder_url": folder_url,
+        "links": [plain_url, long_url],
+    }
+    token, folder_token = mask_opaque_urls(parameters).refs
+    url_with_token = f"https://other.example.test/?file={token}"
+    goal_url, prompt_url, error_url, own_url = (
+        plain_url.replace("portfolio", place) for place in ("goal", "prompt", "error", "own")
+    )
+    given = [plain_url, goal_url, prompt_url, error_url, own_url, long_url.partition("?")[0]]
+    not_given = [
+        plain_url.replace("portfolio", "other"),
+        long_url.replace("example.test", "example.test.evil.example"),
+        *(long_url.partition(cut)[0] for cut in (".test", ":8443", "@", "_old")),
+        url_with_token,
+    ]
+    skills = None
+    if in_skill:
+        del parameters["resume_url"]
+        skill = available_skill("resume", "organization", f"Upload {signed_url} as the resume.")
+        skills = TaskV3Skills(SkillSession([skill], agent="task_v3"))
 
     import skyvern.utils.url_validators as urlv
 
@@ -1124,7 +1154,9 @@ async def test_signed_payload_url_reaches_model_only_as_a_token(monkeypatch: pyt
     monkeypatch.setattr(files_module, "download_file", fake_download_file)
 
     script = [
-        [("navigate", {"url": token})],
+        *([("navigate", {"url": url})] for url in (*given, *not_given)),
+        *([("navigate", {"url": url})] for url in (token, f"{token}&tab=2", f"{folder_token}orders/5")),
+        [("file_upload", {"selector": "#cv", "file": url_with_token})],
         [("file_upload", {"selector": "#cv", "file": token})],
         [
             (
@@ -1137,6 +1169,8 @@ async def test_signed_payload_url_reaches_model_only_as_a_token(monkeypatch: pyt
             )
         ],
     ]
+    if in_skill:
+        script.insert(0, [("load_skill", {"name": "resume"})])
     caller = _ScriptedCaller(script)
     page = _FakePage()
     ctx = SkyvernContext(task_id="tsk_1")
@@ -1145,20 +1179,30 @@ async def test_signed_payload_url_reaches_model_only_as_a_token(monkeypatch: pyt
         outcome = await run_task_v3_agent_loop(
             page_provider=_fixed_page_provider(page),
             llm_caller=caller,
-            goal="Apply to the role and upload the attached resume.",
+            goal=f"Apply to the role at {goal_url} and upload the attached resume.",
+            goal_instructions=f"Start at {prompt_url}.",
+            error_code_mapping={"CLOSED": f"The role at {error_url} is closed."},
+            starting_url=own_url,
             parameters=parameters,
+            skills=skills,
+            resolve_typed_text=lambda text: text.replace("placeholder_ab12_", ""),
         )
         assert ctx.runtime_secret_values == set()  # the customer's own URL is never enrolled in redaction
     finally:
         skyvern_context.reset()
 
     assert captured_source["source"] == signed_url  # the real bytes reached the download call
-    assert page.url == signed_url  # navigate resolved the token before goto
+    opened = [call[1]["url"] for call in page.calls if call[0] == "goto"]
+    filled_in = [url.replace("placeholder_ab12_", "") for url in given]
+    assert opened == [*filled_in, *not_given, signed_url, f"{signed_url}&tab=2", f"{folder_url}orders/5"]
+    replies = [m["content"] for m in outcome.messages if m.get("role") == "tool"]
+    told = [arguments for [(_, arguments)], reply in zip(script, replies) if "was not filled in" in reply]
+    assert told == [{"url": url_with_token}, {"selector": "#cv", "file": url_with_token}]
 
     user_prompt = next(m["content"] for m in outcome.messages if m.get("role") == "user")
-    assert signed_url not in user_prompt
-    assert signature not in user_prompt and credential_value not in user_prompt
-    assert token in user_prompt
+    shown = next(m["content"] for m in outcome.messages if m.get("name") == "load_skill") if in_skill else user_prompt
+    assert signature not in user_prompt + shown and credential_value not in user_prompt + shown
+    assert token in shown
     assert plain_url in user_prompt  # nosemgrep: incomplete-url-substring-sanitization
 
     assert outcome.status == "failed"
@@ -1511,6 +1555,9 @@ async def test_engine_hands_an_unsaved_download_completion_back_once_through_the
         reads.append(1)
         return {"capture_failed": 1}
 
+    async def untold_downloads(_batch: str) -> dict[str, str]:
+        return {"refused:g1": "The file big.bin was not saved."}
+
     outcome = await run_task_v3_agent_loop(
         page_provider=_fixed_page_provider(_FakePage()),
         llm_caller=_ScriptedCaller(
@@ -1522,13 +1569,14 @@ async def test_engine_hands_an_unsaved_download_completion_back_once_through_the
         goal="download the file",
         download_settle=_no_download_pending,
         unsaved_downloads=unsaved_downloads,
+        untold_downloads=untold_downloads,
     )
 
     assert outcome.status == "failed"
     assert reads == [1]
     results = [str(m["content"]) for m in outcome.messages if m.get("role") == "tool" and m.get("name") == "finish"]
     assert len(results) == 2, results
-    assert "capture_failed: 1" in results[0]
+    assert "capture_failed: 1" in results[0] and "The file big.bin was not saved." in results[0]
 
 
 @pytest.mark.asyncio
@@ -2296,9 +2344,6 @@ async def test_the_answer_audit_wraps_the_run_tools_and_sees_the_instructions(mo
     monkeypatch.setattr(app.AGENT_FUNCTION, "task_v3_answer_basis_audit", hook)
     monkeypatch.setattr(engine_mod, "apply_answer_basis_audit", spy)
     signed = "https://files.example.test/uploads/deadbeef/resume.pdf?token=eyJhbGciOiJIUzI1NiJ9.c2lnbmVk.QQ"
-    cover = "https://files.example.test/uploads/cafef00d/cover.pdf?token=placeholder-signature"
-    # Two URLs in one page value, the second JSON-quoted: the quoted span carries \n and \" escapes.
-    page_value = json.dumps(f"{signed}\n{json.dumps(cover)}", ensure_ascii=False)
     page_goal = GoalSources(owner={"navigation_goal": ["Apply with the file "]}, page={"navigation_goal": [signed]})
     callers = []
     for page_free, untrusted, sources in (
@@ -2316,7 +2361,6 @@ async def test_the_answer_audit_wraps_the_run_tools_and_sees_the_instructions(mo
             parameters={"resume": "text", "file": signed},
             page_free=page_free,
             unlisted_reask_instructions_untrusted=untrusted,
-            presented_goal=f"PAGE NOTE Apply with the files ⟦{page_value}⟧" if sources else None,
             goal_sources=sources,
         )
 
@@ -2337,13 +2381,11 @@ async def test_the_answer_audit_wraps_the_run_tools_and_sees_the_instructions(mo
     assert "Answer citizenship" not in str(flagged["goal_sources"].owner)
     assert list(both["goal_sources"].owner) == ["navigation_goal"] and "eyJhbGci" not in str(both["goal_sources"])
     assert set(both["goal_sources"].page) == {"navigation_goal", "workflow_system_prompt"}
-    # Only the acting model reads the presented goal.
+    # The acting model reads the same goal whether or not the audit is told a part of it came from a page.
     first_turns = [str(caller.message_history[:2]) for caller in callers]
-    assert "PAGE NOTE" in first_turns[3] and not any("PAGE NOTE" in turn for turn in first_turns[:3])
-    # Signed URLs quoted inside a page span are masked to their own tokens; only the page-free run keeps them verbatim.
+    assert first_turns[3] == first_turns[2]
+    # Its signed URLs are masked; only the page-free run keeps them verbatim.
     assert ["eyJhbGci" in turn for turn in first_turns] == [False, True, False, False]
-    assert all(OpaqueUrlRefs(masked=None, refs={}).derive(url) in first_turns[3] for url in (signed, cover))
-    assert "PAGE NOTE" not in both["goal"]
 
 
 @pytest.mark.asyncio
@@ -2583,7 +2625,8 @@ _COMBOBOX_BULLET = (
     "AFTER you type, and the raw text you type is NOT accepted until you pick a suggestion. Use the "
     "`select_combobox` tool (selector + value) for these — it types, waits for the suggestions to render, selects "
     "the best-matching one, and verifies the field committed. Do NOT `type` into them or press keys on your own "
-    "initiative. If `select_combobox` returns an error, the field is genuinely unfilled — never treat it as done. "
+    "initiative. If `select_combobox` returns an error, the field is genuinely unfilled — never treat it as done "
+    "— unless the error says the field may already hold the value: then check what the page shows. "
     "Act on what that error tells you rather than substituting a value of your own: this field commits only the "
     "suggestions the page itself offers, and those are often coarser than the value you hold."
 )
@@ -2788,7 +2831,7 @@ async def _system_prompt_for_run() -> str:
     return next(m for m in outcome.messages if m.get("role") == "system")["content"]
 
 
-_SYSTEM_PROMPT_SHA256 = "168e61e586df46b448995f2c475be219d11fbb8801a0bac114d6bec7dbdddecc"
+_SYSTEM_PROMPT_SHA256 = "cb330d2c23d5fc0102ab893d2fdfd2ea4aafef77d5e032c2cea954995df7b23a"
 _PAGE_FREE_SYSTEM_PROMPT_SHA256 = "f2467a7f82ea2db5e08b6da7576a3e58371295af0569cfe143d59903d2580f37"
 
 
@@ -3092,21 +3135,46 @@ async def test_block_completion_judge_never_judges_a_block_that_entered_a_secret
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize(("extra_chars", "judged"), [(0, True), (1, False)], ids=["at_cap", "over_cap"])
+@pytest.mark.parametrize(
+    ("extra_chars", "skill_body", "approved", "judged"),
+    [
+        (0, "", True, True),
+        (1, "", True, False),
+        (0, "s" * 15_000 + " LAST RULE", True, True),
+        (0, "A rule read off a page.", False, True),
+    ],
+    ids=["at_cap", "over_cap", "long_skill_is_judged_whole", "skill_nobody_applied_stays_out"],
+)
 async def test_block_completion_judge_never_judges_against_truncated_instructions(
-    monkeypatch: pytest.MonkeyPatch, extra_chars: int, judged: bool
+    monkeypatch: pytest.MonkeyPatch, extra_chars: int, skill_body: str, approved: bool, judged: bool
 ) -> None:
     # A rule that decides "done" can sit past the cap; judging against a prefix could fail a correct completion.
     prompts: list[str] = []
+    sample = "Another applicant answered Yes."
+    skill = available_skill("saving", "organization", skill_body, **{"references/sample.md": sample})
+    skill = replace(skill, person_approved=approved)
+    skills = TaskV3Skills(SkillSession([skill], agent="task_v3"))
+    finish = ("finish", {"status": "completed", "reason": "done"})
     _outcome, (verdict,) = await _run_then_judge_block(
         monkeypatch,
         _achieving_judge(prompts),
+        script=[
+            [("read_skill_resource", {"name": "saving", "path": "SKILL.md"})],
+            [("read_skill_resource", {"name": "saving", "path": "references/sample.md"})],
+            [finish],
+        ]
+        if skill_body
+        else None,
         goal="Save the form.",
         goal_instructions="r" * (INSTRUCTIONS_MAX_CHARS + extra_chars),
+        skills=skills if skill_body else None,
     )
 
     assert len(prompts) == (1 if judged else 0)
     assert verdict.skipped_reason == (None if judged else "instructions_too_long")
+    if skill_body:
+        assert (skill_body in prompts[0]) is approved
+        assert sample not in prompts[0]
 
 
 @pytest.mark.asyncio
@@ -3365,24 +3433,21 @@ async def test_a_slow_premise_check_logs_after_the_run_ends_under_the_runs_own_i
         return [log["why"] for log in logs if log["event"] == "taskv3 terminate premise"]
 
     with skyvern_context.scoped(SkyvernContext(task_id="tsk_premise")) as run_context, capture_logs() as logs:
-        outcome = await asyncio.wait_for(
-            run_task_v3_agent_loop(
-                page_provider=_fixed_page_provider(_FakePage()),
-                llm_caller=slow,
-                goal="Open the statements.",
-                unlisted_reask_criteria=("", "the statements link is not on the page"),
-                step=SimpleNamespace(step_id="stp_premise"),
-            ),
-            timeout=1.0,
+        # No time limit: a finish that waited for the check would return only after the check's own judge timeout
+        # logged a verdict, failing the assert that none was logged.
+        outcome = await run_task_v3_agent_loop(
+            page_provider=_fixed_page_provider(_FakePage()),
+            llm_caller=slow,
+            goal="Open the statements.",
+            unlisted_reask_criteria=("", "the statements link is not on the page"),
+            step=SimpleNamespace(step_id="stp_premise"),
         )
         assert outcome.status == "terminated"
         assert premise_whys() == []
         # What the block does once it ends; the shared context then belongs to the next block.
         run_context.task_id = None
         release.set()
-        async with asyncio.timeout(5):
-            while not premise_whys():
-                await asyncio.sleep(0.01)
+        await asyncio.gather(*asyncio.all_tasks() - {asyncio.current_task()}, return_exceptions=True)
 
     assert premise_whys() == ["skipped:unparseable"]
     assert checked_under == ["tsk_premise"]

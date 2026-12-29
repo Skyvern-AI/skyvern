@@ -29,6 +29,7 @@ from skyvern.forge.sdk.api.files import (
     make_run_temp_directory,
     parse_uri_to_path,
     register_local_download_root,
+    wait_for_pending_renames,
 )
 from skyvern.forge.sdk.artifact.download_save_budget import extend_download_save_timeout
 from skyvern.forge.sdk.artifact.models import Artifact, ArtifactType, LogEntityType
@@ -884,6 +885,7 @@ class LocalStorage(BaseStorage):
             )
             for artifact in snapshots.values()
         ]
+        await wait_for_pending_renames(Path(download_dir))
         files_and_folders = os.listdir(download_dir)
         stop = threading.Event()
         for file_or_folder in files_and_folders:

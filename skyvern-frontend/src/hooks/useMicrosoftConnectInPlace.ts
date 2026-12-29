@@ -84,7 +84,7 @@ export function useMicrosoftConnectInPlace(
   const pending = useRef<{
     state: string;
     credentialId?: string;
-    scopeProfile: MicrosoftOAuthScopeProfile;
+    requiredScopes: readonly string[];
   } | null>(null);
   const attempt = useRef(0);
   const channelReady = useRef(false);
@@ -96,6 +96,7 @@ export function useMicrosoftConnectInPlace(
   const [unconfirmed, setUnconfirmed] = useState<{
     credential: MicrosoftOAuthCredential;
     scopeProfile: MicrosoftOAuthScopeProfile;
+    requiredScopes: readonly string[];
   } | null>(null);
   const reconnectPolicy = useMicrosoftReconnectPolicy();
   const sharesAccounts = useRef(false);
@@ -137,7 +138,7 @@ export function useMicrosoftConnectInPlace(
           result.credentialId !== pending.current.credentialId)
       )
         return;
-      const { scopeProfile, credentialId: reconnectedId } = pending.current;
+      const { requiredScopes, credentialId: reconnectedId } = pending.current;
       pending.current = null;
       const credentialId = result.credentialId;
       const currentAttempt = attempt.current;
@@ -155,12 +156,7 @@ export function useMicrosoftConnectInPlace(
           if (
             credential &&
             isMicrosoftOAuthCredentialActive(credential) &&
-            hasMicrosoftOAuthCredentialScopes(
-              credential,
-              scopeProfile === "outlook_mail_organize"
-                ? MICROSOFT_MAIL_ORGANIZE_SCOPES
-                : MICROSOFT_MAIL_REQUIRED_SCOPES,
-            )
+            hasMicrosoftOAuthCredentialScopes(credential, requiredScopes)
           ) {
             await queryClient.cancelQueries({
               queryKey: ["microsoftOAuthCredentials"],
@@ -185,13 +181,13 @@ export function useMicrosoftConnectInPlace(
             callback.current(credentialId, credential);
           } else {
             toast({
-              title: "Could not verify the connected Outlook account",
+              title: "Could not verify the connected Microsoft account",
               variant: "destructive",
             });
           }
         } catch {
           toast({
-            title: "Could not verify the connected Outlook account",
+            title: "Could not verify the connected Microsoft account",
             variant: "destructive",
           });
         }
@@ -210,6 +206,7 @@ export function useMicrosoftConnectInPlace(
   const start = async (
     credentialId: string | undefined,
     scopeProfile: MicrosoftOAuthScopeProfile,
+    requiredScopes: readonly string[],
   ) => {
     if (connectOnWebsite("Microsoft")) return;
     if (!channelReady.current) {
@@ -255,7 +252,14 @@ export function useMicrosoftConnectInPlace(
         setWaiting(false);
         return;
       }
-      pending.current = { state: response.state, credentialId, scopeProfile };
+      pending.current = {
+        state: response.state,
+        credentialId,
+        requiredScopes:
+          scopeProfile === "outlook_mail_organize"
+            ? MICROSOFT_MAIL_ORGANIZE_SCOPES
+            : requiredScopes,
+      };
       const authorizeUrl = googleOAuthPopupAuthorizeUrl(
         response.authorize_url,
         response.state,
@@ -293,12 +297,13 @@ export function useMicrosoftConnectInPlace(
   const connect = async (
     credential?: MicrosoftOAuthCredential,
     scopeProfile: MicrosoftOAuthScopeProfile = "outlook_mail",
+    requiredScopes: readonly string[] = MICROSOFT_MAIL_REQUIRED_SCOPES,
   ) => {
     if (credential && reconnectPolicy(credential, scopeProfile) === "confirm") {
-      setUnconfirmed({ credential, scopeProfile });
+      setUnconfirmed({ credential, scopeProfile, requiredScopes });
       return;
     }
-    await start(credential?.id, scopeProfile);
+    await start(credential?.id, scopeProfile, requiredScopes);
   };
   return {
     connect,
@@ -312,7 +317,11 @@ export function useMicrosoftConnectInPlace(
       onConfirm: () => {
         if (!unconfirmed) return;
         setUnconfirmed(null);
-        void start(unconfirmed.credential.id, unconfirmed.scopeProfile);
+        void start(
+          unconfirmed.credential.id,
+          unconfirmed.scopeProfile,
+          unconfirmed.requiredScopes,
+        );
       },
     },
   };

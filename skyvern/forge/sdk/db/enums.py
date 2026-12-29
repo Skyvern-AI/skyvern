@@ -13,7 +13,7 @@ class OrganizationAuthTokenType(StrEnum):
     google_oauth_client_config = "google_oauth_client_config"
     twilio_credential = "twilio_credential"
     webhook_headers = "webhook_headers"
-    # Not a secret: the row's token is the id of the API key the organization chose to sign its webhooks, or "default".
+    # Not a secret: the row's token is the id of the API key the organization made its default, or "default".
     webhook_signing_key = "webhook_signing_key"
 
 
@@ -58,6 +58,7 @@ class WorkflowRunTriggerType(StrEnum):
     - job_recipe_extract: Launched by a job recipe extract request
     - job_recipe_apply: Launched by a job recipe apply request
     - seo_recipe_submit: Launched by an SEO recipe directory submission
+    - integration_action: One integration action run on its own, with no saved workflow of the caller's
     """
 
     manual = "manual"
@@ -69,6 +70,7 @@ class WorkflowRunTriggerType(StrEnum):
     job_recipe_extract = "job_recipe_extract"
     job_recipe_apply = "job_recipe_apply"
     seo_recipe_submit = "seo_recipe_submit"
+    integration_action = "integration_action"
 
 
 PERSON_STARTED_TRIGGER_TYPES = frozenset(

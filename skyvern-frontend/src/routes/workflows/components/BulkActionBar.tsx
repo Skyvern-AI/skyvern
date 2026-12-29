@@ -20,10 +20,8 @@ import {
 import { useCredentialGetter } from "@/hooks/useCredentialGetter";
 import { useFeatureFlag } from "@/hooks/useFeatureFlag";
 import { DISABLE_LEGACY_ENGINES_FLAG } from "@/util/featureFlags";
-import {
-  dropLegacyEnginesFromYaml,
-  toBackendYaml,
-} from "../importWorkflowYaml";
+import { dropLegacyEnginesFromYaml } from "../importWorkflowYaml";
+import { toBackendYaml } from "@/util/backendYaml";
 import { bulkResultToast } from "@/util/bulkResultToast";
 import {
   BULK_CONCURRENCY_LIMIT,

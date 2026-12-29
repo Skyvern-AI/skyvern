@@ -2,6 +2,7 @@ import asyncio
 import copy
 import difflib
 import functools
+import heapq
 import json
 import os
 import re
@@ -9,7 +10,7 @@ import string
 import threading
 import weakref
 from collections import Counter
-from collections.abc import Awaitable, Callable, Collection, Iterable, Mapping, Sequence
+from collections.abc import Awaitable, Callable, Collection, Iterable, Iterator, Mapping, Sequence
 from collections.abc import Set as AbstractSet
 from contextlib import suppress
 from dataclasses import dataclass
@@ -122,6 +123,7 @@ from skyvern.utils.redacted_input_values import (
 )
 from skyvern.utils.secret_redaction import (
     MIN_NUMERIC_SECRET_LENGTH,
+    MIN_SECRET_LENGTH,
     MIN_UNANCHORED_SECRET_LENGTH,
     collect_redactable_secret_values,
     collect_secret_values_at_any_length,
@@ -624,20 +626,46 @@ def _secret_values_to_mask(secrets: Mapping[str, Any], excluded_secret_ids: set[
     }
 
 
-def _maskable_substrings(secret_values: set[str]) -> list[str]:
-    # Longest first: a registered slice of a secret masked before it would leave the rest behind.
-    return [
-        secret for secret in sorted(secret_values, key=len, reverse=True) if len(secret) >= SECRET_SUBSTRING_MIN_LENGTH
-    ]
+def _maskable_substrings(
+    secret_values: set[str],
+    redacted_inputs: Collection[str] = (),
+    shortest_secret: int = SECRET_SUBSTRING_MIN_LENGTH,
+) -> set[str]:
+    secrets = {secret for secret in secret_values if len(secret) >= shortest_secret}
+    return secrets.union(value for value in redacted_inputs if len(value) >= MIN_SECRET_LENGTH)
 
 
-def _mask_values(data: Any, mask: str, secret_values: set[str], substrings: list[str]) -> Any:
+def _places(text: str, value: str) -> Iterator[tuple[int, int]]:
+    start = text.find(value)
+    while start >= 0:
+        end = start + len(value)
+        following = text.find(value, start + 1)
+        if start < following < end:
+            # The distance between two overlapping places is a period of the value, so a further place at that
+            # distance needs only its last letters compared. A new search would compare the whole value each time.
+            step = value[start - following :]
+            while text.startswith(step, end):
+                end += len(step)
+            following = text.find(value, end - len(value) + 1)
+        yield start, end
+        start = following
+
+
+def _mask_text(text: str, mask: str, substrings: set[str]) -> str:
+    # One value can be a part of another or overlap it, so each joined stretch of them gets one mask.
+    present = [value for value in substrings if value in text]
+    masked: list[str] = []
+    end = 0
+    for start, stop in heapq.merge(*(_places(text, value) for value in present)):
+        if start >= end:
+            masked += [text[end:start], mask]
+        end = max(end, stop)
+    return "".join([*masked, text[end:]])
+
+
+def _mask_values(data: Any, mask: str, secret_values: set[str], substrings: set[str]) -> Any:
     if isinstance(data, str):
-        if data in secret_values:
-            return mask
-        for secret in substrings:
-            data = data.replace(secret, mask)
-        return data
+        return mask if data in secret_values else _mask_text(data, mask, substrings)
     # Keys are masked as well as values: authored code is free to build {code: True}, and a
     # key carrying a secret is as readable in stored output as a value carrying one. Two keys
     # that both mask to the same string collapse into one entry, which is preferred to leaking.
@@ -1755,16 +1783,21 @@ class WorkflowRunContext:
             return data
         return _mask_values(data, mask, secret_values, _maskable_substrings(secret_values))
 
-    async def mask_secrets_in_data_off_loop(self, data: Any) -> Any:
+    async def mask_secrets_in_data_off_loop(
+        self, data: Any, *, redacted_inputs: bool = False, shortest_secret: int = SECRET_SUBSTRING_MIN_LENGTH
+    ) -> Any:
         """`mask_secrets_in_data` in a worker thread, for data that only the caller holds."""
-        while secret_values := _secret_values_to_mask(self.secrets):
-            masked = await asyncio.to_thread(
-                _mask_values, data, "*****", secret_values, _maskable_substrings(secret_values)
-            )
+        inputs = self.redacted_values - {""} if redacted_inputs else frozenset()
+        while True:
+            secret_values = _secret_values_to_mask(self.secrets)
+            values = secret_values | inputs
+            if not values:
+                return data
+            substrings = _maskable_substrings(secret_values, inputs, shortest_secret)
+            masked = await asyncio.to_thread(_mask_values, data, "*****", values, substrings)
             # Another block of the run can register a secret in the meantime.
             if _secret_values_to_mask(self.secrets) == secret_values:
                 return masked
-        return data
 
     def build_workflow_run_summary(self) -> dict[str, Any]:
         """

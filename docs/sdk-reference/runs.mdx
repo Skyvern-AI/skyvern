@@ -424,7 +424,7 @@ Default: `None`
 | `workflow_permanent_id` | `str \| None` |  |
 | `workflow_deleted` | `bool \| None` |  |
 | `script_run` | `bool \| None` |  |
-| `trigger_type` | `"manual" \| "mcp" \| "api" \| "scheduled" \| "webhook" \| "event" \| "job_recipe_extract" \| "job_recipe_apply" \| "seo_recipe_submit" \| None` |  |
+| `trigger_type` | `"manual" \| "mcp" \| "api" \| "scheduled" \| "webhook" \| "event" \| "job_recipe_extract" \| "job_recipe_apply" \| "seo_recipe_submit" \| "integration_action" \| None` |  |
 | `created_by` | `str \| None` | ID of the user who started the run |
 | `requested_by` | `str \| None` | ID of the user who asked Ember to start the run, when Ember started it |
 | `failure_reason` | `str \| None` | Why the run failed before it started. Null for a run that started |
@@ -781,11 +781,11 @@ await skyvern.update_webhook_headers(
 **Parameters**
 
 <ParamField path={"headers"} type={"dict[str, str]"} required>
-Up to ten headers. Use `***` to keep a saved value with the same name. Send `{}` to clear all headers.
+The headers to send. Use `***` to keep a saved value with the same name. Send `{}` to clear all headers.
 </ParamField>
 
 <ParamField path={"origins"} type={"Sequence[str] | None"}>
-One to ten HTTP or HTTPS origins when headers are set.
+HTTP or HTTPS origins that receive the headers. Send at least one when you set headers.
 
 Sent only when you pass it
 </ParamField>

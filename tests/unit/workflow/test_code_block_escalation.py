@@ -68,6 +68,7 @@ from skyvern.forge.sdk.workflow.models.parameter import (
     WorkflowParameter,
     WorkflowParameterType,
 )
+from skyvern.forge.sdk.workflow.models.run_limits import LimitReached
 from skyvern.forge.sdk.workflow.models.workflow import WorkflowDefinition, WorkflowRun
 from skyvern.forge.sdk.workflow.reached_download_target import (
     GENERATED_FILE_ARTIFACT_IDS_KEY,
@@ -797,6 +798,7 @@ def _install_db_fakes(
     downloaded_files: list[FileInfo] | None = None,
     extracted_information: ExtractedInformation | _Unset = _UNSET,
     ember_lineage: bool = False,
+    limit_reached: LimitReached | None = None,
 ) -> dict[str, Any]:
     created_task = _FakeTask("tsk_escalation", TaskStatus.running)
     updated_after_run = _FakeTask("tsk_escalation", final_status, extracted_information=extracted_information)
@@ -834,6 +836,8 @@ def _install_db_fakes(
     async def _execute_step(*args: object, **kwargs: object) -> tuple[None, None, None]:
         state["execute_step_calls"] += 1
         state["execute_step_kwargs"] = kwargs
+        if limit_reached is not None:
+            skyvern_context.ensure_context().task_limits_reached[created_task.task_id] = limit_reached
         return None, None, None
 
     async def _get_current_attempt_downloaded_files(*args: object, **kwargs: object) -> list[FileInfo]:
@@ -3951,7 +3955,7 @@ async def test_heal_max_steps_capped_by_org(
     ai_fallback_flag("o_test")
     monkeypatch.setattr("skyvern.config.settings.MAX_STEPS_PER_RUN", 25, raising=False)
     monkeypatch.setattr(CodeBlock, "record_output_parameter_value", AsyncMock(return_value=None))
-    # Org caps runs at 4 steps; the heal must not exceed it even though the global default is 25.
+    # The task carries the org's own limit, not the global default of 25. Task V3 applies its floor later.
     state = _install_db_fakes(
         monkeypatch,
         final_status=TaskStatus.completed,
@@ -3997,7 +4001,8 @@ async def test_recovery_child_block_created_and_finalized(
 ) -> None:
     ai_fallback_flag("o_test")
     monkeypatch.setattr(CodeBlock, "record_output_parameter_value", AsyncMock(return_value=None))
-    state = _install_db_fakes(monkeypatch, final_status=TaskStatus.completed)
+    limit = LimitReached(name="max_seconds", value=1800)
+    state = _install_db_fakes(monkeypatch, final_status=TaskStatus.completed, limit_reached=limit)
     block = _make_code_block(steps=[CodeBlockStep(description="download", line_start=1, line_end=1)])
     exc = RuntimeError("rotted selector")
 
@@ -4013,7 +4018,9 @@ async def test_recovery_child_block_created_and_finalized(
     assert rb["block_type"] == BlockType.TASK
     assert rb["label"]
     # the recovery block is finalized to the heal outcome, not left dangling in `running`.
-    assert any(u.get("status") == BlockStatus.completed for u in state["recovery_block_updates"])
+    completed = next(u for u in state["recovery_block_updates"] if u.get("status") == BlockStatus.completed)
+    assert completed["output"] == {"limit_reached": limit.model_dump()}
+    assert result.output_parameter_value == {"report": "ok"}
 
 
 @pytest.mark.asyncio

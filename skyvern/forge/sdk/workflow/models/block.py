@@ -108,6 +108,7 @@ from skyvern.constants import (
     FILE_PARSER_LLM_CALL_TIMEOUT_SECONDS,
     GET_DOWNLOADED_FILES_TIMEOUT,
     MAX_FILE_PARSE_INPUT_TOKENS,
+    MAX_IN_MEMORY_FILE_MB,
     MAX_PDF_OCR_PAGES,
     MAX_UPLOAD_FILE_COUNT,
     NAVIGATION_MAX_RETRY_TIME,
@@ -116,12 +117,13 @@ from skyvern.constants import (
     PROXY_TRANSPORT_NAV_ERRORS,
     SAVE_DOWNLOADED_FILES_TIMEOUT,
 )
-from skyvern.errors.errors import UserDefinedError
+from skyvern.errors.errors import BROWSER_DOWNLOAD_FAILED_REASON, UserDefinedError
 from skyvern.exceptions import (
     BROWSER_CONNECTION_LOST_ERROR_CODE,
     CODE_BLOCK_BROWSER_ACCESS_REFUSED_ERROR_CODE,
     CODE_BLOCK_BROWSER_CAPTURE_FAILED_ERROR_CODE,
     CODE_BLOCK_BROWSER_NOT_ACQUIRED_ERROR_CODE,
+    GMAIL_NEEDS_RECONNECT_REASON,
     RUN_FINALIZED_ELSEWHERE_REASON,
     AzureConfigurationError,
     BlockedHost,
@@ -138,6 +140,7 @@ from skyvern.exceptions import (
     DownloadSaveIncompleteError,
     FailedToGetTOTPVerificationCode,
     FailedToNavigateToUrl,
+    GmailNeedsReconnect,
     InvalidUrl,
     MalformedBranchEvaluationError,
     MissingBrowserState,
@@ -187,6 +190,7 @@ from skyvern.forge.sdk.api.files import (
     is_remote_url,
     is_uploaded_file_id,
     list_downloading_files_in_directory,
+    may_be_renamed,
     observe_download_dir,
     parse_uri_to_path,
     resolve_local_or_download_file,
@@ -194,6 +198,7 @@ from skyvern.forge.sdk.api.files import (
     uploaded_file_id_for_local_uri,
     validate_local_file_path,
     wait_for_download_finished,
+    wait_for_pending_renames,
 )
 from skyvern.forge.sdk.api.llm.api_handler import LLMAPIHandler, handler_llm_key
 from skyvern.forge.sdk.api.llm.api_handler_factory import (
@@ -233,14 +238,14 @@ from skyvern.forge.sdk.artifact.storage.base import (
     list_run_cell_downloads,
 )
 from skyvern.forge.sdk.artifact.storage.unique_pdfs import run_stoppable_comparison, unique_pdf_paths
-from skyvern.forge.sdk.artifact.utils import load_verified_cell_download, write_cell_download_copy
+from skyvern.forge.sdk.artifact.utils import publish_cell_download_copy, verified_cell_download
 from skyvern.forge.sdk.core import skyvern_context
 from skyvern.forge.sdk.core.aiohttp_helper import aiohttp_request
 from skyvern.forge.sdk.core.hashing import diagnostic_fingerprint
 from skyvern.forge.sdk.core.skyvern_context import SkyvernContext
 from skyvern.forge.sdk.credential_site_policy import LoginSite, describe_release_scope
 from skyvern.forge.sdk.db.datetime_utils import naive_utc_now
-from skyvern.forge.sdk.db.enums import TaskType
+from skyvern.forge.sdk.db.enums import TaskType, WorkflowRunStatus
 from skyvern.forge.sdk.db.exceptions import NotFoundError
 from skyvern.forge.sdk.db.id import generate_action_id, generate_workflow_run_id
 from skyvern.forge.sdk.db.repositories.google_oauth import DISPATCH_ACCEPTED, DISPATCH_FAILED, GmailSendDispatch
@@ -287,6 +292,7 @@ from skyvern.forge.sdk.utils.pdf_parser import (
 )
 from skyvern.forge.sdk.utils.sanitization import sanitize_postgres_text
 from skyvern.forge.sdk.workflow import web_search
+from skyvern.forge.sdk.workflow.block_inputs import store_block_inputs
 from skyvern.forge.sdk.workflow.code_block_authorized_files import (
     AuthorizedFileAccessError,
     AuthorizedFileMaterialization,
@@ -419,7 +425,9 @@ from skyvern.forge.sdk.workflow.models.parameter import (
     WorkflowParameter,
     WorkflowParameterType,
     is_secret_input_parameter,
+    secret_parameter_values,
 )
+from skyvern.forge.sdk.workflow.models.run_limits import LimitReached
 from skyvern.forge.sdk.workflow.page_derived_templates import (
     LOOP_VALUE_ROOTS,
     RUN_OUTPUT_ROOTS,
@@ -458,6 +466,7 @@ from skyvern.schemas.browser_session_close import BrowserSessionCloseReason
 from skyvern.schemas.browser_session_kind import BrowserSessionKind
 from skyvern.schemas.browser_settings import requested_timezone_id
 from skyvern.schemas.emails import (
+    DEFAULT_EMAIL_SENDER,
     EmailBodyFormat,
     EmailTransport,
     GmailSendErrorCode,
@@ -547,8 +556,8 @@ from skyvern.webeye.cdp_download_interceptor import (
     MAX_FILE_SIZE_BYTES,
     ORIGINAL_FILENAME_MARKER,
     ORIGINAL_FILENAME_TEMPLATE_VARIABLE,
-    _payload_contradiction_reason,
     begin_replay_candidate_hold,
+    claimed_type_rejection,
     end_replay_candidate_holds,
     normalize_download_filename,
     replay_candidate_holds,
@@ -564,6 +573,7 @@ from skyvern.webeye.frame_documents import (
     looks_like_pdf,
     save_unshown_document,
 )
+from skyvern.webeye.native_downloads import listener_names_download, listener_saved_download
 from skyvern.webeye.navigation import (
     StartUrlSiteError,
     default_navigation_settle,
@@ -2615,7 +2625,9 @@ class Block(BaseModel, abc.ABC):
             # any effect; the FOR UPDATE admission read (not a plain get_workflow_run) waits behind an in-flight commit.
             async with app.DATABASE.workflow_runs.admit_workflow_run_block_dispatch(workflow_run_id) as admitted_run:
                 admitted_status = admitted_run.status
-            if admitted_status.is_final():
+            if admitted_status.is_final() and not _completed_run_admits_sdk_inline_action(
+                workflow_run_id, admitted_status
+            ):
                 LOG.info(
                     "Skipping block execution: workflow run reached a final status during block setup",
                     workflow_run_id=workflow_run_id,
@@ -2859,6 +2871,19 @@ def running_after_browser_loss(workflow_run_id: str) -> Iterator[None]:
 
 def _runs_after_browser_loss(workflow_run_id: str) -> bool:
     return _finally_after_browser_loss_run_id.get() == workflow_run_id
+
+
+def _completed_run_admits_sdk_inline_action(workflow_run_id: str, status: WorkflowRunStatus) -> bool:
+    # run_sdk_action marks the run it mints completed before the action runs, and SDK clients send that run id back
+    # on every later action; for that run alone completed is bookkeeping, while any other completed run still stops.
+    context = skyvern_context.current()
+    return (
+        status == WorkflowRunStatus.completed
+        and context is not None
+        and context.is_sdk_inline_action
+        and context.workflow_run_minted_by_sdk_action
+        and context.workflow_run_id == workflow_run_id
+    )
 
 
 async def _block_refusal_reason(organization_id: str | None) -> str | None:
@@ -3842,6 +3867,7 @@ class BaseTaskBlock(Block):
                 task_output.failure_category = task_block_failure_category(
                     task_output.failure_category, updated_task.status, updated_task.failure_reason
                 )
+                task_output.limit_reached = current_context.task_limits_reached.get(updated_task.task_id)
                 output_parameter_value = await self.task_output_value(task_output, updated_task)
                 await self.record_output_parameter_value(workflow_run_context, workflow_run_id, output_parameter_value)
                 return await self.build_block_result(
@@ -6489,16 +6515,17 @@ async def _code_block_solve_captcha_builtin(
     browser_session_id: str | None = None,
     image: str | None = None,
     input: str | None = None,
+    recorded_output: dict[str, dict[str, str | None]] | None = None,
 ) -> bool:
     """With ``image`` and ``input`` selectors, type the image's OCR text into the input instead of running the
-    challenge ladder."""
+    challenge ladder. ``recorded_output`` receives the ladder's receipt, also when the call raises."""
     if (image is None) != (input is None):
         raise ValueError("solve_captcha takes both the image and input selectors, or neither.")
     if image is not None:
         _require_captcha_selector(image, "image")
         _require_captcha_selector(input, "input")
 
-    recorded_output: dict[str, dict[str, str | None]] = {}
+    output = {} if recorded_output is None else recorded_output
 
     async def solve() -> bool:
         if image is not None and input is not None:
@@ -6519,13 +6546,13 @@ async def _code_block_solve_captcha_builtin(
                 probe_child_frames=True,
             )
             record.challenge = outcome
-            recorded_output["challenge"] = outcome.receipt()
+            output["challenge"] = outcome.receipt()
             if outcome.status in (ChallengeStatus.UNSOLVED, ChallengeStatus.UNSUPPORTED):
                 raise CodeBlockCaptchaError("CAPTCHA could not be solved.")
             return outcome.status is ChallengeStatus.SOLVED
 
     if isinstance(page, RecordingPage):
-        return await page._record_solve_captcha(solve, workflow_run_id=workflow_run_id, extra_output=recorded_output)
+        return await page._record_solve_captcha(solve, workflow_run_id=workflow_run_id, extra_output=output)
     return await solve()
 
 
@@ -6969,10 +6996,12 @@ def _redact_codeblock_error_codes(
     return redacted_error_codes
 
 
-def _redact_codeblock_result(result: BlockResult, parameters: dict[str, Any]) -> BlockResult:
+def _redact_codeblock_result(
+    result: BlockResult, parameters: dict[str, Any], reason_fallback: str = CODE_BLOCK_GENERIC_FAILURE_REASON
+) -> BlockResult:
     return replace(
         result,
-        failure_reason=_redact_codeblock_failure_text(result.failure_reason, parameters),
+        failure_reason=_redact_codeblock_failure_text(result.failure_reason, parameters, reason_fallback),
         output_parameter_value=(
             app.AGENT_FUNCTION.redact_codeblock_parameter_values(result.output_parameter_value, parameters)
             if not result.success
@@ -7128,6 +7157,8 @@ async def _poll_code_block_otp(
             # The poll ends itself at the budget after a last read; this limit only stops a read that hangs.
             timeout=budget_seconds + _CODE_BLOCK_OTP_LAST_READ_GRACE_SECONDS,
         )
+    except GmailNeedsReconnect:
+        raise CodeBlockOTPError(GMAIL_NEEDS_RECONNECT_REASON) from None
     except (asyncio.TimeoutError, NoTOTPVerificationCodeFound, FailedToGetTOTPVerificationCode):
         raise _otp_wait_failure(
             totp_identifier, expected_otp_type, email_context, raw_context, budget_seconds, webhook_context
@@ -7469,9 +7500,9 @@ async def _code_block_click_and_claim_download_builtin(
     frame_document_dir: str | None = None,
     on_frame_saved: Callable[[SavedFrameDocument], None] | None = None,
 ) -> str:
-    """Clicks ``selector`` (or runs ``action``) once and confirms the download it fires, returning the sanitized
-    suggested filename; bytes the browser delivered are never touched, since the run's destination already has a
-    writer. The frame-document saver is the only writer of a document the click left in a frame the browser neither
+    """Clicks ``selector`` (or runs ``action``) once and confirms the download. Returns the file's name in the run
+    or the website's suggested name in browser sessions and attached browsers. The run's writer saves browser downloads.
+    The frame-document saver is the only writer of a document the click left in a frame the browser neither
     showed nor saved, and only when ``frame_document_dir`` is set."""
 
     def _record(outcome: DownloadClaimOutcome) -> None:
@@ -7700,6 +7731,14 @@ async def _code_block_click_and_claim_download_builtin(
     if failure:
         _record("raised")
         raise CodeBlockDownloadClaimError(f"The browser download did not complete: {failure}")
+    if listener_names_download(download, page.context):
+        listener_save = await listener_saved_download(download, _DOWNLOAD_CLAIM_EVIDENCE_TIMEOUT_SECONDS)
+        if listener_save is None or (
+            frame_document_dir is not None and listener_save.path.parent.resolve() != Path(frame_document_dir).resolve()
+        ):
+            _record("raised")
+            raise CodeBlockDownloadClaimError(BROWSER_DOWNLOAD_FAILED_REASON)
+        summary = listener_save.path.name
     _record("returned_proven")
     return summary
 
@@ -9763,6 +9802,7 @@ async def wrapper({default_args}):
         organization_id: str | None,
         failure_reason: str | None = None,
         error_codes: list[str] | None = None,
+        limit_reached: LimitReached | None = None,
     ) -> None:
         # The child recovery block surfaces the heal's actions on the run timeline (parented to the code
         # block); keep its status synced with the heal outcome so it doesn't dangle in `running`.
@@ -9773,6 +9813,7 @@ async def wrapper({default_args}):
                 workflow_run_block_id=recovery_block_id,
                 organization_id=organization_id,
                 status=status,
+                output={"limit_reached": limit_reached.model_dump()} if limit_reached is not None else None,
                 failure_reason=failure_reason,
                 error_codes=error_codes,
                 outcome_authority_for_run=block_outcome_authority,
@@ -9959,8 +10000,8 @@ async def wrapper({default_args}):
             if notes_section := workflow_run_context.resolve_block_notes_section(self.label):
                 workflow_system_prompt = "\n\n".join(part for part in (workflow_system_prompt, notes_section) if part)
             task_order, task_retry = await BaseTaskBlock.get_task_order(workflow_run_id, 0)
-            # Bound by the global default but never above the org's per-run cap — execute_step gives
-            # task.max_steps_per_run precedence over organization.max_steps_per_run.
+            # The lower of the global default and the org's per-run cap — execute_step gives
+            # task.max_steps_per_run precedence over the org's. Task V3 raises it to its step floor.
             heal_max_steps = settings.MAX_STEPS_PER_RUN
             if organization.max_steps_per_run is not None:
                 heal_max_steps = min(heal_max_steps, organization.max_steps_per_run)
@@ -10111,8 +10152,7 @@ async def wrapper({default_args}):
             previous_task_id = current_context.task_id
             current_context.task_id = escalation_task.task_id
             try:
-                # execute_step self-drives to a terminal across multiple steps (execute_all_steps),
-                # bounded by the task's max_steps_per_run — not a single step.
+                # On Task V3 this one call runs the whole task to a terminal status, not a single step.
                 await app.agent.execute_step(
                     organization=organization,
                     task=escalation_task,
@@ -10207,7 +10247,12 @@ async def wrapper({default_args}):
                     await self.record_output_parameter_value(
                         workflow_run_context, workflow_run_id, output_parameter_value
                     )
-                await self._finalize_recovery_block(recovery_block_id, BlockStatus.completed, organization_id)
+                await self._finalize_recovery_block(
+                    recovery_block_id,
+                    BlockStatus.completed,
+                    organization_id,
+                    limit_reached=current_context.task_limits_reached.get(escalation_task.task_id),
+                )
                 return await self.build_block_result(
                     success=True,
                     failure_reason=None,
@@ -10592,6 +10637,7 @@ async def wrapper({default_args}):
         session_bound: bool,
         attempt_started_at: datetime | None,
         download_binding_kind: str | None = None,
+        download_operation_invoked: bool = False,
         result: dict[str, Any] | list | str | None = None,
         withdrawn_artifact_ids: frozenset[str] = frozenset(),
     ) -> dict[str, Any] | None:
@@ -10640,6 +10686,7 @@ async def wrapper({default_args}):
                 workflow_run_block_id=workflow_run_block_id,
                 session_bound=session_bound,
                 download_run_id=resolved_download_id,
+                download_operation_invoked=download_operation_invoked,
             )
         output, _ = await self._bind_and_grade_downloads(
             engine=engine,
@@ -10840,6 +10887,7 @@ async def wrapper({default_args}):
         download_dir_before: set[tuple[str, int, int]] | None = None,
         attempt_started_at: datetime | None = None,
         redaction_parameters: dict[str, Any] | None = None,
+        parameter_names: Collection[str] = (),
         download_claim_outcome: DownloadClaimOutcome | None = None,
         failed_nav_error_code: str | None = None,
         # Read by the caller before this runs, since AI fallback can navigate away from the failing tab.
@@ -11092,7 +11140,11 @@ async def wrapper({default_args}):
                         result = replace(result, failure_reason=base)
                     else:
                         scrubbed_note = None
-                result = _redact_codeblock_result(result, resolved_redaction_parameters)
+                reason_fallback = CODE_BLOCK_GENERIC_FAILURE_REASON
+                if code_failure_reason and result.failure_reason == code_failure_reason:
+                    # The caller has scrubbed this text already, so a pass that empties it must not replace it.
+                    reason_fallback = code_failure_reason
+                result = _redact_codeblock_result(result, resolved_redaction_parameters, reason_fallback)
                 if scrubbed_note:
                     result = replace(
                         result, failure_reason=_with_fallback_note(result.failure_reason or "", scrubbed_note)
@@ -11301,7 +11353,7 @@ async def wrapper({default_args}):
         # A capture can stand in only for a screenshot file this block's own code publishes, and only on the block's own
         # run: a child run downloads into its parent.
         capture_formats, capture_full_page, capture_withheld_because = _published_capture_formats(
-            self.code, resolved_redaction_parameters
+            self.code, parameter_names
         )
         if capture_withheld_because is not None and ".screenshot(" in self.code:
             LOG.info(
@@ -11625,6 +11677,12 @@ async def wrapper({default_args}):
                     secret_value = workflow_run_context.get_original_secret_value_or_none(value)
                     parameter_values[parameter.key] = secret_value if secret_value is not None else value
 
+            secret_values = app.AGENT_FUNCTION.codeblock_credential_redaction_parameters(
+                app.AGENT_FUNCTION.serialize_codeblock_parameters(
+                    secret_parameter_values(parameter_values, self.parameters, credential_parameter_keys)
+                ),
+                credential_parameter_keys,
+            )
             try:
                 errors = rendering_introduced_security_errors(
                     label=self.label, authored_code=authored_code, rendered_code=self.code
@@ -11646,13 +11704,7 @@ async def wrapper({default_args}):
                 download_log.close()
                 return await self.build_block_result(
                     success=False,
-                    failure_reason=_redact_codeblock_failure_text(
-                        str(selection_error),
-                        app.AGENT_FUNCTION.codeblock_credential_redaction_parameters(
-                            app.AGENT_FUNCTION.serialize_codeblock_parameters(parameter_values),
-                            credential_parameter_keys,
-                        ),
-                    ),
+                    failure_reason=_redact_codeblock_failure_text(str(selection_error), secret_values),
                     output_parameter_value=None,
                     status=BlockStatus.failed,
                     workflow_run_block_id=workflow_run_block_id,
@@ -11664,17 +11716,16 @@ async def wrapper({default_args}):
                 for key in sheets_read_parameter_keys:
                     parameter_values[key] = {k: v for k, v in parameter_values[key].items() if k != "cells"}
 
-            serialized_parameter_values = app.AGENT_FUNCTION.codeblock_credential_redaction_parameters(
-                app.AGENT_FUNCTION.serialize_codeblock_parameters(parameter_values), credential_parameter_keys
-            )
-
             def scrub_failure_reason(
                 value: str | None, fallback: str = CODE_BLOCK_GENERIC_FAILURE_REASON
             ) -> str | None:
-                return _redact_codeblock_failure_text(value, serialized_parameter_values, fallback)
+                return _redact_codeblock_failure_text(value, secret_values, fallback)
 
             def scrub_failed_block_result(result: BlockResult) -> BlockResult:
-                return _redact_codeblock_result(result, serialized_parameter_values)
+                # The engine has scrubbed this reason already, so a pass that empties it must not replace it.
+                return _redact_codeblock_result(
+                    result, secret_values, result.failure_reason or CODE_BLOCK_GENERIC_FAILURE_REASON
+                )
 
             LOG.info(
                 "CodeBlock runner selection at block",
@@ -11743,7 +11794,7 @@ async def wrapper({default_args}):
                     workflow_run_block_id=workflow_run_block_id,
                     organization_id=organization_id,
                     workflow_run_context=workflow_run_context,
-                    redaction_parameters=serialized_parameter_values,
+                    redaction_parameters=secret_values,
                     credential_release_guard=credential_release_guard if credential_release_guard.is_armed else None,
                     strategy_aware_typing=strategy_aware_typing,
                     playwright_input_defaults=playwright_input_defaults,
@@ -11871,6 +11922,50 @@ async def wrapper({default_args}):
                             else None
                         )
 
+                    async def record_saved_files(output: dict[str, Any] | list | str | None) -> dict[str, Any] | None:
+                        with contained_effect(
+                            "failed code block files",
+                            workflow_run_id=workflow_run_id,
+                            workflow_run_block_id=workflow_run_block_id,
+                        ):
+                            return await self._failure_output_with_downloads(
+                                engine="secure_runner",
+                                workflow_run_context=workflow_run_context,
+                                workflow_run_id=workflow_run_id,
+                                workflow_run_block_id=workflow_run_block_id,
+                                organization_id=organization_id,
+                                resolved_download_id=resolved_download_id,
+                                download_dir_before=download_dir_before,
+                                attempt_started_at=attempt_started_at,
+                                session_bound=session_download_lane_active(browser_state),
+                                download_binding_kind=download_binding_of(browser_state).value,
+                                download_operation_invoked=secure_code_block_result.download_operation_receipt
+                                is not None,
+                                result=output,
+                            )
+                        return None
+
+                    async def with_saved_files(result: BlockResult) -> BlockResult:
+                        output = await record_saved_files(result.output_parameter_value)
+                        if output is None or output == result.output_parameter_value:
+                            return result
+                        # The secure runner already wrote this row, without the files.
+                        with contained_effect(
+                            "failed code block row",
+                            workflow_run_id=workflow_run_id,
+                            workflow_run_block_id=workflow_run_block_id,
+                        ):
+                            await self.build_block_result(
+                                success=False,
+                                failure_reason=result.failure_reason,
+                                output_parameter_value=output,
+                                status=result.status,
+                                workflow_run_block_id=workflow_run_block_id,
+                                organization_id=organization_id,
+                                error_codes=result.error_codes or None,
+                            )
+                        return replace(result, output_parameter_value=output)
+
                     recorded = recorder.recorded_actions()
                     secure_failure = secure_code_block_result.failure
                     if (
@@ -11985,7 +12080,7 @@ async def wrapper({default_args}):
                                     workflow_run_block_id=workflow_run_block_id,
                                     organization_id=organization_id,
                                 )
-                                return engine_block_result
+                                return await with_saved_files(engine_block_result)
                             secure_error_codes = [secure_error_code] if secure_error_code else []
                             if secure_failure.nav_error_code and not is_registered_secret(
                                 secure_failure.nav_error_code, workflow_run_context
@@ -11996,7 +12091,7 @@ async def wrapper({default_args}):
                                 failure_output["failure_page_state"] = secure_failure_page_state
                             if secure_failure.document_failure is not None:
                                 failure_output["associated_navigation"] = associated_navigation_output(
-                                    secure_failure.document_failure, workflow_run_context, serialized_parameter_values
+                                    secure_failure.document_failure, workflow_run_context, secret_values
                                 )
                             if secure_failure.navigation_observation is not None:
                                 failure_output["navigation_observation"] = asdict(secure_failure.navigation_observation)
@@ -12006,9 +12101,13 @@ async def wrapper({default_args}):
                                 failure_output["code_failure"] = secure_failure.code_failure
                             if secure_failure.page_operation_budget is not None:
                                 failure_output["page_operation_budget"] = secure_failure.page_operation_budget
-                            await self.record_output_parameter_value(
-                                workflow_run_context, workflow_run_id, failure_output
-                            )
+                            recorded_output = await record_saved_files(failure_output)
+                            if recorded_output is None:
+                                await self.record_output_parameter_value(
+                                    workflow_run_context, workflow_run_id, failure_output
+                                )
+                            else:
+                                failure_output = recorded_output
                             await self._persist_captured_failure_final_url(
                                 final_url=secure_failure_page_state.get("final_url"),
                                 workflow_run_block_id=workflow_run_block_id,
@@ -12039,10 +12138,7 @@ async def wrapper({default_args}):
                                 status=BlockStatus.failed,
                                 workflow_run_block_id=workflow_run_block_id,
                                 organization_id=organization_id,
-                                error_codes=_redact_codeblock_error_codes(
-                                    secure_error_codes, serialized_parameter_values
-                                )
-                                or None,
+                                error_codes=_redact_codeblock_error_codes(secure_error_codes, secret_values) or None,
                             )
 
                         # The worker checks the failing tab before it closes the runner's opened tabs. Without its answer
@@ -12075,7 +12171,8 @@ async def wrapper({default_args}):
                             resolved_download_id=resolved_download_id,
                             download_dir_before=download_dir_before,
                             attempt_started_at=attempt_started_at,
-                            redaction_parameters=serialized_parameter_values,
+                            redaction_parameters=secret_values,
+                            parameter_names=parameter_values.keys(),
                             download_claim_outcome=(
                                 secure_code_block_result.download_operation_receipt.outcome
                                 if secure_code_block_result.download_operation_receipt is not None
@@ -12115,7 +12212,7 @@ async def wrapper({default_args}):
                         async def persist_secure_runner_failure() -> BlockResult:
                             # The secure runner's metadata-less failure arms return through
                             # codeblock.workflow._fail_block, which already persisted this result.
-                            return failed_result
+                            return await with_saved_files(failed_result)
 
                         return await self._publish_failure_result_with_evidence(
                             build_failure_result=persist_secure_runner_failure,
@@ -12399,7 +12496,7 @@ async def wrapper({default_args}):
                 or ""
             )
             timeout_navigation = _context_navigation_output(
-                recording_page.failure_document_receipt(e), workflow_run_context, serialized_parameter_values
+                recording_page.failure_document_receipt(e), workflow_run_context, secret_values
             )
             # wait_for raises the timeout from the cancellation of the call in flight, which names the tab it ran on.
             timeout_failure_page = recording_page.failing_tab(e.__cause__) if e.__cause__ is not None else None
@@ -12460,15 +12557,15 @@ async def wrapper({default_args}):
             if declared_error is not None:
                 await recorder.persist(recorder.recorded_actions())
                 declared_error_code = app.AGENT_FUNCTION.redact_codeblock_parameter_values(
-                    declared_error.error_code, serialized_parameter_values
+                    declared_error.error_code, secret_values
                 )
                 declared_reasoning = app.AGENT_FUNCTION.redact_codeblock_parameter_values(
-                    declared_error.reasoning, serialized_parameter_values
+                    declared_error.reasoning, secret_values
                 )
                 failure_output = build_user_defined_error_output(declared_error_code, declared_reasoning)
                 failure_output.update(
                     _context_navigation_output(
-                        recording_page.failure_document_receipt(e), workflow_run_context, serialized_parameter_values
+                        recording_page.failure_document_receipt(e), workflow_run_context, secret_values
                     )
                 )
 
@@ -12517,7 +12614,8 @@ async def wrapper({default_args}):
                     resolved_download_id=resolved_download_id,
                     download_dir_before=download_dir_before,
                     attempt_started_at=attempt_started_at,
-                    redaction_parameters=serialized_parameter_values,
+                    redaction_parameters=secret_values,
+                    parameter_names=parameter_values.keys(),
                     download_claim_outcome=inline_download_claim_outcome.outcome,
                     sign_in_form_visible=await page_shows_sign_in_form(failing_tab or page),
                 )
@@ -12576,7 +12674,7 @@ async def wrapper({default_args}):
                     executed_code=self.code,
                     line=failing_line,
                     workflow_run_context=workflow_run_context,
-                    redaction_parameters=serialized_parameter_values,
+                    redaction_parameters=secret_values,
                 )
                 if source_line is not None:
                     code_failure["source_line"] = source_line
@@ -12590,7 +12688,7 @@ async def wrapper({default_args}):
                     failure_locator=failed_locator,
                     failure_page=failed_page,
                     workflow_run_context=workflow_run_context,
-                    redaction_parameters=serialized_parameter_values,
+                    redaction_parameters=secret_values,
                     opened_pages=[*opened_pages, *recording_page._claimed_popups()],
                 )
             if inline_failure_page_state:
@@ -12652,7 +12750,7 @@ async def wrapper({default_args}):
             inline_nav_code = recording_page.failure_nav_error_code(e)
             inline_document_failure = recording_page.failure_document_receipt(e)
             inline_associated_navigation = (
-                associated_navigation_output(inline_document_failure, workflow_run_context, serialized_parameter_values)
+                associated_navigation_output(inline_document_failure, workflow_run_context, secret_values)
                 if inline_document_failure is not None
                 else None
             )
@@ -12748,8 +12846,7 @@ async def wrapper({default_args}):
                     # This block catches its own failures, so the driver's code never reaches the
                     # wrapper that stamps it. A consumer reading only failure_reason cannot tell a
                     # real browser error from a sentence describing one.
-                    error_codes=_redact_codeblock_error_codes(driver_nav_codes, serialized_parameter_values)
-                    or user_code_error_codes,
+                    error_codes=_redact_codeblock_error_codes(driver_nav_codes, secret_values) or user_code_error_codes,
                 )
 
             return await self._resolve_failure_with_heal(
@@ -12773,7 +12870,8 @@ async def wrapper({default_args}):
                 resolved_download_id=resolved_download_id,
                 download_dir_before=download_dir_before,
                 attempt_started_at=attempt_started_at,
-                redaction_parameters=serialized_parameter_values,
+                redaction_parameters=secret_values,
+                parameter_names=parameter_values.keys(),
                 download_claim_outcome=inline_download_claim_outcome.outcome,
             )
 
@@ -13354,7 +13452,7 @@ class TextPromptBlock(Block):
             except Exception as exc:
                 LOG.warning(
                     "Failed to render Jinja template in json_schema value, using original value",
-                    value=obj,
+                    original_expression=obj,
                     block_label=self.label,
                     render_failure=render_failure_record(exc, self.secret_redactor(workflow_run_context)),
                 )
@@ -13627,6 +13725,7 @@ class TextPromptBlock(Block):
                 workflow_run_block_id,
                 organization_id,
             )
+        await store_block_inputs(workflow_run_block_id, organization_id, {"prompt": self.prompt}, workflow_run_context)
         for parameter in self.parameters:
             if not workflow_run_context.has_value(parameter.key):
                 LOG.warning(
@@ -14501,21 +14600,21 @@ class FileDestinationBlock(Block):
             )
         names = {Path(file).name for file in files}
         for artifact in registered.values():
-            verified = await load_verified_cell_download(run_dir, artifact, app.STORAGE.retrieve_artifact)
-            if verified is None:
-                raise ValueError("Could not read the registered browser cell download")
-            copy, data = verified
-            captured_name = Path(artifact.uri).name
-            name = artifact.download_filename or captured_name
-            filename = unique_download_filename(name, Path(name).suffix, names)
-            if (
-                copy is None
-                and artifact.download_filename is None
-                and _payload_contradiction_reason(data, "", captured_name, allow_typed_extensionless_html=True)
-            ):
-                continue
-            if copy is None or copy.name != filename:
-                copy = write_cell_download_copy(run_dir, artifact.artifact_id, filename, data)
+            async with verified_cell_download(run_dir, artifact, app.STORAGE.retrieve_artifact_to_path) as verified:
+                if verified is None:
+                    raise ValueError("Could not read the registered browser cell download")
+                captured_name = Path(artifact.uri).name
+                name = artifact.download_filename or captured_name
+                filename = unique_download_filename(name, Path(name).suffix, names)
+                if (
+                    not verified.is_copy
+                    and artifact.download_filename is None
+                    and await asyncio.to_thread(claimed_type_rejection, verified.path, captured_name) is not None
+                ):
+                    continue
+                copy = verified.path
+                if not verified.is_copy or copy.name != filename:
+                    copy = publish_cell_download_copy(run_dir, artifact.artifact_id, filename, copy)
             names.add(copy.name)
             files.append(str(copy))
 
@@ -14772,7 +14871,7 @@ class FileDestinationBlock(Block):
                 if os.path.isdir(os.path.join(download_files_path, file)):
                     LOG.warning("FileUploadBlock Skipping directory", file=file)
                     continue
-                if file.endswith(BROWSER_DOWNLOADING_SUFFIX):
+                if file.endswith(BROWSER_DOWNLOADING_SUFFIX) or may_be_renamed(os.path.join(download_files_path, file)):
                     LOG.info("FileUploadBlock Skipping unfinished download", file=file)
                     continue
                 files_to_upload.append(os.path.join(download_files_path, file))
@@ -15136,6 +15235,7 @@ class FileUploadBlock(FileDestinationBlock):
             attempt_started_at = await get_download_retry_started_at(
                 organization_id or workflow_run_context.organization_id, run_download_id
             )
+            await wait_for_pending_renames(Path(download_files_path))
             files_to_upload = await run_stoppable_comparison(
                 lambda stop: self._get_files_to_upload_from_download_dir(
                     download_files_path=download_files_path,
@@ -15568,6 +15668,8 @@ def _add_file_attachment(msg: EmailMessage, path: str, *, log_filename: bool = T
     if log_filename:
         log_fields["filename"] = attachment_filename
     LOG.info("SendEmailBlock Adding attachment", **log_fields)
+    if os.path.getsize(path) > MAX_IN_MEMORY_FILE_MB * 1024 * 1024:
+        raise DownloadFileMaxSizeExceeded(MAX_IN_MEMORY_FILE_MB)
     with open(path, "rb") as fp:
         content = fp.read()
     msg.add_attachment(content, maintype=maintype, subtype=subtype, filename=attachment_filename)
@@ -15851,7 +15953,7 @@ class SendEmailBlock(Block):
     def _effective_sender(self) -> email.PlatformEmailSender:
         if not self.has_custom_smtp():
             return app.AGENT_FUNCTION.platform_email_sender(self.sender)
-        return email.PlatformEmailSender(address=self.sender, record_copy=True)
+        return email.PlatformEmailSender.for_address(self.sender)
 
     async def _resolve_custom_smtp_parameters(
         self, workflow_run_context: WorkflowRunContext
@@ -15974,6 +16076,26 @@ class SendEmailBlock(Block):
         email.validate_recipients(recipients)
         return recipients
 
+    def _resolved_body(self, context: WorkflowRunContext) -> str:
+        if self.body and context.has_parameter(self.body) and context.has_value(self.body):
+            # We're purposely not decrypting the body parameter value here because we don't want to expose secrets
+            return str(context.get_value(self.body))
+        return self.body
+
+    async def _email_inputs(self, context: WorkflowRunContext) -> dict[str, Any]:
+        # Escaping changes a value with a character such as "&", so the masks come first.
+        body = await context.mask_secrets_in_data_off_loop(
+            self._resolved_body(context), redacted_inputs=True, shortest_secret=1
+        )
+        if self.body_format == EmailBodyFormat.HTML:
+            body = await asyncio.to_thread(email.render_html_body, body)
+        return {"body": body, "body_format": self.body_format}
+
+    async def _store_email_inputs(
+        self, context: WorkflowRunContext, block_id: str, organization_id: str | None
+    ) -> None:
+        await store_block_inputs(block_id, organization_id, lambda: self._email_inputs(context), context)
+
     async def _build_email_message(
         self,
         workflow_run_context: WorkflowRunContext,
@@ -15991,12 +16113,7 @@ class SendEmailBlock(Block):
         if sender.record_copy:
             msg["BCC"] = sender.address
         msg["From"] = sender.address
-        if self.body and workflow_run_context.has_parameter(self.body) and workflow_run_context.has_value(self.body):
-            # We're purposely not decrypting the body parameter value here because we don't want to expose secrets
-            body_parameter_value = workflow_run_context.get_value(self.body)
-            email.set_body(msg, str(body_parameter_value), self.body_format)
-        else:
-            email.set_body(msg, self.body, self.body_format)
+        email.set_body(msg, self._resolved_body(workflow_run_context), self.body_format)
 
         file_names_by_hash: dict[str, list[str]] = defaultdict(list)
 
@@ -16023,7 +16140,12 @@ class SendEmailBlock(Block):
             if filename.startswith(("s3://", "gs://", "azure://", "http://", "https://")) or is_uploaded_file_id(
                 filename
             ):
-                path = await download_file(filename, organization_id=organization_id)
+                path = await download_file(
+                    filename,
+                    max_size_mb=MAX_IN_MEMORY_FILE_MB,
+                    organization_id=organization_id,
+                    limit_managed_file_size=True,
+                )
             else:
                 LOG.info("SendEmailBlock Looking for file locally", filename=filename)
                 if not os.path.exists(filename):
@@ -16185,6 +16307,7 @@ class SendEmailBlock(Block):
         except Exception as exc:
             raise _gmail_template_refusal(exc, self.secret_redactor(workflow_run_context)) from None
 
+        await self._store_email_inputs(workflow_run_context, workflow_run_block_id, organization_id)
         credential_id = (self.credential_id or "").strip()
         if not credential_id:
             raise _GmailSendRefused(GmailSendErrorCode.CONFIGURATION)
@@ -16322,9 +16445,7 @@ class SendEmailBlock(Block):
                     _GMAIL_AUTHORIZATION_ERROR_CODES.get(authorization.status, GmailSendErrorCode.INTERNAL_ERROR)
                 )
 
-            body = self.body
-            if body and workflow_run_context.has_parameter(body) and workflow_run_context.has_value(body):
-                body = str(workflow_run_context.get_value(body))
+            body = self._resolved_body(workflow_run_context)
             try:
                 mime_bytes, message = await asyncio.to_thread(
                     _build_gmail_message_bytes,
@@ -16423,6 +16544,7 @@ class SendEmailBlock(Block):
             self.format_potential_template_parameters(workflow_run_context)
         except Exception as exc:
             raise _gmail_template_refusal(exc, self.secret_redactor(workflow_run_context)) from None
+        await self._store_email_inputs(workflow_run_context, workflow_run_block_id, organization_id)
         if self.credential_source != "native" or self.reply_to_message_id:
             raise _GmailSendRefused(GmailSendErrorCode.CONFIGURATION, account_problem=False)
         credential_id = (self.credential_id or "").strip()
@@ -16463,9 +16585,7 @@ class SendEmailBlock(Block):
             paths = await self._resolve_gmail_attachments(
                 workflow_run_context, workflow_run_id, organization_id, staging_dir
             )
-            body = self.body
-            if body and workflow_run_context.has_parameter(body) and workflow_run_context.has_value(body):
-                body = str(workflow_run_context.get_value(body))
+            body = self._resolved_body(workflow_run_context)
             try:
                 mime_bytes, message = await asyncio.to_thread(
                     _build_gmail_message_bytes,
@@ -16713,6 +16833,7 @@ class SendEmailBlock(Block):
                 organization_id,
                 output_fields=_SMTP_FAILED_OUTPUT,
             )
+        await self._store_email_inputs(workflow_run_context, workflow_run_block_id, organization_id)
         use_custom_smtp = self.has_custom_smtp()
         sender = self._effective_sender()
         if not sender.address.strip():
@@ -18998,7 +19119,7 @@ class HumanInteractionBlock(BaseTaskBlock):
     timeout_seconds: int = 60 * 60 * 2  # two hours
 
     # email options
-    sender: str = "hello@skyvern.com"
+    sender: str = DEFAULT_EMAIL_SENDER
     recipients: list[str] = []
     subject: str = "Human interaction required for workflow run"
     body: str = "Your interaction is required for a workflow run!"
@@ -19994,6 +20115,7 @@ class FileDownloadBlock(BaseTaskBlock, FileDestinationBlock):
             attempt_started_at = await get_download_retry_started_at(
                 organization_id or early_context.organization_id, run_download_id
             )
+            await wait_for_pending_renames(Path(download_files_path))
             try:
                 pre_download_filenames = os.listdir(download_files_path)
             except FileNotFoundError:
@@ -21535,8 +21657,10 @@ class HttpRequestBlock(Block):
                         )
                         local_file_path = await download_file(
                             file_path,
+                            max_size_mb=MAX_IN_MEMORY_FILE_MB,
                             organization_id=organization_id,
                             authorize_redirect=self._authorize_file_redirect(field_name),
+                            limit_managed_file_size=True,
                         )
                         downloaded_files[field_name] = local_file_path
                         LOG.info("HttpRequestBlock File downloaded successfully")
@@ -22721,7 +22845,7 @@ def _render_jinja_expression_for_display(
         LOG.debug(
             "Failed to render Jinja expression for display",
             block_label=block_label,
-            expression=expression,
+            original_expression=expression,
             error=str(exc),
         )
         return expression

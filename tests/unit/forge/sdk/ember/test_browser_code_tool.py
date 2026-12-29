@@ -2148,8 +2148,11 @@ async def test_a_cancel_in_the_cell_frame_or_session_close_reports_the_finished_
 ) -> None:
     first_url = "https://fixture.test/first"
     first_ends_on = _ended_on(first_url)
+    challenge = {"status": "absent", "landed_on": "https://fixture.test/denied", "http_status": "403"}
+    solve = BrowserCodeOperation(operation="solve_captcha", selector=None, succeeded=True, challenge=challenge)
     first_cell = replace(
         _ended_cell(ok=False, url=first_url, session_alive=cancelled_in == "frame-capture"),
+        operations=(solve,),
         actions=(BrowserCodeOperation(operation="click", selector="#pay", succeeded=True),),
     )
     if cancelled_in == "frame-capture":
@@ -2176,7 +2179,7 @@ async def test_a_cancel_in_the_cell_frame_or_session_close_reports_the_finished_
 
     completed = result["previous_call_completed"]
     assert (completed["ok"], completed["error_code"], completed["current_url"]) == (False, "user_code_error", first_url)
-    assert completed["operations"] == []
+    assert completed["operations"] == [{"operation": "solve_captcha", "status": "ok", "challenge": challenge}]
     assert "previous_call_interrupted" not in result
 
 

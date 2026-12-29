@@ -141,11 +141,21 @@ def clear_terminal_session_fields(row: PersistentBrowserSessionModel) -> None:
         row.upstream_cdp_url = None
 
 
-def complete_browser_session_row(row: PersistentBrowserSessionModel, close_reason: str | None = None) -> bool:
+def session_end_within_time_limit(row: PersistentBrowserSessionModel, ended_at: datetime) -> datetime:
+    """``ended_at``, but no later than the session's own time limit and never before its start."""
+    if row.started_at is None or row.timeout_minutes is None:
+        return ended_at
+    return max(row.started_at, min(ended_at, row.started_at + timedelta(minutes=row.timeout_minutes)))
+
+
+def complete_browser_session_row(
+    row: PersistentBrowserSessionModel, close_reason: str | None = None, *, end_within_time_limit: bool = False
+) -> bool:
     """Apply the normal completed outcome to a locked row. The caller commits."""
     if row.completed_at is not None:
         return False
-    row.completed_at = naive_utc_now()
+    now = naive_utc_now()
+    row.completed_at = session_end_within_time_limit(row, now) if end_within_time_limit else now
     row.close_reason = row.close_reason or close_reason
     row.status = resolve_terminal_status("completed", row.close_reason)
     clear_terminal_session_fields(row)
@@ -2196,6 +2206,7 @@ class BrowserSessionsRepository(BaseRepository):
         *,
         workflow_run_id: str | None = None,
         close_reason: str | None = None,
+        end_within_time_limit: bool = False,
     ) -> PersistentBrowserSession:
         """Close a specific persistent browser session."""
         # Cloud consumes this out-of-band context when close emits lifecycle telemetry.
@@ -2210,7 +2221,9 @@ class BrowserSessionsRepository(BaseRepository):
                 )
             ).first()
             if persistent_browser_session:
-                if not complete_browser_session_row(persistent_browser_session, close_reason):
+                if not complete_browser_session_row(
+                    persistent_browser_session, close_reason, end_within_time_limit=end_within_time_limit
+                ):
                     return self._session_from_row(persistent_browser_session)
                 await session.commit()
                 await session.refresh(persistent_browser_session)

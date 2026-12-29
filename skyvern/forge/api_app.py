@@ -29,6 +29,7 @@ from starlette.types import ASGIApp, Message, Receive, Scope, Send
 from starlette_context.middleware import RawContextMiddleware
 from starlette_context.plugins.base import Plugin
 
+from skyvern.cli.core.client import set_serves_api
 from skyvern.config import _ensure_sqlite_dir, settings
 from skyvern.cors import cors_middleware_kwargs
 from skyvern.exceptions import SkyvernHTTPException
@@ -451,6 +452,7 @@ async def lifespan(fastapi_app: FastAPI) -> AsyncGenerator[None, Any]:
     """Lifespan context manager for FastAPI app startup and shutdown."""
 
     LOG.info("Server started")
+    set_serves_api(True)
     oauth_redirect_uri.warn_removed_redirect_host_settings()
 
     # Initialize tracing eagerly so OTel spans (`@traced(...)`) ship from the
@@ -561,6 +563,7 @@ async def lifespan(fastapi_app: FastAPI) -> AsyncGenerator[None, Any]:
             await forge_app.api_app_shutdown_event()
         except Exception:
             LOG.exception("Failed to execute api app shutdown event")
+    set_serves_api(False)
     LOG.info("Server shutting down")
 
 
@@ -734,6 +737,7 @@ def create_api_app() -> FastAPI:
             "/v1/browser_sessions/external",
             "/v1/triggers",
             "/api/v1/triggers",
+            "/api/v1/integrations/actions",
         )
         sensitive_paths = (
             "/v1/agent_feedback",

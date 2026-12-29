@@ -9,6 +9,7 @@ from typing import Any
 from unittest.mock import AsyncMock
 
 import pytest
+from pydantic import JsonValue
 
 from skyvern.cli.mcp_tools import workflow as workflow_tools
 from skyvern.forge.failure_classifier import with_sign_in_form_visible
@@ -28,10 +29,12 @@ from skyvern.forge.sdk.ember.diagnosis_repair_contract import (
     RepairNextAction,
     build_diagnosis_repair_contract,
 )
-from skyvern.forge.sdk.ember.mcp_adapter import _ember_to_call_tool_result
+from skyvern.forge.sdk.ember.mcp_adapter import _browser_session_loss_result, _ember_to_call_tool_result
 from skyvern.forge.sdk.ember.output_utils import (
     _BUILD_TEST_PAGE_SUMMARY_MAX_CHARS,
     _INTERNAL_RUN_CANCELLED_BY_WATCHDOG_KEY,
+    _PAGE_CHALLENGE_ROWS,
+    _PAGE_CHALLENGE_STATE_PHRASES,
     _TOOL_RESULT_BOUND,
     BUILD_TEST_PACKET_KEY,
     MCP_RESULT_PROVENANCE_KEY,
@@ -931,35 +934,89 @@ class TestSanitization:
         assert "overlong-tail" not in json.dumps(sanitized)
 
 
+_SOLVE = "solve_page_challenge"
+
+
+def _challenge_result(
+    outcome: str, page_state: JsonValue = None, *, unread: str = "MARKER", **flags: bool
+) -> dict[str, Any]:
+    receipt = {"vendor": "MARKER", "attempts": "MARKER", "unread": unread, "page_state": page_state}
+    result = {"ok": True, "outcome": outcome, "detail": "MARKER", "error": "MARKER", **flags}
+    return result if page_state is None else {**result, "challenge": receipt}
+
+
+def _challenge_text(row: str, page_state: str | None = None) -> str:
+    phrase = _PAGE_CHALLENGE_STATE_PHRASES[page_state] if page_state else "page state unknown"
+    return f"{_PAGE_CHALLENGE_ROWS[row][0]}; {phrase}"
+
+
 class TestSummarizeToolResult:
     @staticmethod
     def _summarize(tool_name: str, result: dict) -> str:
         return summarize_tool_result(tool_name, result)
 
     @pytest.mark.parametrize(
-        ("tool_name", "result", "expected"),
+        ("tool_name", "result", "expected", "success"),
         [
+            (_SOLVE, _challenge_result("solved", "clear"), _challenge_text("solved", "clear"), True),
+            (_SOLVE, _challenge_result("solved", "MARKER"), _challenge_text("solved"), True),
+            (_SOLVE, _challenge_result("solved", ["clear"]), _challenge_text("solved"), True),
+            (_SOLVE, _challenge_result("typed"), _challenge_text("typed"), True),
+            (_SOLVE, _challenge_result("none", "not_rechecked"), _challenge_text("none", "not_rechecked"), True),
             (
-                "solve_page_challenge",
-                {"ok": True, "outcome": "solved"},
-                "Challenge solver reported the challenge solved",
+                _SOLVE,
+                _challenge_result("check_incomplete", "clear"),
+                _challenge_text("check_incomplete", "clear"),
+                True,
             ),
+            (_SOLVE, _challenge_result("unavailable"), _challenge_text("unavailable"), True),
             (
-                "solve_page_challenge",
-                {"ok": True, "outcome": "unsolved", "timed_out": True},
-                "Challenge solver could not clear the challenge in this browser (timed out)",
+                _SOLVE,
+                _challenge_result("unsupported", "challenged"),
+                _challenge_text("unsupported", "challenged"),
+                False,
             ),
+            (_SOLVE, _challenge_result("unsolved", "challenged"), _challenge_text("unsolved", "challenged"), False),
+            (
+                _SOLVE,
+                _challenge_result("unsolved", "not_rechecked", unread="arm_probe,ladder"),
+                _challenge_text("timed_out", "not_rechecked"),
+                False,
+            ),
+            (_SOLVE, _challenge_result("unsolved", timed_out=True), _challenge_text("timed_out"), False),
+            (_SOLVE, _challenge_result("unsolved", solver_failed=True), _challenge_text("solver_failed"), False),
+            (
+                _SOLVE,
+                _challenge_result("unsolved", read_limit_reached=True),
+                _challenge_text("read_limit_reached"),
+                False,
+            ),
+            (_SOLVE, _challenge_result("unsolved"), _challenge_text("image_unread"), False),
+            (_SOLVE, _challenge_result("MARKER"), _challenge_text("no_result"), False),
+            (_SOLVE, {"ok": False, "error": "MARKER"}, _challenge_text("no_result"), False),
+            (
+                _SOLVE,
+                _browser_session_loss_result({}, disposition="reestablished"),
+                _challenge_text("browser_replaced"),
+                False,
+            ),
+            (_SOLVE, _browser_session_loss_result({}, disposition="failed"), _challenge_text("browser_lost"), False),
             (
                 "start_fresh_browser",
                 {"ok": True, "old_browser_closed": True},
                 "Started a fresh browser; the old browser's cookies, sign-ins and open tabs are gone",
+                True,
             ),
         ],
     )
     def test_page_challenge_activity_row_names_the_outcome(
-        self, tool_name: str, result: dict[str, Any], expected: str
+        self, tool_name: str, result: dict[str, Any], expected: str, success: bool
     ) -> None:
+        """Catches a solve that did not succeed showing as a successful step, or as a different outcome."""
         assert format_tool_result_for_user(tool_name, result) == expected
+        assert user_facing_success(result, tool_name=tool_name) is success
+        detail = summarize_tool_result_detail(result, tool_name=tool_name, success=success)
+        assert detail == (None if success else expected)
 
     def test_exact_credential_success_sanitizes_name_for_activity_summary(self) -> None:
         summary = self._summarize(

@@ -15,6 +15,7 @@ import {
   BrowserStartFailureActions,
   useBrowserStartFailure,
 } from "./browserStartFailure";
+import { BlockResultPane } from "./runview/BlockResultViews";
 import { HeroRecording } from "./runview/HeroRecording";
 import { HeroScreenshot } from "./runview/HeroScreenshot";
 import { RunLiveStream } from "./runview/RunLiveStream";
@@ -33,6 +34,7 @@ export function BrowserTab() {
   const {
     view,
     visuals,
+    blockResult,
     runId,
     debugBrowserSessionId,
     debugMachineId,
@@ -205,6 +207,11 @@ export function BrowserTab() {
             }}
           />
         )
+      ) : blockResult ? (
+        <BlockResultPane
+          key={blockResult.block.workflow_run_block_id}
+          result={blockResult}
+        />
       ) : heroSelection ? (
         <HeroScreenshot selection={heroSelection} running={executing} />
       ) : visuals.finalized ? (

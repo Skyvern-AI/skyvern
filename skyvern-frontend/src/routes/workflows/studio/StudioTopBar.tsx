@@ -89,12 +89,12 @@ import { usePageSlots } from "@/store/PageSlots";
 import { useToggleHistoryPanel } from "../editor/hooks/useToggleHistoryPanel";
 import { getRunBlockingTooltipText } from "../editor/runValidation/runBlockingCopy";
 import { useRunValidationStore } from "../editor/runValidation/useRunValidationStore";
+import { useDeferredDescriptionEdit } from "../hooks/useDeferredDescriptionEdit";
 import { useDeferredTitleEdit } from "../hooks/useDeferredTitleEdit";
 import { useIsGlobalWorkflow } from "../hooks/useIsGlobalWorkflow";
 import { useWorkflowRunWithWorkflowQuery } from "../hooks/useWorkflowRunWithWorkflowQuery";
 import { getRerunNavigationState } from "../utils";
 import { ControlTooltip } from "./ControlTooltip";
-import { PaneHeaderDivider } from "./PaneHeaderDivider";
 import { useStudioNarrow } from "./useStudioNarrow";
 import { type PaneLabelStep, StudioPaneToggles } from "./StudioPaneToggles";
 import { isAuthoringLayout } from "./panes";
@@ -150,6 +150,8 @@ export function TitleSection({
 }) {
   const title = useWorkflowTitleStore((state) => state.title);
   const { mutationLocked, onTitleChange } = useDeferredTitleEdit();
+  // Replays a Summary edit held by the lock, even when the Doc has unmounted.
+  useDeferredDescriptionEdit();
   const lockReason = useWorkflowYamlEditorStore((state) =>
     selectEditorMutationLocked(state) ? getWorkflowLockMessage(state) : null,
   );
@@ -448,13 +450,8 @@ function PanelToggle({
   );
 }
 
-/**
- * Inputs read as chrome next to the run CTA — a borderless, muted text label in
- * a row of icon buttons — so nobody found it (SKY-14866). It is a peer of Run
- * now: bordered, icon-led, and carrying the count, so the bar says whether the
- * agent takes any inputs at all. Tooltipped despite the visible label, because
- * "Inputs" names the control but not the concept.
- */
+// Labelled and counted so the bar says whether the agent takes any inputs. Tooltipped because
+// "Inputs" names the control but not the concept.
 export function InputsToggle() {
   const state = useWorkflowPanelStore((s) => s.workflowPanelState);
   const close = useWorkflowPanelStore((s) => s.closeWorkflowPanel);
@@ -466,10 +463,10 @@ export function InputsToggle() {
   return (
     <ControlTooltip content="Placeholder values you can link in any block, and fill in before each run">
       <Button
-        variant="outline"
+        variant="ghost"
         aria-pressed={isOpen}
         className={cn(
-          "h-8 gap-1.5 px-3 text-xs",
+          "h-8 gap-1.5 px-3 text-xs text-muted-foreground",
           isOpen && "bg-accent text-accent-foreground hover:bg-accent/80",
         )}
         onClick={() =>
@@ -976,13 +973,12 @@ export function StudioTopBar() {
     <div
       ref={barRef}
       data-pane-labels={paneLabels}
-      className="group/bar flex h-14 shrink-0 items-center gap-3 border-b border-border bg-slate-elevation2 px-4 max-[719px]:gap-2 max-[719px]:px-3"
+      className="group/bar flex h-[52px] shrink-0 items-center gap-3 bg-transparent px-3 pt-3 max-[719px]:gap-2"
     >
       <TitleSection
         editable={!isGlobalWorkflow && !workflowDeletedAt}
         nameRef={nameRef}
       />
-      <PaneHeaderDivider />
       <StudioPaneToggles labels={paneLabels} />
       <div className="min-w-3 flex-1" />
       {workflowDeletedAt ? (
@@ -1003,7 +999,8 @@ export function StudioTopBar() {
         </div>
       ) : (
         <div data-tour="editor-actions" className="flex items-center gap-2">
-          <div className="flex items-center gap-1 empty:hidden">
+          {/* In light theme accent is nearly the capsule's own tone, so states inside it step two elevations up. */}
+          <div className="flex items-center gap-1 rounded-lg bg-slate-elevation3 p-1 empty:hidden [&_[aria-pressed=true]]:bg-slate-elevation5 [&_button:hover]:bg-slate-elevation5">
             {/* Mounted whichever panes are open: it also holds the panel that ?findings= links open. */}
             {workflowPermanentId ? (
               <WorkflowFindingsButton
@@ -1033,12 +1030,9 @@ export function StudioTopBar() {
                 leadingItems={authoring ? <PhoneTopBarItems /> : undefined}
               />
             ) : null}
-          </div>
-          {showSave || showMenu ? (
-            <div className="h-6 w-px bg-border" aria-hidden />
-          ) : null}
-          <div className="flex items-center gap-2">
             {authoring ? <InputsToggle /> : null}
+          </div>
+          <div className="flex items-center gap-2">
             <RunStopButton />
           </div>
         </div>

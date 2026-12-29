@@ -1,7 +1,7 @@
-import { useRef } from "react";
+import { useMemo, useRef } from "react";
 import { createPortal } from "react-dom";
 import { MagnifyingGlassIcon } from "@radix-ui/react-icons";
-import { EditorView, keymap } from "@uiw/react-codemirror";
+import { EditorView, keymap, lineNumbers } from "@uiw/react-codemirror";
 import { openSearchPanel, search, searchKeymap } from "@codemirror/search";
 
 import { CopyButton } from "@/components/CopyButton";
@@ -14,14 +14,24 @@ export function OverviewCodeBlock({
   value,
   maxHeight = "220px",
   language = "json",
+  firstLine = 1,
   actionsContainer,
 }: {
   value: string;
   maxHeight?: string;
   language?: "json" | "python";
+  // The number of the first line, for a part of a longer code.
+  firstLine?: number;
   actionsContainer?: HTMLElement | null;
 }) {
   const viewRef = useRef<EditorView | null>(null);
+  const extensions = useMemo(
+    () => [
+      ...SEARCH_EXTENSIONS,
+      lineNumbers({ formatNumber: (line) => String(line + firstLine - 1) }),
+    ],
+    [firstLine],
+  );
 
   const actions = (
     <div
@@ -62,7 +72,7 @@ export function OverviewCodeBlock({
         value={value}
         readOnly
         maxHeight={maxHeight}
-        extraExtensions={SEARCH_EXTENSIONS}
+        extraExtensions={extensions}
         onEditorView={(view) => {
           viewRef.current = view;
         }}

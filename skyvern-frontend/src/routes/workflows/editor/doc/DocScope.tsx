@@ -1,3 +1,4 @@
+import { useDocEmphasisStore } from "./docEmphasisStore";
 import {
   Fragment,
   useContext,
@@ -266,6 +267,8 @@ function DocNode({
   const [inserting, setInserting] = useState(false);
   const finishSlash = useRef<Parameters<PickerOpener>[0] | null>(null);
   const actions = useContext(WorkflowDocActionsContext);
+  const emphasizedId = useDocEmphasisStore((state) => state.stepId);
+  const setEmphasizedId = useDocEmphasisStore((state) => state.setStepId);
   const open = actions.loopOpen(item.nodeId);
   const node = byId.get(item.nodeId);
   const canEdit = Boolean(
@@ -330,143 +333,159 @@ function DocNode({
       </>
     );
   const inside = item.kind === "loop" ? countDocSteps(item.children) : 0;
+  // The Summary leads: every step is muted until it is clicked or focused.
+  const muted = emphasizedId !== node.id;
   return (
     <>
-      <div className="group/line rounded py-[3px]">
-        <DocStepHeader
-          node={node}
-          editable={editable}
-          showRunControl={showRunControl}
-          place={place}
-          number={number}
-          disclosure={
-            item.kind === "loop"
-              ? { open, onToggle: () => actions.toggleLoop(item.nodeId) }
-              : undefined
-          }
-          extra={
-            <>
-              {reached}
-              {item.kind === "loop" && !open && (
-                <span className="text-[12.5px] text-muted-foreground">
-                  {inside} step{inside === 1 ? "" : "s"} inside
-                </span>
-              )}
-            </>
-          }
-        />
-        <DocInsertPopover
-          open={inserting}
-          onOpenChange={setInserting}
-          onDismiss={() => finishSlash.current?.(true)}
-          onDemonstrate={
-            place &&
-            item.kind === "step" &&
-            !place.isFinally &&
-            actions.edit?.canReplaceBlankStep(node.id)
-              ? demonstrateFrom(actions, place, finishSlash, node.id)
-              : demonstrateFrom(
-                  actions,
-                  place && { scope: place.scope, index: place.index + 1 },
-                  finishSlash,
-                )
-          }
-          onPick={(type) => {
-            finishSlash.current?.(false);
-            if (!place || !actions.edit) return;
-            // "/" on a line changes that line's step type; a loop or If can't be turned into, so it goes in below.
-            // A step with settings of its own keeps them, so it is not turned into another type here.
-            if (
-              item.kind === "step" &&
-              type !== "loop" &&
-              type !== "conditional" &&
-              actions.edit.canBePlainText(node.id)
-            ) {
-              if (type !== node.type) actions.edit.turnInto(node.id, type);
-              // The step may already be the focus target; clear it so setting it again reopens the line.
-              actions.setFocusId(null);
-              requestAnimationFrame(() => actions.setFocusId(node.id));
-              return;
+      <div
+        className="group/line rounded py-[3px]"
+        onPointerDownCapture={() => setEmphasizedId(node.id)}
+        onFocusCapture={() => setEmphasizedId(node.id)}
+      >
+        <div
+          className={cn(
+            "transition-opacity duration-150",
+            muted && "opacity-60 group-hover/line:opacity-85",
+          )}
+        >
+          <DocStepHeader
+            node={node}
+            editable={editable}
+            showRunControl={showRunControl}
+            place={place}
+            number={number}
+            disclosure={
+              item.kind === "loop"
+                ? { open, onToggle: () => actions.toggleLoop(item.nodeId) }
+                : undefined
             }
-            // "/" on an empty step replaces it, whatever the type picked.
-            const added =
+            extra={
+              <>
+                {reached}
+                {item.kind === "loop" && !open && (
+                  <span className="text-[12.5px] text-muted-foreground">
+                    {inside} step{inside === 1 ? "" : "s"} inside
+                  </span>
+                )}
+              </>
+            }
+          />
+          <DocInsertPopover
+            open={inserting}
+            onOpenChange={setInserting}
+            onDismiss={() => finishSlash.current?.(true)}
+            onDemonstrate={
+              place &&
               item.kind === "step" &&
               !place.isFinally &&
-              actions.edit.isEmptyStep(node.id)
-                ? actions.edit.replaceStep(node.id, type)
-                : actions.edit.insertStep(
-                    { scope: place.scope, index: place.index + 1 },
-                    type,
-                  );
-            actions.setFocusId(added);
-            if (added) announceAdded(type);
-          }}
-        >
-          <div>
-            <DocStepBody
-              node={node}
-              editable={editable && Boolean(actions.edit)}
-              hasFix={noteProblems.has(`${node.id}:fix`)}
-              renamable={editable && Boolean(place)}
-              onEnter={onEnter}
-              onAddNote={item.kind === "step" ? onAddNote : undefined}
-              onMove={
-                place && actions.edit && !place.isFinally
-                  ? (delta) => {
-                      const to = place.index + delta;
-                      if (to < 0 || to >= place.count) return true;
-                      const moved = actions.edit!.move(node.id, {
-                        scope: place.scope,
-                        index: to,
-                      });
-                      // The moved line remounts, so refocus after it.
-                      if (moved) {
+              actions.edit?.canReplaceBlankStep(node.id)
+                ? demonstrateFrom(actions, place, finishSlash, node.id)
+                : demonstrateFrom(
+                    actions,
+                    place && { scope: place.scope, index: place.index + 1 },
+                    finishSlash,
+                  )
+            }
+            onPick={(type) => {
+              finishSlash.current?.(false);
+              if (!place || !actions.edit) return;
+              // "/" on a line changes that line's step type; a loop or If can't be turned into, so it goes in below.
+              // A step with settings of its own keeps them, so it is not turned into another type here.
+              if (
+                item.kind === "step" &&
+                type !== "loop" &&
+                type !== "conditional" &&
+                actions.edit.canBePlainText(node.id)
+              ) {
+                if (type !== node.type) actions.edit.turnInto(node.id, type);
+                // The step may already be the focus target; clear it so setting it again reopens the line.
+                actions.setFocusId(null);
+                requestAnimationFrame(() => actions.setFocusId(node.id));
+                return;
+              }
+              // "/" on an empty step replaces it, whatever the type picked.
+              const added =
+                item.kind === "step" &&
+                !place.isFinally &&
+                actions.edit.isEmptyStep(node.id)
+                  ? actions.edit.replaceStep(node.id, type)
+                  : actions.edit.insertStep(
+                      { scope: place.scope, index: place.index + 1 },
+                      type,
+                    );
+              actions.setFocusId(added);
+              if (added) announceAdded(type);
+            }}
+          >
+            <div>
+              <DocStepBody
+                node={node}
+                editable={editable && Boolean(actions.edit)}
+                hasFix={noteProblems.has(`${node.id}:fix`)}
+                renamable={editable && Boolean(place)}
+                onEnter={onEnter}
+                onAddNote={item.kind === "step" ? onAddNote : undefined}
+                onMove={
+                  place && actions.edit && !place.isFinally
+                    ? (delta) => {
+                        const to = place.index + delta;
+                        if (to < 0 || to >= place.count) return true;
+                        const moved = actions.edit!.move(node.id, {
+                          scope: place.scope,
+                          index: to,
+                        });
+                        // The moved line remounts, so refocus after it.
+                        if (moved) {
+                          requestAnimationFrame(() =>
+                            actions.setFocusId(node.id),
+                          );
+                          announceMoved(delta < 0 ? "up" : "down");
+                        }
+                        return true;
+                      }
+                    : undefined
+                }
+                onRunStep={() => runStepByKey(node.id)}
+                onSlash={
+                  place
+                    ? (keep) => {
+                        finishSlash.current = keep;
+                        setInserting(true);
+                      }
+                    : undefined
+                }
+                onTab={
+                  place && actions.edit
+                    ? (outdent) => {
+                        const kind = actions.edit!.nest(node.id, outdent);
+                        if (!kind) return false;
+                        announceNest(kind, outdent);
+                        // The moved line remounts and the old one's blur clears the focus, so refocus after it.
                         requestAnimationFrame(() =>
                           actions.setFocusId(node.id),
                         );
-                        announceMoved(delta < 0 ? "up" : "down");
+                        return true;
                       }
-                      return true;
-                    }
-                  : undefined
-              }
-              onRunStep={() => runStepByKey(node.id)}
-              onSlash={
-                place
-                  ? (keep) => {
-                      finishSlash.current = keep;
-                      setInserting(true);
-                    }
-                  : undefined
-              }
-              onTab={
-                place && actions.edit
-                  ? (outdent) => {
-                      const kind = actions.edit!.nest(node.id, outdent);
-                      if (!kind) return false;
-                      announceNest(kind, outdent);
-                      // The moved line remounts and the old one's blur clears the focus, so refocus after it.
-                      requestAnimationFrame(() => actions.setFocusId(node.id));
-                      return true;
-                    }
-                  : undefined
-              }
-              onBackspaceAtStart={
-                place &&
-                actions.edit &&
-                item.kind === "step" &&
-                actions.edit.canBePlainText(node.id)
-                  ? () => {
-                      actions.setPendingNote(
-                        actions.edit!.toPlainText(node.id),
-                      );
-                      return true;
-                    }
-                  : undefined
-              }
-            />
-          </div>
-        </DocInsertPopover>
+                    : undefined
+                }
+                onBackspaceAtStart={
+                  place &&
+                  actions.edit &&
+                  item.kind === "step" &&
+                  actions.edit.canBePlainText(node.id)
+                    ? () => {
+                        actions.setPendingNote(
+                          actions.edit!.toPlainText(node.id),
+                        );
+                        return true;
+                      }
+                    : undefined
+                }
+              />
+            </div>
+          </DocInsertPopover>
+        </div>
+        {/* Problems and their fixes stay at full strength while the step is muted. */}
         <DocStepProblem
           nodeId={item.nodeId}
           problems={noteProblems}
@@ -1191,6 +1210,10 @@ export function DocScope({
     <div
       className={cn(
         "flex min-w-0 flex-col gap-3",
+        // Steps sit further apart than the blank lines inside a step's text.
+        // Inside a loop or a branch: 24px between steps. Each gap is crossed twice, around the 12px insert zone
+        // that sits between steps with -12px margins, so 18px makes 24px.
+        scope && (sameScope(scope, TOP_SCOPE) ? "gap-10" : "gap-[18px]"),
         // Inside a loop or branch the first step is as far below the header as steps are from each other, so its "+" covers no header text.
         scope && items.length ? "pb-[3px] pt-3" : "py-[3px]",
       )}

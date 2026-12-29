@@ -883,7 +883,7 @@ async def test_catalog_actions_are_offered_by_account_permission_and_run_through
     arguments = {
         "spreadsheet_url": SHEET_URL,
         "sheet_name": "Sheet1",
-        "range": "A1",
+        "range": "Sheet1!A1",
         "write_mode": "update",
         "values": json.dumps([["{{ secret }}"]]),
         "connection_id": "goc_sheets",
@@ -893,6 +893,7 @@ async def test_catalog_actions_are_offered_by_account_permission_and_run_through
         [
             [scripted_call("google_sheets__write_rows", {**arguments, "write_mode": "sideways"}, call_id="bad")],
             [scripted_call("google_sheets__write_rows", arguments, call_id="write")],
+            [scripted_call("google_sheets__write_rows", {**arguments, "range": "Sheet2!A1"}, call_id="two_tabs")],
             [scripted_call("google_sheets__write_rows", {**arguments, "values": one_cell}, call_id="one_cell")],
             VALID_FINISH,
         ]
@@ -918,6 +919,8 @@ async def test_catalog_actions_are_offered_by_account_permission_and_run_through
     assert bad["status"] == "invalid_arguments" and "write_mode" in bad["error"] and bad["argument_schema"]
     write = json.loads(tool_outputs_for(model.inputs[-1][1], "write")[0])
     assert write["status"] == "completed" and write["output"]["updated_range"] == "Sheet1!A1"
+    two_tabs = json.loads(tool_outputs_for(model.inputs[-1][1], "two_tabs")[0])
+    assert two_tabs["status"] == "failed" and "'Sheet1'" in two_tabs["error"] and "'Sheet2'" in two_tabs["error"]
     written = json.loads(tool_outputs_for(model.inputs[-1][1], "one_cell")[0])
     assert written["status"] == "completed" and written["output"]["updated_range"] == "Sheet1!A1"
     # The model's text reaches the sheet as written: an agent's values are never rendered as templates.
@@ -926,7 +929,7 @@ async def test_catalog_actions_are_offered_by_account_permission_and_run_through
     rows = await database.observer.get_workflow_run_blocks(workflow_run_id=RUN, organization_id=ORG)
     assert [row.block_type for row in rows if row.block_type != BlockType.AGENT_STEP] == [
         BlockType.INTEGRATION_ACTION
-    ] * 2
+    ] * 3
 
 
 @pytest.mark.parametrize(
@@ -1792,6 +1795,7 @@ async def test_a_nested_agent_result_gives_page_url_at_start_upload_attempts_rec
         _clicked(f"{SECRET} {'x' * 250}"),
     ]
     item_a = {"item": "Physical item A", "price": "48.00"}
+    limit = {"name": "max_seconds", "value": 1800}
     applied = f"Already applied on 16.11 with {SECRET}, so nothing was sent."
     # Each child: its action rows (None gives it no task), its status, its output, the page it leaves and its note.
     children: list[tuple[list[Action] | None, BlockStatus, dict[str, Any] | None, str, str | None]] = [
@@ -1818,7 +1822,7 @@ async def test_a_nested_agent_result_gives_page_url_at_start_upload_attempts_rec
         (_shopped("Physical item A"), BlockStatus.completed, item_a, FORM_URL, None),
         (_shopped("Physical item B"), BlockStatus.completed, item_a, FORM_URL, None),
         (long_rows, BlockStatus.completed, item_a, FORM_URL, applied),
-        ([], BlockStatus.failed, item_a, FORM_URL, "Could not find the item."),
+        ([], BlockStatus.failed, {**item_a, "limit_reached": limit}, FORM_URL, "Could not find the item."),
         (
             [_clicked("Physical item A"), _clicked("Physical item B", description=None)],
             BlockStatus.completed,
@@ -1827,7 +1831,13 @@ async def test_a_nested_agent_result_gives_page_url_at_start_upload_attempts_rec
             None,
         ),
         (None, BlockStatus.completed, item_a, FORM_URL, None),
-        (_shopped("Physical item D"), BlockStatus.completed, item_a, FORM_URL, "Saved statement.pdf."),
+        (
+            _shopped("Physical item D"),
+            BlockStatus.completed,
+            {**item_a, "limit_reached": limit},
+            FORM_URL,
+            "Saved statement.pdf.",
+        ),
         (None, BlockStatus.completed, None, FORM_URL, "Signed in as the portal admin."),
     ]
 
@@ -1975,6 +1985,10 @@ async def test_a_nested_agent_result_gives_page_url_at_start_upload_attempts_rec
     assert [call.get("recorded_actions") for call in tool_calls[4:6]] == [a["recorded_actions"], b["recorded_actions"]]
     assert [call["status"] for call in tool_calls[: len(calls)]] == [reports[call]["status"] for call in calls]
     assert not [call for call in tool_calls if "finish_reason" in call]
+    assert {call: reports[call]["limit_reached"] for call in calls if "limit_reached" in reports[call]} == {
+        "download": limit
+    }
+    assert [call.get("limit_reached") for call in tool_calls[:12]] == [None] * 10 + [limit, None]
     block_output = json.dumps(result.output_parameter_value)
     url_leaks = (FAX_URL, DECOY_URL, DOWNLOADED_URL, "agent:pw", "9f8e7d6c5b4a3210", "sK8pL2nQ5vR9", "abc123")
     assert not [leak for leak in url_leaks if leak in block_output]

@@ -97,6 +97,7 @@ from skyvern.webeye.navigation import (
     navigate_with_retry,
 )
 from skyvern.webeye.redacted_screen_mask import cover_opened_redacted_values, mask_redacted_values_on_screen
+from skyvern.webeye.run_network_recording import continue_run_recordings
 from skyvern.webeye.scraper import scraper
 from skyvern.webeye.scraper.scraped_page import CleanupElementTreeFunc, ScrapedPage, ScrapeExcludeFunc
 from skyvern.webeye.session_cookies import persist_session_cookies
@@ -968,6 +969,7 @@ class RealBrowserState(BrowserState):
             # Strikes describe the browser that earned them; a replacement starts even.
             skyvern_context.record_browser_success()
             LOG.info("browser context is created")
+            await continue_run_recordings(browser_context, previous_artifacts, browser_artifacts)
 
         working_page = await self.get_working_page()
         if working_page is None:
@@ -2061,7 +2063,7 @@ class RealBrowserState(BrowserState):
         def drop_stale_recording() -> None:
             # Nothing reads it after the replacement. A page close that ran into its time limit can leave it behind.
             if stale_browser_artifacts is not None and stale_browser_artifacts.har_path:
-                app.AGENT_FUNCTION.on_raw_har_read(stale_browser_artifacts.har_path, stale_pw)
+                app.AGENT_FUNCTION.on_raw_har_read(stale_browser_artifacts.har_path, stale_context or stale_pw)
 
         # check_and_fix_state rebuilds through the factory; forward this session's download binding so the
         # creator seam preserves the provider-selected destination on reconnect. The binding is carried
@@ -2365,7 +2367,9 @@ class RealBrowserState(BrowserState):
             drop_stale_recording()
 
     @staticmethod
-    async def _take_network_recording(artifacts: BrowserArtifacts, driver: Playwright | None = None) -> None:
+    async def _take_network_recording(
+        artifacts: BrowserArtifacts, writer: Playwright | BrowserContext | None = None
+    ) -> None:
         if not (path := artifacts.har_path):
             return
         try:
@@ -2378,7 +2382,7 @@ class RealBrowserState(BrowserState):
         except OSError:
             LOG.warning("Failed to read the network recording", exc_info=True)
         finally:
-            app.AGENT_FUNCTION.on_raw_har_read(path, driver)
+            app.AGENT_FUNCTION.on_raw_har_read(path, writer)
 
     def _recording_close_guard(self) -> contextlib.AbstractAsyncContextManager[None]:
         # A second close would read the network recording, and stop its driver, while the first one still writes it.
@@ -2588,14 +2592,15 @@ class RealBrowserState(BrowserState):
         if not close_browser_on_completion:
             return await self._close(False, release_driver, persist_session_state=persist_session_state)
         async with self._recording_close_guard():
-            artifacts, driver = self.browser_artifacts, self.pw
+            # A browser launcher can start a driver of its own. The context knows the driver that writes the recording.
+            artifacts, writer = self.browser_artifacts, self.browser_context or self.pw
             try:
                 return await self._close(True, release_driver, persist_session_state=persist_session_state)
             finally:
-                # A driver that is still writing can recreate the file after deletion. A cancelled close skips the
-                # driver's stop, so the hook gets the driver too, unless the caller keeps it.
+                # A driver that is still writing can recreate the file after deletion, so the hook also gets the writer,
+                # unless the caller keeps the driver.
                 if artifacts is not None:
-                    await self._take_network_recording(artifacts, None if release_driver is False else driver)
+                    await self._take_network_recording(artifacts, None if release_driver is False else writer)
 
     async def _close(
         self,

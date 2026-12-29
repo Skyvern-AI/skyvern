@@ -20,7 +20,7 @@ from skyvern.forge.sdk.api.llm.us_only import require_us_only_route
 from skyvern.forge.sdk.db.enums import TaskType
 from skyvern.forge.sdk.schemas.files import FileInfo
 from skyvern.forge.sdk.settings_manager import SettingsManager
-from skyvern.forge.sdk.workflow.models.run_limits import MaxScreenshotScrolls
+from skyvern.forge.sdk.workflow.models.run_limits import LimitReached, MaxScreenshotScrolls
 from skyvern.schemas.docs.doc_strings import PROXY_LOCATION_DOC_STRING
 from skyvern.schemas.runs import ProxyLocationInput, _validate_browser_address
 from skyvern.utils.header_masking import mask_literal_header_values
@@ -482,6 +482,7 @@ class TaskOutput(BaseModel):
     failure_reason: str | None = None
     errors: list[dict[str, Any]] = []
     failure_category: list[dict[str, Any]] | None = None
+    limit_reached: LimitReached | None = None
     downloaded_files: list[FileInfo] | None = None
     downloaded_file_urls: list[str] | None = None  # For backward compatibility
     # Persisted artifact ids for refresh-on-read (mirrors task_screenshot_artifact_ids).

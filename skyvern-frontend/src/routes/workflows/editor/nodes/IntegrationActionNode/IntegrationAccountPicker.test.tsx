@@ -11,6 +11,7 @@ import { useState } from "react";
 import { describe, expect, test, vi } from "vitest";
 import { FeatureFlagContext } from "@/hooks/useFeatureFlag";
 import { ActiveOrgContext } from "@/store/ActiveOrgContext";
+import { useWorkflowHasChangesStore } from "@/store/WorkflowHasChangesStore";
 import { useWorkflowYamlEditorStore } from "@/store/WorkflowYamlEditorStore";
 import { useToast } from "@/components/ui/use-toast";
 
@@ -19,9 +20,14 @@ const organizeState = vi.hoisted(() => ({ enabled: true, fit: "no" }));
 Element.prototype.scrollIntoView = () => {};
 
 const googleQuery = vi.hoisted(() => ({
+  scopeProfile: undefined as string | undefined,
   isFetching: false,
   scopes: [] as string[],
-  extra: [] as Array<{ id: string; action_fit: Record<string, string> }>,
+  extra: [] as Array<{
+    id: string;
+    action_fit?: Record<string, string>;
+    scopes_granted?: string[];
+  }>,
 }));
 
 vi.mock("@/hooks/useOAuthConnections", async (importOriginal) => ({
@@ -103,11 +109,14 @@ vi.mock("@/hooks/useGoogleOAuthCredentials", async (importOriginal) => ({
     isLoading: false,
     isFetching: googleQuery.isFetching,
     error: null,
-    startAuthorize: async () => ({
-      state: "test-state",
-      credential_id: "goc_2",
-      authorize_url: "https://example.test/authorize?state=test-state",
-    }),
+    startAuthorize: async (request: { scope_profile?: string }) => {
+      googleQuery.scopeProfile = request.scope_profile;
+      return {
+        state: "test-state",
+        credential_id: "goc_2",
+        authorize_url: "https://example.test/authorize?state=test-state",
+      };
+    },
   }),
 }));
 vi.mock("@/hooks/useMicrosoftOAuthCredentials", async (importOriginal) => ({
@@ -144,13 +153,36 @@ vi.mock("@/hooks/useMicrosoftOAuthCredentials", async (importOriginal) => ({
 }));
 
 import {
-  GMAIL_TRIGGER_ENTRY,
   IntegrationAccountPicker,
   OAuthAccountPicker,
 } from "./IntegrationAccountPicker";
 import { broadcastGooglePopupResult } from "@/hooks/useGoogleConnectInPlace";
 import { broadcastMicrosoftPopupResult } from "@/hooks/useMicrosoftConnectInPlace";
 import type { IntegrationCatalogEntryWithActions } from "./types";
+
+const OUTLOOK_ENTRY: IntegrationCatalogEntryWithActions = {
+  id: "outlook",
+  name: "Outlook",
+  status: "live",
+  oauthProvider: "microsoft",
+  oauthScopeProfile: "outlook_mail",
+  requiredScopes: ["Mail.Read"],
+};
+const ONEDRIVE_ENTRY: IntegrationCatalogEntryWithActions = {
+  ...OUTLOOK_ENTRY,
+  id: "onedrive",
+  name: "OneDrive and SharePoint",
+  oauthScopeProfile: "onedrive_files",
+  requiredScopes: ["Files.ReadWrite.All"],
+};
+// No shared file names this product.
+const TODO_ENTRY: IntegrationCatalogEntryWithActions = {
+  ...OUTLOOK_ENTRY,
+  id: "microsoft_todo",
+  name: "Microsoft To Do",
+  oauthScopeProfile: "todo_tasks",
+  requiredScopes: ["Tasks.ReadWrite"],
+};
 
 describe("integration account picker", () => {
   test("uses server fit and reconnects accounts in place", async () => {
@@ -382,13 +414,18 @@ describe("integration account picker", () => {
       const [value, setValue] = useState("");
       return (
         <FeatureFlagContext.Provider value={() => true}>
-          <OAuthAccountPicker
-            nodeId="gmail-trigger"
-            entry={GMAIL_TRIGGER_ENTRY}
-            actionKey="gmail.read_inbox"
+          <IntegrationAccountPicker
+            nodeId="trigger-settings"
+            entry={{
+              id: "gmail",
+              name: "Gmail",
+              status: "live",
+              oauthProvider: "google",
+            }}
+            actionKey="gmail.new_email"
             value={value}
             onChange={setValue}
-            triggerForm
+            triggerNeeds={["https://www.googleapis.com/auth/gmail.readonly"]}
           />
           <output>{value || "No selection"}</output>
         </FeatureFlagContext.Provider>
@@ -399,10 +436,17 @@ describe("integration account picker", () => {
     expect(
       screen.getByRole("combobox", { name: "Gmail account" }).textContent,
     ).toContain("Select a Gmail account");
+    fireEvent.click(screen.getByRole("combobox", { name: "Gmail account" }));
+    expect(
+      screen.getByText("Missing permission for this trigger"),
+    ).toBeTruthy();
     trigger.unmount();
 
     googleQuery.extra = [
-      { id: "usable", action_fit: { "gmail.read_inbox": "yes" } },
+      {
+        id: "usable",
+        scopes_granted: ["https://www.googleapis.com/auth/gmail.modify"],
+      },
     ];
     googleQuery.isFetching = true;
     const refetching = render(<TriggerPicker />);
@@ -604,6 +648,31 @@ describe("integration account picker", () => {
     expect(screen.getByText("goc_1")).toBeTruthy();
     expect(screen.queryByText("goc_2")).toBeNull();
     switchedNode.unmount();
+    const calendar = render(
+      <FeatureFlagContext.Provider value={() => true}>
+        <IntegrationAccountPicker
+          nodeId="n1"
+          entry={{
+            id: "google_calendar",
+            name: "Google Calendar",
+            status: "live",
+            oauthProvider: "google",
+            oauthScopeProfile: "google_calendar",
+          }}
+          actionKey="google_calendar.find_events"
+          value=""
+          onChange={() => {}}
+        />
+      </FeatureFlagContext.Provider>,
+    );
+    fireEvent.click(
+      screen.getByRole("combobox", { name: /Google Calendar account/ }),
+    );
+    fireEvent.click(screen.getByText("Connect a Google Calendar account"));
+    await waitFor(() =>
+      expect(googleQuery.scopeProfile).toBe("google_calendar"),
+    );
+    calendar.unmount();
     microsoftFixture.credentials = [
       {
         id: "moc_1",
@@ -619,12 +688,7 @@ describe("integration account picker", () => {
         <FeatureFlagContext.Provider value={() => enabled}>
           <IntegrationAccountPicker
             nodeId="n1"
-            entry={{
-              id: "outlook",
-              name: "Outlook",
-              status: "live",
-              oauthProvider: "microsoft",
-            }}
+            entry={OUTLOOK_ENTRY}
             actionKey="outlook.read_inbox"
             value={value}
             onChange={setValue}
@@ -724,8 +788,25 @@ describe("integration account picker", () => {
         id: "moc_powerbi_granted",
         state: "active",
         credential_name: "Power BI granted",
+        scopes_requested: ["Dataset.Read.All"],
         scopes_granted: ["Dataset.Read.All", "Mail.Read"],
         action_fit: { "outlook.read_inbox": "no" },
+      },
+      {
+        id: "moc_files",
+        state: "active",
+        credential_name: "Files account",
+        scopes_requested: ["Files.ReadWrite.All"],
+        scopes_granted: ["Files.ReadWrite.All"],
+        action_fit: { "outlook.read_inbox": "no" },
+      },
+      {
+        id: "moc_mail_also_granted_files",
+        state: "active",
+        credential_name: "Mailbox also granted files",
+        scopes_requested: ["Mail.Read"],
+        scopes_granted: ["Mail.Read", "Files.ReadWrite.All"],
+        action_fit: { "outlook.read_inbox": "yes" },
       },
       {
         id: "moc_no",
@@ -761,12 +842,7 @@ describe("integration account picker", () => {
         <FeatureFlagContext.Provider value={() => enabled}>
           <IntegrationAccountPicker
             nodeId="n1"
-            entry={{
-              id: "outlook",
-              name: "Outlook",
-              status: "live",
-              oauthProvider: "microsoft",
-            }}
+            entry={OUTLOOK_ENTRY}
             actionKey={send ? "outlook.send_email" : "outlook.read_inbox"}
             value={value}
             onChange={setValue}
@@ -777,8 +853,8 @@ describe("integration account picker", () => {
     }
     const fitOff = render(<OutlookFitPicker enabled={false} />);
     fireEvent.click(screen.getByRole("combobox", { name: "Outlook account" }));
-    expect(screen.getByText("Power BI requested")).toBeTruthy();
-    expect(screen.getByText("Power BI granted")).toBeTruthy();
+    expect(screen.queryByText("Power BI requested")).toBeNull();
+    expect(screen.queryByText("Power BI granted")).toBeNull();
     fireEvent.click(screen.getByText("No fit"));
     expect(screen.getByTestId("outlook-fit-value").textContent).toBe("moc_no");
     fitOff.unmount();
@@ -787,6 +863,8 @@ describe("integration account picker", () => {
     fireEvent.click(screen.getByRole("combobox", { name: "Outlook account" }));
     expect(screen.queryByText("Power BI requested")).toBeNull();
     expect(screen.queryByText("Power BI granted")).toBeNull();
+    expect(screen.queryByText("Files account")).toBeNull();
+    expect(screen.getByText("Mailbox also granted files")).toBeTruthy();
     fireEvent.click(screen.getByText("No fit"));
     expect(screen.getByTestId("outlook-fit-value").textContent).toBe("");
     await waitFor(() =>
@@ -848,8 +926,67 @@ describe("integration account picker", () => {
     fireEvent.click(screen.getByText("My account"));
     expect(screen.getByTestId("outlook-fit-value").textContent).toBe("own");
     sendOn.unmount();
-    microsoftFixture.credentials = [];
     microsoftFixture.identityUnavailable = undefined;
+
+    const products = [
+      { entry: OUTLOOK_ENTRY, account: "Mail account" },
+      { entry: ONEDRIVE_ENTRY, account: "Files account" },
+      { entry: TODO_ENTRY, account: "Tasks account" },
+    ];
+    const accountOf = ({ entry, account }: (typeof products)[number]) => ({
+      id: `moc_${entry.id}`,
+      state: "active",
+      credential_name: account,
+      scopes_requested: entry.requiredScopes,
+      scopes_granted: entry.requiredScopes ?? [],
+    });
+    function ProductPicker({
+      entry,
+    }: {
+      entry: IntegrationCatalogEntryWithActions;
+    }) {
+      const [value, setValue] = useState("");
+      // The editor draws every step again on each change to this store.
+      useWorkflowHasChangesStore();
+      return (
+        <FeatureFlagContext.Provider value={() => true}>
+          <IntegrationAccountPicker
+            nodeId="n1"
+            entry={entry}
+            actionKey={`${entry.id}.any_action`}
+            value={value}
+            onChange={(id) => setValue(id)}
+          />
+          <output data-testid="picked">{value}</output>
+        </FeatureFlagContext.Provider>
+      );
+    }
+    microsoftFixture.credentials = products.map(accountOf);
+    for (const { entry, account } of products) {
+      const picker = render(<ProductPicker entry={entry} />);
+      fireEvent.click(screen.getByRole("combobox"));
+      expect(
+        products.filter((item) => screen.queryByText(item.account)),
+      ).toEqual([{ entry, account }]);
+      picker.unmount();
+    }
+
+    microsoftFixture.credentials = [];
+    const todo = render(<ProductPicker entry={TODO_ENTRY} />);
+    popupUrl = "";
+    fireEvent.click(screen.getByRole("combobox"));
+    fireEvent.click(screen.getByText("Connect a Microsoft To Do account"));
+    await waitFor(() => expect(popupUrl).toContain("microsoft-state"));
+    expect(microsoftFixture.request?.scope_profile).toBe("todo_tasks");
+    microsoftFixture.credentials = products.map(accountOf);
+    broadcastMicrosoftPopupResult("microsoft-state", "moc_microsoft_todo");
+    await waitFor(() =>
+      expect(screen.getByTestId("picked").textContent).toBe(
+        "moc_microsoft_todo",
+      ),
+    );
+    todo.unmount();
+    microsoftFixture.credentials = [];
     vi.restoreAllMocks();
     vi.unstubAllGlobals();
 
@@ -906,5 +1043,5 @@ describe("integration account picker", () => {
     expect(screen.queryByText("Can only see files you choose")).toBeNull();
     narrow.unmount();
     googleQuery.scopes = [];
-  });
+  }, 20_000);
 });

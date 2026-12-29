@@ -10,10 +10,8 @@ import { OnboardingTelemetry } from "@/util/onboarding/OnboardingTelemetry";
 import { useWorkflowStudioEnabled } from "@/hooks/useWorkflowStudioEnabled";
 import { useFeatureFlag } from "@/hooks/useFeatureFlag";
 import { DISABLE_LEGACY_ENGINES_FLAG } from "@/util/featureFlags";
-import {
-  dropLegacyEnginesFromYaml,
-  toBackendYaml,
-} from "../importWorkflowYaml";
+import { dropLegacyEnginesFromYaml } from "../importWorkflowYaml";
+import { toBackendYaml } from "@/util/backendYaml";
 import { workflowEditorPath } from "../studioNavigation";
 import axios from "axios";
 import { HomeTelemetry, type AgentCreationAttempt } from "@/util/homeTelemetry";

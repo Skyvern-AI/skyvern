@@ -12,7 +12,7 @@ import re
 import time
 from collections.abc import Callable, Mapping, Sequence
 from contextvars import ContextVar
-from dataclasses import dataclass
+from dataclasses import asdict, dataclass
 from typing import TYPE_CHECKING, Any, TypeVar
 from urllib.parse import urlparse
 
@@ -52,6 +52,7 @@ from skyvern.forge.sdk.ember.budget_expiry import (
     RecordedRunState,
     serialize_budget_expiry_observation,
 )
+from skyvern.forge.sdk.ember.build_test_outcome import recorded_navigation_observation
 from skyvern.forge.sdk.ember.code_block_synthesis import (
     credential_scout_gap,
     credential_submit_boundary_index,
@@ -762,6 +763,9 @@ def _retained_run_packet(packet: Any) -> dict[str, Any] | None:
         codes = failure.get("error_codes")
         if isinstance(codes, list) and codes:
             bounded["error_codes"] = _bounded_error_codes(codes)
+        navigation = recorded_navigation_observation(failure.get("navigation_observation"))
+        if navigation is not None:
+            bounded["navigation_observation"] = asdict(navigation)
         if bounded:
             kept["failure"] = bounded
     own_notices: list[str] = []

@@ -8,7 +8,7 @@ from collections import Counter
 from collections.abc import Awaitable, Iterable
 from datetime import UTC, datetime
 from hashlib import sha256
-from typing import Literal, TypeVar
+from typing import Any, Literal, TypeVar
 from uuid import uuid4
 
 import structlog
@@ -1738,6 +1738,8 @@ async def _save_and_start_run(
     review: AccountGroupReview,
     workflow_run_id: str,
 ) -> SingleRunSubmission | AccountGroupRefusal:
+    from skyvern.forge.sdk.routes.agent_protocol import client_visible_workflow  # circular import
+
     # Held through dispatch, so a sibling tool call cannot publish or adopt a proposal between the recheck and the run.
     async with ctx.proposal_mutation_lock:
         checked = await _recheck_draft_save(ctx, chat_id, interaction.interaction_id, review)
@@ -1779,6 +1781,13 @@ async def _save_and_start_run(
         }
     )
     if ctx.stream is not None:
+        visible: dict[str, Any] | None = None
+        # A stale version holds another chat's change under the same number, so the editor must not take it over.
+        if failure != _SINGLE_RUN_STALE_VERSION_REFUSAL:
+            try:
+                visible = (await client_visible_workflow(saved)).model_dump(mode="json")
+            except Exception:
+                LOG.warning("Failed to read a saved Ember draft for the editor", exc_info=True)
         try:
             await ctx.stream.send(
                 {
@@ -1787,6 +1796,7 @@ async def _save_and_start_run(
                         mode="json"
                     ),
                     "continued": True,
+                    "saved_workflow": visible,
                 }
             )
         except Exception:

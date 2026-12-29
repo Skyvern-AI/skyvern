@@ -106,6 +106,7 @@ from skyvern.exceptions import (
     ScrollMadeNoProgress,
     SecretInputMismatch,
     SecretReadbackResult,
+    SessionDownloadUnfinished,
     SkyvernException,
     SkyvernHTTPException,
     SkyvernPageAnalysisTimeout,
@@ -126,6 +127,7 @@ from skyvern.forge.sdk.api.files import (
     normalize_download_identity,
     resolve_run_download_id,
     wait_for_download_finished,
+    wait_for_pending_renames,
 )
 from skyvern.forge.sdk.api.llm.api_handler_factory import (
     LLMAPIHandlerFactory,
@@ -278,7 +280,7 @@ from skyvern.webeye.frame_documents import (
 )
 from skyvern.webeye.machine_file_inputs import input_files_for
 from skyvern.webeye.main_world_eval import evaluate_in_main_world
-from skyvern.webeye.native_downloads import suggested_download_name
+from skyvern.webeye.native_downloads import native_downloads_for_context, new_downloads, suggested_download_name
 from skyvern.webeye.navigation import (
     ClickedPopupNavigation,
     SelfGetNavigation,
@@ -305,6 +307,7 @@ from skyvern.webeye.scraper.scraper import (
     structural_identity,
     trim_element_tree,
 )
+from skyvern.webeye.session_downloads import SessionDownloadWatch
 from skyvern.webeye.typed_logins import before_typing, record_typed_login
 from skyvern.webeye.utils.document import get_main_document_loader_id
 from skyvern.webeye.utils.dom import (
@@ -474,6 +477,8 @@ DROPDOWN_SCAN_MAX_NEW_ELEMENTS = 5000
 DOWNLOAD_EVENT_ACTIVE_DIR_GRACE_SECONDS = 60
 DOWNLOAD_IN_FLIGHT_EXTENSION_MAX_SECONDS = 120
 DOWNLOAD_IN_FLIGHT_POLL_INTERVAL_SECONDS = 1.0
+# Each poll that sees a session download growing moves the deadline this far ahead, enough for the next poll.
+_GROWING_DOWNLOAD_EXTENSION_SECONDS = 10.0
 LARGE_DOWNLOAD_LOG_THRESHOLD_BYTES = 100 * 1024 * 1024
 # Synchronous FileDownloadBlock false-click start-signal detection window: how long to wait for a first local
 # download signal (a new .crdownload/final file) before giving up, so a legitimate non-download popup is not
@@ -2177,7 +2182,7 @@ async def _settle_and_close_false_click_download(
                     candidate,
                     baseline_files=list_files_in_directory(download_dir, attempt_started_at=attempt_started_at),
                 )
-        if _local_download_signal_identities(download_dir, attempt_started_at=attempt_started_at) - signal_before:
+        if new_downloads(list_files_in_directory(download_dir, attempt_started_at=attempt_started_at), signal_before):
             file_signal_observed = True
         if observed_delta_pages and file_signal_observed:
             break
@@ -2195,15 +2200,13 @@ async def _settle_and_close_false_click_download(
     # whose normalized identity appeared since the pre-action baseline. Unrelated pre-existing partials in
     # the shared download dir are excluded, so a stalled older download cannot extend this action for
     # minutes. An already-settled new file leaves this set empty, so finalization returns without waiting.
-    new_identities = (
-        _local_download_signal_identities(download_dir, attempt_started_at=attempt_started_at) - signal_before
+    attributable_downloading = list(
+        new_downloads(
+            list_downloading_files_in_directory(download_dir, attempt_started_at=attempt_started_at), signal_before
+        )
     )
-    attributable_downloading = [
-        path
-        for path in list_downloading_files_in_directory(download_dir, attempt_started_at=attempt_started_at)
-        if _normalize_download_identity(path) in new_identities
-    ]
     downloaded_file_names, _ = await _finalize_download_artifacts(
+        context=page.context,
         download_dir=download_dir,
         task=task,
         list_files_before=list(signal_before),
@@ -2309,6 +2312,7 @@ async def _persist_captured_download(
 
 async def _finalize_download_artifacts(
     *,
+    context: BrowserContext,
     download_dir: Path,
     task: Task,
     list_files_before: list[str],
@@ -2342,8 +2346,11 @@ async def _finalize_download_artifacts(
                 "There're several long-time downloading files, these files might be broken",
                 downloading_files=exc.downloading_files,
             )
+    observer = native_downloads_for_context(context)
+    if observer is not None:
+        await wait_for_pending_renames(download_dir, observer.may_rename)
     list_files_after = await list_observed_download_files()
-    new_file_paths = set(list_files_after) - set(list_files_before)
+    new_file_paths = new_downloads(list_files_after, list_files_before)
     paths = _deduplicate_new_downloaded_file_paths(
         new_file_paths,
         workflow_run_id=task.workflow_run_id,
@@ -5866,6 +5873,7 @@ class ActionHandler:
                                 observed_after_persist = await list_false_click_files()
                                 baseline = [path for path in observed_after_persist if path != str(persisted.path)]
                                 names, _ = await _finalize_download_artifacts(
+                                    context=page.context,
                                     download_dir=download_dir,
                                     task=task,
                                     list_files_before=baseline,
@@ -6153,6 +6161,11 @@ class ActionHandler:
         local_download_baseline = list_files_in_directory(download_dir, attempt_started_at=attempt_started_at)
         session_download_baseline = await _list_session_downloads(include_partial=True)
         session_observed = bool(task.browser_session_id) and session_download_baseline is not None
+        session_downloads: SessionDownloadWatch | None = None
+        if cell_downloads and task.browser_session_id and task.organization_id and run_id:
+            session_downloads = SessionDownloadWatch(task.organization_id, task.browser_session_id, run_id)
+            await session_downloads.start()
+        session_download_error: SkyvernException | None = None
         signal_file_identities_before = {
             _download_signal_identity(file) for file in local_download_baseline + (session_download_baseline or [])
         }
@@ -6330,9 +6343,27 @@ class ActionHandler:
                         "Checking if there is any new files after click",
                         download_dir=download_dir,
                     )
-                    async with asyncio.timeout(download_wait_hard_timeout_seconds):
+                    async with asyncio.timeout(download_wait_hard_timeout_seconds) as download_wait_limit:
                         while True:
                             _poll_iterations += 1
+                            session_download_growing = False
+                            if session_downloads is not None:
+                                for download in await session_downloads.read():
+                                    if (session_download_error := download.refusal_error) is not None:
+                                        break
+                                    session_download_growing = session_download_growing or download.growing
+                                if session_download_error is not None:
+                                    break
+                            if session_download_growing:
+                                extended_deadline = min(
+                                    download_wait_started_at + _download_completion_timeout,
+                                    time.monotonic() + _GROWING_DOWNLOAD_EXTENSION_SECONDS,
+                                )
+                                if extended_deadline > download_wait_deadline:
+                                    download_wait_deadline = extended_deadline
+                                    download_wait_limit.reschedule(
+                                        asyncio.get_running_loop().time() + _remaining_download_wait_seconds()
+                                    )
                             if download_event.done() and captured_download is None:
                                 captured_download = download_event.result()
                                 download_event_captured = True
@@ -6427,9 +6458,7 @@ class ActionHandler:
 
                             list_files_after = await _list_download_signal_files()
                             sampler.start_if_partial_seen(list_files_after)
-                            local_signal_delta = {
-                                _download_signal_identity(file) for file in list_files_after
-                            } - signal_file_identities_before
+                            local_signal_delta = new_downloads(list_files_after, signal_file_identities_before)
 
                             # Only reach for the provider when no local artifact already accounts for this
                             # action. An existing CDP/local/session file is authoritative, so polling the
@@ -6502,11 +6531,11 @@ class ActionHandler:
                                 download_event_fallback_failed = True
                                 break
                             elapsed_since_action = time.monotonic() - download_wait_started_at
-                            if elapsed_since_action >= download_wait_hard_timeout_seconds:
+                            if time.monotonic() >= download_wait_deadline:
                                 raise asyncio.TimeoutError
 
                             if not download_signal_observed and elapsed_since_action >= no_signal_grace_seconds:
-                                if xhr_capture.has_in_flight_requests:
+                                if xhr_capture.has_in_flight_requests or session_download_growing:
                                     download_wait_extended_for_in_flight_request = True
                                 else:
                                     LOG.warning(
@@ -6550,7 +6579,15 @@ class ActionHandler:
                         elapsed_seconds=time.monotonic() - download_wait_started_at,
                     )
 
-            if not download_triggered:
+            if not download_triggered and session_downloads is not None and session_download_error is None:
+                for download in await session_downloads.read():
+                    if (refusal_error := download.refusal_error) is not None:
+                        session_download_error = refusal_error
+                        break
+                    if download.growing:
+                        session_download_error = SessionDownloadUnfinished(download.unfinished_reason)
+
+            if not download_triggered and session_download_error is None:
                 if await _drain_and_move_staged_xhr(xhr_fallback_moved_paths, _remaining_download_wait_seconds()):
                     download_triggered = True
 
@@ -6569,7 +6606,12 @@ class ActionHandler:
 
             # The click can leave the PDF in a frame, of this tab or one it opened, that the browser neither shows
             # nor downloads; skipped after page replacement, which destroyed the click's documents.
-            if not download_triggered and not working_page_replaced_after_close and frame_documents is not None:
+            if (
+                not download_triggered
+                and session_download_error is None
+                and not working_page_replaced_after_close
+                and frame_documents is not None
+            ):
                 try:
                     saved_document = await save_unshown_document(
                         frame_documents, frame_documents_marker, page, download_dir, accept_bytes=looks_like_pdf
@@ -6595,6 +6637,7 @@ class ActionHandler:
             # DOM and the bytes may still be fetched; a download that reached the click's tabs is the file instead.
             if (
                 not download_triggered
+                and session_download_error is None
                 and not working_page_replaced_after_close
                 and not (frame_documents and frame_documents.downloads_since(frame_documents_marker, page))
             ):
@@ -6624,7 +6667,9 @@ class ActionHandler:
                 # No file arrived. Any passively observed server 5xx is stamped once in the finally
                 # block after the observer is disabled and drained, so a request admitted before the
                 # wait ended but resolved during teardown is still credited.
-                if action.errors:
+                if session_download_error is not None:
+                    results[-1] = ActionFailure(session_download_error, download_triggered=False)
+                elif action.errors:
                     results[-1] = ActionFailure(
                         Exception("; ".join(error.reasoning for error in action.errors)),
                         download_triggered=False,
@@ -6661,8 +6706,7 @@ class ActionHandler:
                             # copy here. The listing is done only when a provider is attached, so the
                             # legacy no-provider path issues no extra directory read.
                             local_signal_accounts_for_action = bool(
-                                {_download_signal_identity(file) for file in await _list_download_signal_files()}
-                                - signal_file_identities_before
+                                new_downloads(await _list_download_signal_files(), signal_file_identities_before)
                             )
                             if not local_signal_accounts_for_action:
                                 await _provider_poll_and_measure(
@@ -6677,6 +6721,7 @@ class ActionHandler:
                                     measure=False,
                                 )
                         downloaded_file_names, new_file_paths = await _finalize_download_artifacts(
+                            context=page.context,
                             download_dir=download_dir,
                             task=task,
                             list_files_before=list_files_before,
@@ -13475,7 +13520,10 @@ async def chain_click(
     LOG.info("Chain click starts", action=action, locator=locator, sampling=True)
     file = pending_upload_files or []
     if not file and action.file_url:
-        file_url = get_actual_value_of_parameter_if_secret_with_task(task, action.file_url)
+        file_url = action.file_url
+        # The address is fetched as the model wrote it. Only one placeholder as the whole address is filled in.
+        if file_url in app.WORKFLOW_CONTEXT_MANAGER.registered_placeholder_ids_for_run(task.workflow_run_id):
+            file_url = get_actual_value_of_parameter_if_secret_with_task(task, file_url)
         try:
             file = await handler_utils.download_file(file_url, action.model_dump(), task.organization_id)
         except handler_utils.UploadFileDownloadError as exc:

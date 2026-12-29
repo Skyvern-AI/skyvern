@@ -1,0 +1,798 @@
+import {
+  CheckIcon,
+  DownloadIcon,
+  ExternalLinkIcon,
+  FileIcon,
+  OpenInNewWindowIcon,
+} from "@radix-ui/react-icons";
+import {
+  type ReactNode,
+  useCallback,
+  useEffect,
+  useMemo,
+  useState,
+} from "react";
+import { Link } from "react-router-dom";
+
+import { artifactIdFromContentUrl, freshArtifactUrl } from "@/api/artifactUrls";
+import { Status } from "@/api/types";
+import { ArtifactDownloadLink } from "@/components/ArtifactDownloadLink";
+import { Button } from "@/components/ui/button";
+import { useCredentialGetter } from "@/hooks/useCredentialGetter";
+import { useVisibleOnce } from "@/hooks/useVisibleOnce";
+import {
+  type StreamDiagnostic,
+  StreamStatusPanel,
+} from "@/routes/streaming/StreamDiagnostics";
+import { useRunViewStore } from "@/store/RunViewStore";
+import { cn } from "@/util/utils";
+
+import { getExcelStyleLetter } from "../../editor/nodes/ConditionalNode/branchDisplayUtils";
+import type { WorkflowRunBlock } from "../../types/workflowRunTypes";
+import {
+  isRunDownloadFallbackUrl,
+  unexpiredRunDownloadUrl,
+} from "../../workflowRun/blockDownloadedFiles";
+import { StatusDot } from "../../workflowRun/StatusDot";
+import { formatFileSize, runValueText } from "../runProjections";
+import {
+  type BlockView,
+  type PagedFile,
+  type ResultEmail,
+  type ResultFile,
+  type ResultPart,
+  type ResultRow,
+  type SheetResult,
+} from "./blockResult";
+import { OverviewCodeBlock } from "./OverviewCodeBlock";
+import { marksOn } from "./pageMarks";
+import { RunDataEntry, RunDataHeading } from "./RunDataTable";
+import { type FilePage, useFilePages } from "./useFilePages";
+
+export type BlockInPane = {
+  block: WorkflowRunBlock;
+  // Null for a block that still runs, or that was skipped or canceled.
+  view: BlockView | null;
+  pages: "loading" | "drawn" | "none";
+  runOver: boolean;
+};
+
+/** Calls `onReached` when the end of a list scrolls into view. Each new end needs its own key. */
+function ListEnd({ onReached }: { onReached: () => void }) {
+  const { ref, visible } = useVisibleOnce<HTMLDivElement>();
+  useEffect(() => {
+    if (visible) onReached();
+  }, [visible, onReached]);
+  return <div ref={ref} className="h-px" />;
+}
+
+function CutNote({ shown, total }: { shown: number; total: number }) {
+  if (shown >= total) return null;
+  return (
+    <p className="pt-2 text-xs text-muted-foreground max-md:text-[13px]">
+      The first {shown.toLocaleString("en-US")} of{" "}
+      {total.toLocaleString("en-US")}
+    </p>
+  );
+}
+
+const ROWS_AT_A_TIME = 200;
+const CELLS_AT_A_TIME = 20_000;
+
+/** How many rows of a long list are drawn. The next ones follow when its end scrolls into view. */
+function useDrawnRows(atATime = ROWS_AT_A_TIME) {
+  const [batches, setBatches] = useState(1);
+  const drawMore = useCallback(() => setBatches((drawn) => drawn + 1), []);
+  return { limit: batches * atATime, drawMore };
+}
+
+const AMOUNT = /^[-+(]*[$€£¥]?\s?\d[\d.,]*\s?[%€]?\)?$/;
+
+function SheetTable({
+  sheet: {
+    added,
+    columnCount: width,
+    columns,
+    firstColumn,
+    firstRow,
+    hasHeader,
+    rowAt,
+    rowCount,
+    total,
+  },
+  small,
+}: {
+  sheet: SheetResult;
+  small: boolean;
+}) {
+  const { limit, drawMore } = useDrawnRows(
+    Math.max(1, Math.min(ROWS_AT_A_TIME, Math.floor(CELLS_AT_A_TIME / width))),
+  );
+  const indexes = Array.from({ length: width }, (_, index) => index);
+  const drawnRows = Array.from(
+    { length: Math.min(limit, rowCount) },
+    (_, index) => rowAt(index),
+  );
+  const cell = "max-w-[280px] truncate border border-border";
+  const edge = cn(
+    cell,
+    "bg-slate-elevation3 px-1 text-center text-xs font-normal tabular-nums text-muted-foreground max-md:text-[13px]",
+  );
+  const numberWidth = small ? 32 : 40;
+  return (
+    <>
+      <table
+        className={cn(
+          "w-full border-collapse",
+          small ? "text-xs max-md:text-[13px]" : "text-sm",
+        )}
+        style={{
+          minWidth: numberWidth + width * (small ? 72 : 112),
+          maxWidth: numberWidth + width * 280,
+        }}
+      >
+        <colgroup>
+          <col style={{ width: numberWidth }} />
+          {/* Equal shares. A column with a longer text takes more. */}
+          {indexes.map((index) => (
+            <col key={index} style={{ width: `${100 / width}%` }} />
+          ))}
+        </colgroup>
+        <thead>
+          <tr>
+            <th className={cn(edge, "py-1")} aria-label="Row" />
+            {indexes.map((index) => {
+              const name =
+                columns?.[index] ??
+                getExcelStyleLetter(firstColumn - 1 + index);
+              return (
+                <th
+                  key={index}
+                  scope="col"
+                  className={cn(edge, "py-1")}
+                  title={name}
+                >
+                  {name}
+                </th>
+              );
+            })}
+          </tr>
+        </thead>
+        <tbody>
+          {drawnRows.map((row, rowIndex) => (
+            <tr
+              key={rowIndex}
+              className={cn(
+                added && "bg-success/15",
+                hasHeader && rowIndex === 0 && "font-semibold",
+              )}
+            >
+              <th scope="row" className={edge}>
+                {added ? "+ " : null}
+                {firstRow === null ? null : firstRow + rowIndex}
+              </th>
+              {indexes.map((index) => {
+                const text = runValueText(row[index]) ?? "";
+                return (
+                  <td
+                    key={index}
+                    className={cn(
+                      cell,
+                      "text-foreground",
+                      small ? "px-2 py-1" : "px-3 py-2",
+                      AMOUNT.test(text) && "text-right tabular-nums",
+                    )}
+                    title={text}
+                  >
+                    {text}
+                  </td>
+                );
+              })}
+            </tr>
+          ))}
+        </tbody>
+      </table>
+      {rowCount > limit ? (
+        <ListEnd key={limit} onReached={drawMore} />
+      ) : (
+        <CutNote shown={rowCount - (hasHeader ? 1 : 0)} total={total} />
+      )}
+    </>
+  );
+}
+
+function Files({
+  files,
+  blockId,
+}: {
+  files: Array<ResultFile>;
+  blockId: string;
+}) {
+  const credentialGetter = useCredentialGetter();
+  // The server renews the address of a run's own download only for the block that made it.
+  const renewed = async (href: string) =>
+    unexpiredRunDownloadUrl(
+      await freshArtifactUrl(credentialGetter, href, blockId),
+    );
+  return (
+    <ul className="divide-y divide-border">
+      {files.map(({ href, name, note, size }, index) => (
+        <li key={index} className="flex items-center gap-2.5 py-2 text-sm">
+          <FileIcon className="size-4 shrink-0 text-muted-foreground" />
+          <div className="min-w-0 flex-1">
+            <div className="truncate text-foreground" title={name}>
+              {name}
+            </div>
+            {note ? (
+              <div
+                className="truncate text-xs text-muted-foreground max-md:text-[13px]"
+                title={note}
+              >
+                {note}
+              </div>
+            ) : null}
+          </div>
+          {size === null ? null : (
+            <span className="shrink-0 text-xs tabular-nums text-muted-foreground max-md:text-[13px]">
+              {formatFileSize(size)}
+            </span>
+          )}
+          {href ? (
+            <ArtifactDownloadLink
+              href={href}
+              refreshHref={
+                isRunDownloadFallbackUrl(href) ? () => renewed(href) : undefined
+              }
+              target={artifactIdFromContentUrl(href) ? undefined : "_blank"}
+              rel="noreferrer"
+              aria-label={`Download ${name}`}
+              title={`Download ${name}`}
+              className="shrink-0 rounded p-1 text-muted-foreground transition-colors hover:bg-slate-elevation4 hover:text-foreground max-md:p-3"
+            >
+              <DownloadIcon className="size-4" />
+            </ArtifactDownloadLink>
+          ) : null}
+        </li>
+      ))}
+    </ul>
+  );
+}
+
+function EmailBody({
+  email: { body, html },
+  small,
+}: {
+  email: ResultEmail;
+  small: boolean;
+}) {
+  if (body === undefined) return null;
+  if (body === null) {
+    return (
+      <p className="text-sm text-muted-foreground">
+        The text as it was sent is not saved with this run.
+      </p>
+    );
+  }
+  return html ? (
+    // The empty sandbox lets the email run no script and reach nothing of this page.
+    <iframe
+      sandbox=""
+      srcDoc={body}
+      title="The email as it was sent"
+      className={cn(
+        "w-full rounded-md border border-border bg-white",
+        small ? "h-48" : "h-[480px]",
+      )}
+    />
+  ) : (
+    <p className="whitespace-pre-wrap break-words text-sm text-foreground">
+      {body}
+    </p>
+  );
+}
+
+function Email({
+  email,
+  small,
+  blockId,
+}: {
+  email: ResultEmail;
+  small: boolean;
+  blockId: string;
+}) {
+  const people = [
+    ["To", email.to],
+    ["Cc", email.cc],
+    ["Bcc", email.bcc],
+  ] as const;
+  return (
+    <article className="max-w-[640px] space-y-3">
+      <h3
+        className={cn(
+          "break-words font-medium text-foreground",
+          small ? "text-sm" : "text-lg",
+        )}
+      >
+        {email.subject ?? "No subject"}
+      </h3>
+      <dl className="grid grid-cols-[auto_minmax(0,1fr)] gap-x-3 gap-y-1 text-sm">
+        {people.map(([label, addresses]) =>
+          addresses.length > 0 ? (
+            <div key={label} className="contents">
+              <dt className="text-muted-foreground">{label}</dt>
+              <dd className="break-words text-foreground">
+                {addresses.join(", ")}
+              </dd>
+            </div>
+          ) : null,
+        )}
+      </dl>
+      <EmailBody email={email} small={small} />
+      {email.attachments.length > 0 ? (
+        <Files
+          blockId={blockId}
+          files={email.attachments.map((name) => ({
+            name,
+            size: null,
+            note: null,
+            href: null,
+          }))}
+        />
+      ) : null}
+    </article>
+  );
+}
+
+const ROW_TITLE_CLASS = "break-words text-left text-sm text-foreground";
+// A finger gets the whole height of the row.
+const ROW_LINK_CLASS =
+  "hover:underline max-md:relative max-md:after:absolute max-md:after:inset-x-0 max-md:after:-inset-y-2.5";
+
+function RowTitle({
+  row: { chosen, href, iteration, title },
+  blockId,
+}: {
+  row: ResultRow;
+  blockId: string;
+}) {
+  const pinFrame = useRunViewStore((state) => state.pinFrame);
+  if (iteration !== undefined) {
+    return (
+      <button
+        type="button"
+        onClick={() => pinFrame(blockId, iteration)}
+        className={cn(
+          ROW_TITLE_CLASS,
+          ROW_LINK_CLASS,
+          "rounded focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-ring",
+        )}
+      >
+        {title}
+      </button>
+    );
+  }
+  if (href) {
+    return (
+      <a
+        href={href}
+        target="_blank"
+        rel="noreferrer"
+        className={cn(ROW_TITLE_CLASS, ROW_LINK_CLASS, "block")}
+      >
+        {title}
+      </a>
+    );
+  }
+  return (
+    <div className={cn(ROW_TITLE_CLASS, chosen && "font-medium")}>{title}</div>
+  );
+}
+
+function Rows({
+  rows,
+  total,
+  blockId,
+}: {
+  rows: Array<ResultRow>;
+  total: number;
+  blockId: string;
+}) {
+  const { limit, drawMore } = useDrawnRows();
+  const leadWidth = Math.min(
+    18,
+    rows.reduce((widest, { lead }) => Math.max(widest, lead?.length ?? 0), 0),
+  );
+  const isChoice = rows.some(({ chosen }) => chosen !== undefined);
+  return (
+    <>
+      <ul className="divide-y divide-border">
+        {rows.slice(0, limit).map((row, index) => (
+          <li key={index} className="flex items-start gap-3 py-2.5">
+            {isChoice ? (
+              <span className="flex h-5 w-4 shrink-0 items-center">
+                {row.chosen ? (
+                  <CheckIcon aria-label="Chosen" className="text-success" />
+                ) : null}
+              </span>
+            ) : null}
+            {row.status ? (
+              <span className="flex h-5 shrink-0 items-center">
+                <StatusDot status={row.status} isFinalized />
+              </span>
+            ) : null}
+            {leadWidth > 0 ? (
+              <span
+                className="shrink-0 truncate text-xs leading-5 text-muted-foreground max-md:text-[13px]"
+                style={{ width: `${leadWidth}ch` }}
+                title={row.lead ?? undefined}
+              >
+                {row.lead}
+              </span>
+            ) : null}
+            <div className="min-w-0 flex-1">
+              <RowTitle row={row} blockId={blockId} />
+              {row.text ? (
+                <div
+                  className="mt-0.5 line-clamp-2 break-words text-xs text-muted-foreground max-md:text-[13px]"
+                  title={row.text}
+                >
+                  {row.text}
+                </div>
+              ) : null}
+            </div>
+            {row.side ? (
+              <span className="shrink-0 text-xs leading-5 text-muted-foreground max-md:text-[13px]">
+                {row.side}
+              </span>
+            ) : null}
+          </li>
+        ))}
+      </ul>
+      {rows.length > limit ? (
+        <ListEnd key={limit} onReached={drawMore} />
+      ) : (
+        <CutNote shown={rows.length} total={total} />
+      )}
+    </>
+  );
+}
+
+function PartBody({
+  part,
+  small,
+  blockId,
+}: {
+  part: ResultPart;
+  small: boolean;
+  blockId: string;
+}) {
+  switch (part.kind) {
+    case "values":
+      return (
+        <>
+          <div className="divide-y divide-border">
+            {part.values.map(([key, value]) => (
+              <RunDataEntry key={key} stacked label={key} value={value} />
+            ))}
+          </div>
+          <CutNote shown={part.values.length} total={part.total} />
+        </>
+      );
+    case "text":
+      return (
+        <p className="max-w-3xl whitespace-pre-wrap break-words text-sm leading-relaxed text-foreground">
+          {part.text}
+        </p>
+      );
+    case "code":
+      return (
+        <OverviewCodeBlock
+          value={part.code}
+          language={part.language}
+          firstLine={part.firstLine}
+          maxHeight={small ? "220px" : "none"}
+        />
+      );
+    case "sheet":
+      return <SheetTable sheet={part.sheet} small={small} />;
+    case "files":
+      return <Files files={part.files} blockId={blockId} />;
+    case "email":
+      return <Email email={part.email} small={small} blockId={blockId} />;
+    case "rows":
+      return <Rows rows={part.rows} total={part.total} blockId={blockId} />;
+  }
+}
+
+export function ResultParts({
+  parts,
+  blockId,
+  small = false,
+}: {
+  parts: Array<ResultPart>;
+  blockId: string;
+  small?: boolean;
+}) {
+  return (
+    <div className="space-y-4">
+      {parts.map((part, index) => (
+        <section key={index}>
+          {part.label ? (
+            <h4 className="mb-1 text-xs text-muted-foreground max-md:text-[13px]">
+              {part.label}
+            </h4>
+          ) : null}
+          <PartBody part={part} small={small} blockId={blockId} />
+        </section>
+      ))}
+    </div>
+  );
+}
+
+export function ResultLink({
+  link: { href, label },
+}: {
+  link: NonNullable<BlockView["link"]>;
+}) {
+  const link = href.startsWith("/") ? (
+    <Link to={href}>
+      <OpenInNewWindowIcon className="size-3.5" />
+      {label}
+    </Link>
+  ) : (
+    <a href={href} target="_blank" rel="noreferrer">
+      <ExternalLinkIcon className="size-3.5" />
+      {label}
+    </a>
+  );
+  return (
+    <Button
+      asChild
+      size="sm"
+      variant="secondary"
+      className="h-7 w-fit shrink-0 gap-1.5 px-2 max-md:h-10 max-md:px-3"
+    >
+      {link}
+    </Button>
+  );
+}
+
+function PagePicture({
+  page: { height, image, page, width, words },
+  file: { marks, name },
+}: {
+  page: FilePage;
+  file: PagedFile;
+}) {
+  const boxes = useMemo(() => marksOn(words, marks ?? []), [words, marks]);
+  return (
+    <div
+      className="relative overflow-hidden border border-border bg-white"
+      style={{ aspectRatio: `${width} / ${height}` }}
+    >
+      <img
+        src={image}
+        alt={`Page ${page} of ${name ?? "the file"}`}
+        className="size-full"
+      />
+      {boxes.map(({ left, top, right, bottom }) => (
+        <span
+          key={`${left} ${top} ${right} ${bottom}`}
+          aria-hidden
+          className={cn(
+            "absolute before:absolute before:rounded-[3px] before:border-blue-600",
+            // Around small text a wide box would cover the words beside it.
+            (bottom - top) / width < 0.02
+              ? "before:-inset-0.5 before:border"
+              : "before:-inset-[5px] before:border-2 before:shadow-[0_0_0_1px_white]",
+          )}
+          style={{
+            left: `${(left / width) * 100}%`,
+            top: `${(top / height) * 100}%`,
+            width: `${((right - left) / width) * 100}%`,
+            height: `${((bottom - top) / height) * 100}%`,
+          }}
+        />
+      ))}
+    </div>
+  );
+}
+
+/** The pages of one file. It starts to load when it scrolls into view. */
+function FilePages({ file, named }: { file: PagedFile; named: boolean }) {
+  const { ref, visible } = useVisibleOnce<HTMLDivElement>();
+  const {
+    data,
+    fetchNextPage,
+    hasNextPage,
+    isError,
+    isFetchNextPageError,
+    isPending,
+  } = useFilePages(visible ? file.path : null);
+  const batches = data?.pages ?? [];
+  const pages = batches.flatMap((batch) => batch.pages);
+  return (
+    <div ref={ref} className="space-y-3">
+      {named ? <RunDataHeading title={file.name} level={4} /> : null}
+      {pages.map((page) => (
+        <PagePicture key={page.page} page={page} file={file} />
+      ))}
+      {isFetchNextPageError ? (
+        <div className="flex items-center gap-3 text-sm text-muted-foreground">
+          The next pages could not be loaded.
+          <Button
+            size="sm"
+            variant="secondary"
+            className="h-7 px-2 max-md:h-10 max-md:px-3"
+            onClick={() => void fetchNextPage()}
+          >
+            Try again
+          </Button>
+        </div>
+      ) : hasNextPage ? (
+        <ListEnd key={batches.length} onReached={fetchNextPage} />
+      ) : pages.length === 0 && (isError || !isPending) ? (
+        <p className="text-sm text-muted-foreground">
+          The pages of this file cannot be shown.
+        </p>
+      ) : null}
+    </div>
+  );
+}
+
+// As high as the place that is left, so that one whole page is in view.
+function PagesColumn({ files }: { files: Array<PagedFile> }) {
+  const { data } = useFilePages(files[0]?.path ?? null);
+  const first = data?.pages[0]?.pages[0];
+  if (!first) return null;
+  return (
+    <div className="flex min-h-0 flex-1 justify-center [container-type:size]">
+      <div
+        className="max-h-full shrink-0 space-y-6 overflow-y-auto"
+        style={{
+          width: `min(100cqw, calc(100cqh * ${first.width / first.height}))`,
+        }}
+      >
+        {files.map((file) => (
+          <FilePages key={file.path} file={file} named={files.length > 1} />
+        ))}
+      </div>
+    </div>
+  );
+}
+
+function stateOf({
+  block: { description, status },
+  runOver,
+}: BlockInPane): StreamDiagnostic {
+  if (status === Status.Skipped) return { title: "Skipped" };
+  if (status === Status.Canceled) return { title: "Canceled" };
+  if (runOver) {
+    return { title: status === null ? "Did not run" : "Did not finish" };
+  }
+  return {
+    title: "Running",
+    detail: description ?? undefined,
+    pending: true,
+  };
+}
+
+const STATE_CLASS = "rounded-none bg-transparent dark:bg-transparent";
+
+/** The run's banner leaves the reason out while the pane states it, so it is never cut here. */
+function ReasonLine({
+  status,
+  sentence,
+  children,
+}: {
+  status: Status | null;
+  sentence: string;
+  children?: ReactNode;
+}) {
+  return (
+    <div className="flex shrink-0 items-start gap-2">
+      <span className="flex h-7 items-center">
+        <StatusDot status={status} isFinalized />
+      </span>
+      <p className="max-h-40 min-w-0 flex-1 overflow-y-auto whitespace-pre-wrap break-words py-1 text-sm font-medium text-foreground">
+        {sentence}
+      </p>
+      {children}
+    </div>
+  );
+}
+
+function TopLine({
+  text,
+  children,
+}: {
+  text: string | null;
+  children?: ReactNode;
+}) {
+  if (!text && !children) return null;
+  return (
+    <div className="flex min-h-7 shrink-0 items-center gap-2">
+      <p
+        title={text ?? undefined}
+        className="min-w-0 flex-1 truncate text-sm font-medium text-foreground max-[719px]:line-clamp-2 max-[719px]:whitespace-normal"
+      >
+        {text}
+      </p>
+      {children}
+    </div>
+  );
+}
+
+/** The big pane of a block that made something else than a page in the browser. What happened stands in the card. */
+export function BlockResultPane({ result }: { result: BlockInPane }) {
+  const { block, view, pages } = result;
+  const blockId = block.workflow_run_block_id;
+  if (!view) {
+    return (
+      <StreamStatusPanel className={STATE_CLASS} diagnostic={stateOf(result)} />
+    );
+  }
+  const [file] = view.pages;
+  if (file && pages === "loading") {
+    return (
+      <StreamStatusPanel
+        className={STATE_CLASS}
+        diagnostic={{
+          title: `Opening ${file.name ?? "the file"}`,
+          pending: true,
+        }}
+      />
+    );
+  }
+  if (file && pages === "drawn") {
+    return (
+      <div className="flex size-full min-w-0 flex-col gap-3 px-6 pb-5 pt-3">
+        <TopLine text={view.pages.length === 1 ? file.name : null} />
+        <PagesColumn files={view.pages} />
+      </div>
+    );
+  }
+  const link = view.link ? <ResultLink link={view.link} /> : null;
+  const { detail, failed, given, made, name, sentence } = view;
+  if (!failed && given.length + made.length === 0) {
+    return (
+      <StreamStatusPanel
+        className={STATE_CLASS}
+        diagnostic={{ title: sentence, detail: detail ?? undefined }}
+      >
+        {link}
+      </StreamStatusPanel>
+    );
+  }
+  const both = given.length > 0 && made.length > 0;
+  return (
+    <div className="flex size-full min-w-0 flex-col gap-3 px-6 pb-5 pt-3">
+      {failed ? (
+        <ReasonLine status={block.status} sentence={sentence}>
+          {link}
+        </ReasonLine>
+      ) : (
+        <TopLine text={name}>{link}</TopLine>
+      )}
+      <div className="min-h-0 flex-1 space-y-4 overflow-auto">
+        {failed && detail ? (
+          <p className="max-w-3xl whitespace-pre-wrap break-words text-sm text-muted-foreground">
+            {detail}
+          </p>
+        ) : null}
+        {given.length > 0 ? (
+          <div className="space-y-1">
+            <RunDataHeading title="What went in" />
+            <ResultParts parts={given} blockId={blockId} />
+          </div>
+        ) : null}
+        {made.length > 0 ? (
+          <div className="space-y-1">
+            {both ? <RunDataHeading title="What came out" /> : null}
+            <ResultParts parts={made} blockId={blockId} />
+          </div>
+        ) : null}
+      </div>
+    </div>
+  );
+}

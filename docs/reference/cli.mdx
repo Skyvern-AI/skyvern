@@ -22,13 +22,13 @@ The `skyvern` CLI gives you direct access to browser automation, agent managemen
 pip install skyvern
 ```
 
-The `skyvern browser …`, `skyvern setup` and `skyvern mcp …` commands also need the local extra (it adds Playwright and the config libraries those commands use):
+`skyvern setup`, `skyvern mcp profile …`, `skyvern status` and `skyvern quickstart` work with this package alone (quickstart's self-hosted path offers to install the server extra). The `browser`, `workflow`, `schedule`, `config`, `credential`, `block` and `stop` commands, and `skyvern mcp switch`, also need the local extra (it adds Playwright and the libraries those commands use):
 
 ```bash
 pip install "skyvern[local]"
 ```
 
-`skyvern run server` and `skyvern run mcp` need the server extra instead, which includes everything in the local extra:
+Every `skyvern run …` command needs the server extra instead, which includes everything in the local extra:
 
 ```bash
 pip install "skyvern[server]"
@@ -381,7 +381,7 @@ metadata:
 ---
 ```
 
-Then move it into place: `cp /tmp/skyvern-skill/skyvern/SKILL.md ~/.hermes/profiles/<your-profile>/skills/skyvern-browser-automation/SKILL.md`
+Then copy the whole folder into place, since `SKILL.md` points to the files in its `references/` folder: `cp -R /tmp/skyvern-skill/skyvern/. ~/.hermes/profiles/<your-profile>/skills/skyvern-browser-automation/`
 
 Verify with `hermes skills list | grep skyvern`.
 

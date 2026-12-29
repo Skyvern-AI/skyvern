@@ -17,6 +17,7 @@ from __future__ import annotations
 import asyncio
 import copy
 import dataclasses
+import functools
 import hashlib
 import json
 import re
@@ -35,15 +36,18 @@ from skyvern.errors.errors import resolve_error_code_mapping_key
 from skyvern.exceptions import (
     ActionDeadlineExceeded,
     CompletionGateTerminationError,
+    DownloadCopyError,
     MissingBrowserState,
     MissingBrowserStatePage,
     SkyvernContextWindowExceededError,
     StepTerminationError,
 )
+from skyvern.forge.sdk.agents.skills import SKILL_TOOL_NAMES
 from skyvern.forge.sdk.api.llm.exceptions import LLMContentFilteredError, USOnlyModelRequiredError
 from skyvern.forge.sdk.core import skyvern_context
 from skyvern.forge.sdk.core.skyvern_context import SkyvernContext
 from skyvern.forge.sdk.workflow.context_manager import RANDOM_SECRET_ID_PREFIX
+from skyvern.forge.sdk.workflow.models.run_limits import LimitReached
 from skyvern.forge.taskv3 import press_landing
 from skyvern.forge.taskv3.goal_check import (
     REPORTED_URL_KEY_DATA_KEY,
@@ -59,6 +63,7 @@ from skyvern.schemas.steps import StepToolCall
 from skyvern.schemas.workflows import ERROR_CODE_MAPPING_MAX_ENTRIES, ERROR_CODE_MAPPING_MAX_UTF8_BYTES
 from skyvern.webeye import action_deadline
 from skyvern.webeye.action_deadline import under_action_deadline
+from skyvern.webeye.native_downloads import new_downloads
 from skyvern.webeye.navigation import clear_task_nav_error_code, redact_url_secrets
 
 LOG = structlog.get_logger()
@@ -438,6 +443,31 @@ TARGET_KIND_DATA_KEY = "target_kind"
 TARGET_LABEL_IS_PLACEHOLDER_DATA_KEY = "target_label_is_placeholder"
 # The control's visible text, set only when its bound name (aria-label, <label>, aria-labelledby) lacks it.
 TARGET_SHOWN_TEXT_DATA_KEY = "target_shown_text"
+# What a person reads as the question at the control, for the answer audit alone: the model sees it only when the audit
+# refuses a call, and no target field of the action row holds it.
+TARGET_QUESTION_DATA_KEY = "target_question"
+
+
+class TargetQuestion(NamedTuple):
+    # One line for each text at the control, the nearest one last.
+    text: str
+    # The control's own name, unless it is generic: another control has it too, or it carries the control's value.
+    name: str = ""
+    # The visible label or the text at the control that asks for its value.
+    asked: str = ""
+    # Another control of the page has the same name.
+    shared_name: bool = False
+    # The probe's private ID for this element, stable until the page replaces it.
+    element: str = ""
+    # Each text in `asked` also stands at another control, so none of them asks for this one's value.
+    repeated: bool = False
+
+    @property
+    def found(self) -> bool:
+        """False when nothing at the control asks for its value; `text` is then its generic name and repeated text."""
+        return bool(self.name or (self.asked and not self.repeated))
+
+
 # A refusal whose data carries a GuardEnd under this key ends the run with that guard's verdict.
 GUARD_END_DATA_KEY = "guard_end"
 
@@ -528,6 +558,18 @@ def with_request_record_of(result: ToolResult) -> ToolResult:
     if not shown:
         return result
     return dataclasses.replace(result, data={**(result.data or {}), REQUEST_RECORD_DATA_KEY: shown})
+
+
+_ADDRESS_NOT_FILLED_IN: ContextVar[bool] = ContextVar("taskv3_address_not_filled_in", default=False)
+_ADDRESS_NOT_FILLED_IN_NOTE = (
+    "The address was used exactly as you wrote it; the placeholder in it was not filled in. Use an address from the "
+    "task, or a placeholder alone as the whole address."
+)
+
+
+def record_address_not_filled_in() -> None:
+    """Have the reply to this tool call say that the placeholder in its address was not filled in."""
+    _ADDRESS_NOT_FILLED_IN.set(True)
 
 
 def record_resolve_seconds(elapsed: float) -> None:
@@ -639,6 +681,11 @@ def record_type_caret_held() -> None:
     _TYPE_REACH.set({**(_TYPE_REACH.get() or {}), "caret_held": True})
 
 
+def record_type_without_click() -> None:
+    """Record that the model had a typing call focus its field without a click. Telemetry only."""
+    _TYPE_REACH.set({**(_TYPE_REACH.get() or {}), "without_click": True})
+
+
 def record_click_dispatched() -> None:
     _CLICK_DISPATCHED.set(True)
 
@@ -731,8 +778,9 @@ _DRIVER_REASONS = (
     "option being selected is not enabled",
 )
 _RAISED_ERROR_CHARS = 1000
-_IN_FLIGHT_REASON = "the driver had started the action when the timeout came, so it may have gone through"
-_ACTION_DONE_REASON = "the action was performed, and the timeout came after it"
+# A press that timed out with either of these may have landed, so its control must not be called covered.
+IN_FLIGHT_REASON = "the driver had started the action when the timeout came, so it may have gone through"
+ACTION_DONE_REASON = "the action was performed, and the timeout came after it"
 _ECHOES_BEFORE_INPUT = ('fill("', 'elementHandle.type("')
 _DRAG_PRESS_HALF = ("performing move and down action", "move and down action done")
 
@@ -765,11 +813,11 @@ def driver_last_reported(exc: BaseException, message: str) -> str | None:
             # Only the press half of a drag; the drop has not run.
             last_reason = None
         elif entry.startswith('elementHandle.press("') or entry.startswith("performing "):
-            last_reason = _IN_FLIGHT_REASON if timed_out else None
+            last_reason = IN_FLIGHT_REASON if timed_out else None
         elif entry.endswith("intercepts pointer events"):
             last_reason = "another element intercepts pointer events"
         elif entry.endswith(" action done"):
-            last_reason = _ACTION_DONE_REASON if timed_out else None
+            last_reason = ACTION_DONE_REASON if timed_out else None
         elif entry.startswith("locator resolved to hidden"):
             # How a wait for a visible element words it.
             last_reason = "element is not visible"
@@ -897,13 +945,16 @@ DownloadUntil = Callable[[Callable[[], Awaitable[bool]]], Awaitable[None]]
 DownloadSettle = Callable[[frozenset[str]], Awaitable[str | None]]
 # Browser downloads the block started that were not saved, by reason; empty once a file of the block landed.
 UnsavedDownloads = Callable[[], Awaitable[dict[str, int]]]
+# Downloads this block began that the browser session refused or was still receiving, as sentences the model was not
+# shown yet, keyed `kind:download`; empty once a file of the block landed.
+UntoldDownloads = Callable[[str], Awaitable[dict[str, str]]]
 # Consulted from finish for EVERY verdict, unlike DownloadSettle: it takes the finish status and
 # gates on state the caller already tracks (e.g. a sign-in link polling budget), not on staged
 # downloads. One callback, because a completed claim made on a blank verification step and a
 # non-complete verdict given up with polling budget still unspent are the same concern seen from two
 # sides; splitting them into two hooks would scatter it.
 VerificationBlocker = Callable[[str], Awaitable[str | None]]
-# The deployment's completion gate, consulted last on finish(completed): False refuses the verdict, while
+# The deployment's completion gate, consulted last on finish(completed): False refuses the verdict once, while
 # CompletionGateTerminationError ends the run terminated and StepTerminationError ends it failed.
 CompletionGate = Callable[[], Awaitable[bool]]
 COMPLETION_GATE_REFUSAL = (
@@ -921,6 +972,17 @@ DOWNLOAD_FAILURE_MAX_LINES = 3
 
 def _with_more_failures(lines: list[str], extra: int) -> list[str]:
     return [*lines, f"+{extra} more failures"] if extra else list(lines)
+
+
+@dataclass
+class PageDuringWait:
+    """What the browser tools' reads of the page's text tell a long wait."""
+
+    # Whether the last read reached the page and all its frames, and could be compared with an earlier one.
+    compared: bool = False
+    # Documents that replaced the one read before in the same tab; several between two reads count once.
+    loads: int = 0
+    text_changed: bool = False
 
 
 @dataclass
@@ -942,6 +1004,8 @@ class UnseenPageText:
     answers: list[str] = field(default_factory=list)
     # A hold already fired in this batch: later finishes in it hold too without spending the budget again.
     held: bool = False
+    # Since the last long wait began.
+    during_wait: PageDuringWait | None = None
 
 
 UNSEEN_FACTS_HOLD_MESSAGE = (
@@ -984,14 +1048,16 @@ def _candidate_hold_message(held: dict[str, str]) -> str:
 
 
 _CANDIDATE_HOLD_SKIP = "queued before the held download facts above were shown; decide on them, then finish again"
-JUSTIFY_HOLD_MESSAGE = (
-    "verdict held once: a terminated verdict needs a rule written in the goal, its criteria or these instructions, "
+_JUSTIFY_HOLD = (
+    "verdict held once: a terminated verdict needs a rule written in {sources}, "
     "or text on the page, that prevents the task. If you can quote it, finish again with the status the goal's text "
     "gives this outcome (terminated if it gives none) and the verdict will stand. If a field the form requires has no "
     "value in the data and the fill rules do not let you enter one, finish again naming that field and why: the "
     "instructions forbid generating it, nothing gives or allows it, or it is a kind never generated. Otherwise "
     "nothing prevents the task: continue it."
 )
+JUSTIFY_HOLD_MESSAGE = _JUSTIFY_HOLD.format(sources="the goal, its criteria or these instructions")
+_JUSTIFY_HOLD_WITH_SKILLS = _JUSTIFY_HOLD.format(sources="the goal, its criteria, these instructions or a loaded skill")
 _JUSTIFY_HOLD_SKIP = "queued after a finish that was held; read the hold above, then decide"
 FILE_LANDED_HOLD_MESSAGE = (
     "verdict held once: these files landed in this block:\n{landed}\nFinish again; that verdict will stand."
@@ -1001,6 +1067,9 @@ _UNSAVED_DOWNLOAD_FACT_RE = re.compile(r"Browser download not saved \((?![a-z_]*
 UNSEEN_DOWNLOAD_FACTS_HOLD_MESSAGE = (
     "verdict held once: no file has landed in this block, and these download results were not shown to you yet:\n"
     "{facts}\nFinish again; that verdict will stand."
+)
+COPY_ERROR_HOLD_MESSAGE = (
+    "verdict held once: this download result was not shown to you yet:\n{error}\nFinish again; that verdict will stand."
 )
 UNSAVED_DOWNLOAD_HOLD_MESSAGE = (
     "verdict held once: no new file has landed in this block, and downloads the browser did not save were recorded "
@@ -1084,9 +1153,8 @@ class ToolSpec:
     # The selector a click's arguments resolve to as the call's record keeps it after dispatch (a ref's durable
     # selector, a mark's act tag), and whether it names a row of an open list; set on click alone.
     address_probe: Callable[[dict[str, Any]], Awaitable[tuple[str, bool]]] | None = None
-    # The selector, name and kind of the field a type call is about to enter, and whether the name is its placeholder,
-    # read before it acts; set on type alone.
-    answer_probe: Callable[[dict[str, Any]], Awaitable[tuple[str, str, str, bool]]] | None = None
+    # The selector of the field a type call is about to enter and the target data its result would carry.
+    answer_probe: Callable[[dict[str, Any]], Awaitable[tuple[str, dict[str, Any]]]] | None = None
     # Whether a type call's target is still refused by the layer an earlier type was refused by, read fresh before it
     # acts. On SAME it also returns the refusal the full handler would give; set on type alone.
     layer_probe: Callable[[dict[str, Any], BlockingLayer], Awaitable[tuple[LayerCheck, ToolResult | None]]] | None = (
@@ -1113,6 +1181,20 @@ class ToolSpec:
         }
 
 
+_CAP_TRIP_TEXT = {
+    "max_seconds": "deadline ({}s) reached",
+    "max_raw_tokens": "raw_tokens ({}) reached",
+    "max_tokens": "max_tokens ({}) reached",
+    "max_turns": "max_turns ({}) reached",
+    "max_tool_calls": "max_tool_calls ({}) reached",
+    "max_steps": "Reached the maximum steps ({})",
+}
+
+
+def _cap_trip_text(limit: LimitReached) -> str:
+    return _CAP_TRIP_TEXT[limit.name].format(limit.value)
+
+
 @dataclass
 class LoopOutcome:
     status: Literal["completed", "failed", "terminated", "budget_exhausted", "loop_error", "canceled"]
@@ -1122,10 +1204,10 @@ class LoopOutcome:
     # prefix on `reason`; `reason` itself is customer-facing text (see `_guard_verdict`).
     guard: str | None = None
     extracted_output: Any = None
-    # The raw budget-cap string (e.g. "max_turns (40) reached") that granted this run its one final
-    # observed turn, carried on whatever outcome the final turn produces — a finish verdict or, if
-    # the model didn't finish, the honest budget_exhausted exit. None for a run that never tripped a cap.
-    cap_trip: str | None = None
+    # The budget cap that granted this run its one final observed turn, carried on whatever outcome the
+    # final turn produces — a finish verdict or, if the model didn't finish, the honest budget_exhausted
+    # exit. None for a run that never tripped a cap.
+    limit_reached: LimitReached | None = None
     turns: int = 0
     tool_calls: int = 0
     action_steps: int = 0
@@ -1148,7 +1230,8 @@ class LoopOutcome:
     converted_from: NonCompletedStatus | None = None
     converted_from_reason: str = ""
     unlisted_reask: dict[str, Any] | None = None
-    # The finish tool's completion gate approved this verdict, so the caller must not consult it again.
+    # The finish tool's completion gate approved this verdict, or had already refused one this run, so the caller must
+    # not consult it again.
     gate_passed: bool = False
     # The model's own user-defined error code on a failed/terminated finish, re-validated against the mapping.
     error_code: str | None = None
@@ -1158,6 +1241,10 @@ class LoopOutcome:
     model_status: str | None = None
     target_site_failure_status: int | None = None
     target_site_download_baseline: frozenset[str] | None = None
+
+    @property
+    def cap_trip(self) -> str | None:
+        return _cap_trip_text(self.limit_reached) if self.limit_reached is not None else None
 
 
 def _get(obj: Any, key: str, default: Any = None) -> Any:
@@ -1300,6 +1387,8 @@ ACTION_BUDGET_EXTENSION_EVIDENCE_WINDOW = 8
 # Total growth stops at this multiple of the original cap. The wall clock — the one cap that is not
 # a function of the action-step budget — is the outer runaway stop and is never re-derived.
 ACTION_BUDGET_EXTENSION_MAX_FACTOR = 3
+# How the model asks for that same grant when the page gave no evidence our code can read, such as a rising count.
+MORE_STEPS_TOOL = "request_more_steps"
 # Refusals left uncharged in a row before a refusal is charged like any failed call. The repeat guard cannot
 # bound them (a stale address resets it), so this does.
 UNCHARGED_REFUSAL_GRACE = ACTION_LOOP_NUDGE_AFTER
@@ -1329,7 +1418,8 @@ ACTION_BUDGET_EXTENSION_REFUSED_EVENT = "taskv3 loop action budget extension ref
 # What binds is page-change evidence after a never-made billable action, plus the 3x/pool/ceiling bound.
 TOKEN_BUDGET_EXTENDED_EVENT = "taskv3 loop token budget extended"
 TOKEN_BUDGET_EXTENSION_REFUSED_EVENT = "taskv3 loop token budget extension refused"
-TOKEN_EXTENSION_FUNDED_ROUNDS = 2
+# What a run stopped by a limit other than its steps must be able to fund for an extension.
+EXTENSION_FUNDED_ROUNDS = 2
 BATCH_SKIP_TOGGLE_EXEMPT_EVENT = "taskv3 loop batch skip exempted toggle click"
 CREDENTIAL_RESUBMIT_REFUSED_EVENT = "taskv3 loop credential resubmit refused"
 EXTRACTION_ENTRY_REFUSED_EVENT = "taskv3 loop extraction entry refused"
@@ -1953,6 +2043,23 @@ def _tool_call_budget_ms(deadline_at: float | None) -> int | None:
     return round((max(deadline_at - time.monotonic(), 0.0) + TOOL_CALL_DEADLINE_MARGIN_SECONDS) * 1000)
 
 
+# How long one `wait` handler call sleeps at most, and what it returns when nothing around it had news.
+WAIT_CALL_SECONDS = 20.0
+WAITED = "waited"
+LONG_WAIT_SECONDS = 300.0
+# Of the run's time, kept free of a long wait: for its last call, which can overshoot, then to read the page and finish.
+LONG_WAIT_RESERVE_SECONDS = 110.0
+
+
+def _run_seconds_left(deadline_at: float | None) -> float:
+    """Until the first of the two limits that end the run: the loop's own and the workflow's."""
+    ctx = skyvern_context.current()
+    left = [] if deadline_at is None else [deadline_at - time.monotonic()]
+    if ctx is not None and ctx.max_elapsed_deadline is not None:
+        left.append(ctx.max_elapsed_deadline - asyncio.get_running_loop().time())
+    return min(left, default=float("inf"))
+
+
 def _dispatch_bound_expired(exc: BaseException, started_at: float, budget_ms: int) -> bool:
     """Distinguish this scope's expiry from a tool-owned one using elapsed time. The context manager's active headroom is part of that elapsed budget."""
     if not isinstance(exc, ActionDeadlineExceeded):
@@ -2332,7 +2439,7 @@ def _has_hold_headroom(
 
 
 def _cap_trip_relieved(
-    cap_trip: str | None,
+    limit: LimitReached | None,
     max_tokens: int | None,
     total_tokens: int,
     final_turn_token_reserve: int,
@@ -2341,7 +2448,7 @@ def _cap_trip_relieved(
     max_tool_calls: int,
     total_tool_calls: int,
 ) -> bool:
-    """Whether the guard that produced `cap_trip` has since been raised past its trip.
+    """Whether the guard that produced `limit` has since been raised past its trip.
 
     Only the three guards a budget extension re-derives can be relieved. Mirrors the top-of-turn
     checks exactly, reserve included, so a released latch cannot re-trip on the very next turn.
@@ -2352,14 +2459,15 @@ def _cap_trip_relieved(
     The action-step trip is excluded on purpose and IS reachable — a refusal can latch the wrap-up
     turn and the next turn's refreshed evidence can then earn a grant, which the spent-grant exit
     discards. That wastes an earned extension and is worth revisiting, but releasing on it is a
-    behaviour change beyond raising the guards and is deliberately not made here."""
-    if cap_trip is None:
+    behaviour change beyond raising the guards and is deliberately not made here. A grant the model
+    requested releases that latch at its own call site."""
+    if limit is None:
         return False
-    if cap_trip.startswith("max_tokens"):
+    if limit.name == "max_tokens":
         return max_tokens is not None and total_tokens < max(0, max_tokens - final_turn_token_reserve)
-    if cap_trip.startswith("max_turns"):
+    if limit.name == "max_turns":
         return turns < max_turns
-    if cap_trip.startswith("max_tool_calls"):
+    if limit.name == "max_tool_calls":
         return total_tool_calls < max_tool_calls
     return False
 
@@ -2374,8 +2482,11 @@ def _budget_extension_gate(
     extension: int,
     seconds_per_step: float | None = None,
     headroom_gain: tuple[int, int, int] = (0, 0, 0),
+    requested: bool = False,
 ) -> tuple[bool, str]:
     """Whether an exhausted action-step budget may be extended, and the deciding reason.
+
+    A `requested` extension is the model's own judgment that work remains, so only the headroom checks apply to it.
 
     Progress is the property, not its absence-of-stall proxy: the gate requires POSITIVE recent
     evidence the page changed (a repeated probe returning fresh content, a navigation or download —
@@ -2400,15 +2511,16 @@ def _budget_extension_gate(
     last turn's tokens), not a guarantee the extension completes — the facetable grant/refusal
     events measure that on the canary."""
     extra_turns, extra_tool_calls, extra_tokens = headroom_gain
-    if (
-        last_change_evidence_step is None
-        or action_steps - last_change_evidence_step > ACTION_BUDGET_EXTENSION_EVIDENCE_WINDOW
-    ):
-        return False, "no_recent_page_change_evidence"
-    if action_warned:
-        return False, "warned_action_retry_streak"
-    if progress_stalled:
-        return False, "no_net_progress_window"
+    if not requested:
+        if (
+            last_change_evidence_step is None
+            or action_steps - last_change_evidence_step > ACTION_BUDGET_EXTENSION_EVIDENCE_WINDOW
+        ):
+            return False, "no_recent_page_change_evidence"
+        if action_warned:
+            return False, "warned_action_retry_streak"
+        if progress_stalled:
+            return False, "no_net_progress_window"
     if activity is not None and activity.turns_remaining is not None:
         turns_remaining = activity.turns_remaining + extra_turns
         # Fractional comparison (cross-multiplied): floor division would read 1.9 observed
@@ -2426,7 +2538,7 @@ def _budget_extension_gate(
         and activity.tokens_remaining + extra_tokens < extension * max(activity.last_turn_tokens, 1)
     ):
         return False, "insufficient_token_headroom"
-    if activity is not None and activity.perception_stall_imminent:
+    if not requested and activity is not None and activity.perception_stall_imminent:
         return False, "perception_stall_imminent"
     if deadline_at is not None:
         # Fund the extension in wall-clock at the run's own observed pace, never below the flat
@@ -2436,7 +2548,21 @@ def _budget_extension_gate(
             required = max(required, extension * seconds_per_step)
         if deadline_at - time.monotonic() < required:
             return False, "insufficient_deadline_headroom"
-    return True, "recent_page_change_evidence"
+    return True, "requested" if requested else "recent_page_change_evidence"
+
+
+class _StepGrant(NamedTuple):
+    """One extension of the action-step budget, with the runaway guards re-derived from the cap it produces."""
+
+    extension: int
+    max_turns: int
+    max_tool_calls: int
+    max_tokens: int | None
+    # The step cap `max_tokens` is sized for.
+    token_basis: int
+    token_clamped: bool
+    allowed: bool
+    reason: str
 
 
 @dataclass
@@ -2642,10 +2768,10 @@ def _budget_extended_observation(cap: str, recency: ActivityRecency | None) -> s
     )
 
 
-def _budget_exhausted_observation(cap: str, recency: ActivityRecency | None) -> str:
+def _budget_exhausted_observation(cap: str, recency: ActivityRecency | None, grant: _StepGrant | None = None) -> str:
     """A typed, model-facing fact (not an instruction) that this is the run's last granted turn.
     Deliberately silent on what to do next -- finishing with a partial result, retrying, or reporting
-    failure are all legitimate depending on what the model has."""
+    failure are all legitimate depending on what the model has. `grant` is what a request for more steps would get."""
     payload = {
         "budget_exhausted": True,
         "cap": cap,
@@ -2655,7 +2781,12 @@ def _budget_exhausted_observation(cap: str, recency: ActivityRecency | None) -> 
         },
     }
     json_line = json.dumps(payload, separators=(",", ":"))
-    return f"{json_line}\nThe run's budget cap has tripped; this is the final turn before the run ends."
+    note = f"{json_line}\nThe run's budget cap has tripped; this is the final turn before the run ends"
+    if grant is None:
+        return f"{note}."
+    if not grant.allowed:
+        return f"{note}. {MORE_STEPS_TOOL} cannot add steps now ({grant.reason})."
+    return f"{note}, unless you call {MORE_STEPS_TOOL}, which can add {grant.extension} action steps now."
 
 
 def _guard_verdict(guard: str, reason: str, *, status: Literal["failed", "terminated"] = "terminated") -> LoopOutcome:
@@ -2721,18 +2852,19 @@ def _action_loop_reason(target: str | None, *, page_unchanged: bool) -> str:
     return f"The run repeated the same action{where} without making progress, so the task was stopped."
 
 
-def _budget_exhausted_reason(cap_trip: str) -> str:
+def _budget_exhausted_reason(limit: LimitReached | None) -> str:
     """Human sentence for a no-finish budget exit. Never includes the raw cap literal (that lives
     only in `cap_trip` and the logs) so a status/reason readout doesn't leak an internal counter."""
-    if "deadline" in cap_trip:
+    name = limit.name if limit is not None else None
+    if name == "max_seconds":
         axis = "time"
-    elif "tokens" in cap_trip:
+    elif name in ("max_tokens", "max_raw_tokens"):
         axis = "token"
-    elif "max_turns" in cap_trip:
+    elif name == "max_turns":
         axis = "turn"
-    elif "max_tool_calls" in cap_trip:
+    elif name == "max_tool_calls":
         axis = "tool-call"
-    elif "maximum steps" in cap_trip:
+    elif name == "max_steps":
         axis = "step"
     else:
         axis = "run"
@@ -2789,6 +2921,7 @@ _TOOL_CALL_RECORD_FIELDS = frozenset(
         "probe_scrolled",
         "hit_on_document_root",
         "caret_held",
+        "without_click",
         "type_held_by_layer",
         "page_state_stall_rounds",
         "page_state_judged",
@@ -3214,8 +3347,10 @@ def make_finish_tool(
     error_code_mapping: dict[str, str] | None = None,
     intercepted_submissions: Callable[[], Sequence[InterceptedSubmission]] | None = None,
     justify_stops: bool = False,
+    skills_listed: bool = False,
     file_landed_hold: bool = False,
     unsaved_downloads: UnsavedDownloads | None = None,
+    untold_downloads: UntoldDownloads | None = None,
     hold_completed_on_landed_file: bool = False,
     late_request_lines: Callable[[], RequestAnswers | None] | None = None,
 ) -> ToolSpec:
@@ -3259,7 +3394,7 @@ def make_finish_tool(
 
     `completion_gate` runs after every other completed-side gate, and only while the run has the turns and
     action steps to act on a refusal; without them, or when the gate errors, the caller's post-loop check
-    decides. A refusal never ends the run, so only a later finish the gate approves can complete it.
+    decides. It refuses at most once per run, and a completed verdict the model sends after that stands.
 
     `unseen_text` holds a completed verdict, on its own budget, while the page shows text no result the model read
     carried, or a result in the finish's own batch carried page text or download lines.
@@ -3281,7 +3416,8 @@ def make_finish_tool(
 
     `file_landed_hold` settles `download_settle` before a failed or terminated verdict and, when a file landed in the
     block, hands that verdict back once per run naming the landed files, ahead of the justification hold. With
-    `unsaved_downloads` it also hands a completed verdict with no file landed back once per run, naming them.
+    `unsaved_downloads` or `untold_downloads` it also hands a completed verdict with no file landed back once per run,
+    naming them.
     `hold_completed_on_landed_file` holds a completed verdict the same way, for a block whose start URL was a file
     the model never saw land.
     """
@@ -3308,9 +3444,11 @@ def make_finish_tool(
     # Spent by the first verdict the justification hold could apply to, held or not.
     justify_spent = False
     file_landed_held = False
+    copy_error_shown: str | None = None
     unseen_facts_checked = False
     unsaved_held = False
     held_reason_key: str | None = None
+    gate_refused = False
 
     def _submission_state() -> tuple[tuple[tuple[int, SubmissionOutcome], ...], float | None]:
         records = tuple((r.record_id, r.outcome) for r in _read_submissions())
@@ -3616,10 +3754,10 @@ def make_finish_tool(
 
     async def handler(args: dict[str, Any]) -> ToolResult:
         nonlocal deferrals, stale_holds, failure_deferrals, reask_asked, premise_checks
-        nonlocal stop_news_held
+        nonlocal stop_news_held, gate_refused
         nonlocal submission_hold_turn, submission_hold_message
         nonlocal retry_offered, retry_would_offer, retry_granted_on
-        nonlocal justify_spent, held_reason_key, file_landed_held, unsaved_held, unseen_facts_checked
+        nonlocal justify_spent, held_reason_key, file_landed_held, copy_error_shown, unsaved_held, unseen_facts_checked
         status = args.get("status")
         if status not in ("completed", "failed", "terminated"):
             return ToolResult.error(
@@ -3759,8 +3897,10 @@ def make_finish_tool(
                     {"stop_batch": _JUSTIFY_HOLD_SKIP},
                     error_class="unseen_answers_hold",
                 )
-        gate_passed = False
-        if status == "completed" and completion_gate is not None and can_act_on_hold:
+        # The model has read the refusal, so its repeated verdict stands even without headroom: the caller's post-loop
+        # check would otherwise fail it.
+        gate_passed = status == "completed" and gate_refused
+        if status == "completed" and completion_gate is not None and not gate_refused and can_act_on_hold:
             try:
                 async with asyncio.timeout(None if deadline_at is None else deadline_at - time.monotonic()):
                     gate_passed = await completion_gate()
@@ -3790,8 +3930,13 @@ def make_finish_tool(
                 LOG.warning("taskv3 completion gate errored; leaving the verdict to the caller", exc_info=True)
             else:
                 if not gate_passed:
+                    gate_refused = True
                     LOG.info("taskv3 completed verdict refused by the completion gate")
-                    return ToolResult.error(COMPLETION_GATE_REFUSAL, error_class="completion_gate_refusal")
+                    return ToolResult.error(
+                        COMPLETION_GATE_REFUSAL,
+                        {"stop_batch": _JUSTIFY_HOLD_SKIP},
+                        error_class="completion_gate_refusal",
+                    )
         if (hold := await _submission_hold(status)) is not None:
             return hold
         if status in ("failed", "terminated") and intercepted_submissions is not None and activity is not None:
@@ -3921,14 +4066,31 @@ def make_finish_tool(
             and (status != "completed" or (hold_completed_on_landed_file and not file_landed_held))
         ):
             started = time.monotonic()
+            copy_error: DownloadCopyError | None = None
             try:
                 landed = await download_settle(frozenset(staged_downloads or ()))
+            except DownloadCopyError as error:
+                LOG.warning("taskv3 download copy failed on a held finish", exc_info=True)
+                landed, copy_error = None, error
             except Exception:
                 LOG.warning("taskv3 download settle failed on a held finish", exc_info=True)
                 landed = None
             if await _canceled_during_settle():
                 return ToolResult.error(
                     "the run was canceled while the verdict was being checked.", error_class="canceled_during_finish"
+                )
+            if (
+                copy_error is not None
+                and str(copy_error) != copy_error_shown
+                and status != "completed"
+                and not file_landed_held
+                and _verdict_turn_left()
+            ):
+                file_landed_held = justify_spent = True
+                return ToolResult.error(
+                    COPY_ERROR_HOLD_MESSAGE.format(error=copy_error),
+                    {"stop_batch": _JUSTIFY_HOLD_SKIP},
+                    error_class="unsaved_download_hold",
                 )
             # A completed verdict on a start URL's file is never final unseen; with no turn left the budget ends the run.
             hand_back = (
@@ -4024,7 +4186,7 @@ def make_finish_tool(
                         reason_refusal_shaped=activity.justify_reason_refusal_shaped,
                     )
                     return ToolResult.error(
-                        JUSTIFY_HOLD_MESSAGE,
+                        _JUSTIFY_HOLD_WITH_SKILLS if skills_listed else JUSTIFY_HOLD_MESSAGE,
                         {"stop_batch": _JUSTIFY_HOLD_SKIP},
                         error_class="justify_hold",
                     )
@@ -4133,11 +4295,15 @@ def make_finish_tool(
         if status == "completed" and download_settle is not None:
             try:
                 landed = await download_settle(frozenset(staged_downloads or ()))
-            except Exception:
+            except Exception as error:
                 # Fail closed: a block whose files could not be recorded must not end completed.
                 LOG.warning("taskv3 download settle failed; failing closed", exc_info=True)
+                why = ""
+                if isinstance(error, DownloadCopyError):
+                    copy_error_shown = str(error)
+                    why = f"{error} "
                 return ToolResult.error(
-                    "Saving this block's downloaded files failed, so the run could not record them. Retry "
+                    f"Saving this block's downloaded files failed, so the run could not record them. {why}Retry "
                     "finish(status=completed), or finish with the non-completed status the finish tool's own "
                     "rule gives this outcome.",
                     error_class="download_save_failed",
@@ -4166,17 +4332,31 @@ def make_finish_tool(
                     unselected.extend(sorted(late))
             if not landed:
                 not_saved: dict[str, int] = {}
-                if file_landed_hold and not unsaved_held and unsaved_downloads is not None and _verdict_turn_left():
+                untold: dict[str, str] = {}
+                if file_landed_hold and not unsaved_held and _verdict_turn_left():
                     try:
-                        not_saved = await unsaved_downloads()
+                        if unsaved_downloads is not None:
+                            not_saved = await unsaved_downloads()
                     except Exception:
-                        LOG.warning("taskv3 unsaved download read failed; accepting the verdict", exc_info=True)
-                if not_saved:
+                        LOG.warning("taskv3 unsaved download read failed", exc_info=True)
+                    try:
+                        if untold_downloads is not None:
+                            untold = await untold_downloads("".join(unseen_text.batch) if unseen_text else "")
+                    except Exception:
+                        LOG.warning("taskv3 untold download read failed", exc_info=True)
+                if not_saved or untold:
                     unsaved_held = justify_spent = True
-                    LOG.info("taskv3 finish held on unsaved downloads", unsaved=not_saved)
+                    LOG.info(
+                        "taskv3 finish held on unsaved downloads",
+                        unsaved=not_saved,
+                        untold=sorted({key.partition(":")[0] for key in untold}),
+                    )
                     shown = ", ".join(f"{reason}: {count}" for reason, count in sorted(not_saved.items()))
+                    messages = [UNSAVED_DOWNLOAD_HOLD_MESSAGE.format(unsaved=shown)] if not_saved else []
+                    if untold:
+                        messages.append(UNSEEN_DOWNLOAD_FACTS_HOLD_MESSAGE.format(facts="\n".join(untold.values())))
                     return ToolResult.error(
-                        UNSAVED_DOWNLOAD_HOLD_MESSAGE.format(unsaved=shown),
+                        "\n".join(messages),
                         {"stop_batch": _JUSTIFY_HOLD_SKIP},
                         error_class="unsaved_download_hold",
                     )
@@ -4527,6 +4707,11 @@ class LoopState:
     # The action round of the latest positive page-change evidence (SKY-15264, SKY-15666); the
     # budget-extension gate reads it, so what counts as evidence is load-bearing, not cosmetic.
     last_change_evidence_step: int | None = None
+    page_content: str | None = None
+    # Whether the page's text or control values differ from the round before, for the latest action rounds.
+    page_content_changes: deque[bool] = field(
+        default_factory=lambda: deque(maxlen=ACTION_BUDGET_EXTENSION_EVIDENCE_WINDOW)
+    )
     # Budget caps. The four are re-derived and applied ATOMICALLY on a step-budget grant: a partial
     # update converts a step-cap death into a token-cap death, so they move together or not at all.
     max_turns: int
@@ -4572,7 +4757,7 @@ class LoopState:
     # Final-turn grant (budget-exhaustion final turn): mirrors budget_extension_granted's shape. A
     # budget-cap trip anywhere in the loop sets this and buys one more unconstrained model turn. One
     # grant per latch, but an extension that relieves the latching guard releases it and re-arms the
-    # latch for a later trip; cap_trip_pending remembers which cap granted it, so a finish() outcome
+    # latch for a later trip; limit_pending remembers which cap granted it, so a finish() outcome
     # produced on that turn can carry the fact forward even though finish is a different code path.
     # final_turn_started distinguishes "granted, turn not run yet" from "granted turn already ran": a
     # mid-batch grant (max_tool_calls, the action-step gate) leaves the SAME counter tripped for the
@@ -4580,7 +4765,7 @@ class LoopState:
     # them -- without this flag that check would end the run before the granted turn ever started.
     final_turn_granted: bool = False
     final_turn_started: bool = False
-    cap_trip_pending: str | None = None
+    limit_pending: LimitReached | None = None
     # Extraction carried by a finish the granted turn staged but never got honored (skipped behind a
     # failed or refused call, or refused by a fail-closed blocker). The verdict itself stays
     # unhonored — its premise didn't hold — but the data rides the spent-grant exit.
@@ -4785,6 +4970,9 @@ async def run_agent_tool_loop(
     # Tick-masked page fingerprint sampled around a single-action block's billable non-entry calls, None when any
     # frame cannot be read: evidence the action did something, for the step-cap completion offer.
     action_effect_fingerprint: Callable[[], Awaitable[str | None]] | None = None,
+    # A hash of the page's text and control values, frames included. The model is told how often it changed when the
+    # step limit stops an action.
+    page_content: Callable[[], Awaitable[str | None]] | None = None,
     unseen_text: UnseenPageText | None = None,
     anthropic_cache_markers: bool = False,
     initial_messages: list[dict[str, Any]] | None = None,
@@ -4920,6 +5108,53 @@ async def run_agent_tool_loop(
                 return None
         _retire_layer()
         return None
+
+    async def _long_wait(one_wait: ToolHandler, args: dict[str, Any]) -> ToolResult:
+        """The same `wait` call again and again, as if the model had sent it again each time, until the page has news."""
+        started_at = time.monotonic()
+        asked = min(float(args["time_ms"]) / 1000.0, LONG_WAIT_SECONDS)
+        room = _run_seconds_left(deadline_at) - LONG_WAIT_RESERVE_SECONDS
+        ends_at = started_at + min(asked, room)
+        page = PageDuringWait()
+        if unseen_text is not None:
+            unseen_text.during_wait = page
+        try:
+            result = await one_wait(args)
+            # The result is compared whole: a request's answer comes as `data` only.
+            while (
+                result == ToolResult.ok(WAITED)
+                and page.compared
+                and not page.text_changed
+                and time.monotonic() < ends_at
+            ):
+                if should_cancel is not None and await should_cancel():
+                    st.outcome = LoopOutcome("canceled", "run canceled")
+                    break
+                if time.monotonic() < ends_at:  # The question itself can take long.
+                    result = await one_wait(args)
+        finally:
+            if unseen_text is not None:
+                unseen_text.during_wait = None
+        if result.status != "ok":
+            return result
+        ended_at = time.monotonic()
+        said = f"The wait lasted {ended_at - started_at:.0f} s"
+        said += ": the run's time limit is close." if room < asked and ended_at >= ends_at else "."
+        if page.loads:
+            times = f" at least {page.loads} times" if page.loads > 1 else ""
+            said += f" Since the page was last read, a page loaded in this tab{times}."
+        if result.content == WAITED:  # Else its news says what the page did.
+            if not page.compared:
+                said += " It is not known whether the page changed: its text could not be read in full."
+            elif page.text_changed:
+                said += " Some text left the page, and no new text shows."
+            else:
+                said += " The page still reads the same."
+        return dataclasses.replace(
+            result,
+            content=f"{result.content}\n{said}",
+            data={"screenshot_at": len(result.content), **(result.data or {})},
+        )
 
     async def _close_turn() -> None:
         open_turn, st.open_turn = st.open_turn, None
@@ -5366,11 +5601,13 @@ async def run_agent_tool_loop(
         )
         return granted
 
-    def _extension_gate(extension: int, headroom_gain: tuple[int, int, int]) -> tuple[bool, str]:
+    def _extension_gate(
+        extension: int, headroom_gain: tuple[int, int, int], requested: bool = False
+    ) -> tuple[bool, str]:
         refresh_ctx = skyvern_context.current()
-        if refresh_ctx is not None and refresh_ctx.refresh_working_page:
-            # A pending refresh voids the next action and re-baselines the page: a grant must not race
-            # it and spend the extension on pre-reload evidence.
+        if not requested and refresh_ctx is not None and refresh_ctx.refresh_working_page:
+            # A pending refresh voids the next action and re-baselines the page: a grant on page evidence must
+            # not race it and spend the extension on the page before the reload. A request uses no evidence.
             return False, "refresh_pending"
         return _budget_extension_gate(
             st.action_steps,
@@ -5388,7 +5625,223 @@ async def run_agent_tool_loop(
             extension,
             seconds_per_step=(time.monotonic() - started_at) / max(st.action_steps, 1),
             headroom_gain=headroom_gain,
+            requested=requested,
         )
+
+    def _size_step_grant(requested: bool = False) -> _StepGrant:
+        assert st.max_action_steps is not None
+        base_cap = st.original_action_steps or st.max_action_steps
+        raw_extension = base_cap // 2
+        extension_limit = base_cap * ACTION_BUDGET_EXTENSION_MAX_FACTOR
+        extension = min(raw_extension, max(0, extension_limit - st.max_action_steps))
+        if max_action_steps_ceiling is not None:
+            # The org's workflow-run-wide step pool is a HARD ceiling the extension must
+            # never breach: truncate the grant to what the pool can fund.
+            extension = min(extension, max_action_steps_ceiling - st.max_action_steps)
+        # Re-derive the runaway guards from the cap this grant would produce, and never
+        # below their live values. This is the whole difference between converting a
+        # step-cap death into a completion and merely relocating it onto the token guard:
+        # the guards were sized as functions of the action-step budget, so moving that
+        # budget without moving them leaves the extension running on leftovers.
+        turns, calls, tokens = st.max_turns, st.max_tool_calls, st.max_tokens
+        token_basis = st.max_action_steps + extension
+        token_clamped = False
+        if backstops_for_cap is not None and extension > 0:
+            next_turns, next_tool_calls, next_tokens = backstops_for_cap(token_basis)
+            if requested and st.token_extension_basis > st.max_action_steps:
+                # An automatic token grant already sized the tokens for steps past the cap, so add to that.
+                token_basis = min(st.token_extension_basis + extension, extension_limit)
+                if max_action_steps_ceiling is not None:
+                    token_basis = min(token_basis, max_action_steps_ceiling)
+                next_tokens = backstops_for_cap(token_basis)[2]
+            turns = max(st.max_turns, next_turns)
+            calls = max(st.max_tool_calls, next_tool_calls)
+            if st.max_tokens is not None:
+                tokens = max(st.max_tokens, next_tokens)
+            # Turns still scale with the cap but tokens do not: the token guard is at its
+            # ceiling, and a cap raised past that point silently stops buying tokens.
+            # Judged on the sizing function, not the live guard: a token-only grant may already have
+            # raised max_tokens to this cap's value, which is no ceiling.
+            token_clamped = (
+                st.max_tokens is not None
+                and next_tokens <= backstops_for_cap(st.max_action_steps)[2]
+                and turns > st.max_turns
+            )
+        if st.max_action_steps - st.target_action_rounds_granted >= extension_limit:
+            allowed, reason = False, "extension_limit_reached"
+        elif raw_extension <= 0:
+            allowed, reason = False, "cap_too_small"
+        elif extension <= 0:
+            allowed, reason = False, "hard_step_ceiling"
+        else:
+            gain = (turns - st.max_turns, calls - st.max_tool_calls, (tokens or 0) - (st.max_tokens or 0))
+            # A run that another limit stopped used more than its share of that limit per step. Asking it to fund every
+            # added step at that pace would refuse it.
+            stopped_by = st.limit_pending.name if requested and st.limit_pending is not None else "max_steps"
+            funded_rounds = extension if stopped_by == "max_steps" else EXTENSION_FUNDED_ROUNDS
+            allowed, reason = _extension_gate(funded_rounds, gain, requested)
+        return _StepGrant(extension, turns, calls, tokens, token_basis, token_clamped, allowed, reason)
+
+    def _final_turn_relieved(max_turns_now: int, max_calls_now: int, max_tokens_now: int | None) -> bool:
+        return _cap_trip_relieved(
+            st.limit_pending,
+            max_tokens_now,
+            st.total_tokens,
+            final_turn_token_reserve,
+            max_turns_now,
+            st.turns,
+            max_calls_now,
+            st.total_tool_calls,
+        )
+
+    def _apply_step_grant(grant: _StepGrant, tool_name: str, requested: bool = False) -> str | None:
+        """Raise the caps. Returns the cap whose final-turn notice no longer applies, if one was standing."""
+        assert st.max_action_steps is not None
+        original_cap = st.max_action_steps
+        st.budget_extensions_granted += 1
+        st.max_action_steps += grant.extension
+        st.max_turns, st.max_tool_calls, st.max_tokens = grant.max_turns, grant.max_tool_calls, grant.max_tokens
+        st.token_extension_basis = max(st.token_extension_basis, grant.token_basis)
+        if activity is not None:
+            # The guards moved mid-turn; the failure-evidence gates read these same
+            # fields later in this turn and would otherwise judge the run on the
+            # headroom it had before the grant.
+            activity.turns_remaining = st.max_turns - st.turns
+            activity.tool_calls_remaining = st.max_tool_calls - st.total_tool_calls
+            activity.tokens_remaining = _tokens_remaining()
+            activity.action_steps_remaining = st.max_action_steps - st.action_steps
+        if grant.token_clamped and not st.token_clamp_reported:
+            st.token_clamp_reported = True
+            LOG.info(
+                "task_v3 token backstop clamped at its ceiling",
+                log_code="taskv3_token_backstop_clamped",
+                step_cap=st.max_action_steps,
+                max_tokens=st.max_tokens,
+                extensions_granted=st.budget_extensions_granted,
+            )
+        released_cap: str | None = None
+        if (
+            st.final_turn_granted
+            and st.limit_pending is not None
+            and (requested or _final_turn_relieved(st.max_turns, st.max_tool_calls, st.max_tokens))
+        ):
+            # This run was granted its single wrap-up turn by a guard the grant above just
+            # raised past the trip. Before SKY-15666 no cap could be relieved mid-run, so
+            # the latch was permanent and reporting the remembered cap was honest; now it
+            # would end the run naming a budget it is nowhere near, with the extension it
+            # just earned unspent. Release it and let the top-of-turn checks resume.
+            released_cap = _cap_trip_text(st.limit_pending)
+            LOG.info(
+                FINAL_TURN_RELEASED_EVENT,
+                cap=released_cap,
+                turn=st.turns,
+                extensions_granted=st.budget_extensions_granted,
+            )
+            st.final_turn_granted = False
+            st.final_turn_started = False
+            st.limit_pending = None
+            # Staged under a latch that no longer holds: leaving it would stamp a stale
+            # extraction onto a terminal produced by some LATER cap trip.
+            st.final_turn_staged_output = None
+            if activity is not None:
+                activity.final_turn_active = False
+        LOG.info(
+            ACTION_BUDGET_EXTENDED_EVENT,
+            requested=requested,
+            original_cap=original_cap,
+            extension=grant.extension,
+            extensions_granted=st.budget_extensions_granted,
+            base_cap=st.original_action_steps or original_cap,
+            max_turns=st.max_turns,
+            max_tool_calls=st.max_tool_calls,
+            max_tokens=st.max_tokens,
+            action_steps=st.action_steps,
+            turn=st.turns,
+            tool=tool_name,
+        )
+        return released_cap
+
+    def _requestable_grant() -> _StepGrant | None:
+        """What a request for more steps would get now; None when the run does not offer the tool."""
+        if MORE_STEPS_TOOL not in tool_by_name:
+            return None
+        grant = _size_step_grant(requested=True)
+        limit = st.limit_pending
+        if (
+            grant.allowed
+            and limit is not None
+            and limit.name != "max_steps"
+            and not _final_turn_relieved(grant.max_turns, grant.max_tool_calls, grant.max_tokens)
+        ):
+            return grant._replace(allowed=False, reason=f"{limit.name}_not_extendable")
+        return grant
+
+    def _at_step_limit() -> bool:
+        return st.max_action_steps is not None and st.action_steps >= st.max_action_steps
+
+    async def _request_more_steps(_args: dict[str, Any]) -> ToolResult:
+        grant = _requestable_grant()
+        assert grant is not None and st.max_action_steps is not None
+        if not st.final_turn_granted and not _at_step_limit():
+            return ToolResult.ok(
+                f"No steps added: {st.max_action_steps - st.action_steps} action steps are left. More can be added "
+                "once a limit is reached."
+            )
+        if not grant.allowed:
+            LOG.info(
+                ACTION_BUDGET_EXTENSION_REFUSED_EVENT,
+                gate_reason=grant.reason,
+                requested=True,
+                max_action_steps=st.max_action_steps,
+                extensions_granted=st.budget_extensions_granted,
+                base_cap=st.original_action_steps or st.max_action_steps,
+                action_steps=st.action_steps,
+                turn=st.turns,
+                tool=MORE_STEPS_TOOL,
+            )
+            # Not an error result: a failed call can skip the finish queued behind it.
+            return ToolResult.ok(f"No steps added: {grant.reason}.")
+        _apply_step_grant(grant, MORE_STEPS_TOOL, requested=True)
+        return ToolResult.ok(
+            f"{grant.extension} action steps added; {st.max_action_steps - st.action_steps} are left. The run "
+            "continues, and any final-turn notice no longer applies."
+        )
+
+    async def _page_facts_at_limit() -> str:
+        """What the page did, for the reply to the action the limit stopped: text can render after an action returns."""
+        facts = ""
+        if st.page_content_changes:
+            facts += (
+                f". The page's text or control values changed in {sum(st.page_content_changes)} of the last "
+                f"{len(st.page_content_changes)} action rounds"
+            )
+        if unseen_text is not None and unseen_text.since_last_call is not None:
+            unreported = functools.partial(unseen_text.since_last_call, ())
+            facts += await _sample_probe(unreported, deadline_at=deadline_at) or ""
+        ctx = skyvern_context.current()
+        return ctx.hide_from_model(facts) if ctx is not None else facts
+
+    if (
+        max_action_steps is not None
+        and max_action_steps >= 2
+        and (max_action_steps_ceiling is None or max_action_steps_ceiling > max_action_steps)
+        and backstops_for_cap is not None
+        and any(tool.billable for tool in tools)
+    ):
+        most = max_action_steps * ACTION_BUDGET_EXTENSION_MAX_FACTOR
+        if max_action_steps_ceiling is not None:
+            most = min(most, max_action_steps_ceiling)
+        more_steps = ToolSpec(
+            name=MORE_STEPS_TOOL,
+            description=(
+                f"Continue a run that reached a limit: adds up to {max_action_steps // 2} action steps, and the turns "
+                f"and tokens to use them. The run starts with {max_action_steps} action steps and can reach {most}."
+            ),
+            parameters={"type": "object", "properties": {}},
+            handler=_request_more_steps,
+        )
+        tool_by_name[MORE_STEPS_TOOL] = more_steps
+        openai_tools.append(more_steps.to_openai_tool())
 
     def _token_budget_extended() -> bool:
         if (
@@ -5422,9 +5875,7 @@ async def run_agent_tool_loop(
         else:
             # Funding 2 rounds at the last turn's cost rarely binds here; the checks above and the gate's evidence
             # check refuse a spiral, and its stall vetoes bind only on a form page or identical re-reads.
-            allowed, gate_reason = _extension_gate(
-                TOKEN_EXTENSION_FUNDED_ROUNDS, (0, 0, grant_max_tokens - st.max_tokens)
-            )
+            allowed, gate_reason = _extension_gate(EXTENSION_FUNDED_ROUNDS, (0, 0, grant_max_tokens - st.max_tokens))
         if not allowed:
             LOG.info(
                 TOKEN_BUDGET_EXTENSION_REFUSED_EVENT,
@@ -5490,8 +5941,8 @@ async def run_agent_tool_loop(
         if st.final_turn_granted and st.final_turn_started:
             st.outcome = LoopOutcome(
                 "budget_exhausted",
-                _budget_exhausted_reason(st.cap_trip_pending or "budget"),
-                cap_trip=st.cap_trip_pending,
+                _budget_exhausted_reason(st.limit_pending),
+                limit_reached=st.limit_pending,
                 extracted_output=st.final_turn_staged_output,
             )
             break
@@ -5509,34 +5960,37 @@ async def run_agent_tool_loop(
                 activity.record_read(read_started_at)
                 activity.perceptions += 1
         # Once the grant fired no top-of-turn cap can trip again, so the checks only run pre-grant.
-        top_of_turn_trip: str | None = None
+        top_of_turn_trip: LimitReached | None = None
         if not st.final_turn_granted:
             if deadline_seconds is not None and time.monotonic() - started_at > deadline_seconds:
-                top_of_turn_trip = f"deadline ({deadline_seconds:.0f}s) reached"
+                top_of_turn_trip = LimitReached(name="max_seconds", value=round(deadline_seconds))
             # Before max_tokens: its check can grant an extension, which the raw ceiling must not be funding.
             elif max_raw_tokens is not None and st.raw_total_tokens >= max_raw_tokens:
-                top_of_turn_trip = f"raw_tokens ({max_raw_tokens}) reached"
+                top_of_turn_trip = LimitReached(name="max_raw_tokens", value=max_raw_tokens)
             elif (
                 st.max_tokens is not None
                 and st.total_tokens >= max(0, st.max_tokens - final_turn_token_reserve)
                 and not _token_budget_extended()
             ):
-                top_of_turn_trip = f"max_tokens ({st.max_tokens}) reached"
+                top_of_turn_trip = LimitReached(name="max_tokens", value=st.max_tokens)
             elif st.turns >= st.max_turns:
-                top_of_turn_trip = f"max_turns ({st.max_turns}) reached"
+                top_of_turn_trip = LimitReached(name="max_turns", value=st.max_turns)
             elif st.total_tool_calls >= st.max_tool_calls:
-                top_of_turn_trip = f"max_tool_calls ({st.max_tool_calls}) reached"
+                top_of_turn_trip = LimitReached(name="max_tool_calls", value=st.max_tool_calls)
         if top_of_turn_trip is not None:
             st.final_turn_granted = True
-            st.cap_trip_pending = top_of_turn_trip
+            st.limit_pending = top_of_turn_trip
+            cap_text = _cap_trip_text(top_of_turn_trip)
             LOG.info(
                 FINAL_TURN_GRANTED_EVENT,
-                cap=top_of_turn_trip,
+                cap=cap_text,
                 turn=st.turns,
                 tool_calls_remaining=None if activity is None else activity.tool_calls_remaining,
                 tokens_remaining=None if activity is None else activity.tokens_remaining,
             )
-            st.messages.append({"role": "user", "content": _budget_exhausted_observation(top_of_turn_trip, activity)})
+            st.messages.append(
+                {"role": "user", "content": _budget_exhausted_observation(cap_text, activity, _requestable_grant())}
+            )
         if st.final_turn_granted:
             st.final_turn_started = True
             if activity is not None:
@@ -5685,6 +6139,8 @@ async def run_agent_tool_loop(
         text = _extract_text(response)
         reasoning_summary = _extract_reasoning_summary(response)
         tool_calls = _extract_tool_calls(response)
+        # Behind the action it is for, a request would come after the limit had already ended the run.
+        tool_calls.sort(key=lambda call: call[1] != MORE_STEPS_TOOL)
         open_turn.requested = [
             (name, tool_by_name[name].billable) if name in tool_by_name else ("unknown_tool", False)
             for _, name, _ in tool_calls
@@ -5755,7 +6211,7 @@ async def run_agent_tool_loop(
         # A refusal leaves its value in the field, so no click after it -- toggle or not -- may run.
         batch_had_refusal = False
         batch_entry_unconfirmed = False
-        marks_stale = False
+        marks_stale: str | None = None
         # Loop events minted this batch, emitted only after every progress signal the batch can
         # produce has been absorbed (see the end-of-batch emission below).
         pending_canonical_fires: list[dict[str, Any]] = []
@@ -5786,6 +6242,13 @@ async def run_agent_tool_loop(
                 # dispatch and extension decisions must not read them. Canonical-only — the
                 # incumbent stall counters keep their end-of-batch turn_dispatched_billable gate.
                 st.canonical.progress(_ProgressEvidence.CROSS_BATCH_MOVEMENT)
+            # After a failed fingerprint the page is likely hung, so a second probe would only cost another timeout.
+            if page_content is not None and batch_fp_before is not None:
+                content = await _sample_probe(page_content, deadline_at=deadline_at)
+                if content is not None:
+                    if st.page_content is not None:
+                        st.page_content_changes.append(content != st.page_content)
+                    st.page_content = content
         batch_fp_after: str | None = None
         for idx, (tool_call_id, tool_name, args) in enumerate(tool_calls):
             # Publish the previous call's action before this one runs, while the page still holds
@@ -5800,18 +6263,20 @@ async def run_agent_tool_loop(
             # granted turn's very first call (including finish) before it ever ran. The top-of-turn
             # check is what actually ends the run if this granted turn doesn't finish either.
             if not st.final_turn_granted and st.total_tool_calls >= st.max_tool_calls:
-                mid_batch_trip = f"max_tool_calls ({st.max_tool_calls}) reached"
                 st.final_turn_granted = True
-                st.cap_trip_pending = mid_batch_trip
+                st.limit_pending = LimitReached(name="max_tool_calls", value=st.max_tool_calls)
+                cap_text = _cap_trip_text(st.limit_pending)
                 LOG.info(
                     FINAL_TURN_GRANTED_EVENT,
-                    cap=mid_batch_trip,
+                    cap=cap_text,
                     turn=st.turns,
                     tool_calls_remaining=None if activity is None else activity.tool_calls_remaining,
                     tokens_remaining=None if activity is None else activity.tokens_remaining,
                 )
                 _append_skipped_tool_results(st.messages, tool_calls[idx:], "tool-call budget reached")
-                st.messages.append({"role": "user", "content": _budget_exhausted_observation(mid_batch_trip, activity)})
+                st.messages.append(
+                    {"role": "user", "content": _budget_exhausted_observation(cap_text, activity, _requestable_grant())}
+                )
                 break
             if should_cancel is not None and await should_cancel():
                 st.outcome = LoopOutcome("canceled", "run canceled")
@@ -5826,7 +6291,7 @@ async def run_agent_tool_loop(
                     batch_had_failure = True
                 continue
             call_selector = _call_selector(args)
-            if marks_stale and call_selector is not None and call_selector.startswith("mark="):
+            if marks_stale is not None and call_selector is not None and call_selector.startswith("mark="):
                 if activity is not None:
                     # Same predicate as the extraction and credential refusals below: the model
                     # emitted a well-formed action call and the harness declined to dispatch it over
@@ -5837,10 +6302,7 @@ async def run_agent_tool_loop(
                         "role": "tool",
                         "tool_call_id": tool_call_id,
                         "name": tool_name,
-                        "content": (
-                            "skipped: an earlier look in this batch renumbered the marks, so this mark was chosen "
-                            "from an old screenshot; pick it again from the new one"
-                        ),
+                        "content": marks_stale,
                     }
                 )
                 continue
@@ -5981,55 +6443,9 @@ async def run_agent_tool_loop(
                 and st.action_steps >= st.max_action_steps
                 and not await _reserve_target_action_round(tool_name)
             ):
-                base_cap = st.original_action_steps if st.original_action_steps else st.max_action_steps
-                raw_extension = base_cap // 2
-                extension_limit = base_cap * ACTION_BUDGET_EXTENSION_MAX_FACTOR
-                extension = min(raw_extension, max(0, extension_limit - st.max_action_steps))
-                if max_action_steps_ceiling is not None:
-                    # The org's workflow-run-wide step pool is a HARD ceiling the extension must
-                    # never breach: truncate the grant to what the pool can fund.
-                    extension = min(extension, max_action_steps_ceiling - st.max_action_steps)
-                # Re-derive the runaway guards from the cap this grant would produce, and never
-                # below their live values. This is the whole difference between converting a
-                # step-cap death into a completion and merely relocating it onto the token guard:
-                # the guards were sized as functions of the action-step budget, so moving that
-                # budget without moving them leaves the extension running on leftovers.
-                grant_max_turns, grant_max_tool_calls, grant_max_tokens = st.max_turns, st.max_tool_calls, st.max_tokens
-                headroom_gain = (0, 0, 0)
-                token_clamped = False
-                if backstops_for_cap is not None and extension > 0:
-                    next_turns, next_tool_calls, next_tokens = backstops_for_cap(st.max_action_steps + extension)
-                    grant_max_turns = max(st.max_turns, next_turns)
-                    grant_max_tool_calls = max(st.max_tool_calls, next_tool_calls)
-                    token_gain = 0
-                    if st.max_tokens is not None:
-                        grant_max_tokens = max(st.max_tokens, next_tokens)
-                        token_gain = grant_max_tokens - st.max_tokens
-                    headroom_gain = (
-                        grant_max_turns - st.max_turns,
-                        grant_max_tool_calls - st.max_tool_calls,
-                        token_gain,
-                    )
-                    # Turns still scale with the cap but tokens do not: the token guard is at its
-                    # ceiling, and a cap raised past that point silently stops buying tokens.
-                    # Reported from the grant branch below, never here — a refused extension leaves
-                    # the cap where it was, so reporting on it would name a cap never in effect and
-                    # would spend the once-per-run latch on a non-event.
-                    # Judged on the sizing function, not the live guard: a token-only grant may already have
-                    # raised max_tokens to this cap's value, which is no ceiling.
-                    token_clamped = (
-                        st.max_tokens is not None
-                        and next_tokens <= backstops_for_cap(st.max_action_steps)[2]
-                        and grant_max_turns > st.max_turns
-                    )
-                if st.max_action_steps - st.target_action_rounds_granted >= extension_limit:
-                    allowed, gate_reason = False, "extension_limit_reached"
-                elif raw_extension <= 0:
-                    allowed, gate_reason = False, "cap_too_small"
-                elif extension <= 0:
-                    allowed, gate_reason = False, "hard_step_ceiling"
-                else:
-                    allowed, gate_reason = _extension_gate(extension, headroom_gain)
+                base_cap = st.original_action_steps or st.max_action_steps
+                grant = _size_step_grant()
+                allowed, gate_reason = grant.allowed, grant.reason
                 # This read cannot see unabsorbed in-batch movement: action_steps is frozen during
                 # a batch, so the cap check trips on the batch's FIRST billable call — before any
                 # page action dispatches — and between-batch movement was absorbed when
@@ -6043,81 +6459,16 @@ async def run_agent_tool_loop(
                     would_block_extension=bool(allowed and looping_now),
                 )
                 if allowed:
-                    original_cap = st.max_action_steps
-                    st.budget_extensions_granted += 1
-                    st.max_action_steps += extension
-                    st.max_turns, st.max_tool_calls, st.max_tokens = (
-                        grant_max_turns,
-                        grant_max_tool_calls,
-                        grant_max_tokens,
-                    )
-                    if activity is not None:
-                        # The guards moved mid-turn; the failure-evidence gates read these same
-                        # fields later in this turn and would otherwise judge the run on the
-                        # headroom it had before the grant.
-                        activity.turns_remaining = st.max_turns - st.turns
-                        activity.tool_calls_remaining = st.max_tool_calls - st.total_tool_calls
-                        activity.tokens_remaining = _tokens_remaining()
-                    if token_clamped and not st.token_clamp_reported:
-                        st.token_clamp_reported = True
-                        LOG.info(
-                            "task_v3 token backstop clamped at its ceiling",
-                            log_code="taskv3_token_backstop_clamped",
-                            step_cap=st.max_action_steps,
-                            max_tokens=st.max_tokens,
-                            extensions_granted=st.budget_extensions_granted,
-                        )
-                    if st.final_turn_granted and _cap_trip_relieved(
-                        st.cap_trip_pending,
-                        st.max_tokens,
-                        st.total_tokens,
-                        final_turn_token_reserve,
-                        st.max_turns,
-                        st.turns,
-                        st.max_tool_calls,
-                        st.total_tool_calls,
-                    ):
-                        # This run was granted its single wrap-up turn by a guard the grant above just
-                        # raised past the trip. Before SKY-15666 no cap could be relieved mid-run, so
-                        # the latch was permanent and reporting the remembered cap was honest; now it
-                        # would end the run naming a budget it is nowhere near, with the extension it
-                        # just earned unspent. Release it and let the top-of-turn checks resume.
-                        LOG.info(
-                            FINAL_TURN_RELEASED_EVENT,
-                            cap=st.cap_trip_pending,
-                            turn=st.turns,
-                            extensions_granted=st.budget_extensions_granted,
-                        )
-                        released_cap = st.cap_trip_pending
-                        st.final_turn_granted = False
-                        st.final_turn_started = False
-                        st.cap_trip_pending = None
-                        # Staged under a latch that no longer holds: leaving it would stamp a stale
-                        # extraction onto a terminal produced by some LATER cap trip.
-                        st.final_turn_staged_output = None
-                        if activity is not None:
-                            activity.final_turn_active = False
+                    if released_cap := _apply_step_grant(grant, tool_name):
                         # Staged, not appended: a user message may not sit between an assistant
                         # turn's tool calls and their results, and this fires mid-batch. It rides
                         # out with the other end-of-batch notes.
-                        st.budget_extended_notice = _budget_extended_observation(released_cap or "budget", activity)
-                    LOG.info(
-                        ACTION_BUDGET_EXTENDED_EVENT,
-                        original_cap=original_cap,
-                        extension=extension,
-                        extensions_granted=st.budget_extensions_granted,
-                        base_cap=base_cap,
-                        max_turns=st.max_turns,
-                        max_tool_calls=st.max_tool_calls,
-                        max_tokens=st.max_tokens,
-                        action_steps=st.action_steps,
-                        turn=st.turns,
-                        tool=tool_name,
-                    )
+                        st.budget_extended_notice = _budget_extended_observation(released_cap, activity)
                 else:
                     LOG.info(
                         ACTION_BUDGET_EXTENSION_REFUSED_EVENT,
                         gate_reason=gate_reason,
+                        requested=False,
                         max_action_steps=st.max_action_steps,
                         extensions_granted=st.budget_extensions_granted,
                         base_cap=base_cap,
@@ -6125,8 +6476,11 @@ async def run_agent_tool_loop(
                         turn=st.turns,
                         tool=tool_name,
                     )
-                    step_cap_trip = f"Reached the maximum steps ({st.max_action_steps})"
-                    _append_skipped_tool_results(st.messages, tool_calls[idx:], "action-step budget reached")
+                    step_cap_trip = LimitReached(name="max_steps", value=st.max_action_steps)
+                    stopped = "action-step budget reached"
+                    page_facts = "" if st.final_turn_granted else await _page_facts_at_limit()
+                    _append_skipped_tool_results(st.messages, tool_calls[idx : idx + 1], stopped + page_facts)
+                    _append_skipped_tool_results(st.messages, tool_calls[idx + 1 :], stopped)
                     finish_spec = tool_by_name.get("finish")
                     block_refusal: str | None = None
                     if (
@@ -6220,21 +6574,22 @@ async def run_agent_tool_loop(
                         # step gate merely happens to be where the spent grant gets caught.
                         st.outcome = LoopOutcome(
                             "budget_exhausted",
-                            _budget_exhausted_reason(st.cap_trip_pending or step_cap_trip),
-                            cap_trip=st.cap_trip_pending or step_cap_trip,
+                            _budget_exhausted_reason(st.limit_pending or step_cap_trip),
+                            limit_reached=st.limit_pending or step_cap_trip,
                             extracted_output=staged_finish_output,
                         )
                     else:
                         st.final_turn_granted = True
-                        st.cap_trip_pending = step_cap_trip
+                        st.limit_pending = step_cap_trip
+                        cap_text = _cap_trip_text(step_cap_trip)
                         LOG.info(
                             FINAL_TURN_GRANTED_EVENT,
-                            cap=step_cap_trip,
+                            cap=cap_text,
                             turn=st.turns,
                             tool_calls_remaining=None if activity is None else activity.tool_calls_remaining,
                             tokens_remaining=None if activity is None else activity.tokens_remaining,
                         )
-                        observation = _budget_exhausted_observation(step_cap_trip, activity)
+                        observation = _budget_exhausted_observation(cap_text, activity, _requestable_grant())
                         if block_refusal:
                             observation += f"\n\nThe block's completion was not accepted: {block_refusal}"
                         st.messages.append({"role": "user", "content": observation})
@@ -6245,7 +6600,10 @@ async def run_agent_tool_loop(
             # Consumed before the side-effecting pre-submit capture, so a call chosen on a page that is
             # gone leaves no artifacts; the recheck right before the handler covers the awaits below.
             hook_ctx = skyvern_context.current()
-            if hook_ctx is not None and hook_ctx.refresh_working_page:
+            # A request for steps reads no page, and voiding it would end a run on its final turn. The refresh is
+            # consumed right after it instead.
+            requests_steps = tool_name == MORE_STEPS_TOOL
+            if hook_ctx is not None and hook_ctx.refresh_working_page and not requests_steps:
                 refresh_action = await _consume_refresh_signal(
                     hook_ctx,
                     tool_name,
@@ -6327,7 +6685,7 @@ async def run_agent_tool_loop(
             # during the pre-dispatch probes above) is honored right before this call runs, as the
             # legacy per-action check does; the model chose it on a page that is gone.
             pre_ctx = skyvern_context.current()
-            if pre_ctx is not None and pre_ctx.refresh_working_page:
+            if pre_ctx is not None and pre_ctx.refresh_working_page and not requests_steps:
                 refresh_action = await _consume_refresh_signal(
                     pre_ctx,
                     tool_name,
@@ -6397,6 +6755,7 @@ async def run_agent_tool_loop(
             _TEXT_DELTA.set(None)
             _TEXT_DELTA_SHOWN_FRESH.set(0)
             _REQUEST_RECORD_ON_ERROR.set(None)
+            _ADDRESS_NOT_FILLED_IN.set(False)
             _TOOL_CALL_SEQ.set(st.total_tool_calls)
             _TURN.set(st.turns)
             dispatch_ctx = skyvern_context.current()
@@ -6435,6 +6794,12 @@ async def run_agent_tool_loop(
                         if held is not None:
                             layer_held_call = True
                             result = held
+                        elif (
+                            tool_name == "wait"
+                            and not args.get("selector")
+                            and float(args.get("time_ms", 1000)) > WAIT_CALL_SECONDS * 1000
+                        ):
+                            result = await _long_wait(spec.handler, args)
                         else:
                             result = await spec.handler(args)
                             if (
@@ -6496,6 +6861,9 @@ async def run_agent_tool_loop(
             failure_at = (result.data or {}).get("download_failure_at")
             if unseen_text is not None and type(failure_at) is int:
                 unseen_text.batch.append(result.content[failure_at:page_text_end])
+            # Here, so that a call that raised or timed out says it too: the literal address can be why it failed.
+            if _ADDRESS_NOT_FILLED_IN.get() and not result.refused:
+                result = dataclasses.replace(result, content=f"{result.content}\n{_ADDRESS_NOT_FILLED_IN_NOTE}")
             # A dispatched page action consumes a step even if it errors (it may mutate before failing),
             # unless the tool refused it before acting on the page, within the grace. Billing counts
             # successes only.
@@ -6772,10 +7140,11 @@ async def run_agent_tool_loop(
             if call_entered_secret and (result.touched_page or not result.refused):
                 # A second round after a secret, ok or failed, could submit it again and spend a lockout attempt.
                 st.block_action_may_have_landed = True
-            if result.download_files_landed and set(result.download_files_landed).difference(
+            if new_downloads(
+                result.download_files_landed,
                 result.target_site_download_baseline
                 if result.target_site_download_baseline is not None
-                else target_site_download_baseline or ()
+                else target_site_download_baseline or (),
             ):
                 target_site_failure_status = None
             elif result.attributed_download_failure_status is not None:
@@ -6792,7 +7161,8 @@ async def run_agent_tool_loop(
             if completes_on_download and (result.data or {}).get("download_new"):
                 # A file reached this block, ok or failed: another round could start a second download.
                 st.block_action_may_have_landed = True
-            if tool_trail is not None and spec is not None and not spec.terminal:
+            # The trail is what the page and the tools showed; a skill is instructions, never evidence.
+            if tool_trail is not None and spec is not None and not spec.terminal and tool_name not in SKILL_TOOL_NAMES:
                 tool_trail.record(
                     TrailEntry(
                         tool=tool_name,
@@ -6839,7 +7209,13 @@ async def run_agent_tool_loop(
                 # Every mark=N still queued in this batch was chosen before this look renumbered the
                 # marks, so it now names an arbitrary element; a look refused before rebuilding its
                 # manifest leaves the old marks (and their failed keys) live.
-                marks_stale = True
+                marks_stale = (
+                    "skipped: an earlier look in this batch renumbered the marks, so this mark was chosen from an old "
+                    "screenshot; pick it again from the new one"
+                    if result.screenshots
+                    else "skipped: an earlier look in this batch cleared the marks and returned no new screenshot, so "
+                    "this mark no longer works"
+                )
                 st.canonical.invalidate_marks()
             _progress_observe_shadow(observe_summary, tool_name, attribution, shadow_baseline_before)
             if content_digest is not None:
@@ -7037,8 +7413,8 @@ async def run_agent_tool_loop(
                     model_status=data.get("model_status"),
                     guard=data.get("guard"),
                     # The model's own verdict wins whether or not it landed on the granted final turn;
-                    # cap_trip just records the fact that a cap forced this to be the last turn.
-                    cap_trip=st.cap_trip_pending if st.final_turn_granted else None,
+                    # limit_reached just records the fact that a cap forced this to be the last turn.
+                    limit_reached=st.limit_pending if st.final_turn_granted else None,
                 )
                 _append_skipped_tool_results(st.messages, tool_calls[idx + 1 :], "finish was accepted")
                 break
@@ -7168,7 +7544,10 @@ async def run_agent_tool_loop(
                         "that pick or close the list, then re-issue these"
                         if list_left_open
                         else "earlier tool call in this batch failed and changed the page — re-observe before "
-                        "re-queuing these",
+                        "re-queuing these"
+                        if call_moved_page or probe_read
+                        else "earlier tool call in this batch failed, and whether it changed the page could not be "
+                        "read — re-observe before re-queuing these",
                     )
                     break
                 if final_unsolved_finish and probe_read:
@@ -7369,8 +7748,8 @@ async def run_agent_tool_loop(
         "budget_exhausted",
         "loop_error",
     ):
-        if st.outcome.cap_trip is None:
-            st.outcome.cap_trip = st.cap_trip_pending
+        if st.outcome.limit_reached is None:
+            st.outcome.limit_reached = st.limit_pending
         if st.outcome.extracted_output is None:
             st.outcome.extracted_output = st.final_turn_staged_output
 

@@ -18,6 +18,7 @@ from sqlalchemy.pool import QueuePool
 
 from skyvern.forge import request_logging
 from skyvern.forge.agent_functions import AgentFunction
+from skyvern.forge.log_redaction import is_sensitive_key
 from skyvern.forge.sdk.db.agent_db import AgentDB
 from skyvern.forge.sdk.db.models import (
     BitwardenLoginCredentialParameterModel,
@@ -1528,7 +1529,8 @@ def test_inbound_authentication(
     assert response.status_code == status
     assert response.headers.get("www-authenticate", "").startswith("Basic ") == (status == 401)
     assert database.otp.create_otp_code_if_new.await_count == int(status == 200)
-    assert sms_inbound.INBOUND_SMS_TOKEN_HEADER.lower() in request_logging.SENSITIVE_HEADERS
+    assert is_sensitive_key(sms_inbound.INBOUND_SMS_TOKEN_HEADER)
+    assert sms_inbound.INBOUND_SMS_TOKEN_HEADER.lower() not in request_logging._LOGGED_HEADERS
 
 
 @pytest.mark.parametrize("invalid_on_read", [False, True])

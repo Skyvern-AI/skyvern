@@ -10,7 +10,7 @@ export function useIsGlobalWorkflow(): boolean {
 }
 
 // undefined until the global-workflows list loads; a failed load, and an agent
-// whose owner confirmed the edit, read as not global.
+// whose owner opened it for editing, read as not global.
 export function useGlobalWorkflowStatus(): boolean | undefined {
   const workflowPermanentId = useWorkflowPermanentId();
   const { data: globalWorkflows, isPending } = useGlobalWorkflowsQuery();

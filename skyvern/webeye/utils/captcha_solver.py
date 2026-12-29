@@ -19,7 +19,7 @@ import asyncio
 import contextlib
 import time
 from collections.abc import Awaitable, Callable
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from enum import StrEnum
 from typing import TYPE_CHECKING, Any, Literal
 from urllib.parse import parse_qs, urlparse
@@ -33,7 +33,13 @@ from playwright.async_api import TimeoutError as PlaywrightTimeoutError
 from skyvern.config import settings
 from skyvern.exceptions import CaptchaSolveError, GestureNotSent
 from skyvern.forge import app
-from skyvern.webeye.utils.challenge_signature import ChallengeFrameReading, ChallengeVendor, challenge_frame_reading
+from skyvern.webeye.utils.challenge_signature import (
+    ChallengeFrameReading,
+    ChallengeVendor,
+    LandedPage,
+    SolverTimeLimit,
+    challenge_frame_reading,
+)
 from skyvern.webeye.utils.recaptcha_variant import RecaptchaTarget, recaptcha_anchor_target
 
 if TYPE_CHECKING:
@@ -92,15 +98,17 @@ _UNREAD_PHRASES = {
     "frame_scan": "the scan of child frames stopped at its time limit",
     "frame_probe": "a child frame's probe ran out of time",
     "arm_probe": "a check for a checkbox or widget a solver acts on ran out of time or failed",
+    "document": "the page's document could not be read",
     "ladder": "the solve stopped at its time limit",
 }
 _TOKEN_NOT_REQUESTED = "recaptcha_service:skipped"
-# An extension check that found nothing, found nothing on screen to act on or failed, a token route that sent no
-# request, or a click refused before it reached the page is no evidence a solver acted on a challenge.
+# An extension check that found nothing, found nothing on screen to act on, only waited or failed, a token route that
+# sent no request, or a click refused before it reached the page is no evidence a solver acted on a challenge.
 _NO_OP_ATTEMPTS = frozenset(
     {
         "extension:found_none",
         "extension:no_target",
+        "extension:challenge_remains",
         "extension:raised",
         _TOKEN_NOT_REQUESTED,
         "dom_checkbox:not_sent",
@@ -124,9 +132,10 @@ class ChallengeOutcome:
     frames: ChallengeFrameReading | None = None
     extension_label: str | None = None
     handler_vendor: str | None = None
+    landed_on: LandedPage | None = None
 
     def receipt(self) -> dict[str, str | None]:
-        return {
+        receipt: dict[str, str | None] = {
             "status": self.status.value,
             "vendor": self.vendor,
             "arm": self.arm,
@@ -134,6 +143,14 @@ class ChallengeOutcome:
             "attempts": ",".join(self.attempts) or None,
             "unread": ",".join(self.unread) or None,
         }
+        if self.landed_on is not None:
+            status = self.landed_on.http_status
+            receipt["landed_on"] = self.landed_on.address
+            receipt["http_status"] = None if status is None else str(status)
+            receipt["landed_after_click"] = "true" if self.landed_on.after_click else "false"
+            same_page = self.landed_on.same_page
+            receipt["landed_same_page"] = None if same_page is None else str(same_page).lower()
+        return receipt
 
     @property
     def acted(self) -> bool:
@@ -151,6 +168,11 @@ class ChallengeOutcome:
 
     def facts(self, tool: str) -> str:
         """What this solve did and measured, for an unsolved, unsupported or incomplete-absent outcome."""
+        if self.landed_on is not None:
+            # The reading of the page's frames is newer than the landing's own.
+            landed_on = self.landed_on if self.frames is None else replace(self.landed_on, captcha_frame=None)
+            facts = f"{tool} could not confirm that the captcha challenge is passed. {landed_on.facts()}"
+            return facts if self.frames is None else f"{facts} {self.frames.frames_sentence()}"
         if self.check_incomplete:
             looks = "; ".join(self._unread_phrases(include_frames=True))
             return f"{tool} could not finish checking for a captcha challenge: {looks}. Nothing was solved."
@@ -167,7 +189,7 @@ class ChallengeOutcome:
         if not ladder and not handler_states:
             # A presence match is markup, not a target, so "to act on" holds after one; any unread look voids it.
             sentences.append(
-                "No solver ran."
+                "No solver acted, and nothing was clicked."
                 if self.unread
                 else "No solver ran: its probes found no captcha checkbox or widget to act on."
             )
@@ -176,10 +198,10 @@ class ChallengeOutcome:
                 f"Handed the challenge page to the {self.handler_vendor} handler; afterwards the page "
                 f"{_VENDOR_PAGE_AFTER.get(state, state)}."
             )
-        # A deployment's extension can click a checkbox itself, so only one that found nothing, or nothing on screen,
+        # A deployment's extension can click a checkbox itself, so only one that found nothing, or nothing to click,
         # rules a click out.
         extension_may_have_clicked = any(
-            arm == "extension" and result not in ("found_none", "no_target", "no_target_spent")
+            arm == "extension" and result not in ("found_none", "no_target", "no_target_spent", "challenge_remains")
             for arm, _sep, result in ladder
         )
         if ladder and not {"dom_checkbox", "recaptcha_anchor_frame"} & ladder_arms and not extension_may_have_clicked:
@@ -190,6 +212,11 @@ class ChallengeOutcome:
                 sentences.append(f"The solver extension checked{looked_for} and found none.")
             elif arm == "extension" and result == "not_solved":
                 sentences.append("The solver extension found a challenge and did not solve it.")
+            elif arm == "extension" and result == "challenge_remains":
+                sentences.append(
+                    f"The solver extension found a full-page {self.extension_label or 'challenge'} check, and it is "
+                    "still there."
+                )
             elif arm == "extension" and result in ("no_target", "no_target_spent"):
                 sentences.append(
                     f"The solver extension found a {self.extension_label or 'challenge'} frame but no checkbox or "
@@ -236,6 +263,7 @@ class _SolveLog:
     unread: list[str] = field(default_factory=list)
     extension_label: str | None = None
     handler_vendor: str | None = None
+    landed_on: LandedPage | None = None
 
     def start(self, arm: AttemptArm) -> None:
         self.attempts.append(arm)
@@ -266,6 +294,13 @@ class _SolveLog:
         if look not in self.unread:
             self.unread.append(look)
 
+    @property
+    def clicked_checkbox(self) -> bool:
+        return any(
+            attempt.startswith(("dom_checkbox", "recaptcha_anchor_frame")) and attempt not in _NO_OP_ATTEMPTS
+            for attempt in self.attempts
+        )
+
     def outcome(
         self,
         status: ChallengeStatus,
@@ -288,6 +323,7 @@ class _SolveLog:
             frames=frames,
             extension_label=self.extension_label,
             handler_vendor=self.handler_vendor,
+            landed_on=self.landed_on,
         )
 
 
@@ -349,8 +385,9 @@ _RECAPTCHA_FRAME_PROBE_TIMEOUT_SECONDS = 3
 _RECAPTCHA_FRAME_SCAN_TIMEOUT_SECONDS = 8
 # Sum of the bounded arms on a non-hCaptcha page (anchor 5 + reset 3 + extension 12 + token 90). An active solver's
 # owned-challenge wait ends at a phase deadline inside the anchor's share; the token arm is clamped to what remains,
-# so a deployment widening the extension arm (resolve_captcha_solver_extension_timeout) cannot pass the
-# v3 tool's 120s ceiling — the token arm then gets less than a full solve needs, and the wider arm gates.
+# so a deployment widening the extension arm (resolve_captcha_solver_extension_timeout, or a check that moves its
+# SolverTimeLimit) cannot pass the v3 tool's 120s ceiling — the token arm then gets less than a full solve needs, and
+# the wider arm gates.
 _LADDER_BUDGET_SECONDS = 110
 # Phase deadline, from the ladder's start, for waiting on an active solver's own image challenge (17 s). Reaching it is
 # not a failed challenge: a readable, empty owned field is reset and the ladder goes on as before.
@@ -928,6 +965,9 @@ async def solve_challenge(
             arm, recaptcha_target = solved
             return log.outcome(ChallengeStatus.SOLVED, arm=arm, recaptcha_target=recaptcha_target)
         frames = await _rendered_frames(page, log)
+        if log.landed_on is not None:
+            # Neither the vendor probe nor a solver has looked at the page that is there now.
+            return log.outcome(ChallengeStatus.ABSENT, frames.vendor if frames else None, frames=frames)
         seen = frames.vendor if frames else None
         if seen is not None:
             status = ChallengeStatus.UNSUPPORTED if seen in _UNSUPPORTED_FRAME_VENDORS else ChallengeStatus.UNSOLVED
@@ -935,7 +975,10 @@ async def solve_challenge(
         if vendor is not None:
             return log.outcome(ChallengeStatus.SOLVED, routed, "vendor_handler", "clear")
         return log.outcome(
-            ChallengeStatus.ABSENT, page_state="clear" if vendor_read else "not_rechecked", frames=frames
+            ChallengeStatus.ABSENT,
+            # A page that moved on during a solver's look is not the one the vendor probe read.
+            page_state="clear" if vendor_read and "arm_probe" not in log.unread else "not_rechecked",
+            frames=frames,
         )
 
 
@@ -988,11 +1031,29 @@ async def _rendered_frames(page: Page | RecordingPage, log: _SolveLog) -> Challe
         LOG.info("CAPTCHA rendered-frame read could not enumerate frames", arm="ladder", exc_info=True)
         log.miss("frame_list")
         return None
-    return await challenge_frame_reading(frames)
+    return await challenge_frame_reading(
+        frames, matches_custom_hcaptcha=app.AGENT_FUNCTION.is_custom_hosted_hcaptcha_frame_url
+    )
 
 
 async def _click_directly(target: Locator | ElementHandle) -> None:
     await target.click()
+
+
+async def _challenge_presented(page: Page | RecordingPage, probe_child_frames: bool, log: _SolveLog) -> bool:
+    # A challenge nested in a child frame only widens this presence check: the ladder's DOM-checkbox arm
+    # clicks through a page-level locator and can never drive a nested checkbox.
+    return (
+        await _has_presented_match(page.locator(_CAPTCHA_CHECKBOX_SELECTOR), None, log=log)
+        # No viewport at page level: a marker below the fold of a long form is still a challenge.
+        or await _has_presented_match(page.locator(_CAPTCHA_MARKER_SELECTOR), None, log=log)
+        or await _visible_child_frame_match(
+            page,
+            f"{_CAPTCHA_CHECKBOX_SELECTOR}, {_CAPTCHA_MARKER_SELECTOR}" if probe_child_frames else None,
+            challenge_frames=True,
+            log=log,
+        )
+    )
 
 
 async def _solve_challenge_ladder_impl(
@@ -1010,25 +1071,12 @@ async def _solve_challenge_ladder_impl(
     describe_no_target: bool = False,
 ) -> tuple[ChallengeArm, RecaptchaTarget | None] | None:
     """The arm that solved a detected widget and, for the anchor arm, the variant of the widget it clicked; None when
-    the cheap probes find none and no solver is called. Raises CaptchaChallengeUnsolvedError when no arm, each
-    clamped to the budget left since ``start``, clears it."""
-    checkbox = page.locator(_CAPTCHA_CHECKBOX_SELECTOR)
-    marker = page.locator(_CAPTCHA_MARKER_SELECTOR)
-    # A challenge nested in a child frame only widens this presence check: the DOM-checkbox arm below
-    # clicks through a page-level locator and can never drive a nested checkbox.
-    if (
-        not await _has_presented_match(checkbox, None, log=log)
-        # No viewport at page level: a marker below the fold of a long form is still a challenge.
-        and not await _has_presented_match(marker, None, log=log)
-        and not await _visible_child_frame_match(
-            page,
-            f"{_CAPTCHA_CHECKBOX_SELECTOR}, {_CAPTCHA_MARKER_SELECTOR}" if probe_child_frames else None,
-            challenge_frames=True,
-            log=log,
-        )
-    ):
+    the cheap probes find none and no solver is called, or when the challenge left before a solver acted. Raises
+    CaptchaChallengeUnsolvedError when no arm, each clamped to the budget left since ``start``, clears it."""
+    if not await _challenge_presented(page, probe_child_frames, log):
         return None
 
+    checkbox = page.locator(_CAPTCHA_CHECKBOX_SELECTOR)
     if await _bounded_locator_count(checkbox, log) == 1:
         candidate = checkbox.first
         checkbox_clicked = False
@@ -1216,21 +1264,33 @@ async def _solve_challenge_ladder_impl(
         app.AGENT_FUNCTION.resolve_captcha_solver_extension_timeout(page, default_extension_timeout),
         _LADDER_BUDGET_SECONDS - (time.monotonic() - start),
     )
+    extension_unread = False
     if extension_timeout <= 0:
         LOG.info("CAPTCHA extension arm skipped: ladder budget exhausted", arm="extension")
     else:
         log.start("extension")
         try:
-            async with asyncio.timeout(extension_timeout):
-                check = await app.AGENT_FUNCTION.solver_extension_check(page)
+            budget_end = asyncio.get_running_loop().time() + _LADDER_BUDGET_SECONDS - (time.monotonic() - start)
+            async with asyncio.timeout(extension_timeout) as arm_timeout:
+                check = await app.AGENT_FUNCTION.solver_extension_check(
+                    page, time_limit=SolverTimeLimit(arm_timeout, latest=budget_end)
+                )
             if check is None:
                 log.drop("extension")
             elif check.found and check.solved:
                 log.end("solved")
                 return "extension", None
+            elif check.unfinished and check.found:
+                log.extension_label = check.label
+                log.end("challenge_remains")
             elif check.unfinished:
                 log.drop("extension")
                 log.miss("arm_probe")
+                if check.landed_on is not None:
+                    after_click = check.landed_on.after_click or log.clicked_checkbox
+                    log.landed_on = replace(check.landed_on, after_click=after_click)
+                    return None
+                extension_unread = True
             else:
                 log.extension_label = check.label
                 result = "not_solved" if check.found else "found_none"
@@ -1282,4 +1342,15 @@ async def _solve_challenge_ladder_impl(
                 log.fail(exc)
                 LOG.info("CAPTCHA token arm did not solve", arm="token")
 
+    if extension_unread and _NO_OP_ATTEMPTS.issuperset(log.attempts):
+        # A page that could not be read was often moving on, and its challenge went with it.
+        now = await app.AGENT_FUNCTION.page_after_challenge(page)
+        if now is not None and now.landed_on is not None:
+            log.landed_on = now.landed_on
+            return None
+        if now is not None and now.found:
+            log.extension_label = now.label
+            log.record("extension", "challenge_remains")
+        elif now is not None:
+            log.miss("document")
     raise CaptchaChallengeUnsolvedError("CAPTCHA could not be solved.")

@@ -59,7 +59,7 @@ What each status means, and whether to retry, is on [Going to production](/devel
 
 ## Failure categories
 
-When an agent run ends in `failed`, `terminated`, or `timed_out`, Skyvern classifies the cause. Webhooks and the agent run lists (`GET /v1/agents/runs`, `GET /v1/agents/{workflow_id}/runs`) return the code in `failure_category[0].category`. `get_run` does not include it. The run view in the app shows the failure reason and the run's error codes instead of this label.
+When an agent run ends in `failed`, `terminated`, or `timed_out`, Skyvern classifies the cause. Webhooks and the agent run lists (`GET /v1/agents/runs`, `GET /v1/agents/{workflow_id}/runs`) return the code in `failure_category[0].category`. `failure_category` can be null, and it can change after the webhook is sent. If the first entry's `reason_code` is `har_anti_bot_diagnostic`, that entry is extra evidence, not the cause. `get_run` does not include the list. The run view in the app shows the failure reason and the run's error codes instead of this label.
 
 | Code | Label | Cause | Fix |
 |---|---|---|---|
@@ -92,9 +92,9 @@ A category that isn't in this table is one of your own `error_code_mapping` code
 
 <AccordionGroup>
 <Accordion title="Run completed, but the output is wrong or empty">
-**Cause:** the agent ended on the wrong page, picked a similar element, or the goal was ambiguous.
+**Cause:** the agent ended on the wrong page, picked a similar element, or the goal was ambiguous. Or the block reached one of its limits.
 
-**Fix:** check `screenshot_final` to confirm the page. Add descriptions to your schema fields, such as `"description": "Price in USD, without the currency symbol"`. Add a visual hint: "The price is in bold under the product title."
+**Fix:** check `screenshot_final` to confirm the page. If [`limit_reached`](/developers/production#payload) in the block's output names a limit, split the goal into several blocks. Add descriptions to your schema fields, such as `"description": "Price in USD, without the currency symbol"`. Add a visual hint: "The price is in bold under the product title."
 </Accordion>
 
 <Accordion title="Output contains data that isn't on the page">
@@ -288,7 +288,7 @@ In the `GET /v1/runs/{run_id}/artifacts` response, a `screenshot_action` item al
 | Which URL did it pick? | `llm_response_rendered` (URLs are shortened to placeholders in `llm_response_parsed`) |
 | Was the element detected at all? | `visible_elements_tree`, `visible_elements_id_frame_map` for iframes |
 | What ran, step by step? | `skyvern_log` (readable) and `skyvern_log_raw` (JSON). Self-hosted only: set `ENABLE_LOG_ARTIFACTS=true` |
-| Did a request fail? | `browser_console_log`, and `har` (self-hosted only) |
+| Did a request fail? | `browser_console_log` and `har` |
 
 To see which block failed in an agent run, call `get_run_timeline`.
 

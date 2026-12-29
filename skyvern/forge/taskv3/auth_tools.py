@@ -24,7 +24,9 @@ import structlog
 
 from skyvern.config import settings
 from skyvern.exceptions import (
+    GMAIL_NEEDS_RECONNECT_REASON,
     FailedToGetTOTPVerificationCode,
+    GmailNeedsReconnect,
     NoTOTPSecretFound,
     NoTOTPVerificationCodeFound,
     SkyvernHTTPException,
@@ -343,6 +345,7 @@ class VerificationFailure(StrEnum):
     LINK_URL_UNUSABLE = "link_url_unusable"
     LINK_OPEN_FAILED = "link_open_failed"
     LINK_REJECTED_BY_SITE = "link_rejected_by_site"
+    GMAIL_NEEDS_RECONNECT = "gmail_needs_reconnect"
 
 
 @dataclass
@@ -820,6 +823,23 @@ def build_auth_tools(
             # A slice that delivered says nothing about why a later request came up empty.
             last_poll_contexts = None
             return otp_value
+        except GmailNeedsReconnect as exc:
+            empty_answer_streak = 0
+            time_left = remaining - _charged()
+            may_still_arrive = exc.other_inbox_connected and not _budget_spent(time_left)
+            if not is_code:
+                # Not armed: the agent may still sign in another way, and only it can see whether that worked.
+                state.awaiting_link_since = time.monotonic()
+            elif not may_still_arrive:
+                state.arm(VerificationFailure.GMAIL_NEEDS_RECONNECT, _CODE_TOOL)
+            state.last_status = GMAIL_NEEDS_RECONNECT_REASON
+            if may_still_arrive:
+                # The reason tells a person to reconnect and run again, but this wait can still succeed.
+                return ToolResult.error(
+                    "Skyvern can't read the Gmail account that this login's mail goes to. Another inbox may still "
+                    f"receive it; {_time_left(time_left)}.{_sources_checked(expected_otp_type)}"
+                )
+            return ToolResult.error(GMAIL_NEEDS_RECONNECT_REASON)
         except (NoTOTPVerificationCodeFound, FailedToGetTOTPVerificationCode) as exc:
             elapsed = _charged()
             if not is_code and state.polling_spent_seconds + elapsed >= state.budget_seconds:

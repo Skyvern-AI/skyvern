@@ -9982,6 +9982,7 @@
           "step_archive",
           "task_archive",
           "search_response",
+          "block_inputs",
           "download",
           "unknown"
         ],
@@ -26477,7 +26478,7 @@
               }
             ],
             "title": "Workflow Id",
-            "description": "The workflow ID the TOTP code is for. It can be the workflow ID of the workflow that the TOTP code is for.",
+            "description": "The ID of the agent that the TOTP code is for (`wpid_...`), or of one of its saved versions (`w_...`). Without `workflow_run_id` or `task_id`, the code reaches the waiting runs of that agent, and the runs that they started. The response repeats the ID that you sent. The list of codes shows the ID of a saved version.",
             "examples": [
               "wpid_123456"
             ]
@@ -26706,7 +26707,7 @@
               }
             ],
             "title": "Workflow Id",
-            "description": "The workflow ID the TOTP code is for. It can be the workflow ID of the workflow that the TOTP code is for.",
+            "description": "The ID of the agent that the TOTP code is for (`wpid_...`), or of one of its saved versions (`w_...`). Without `workflow_run_id` or `task_id`, the code reaches the waiting runs of that agent, and the runs that they started. The response repeats the ID that you sent. The list of codes shows the ID of a saved version.",
             "examples": [
               "wpid_123456"
             ]
@@ -30293,7 +30294,7 @@
             },
             "type": "array",
             "title": "Origins",
-            "description": "One to ten HTTP or HTTPS origins when headers are set."
+            "description": "HTTP or HTTPS origins that receive the headers. Send at least one when you set headers."
           },
           "headers": {
             "additionalProperties": {
@@ -30301,7 +30302,7 @@
             },
             "type": "object",
             "title": "Headers",
-            "description": "Up to ten headers. Use *** to keep a saved value with the same name. Send {} to clear all headers."
+            "description": "The headers to send. Use *** to keep a saved value with the same name. Send {} to clear all headers."
           }
         },
         "type": "object",
@@ -36621,10 +36622,11 @@
           "event",
           "job_recipe_extract",
           "job_recipe_apply",
-          "seo_recipe_submit"
+          "seo_recipe_submit",
+          "integration_action"
         ],
         "title": "WorkflowRunTriggerType",
-        "description": "How a workflow run was initiated.\n\n- manual: User clicked \"Run\" in the UI\n- mcp: First-party MCP client or Skyvern CLI request\n- api: Direct API call to the run endpoint\n- scheduled: Triggered by a cron schedule\n- webhook: Triggered by an external system via the webhook endpoint\n- event: Triggered by an external event source\n- job_recipe_extract: Launched by a job recipe extract request\n- job_recipe_apply: Launched by a job recipe apply request\n- seo_recipe_submit: Launched by an SEO recipe directory submission"
+        "description": "How a workflow run was initiated.\n\n- manual: User clicked \"Run\" in the UI\n- mcp: First-party MCP client or Skyvern CLI request\n- api: Direct API call to the run endpoint\n- scheduled: Triggered by a cron schedule\n- webhook: Triggered by an external system via the webhook endpoint\n- event: Triggered by an external event source\n- job_recipe_extract: Launched by a job recipe extract request\n- job_recipe_apply: Launched by a job recipe apply request\n- seo_recipe_submit: Launched by an SEO recipe directory submission\n- integration_action: One integration action run on its own, with no saved workflow of the caller's"
       },
       "WorkflowSchedule": {
         "properties": {

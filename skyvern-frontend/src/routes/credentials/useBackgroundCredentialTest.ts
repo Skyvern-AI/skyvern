@@ -4,11 +4,16 @@ import { getClient } from "@/api/AxiosClient";
 import { useCredentialGetter } from "@/hooks/useCredentialGetter";
 import { toast } from "@/components/ui/use-toast";
 import type {
+  AccountToReconnect,
   TestCredentialStatusResponse,
   TestLoginResponse,
 } from "@/api/types";
 import { getHostname } from "@/util/getHostname";
 import { useCredentialTestStore } from "@/store/useCredentialTestStore";
+import {
+  closeGmailReconnectToast,
+  showGmailReconnectToast,
+} from "./showGmailReconnectToast";
 
 const MAX_POLL_DURATION_MS = 10 * 60 * 1000;
 const POLL_INTERVAL_MS = 5000;
@@ -18,6 +23,8 @@ type ActiveTest = {
   credentialId: string;
   workflowRunId: string;
   url: string;
+  userContext?: string;
+  accountToReconnect?: AccountToReconnect | null;
   startTime: number;
   timeoutId: ReturnType<typeof setTimeout> | null;
   errorCount: number;
@@ -44,10 +51,14 @@ function useBackgroundCredentialTest() {
   const queryClient = useQueryClient();
   const activeTestRef = useRef<ActiveTest | null>(null);
   const { setActiveTest, clearActiveTest } = useCredentialTestStore();
+  const startRef = useRef<
+    (credentialId: string, url: string, userContext?: string) => void
+  >(() => {});
 
   // Full cleanup: stop polling AND clear the persisted store.
   // Used when a test reaches a terminal state (completed/failed/timeout).
   const cleanup = useCallback(() => {
+    closeGmailReconnectToast();
     const current = activeTestRef.current;
     if (current?.timeoutId) {
       clearTimeout(current.timeoutId);
@@ -61,16 +72,23 @@ function useBackgroundCredentialTest() {
   // link survives SPA navigation. Polling resumes via rehydration on remount.
   useEffect(() => {
     return () => {
+      closeGmailReconnectToast();
       if (activeTestRef.current?.timeoutId) {
         clearTimeout(activeTestRef.current.timeoutId);
-        activeTestRef.current.timeoutId = null;
       }
+      // A status request still in flight then shows nothing on the next page.
+      activeTestRef.current = null;
     };
   }, []);
 
   const poll = useCallback(async () => {
     const test = activeTestRef.current;
     if (!test) return;
+
+    const askToReconnect = (account: AccountToReconnect) =>
+      showGmailReconnectToast(account, () =>
+        startRef.current(test.credentialId, test.url, test.userContext),
+      );
 
     if (Date.now() - test.startTime > MAX_POLL_DURATION_MS) {
       // Cancel the backend workflow run so it stops consuming resources
@@ -85,6 +103,10 @@ function useBackgroundCredentialTest() {
         .catch(() => {
           // Best-effort — backend timeout will eventually clean up
         });
+      if (test.accountToReconnect) {
+        askToReconnect(test.accountToReconnect);
+        return;
+      }
       toast({
         title: "Browser profile test timed out",
         description:
@@ -107,6 +129,7 @@ function useBackgroundCredentialTest() {
         return;
       }
       activeTestRef.current.errorCount = 0;
+      activeTestRef.current.accountToReconnect = data.account_to_reconnect;
 
       if (data.status === "completed") {
         // The backend sets browser_profile_id in a separate background task
@@ -152,6 +175,10 @@ function useBackgroundCredentialTest() {
       ) {
         cleanup();
         queryClient.invalidateQueries({ queryKey: ["credentials"] });
+        if (data.account_to_reconnect) {
+          askToReconnect(data.account_to_reconnect);
+          return;
+        }
         const host = test.url ? getHostname(test.url) : null;
         toast({
           title: host
@@ -211,6 +238,7 @@ function useBackgroundCredentialTest() {
       return;
     }
 
+    closeGmailReconnectToast();
     if (current?.timeoutId) {
       clearTimeout(current.timeoutId);
     }
@@ -218,6 +246,7 @@ function useBackgroundCredentialTest() {
       credentialId: storedTest.credentialId,
       workflowRunId: storedTest.workflowRunId,
       url: storedTest.url,
+      userContext: storedTest.userContext,
       startTime: storedTest.startTime,
       // Poll immediately, not after a full interval: the test may have already
       // finished, and the credentials list shouldn't sit stale any longer.
@@ -248,6 +277,7 @@ function useBackgroundCredentialTest() {
           credentialId,
           workflowRunId: data.workflow_run_id,
           url,
+          userContext,
           startTime,
           timeoutId: setTimeout(poll, POLL_INTERVAL_MS),
           errorCount: 0,
@@ -256,6 +286,7 @@ function useBackgroundCredentialTest() {
           credentialId,
           workflowRunId: data.workflow_run_id,
           url,
+          userContext,
           startTime,
         });
       } catch {
@@ -269,6 +300,8 @@ function useBackgroundCredentialTest() {
     },
     [credentialGetter, cleanup, poll, setActiveTest],
   );
+
+  startRef.current = startBackgroundTest;
 
   return { startBackgroundTest };
 }

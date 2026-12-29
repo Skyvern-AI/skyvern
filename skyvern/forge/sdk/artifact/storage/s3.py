@@ -11,6 +11,7 @@ from contextlib import aclosing
 from datetime import datetime, timezone
 from email.utils import parsedate_to_datetime
 from functools import partial
+from pathlib import Path
 from typing import BinaryIO, cast
 
 import structlog
@@ -58,6 +59,7 @@ from skyvern.forge.sdk.artifact.storage.base import (
     BaseStorage,
     BrowserProfileSnapshot,
     BrowserSessionArtifactLookup,
+    DownloadParts,
     StoredObjectChangedError,
     StoredObjectVersion,
     StreamingArtifactStorage,
@@ -511,6 +513,12 @@ class S3Storage(BaseStorage, StreamingArtifactStorage):
             cause = exc.__cause__
             self.async_client.log_download_failure(cause if isinstance(cause, Exception) else exc, artifact.uri)
             return None
+
+    async def retrieve_artifact_to_path(self, artifact: Artifact, path: Path) -> bool:
+        if not is_browser_cell_download_artifact(artifact.artifact_id, artifact.uri):
+            return await super().retrieve_artifact_to_path(artifact, path)
+        self.assert_managed_file_access(artifact.uri, artifact.organization_id)
+        return await self.async_client.download_file_to_path(artifact.uri, path)
 
     async def check_archived_uris(self, uris: list[str]) -> dict[str, bool]:
         if not uris:
@@ -1687,7 +1695,7 @@ class S3Storage(BaseStorage, StreamingArtifactStorage):
         browser_session_id: str,
         download_id: uuid.UUID,
         filename: str,
-        data: bytes,
+        data: bytes | DownloadParts,
         run_id: str | None,
         observed_at: datetime,
         register: Callable[..., Awaitable[None]] | None = None,
@@ -1701,10 +1709,15 @@ class S3Storage(BaseStorage, StreamingArtifactStorage):
             f"{download_id}/{filename}",
         )
         self.assert_managed_file_access(uri, organization_id)
-        checksum = hashlib.sha256(data).hexdigest()
         artifact_id = browser_cell_download_artifact_id(uri)
-        storage_class = await self._get_storage_class_for_org(organization_id, self.bucket, object_size_bytes=len(data))
-        await self.async_client.put_file_if_absent(uri, data, checksum, storage_class)
+        size = data.size if isinstance(data, DownloadParts) else len(data)
+        storage_class = await self._get_storage_class_for_org(organization_id, self.bucket, object_size_bytes=size)
+        if isinstance(data, DownloadParts):
+            checksum = data.checksum
+            await self.async_client.put_parts_if_absent(uri, data.parts, size, checksum, storage_class)
+        else:
+            checksum = hashlib.sha256(data).hexdigest()
+            await self.async_client.put_file_if_absent(uri, data, checksum, storage_class)
         register = register or app.DATABASE.artifacts.register_observed_session_download
         await register(
             artifact_id=artifact_id,
@@ -1712,7 +1725,7 @@ class S3Storage(BaseStorage, StreamingArtifactStorage):
             browser_session_id=browser_session_id,
             uri=uri,
             checksum=checksum,
-            file_size=len(data),
+            file_size=size,
             run_id=run_id,
             observed_at=observed_at,
         )

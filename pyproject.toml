@@ -241,6 +241,7 @@ dev = [
     "import-linter>=2.5,<3",
     # A service that installs only the default groups imports these.
     "jinja2>=3.1.6,<4",
+    "psutil>=7.0.0",
     "websocket-client>=1.9.0,<2",
 ]
 # Non-default group: rustwright never enters the default/server/local/cloud/dev

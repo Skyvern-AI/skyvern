@@ -484,7 +484,10 @@ export function textValues(value: unknown, out: string[] = []): string[] {
   if (typeof value === "string") out.push(value);
   else if (Array.isArray(value)) value.forEach((v) => textValues(v, out));
   else if (value && typeof value === "object")
-    Object.values(value).forEach((v) => textValues(v, out));
+    Object.entries(value).forEach(([key, v]) => {
+      // These repeat what the step shows.
+      if (key !== "rewrittenSettings") textValues(v, out);
+    });
   return out;
 }
 
@@ -968,6 +971,12 @@ const blank = (value: unknown) =>
 /** True when the step has settings (a URL, a body, code…) that plain text would drop. */
 export function hasSettingsBeyondText(node: AppNode): boolean {
   if (!isWorkflowBlockNode(node)) return false;
+  if (
+    Object.entries(node.data.loadedSettings?.unshown ?? {}).some(
+      ([key, value]) => key !== "title" && value !== "",
+    )
+  )
+    return true;
   const textKeys = new Set([
     ...getDocProseFields(node).map((f) => f.key),
     "label",
@@ -977,6 +986,7 @@ export function hasSettingsBeyondText(node: AppNode): boolean {
     // Screenshots move with the text into the note; prompt images are read by the agent and stay a setting.
     "docImages",
     "review",
+    "loadedSettings",
   ]);
   const defaults = createNode({ id: node.id }, node.type, node.data.label)
     .data as Record<string, unknown>;

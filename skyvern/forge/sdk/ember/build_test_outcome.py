@@ -6,13 +6,24 @@ import json
 import re
 import textwrap
 from collections.abc import Iterable, Mapping, Sequence
+from dataclasses import asdict
 from itertools import islice
 from typing import Any, Literal, Protocol, TypedDict, TypeVar, get_args
 from urllib.parse import urlsplit
 
 import structlog
 import yaml
-from pydantic import BaseModel, ConfigDict, Field, JsonValue, ValidationError, field_validator, model_validator
+from pydantic import (
+    BaseModel,
+    ConfigDict,
+    Field,
+    JsonValue,
+    TypeAdapter,
+    ValidationError,
+    field_serializer,
+    field_validator,
+    model_validator,
+)
 
 from skyvern.exceptions import (
     CODE_BLOCK_BROWSER_ACCESS_REFUSED_ERROR_CODE,
@@ -48,6 +59,7 @@ from skyvern.forge.sdk.ember.workflow_credential_utils import (
     saved_credential_ids,
     workflow_blocks,
 )
+from skyvern.forge.sdk.workflow.models.code_block_recorder import NavigationObservation
 from skyvern.forge.sdk.workflow.response_value_caps import without_non_completed_envelopes
 from skyvern.schemas.workflows import BlockStatus, BlockType
 from skyvern.utils.secret_scrub import scrub_all_registered_from_text
@@ -362,6 +374,16 @@ class BuildTestFailedOperation(BaseModel):
         return redacted_terminal_text(value)
 
 
+_NAVIGATION_OBSERVATION_ADAPTER = TypeAdapter(NavigationObservation)
+
+
+def recorded_navigation_observation(value: object) -> NavigationObservation | None:
+    try:
+        return _NAVIGATION_OBSERVATION_ADAPTER.validate_python(value)
+    except ValidationError:
+        return None
+
+
 class BuildTestPacketFailure(BaseModel):
     model_config = ConfigDict(extra="forbid", frozen=True)
 
@@ -377,6 +399,7 @@ class BuildTestPacketFailure(BaseModel):
     receiver_url: str | None = None
     page_title: str | None = None
     covering_element: str | None = None
+    navigation_observation: NavigationObservation | None = None
     error_codes: list[str] = Field(default_factory=list)
     failing_line: int | None = None
     failed_operation: BuildTestFailedOperation | None = None
@@ -384,6 +407,17 @@ class BuildTestPacketFailure(BaseModel):
     action_trace: list[str] = Field(default_factory=list)
     page_state: BuildTestPacketPageState | None = None
     locator_observations: list[BuildTestPacketLocatorObservation] = Field(default_factory=list)
+
+    @field_validator("navigation_observation", mode="before")
+    @classmethod
+    def drop_unreadable_navigation(cls, value: object) -> NavigationObservation | None:
+        # Secret scrubbing rewrites dict keys, and a rejected record would take the whole packet with it.
+        return recorded_navigation_observation(value)
+
+    @field_serializer("navigation_observation")
+    def keep_unreported_navigation_values(self, value: NavigationObservation | None) -> dict[str, JsonValue] | None:
+        # A null here means the browser did not report the value; exclude_none would drop it from a nested model.
+        return asdict(value) if value is not None else None
 
 
 class BuildTestPacketAiFallbackBlock(BaseModel):
@@ -496,7 +530,8 @@ SOLVER_RESULTS: frozenset[str] = frozenset(get_args(SolverResult))
 
 
 class SolverReceipt(BaseModel):
-    """The shared solver's own typed receipt for one ``solve_captcha`` call; ``vendor`` is never page text."""
+    """The shared solver's own typed receipt for one ``solve_captcha`` call; ``vendor`` is never page text, and
+    ``landed_on`` is an address that the solver has cleaned."""
 
     model_config = ConfigDict(extra="ignore", frozen=True)
 
@@ -506,6 +541,10 @@ class SolverReceipt(BaseModel):
     page_state: ChallengePageState = "not_rechecked"
     attempts: str | None = None
     unread: str | None = None
+    landed_on: str | None = None
+    http_status: str | None = None
+    landed_after_click: str | None = None
+    landed_same_page: str | None = None
 
 
 def solver_receipt(value: object) -> SolverReceipt | None:
@@ -578,7 +617,7 @@ def challenge_notices(challenge: ChallengeEffects | None, levers: list[Lever]) -
         if challenge.solver_result == "failed":
             outcome = "raised (see `solver_failure`)"
         elif challenge.solver_result == "not_solved":
-            outcome = "returned `false`, the solver's own report that it did nothing"
+            outcome = "returned `false`, the solver's own report that it has no confirmed solve"
         else:
             outcome = "returned without error, which for either form only means it ran"
         frames = ""
@@ -607,8 +646,8 @@ def challenge_notices(challenge: ChallengeEffects | None, levers: list[Lever]) -
         elif challenge.solver_result == "not_solved":
             outcome = (
                 "this run called `solve_captcha` and the call returned `false`, the solver's own report that "
-                "it cleared nothing; separately, a challenge was recorded for this run, and the call may have run "
-                "before that challenge appeared"
+                "it has no confirmed solve; separately, a challenge was recorded for this run, and the call may have "
+                "run before that challenge appeared"
             )
         elif challenge.solver_result == "failed":
             outcome = "this run called `solve_captcha` and the solver did not clear it"
@@ -632,6 +671,19 @@ def challenge_notices(challenge: ChallengeEffects | None, levers: list[Lever]) -
         # Unread first: a shortened older tool result keeps a notice's first 400 characters.
         if receipt.unread:
             notice += f" Looks that did not finish: `{receipt.unread}`."
+        if receipt.landed_on:
+            clicked = receipt.landed_after_click == "true"
+            when = "after the solver clicked a checkbox" if clicked else "before any click on it"
+            if receipt.landed_same_page == "true":
+                seen = f"The challenge's script left the page, which stayed the same, {when}"
+            elif receipt.landed_same_page == "false":
+                seen = f"The challenge was gone {when}"
+            else:
+                seen = f"The solver clicked {'a checkbox' if clicked else 'nothing'}"
+            notice += (
+                f" {seen}; the page then had HTTP status "
+                f"`{receipt.http_status or 'unknown'}` and the address `{receipt.landed_on}`."
+            )
         if receipt.attempts:
             notice += f" Arms it started, as `arm:result` (a bare arm was cut off): `{receipt.attempts}`."
         notices.append(notice)

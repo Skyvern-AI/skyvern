@@ -1668,6 +1668,23 @@ class TasksRepository(BaseRepository):
                 return convert_to_task(task, debug_enabled=self.debug_enabled)
             return None
 
+    @db_operation("workflow_run_has_synthetic_sdk_action_task")
+    async def workflow_run_has_synthetic_sdk_action_task(self, workflow_run_id: str, organization_id: str) -> bool:
+        async with self.Session() as session:
+            return bool(
+                await session.scalar(
+                    select(
+                        select(TaskModel.task_id)
+                        .where(
+                            TaskModel.workflow_run_id == workflow_run_id,
+                            TaskModel.organization_id == organization_id,
+                            TaskModel.task_type == TaskType.synthetic_sdk_action.value,
+                        )
+                        .exists()
+                    )
+                )
+            )
+
     @db_operation("get_tasks_by_workflow_run_id")
     async def get_tasks_by_workflow_run_id(self, workflow_run_id: str, attempt_number: int | None = None) -> list[Task]:
         async with self.Session() as session:

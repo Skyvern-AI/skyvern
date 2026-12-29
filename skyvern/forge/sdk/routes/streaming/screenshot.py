@@ -627,6 +627,9 @@ async def _run_local_screencast(
         if live_stream is not None:
             live_stream.end_first(outcome)
 
+    async def report_unreachable() -> None:
+        await _send_to_viewer(websocket, {id_key: entity_id, "status": "unreachable"})
+
     try:
         early_exit_status = await wait_for_running()
         if early_exit_status is not None:
@@ -640,6 +643,7 @@ async def _run_local_screencast(
             entity_type,
             workflow_run_id=workflow_run_id,
             organization_id=organization_id,
+            on_unreachable=report_unreachable,
         )
         if browser_state is None:
             LOG.warning("Timed out waiting for browser state", **{id_key: entity_id})

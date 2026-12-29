@@ -1,8 +1,8 @@
 """Deterministic AST denylist over agent-written code blocks, enforced at authoring and at runtime pre-dispatch.
-Denies `page.request`, `page.context` and the dynamic attribute/namespace builtins that reach them, because
-agent-written code may be prompt-injected and those members act outside the page (HTTP sent from the worker process,
-a whole-session export that includes httpOnly cookies, browser state changed for later steps); a guardrail on one
-code path, not a sandbox, and no limit on what a person's own block may read, which `code_block_sensitive_code`
+Denies `page.request`, `page.context`, `route.fetch` and the dynamic attribute/namespace builtins that reach them,
+because agent-written code may be prompt-injected and those members act outside the page (HTTP sent from the worker
+process, a whole-session export that includes httpOnly cookies, browser state changed for later steps); a guardrail on
+one code path, not a sandbox, and no limit on what a person's own block may read, which `code_block_sensitive_code`
 warns its author about."""
 
 from __future__ import annotations
@@ -16,12 +16,14 @@ from dataclasses import dataclass
 _AUTHOR_ATTR_REASONS = {
     "request": "AUTHOR_PAGE_REQUEST",
     "context": "AUTHOR_PAGE_CONTEXT",
+    "fetch": "AUTHOR_PAGE_ROUTE_FETCH",
 }
 _RUNTIME_ATTR_REASONS = {
     "request": "RUNTIME_PAGE_REQUEST",
     "context": "RUNTIME_PAGE_CONTEXT",
+    "fetch": "RUNTIME_PAGE_ROUTE_FETCH",
 }
-DENIED_PAGE_MEMBERS = tuple(_AUTHOR_ATTR_REASONS)
+DENIED_PAGE_MEMBERS = ("page.request", "page.context", "route.fetch")
 _DYNAMIC_ATTRIBUTE_BUILTINS = frozenset({"getattr", "setattr", "delattr", "vars", "globals", "locals"})
 _AUTHOR_DYNAMIC_ATTRIBUTE_REASON = "AUTHOR_DYNAMIC_ATTRIBUTE"
 _RUNTIME_DYNAMIC_ATTRIBUTE_REASON = "RUNTIME_DYNAMIC_ATTRIBUTE"
@@ -273,6 +275,8 @@ def _surface_for_reason(reason_code: str) -> str:
         return "page.request"
     if reason_code.endswith("PAGE_CONTEXT"):
         return "page.context"
+    if reason_code.endswith("ROUTE_FETCH"):
+        return "route.fetch"
     if reason_code.endswith("DYNAMIC_ATTRIBUTE"):
         return f"dynamic attribute access ({'/'.join(sorted(_DYNAMIC_ATTRIBUTE_BUILTINS))})"
     if reason_code == _PARAMETER_CODE_REASON:
@@ -282,7 +286,7 @@ def _surface_for_reason(reason_code: str) -> str:
 
 def denial_reason(reason_code: str) -> str | None:
     """Why the denylist refuses the member behind `reason_code`; None for a refusal that names no member."""
-    if reason_code.endswith("PAGE_REQUEST"):
+    if reason_code.endswith(("PAGE_REQUEST", "ROUTE_FETCH")):
         return _PAGE_REQUEST_DENIAL
     if reason_code.endswith("PAGE_CONTEXT"):
         return _PAGE_CONTEXT_DENIAL

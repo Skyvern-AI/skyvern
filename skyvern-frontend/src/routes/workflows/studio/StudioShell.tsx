@@ -36,6 +36,8 @@ import { usePageSlots } from "@/store/PageSlots";
 import { useTriggerFocusStore } from "@/store/TriggerFocusStore";
 import { cn } from "@/util/utils";
 
+import { workflowBlockTitle } from "../editor/nodes/types";
+import { WorkflowBlockIcon } from "../editor/nodes/WorkflowBlockIcon";
 import { deriveDropIndicator } from "../editor/sortable/dropIndicator";
 import { useGlobalWorkflowStatus } from "../hooks/useIsGlobalWorkflow";
 import { WorkflowRunVerificationCodeForm } from "../workflowRun/WorkflowRunVerificationCodeForm";
@@ -70,6 +72,7 @@ import {
 } from "./paneLayout";
 import { paneAccessibleName, paneLabel, paneMeta } from "./paneMeta";
 import { usePublishBrowserPaneShowsComputer } from "./useBrowserPaneShowsComputer";
+import { useBrowserPaneView } from "./useBrowserPaneView";
 import {
   panesCollapsedForDoc,
   panesListEqual,
@@ -135,6 +138,7 @@ export function StudioPane({
   onToggleExpanded,
   transitionFromBounds = null,
   onTransitionEnd,
+  title,
   headerExtras,
   headerActions,
   iconBadge,
@@ -158,6 +162,8 @@ export function StudioPane({
   onToggleExpanded: () => void;
   transitionFromBounds?: PaneBounds | null;
   onTransitionEnd?: () => void;
+  // What the pane shows now, in place of its own icon and name.
+  title?: { icon: ReactNode; label: string } | null;
   // Rendered after the pane label (badges, view pills).
   headerExtras?: ReactNode;
   // Rendered right-aligned, before the close button.
@@ -337,7 +343,9 @@ export function StudioPane({
           className="relative shrink-0"
           title={`Drag to reorder the ${accessibleLabel} pane (or Ctrl/Cmd+Shift+←/→)`}
         >
-          <Icon className="size-3.5 text-muted-foreground" aria-hidden />
+          {title?.icon ?? (
+            <Icon className="size-3.5 text-muted-foreground" aria-hidden />
+          )}
           {iconBadge}
         </span>
         <span
@@ -349,7 +357,7 @@ export function StudioPane({
           )}
           title={`Drag to reorder the ${accessibleLabel} pane (or Ctrl/Cmd+Shift+←/→)`}
         >
-          {label}
+          {title?.label ?? label}
         </span>
         <StudioPaneCompactContext.Provider value={compact}>
           {headerExtras}
@@ -447,6 +455,31 @@ export function StudioPane({
         </div>
       ) : null}
     </section>
+  );
+}
+
+/** The Browser pane, named after the selected block while it shows what that block read or made. */
+function BrowserStudioPane(
+  props: Omit<Parameters<typeof StudioPane>[0], "title">,
+) {
+  const block = useBrowserPaneView().blockResult?.block;
+  return (
+    <StudioPane
+      {...props}
+      title={
+        block
+          ? {
+              icon: (
+                <WorkflowBlockIcon
+                  workflowBlockType={block.block_type}
+                  className="size-3.5 text-muted-foreground"
+                />
+              ),
+              label: block.label ?? workflowBlockTitle[block.block_type],
+            }
+          : null
+      }
+    />
   );
 }
 
@@ -1260,7 +1293,7 @@ function StudioStage(props: StudioWorkspaceProps) {
               </StudioPane>
               {/* Kept mounted (CSS-hidden) so its stream slot stays registered;
                 the persistent stream node is re-parented in, not remounted. */}
-              <StudioPane
+              <BrowserStudioPane
                 {...paneProps("browser")}
                 headerExtras={<BrowserPaneViewPills />}
                 headerActions={<BrowserPaneActions />}
@@ -1282,7 +1315,7 @@ function StudioStage(props: StudioWorkspaceProps) {
                     />
                   ) : null}
                 </PaneErrorBoundary>
-              </StudioPane>
+              </BrowserStudioPane>
               <StudioPane
                 {...paneProps("overview")}
                 expandButton="whileExpanded"

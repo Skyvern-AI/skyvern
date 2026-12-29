@@ -1,7 +1,6 @@
 import asyncio
 import hashlib
 import html
-import io
 import json
 import mimetypes
 import os
@@ -26,7 +25,12 @@ from multidict import CIMultiDict, CIMultiDictProxy
 from yarl import URL
 
 from skyvern.config import settings
-from skyvern.constants import BROWSER_DOWNLOAD_TIMEOUT, BROWSER_DOWNLOADING_SUFFIX, REPO_ROOT_DIR
+from skyvern.constants import (
+    BROWSER_DOWNLOAD_TIMEOUT,
+    BROWSER_DOWNLOADING_SUFFIX,
+    MAX_IN_MEMORY_FILE_MB,
+    REPO_ROOT_DIR,
+)
 from skyvern.exceptions import (
     BlockedHost,
     DownloadFileMaxSizeExceeded,
@@ -59,6 +63,7 @@ from skyvern.forge.sdk.core.http_request_authorization import (
 from skyvern.forge.sdk.db.id import is_uploaded_file_id
 from skyvern.forge.sdk.services.artifact_reference_access import check_managed_file_reference
 from skyvern.services import uploaded_file_service
+from skyvern.utils.stoppable_file import StoppableFile
 from skyvern.utils.url_validators import (
     MAX_SAFE_REDIRECTS,
     SAFE_REDIRECT_STATUS_CODES,
@@ -68,11 +73,10 @@ from skyvern.utils.url_validators import (
 
 if TYPE_CHECKING:
     from skyvern.forge.sdk.core.skyvern_context import SkyvernContext
+    from skyvern.webeye.session_downloads import SessionDownloadWatch
 
 LOG = structlog.get_logger()
 
-_ORIGINAL_FILENAME_MARKER = "__skyvern_original_filename__"
-_ORIGINAL_FILENAME_TEMPLATE_RE = re.compile(r"\{\{\s*original_filename\s*\}\}")
 _LOCAL_DOWNLOAD_ROOTS: set[str] = {os.path.realpath(os.path.join(settings.ARTIFACT_STORAGE_PATH, "downloads"))}
 _GUARDED_FILE_REQUEST_TIMEOUT_SECONDS = 300.0
 
@@ -1002,7 +1006,9 @@ async def resolve_local_or_download_file(
     """Resolve a file input to a local path.
 
     Run-local paths are validated against the run's download directory; anything else is downloaded.
+    Callers load the file into memory, so without ``max_size_mb`` it may have at most MAX_IN_MEMORY_FILE_MB.
     """
+    limit_mb = MAX_IN_MEMORY_FILE_MB if max_size_mb is None else max_size_mb
     parsed_url = urlparse(file_url)
     local_path: str | None = file_url if file_url.startswith("/") else None
     if parsed_url.scheme == "file":
@@ -1037,13 +1043,18 @@ async def resolve_local_or_download_file(
         resolved = validate_local_file_path(local_path, run_id)
         if not os.path.isfile(resolved):
             raise FileNotFoundError(f"Local file not found: {local_path}")
-        if max_size_mb is not None and os.path.getsize(resolved) > max_size_mb * 1024 * 1024:
-            raise DownloadFileMaxSizeExceeded(max_size_mb)
+        if os.path.getsize(resolved) > limit_mb * 1024 * 1024:
+            raise DownloadFileMaxSizeExceeded(limit_mb)
         return resolved
     parsed = parse_artifact_content_url(file_url, settings.SKYVERN_BASE_URL)
     if parsed is not None:
         file_url = await app.ARTIFACT_MANAGER.remint_content_url_if_unverified(parsed, organization_id) or file_url
-    return await download_file(file_url, max_size_mb=max_size_mb, organization_id=organization_id)
+    return await download_file(
+        file_url,
+        max_size_mb=limit_mb,
+        organization_id=organization_id,
+        limit_managed_file_size=max_size_mb is None,
+    )
 
 
 def zip_files(files_path: str, zip_file_path: str) -> str:
@@ -1411,12 +1422,13 @@ def list_files_in_directory(
 
 PENDING_EXTENSION_RENAME_WAIT_SECONDS = 3.0
 PENDING_EXTENSION_RENAME_POLL_SECONDS = 0.1
+_BROWSER_DOWNLOAD_ID_RE = re.compile(r"[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}")
 
 
-def _may_be_renamed(path: str) -> bool:
+def may_be_renamed(path: str) -> bool:
     """True while the download listener may still give this file its final name: it renames a finished ``<guid>`` file
     in place moments after the browser is done with it."""
-    if Path(path).suffix:
+    if not _BROWSER_DOWNLOAD_ID_RE.fullmatch(Path(path).name):
         return False
     try:
         file_stat = os.stat(path)
@@ -1425,11 +1437,11 @@ def _may_be_renamed(path: str) -> bool:
     return time.time() - max(file_stat.st_mtime, file_stat.st_ctime) < PENDING_EXTENSION_RENAME_WAIT_SECONDS
 
 
-async def wait_for_pending_renames(download_dir: Path) -> None:
+async def wait_for_pending_renames(download_dir: Path, may_rename: Callable[[str], bool] = may_be_renamed) -> None:
     """Give each finished file at the top of ``download_dir``, also one that arrives during the wait, a short time to
     get its final name. A file that never gets another name keeps the one it has."""
     deadline = time.monotonic() + 2 * PENDING_EXTENSION_RENAME_WAIT_SECONDS
-    while any(map(_may_be_renamed, list_files_in_directory(download_dir))) and time.monotonic() < deadline:
+    while any(map(may_rename, list_files_in_directory(download_dir))) and time.monotonic() < deadline:
         await asyncio.sleep(PENDING_EXTENSION_RENAME_POLL_SECONDS)
 
 
@@ -1471,11 +1483,22 @@ def list_downloading_files_in_directory(
     return downloading_files
 
 
-async def wait_for_download_finished(downloading_files: list[str], timeout: float = BROWSER_DOWNLOAD_TIMEOUT) -> None:
+async def wait_for_download_finished(
+    downloading_files: list[str],
+    timeout: float = BROWSER_DOWNLOAD_TIMEOUT,
+    *,
+    session_downloads: "SessionDownloadWatch | None" = None,
+) -> None:
+    session_ids: set[str] = set()
     cur_downloading_files = downloading_files
     try:
         async with asyncio.timeout(timeout):
-            while len(cur_downloading_files) > 0:
+            while cur_downloading_files or session_downloads is not None:
+                if session_downloads is not None:
+                    session_ids = {download.download_id for download in await session_downloads.awaited()}
+                    if not session_ids:
+                        session_downloads = None
+                        continue
                 new_downloading_files: list[str] = []
                 for path in cur_downloading_files:
                     # Check for cloud storage URIs (S3, GCS, or Azure)
@@ -1498,6 +1521,8 @@ async def wait_for_download_finished(downloading_files: list[str], timeout: floa
                 cur_downloading_files = new_downloading_files
                 await asyncio.sleep(1)
     except asyncio.TimeoutError:
+        if session_downloads is not None:
+            session_downloads.waited_out |= session_ids
         raise DownloadFileMaxWaitingTime(downloading_files=cur_downloading_files)
 
 
@@ -1553,22 +1578,6 @@ def guess_extension_from_file(file_path: str | Path | bytes) -> str:
     return f".{kind.extension}" if kind else ""
 
 
-def recover_download_extension(file_path: str | Path, download_suffix: str | None = None) -> str:
-    """Extension to append to a downloaded file that has none, sniffed from its content.
-
-    Returns "" when ``download_suffix`` already carries its own extension, so the final
-    ``download_suffix + extension`` name is not doubled (e.g. invoice.pdf + .pdf).
-    """
-    if download_suffix:
-        suffix_for_extension = _ORIGINAL_FILENAME_TEMPLATE_RE.sub(_ORIGINAL_FILENAME_MARKER, download_suffix)
-        if _ORIGINAL_FILENAME_MARKER in suffix_for_extension:
-            # Dots before the site-name placeholder are part of the prefix, not an explicit extension.
-            suffix_for_extension = suffix_for_extension.rsplit(_ORIGINAL_FILENAME_MARKER, 1)[1]
-        if Path(suffix_for_extension).suffix:
-            return ""
-    return guess_extension_from_file(file_path)
-
-
 def rename_file(file_path: str, new_file_name: str) -> str:
     try:
         new_file_name = sanitize_filename(new_file_name)
@@ -1591,17 +1600,6 @@ def known_sha256_for_file(file_path: str) -> str | None:
         return _sha256_by_file_version.get(version)
 
 
-class _StoppableFile(io.FileIO):
-    def __init__(self, file_path: str, stop: threading.Event | None) -> None:
-        super().__init__(file_path)
-        self._stop = stop
-
-    def readinto(self, buffer: Any, /) -> int:
-        if self._stop is not None and self._stop.is_set():
-            raise InterruptedError("The caller stopped waiting for this checksum")
-        return super().readinto(buffer) or 0
-
-
 async def calculate_sha256_in_thread(file_path: str) -> str:
     """Off the event loop. Cancelling the caller also stops the read, which a thread would otherwise finish."""
     stop = threading.Event()
@@ -1616,7 +1614,7 @@ def calculate_sha256_for_file(file_path: str, stop: threading.Event | None = Non
     """The file's SHA-256. An unchanged file is read once per process."""
     if known := known_sha256_for_file(file_path):
         return known
-    with _StoppableFile(file_path, stop) as f:
+    with StoppableFile(file_path, stop) as f:
         before = os.fstat(f.fileno())
         # A write within one timestamp tick of the previous one leaves the same times, so a file changed that
         # recently cannot be recognized later.

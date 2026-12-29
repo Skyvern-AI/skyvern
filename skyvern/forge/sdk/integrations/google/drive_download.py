@@ -9,18 +9,16 @@ from typing import TYPE_CHECKING, Any
 
 from skyvern.config import settings
 from skyvern.exceptions import DownloadFileMaxSizeExceeded
-from skyvern.forge import app
 from skyvern.forge.sdk.api.files import get_path_for_workflow_download_directory, resolve_run_download_id
 from skyvern.forge.sdk.core import skyvern_context
 from skyvern.forge.sdk.integrations.connected_accounts import resolve_account_token
+from skyvern.forge.sdk.integrations.run_downloads import MAX_ITEMS, MAX_TOTAL_BYTES, save_run_downloads
 from skyvern.forge.sdk.services import google_drive_service, google_oauth_service
 
 if TYPE_CHECKING:
     from skyvern.forge.sdk.integrations.action_runners import ActionRunContext
 
-MAX_ITEMS = 1000
 MAX_DEPTH = 20
-MAX_TOTAL_BYTES = 1024 * 1024 * 1024
 
 
 async def download_selected_items(
@@ -155,13 +153,10 @@ async def run_drive_download(
     inputs: Mapping[str, Any],
     context: ActionRunContext,
 ) -> dict[str, Any]:
-    # The action runner imports this module, and the block module imports the integration action block.
+    # The action runner imports this module.
     from skyvern.forge.sdk.integrations.action_runners import ActionRunFailed
-    from skyvern.forge.sdk.workflow.models.block import name_run_files, register_workflow_downloads
 
-    workflow_run_id = context.workflow_run_id
-    workflow_run_block_id = context.workflow_run_block_id
-    run_download_id = resolve_run_download_id(skyvern_context.current(), fallback_run_id=workflow_run_id)
+    run_download_id = resolve_run_download_id(skyvern_context.current(), fallback_run_id=context.workflow_run_id)
     directory = get_path_for_workflow_download_directory(run_download_id)
     try:
         result = await download_selected_items(
@@ -173,49 +168,12 @@ async def run_drive_download(
         )
     except ValueError as exc:
         raise ActionRunFailed(str(exc)) from None
-    files = result["files"]
-    try:
-        held = (
-            await app.STORAGE.get_current_attempt_downloaded_files(
-                organization_id=organization_id, run_id=run_download_id
-            )
-            if files
-            else []
-        )
-    except Exception as exc:
-        raise ActionRunFailed(
-            "Could not check existing workflow files before saving downloads.",
-            {
-                "files": [],
-                "downloaded_file_urls": [],
-                "errors": [
-                    *result["errors"],
-                    *({"item": item["id"], "error": "registration_failed"} for item in files),
-                ],
-            },
-        ) from exc
-    names, paths = name_run_files([item["path"] for item in files], held)
-    registered = (
-        await register_workflow_downloads(
-            organization_id=organization_id,
-            run_download_id=run_download_id,
-            workflow_run_id=workflow_run_id,
-            workflow_run_block_id=workflow_run_block_id,
-            files=paths,
-        )
-        if paths
-        else held
+    return await save_run_downloads(
+        organization_id=organization_id,
+        run_download_id=run_download_id,
+        workflow_run_id=context.workflow_run_id,
+        workflow_run_block_id=context.workflow_run_block_id,
+        files=result["files"],
+        errors=result["errors"],
+        failure="Some Google Drive items could not be downloaded.",
     )
-    by_name = {item.filename: item for item in [*held, *registered]}
-    output: dict[str, Any] = {"files": [], "errors": result["errors"], "downloaded_file_urls": []}
-    for item in files:
-        name, checksum = names[item["path"]]
-        file = by_name.get(name)
-        if file is None or (file.checksum and file.checksum != checksum):
-            output["errors"].append({"item": item["id"], "error": "registration_failed"})
-            continue
-        output["files"].append({"id": item["id"], "filename": file.filename, "url": file.url})
-        output["downloaded_file_urls"].append(file.url)
-    if output["errors"]:
-        raise ActionRunFailed("Some Google Drive items could not be downloaded.", output)
-    return output

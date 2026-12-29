@@ -22,6 +22,7 @@ from skyvern.config import settings
 from skyvern.exceptions import (
     BlockedHost,
     FailedToGetTOTPVerificationCode,
+    GmailNeedsReconnect,
     InvalidUrl,
     NoTOTPVerificationCodeFound,
     SkyvernHTTPException,
@@ -43,7 +44,12 @@ from skyvern.forge.sdk.services.credentials import (
     parse_totp_config,
     wait_for_fresh_totp_window,
 )
-from skyvern.services.otp_email import EmailOTPVerificationContext, GmailOTPSource, OutlookOTPSource
+from skyvern.services.otp_email import (
+    EmailOTPVerificationContext,
+    GmailOTPSource,
+    OutlookOTPSource,
+    gmail_address_matches,
+)
 from skyvern.services.otp_site_check import OTPCaller, record_code_site
 from skyvern.utils.contained_effects import contained_effect
 from skyvern.utils.phone_validation import normalize_identifier
@@ -90,6 +96,8 @@ class RawOTPVerificationContext:
     other_credential_row_ids: set[str] = field(default_factory=set)
     # A strict request reads only codes bound to this run's request, so "nothing stored" would overstate.
     strict_request: bool = False
+    # Saved versions that stored codes name: does this run, or a run above it, execute their agent? That never changes.
+    named_versions: dict[str, bool] = field(default_factory=dict)
     # The stored row whose value the last read returned. It holds the message, so it stays out of the repr.
     delivered_row: TOTPCode | RawTOTPCode | None = field(default=None, repr=False)
 
@@ -1370,6 +1378,30 @@ async def read_code_wait_inbox_facts(organization_id: str, workflow_run_id: str)
     return stored if isinstance(stored, str) and stored else None
 
 
+def _other_inbox_connected(context: EmailOTPVerificationContext) -> bool:
+    """Whether another inbox may deliver the code; one whose state is unknown counts."""
+    return any(
+        source.credential_ids != []
+        or source.credential_list_refresh_failed
+        or source.permission_missing
+        or source.rerun_required
+        for source in context.per_source.values()
+    )
+
+
+async def _gmail_needs_reconnect(
+    organization_id: str, totp_identifier: str, context: EmailOTPVerificationContext
+) -> bool:
+    """Whether this address is a Gmail that we can't read any more and its codes never came another way."""
+    gmail = context.per_source.get(GmailOTPSource.name)
+    return (
+        gmail is not None
+        and not gmail.credential_list_refresh_failed
+        and any(gmail_address_matches(totp_identifier, address) for address in gmail.lost_addresses)
+        and not await app.DATABASE.otp.has_other_otp_delivery(organization_id, totp_identifier)
+    )
+
+
 _ASK_PERSON_AFTER = timedelta(seconds=60)
 
 
@@ -1501,6 +1533,12 @@ async def poll_otp_value(
                     workflow_id=workflow_id or workflow_permanent_id,
                     reason=last_error_reason,
                 )
+            if (
+                totp_identifier
+                and not totp_verification_url
+                and await _gmail_needs_reconnect(organization_id, totp_identifier, email_otp_context)
+            ):
+                raise GmailNeedsReconnect(other_inbox_connected=True)
             # An endpoint that answered every poll without ever speaking the documented
             # shape is a customer-side contract break. Without this the timeout reads as
             # "your endpoint had no code", which is indistinguishable from never having
@@ -1664,6 +1702,13 @@ async def poll_otp_value(
                     workflow_run_id=workflow_run_id,
                 )
             return otp_value
+        if (
+            totp_identifier
+            and not totp_verification_url
+            and not _other_inbox_connected(email_otp_context)
+            and await _gmail_needs_reconnect(organization_id, totp_identifier, email_otp_context)
+        ):
+            raise GmailNeedsReconnect(other_inbox_connected=False)
 
 
 # The other-run lookup runs after the poll deadline, so it gets a short budget of its own.
@@ -2007,6 +2052,14 @@ async def _get_otp_value_from_db(
     # A wait outlasts the lookup window, so a kept row still counts later; one that only a failed check kept does not.
     context.other_credential_row_ids |= kept_row_ids
     context.other_credential_row_ids -= {row.totp_code_id for row, _ in candidates}
+    # Each save of an agent makes a new version, so a code and a waiting run of one agent may name different ones.
+    versions = {row.workflow_id for row, _ in candidates if row.workflow_id} - {workflow_id}
+    if workflow_run_id and (unknown_versions := versions - context.named_versions.keys()):
+        own_versions = await app.DATABASE.otp.get_workflow_ids_of_run_agents(
+            organization_id=organization_id, workflow_run_id=workflow_run_id, workflow_ids=unknown_versions
+        )
+        context.named_versions.update({version: version in own_versions for version in unknown_versions})
+    other_agents_versions = {version for version in versions if not context.named_versions.get(version)}
     # A message without a result is read again after all others, one per tick and the newest first, so it delays no
     # first reading. An older message whose code is stored, or is found at its first reading, still wins over it.
     walk = [(row, is_raw, False) for row, is_raw in candidates]
@@ -2021,7 +2074,8 @@ async def _get_otp_value_from_db(
     for row, is_raw, is_reread in walk:
         if (
             (row.workflow_run_id and workflow_run_id and row.workflow_run_id != workflow_run_id)
-            or (row.workflow_id and workflow_id and row.workflow_id != workflow_id)
+            # A task without a run has no agent to compare, so a code that names this task reaches it anyway.
+            or (row.workflow_id in other_agents_versions and (workflow_run_id or not row.task_id))
             or (row.task_id and row.task_id != task_id)
         ):
             context.other_run_row_ids.add(row.totp_code_id)

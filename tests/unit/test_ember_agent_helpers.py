@@ -3020,6 +3020,16 @@ workflow_definition:
         return {"total": await page.inner_text("#final")}
 """
     _PRIOR_WORKFLOW = _SAVED_WORKFLOW.replace('"#final"', '"#old"')
+    _COMMITTED_GOTO: ClassVar[dict[str, Any]] = {
+        "attempt_id": 3,
+        "requested_wait_until": None,
+        "response_status": 200,
+        "commit_ms": 912,
+        "domcontentloaded_ms": None,
+        "load_ms": None,
+        "elapsed_ms": 30004,
+        "superseded": False,
+    }
     _FAILED_RUN: ClassVar[dict[str, Any]] = {
         "ok": False,
         "error": "The total was not available.",
@@ -3073,9 +3083,24 @@ workflow_definition:
         },
     }
 
+    @pytest.mark.parametrize(
+        ("recorded", "delivered"),
+        [
+            pytest.param(record, record, id=case)
+            for case, record in (
+                ("committed_load_not_reported", _COMMITTED_GOTO),
+                ("superseded_after_commit", {**_COMMITTED_GOTO, "superseded": True}),
+                ("no_record", None),
+            )
+        ]
+        + [pytest.param({**_COMMITTED_GOTO, "commit_ms": "[redacted]"}, None, id="malformed")],
+    )
     @pytest.mark.asyncio
     async def test_same_saved_workflow_and_failed_run_share_one_packet_across_three_paths(
-        self, monkeypatch: pytest.MonkeyPatch
+        self,
+        monkeypatch: pytest.MonkeyPatch,
+        recorded: dict[str, Any] | None,
+        delivered: dict[str, Any] | None,
     ) -> None:
         structured_fixture = json.loads(
             (Path(__file__).parent / "data/click_overlay_named_dismiss.structured.json").read_text()
@@ -3111,6 +3136,8 @@ workflow_definition:
             "receiver_url": "https://example.test/detail/7",
         }
         failed_run["data"]["blocks"][0]["output"]["failure_page_state"] = failure_page_state
+        if recorded is not None:
+            failed_run["data"]["blocks"][0]["output"]["navigation_observation"] = recorded
 
         async def fake_update_workflow(payload, ctx, **_kwargs):
             assert safe_load_no_dates(payload["workflow_yaml"]) == safe_load_no_dates(self._SAVED_WORKFLOW)
@@ -3209,6 +3236,9 @@ workflow_definition:
         assert packet["failure"]["block_label"] == "read_total"
         for key, value in failure_page_state.items():
             assert packet["failure"][key] == value
+        assert packet["failure"]["block_status"] == "failed"
+        assert ("navigation_observation" in packet["failure"]) is (delivered is not None)
+        assert packet["failure"].get("navigation_observation") == delivered
         assert packet["failure"]["action_trace"] == ["NULL_ACTION failed response=missing total code_line=3"]
         assert packet["action_observations"] == ["NULL_ACTION failed response=missing total code_line=3"]
         assert packet["failure"]["page_state"]["result_summaries"] == [

@@ -555,6 +555,7 @@ async def test_cleanup_gates_har_and_console_redaction_on_run_gate(
         artifact_redaction_enabled=MagicMock(return_value=redaction_enabled),
         get_secret_values_for_run=MagicMock(return_value={"console-secret"}),
         runtime_secret_values_for_artifacts=MagicMock(return_value=set()),
+        shared_browser_secret_values=MagicMock(return_value=set()),
     )
 
     with patch("skyvern.forge.agent.app") as mock_app:
@@ -604,6 +605,7 @@ async def test_cleanup_floors_runtime_secret_when_opted_out() -> None:
         artifact_redaction_enabled=MagicMock(return_value=False),
         get_secret_values_for_run=MagicMock(side_effect=AssertionError("gated set must not be consulted")),
         runtime_secret_values_for_artifacts=MagicMock(return_value={"424242"}),
+        shared_browser_secret_values=MagicMock(return_value=set()),
     )
 
     with patch("skyvern.forge.agent.app") as mock_app:

@@ -351,7 +351,7 @@ def run_server() -> None:
     port = settings.PORT
     console.print(Panel(f"[bold green]Starting Skyvern API Server on port {port}...", border_style="green"))
     uvicorn.run(
-        "skyvern.forge.api_app:create_api_app",
+        "skyvern.cli.local_server:create_local_api_app",
         host=_default_host(),
         port=port,
         # Omit log_level= so uvicorn.Config.configure_logging() doesn't reset setup_logger()'s uvicorn.error WARNING.

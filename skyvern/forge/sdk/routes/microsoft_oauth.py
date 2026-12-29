@@ -191,6 +191,7 @@ async def microsoft_oauth_callback(
             detail="This OAuth consent request is unknown, expired, or was not started by you. Restart the connection.",
         )
     scope_profile = microsoft_oauth_service.scope_profile_from_scopes(context.scopes_requested)
+    identifying_scope = microsoft_oauth_service.SCOPE_PROFILE_IDENTIFYING_SCOPES[scope_profile]
     if scope_profile == microsoft_oauth_service.MICROSOFT_OAUTH_SCOPE_PROFILE_POWERBI_DATASET_READ:
         current_user_id = _require_powerbi_user(current_org.organization_id, current_user_id)
         available = await app.AGENT_FUNCTION.powerbi_native_connections_available(current_org.organization_id)
@@ -213,7 +214,7 @@ async def microsoft_oauth_callback(
     # Resolve sharing before the exchange so a failed role lookup does not consume the one-time code.
     can_share = (
         not is_reconnect
-        and scope_profile != microsoft_oauth_service.MICROSOFT_OAUTH_SCOPE_PROFILE_POWERBI_DATASET_READ
+        and scope_profile == microsoft_oauth_service.MICROSOFT_OAUTH_SCOPE_PROFILE_OUTLOOK_MAIL
         and await app.AGENT_FUNCTION.can_share_microsoft_credentials(current_org.organization_id)
     )
     try:
@@ -268,25 +269,18 @@ async def microsoft_oauth_callback(
             )
         openid_scopes = {"openid", "profile", "email", "offline_access"}
         required_scopes = [
-            scope for scope in context.scopes_granted or [] if scope.rsplit("/", 1)[-1] not in openid_scopes
+            scope
+            for scope in context.scopes_granted or []
+            if scope.rsplit("/", 1)[-1] not in openid_scopes
+            # A reconnect does not ask for another product's scope, so its absence is no refusal.
+            and microsoft_oauth_service.has_required_scopes(context.scopes_requested, [scope])
         ]
-        required_scopes.append(
-            microsoft_oauth_service.POWERBI_DATASET_READ_SCOPE
-            if scope_profile == microsoft_oauth_service.MICROSOFT_OAUTH_SCOPE_PROFILE_POWERBI_DATASET_READ
-            else "Mail.Read"
-        )
+        required_scopes.append(identifying_scope)
         if not microsoft_oauth_service.has_required_scopes(scopes_granted, required_scopes):
             raise HTTPException(
                 status_code=409,
                 detail="Grant every required Microsoft permission and try again. The previous connection is unchanged.",
             )
-        # Microsoft can return permissions the person granted elsewhere; adding one here has its own checks.
-        scopes_granted = [
-            scope
-            for scope in scopes_granted
-            if scope.rsplit("/", 1)[-1] not in {"Mail.Send", "Mail.ReadWrite"}
-            or microsoft_oauth_service.has_required_scopes(context.scopes_requested, [scope])
-        ]
     if scope_profile == microsoft_oauth_service.MICROSOFT_OAUTH_SCOPE_PROFILE_POWERBI_DATASET_READ:
         if not microsoft_oauth_service.is_powerbi_scope_profile(context.scopes_requested, scopes_granted):
             raise HTTPException(
@@ -294,11 +288,21 @@ async def microsoft_oauth_callback(
                 detail="Microsoft did not grant the restricted Dataset.Read.All profile. Please reconnect.",
             )
         scopes_granted = microsoft_oauth_service.normalize_powerbi_scopes(scopes_granted)
-    elif not microsoft_oauth_service.has_required_scopes(scopes_granted, ["Mail.Read"]):
-        raise HTTPException(
-            status_code=400,
-            detail="Microsoft did not grant Mail.Read. Please re-connect and accept all requested permissions.",
-        )
+    else:
+        # Microsoft returns every permission the person ever gave Skyvern; this account may use only what it asked for.
+        scopes_granted = [
+            scope
+            for scope in scopes_granted
+            if microsoft_oauth_service.has_required_scopes(context.scopes_requested, [scope])
+        ]
+        if not microsoft_oauth_service.has_required_scopes(scopes_granted, [identifying_scope]):
+            raise HTTPException(
+                status_code=400,
+                detail=(
+                    f"Microsoft did not grant {identifying_scope}. "
+                    "Please re-connect and accept all requested permissions."
+                ),
+            )
 
     prior_state = context.state
     try:

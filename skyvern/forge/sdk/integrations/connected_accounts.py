@@ -320,9 +320,14 @@ async def _google_access(organization_id: str, account_id: str, required_scopes:
     return credentials.token if credentials else None
 
 
-async def _microsoft_access(organization_id: str, account_id: str, required_scopes: list[str] | None) -> str | None:
+async def _microsoft_access(
+    organization_id: str, account_id: str, required_scopes: list[str] | None, *, force_refresh: bool = False
+) -> str | None:
     return await app.AGENT_FUNCTION.get_microsoft_credentials(
-        organization_id=organization_id, credential_id=account_id, required_scopes=required_scopes
+        organization_id=organization_id,
+        credential_id=account_id,
+        required_scopes=required_scopes,
+        force_refresh=force_refresh,
     )
 
 
@@ -344,7 +349,15 @@ async def resolve_account_access(
 
 
 async def resolve_account_token(
-    organization_id: str, account_ref: str, required_scopes: list[str] | None = None, *, api: AccountApi
+    organization_id: str,
+    account_ref: str,
+    required_scopes: list[str] | None = None,
+    *,
+    api: AccountApi,
+    long_call: bool = False,
 ) -> str | None:
+    """``long_call`` skips a cached Microsoft token, which the call could outlast. Google's cache has no such skip."""
+    if long_call and api == "microsoft":
+        return await _microsoft_access(organization_id, account_ref, required_scopes, force_refresh=True) or None
     access = await resolve_account_access(organization_id, account_ref, required_scopes, api=api)
     return access or None

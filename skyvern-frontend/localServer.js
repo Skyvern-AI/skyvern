@@ -19,6 +19,8 @@ const UI_SESSION_UPSTREAM_REJECTED = "upstream_rejected";
 const UI_SESSION_UPSTREAM_INVALID = "upstream_invalid_response";
 const UI_SESSION_SIGN_IN_REQUIRED = "sign_in_required";
 const UI_SESSION_SIGN_IN_UNAVAILABLE = "sign_in_unavailable";
+// The API also sends this value as error_code, from skyvern/forge/agent_functions.py.
+const UI_SESSION_SIGN_IN_NOT_SUPPORTED = "sign_in_not_supported";
 const UI_SESSION_OIDC_AUTHORIZATION_HEADER = "x-skyvern-oidc-authorization";
 
 // Reaches the browser, so it names the variable to change but never the upstream address.
@@ -34,6 +36,8 @@ const UI_SESSION_FAILURE_DETAIL = {
   [UI_SESSION_SIGN_IN_REQUIRED]: "Sign in before starting a UI session.",
   [UI_SESSION_SIGN_IN_UNAVAILABLE]:
     "Could not verify your sign-in. Retry shortly.",
+  [UI_SESSION_SIGN_IN_NOT_SUPPORTED]:
+    "The Skyvern API cannot verify sign-ins. Unset OIDC_ISSUER_URL on the UI server and put your own authentication in front of it, or run a Skyvern API build that verifies sign-in.",
 };
 
 // Keep the values in step with skyvern/cli/credential_placeholders.py.
@@ -339,7 +343,12 @@ function createUiSessionHandler({
         throw mintFailure(UI_SESSION_UPSTREAM_UNREACHABLE);
       }
       if (authorization && upstream.status === 401) {
-        throw mintFailure(UI_SESSION_SIGN_IN_REQUIRED);
+        const refusal = await upstream.json().catch(() => null);
+        throw mintFailure(
+          refusal?.error_code === UI_SESSION_SIGN_IN_NOT_SUPPORTED
+            ? UI_SESSION_SIGN_IN_NOT_SUPPORTED
+            : UI_SESSION_SIGN_IN_REQUIRED,
+        );
       }
       if (authorization && upstream.status === 503) {
         throw mintFailure(UI_SESSION_SIGN_IN_UNAVAILABLE);
@@ -433,7 +442,10 @@ function createUiSessionHandler({
       const reason = UI_SESSION_FAILURE_DETAIL[error?.reason]
         ? error.reason
         : UI_SESSION_UPSTREAM_INVALID;
-      if (reason === UI_SESSION_SIGN_IN_REQUIRED) {
+      if (
+        reason === UI_SESSION_SIGN_IN_REQUIRED ||
+        reason === UI_SESSION_SIGN_IN_NOT_SUPPORTED
+      ) {
         sendJson(response, 401, {
           detail: UI_SESSION_FAILURE_DETAIL[reason],
           reason,

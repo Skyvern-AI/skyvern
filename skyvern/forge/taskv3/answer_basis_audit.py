@@ -26,7 +26,9 @@ from skyvern.forge.taskv3.loop import (
     TARGET_KIND_DATA_KEY,
     TARGET_LABEL_DATA_KEY,
     TARGET_LABEL_IS_PLACEHOLDER_DATA_KEY,
+    TARGET_QUESTION_DATA_KEY,
     GuardEnd,
+    TargetQuestion,
     ToolRefusal,
     ToolResult,
     ToolSpec,
@@ -42,6 +44,11 @@ _MENU_NOTE_KEY = "menu_note"
 _FREE_TEXT_KINDS = frozenset({"textbox", "textarea", "combobox"})
 # Longer typed text is a cover letter or a description, never a legal-standing answer.
 _MAX_AUDITED_WORDS = 25
+# On a page with one field, everything above it counts as the text at it. Only the nearest part is judged and named in a
+# refusal, and a shorter one stands in the reason for stopping, which the customer reads.
+_MAX_JUDGED_CHARS = 2000
+_MAX_REASON_CHARS = 300
+_SENTENCE_START = re.compile(r"\n|(?<=[.!?])\s+|(?<=[。！？])")
 # The refused call that ends the task (holds count per call, per engine run of one task).
 ANSWER_BASIS_MAX_HOLDS = 10
 
@@ -52,24 +59,76 @@ class RecordedAnswer:
     value: str
     # The question is the field's placeholder, the only text it shows; the audit decides whether it asks anything.
     label_is_placeholder: bool = False
+    # Nothing at the control asks a question: `question` is then its generic name and any text other controls share.
+    no_question: bool = False
+    # Another control of the page has the same name.
+    shared_name: bool = False
 
 
 class AnswerBasisAudit(Protocol):
     async def unsupported(self, answers: list[RecordedAnswer]) -> list[RecordedAnswer]:
-        """The answers to hold: no basis found, or an unreadable verdict; empty when the check could not run."""
+        """The answers to hold: no basis found; empty when the check could not run or its verdict could not be read."""
         ...
 
 
-# A field is its question label and the selector it was answered through: two questions can share a label.
-Field = tuple[str, str]
+def _lines(question: TargetQuestion) -> set[str]:
+    lines = [*question.asked.splitlines(), question.name]
+    return {f" {words} " for line in lines if (words := re.sub(r"[\W_]+", " ", line.lower()).strip())}
+
+
+@dataclass(frozen=True, eq=False)
+class Field:
+    selector: str
+    label: str
+    question: TargetQuestion
+    from_placeholder: bool
+
+    # If a question is missing, match the element or label. On the same element one line can be part of another,
+    # but on a replacement every line of one reading must appear intact in the other.
+    def __eq__(self, other: object) -> bool:
+        if not isinstance(other, Field) or self.selector != other.selector:
+            return False
+        mine, theirs = self.question, other.question
+        same_element = mine.element == theirs.element
+        if not mine.found or not theirs.found:
+            return same_element or self.label == other.label
+        left, right = _lines(mine), _lines(theirs)
+        if same_element:
+            return any(a in b or b in a for a in left for b in right)
+        return left <= right or right <= left
+
+    def __hash__(self) -> int:
+        return hash(self.selector)
 
 
 def _data(result: ToolResult) -> dict[str, Any]:
     return result.data if isinstance(result.data, dict) else {}
 
 
-def _label(result: ToolResult) -> str:
-    return str(_data(result).get(TARGET_LABEL_DATA_KEY) or "").strip()
+def _field(data: dict[str, Any], selector: str) -> Field:
+    label = str(data.get(TARGET_LABEL_DATA_KEY) or "").strip()
+    from_placeholder = data.get(TARGET_LABEL_IS_PLACEHOLDER_DATA_KEY) is True
+    question = data.get(TARGET_QUESTION_DATA_KEY)
+    if question is None:
+        question = TargetQuestion(label, name="" if from_placeholder else label)
+    return Field(selector, label, question, from_placeholder)
+
+
+def _nearest(question: TargetQuestion, limit: int) -> str:
+    """The control's name and the nearest ``limit`` characters of the text at it, from the start of a sentence."""
+    if len(question.asked) <= limit:
+        return question.text
+    text = question.asked[-limit:]
+    # A sentence of more than half the limit is cut at a word instead: only what follows it would be left.
+    starts = (match.end() for match in _SENTENCE_START.finditer(text, 0, limit // 2))
+    text = text[next(starts, text.find(" ") + 1) :]
+    name = question.text.removesuffix(question.asked).strip() or question.name
+    return f"{name}\n{text}".strip()
+
+
+def _named(question: TargetQuestion, limit: int) -> str:
+    text = " ".join(_nearest(question, limit).split())
+    return f"'{text}'" if text else "a field without a name"
 
 
 def _selector(args: dict[str, Any]) -> str:
@@ -97,13 +156,19 @@ def apply_answer_basis_audit(
     # the moving click.
     pending: dict[Field, tuple[str, asyncio.Task[list[RecordedAnswer]]]] = {}
     flagged: dict[Field, str] = {}
-    refused: set[tuple[Field, str]] = set()
+    refused: set[RecordedAnswer] = set()
     open_menu: dict[str, Field | None] = {"field": None}
-    placeholders: set[Field] = set()
     holds = 0
 
     def answer(field: Field, value: str) -> RecordedAnswer:
-        return RecordedAnswer(field[0], value, field in placeholders)
+        question = field.question
+        return RecordedAnswer(
+            _nearest(question, _MAX_JUDGED_CHARS),
+            value,
+            label_is_placeholder=field.from_placeholder and not question.found,
+            no_question=not question.found,
+            shared_name=question.shared_name,
+        )
 
     def record(field: Field, value: str) -> None:
         previous = pending.pop(field, None)
@@ -111,7 +176,7 @@ def apply_answer_basis_audit(
             previous[1].cancel()
         # An emptied field holds no answer, so its flag goes with it.
         flagged.pop(field, None)
-        if field[0] and value:
+        if value:
             pending[field] = (value, asyncio.create_task(audit.unsupported([answer(field, value)])))
 
     async def found(job: Awaitable[list[RecordedAnswer]]) -> bool:
@@ -136,8 +201,9 @@ def apply_answer_basis_audit(
         if entering is not None and flagged.get(entering[0]) != entering[1]:
             if not appends:
                 shown.pop(entering[0], None)
-            if entering in refused or await found(audit.unsupported([answer(*entering)])):
-                refused.add(entering)
+            recorded = answer(*entering)
+            if recorded in refused or await found(audit.unsupported([recorded])):
+                refused.add(recorded)
                 shown[entering[0]] = entering[1]
                 untyped = entering[0]
         if not shown:
@@ -146,7 +212,7 @@ def apply_answer_basis_audit(
         # open list, goes through: that is the repair. A ref or mark is compared as the field was recorded, resolved.
         if spec.name in CLICK_TOOL_NAMES:
             selector, menu_row = await spec.address_probe(args) if spec.address_probe else (_selector(args), False)
-            if menu_row or any(selector == field[1] for field in flagged):
+            if menu_row or any(selector == field.selector for field in flagged):
                 return True, {}
         nonlocal holds
         if log_only:
@@ -163,12 +229,13 @@ def apply_answer_basis_audit(
         holds += 1
         LOG.info("taskv3 answer basis hold", tool=spec.name, flagged=len(shown), holds=holds, **extra)
         named = "; ".join(
-            f"'{q}' with '{v}' (field {s}; not typed, nothing was entered or pressed)"
-            if (q, s) == untyped
-            else f"'{q}' answered '{v}' (field {s})"
-            for (q, s), v in shown.items()
+            f"{_named(field.question, _MAX_JUDGED_CHARS)} with '{v}' (field {field.selector}; not typed, nothing was "
+            "entered or pressed)"
+            if field == untyped
+            else f"{_named(field.question, _MAX_JUDGED_CHARS)} answered '{v}' (field {field.selector})"
+            for field, v in shown.items()
         )
-        questions = "; ".join(f"'{q}'" for q, _ in shown)
+        questions = "; ".join(_named(field.question, _MAX_REASON_CHARS) for field in shown)
         end = GuardEnd(
             ANSWER_BASIS_HOLD_BOUND_GUARD,
             f"Stopped without submitting: the answer audit found nothing in the data that supports the answer to "
@@ -177,8 +244,8 @@ def apply_answer_basis_audit(
         raise ToolRefusal(
             f"Not done: nothing in the data supports these answers: {named}. For each, choose the field's decline "
             "option, such as prefer not to say, if it offers one. Otherwise, if the question is required, stop, naming "
-            "it; if it is optional, clear it and continue. Until each answered one is changed, only a click on that field "
-            "or on a row of its open list goes through.",
+            "it; if it is optional, clear it and continue. Until each answered one is changed, only a click on that "
+            "field or on a row of its open list goes through.",
             error_class="answer_without_basis",
             data={GUARD_END_DATA_KEY: end} if holds >= ANSWER_BASIS_MAX_HOLDS else None,
         )
@@ -210,13 +277,11 @@ def apply_answer_basis_audit(
             # Its own Enter can submit the form, so the text is judged first, appended (clear=false) or not.
             enters = args.get("press_enter") and adds_text and len(text.split()) <= _MAX_AUDITED_WORDS
             if _spec.answer_probe is not None and enters:
-                selector, label, kind, from_placeholder = await _spec.answer_probe(args)
-                if label.strip() and kind in _FREE_TEXT_KINDS:
-                    entering = ((label.strip(), selector), text)
-                    if from_placeholder:
-                        placeholders.add(entering[0])
-                elif not selector:
+                selector, target = await _spec.answer_probe(args)
+                if not selector:
                     LOG.info("taskv3 answer basis probe missed", tool=_tool)
+                if target.get(TARGET_KIND_DATA_KEY) in _FREE_TEXT_KINDS:
+                    entering = (_field(target, selector), text)
             repair, kept = await hold(_spec, args, entering, appends) if _may_move_on(_tool, args) else (False, {})
             result = await _handler(args)
             data = _data(result)
@@ -231,22 +296,22 @@ def apply_answer_basis_audit(
                 LOG.info("taskv3 answer basis hold passed", kind="repair" if picked or opened else "bypass")
             if picked and open_menu["field"] is not None:
                 record(open_menu["field"], picked)
+            # The ref resolver rewrites args["selector"] in place, so this is the selector the call acted on.
+            field = _field(data, _selector(args))
             # A control that opened a list names the open question, an error included (a select_combobox with no
             # match leaves its list open). A pick or any other completed action ends it, so a later pick is never
             # credited to an earlier menu's question; an error that changed nothing leaves it open.
             if opened:
-                open_menu["field"] = (_label(result), _selector(args))
+                open_menu["field"] = field
             elif result.status == "ok":
                 open_menu["field"] = None
             if result.status != "ok" or picked:
                 return result
-            # The ref resolver rewrites args["selector"] in place, so this is the selector the call acted on.
-            field = (_label(result), _selector(args))
-            if data.get(TARGET_LABEL_IS_PLACEHOLDER_DATA_KEY):
-                placeholders.add(field)
-            else:
-                placeholders.discard(field)
-            if entering is not None and field == entering[0]:
+            if (
+                entering is not None
+                and field == entering[0]
+                and (entering[0].question.found or not field.question.found)
+            ):
                 record(field, "")
                 # A flagged answer the log-only arm let land still holds, as the blocking arm would keep holding it.
                 if field in kept:

@@ -144,9 +144,10 @@ function getFailureCategoryDisplay({
 
 const HAR_ANTI_BOT_DIAGNOSTIC = "har_anti_bot_diagnostic";
 const MODEL_VERDICT = "model_verdict";
+const GMAIL_NEEDS_RECONNECT = "gmail_needs_reconnect";
 
 // failure_category is untyped JSON on the backend and can carry model output, so guard at runtime.
-// A HAR diagnostic or a Task V3 model verdict in first place is not a category of its own.
+// A HAR diagnostic, a Task V3 model verdict or a lost Gmail in first place is not a category of its own.
 function getPrimaryFailureCategory(
   entries: ReadonlyArray<FailureCategory> | null | undefined,
 ): FailureCategory | null {
@@ -155,6 +156,7 @@ function getPrimaryFailureCategory(
     !first ||
     first.reason_code === HAR_ANTI_BOT_DIAGNOSTIC ||
     first.reason_code === MODEL_VERDICT ||
+    first.reason_code === GMAIL_NEEDS_RECONNECT ||
     typeof first.category !== "string" ||
     !first.category.trim()
   ) {
@@ -163,8 +165,19 @@ function getPrimaryFailureCategory(
   return first;
 }
 
+/** Whether the run failed because Skyvern can't read the Gmail that its login code goes to. */
+function needsGmailReconnect(
+  entries: ReadonlyArray<FailureCategory> | null | undefined,
+): boolean {
+  return (
+    Array.isArray(entries) &&
+    entries.some((entry) => entry?.reason_code === GMAIL_NEEDS_RECONNECT)
+  );
+}
+
 export {
   getFailureCategoryDisplay,
   getPrimaryFailureCategory,
   HAR_ANTI_BOT_DIAGNOSTIC,
+  needsGmailReconnect,
 };

@@ -221,15 +221,13 @@ def test_instructions_reach_the_judge_only_when_given() -> None:
     assert without == reference.render(**prompt_args)
 
 
-def test_instructions_and_page_read_are_capped() -> None:
+def test_the_page_read_is_capped() -> None:
     trail = ToolTrail()
     trail.record(
         TrailEntry(tool="observe", status="ok", content="p" * 16000 + "PAGE-TAIL", perception=True, page_changing=False)
     )
-    prompt, _ = render_goal_check_prompt("g", trail, instructions="a" * 4000 + "OVERFLOW-TAIL")
+    prompt, _ = render_goal_check_prompt("g", trail)
 
-    assert "a" * 4000 in prompt
-    assert "OVERFLOW-TAIL" not in prompt
     assert "p" * 16000 in prompt
     assert "PAGE-TAIL" not in prompt
 

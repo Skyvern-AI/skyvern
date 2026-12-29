@@ -145,13 +145,15 @@ export function parametersEqual(
 }
 
 // The editor derives positions, header heights, and `hidden` from the steps,
-// the folds, and the shown branch. The lock follows the agent. None is an edit.
+// the folds, and the shown branch. The lock and the settings that the editor
+// doesn't show follow the agent. None is an edit.
 function withoutDerived(node: AppNode): Record<string, unknown> {
   const data = Object.fromEntries(
     Object.entries(node.data).filter(
       ([key]) =>
         key !== "editable" &&
         key !== "activeBranchId" &&
+        key !== "unshown" &&
         !LAYOUT_MEASUREMENT_DATA_KEYS.has(key),
     ),
   );

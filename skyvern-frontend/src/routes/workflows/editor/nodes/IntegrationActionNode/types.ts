@@ -8,6 +8,7 @@ export type JsonSchema = {
   description?: string;
   enum?: unknown[];
   format?: string;
+  maxLength?: number;
   // With format "connection_option": which choices to offer, and the input whose value they depend on.
   "x-option-kind"?: string;
   "x-option-parent"?: string;
@@ -74,6 +75,7 @@ export type IntegrationCatalogEntryWithActions = IntegrationCatalogEntry & {
   description?: string;
   // "google", "microsoft", or a provider id the shared OAuth connection routes serve.
   oauthProvider?: string;
+  oauthScopeProfile?: string;
   requiredScopes?: string[];
   capabilityScopes?: string[];
   actions?: IntegrationActionSpec[];
@@ -151,6 +153,8 @@ export function fieldSchema(
   const branch = base.anyOf?.find((option) => schemaType(option) !== "null");
   if (!branch) return base;
   const inner = fieldSchema(branch, defs);
+  const kind = base["x-option-kind"] ?? inner["x-option-kind"];
+  const parent = base["x-option-parent"] ?? inner["x-option-parent"];
   return {
     ...inner,
     // A named type's own title ("EmailBodyFormat") is not the field's name, so only the field's title carries over.
@@ -158,6 +162,8 @@ export function fieldSchema(
     description: base.description ?? inner.description,
     default: base.default ?? inner.default,
     format: base.format ?? inner.format,
+    ...(kind !== undefined && { "x-option-kind": kind }),
+    ...(parent !== undefined && { "x-option-parent": parent }),
   };
 }
 
@@ -178,6 +184,31 @@ export function editableInputs(
 // Text that is a template is resolved at run time, so it is never checked as JSON or a number here.
 export function isTemplate(value: unknown): boolean {
   return typeof value === "string" && /\{\{|\{%/.test(value);
+}
+
+export const UNSET_OPTION = "__unset__";
+
+export function toText(value: unknown): string {
+  if (value === undefined || value === null) return "";
+  return typeof value === "string" ? value : JSON.stringify(value, null, 2);
+}
+
+// Keep templates because they resolve at run time.
+export function clearDependentPicks(
+  inputs: Record<string, unknown>,
+  properties: Record<string, JsonSchema> | undefined,
+  changed: string,
+) {
+  for (const [field, schema] of Object.entries(properties ?? {})) {
+    if (
+      schema["x-option-parent"] === changed &&
+      field in inputs &&
+      !isTemplate(toText(inputs[field]))
+    ) {
+      delete inputs[field];
+      clearDependentPicks(inputs, properties, field);
+    }
+  }
 }
 
 export type AccountFit = "yes" | "no" | "unknown";

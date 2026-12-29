@@ -341,15 +341,6 @@ def test_recorded_browser_operation_failure_survives_auto_applicable_question_pr
     assert result.user_response == "The destination write completed. Which account should I use?"
 
 
-def test_result_carries_exact_model_contract_deletion_to_auto_accept() -> None:
-    ctx = _ctx()
-    ctx.clear_persisted_completion_contract = True
-
-    result = _result(ctx, turn_outcome=_outcome(ResponseKind.BUILD), narrative_payload=_payload())
-
-    assert result.clear_persisted_completion_contract is True
-
-
 def test_backfill_tolerates_missing_payload() -> None:
     with pytest.raises(ValueError, match="narrative_payload"):
         _result(_ctx(), turn_outcome=_outcome(ResponseKind.BUILD), narrative_payload=None)

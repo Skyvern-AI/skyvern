@@ -1834,7 +1834,7 @@ async def fill_credential_field(
                 )
             if isinstance(result, dict):
                 return {**result, **facts}
-            # The restart takes the browser's turn itself, and it is offered once for each login.
+            # The restart takes the browser's turn itself, and it happens once for each login.
             facts = await result()
 
 

@@ -8,6 +8,7 @@ import {
   GlobeIcon,
   Link2Icon,
   LockClosedIcon,
+  TableIcon,
   TextAlignLeftIcon,
 } from "@radix-ui/react-icons";
 import {
@@ -24,6 +25,7 @@ import {
 } from "react";
 import { Link } from "react-router-dom";
 
+import { Button } from "@/components/ui/button";
 import {
   Tooltip,
   TooltipContent,
@@ -38,19 +40,19 @@ import type {
   WorkflowBlock,
   WorkflowParameter,
 } from "../../types/workflowTypes";
-import {
-  readSendEmailOutput,
-  sendEmailOutcomeSummary,
-  type SendEmailOutput,
-  type WorkflowRunBlock,
-  type WorkflowRunTimelineItem,
+import type {
+  WorkflowRunBlock,
+  WorkflowRunTimelineItem,
 } from "../../types/workflowRunTypes";
 import { StatusDot } from "../../workflowRun/StatusDot";
 import type { WorkflowRunOverviewActiveElement } from "../../workflowRun/WorkflowRunOverview";
+import { getLimitNote } from "../../workflowRun/workflowTimelineUtils";
 import { visitWorkflowBlocks } from "../../workflowBlockUtils";
 import { PANE_HEADER_ICON_BUTTON_CLASS } from "../constants";
 import { ControlTooltip } from "../ControlTooltip";
 import { getDiagnosticsPath } from "./blockDiagnosticsPath";
+import type { BlockView } from "./blockResult";
+import { ResultLink, ResultParts } from "./BlockResultViews";
 import { OverviewCodeBlock } from "./OverviewCodeBlock";
 import { resolveCardSelection } from "./cardSelection";
 import {
@@ -81,7 +83,7 @@ const CORNER_LINK_CLASS =
 
 // One step above the card's elevation 3, so the filled chip shape reads on it.
 const CARD_CHIP_CLASS =
-  "inline-flex items-center gap-[5px] whitespace-nowrap rounded-md border border-transparent py-0.5 pl-[7px] pr-[9px] text-[13px] text-muted-foreground outline-none hover:bg-slate-elevation5 hover:text-foreground focus-visible:ring-2 focus-visible:ring-ring bg-slate-elevation4 aria-pressed:border-border aria-pressed:bg-slate-elevation5 aria-pressed:text-foreground";
+  "inline-flex items-center gap-[5px] whitespace-nowrap rounded-md border border-transparent py-0.5 pl-[7px] pr-[9px] text-[13px] text-muted-foreground outline-none hover:bg-slate-elevation5 hover:text-foreground focus-visible:ring-2 focus-visible:ring-ring bg-slate-elevation4 aria-pressed:border-border aria-pressed:bg-slate-elevation5 aria-pressed:text-foreground max-md:min-h-10 max-md:px-2.5";
 
 // Fixed px sizing so the pill is identical in the URL line and in the prompt text.
 const VARIABLE_PILL_CLASS =
@@ -121,7 +123,7 @@ function useClamp<T extends HTMLElement>(resetKey: string, summarized = false) {
         type="button"
         aria-expanded={expanded}
         onClick={() => setExpanded((open) => !open)}
-        className="mt-1 rounded text-xs text-muted-foreground hover:text-foreground focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-ring"
+        className="mt-1 rounded text-xs text-muted-foreground hover:text-foreground focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-ring max-md:min-h-10 max-md:text-[13px]"
       >
         {expanded ? "Show less" : "Show more"}
       </button>
@@ -557,34 +559,7 @@ function resolveRequestBody(
   return JSON.stringify(body, null, 2);
 }
 
-type CardPanel = "summary" | "prompt" | "body" | "code";
-
-function SentEmailSummary({ sent }: { sent: SendEmailOutput }) {
-  const rows: Array<[string, string]> = [
-    ["To", sent.to.join(", ")],
-    ["Cc", sent.cc.join(", ")],
-    ["Bcc", sent.bcc.join(", ")],
-    ["Subject", sent.subject ?? ""],
-    ["Attachments", sent.attachments.join(", ")],
-  ];
-  return (
-    <div className="space-y-1.5 text-sm">
-      <p className="font-medium text-foreground">
-        {sendEmailOutcomeSummary(sent)}
-      </p>
-      <dl className="grid grid-cols-[auto_1fr] gap-x-3 gap-y-1">
-        {rows
-          .filter(([, value]) => value)
-          .map(([label, value]) => (
-            <Fragment key={label}>
-              <dt className="text-muted-foreground">{label}</dt>
-              <dd className="min-w-0 [overflow-wrap:anywhere]">{value}</dd>
-            </Fragment>
-          ))}
-      </dl>
-    </div>
-  );
-}
+type CardPanel = "summary" | "prompt" | "body" | "code" | "outputs";
 
 function RunBlockCard({
   activeItem,
@@ -592,25 +567,38 @@ function RunBlockCard({
   runFinalized,
   definitionBlocks = [],
   runParameters = [],
-  summaryClosedBlockId = null,
-  onSummaryClosedBlockIdChange,
+  view = null,
+  inPane = null,
+  errorShown = false,
+  onShowPages,
+  closedBlockId = null,
+  onClosedBlockIdChange,
 }: {
   activeItem: WorkflowRunOverviewActiveElement;
   timeline: Array<WorkflowRunTimelineItem>;
   runFinalized: boolean;
   definitionBlocks?: Array<WorkflowBlock>;
   runParameters?: Array<RunParameterEntry>;
-  // Held by the caller so a closed Summary outlives the card unmounting while
+  view?: BlockView | null;
+  // What of the view the big pane shows already, so that the card does not repeat it.
+  inPane?: "result" | "pages" | null;
+  // The error of a failed block stands on the screen already.
+  errorShown?: boolean;
+  // Brings the pages of the file into the big pane, while they are not there.
+  onShowPages?: () => void;
+  // Held by the caller so a closed card outlives its unmounting while
   // the pane shows another tab; the caller clears it when another block is
   // selected.
-  summaryClosedBlockId?: string | null;
-  onSummaryClosedBlockIdChange?: (blockId: string | null) => void;
+  closedBlockId?: string | null;
+  onClosedBlockIdChange?: (blockId: string | null) => void;
 }) {
   const selection = resolveCardSelection(activeItem, timeline);
   const blockId = selection?.block.workflow_run_block_id ?? null;
-  const initialPanel = (id: string | null): CardPanel | null =>
-    id !== null && id === summaryClosedBlockId ? null : "summary";
-  const [openPanel, setOpenPanel] = useState<CardPanel | null>(() =>
+  const defaultPanel: CardPanel =
+    view && !(view.failed && errorShown) ? "outputs" : "summary";
+  const initialPanel = (id: string | null) =>
+    id !== null && id === closedBlockId ? null : "default";
+  const [openPanel, setOpenPanel] = useState<CardPanel | "default" | null>(() =>
     initialPanel(blockId),
   );
   const panelId = useId();
@@ -621,17 +609,18 @@ function RunBlockCard({
     setPanelBlockId(blockId);
     setOpenPanel(initialPanel(blockId));
   }
-  // Only opening Summary again undoes a close; picking another chip does not.
+  // Only opening the default panel again undoes a close; picking another chip does not.
   useEffect(() => {
     if (panelBlockId === null) return;
     if (openPanel === null) {
-      onSummaryClosedBlockIdChange?.(panelBlockId);
-    } else if (openPanel === "summary") {
-      onSummaryClosedBlockIdChange?.(null);
+      onClosedBlockIdChange?.(panelBlockId);
+    } else if (openPanel === "default") {
+      onClosedBlockIdChange?.(null);
     }
-  }, [panelBlockId, openPanel, onSummaryClosedBlockIdChange]);
+  }, [panelBlockId, openPanel, onClosedBlockIdChange]);
   if (!selection) return null;
   const { block, action } = selection;
+  const limitNote = getLimitNote(block);
   const blockTypeTitle = workflowBlockTitle[block.block_type];
   const diagnosticsTaskId = action?.task_id ?? block.task_id;
   const childRunId = triggeredRunId(block);
@@ -643,12 +632,8 @@ function RunBlockCard({
     (prompt.headerRows?.length ?? 0) > 0;
   const requestBody = resolveRequestBody(block, definitionBlocks);
   const code = resolveCode(block, definitionBlocks);
-  const sent =
-    block.block_type === "send_email"
-      ? readSendEmailOutput(block.output)
-      : null;
   const panels: Array<{ id: CardPanel; label: string; icon: ReactNode }> = [];
-  if (block.description || sent) {
+  if (block.description) {
     panels.push({
       id: "summary",
       label: "Summary",
@@ -684,15 +669,21 @@ function RunBlockCard({
       icon: <CodeIcon className="size-3.5" />,
     });
   }
-  // Until the summary arrives, closing a chip falls back to Summary, so the
-  // summary opens when it lands instead of reading as closed by the user.
-  const closedPanel: CardPanel | null = panels.some(
-    (panel) => panel.id === "summary",
-  )
+  if (view) {
+    panels.push({
+      id: "outputs",
+      label: "Outputs",
+      icon: <TableIcon className="size-3.5" />,
+    });
+  }
+  // Until the default panel arrives, closing a chip falls back to it, so it
+  // opens when it lands instead of reading as closed by the user.
+  const closedPanel = panels.some((panel) => panel.id === defaultPanel)
     ? null
-    : "summary";
-  const shownPanel = panels.some((panel) => panel.id === openPanel)
-    ? openPanel
+    : "default";
+  const wantedPanel = openPanel === "default" ? defaultPanel : openPanel;
+  const shownPanel = panels.some((panel) => panel.id === wantedPanel)
+    ? wantedPanel
     : null;
 
   return (
@@ -760,6 +751,9 @@ function RunBlockCard({
             </div>
           ) : null}
         </div>
+        {limitNote && (
+          <div className="mt-2 text-xs text-warning-text">{limitNote}</div>
+        )}
         {panels.length > 0 ? (
           <div className="mt-2.5 flex flex-wrap items-center gap-1.5">
             {panels.map((panel) => (
@@ -769,8 +763,12 @@ function RunBlockCard({
                 aria-pressed={shownPanel === panel.id}
                 aria-controls={shownPanel === panel.id ? panelId : undefined}
                 onClick={() =>
-                  setOpenPanel((open) =>
-                    open === panel.id ? closedPanel : panel.id,
+                  setOpenPanel(
+                    shownPanel === panel.id
+                      ? closedPanel
+                      : panel.id === defaultPanel
+                        ? "default"
+                        : panel.id,
                   )
                 }
                 className={CARD_CHIP_CLASS}
@@ -782,13 +780,47 @@ function RunBlockCard({
             <div ref={setViewerActionsSlot} className="ml-auto" />
           </div>
         ) : null}
-        {shownPanel === "summary" ? (
+        {shownPanel === "summary" && block.description ? (
+          <div id={panelId} className="mt-2.5">
+            <ClampedText resetKey={block.description}>
+              {block.description}
+            </ClampedText>
+          </div>
+        ) : null}
+        {shownPanel === "outputs" && view ? (
           <div id={panelId} className="mt-2.5 space-y-2">
-            {sent ? <SentEmailSummary sent={sent} /> : null}
-            {block.description ? (
-              <ClampedText resetKey={block.description}>
-                {block.description}
-              </ClampedText>
+            <ClampedText
+              resetKey={view.sentence}
+              textClassName="break-words text-sm font-medium text-foreground"
+            >
+              {view.sentence}
+            </ClampedText>
+            {view.detail ? (
+              <ClampedText resetKey={view.detail}>{view.detail}</ClampedText>
+            ) : null}
+            {inPane !== "result" && view.made.length > 0 ? (
+              // On a phone the whole pane scrolls, and not a box inside it.
+              <div className="overflow-auto md:max-h-[30vh]">
+                <ResultParts
+                  small
+                  parts={view.made}
+                  blockId={block.workflow_run_block_id}
+                />
+              </div>
+            ) : null}
+            {onShowPages ? (
+              <Button
+                size="sm"
+                variant="secondary"
+                onClick={onShowPages}
+                className="h-7 gap-1.5 px-2 max-md:h-10 max-md:px-3"
+              >
+                <FileTextIcon className="size-3.5" />
+                Show the page
+              </Button>
+            ) : null}
+            {inPane === null && view.link ? (
+              <ResultLink link={view.link} />
             ) : null}
           </div>
         ) : null}

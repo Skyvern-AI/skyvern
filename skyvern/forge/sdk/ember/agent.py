@@ -308,15 +308,17 @@ from skyvern.forge.sdk.ember.tools.skills import load_skill
 from skyvern.forge.sdk.ember.tools.workflow_update import (
     CANONICAL_WORKFLOW_UNAVAILABLE_ERROR,
     EmberCanonicalWorkflowUnavailableError,
-    _candidate_proposal_data,
+    client_visible_draft,
     display_block_label,
     display_labels_changed_between,
+    draft_declarations,
     publish_workflow_candidate,
     record_canonical_workflow_unavailable,
     record_edited_block_labels,
     restore_pending_workflow_proposal,
     saved_workflow_canvas,
     secret_field_refusal,
+    with_file_promises,
 )
 from skyvern.forge.sdk.ember.tracing_setup import _ember_model_name, ensure_tracing_initialized, is_tracing_enabled
 from skyvern.forge.sdk.ember.turn_context import (
@@ -2392,7 +2394,6 @@ def _make_agent_result(
         result.proposal_adopted = ctx.proposal_adopted
         result.proposal_workflow_run_id = ctx.proposal_workflow_run_id
         result.proposal_canvas_rename = ctx.proposal_canvas_rename
-        result.clear_persisted_completion_contract = ctx.clear_persisted_completion_contract
         result.work_plan = ctx.work_plan if ctx.work_plan is None else list(ctx.work_plan)
         if ctx.eval_mode == EmberEvalMode.BROWSER_ABLATION:
             result.browser_ablation_metadata = {
@@ -4133,6 +4134,14 @@ async def _translate_to_agent_result(
             # parameter_keys, and doing it only inside that call left the workflow the run used
             # and the draft the user accepts disagreeing about the block's scope.
             workflow_yaml = bind_referenced_parameters_in_yaml(workflow_yaml)
+            # The inline action carries no declaration of its own, so the turn's earlier ones decide.
+            workflow_yaml = with_file_promises(
+                ctx,
+                workflow_yaml,
+                draft_declarations(ctx.code_artifact_metadata, workflow_yaml),
+                prior_yaml=ctx.last_workflow_yaml or ctx.workflow_yaml,
+                prior_declared_contract=ctx.draft_declared_contract,
+            )
             try:
                 last_workflow = await _process_workflow_yaml(
                     workflow_id=chat_request.workflow_id,
@@ -6098,7 +6107,7 @@ async def _run_ember_turn_impl(
             browser_code_available=browser_code_mode != EmberBrowserCodeMode.OFF
             and ember_config.authoring_capability.code_blocks,
             browser_pattern_accepting_calls=app.AGENT_FUNCTION.ember_browser_pattern_accepting_calls(),
-            trigger_sources=app.AGENT_FUNCTION.ember_trigger_sources(),
+            trigger_sources=await app.AGENT_FUNCTION.ember_trigger_sources(organization_id),
             authoring_capability=ember_config.authoring_capability,
             run_tools_available=surface_runs_blocks(
                 mode=eval_mode, browser_tools_available=ember_config.browser_tools_available
@@ -6441,11 +6450,7 @@ async def _run_ember_turn_impl(
                         await emit_workflow_draft(
                             ctx.stream,
                             ctx,
-                            Workflow.model_validate(
-                                _candidate_proposal_data(
-                                    agent_result.updated_workflow, agent_result.workflow_yaml or "", ctx
-                                )
-                            ),
+                            client_visible_draft(agent_result.updated_workflow, agent_result.workflow_yaml or "", ctx),
                         )
                     except Exception as emit_err:
                         LOG.warning("ember_narrative_inline_replace_emit_failed", error=str(emit_err))

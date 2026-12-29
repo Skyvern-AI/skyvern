@@ -112,7 +112,7 @@ async def replay_run_webhook(
     """
     Send the webhook payload for a run to either the stored URL or a caller-provided override.
 
-    `api_key`, the caller's key, signs the replay unless the organization chose a webhook signing key.
+    `api_key`, the caller's key, signs the replay unless the server signs with the organization's default key.
     """
     workflow_run = await app.DATABASE.workflow_runs.get_workflow_run(
         workflow_run_id=run_id,

@@ -26,7 +26,6 @@ import {
 import { useHasCapability } from "@/store/PageSlots";
 import { cn } from "@/util/utils";
 
-const maxRows = 10;
 const mask = "**** **** **** ****";
 const addressNotice =
   "To add an address, type every header value again. A saved value stays with its saved addresses.";
@@ -144,7 +143,7 @@ function WebhookHeadersCard() {
   const { data, isLoading, isUnreadable, isSaving, save } = useWebhookHeaders();
   const canUpdate = useHasCapability("organization.settings.update");
   const [draft, setDraft] = useState<Draft | null>(null);
-  const nextId = useRef(maxRows);
+  const nextId = useRef(-1);
   const saved = {
     origins: data?.origins ?? [],
     names: Object.keys(data?.headers ?? {}),
@@ -385,12 +384,12 @@ function WebhookHeadersCard() {
                       variant="secondary"
                       size="sm"
                       className="max-md:h-11 max-md:text-[13px]"
-                      disabled={isSaving || origins.length >= maxRows}
+                      disabled={isSaving}
                       onClick={() =>
                         updateDraft({
                           origins: [
                             ...origins,
-                            { id: nextId.current++, address: "" },
+                            { id: nextId.current--, address: "" },
                           ],
                         })
                       }
@@ -417,12 +416,12 @@ function WebhookHeadersCard() {
                       variant="secondary"
                       size="sm"
                       className="max-md:h-11 max-md:text-[13px]"
-                      disabled={isSaving || headers.length >= maxRows}
+                      disabled={isSaving}
                       onClick={() =>
                         updateDraft({
                           headers: [
                             ...headers,
-                            { id: nextId.current++, name: "", value: "" },
+                            { id: nextId.current--, name: "", value: "" },
                           ],
                         })
                       }

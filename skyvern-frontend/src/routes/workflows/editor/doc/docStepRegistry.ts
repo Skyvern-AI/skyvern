@@ -168,7 +168,7 @@ function loopSourceField(
 export const loopSourceKey = (node: Node) => loopSourceField(node.data);
 
 export function getDocProseFields(node: Node): DocProseField[] {
-  // "Complete if" isn't saved for 2.0 navigation, so it isn't shown there.
+  // The form of a 2.0 navigation has no "Complete if", so it isn't shown there.
   if (node.type === "navigation")
     return node.data.engine === RunEngine.SkyvernV2
       ? [field("prompt", "Prompt")]

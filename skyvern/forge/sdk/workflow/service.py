@@ -62,6 +62,7 @@ from skyvern.constants import (
 from skyvern.errors.errors import drop_unsolicited_download_errors
 from skyvern.exceptions import (
     BROWSER_CONNECTION_LOST_ERROR_CODE,
+    GMAIL_NEEDS_RECONNECT_REASON,
     BlockedHost,
     BlockNotFound,
     BrowserActionPolicyNotEnforceable,
@@ -105,7 +106,10 @@ from skyvern.forge.failure_classifier import (
     DIAGNOSABLE_FAILURE_STATUSES,
     TASK_V2_ROOT_USER_ERRORS_REASON_CODE,
     FailureCategory,
+    customer_failure_category,
     derive_failure_attribution,
+    is_internal_outcome,
+    with_gmail_needs_reconnect,
     with_saved_profile_signed_out,
     with_sign_in_form_visible,
 )
@@ -224,7 +228,6 @@ from skyvern.forge.sdk.schemas.files import FileInfo
 from skyvern.forge.sdk.schemas.har_evidence import (
     HarEvidence,
     HarEvidenceAvailability,
-    without_final_har_user_match,
 )
 from skyvern.forge.sdk.schemas.organizations import Organization
 from skyvern.forge.sdk.schemas.persistent_browser_sessions import (
@@ -622,6 +625,7 @@ from skyvern.webeye.real_browser_manager import (
     to_persistent_session_browser_type,
 )
 from skyvern.webeye.real_browser_state import is_external_browser_state
+from skyvern.webeye.run_network_recording import forget_finished_recording
 from skyvern.webeye.session_cookies import (
     persist_session_cookies,
     read_persisted_session_cookies,
@@ -3693,15 +3697,20 @@ class WorkflowService:
             tags = {"skyvern.status": str(workflow_run.status)}
             if workflow_run.run_with:
                 tags["skyvern.execution_mode"] = workflow_run.run_with
+            deletes: set[str] = set()
             if workflow_run.failure_category:
-                primary_category = workflow_run.failure_category[0].get("category")
-                if isinstance(primary_category, str):
+                primary = workflow_run.failure_category[0]
+                primary_category = primary.get("category")
+                if is_internal_outcome(primary):
+                    deletes.add("skyvern.failure_category")
+                elif isinstance(primary_category, str):
                     tags["skyvern.failure_category"] = primary_category
 
             await app.DATABASE.tags.apply_system_run_tag_changes(
                 workflow_run_id=workflow_run.workflow_run_id,
                 organization_id=workflow_run.organization_id,
                 sets=tags,
+                deletes=deletes,
                 caller_id=COMPLETION_RUN_TAG_CALLER_ID,
                 known_run=workflow_run,
             )
@@ -13901,15 +13910,17 @@ class WorkflowService:
             failure_reason = f"{block.block_type} block timed out. Reason: {block_result.failure_reason}"
         else:
             return None, None, None
-        if block_result.sign_in_form_visible:
+        gmail_needs_reconnect = GMAIL_NEEDS_RECONNECT_REASON in (block_result.failure_reason or "")
+        if block_result.sign_in_form_visible or gmail_needs_reconnect:
             # Appended to the block's declared category, or else to the run's usual classification of this same
             # reason, so every existing entry, the primary and credential fallback's AUTH_FAILURE included, stays
             # exactly as it was (ADR 0028).
-            failure_category = with_sign_in_form_visible(
-                failure_category
-                if failure_category is not None
-                else WorkflowService._classify_workflow_terminal_failure(target_status, failure_reason)
-            )
+            if failure_category is None:
+                failure_category = WorkflowService._classify_workflow_terminal_failure(target_status, failure_reason)
+            if block_result.sign_in_form_visible:
+                failure_category = with_sign_in_form_visible(failure_category)
+            if gmail_needs_reconnect:
+                failure_category = with_gmail_needs_reconnect(failure_category)
         return target_status, failure_reason, failure_category
 
     @staticmethod
@@ -19514,7 +19525,7 @@ class WorkflowService:
                     else workflow_run.failure_reason
                 )
             ),
-            failure_category=without_final_har_user_match(workflow_run.failure_category),
+            failure_category=customer_failure_category(workflow_run.failure_category),
             retried_from_workflow_run_id=workflow_run.retried_from_workflow_run_id,
             retried_by_workflow_run_id=retried_by_workflow_run_id,
             proxy_location=workflow_run.proxy_location,
@@ -20385,10 +20396,12 @@ class WorkflowService:
                 elif not policy_run:
                     await self.execute_workflow_webhook(workflow_run, api_key, finalizer="worker_cleanup")
         finally:
-            if browser_state is not None and (artifacts := browser_state.browser_artifacts)._local_profile_working_dir:
-                artifacts._local_profile_workflow_pending = False
-                if close_browser_on_completion or artifacts._local_profile_context_closed:
-                    discard_temp_working_dir(artifacts._local_profile_working_dir)
+            if browser_state is not None:
+                forget_finished_recording(browser_state, workflow_run.workflow_run_id)
+                if (artifacts := browser_state.browser_artifacts)._local_profile_working_dir:
+                    artifacts._local_profile_workflow_pending = False
+                    if close_browser_on_completion or artifacts._local_profile_context_closed:
+                        discard_temp_working_dir(artifacts._local_profile_working_dir)
             # Run contexts hold parameters/secrets/outputs and are keyed per
             # run; without eviction they accumulate for the process lifetime.
             if cleanup_context := skyvern_context.current():

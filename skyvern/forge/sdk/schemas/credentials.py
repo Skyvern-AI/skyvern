@@ -809,6 +809,12 @@ class TestLoginResponse(BaseModel):
     )
 
 
+class AccountToReconnect(BaseModel):
+    provider: Literal["gmail"] = "gmail"
+    connection_id: str
+    email_address: str
+
+
 class TestCredentialStatusResponse(BaseModel):
     """Response model for credential test status polling."""
 
@@ -820,6 +826,7 @@ class TestCredentialStatusResponse(BaseModel):
         examples=["completed"],
     )
     failure_reason: str | None = Field(default=None, description="Reason for failure, if any")
+    account_to_reconnect: AccountToReconnect | None = Field(default=None, repr=False)
     browser_profile_id: str | None = Field(
         default=None,
         description="Browser profile ID created from successful test.",

@@ -5,16 +5,14 @@ from __future__ import annotations
 from functools import partial
 from http import HTTPStatus
 from typing import Any
-from uuid import uuid4
 
 import structlog
 
 from skyvern.forge import app
 from skyvern.forge.sdk.cache.base import BaseCache
 from skyvern.forge.sdk.ember import demonstration_recorder
-from skyvern.forge.sdk.ember.ask_user import AskUserArguments, QuestionChoiceInput, QuestionInput, ask_user
 from skyvern.forge.sdk.ember.build_test_connect_failure import BuildTestConnectFailure
-from skyvern.forge.sdk.ember.context import FRESH_BROWSER_TOOL_NAME, EmberContext, advertises
+from skyvern.forge.sdk.ember.context import EmberContext, advertises
 from skyvern.forge.sdk.ember.credential_resolution import load_credentials
 from skyvern.forge.sdk.ember.repair_origin_run import build_test_preview_run
 from skyvern.forge.sdk.ember.request_policy import RequestPolicy
@@ -27,12 +25,10 @@ from skyvern.forge.sdk.ember.runtime import (
     start_browser_driver_release,
     wait_for_driver_releases,
 )
-from skyvern.forge.sdk.ember.secret_scrub import scrub_secrets_from_text
 from skyvern.forge.sdk.ember.streaming_adapter import emit_progress_narration
 from skyvern.forge.sdk.ember.turn_origin import TurnOrigin
 from skyvern.forge.sdk.schemas.ember import EmberDemonstrationControlRequest, EmberDemonstrationControlResult
 from skyvern.forge.sdk.schemas.persistent_browser_sessions import is_external_cdp_session
-from skyvern.forge.sdk.streaming.user_control import user_controls_browser_session
 
 from ._shared import _discovery_navigate, _valid_runtime_anchor_url
 from .credential_fill import LoginRestart
@@ -78,17 +74,15 @@ async def _open_browser_without_login_ip(
     return session.persistent_browser_session_id, fixed_ip
 
 
-async def restart_browser_for_login(ctx: AgentContext, credential_id: str, tool_call_id: str | None) -> dict[str, Any]:
+async def restart_browser_for_login(ctx: AgentContext, credential_id: str) -> dict[str, Any]:
     """Facts for the result of the tool that picked this login; empty when the open browser can stay."""
-    # A sibling fill must not sign in while the question is open or before the page has reopened.
+    # A sibling fill must not sign in before the page has reopened.
     async with ctx.credential_fill_lock:
-        restart = await find_login_restart(ctx, tool_call_id, credential_id, filling=False)
+        restart = await find_login_restart(ctx, credential_id, filling=False)
         return await restart() if restart is not None else {}
 
 
-async def find_login_restart(
-    ctx: AgentContext, tool_call_id: str | None, credential_id: str, *, filling: bool = True
-) -> LoginRestart | None:
+async def find_login_restart(ctx: AgentContext, credential_id: str, *, filling: bool = True) -> LoginRestart | None:
     """The restart that the open browser needs before this login signs in, or None when that browser can stay. The
     caller holds credential_fill_lock until the restart is over."""
     if not isinstance(ctx, EmberContext) or not advertises(ctx, "fill_credential_field"):
@@ -103,7 +97,7 @@ async def find_login_restart(
     async def restart() -> dict[str, Any]:
         ctx.login_ip_restarts.add(credential_id)
         ctx.login_fixed_ip = fixed_ip
-        facts = await _restart_browser(ctx, old_session_id, tool_call_id or uuid4().hex)
+        facts = await _restart_browser(ctx)
         LOG.info(
             "ember_login_browser_restart",
             credential_id=credential_id,
@@ -116,21 +110,10 @@ async def find_login_restart(
     return restart
 
 
-async def _restart_browser(ctx: EmberContext, old_session_id: str, tool_call_id: str) -> dict[str, Any]:
-    # A browser chosen with use_browser_session is never replaced, so there is nothing to ask about it.
-    ask = ctx.running_browser_pin is None and await _person_used_browser(ctx, old_session_id)
-    if ask and (kept := await _ask_to_restart(ctx, tool_call_id)):
-        return {"browser_restarted": False, "fixed_ip": kept}
-
-    async def in_use(replaced_ctx: AgentContext, session_id: str) -> bool:
-        # Someone who first took control while the new browser started has not been asked.
-        if not ask and await _person_used_browser(replaced_ctx, session_id):
-            return True
-        return await studio_browser_in_use(replaced_ctx, session_id, check_control=False)
-
+async def _restart_browser(ctx: EmberContext) -> dict[str, Any]:
     page = await live_working_page(ctx)
     url = _valid_runtime_anchor_url(page.url) if page else None
-    replacement = await replace_browser_session(ctx, studio_browser_in_use=in_use)
+    replacement = await replace_browser_session(ctx, studio_browser_in_use=studio_browser_in_use)
     if isinstance(replacement, BuildTestConnectFailure):
         await _tell_user(
             ctx,
@@ -154,49 +137,6 @@ async def _restart_browser(ctx: EmberContext, old_session_id: str, tool_call_id:
         else:
             fact += " The previous page could not be opened again."
     return {"browser_restarted": True, "fixed_ip": fact, **new_browser_facts(replacement)}
-
-
-async def _person_used_browser(ctx: AgentContext, session_id: str) -> bool:
-    """Whether a person controls this browser or ever did. Unreadable counts as yes."""
-    try:
-        if await user_controls_browser_session(ctx.organization_id, session_id):
-            return True
-        row = await app.DATABASE.debug.get_debug_session_by_browser_session_id(
-            browser_session_id=session_id, organization_id=ctx.organization_id
-        )
-    except Exception:
-        LOG.warning("Could not tell whether a person used the browser; asking first", exc_info=True)
-        return True
-    return row is not None and row.user_controlled_at is not None
-
-
-async def _ask_to_restart(ctx: EmberContext, tool_call_id: str) -> str | None:
-    """Why the open browser stays, or None when the person chose the restart."""
-    if not advertises(ctx, "ask_user"):
-        return "The open browser stayed because a person used it and this turn cannot ask about a restart."
-    question = QuestionInput(
-        prompt="This login has its own IP address, and this browser uses a different one. The website may block the "
-        "sign-in. Restart the browser with the login's address? The page opens again, but you'll have to type and sign "
-        "in again.",
-        choices=[
-            QuestionChoiceInput(text="Restart the browser", recommended=True),
-            QuestionChoiceInput(text="Keep this browser"),
-        ],
-    )
-    answer = await ask_user(ctx, AskUserArguments(parts=[question]), tool_call_id)
-    part = answer["parts"][0]
-    # By its mark, not its text: the text comes back redacted when it holds the login's password.
-    agreed = part["choice"] is not None and part["choice"].get("recommended", False)
-    words = " ".join(text for text in (part["text"], answer["text"]) if text)
-    if agreed and not words:
-        return None
-    fact = "The user was asked and the open browser stayed, without this login's IP address."
-    if words:
-        fact += f' They {"chose the restart and " if agreed else ""}wrote "{words}".'
-    if agreed and advertises(ctx, FRESH_BROWSER_TOOL_NAME):
-        # Their words can take the choice back and a restart cannot be undone, so the model reads them first.
-        fact += f" A browser from {FRESH_BROWSER_TOOL_NAME} has that address."
-    return scrub_secrets_from_text(ctx, fact)
 
 
 async def _tell_user(ctx: EmberContext, sentence: str) -> None:

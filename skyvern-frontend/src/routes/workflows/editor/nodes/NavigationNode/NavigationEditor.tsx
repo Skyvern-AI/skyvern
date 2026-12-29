@@ -31,6 +31,7 @@ import { IgnoreWorkflowSystemPrompt } from "../IgnoreWorkflowSystemPrompt";
 import { BlockExecutionOptions } from "../components/BlockExecutionOptions";
 import { useSelectedCredentialTotpIdentifier } from "../../hooks/useSelectedCredentialTotpIdentifier";
 import {
+  leaveV2Engine,
   MAX_STEPS_DEFAULT,
   type NavigationNode,
   type NavigationNodeData,
@@ -113,19 +114,21 @@ function NavigationEditorBody({
     if (value === RunEngine.SkyvernV2) {
       updates.prompt = data.navigationGoal || data.prompt;
       updates.navigationGoal = "";
-      updates.completeCriterion = "";
-      updates.terminateCriterion = "";
-      updates.errorCodeMapping = "null";
-      updates.parameterKeys = [];
-      updates.maxRetries = null;
-      updates.maxStepsOverride = null;
-      updates.allowDownloads = false;
-      updates.downloadSuffix = null;
-      updates.includeActionHistoryInVerification = false;
+      if (data.storedAsNavigation) {
+        updates.maxSteps = data.maxStepsOverride;
+      } else {
+        updates.completeCriterion = "";
+        updates.terminateCriterion = "";
+        updates.errorCodeMapping = "null";
+        updates.parameterKeys = [];
+        updates.maxRetries = null;
+        updates.maxStepsOverride = null;
+        updates.allowDownloads = false;
+        updates.downloadSuffix = null;
+        updates.includeActionHistoryInVerification = false;
+      }
     } else if (data.engine === RunEngine.SkyvernV2) {
-      updates.navigationGoal = data.prompt || data.navigationGoal;
-      updates.prompt = "";
-      updates.maxSteps = MAX_STEPS_DEFAULT;
+      Object.assign(updates, leaveV2Engine(data));
     }
     update(updates);
   };

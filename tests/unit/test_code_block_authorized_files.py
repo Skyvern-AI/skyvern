@@ -25,7 +25,7 @@ from skyvern.forge.sdk.artifact.storage import base as storage_base_module
 from skyvern.forge.sdk.artifact.storage import local as local_storage_module
 from skyvern.forge.sdk.artifact.storage.local import LocalStorage
 from skyvern.forge.sdk.core import skyvern_context
-from skyvern.forge.sdk.core.skyvern_context import PendingFileChooserListener, SkyvernContext
+from skyvern.forge.sdk.core.skyvern_context import PendingFileChooserListener, SkyvernContext, _file_identity
 from skyvern.forge.sdk.schemas.files import FileInfo
 from skyvern.forge.sdk.workflow import code_block_authorized_files
 from skyvern.forge.sdk.workflow.code_block_authorized_files import (
@@ -52,6 +52,7 @@ from skyvern.forge.sdk.workflow.models.parameter import OutputParameter, Paramet
 from skyvern.webeye.actions.action_types import ActionType
 from skyvern.webeye.browser_artifacts import DownloadBinding
 from skyvern.webeye.cdp_download_interceptor import CDPDownloadInterceptor
+from skyvern.webeye.native_downloads import NativeDownloads, SavedDownload, record_listener_save
 from tests.unit._file_chooser_fakes import FakeChooserPage, FakeRawCDPChooserPage
 from tests.unit.conftest import SESSION_DOWNLOAD_BYTES as _SESSION_BYTES
 from tests.unit.conftest import make_claimed_download_mock
@@ -536,9 +537,14 @@ def _bind_claimed_download_attach(page: _FakePage, run_dir: Path) -> Callable[..
     return attach_started
 
 
+def _with_listener_save(download: Download, saved: SavedDownload | None) -> Download:
+    record_listener_save(download, asyncio.create_task(asyncio.sleep(0, result=saved)))
+    return download
+
+
 @pytest.mark.asyncio
 async def test_a_run_directory_file_is_only_taken_for_a_download_the_browser_completed(tmp_path: Path) -> None:
-    """Without Playwright's own path the file is located by name, so every other signal has to hold."""
+    """A fresh file with the right name can belong to a different download."""
     run_dir = tmp_path / "downloads" / "wr_claimed"
     run_dir.mkdir(parents=True)
     stale = run_dir / "earlier.pdf"
@@ -548,12 +554,19 @@ async def test_a_run_directory_file_is_only_taken_for_a_download_the_browser_com
     page = _FakePage()
     attach = _bind_claimed_download_attach(page, run_dir)
     fresh = run_dir / "certificate.pdf"
+    fresh.write_bytes(b"original")
+    replaced = SavedDownload(fresh, _file_identity(str(fresh)))
     fresh.write_bytes(b"settled certificate bytes")
+    unrecorded = make_claimed_download_mock(path=None, suggested_filename="certificate.pdf", context=_EventContext())
+    NativeDownloads(unrecorded.page.context, None, covered=True).listeners_registered()
     monitor = MagicMock(spec=CDPDownloadInterceptor)
     monitor.is_monitoring_browser_downloads.return_value = True
     monitor.settle_browser_downloads.side_effect = _quiet_settle
 
     for download in (
+        unrecorded,
+        _with_listener_save(make_claimed_download_mock(path=None, suggested_filename="certificate.pdf"), None),
+        _with_listener_save(make_claimed_download_mock(path=None, suggested_filename="certificate.pdf"), replaced),
         make_claimed_download_mock(path=None, suggested_filename="certificate.pdf", failure="canceled"),
         make_claimed_download_mock(path=None, suggested_filename="certificate.pdf", failure_error=RuntimeError("gone")),
         make_claimed_download_mock(path=None, suggested_filename="earlier.pdf"),
@@ -640,6 +653,20 @@ async def test_a_lookalike_download_cannot_upload_an_earlier_block_s_file(tmp_pa
 
     with pytest.raises(AuthorizedFileAccessError, match="could not be materialized"):
         await attach(page, make_claimed_download_mock(path=fresh, suggested_filename="this-block.pdf"), "#file")
+    unseen = _with_listener_save(
+        make_claimed_download_mock(path=None, suggested_filename=fresh.name),
+        SavedDownload(fresh, _file_identity(str(fresh))),
+    )
+    with pytest.raises(AuthorizedFileAccessError, match="could not be materialized"):
+        await capture_claimed_download(
+            unseen,
+            download_root=run_dir.parent,
+            download_run_id=run_dir.name,
+            organization_id="org_authorized",
+            max_bytes=1024,
+            inherited_files=frozenset(),
+            download_log=log,
+        )
     with pytest.raises(AuthorizedFileAccessError, match="could not be materialized"):
         await attach(page, started(make_claimed_download_mock(path=earlier, suggested_filename="payroll.pdf")), "#file")
     assert page.attached == []

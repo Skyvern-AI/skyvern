@@ -22,6 +22,7 @@ from skyvern.forge.sdk.ember.tools.workflow_update import (
 from skyvern.forge.sdk.ember.workflow_yaml import (
     _normalize_ember_yaml,
     dump_workflow_yaml,
+    effective_completion_contract,
     inherited_header_settings,
     merge_private_workflow_settings,
 )
@@ -71,6 +72,9 @@ async def _resolve_proposal_for_accept(
     data.pop("extra_http_headers", None)
     data.pop("cdp_connect_headers", None)
     data.update({key: value for key, value in private_settings.items() if key not in data})
+    definition = data.get("workflow_definition")
+    if isinstance(definition, dict):
+        definition["completion_contract"] = effective_completion_contract(proposal[EMBER_PROPOSAL_YAML_KEY], stored)
     yaml_request = _normalize_ember_yaml(dump_workflow_yaml(data))
     if "workflow_definition" in proposal:
         # Header snapshots can be masked or stale; only authored YAML overrides saved headers.

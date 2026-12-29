@@ -911,10 +911,12 @@ describe("BrowserSessionStream reconnect lifecycle", () => {
     vi.useFakeTimers();
     vi.stubGlobal("WebSocket", FakeStreamSocket);
     const onStreamStateChange = vi.fn();
+    const reconnecting: boolean[] = [];
     const view = render(
       <BrowserSessionStream
         browserSessionId="pbs_state"
         onStreamStateChange={onStreamStateChange}
+        onReconnectingChange={(value) => reconnecting.push(value)}
       />,
     );
     await act(async () => Promise.resolve());
@@ -942,6 +944,8 @@ describe("BrowserSessionStream reconnect lifecycle", () => {
       "live",
       "stopped",
     ]);
+    // A drop before any frame was shown is a first dial, not a reconnect.
+    expect(reconnecting).not.toContain(true);
 
     view.unmount();
     expect(onStreamStateChange).toHaveBeenLastCalledWith("connecting", null);
@@ -952,9 +956,14 @@ describe("BrowserSessionStream reconnect lifecycle", () => {
     vi.stubGlobal("WebSocket", FakeStreamSocket);
     // jsdom calls a page without a focused element unfocused; a browser does not.
     const pageHasFocus = vi.spyOn(document, "hasFocus").mockReturnValue(true);
+    const reconnecting: boolean[] = [];
     render(
       <>
-        <BrowserSessionStream browserSessionId="pbs_stale" showControlButtons />
+        <BrowserSessionStream
+          browserSessionId="pbs_stale"
+          showControlButtons
+          onReconnectingChange={(value) => reconnecting.push(value)}
+        />
         <button type="button">elsewhere</button>
       </>,
     );
@@ -1003,9 +1012,13 @@ describe("BrowserSessionStream reconnect lifecycle", () => {
     act(() => inputSocket().emitStreamMessage({ kind: "ready" }));
     expect(document.activeElement).toBe(firstView);
 
+    expect(reconnecting[reconnecting.length - 1]).toBe(false);
     await endStream();
     expect(socketsAt(SCREENCAST_PATH)).toHaveLength(2);
+    // Redialling a connection that had shown frames, with none on screen.
+    expect(reconnecting[reconnecting.length - 1]).toBe(true);
     const secondView = showFrame();
+    expect(reconnecting[reconnecting.length - 1]).toBe(false);
     expect(secondView).not.toBe(firstView);
     expect(document.activeElement).toBe(secondView);
 

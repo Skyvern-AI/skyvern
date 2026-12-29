@@ -4,7 +4,7 @@ import asyncio
 from collections.abc import Mapping
 from datetime import datetime, timezone
 from types import SimpleNamespace
-from unittest.mock import AsyncMock, MagicMock
+from unittest.mock import ANY, AsyncMock, MagicMock
 from urllib.parse import parse_qs, urlparse
 
 import pytest
@@ -48,6 +48,11 @@ CHALLENGE_SUBDOMAIN_URL = "https://edge.challenges.cloudflare.com/cdn-cgi/challe
 SOLVED = ChallengeOutcome(ChallengeStatus.SOLVED, None, "extension")
 ABSENT = ChallengeOutcome(ChallengeStatus.ABSENT, page_state="clear")
 UNSOLVED = ChallengeOutcome(ChallengeStatus.UNSOLVED, "datadome", "vendor_handler", "challenged")
+LANDED = ChallengeOutcome(
+    ChallengeStatus.ABSENT,
+    unread=("arm_probe",),
+    landed_on=challenge_signature.LandedPage("https://app.example/denied", 403, after_click=True),
+)
 _EXTENSION_SOLVED = challenge_signature.SolverExtensionCheck(found=True, solved=True)
 
 
@@ -361,7 +366,7 @@ async def test_real_sandbox_solve_captcha_does_not_click_untrusted_anchor_host(
     await block.generate_async_user_function(block.code, page)()
 
     anchor.click.assert_not_awaited()
-    agent_function.solver_extension_check.assert_awaited_once_with(page)
+    agent_function.solver_extension_check.assert_awaited_once_with(page, time_limit=ANY)
 
 
 @pytest.mark.asyncio
@@ -391,7 +396,7 @@ async def test_real_sandbox_solve_captcha_does_not_click_after_anchor_frame_navi
     await block.generate_async_user_function(block.code, page)()
 
     anchor.click.assert_not_awaited()
-    agent_function.solver_extension_check.assert_awaited_once_with(page)
+    agent_function.solver_extension_check.assert_awaited_once_with(page, time_limit=ANY)
 
 
 @pytest.mark.asyncio
@@ -438,7 +443,7 @@ async def test_real_sandbox_solve_captcha_returns_after_callback_navigation(
     if navigation_solved:
         agent_function.solver_extension_check.assert_not_awaited()
     else:
-        agent_function.solver_extension_check.assert_awaited_once_with(page)
+        agent_function.solver_extension_check.assert_awaited_once_with(page, time_limit=ANY)
     agent_function.solve_recaptcha_token.assert_not_awaited()
 
 
@@ -466,7 +471,7 @@ async def test_real_sandbox_solve_captcha_rejects_prechecked_anchor_without_fres
     await block.generate_async_user_function(block.code, page)()
 
     anchor.click.assert_not_awaited()
-    agent_function.solver_extension_check.assert_awaited_once_with(page)
+    agent_function.solver_extension_check.assert_awaited_once_with(page, time_limit=ANY)
     agent_function.solve_recaptcha_token.assert_awaited_once()
 
 
@@ -494,7 +499,7 @@ async def test_real_sandbox_solve_captcha_falls_through_when_anchor_stays_unchec
     await block.generate_async_user_function(block.code, page)()
 
     anchor.click.assert_awaited_once_with()
-    agent_function.solver_extension_check.assert_awaited_once_with(page)
+    agent_function.solver_extension_check.assert_awaited_once_with(page, time_limit=ANY)
     agent_function.solve_recaptcha_token.assert_not_awaited()
 
 
@@ -522,7 +527,7 @@ async def test_real_sandbox_solve_captcha_falls_through_when_token_lags_checked_
     await block.generate_async_user_function(block.code, page)()
 
     assert await anchor.is_checked() is True
-    agent_function.solver_extension_check.assert_awaited_once_with(page)
+    agent_function.solver_extension_check.assert_awaited_once_with(page, time_limit=ANY)
     agent_function.solve_recaptcha_token.assert_awaited_once()
 
 
@@ -550,7 +555,7 @@ async def test_real_sandbox_solve_captcha_rejects_preexisting_token(
     await block.generate_async_user_function(block.code, page)()
 
     anchor.click.assert_awaited_once_with()
-    agent_function.solver_extension_check.assert_awaited_once_with(page)
+    agent_function.solver_extension_check.assert_awaited_once_with(page, time_limit=ANY)
     agent_function.solve_recaptcha_token.assert_awaited_once()
 
 
@@ -579,7 +584,7 @@ async def test_real_sandbox_solve_captcha_rejects_inconclusive_token_baseline(
     await block.generate_async_user_function(block.code, page)()
 
     anchor.click.assert_awaited_once_with()
-    agent_function.solver_extension_check.assert_awaited_once_with(page)
+    agent_function.solver_extension_check.assert_awaited_once_with(page, time_limit=ANY)
     agent_function.solve_recaptcha_token.assert_awaited_once()
 
 
@@ -612,7 +617,7 @@ async def test_real_sandbox_solve_captcha_bounds_unresponsive_anchor_arm(
     await asyncio.wait_for(block.generate_async_user_function(block.code, page)(), timeout=0.25)
 
     anchor.click.assert_awaited_once_with()
-    agent_function.solver_extension_check.assert_awaited_once_with(page)
+    agent_function.solver_extension_check.assert_awaited_once_with(page, time_limit=ANY)
     agent_function.solve_recaptcha_token.assert_not_awaited()
 
 
@@ -676,12 +681,12 @@ async def test_builtin_reports_whether_an_arm_ran(monkeypatch: pytest.MonkeyPatc
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("result", [True, False])
+@pytest.mark.parametrize("outcome", [SOLVED, ABSENT, LANDED])
 async def test_builtin_records_one_solver_action_with_nested_probe(
     monkeypatch: pytest.MonkeyPatch,
-    result: bool,
+    outcome: ChallengeOutcome,
 ) -> None:
-    outcome = SOLVED if result else ABSENT
+    result = outcome is SOLVED
 
     async def ladder(page: RecordingPage, **_kwargs: object) -> ChallengeOutcome:
         await page.locator("#challenge").click()
@@ -698,7 +703,11 @@ async def test_builtin_records_one_solver_action_with_nested_probe(
     assert actions[0].status == ActionStatus.completed
     assert actions[0].response == str(result).lower()
     assert actions[0].workflow_run_id == "wr_test"
-    assert actions[0].output["challenge"] == outcome.receipt()
+    challenge = actions[0].output["challenge"]
+    assert challenge == outcome.receipt()
+    if outcome is LANDED:
+        landed = ("https://app.example/denied", "403", "true")
+        assert (challenge["landed_on"], challenge["http_status"], challenge["landed_after_click"]) == landed
 
 
 @pytest.mark.asyncio
@@ -710,15 +719,16 @@ async def test_builtin_records_the_receipt_on_an_unsolved_failure(
 ) -> None:
     monkeypatch.setattr(block_module, "solve_challenge", AsyncMock(return_value=outcome))
     page = RecordingPage(FakePage())
+    recorded_output: dict[str, dict[str, str | None]] = {}
 
     with pytest.raises(CodeBlockCaptchaError, match="CAPTCHA could not be solved"):
-        await block_module._code_block_solve_captcha_builtin(page)
+        await block_module._code_block_solve_captcha_builtin(page, recorded_output=recorded_output)
 
     [action] = page.recorded_actions()
     assert action.action_type == ActionType.SOLVE_CAPTCHA
     assert action.status == ActionStatus.failed
     assert action.response == "CodeBlockCaptchaError"
-    assert action.output["challenge"] == outcome.receipt()
+    assert action.output["challenge"] == recorded_output["challenge"] == outcome.receipt()
 
 
 @pytest.mark.asyncio
@@ -1078,7 +1088,7 @@ async def test_hcaptcha_marker_reaches_extension_arm(monkeypatch: pytest.MonkeyP
     page = FakePage(hcaptcha=True)
 
     assert await solve_challenge_ladder(page) is True
-    agent_function.solver_extension_check.assert_awaited_once_with(page)
+    agent_function.solver_extension_check.assert_awaited_once_with(page, time_limit=ANY)
 
 
 @pytest.mark.asyncio
@@ -1113,7 +1123,7 @@ async def test_nested_visible_frame_marker_reaches_extension_arm_with_hcaptcha_b
 
     assert await solve_challenge_ladder(page, probe_child_frames=True) is True
 
-    agent_function.solver_extension_check.assert_awaited_once_with(page)
+    agent_function.solver_extension_check.assert_awaited_once_with(page, time_limit=ANY)
     assert resolve_calls == [captcha_solver_module._HCAPTCHA_ARM_TIMEOUT_SECONDS]
 
 
@@ -1186,7 +1196,7 @@ async def test_nested_visible_marker_after_many_hidden_ones_is_detected(monkeypa
         "a visible match after hidden ones must count"
     )
 
-    agent_function.solver_extension_check.assert_awaited_once_with(page)
+    agent_function.solver_extension_check.assert_awaited_once_with(page, time_limit=ANY)
 
 
 @pytest.mark.asyncio
@@ -1198,7 +1208,7 @@ async def test_page_marker_that_raises_does_not_hide_a_presented_one(monkeypatch
 
     assert await solve_challenge_ladder(page) is True, "an unreadable marker must not read as no challenge"
 
-    agent_function.solver_extension_check.assert_awaited_once_with(page)
+    agent_function.solver_extension_check.assert_awaited_once_with(page, time_limit=ANY)
 
 
 @pytest.mark.asyncio
@@ -1210,7 +1220,7 @@ async def test_page_checkbox_that_raises_does_not_hide_a_presented_one(monkeypat
 
     assert await solve_challenge_ladder(page) is True, "an unreadable checkbox must not read as no challenge"
 
-    agent_function.solver_extension_check.assert_awaited_once_with(page)
+    agent_function.solver_extension_check.assert_awaited_once_with(page, time_limit=ANY)
 
 
 @pytest.mark.asyncio
@@ -1225,7 +1235,7 @@ async def test_nested_marker_that_raises_does_not_hide_a_presented_one(monkeypat
         "an unreadable nested marker must not read as no challenge"
     )
 
-    agent_function.solver_extension_check.assert_awaited_once_with(page)
+    agent_function.solver_extension_check.assert_awaited_once_with(page, time_limit=ANY)
 
 
 @pytest.mark.asyncio
@@ -1457,7 +1467,7 @@ async def test_hcaptcha_arm_bound_cuts_extension_before_default_timeout(monkeypa
     monkeypatch.setattr(captcha_solver_module, "_HCAPTCHA_ARM_TIMEOUT_SECONDS", 0.05)
     monkeypatch.setattr(captcha_solver_module, "_EXTENSION_ARM_TIMEOUT_SECONDS", 5)
 
-    async def slow_solve(_page: FakePage) -> challenge_signature.SolverExtensionCheck:
+    async def slow_solve(_page: FakePage, **_kwargs: object) -> challenge_signature.SolverExtensionCheck:
         await asyncio.sleep(0.1)
         return _EXTENSION_SOLVED
 
@@ -1488,7 +1498,7 @@ async def test_extension_arm_bound_falls_back_to_default_when_no_hcaptcha_marker
     monkeypatch.setattr(captcha_solver_module, "_HCAPTCHA_ARM_TIMEOUT_SECONDS", 5)
     monkeypatch.setattr(captcha_solver_module, "_EXTENSION_ARM_TIMEOUT_SECONDS", 0.05)
 
-    async def slow_solve(_page: FakePage) -> challenge_signature.SolverExtensionCheck:
+    async def slow_solve(_page: FakePage, **_kwargs: object) -> challenge_signature.SolverExtensionCheck:
         await asyncio.sleep(0.1)
         return _EXTENSION_SOLVED
 
@@ -1517,7 +1527,7 @@ async def test_token_arm_skipped_when_ladder_budget_exhausted(monkeypatch: pytes
     monkeypatch.setattr(captcha_solver_module, "_LADDER_BUDGET_SECONDS", 0.1)
     monkeypatch.setattr(captcha_solver_module, "_HCAPTCHA_ARM_TIMEOUT_SECONDS", 0.2)
 
-    async def slow_solve(_page: FakePage) -> None:
+    async def slow_solve(_page: FakePage, **_kwargs: object) -> None:
         await asyncio.sleep(0.25)
 
     agent_function = type(
@@ -1571,29 +1581,34 @@ def test_base_resolver_returns_default_extension_timeout_unchanged(default_timeo
 
 
 class _SlowExtensionSolverAgent(AgentFunction):
-    """A solver whose extension arm outlasts the generic bound; the resolver decides whether it gets room to
-    finish. ``resolved=None`` returns the default unchanged (an unarmed/OSS deployment)."""
+    """A solver whose extension arm outlasts the generic bound; the resolver, or the check itself, decides whether
+    it gets room to finish. ``resolved=None`` returns the default unchanged (an unarmed/OSS deployment)."""
 
-    def __init__(self, *, resolved: float | None) -> None:
+    def __init__(self, *, resolved: float | None = None, extends_by: float | None = None) -> None:
         self._resolved = resolved
+        self._extends_by = extends_by
 
     def resolve_captcha_solver_extension_timeout(self, page: object, default_timeout: float) -> float:
         return default_timeout if self._resolved is None else self._resolved
 
-    async def solver_extension_check(self, page: object) -> challenge_signature.SolverExtensionCheck:
+    async def solver_extension_check(
+        self, page: object, *, time_limit: challenge_signature.SolverTimeLimit | None = None
+    ) -> challenge_signature.SolverExtensionCheck:
+        if time_limit is not None and self._extends_by is not None:
+            time_limit.extend_to(asyncio.get_running_loop().time() + self._extends_by)
         await asyncio.sleep(0.05)
         return _EXTENSION_SOLVED
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize(("resolved", "solved"), [(0.5, True), (None, False)])
+@pytest.mark.parametrize(("widened", "solved"), [({"resolved": 0.5}, True), ({"extends_by": 0.5}, True), ({}, False)])
 async def test_ladder_honors_resolved_extension_timeout(
-    monkeypatch: pytest.MonkeyPatch, resolved: float | None, solved: bool
+    monkeypatch: pytest.MonkeyPatch, widened: dict[str, float], solved: bool
 ) -> None:
-    # Generic bound shrunk below the solve time: only the deployment-resolved (widened) window lets the slow
-    # solver finish; the default cuts it off and the ladder raises. A ladder ignoring the resolver fails here.
+    # Generic bound shrunk below the solve time: only a window that the deployment or its check widened lets the
+    # slow solver finish; the default cuts it off and the ladder raises. A ladder ignoring either fails here.
     monkeypatch.setattr(captcha_solver_module, "_EXTENSION_ARM_TIMEOUT_SECONDS", 0.01)
-    monkeypatch.setattr(app, "AGENT_FUNCTION", _SlowExtensionSolverAgent(resolved=resolved))
+    monkeypatch.setattr(app, "AGENT_FUNCTION", _SlowExtensionSolverAgent(**widened))
     if solved:
         assert await solve_challenge_ladder(FakePage(turnstile=True)) is True
     else:
@@ -1602,9 +1617,12 @@ async def test_ladder_honors_resolved_extension_timeout(
 
 
 @pytest.mark.asyncio
-async def test_a_widened_extension_arm_is_still_cut_at_the_ladder_budget(monkeypatch: pytest.MonkeyPatch) -> None:
+@pytest.mark.parametrize("widened", [{"resolved": 5}, {"extends_by": 5}])
+async def test_a_widened_extension_arm_is_still_cut_at_the_ladder_budget(
+    monkeypatch: pytest.MonkeyPatch, widened: dict[str, float]
+) -> None:
     monkeypatch.setattr(captcha_solver_module, "_LADDER_BUDGET_SECONDS", 0.02)
-    monkeypatch.setattr(app, "AGENT_FUNCTION", _SlowExtensionSolverAgent(resolved=5))
+    monkeypatch.setattr(app, "AGENT_FUNCTION", _SlowExtensionSolverAgent(**widened))
 
     with pytest.raises(CaptchaChallengeUnsolvedError):
         await solve_challenge_ladder(FakePage(turnstile=True))
@@ -1707,7 +1725,7 @@ async def test_visible_cloudflare_challenge_frame_reaches_extension_arm(
 
     assert await solve_challenge_ladder(page, probe_child_frames=probe_child_frames) is True
 
-    agent_function.solver_extension_check.assert_awaited_once_with(page)
+    agent_function.solver_extension_check.assert_awaited_once_with(page, time_limit=ANY)
 
 
 @pytest.mark.asyncio
@@ -1720,7 +1738,7 @@ async def test_builtin_reaches_extension_arm_for_a_visible_cloudflare_challenge_
 
     assert await block_module._code_block_solve_captcha_builtin(page) is True
 
-    agent_function.solver_extension_check.assert_awaited_once_with(page)
+    agent_function.solver_extension_check.assert_awaited_once_with(page, time_limit=ANY)
 
 
 @pytest.mark.asyncio
@@ -1777,7 +1795,7 @@ async def test_an_uncommitted_challenge_frame_matches_on_its_iframe_src(monkeypa
 
     assert await solve_challenge_ladder(page) is True
 
-    agent_function.solver_extension_check.assert_awaited_once_with(page)
+    agent_function.solver_extension_check.assert_awaited_once_with(page, time_limit=ANY)
 
 
 @pytest.mark.asyncio

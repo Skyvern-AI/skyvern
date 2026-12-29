@@ -4,6 +4,7 @@ import type {
   RestoreResult,
 } from "../editor/editorStateSnapshot";
 import { ATTACHMENT_SIZE_LIMIT_BYTES } from "./attachmentLimits";
+import { toBackendYaml } from "@/util/backendYaml";
 import { bidiIsolate } from "@/util/bidiText";
 import { flushBufferedEditorEdits } from "@/hooks/useDeferredLockedEdit";
 import { hashKey } from "@tanstack/react-query";
@@ -83,8 +84,7 @@ import {
   ExclamationTriangleIcon,
   DownloadIcon,
 } from "@radix-ui/react-icons";
-import { createPortal } from "react-dom";
-import { stringify as convertToYAML } from "yaml";
+import { createPortal, flushSync } from "react-dom";
 import { useWorkflowHasChangesStore } from "@/store/WorkflowHasChangesStore";
 import { useWorkflowTitleStore } from "@/store/WorkflowTitleStore";
 import { useEmberActionStore } from "@/store/useEmberActionStore";
@@ -3988,6 +3988,7 @@ export function EmberChat({
     ],
   );
   const textareaRef = useRef<HTMLTextAreaElement | null>(null);
+  const composerHintCopyRef = useRef<HTMLSpanElement>(null);
   const { getSaveData } = useWorkflowHasChangesStore();
   const saveDataGetter = useRef(getSaveData);
   saveDataGetter.current = getSaveData;
@@ -4052,6 +4053,12 @@ export function EmberChat({
     const textarea = textareaRef.current;
     if (!textarea) return;
 
+    // The field is one line high while it measures itself. The chat is taller
+    // for that moment, and Safari and Firefox scroll it up.
+    const chat = scrollRef.current;
+    const chatTop = chat?.scrollTop ?? 0;
+    if (composerHintCopyRef.current)
+      composerHintCopyRef.current.hidden = Boolean(textarea.value);
     textarea.style.height = "auto";
     if (!textarea.value) {
       textarea.style.overflowY = "hidden";
@@ -4061,7 +4068,9 @@ export function EmberChat({
     const newHeight = Math.min(textarea.scrollHeight, 150);
     textarea.style.height = `${newHeight}px`;
     textarea.style.overflowY = newHeight >= 150 ? "auto" : "hidden";
-  }, []);
+    // Setting the same place again would stop a smooth scroll.
+    if (chat && chat.scrollTop !== chatTop) chat.scrollTop = chatTop;
+  }, [scrollRef]);
 
   useEffect(() => {
     adjustTextareaHeight();
@@ -5943,7 +5952,7 @@ export function EmberChat({
           if (options?.applied && !options.keepLocalGraph) {
             reconcileYamlDraftAfterGraphChange(() => {
               const definition = convert(workflow).workflow_definition;
-              return convertToYAML(
+              return toBackendYaml(
                 buildWorkflowYamlDocument({
                   workflow,
                   settings:
@@ -6633,20 +6642,23 @@ export function EmberChat({
     ],
   );
   reconcileCanonicalWorkflowRef.current = reconcileCanonicalWorkflow;
+  const captureTurnSnapshot = useCallback((): TurnSnapshot => {
+    const saveData = saveDataGetter.current();
+    return {
+      snapshot: captureEmberEditorState(editorSnapshotCaptureRef.current),
+      settings: structuredClone(saveData?.settings),
+      reviewBaseline: saveData
+        ? reviewBaselineFromSaveData(saveData)
+        : undefined,
+      hadStagedDraft: false,
+      workflowPersisted: false,
+      titlePersisted: false,
+    };
+  }, []);
   // The canvas is snapshotted before the first draft lands so a failed or rejected turn restores it.
   applyInFlightDraftRef.current = (draft, turnId, reservation, recovery) => {
     if (recovery && !recovery.rollback) {
-      const saveData = saveDataGetter.current();
-      recovery.rollback = {
-        snapshot: captureEmberEditorState(editorSnapshotCaptureRef.current),
-        settings: structuredClone(saveData?.settings),
-        reviewBaseline: saveData
-          ? reviewBaselineFromSaveData(saveData)
-          : undefined,
-        hadStagedDraft: false,
-        workflowPersisted: false,
-        titlePersisted: false,
-      };
+      recovery.rollback = captureTurnSnapshot();
       turnSnapshots.current.set(turnId, recovery.rollback);
     }
     if (
@@ -9889,7 +9901,7 @@ export function EmberChat({
             ...saveData,
             definitionVersion: saveData.workflowDefinitionVersion,
           });
-          workflowYaml = convertToYAML(document);
+          workflowYaml = toBackendYaml(document);
           editorSettingsDigest = withheldEmberSettingsDigest(snapshot);
           submittedSettings = structuredClone(saveData.settings);
           pendingSubmitSettings.current = submittedSettings;
@@ -9916,6 +9928,42 @@ export function EmberChat({
             console.warn("Failed to upload dictation audio:", error);
           }
         }
+
+        const applySavedDraft = (
+          saved: WorkflowApiResponse,
+          ownerTurnId: string | null,
+        ) => {
+          // The editor is locked during a turn, so own edits are older than this turn's draft and part of it.
+          const editedSinceDraft =
+            ownerTurnId !== streamTurnId &&
+            useWorkflowTitleStore.getState().emberMetadataEdits[
+              workflowPermanentId
+            ]?.graphEdited === true;
+          const draftWasShown =
+            ownerTurnId !== null &&
+            turnSnapshots.current.get(ownerTurnId)?.hadStagedDraft === true;
+          if (editedSinceDraft && !draftWasShown) return;
+          let applied = false;
+          // Rendered at once, because the snapshot below reads the canvas of the last render.
+          flushSync(() => {
+            applied = applyWorkflowUpdate(
+              saved,
+              {
+                persisted: true,
+                applied: true,
+                fresh: true,
+                keepLocalGraph: editedSinceDraft,
+              },
+              reservation,
+              submittedSettings,
+            );
+          });
+          if (!applied) return;
+          // A later draft of this turn builds on the saved version, so its Reject returns to that one.
+          canonicalAtSubmit = saved;
+          if (submittedSnapshot)
+            Object.assign(submittedSnapshot, captureTurnSnapshot());
+        };
 
         const handleProcessingUpdate = (payload: EmberProcessingUpdate) => {
           const pendingId = pendingMessageId.current;
@@ -10363,6 +10411,12 @@ export function EmberChat({
             }
             switch (payload.type) {
               case "question_resolved":
+                if (payload.saved_workflow)
+                  applySavedDraft(
+                    payload.saved_workflow,
+                    payload.interaction.account_group_review
+                      ?.proposal_owner_turn_id ?? null,
+                  );
                 setQuestionInteractions((current) =>
                   current.map((item) =>
                     item.interaction_id === payload.interaction.interaction_id
@@ -10787,6 +10841,7 @@ export function EmberChat({
       requeueSteers,
       restoreSteersToComposer,
       captureEmberEvent,
+      captureTurnSnapshot,
       createCanonicalRecovery,
       onWorkflowPersisted,
       onRecordTask,
@@ -12663,10 +12718,7 @@ export function EmberChat({
   };
 
   const recordTaskDisabled =
-    !onRecordTask ||
-    !canRecordTask ||
-    demonstrationUnavailable ||
-    startupPending;
+    !onRecordTask || !canRecordTask || demonstrationUnavailable;
   const recordTaskUnavailableReason =
     authoringUnavailableReason ??
     (demonstrationUnavailable
@@ -14356,16 +14408,16 @@ export function EmberChat({
                   />
                 </button>
               ) : null}
-              {/* A textarea does not grow with its placeholder, so this copy gives the cell the height that the hint needs. */}
-              {!inputValue ? (
-                <span
-                  aria-hidden
-                  className="invisible whitespace-pre-wrap break-words py-2 text-sm leading-6 [grid-area:1/1] max-md:text-base"
-                  style={{ textIndent: composerSkillIndent || undefined }}
-                >
-                  {composerHint}
-                </span>
-              ) : null}
+              {/* A textarea does not grow with its placeholder, so this copy gives the cell the height that the hint needs.
+                  adjustTextareaHeight hides it once there is text, after it has read the chat's place. */}
+              <span
+                ref={composerHintCopyRef}
+                aria-hidden
+                className="invisible whitespace-pre-wrap break-words py-2 text-sm leading-6 [grid-area:1/1] max-md:text-base"
+                style={{ textIndent: composerSkillIndent || undefined }}
+              >
+                {composerHint}
+              </span>
               <textarea
                 ref={setTextareaRef}
                 data-testid="ember-composer"

@@ -43,6 +43,7 @@ import {
   scopeOfNode,
 } from "./doc/docGraphEdits";
 import { shouldKeepExistingEdgeForInsertion } from "./workflowInsertion";
+import { unshownDefinition } from "./workflowVersionFromSaveData";
 
 function minimalTaskBlock(
   overrides: { engine?: RunEngine; engine_pinned?: boolean } = {},
@@ -1019,7 +1020,7 @@ describe("editor save keeps unedited block fields", () => {
   ) => {
     const loaded = getElements(
       canvas.workflow_definition.blocks,
-      SETTINGS,
+      { ...SETTINGS, unshown: unshownDefinition(canvas.workflow_definition) },
       true,
     );
     const { nodes, edges } = change({
@@ -1028,7 +1029,8 @@ describe("editor save keeps unedited block fields", () => {
     });
     const blocks = keepUneditedBlockFields(
       getWorkflowBlocks(nodes, edges),
-      saved,
+      nodes,
+      saved.workflow_definition.blocks,
     );
     const byLabel: Record<string, Record<string, unknown>> = {};
     const index = (list: Array<unknown>) =>
@@ -1081,7 +1083,7 @@ describe("editor save keeps unedited block fields", () => {
       ),
       edit: editCode("verify"),
       expected: {
-        gate: { branch_conditions: [{ id: "new-1" }, { id: "new-2" }] },
+        gate: { branch_conditions: gateBranches },
       },
     },
     {

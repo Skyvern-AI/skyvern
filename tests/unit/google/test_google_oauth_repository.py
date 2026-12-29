@@ -1953,6 +1953,36 @@ async def test_gmail_send_authorization_asks_for_a_reconnect_only_when_reconnect
 
 
 @pytest.mark.asyncio
+async def test_disconnect_revokes_at_google_only_with_the_last_connection_to_the_account(
+    monkeypatch: pytest.MonkeyPatch, repo: GoogleOAuthRepository, engine: AsyncEngine, gmail_send_oauth: SimpleNamespace
+) -> None:
+    """Disconnecting one connection ended Google's access for every other connection to the same account."""
+    connections = GoogleOAuthCredentialModel.__table__
+    for credential_id in ("goac_drive", "goac_gmail"):
+        await _seed_active_credential(repo, credential_id, f"nonce-{credential_id}", client_id="123-web")
+    async with engine.begin() as conn:
+        await conn.execute(update(connections).values(google_subject="subject-1"))
+        await conn.execute(
+            update(connections).where(connections.c.id == "goac_gmail").values(organization_id="o_other")
+        )
+    revoked_at_google: list[str] = []
+
+    def google(request: httpx.Request) -> httpx.Response:
+        revoked_at_google.extend(parse_qs(request.content.decode())["token"])
+        return httpx.Response(200)
+
+    client = httpx.AsyncClient(transport=httpx.MockTransport(google))
+    monkeypatch.setattr(google_oauth_service.httpx, "AsyncClient", lambda: client)
+    monkeypatch.setattr(google_oauth_service.encryptor.decrypt, "side_effect", lambda ciphertext, _method: ciphertext)
+
+    assert await google_oauth_service.revoke_credential("o_test", "goac_drive")
+    assert revoked_at_google == []
+
+    assert await google_oauth_service.revoke_credential("o_other", "goac_gmail")
+    assert revoked_at_google == ["cipher-goac_gmail"]
+
+
+@pytest.mark.asyncio
 async def test_gmail_send_dispatch_rejected_attempt_is_reclaimed_once_per_reading(repo: GoogleOAuthRepository) -> None:
     claim = await repo.claim_gmail_send_dispatch(
         organization_id="o_test",

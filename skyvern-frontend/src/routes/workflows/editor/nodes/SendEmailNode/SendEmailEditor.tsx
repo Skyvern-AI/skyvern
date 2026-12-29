@@ -40,7 +40,7 @@ import {
 } from "../../constants";
 import { helpTooltips } from "../../helpContent";
 import { useIsFirstBlockInWorkflow } from "../../hooks/useIsFirstNodeInWorkflow";
-import { splitEmailList } from "../../workflowEditorUtils";
+import { attachmentsFromText } from "../../workflowEditorUtils";
 import { EmailBodyFormatSelect } from "../components/EmailBodyFormatSelect";
 import { WorkflowBlockParameterSelect } from "../WorkflowBlockParameterSelect";
 import { type SendEmailNode, type SendEmailNodeData } from "./types";
@@ -276,7 +276,7 @@ function SendEmailFields({
       />
     </div>
   );
-  const attachmentEntries = splitEmailList(fileAttachments);
+  const attachmentEntries = attachmentsFromText(fileAttachments);
   const attachDownloads = attachmentEntries.includes(
     SKYVERN_DOWNLOAD_DIRECTORY,
   );
