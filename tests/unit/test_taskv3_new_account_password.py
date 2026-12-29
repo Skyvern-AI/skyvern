@@ -48,9 +48,13 @@ _NEW = {"account": "new", "task_on_accounts": "", "task_on_passwords": "", "task
 class _Caller(_ScriptedCaller):
     """Sends the run's own placeholder where the script says _PLACEHOLDER."""
 
+    offers_as_expected = True
+
     async def call(self, **kwargs: Any) -> dict[str, Any]:
-        for placeholder in skyvern_context.ensure_context().new_account_passwords:
+        passwords = skyvern_context.ensure_context().new_account_passwords
+        for placeholder in passwords:
             self._script = json.loads(json.dumps(self._script).replace(_PLACEHOLDER, placeholder))
+        self.offers_as_expected &= ("generated_password" in json.dumps(kwargs["tools"])) == bool(passwords)
         return await super().call(**kwargs)
 
 
@@ -81,17 +85,19 @@ async def _run(
             raise OSError("the database does not answer")
         page.calls.append(("handed over", {"text": password}))
 
+    caller = _Caller(script)
     skyvern_context.set(context)
     try:
         outcome = await run_task_v3_agent_loop(
             page_provider=_fixed_page_provider(page),
-            llm_caller=_Caller(script),
+            llm_caller=caller,
             starting_url="https://example.test/",
             on_new_account_password=hand_over,
             **run,
         )
     finally:
         skyvern_context.reset()
+    assert caller.offers_as_expected, "`type` has its input for a generated password from the first one on"
     seen = {"fill": "typed", "type": "typed", "handed over": "handed over", "mask": "covered"}
     return outcome, [(seen[name], call.get("text")) for name, call in page.calls if name in seen]
 
@@ -121,8 +127,10 @@ async def test_only_the_page_and_the_output_get_the_password(
         context,
         [
             [(NEW_ACCOUNT_PASSWORD_TOOL, {**_NEW, "length": 10, "symbols": "&_"})],
-            [("type", {"selector": "#password", "text": _PLACEHOLDER})],
-            [("type", {"selector": "#repeat", "text": _PLACEHOLDER})],
+            [("type", {"selector": "#password", "generated_password": _PLACEHOLDER})],
+            [("type", {"selector": "#repeat", "generated_password": _PLACEHOLDER[:-1]})],
+            [("type", {"selector": "#repeat", "generated_password": _PLACEHOLDER})],
+            [("type", {"selector": "#note", "text": _PLACEHOLDER[:-1]})],
             *[
                 [("click", {"selector": "#submit"})],
                 [("type", {"selector": "#password", "text": _PLACEHOLDER})],
@@ -130,7 +138,7 @@ async def test_only_the_page_and_the_output_get_the_password(
             * asked_again,
             [("type", {"selector": "#widget", "text": _PLACEHOLDER})],
             [("navigate", {"url": "https://example.org/"})],
-            [("type", {"selector": "#password", "text": _PLACEHOLDER})],
+            [("type", {"selector": "#password", "generated_password": _PLACEHOLDER})],
             [("finish", finish)],
         ],
         failed_writes=failed_writes,
@@ -138,12 +146,18 @@ async def test_only_the_page_and_the_output_get_the_password(
     )
 
     ((placeholder, password),) = context.new_account_passwords.items()
+    # Ordinary text goes in twice: without its last character, then whole.
+    as_written = [text for _, text in texts if text and text.startswith(_PLACEHOLDER[:-2])]
+    assert as_written[-1] == _PLACEHOLDER[:-1]
+    texts = [(event, text) for event, text in texts if text not in as_written]
     assert texts == [(event, None if event == "covered" else password) for event in order]
     assert len(password) == 10 and set(password) & set(string.punctuation) == {"_"}
     assert outcome.extracted_output == {"password": password}
     assert password not in outcome.reason + json.dumps(outcome.messages)
     refusal = "was first typed on https://example.test, and this field is on https://example.org."
     assert json.dumps(outcome.messages).count(refusal) == 2
+    incomplete = f"takes only the whole placeholder of a password that this run made ({placeholder})."
+    assert json.dumps(outcome.messages).count(incomplete) == 1
     assert placeholder not in outcome.reason and "new_account_password in the run's output" in outcome.reason
     assert password in context.runtime_secret_values
 
