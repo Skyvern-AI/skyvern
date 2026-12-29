@@ -26,6 +26,9 @@ SAFE_REDIRECT_STATUS_CODES = {301, 302, 303, 307, 308}
 BLOCKED_HOST_ALLOWLIST_HINT = "The host is blocked by SSRF protection. Self-hosted deployments can add the host to ALLOWED_HOSTS or set ENABLE_URL_VALIDATION=false."
 MAX_SAFE_REDIRECTS = 10
 
+# The longest name that DNS allows.
+_HOST_NAME_MAX_LENGTH = 253
+
 # getaddrinfo codes that mean the resolver answered "this name has no address", as opposed to
 # EAI_AGAIN/EAI_FAIL, which mean the resolver could not answer at all. EAI_NODATA is absent on
 # some platforms and folded into EAI_NONAME on others.
@@ -356,6 +359,9 @@ def resolve_fetch_host_ips(host: str, *, ignore_kill_switch: bool = False) -> tu
         if not allowed and is_blocked_ip(normalized_ip):
             raise BlockedHost(host=host)
         return (str(normalized_ip),)
+
+    if len(normalized) > _HOST_NAME_MAX_LENGTH:
+        raise UnresolvableHost(host=host)
 
     try:
         infos = socket.getaddrinfo(normalized, None, type=socket.SOCK_STREAM)
