@@ -206,6 +206,7 @@ describe("getWorkflowErrors", () => {
       prompt: "Read the total",
       user_owned_goal: true,
       code_edited_by_hand: true,
+      waits_for_page: true,
       continue_on_failure: false,
       next_loop_on_failure: false,
       model: null,
@@ -221,11 +222,18 @@ describe("getWorkflowErrors", () => {
     } as unknown as WorkflowApiResponse;
 
     expect(getWorkflowErrors(nodes, undefined, false)).toEqual([]);
-    expect(getWorkflowBlocks(nodes, edges)[0]).toMatchObject({
+    const [saved] = keepUneditedBlockFields(
+      getWorkflowBlocks(nodes, edges),
+      nodes,
+      [stored],
+    );
+    expect(saved).toMatchObject({
       code_edited_by_hand: true,
+      waits_for_page: true,
     });
     expect(convert(source).workflow_definition.blocks[0]).toMatchObject({
       code_edited_by_hand: true,
+      waits_for_page: true,
     });
   });
 
@@ -950,7 +958,7 @@ describe("editor save keeps unedited block fields", () => {
       export_data_schema: null,
       next_block_label: null,
     }),
-    { ...code("verify"), model: { model_name: "" } },
+    { ...code("verify"), model: { model_name: "" }, waits_for_page: true },
   ];
   const nullEnds = workflow([
     code("start", "check"),
@@ -1084,7 +1092,7 @@ describe("editor save keeps unedited block fields", () => {
       saved: workflow(ticket),
       edit: editCode("verify"),
       expected: {
-        verify: { code: "x = 'edited'", model: null },
+        verify: { code: "x = 'edited'", model: null, waits_for_page: true },
         login: {
           title: "Log in to the site",
           complete_criterion: null,
