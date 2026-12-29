@@ -11,11 +11,12 @@ import structlog
 
 from skyvern.constants import PROXY_TRANSPORT_NAV_ERRORS
 from skyvern.exceptions import (
-    GMAIL_NEEDS_RECONNECT_REASON,
+    MAILBOX_NEEDS_RECONNECT_REASONS,
     NO_ADDRESS_RECORD_NAV_ERROR_MARKER,
     UNREACHABLE_HOST_NAV_ERROR_MARKER,
     CaptchaSolveError,
     FailedToNavigateToUrl,
+    MailboxProvider,
     UnreachableNavigationHost,
 )
 from skyvern.forge.sdk.schemas.har_evidence import (
@@ -702,7 +703,7 @@ def failure_category_for_exception_name(exception_name: str) -> list[dict]:
 
 # Bump when the taxonomy or the category->component mapping below changes, so a frozen
 # coverage baseline stays reproducible per classifier_version.
-CLASSIFIER_VERSION = 13
+CLASSIFIER_VERSION = 14
 FAILURE_ATTRIBUTION_SCHEMA_VERSION = 1
 
 # Bounded sentinels — neither is an infra component id.
@@ -771,7 +772,10 @@ UNSOLVED_CAPTCHA_BEFORE_BROWSER_LOSS_REASON_CODE = "unsolved_captcha_before_brow
 SITE_THROTTLE_REASON_CODE = "site_throttle"
 EXTERNAL_SERVICE_THROTTLE_REASON_CODE = "external_service_throttle"
 SIGN_IN_FORM_VISIBLE_REASON_CODE = "sign_in_form_visible"
-GMAIL_NEEDS_RECONNECT_REASON_CODE = "gmail_needs_reconnect"
+MAILBOX_NEEDS_RECONNECT_REASON_CODES: dict[MailboxProvider, str] = {
+    "gmail": "gmail_needs_reconnect",
+    "outlook": "outlook_needs_reconnect",
+}
 SAVED_PROFILE_SIGNED_OUT_REASON_CODE = "saved_profile_signed_out"
 # Marks a primary entry written by the model-based failure classifier, so a reader can tell it from a rule's.
 FAILURE_CLASSIFIER_V2_REASON_CODE = "failure_classifier_v2"
@@ -799,7 +803,7 @@ OUTPUT_ONLY_ANTI_BOT_REASON_CODES = frozenset(
 OUTPUT_ONLY_LABEL_REASON_CODES = frozenset(
     {
         SIGN_IN_FORM_VISIBLE_REASON_CODE,
-        GMAIL_NEEDS_RECONNECT_REASON_CODE,
+        *MAILBOX_NEEDS_RECONNECT_REASON_CODES.values(),
         SAVED_PROFILE_SIGNED_OUT_REASON_CODE,
         TASK_V2_ROOT_USER_ERRORS_REASON_CODE,
         FINAL_HAR_USER_MATCH_REASON_CODE,
@@ -857,15 +861,15 @@ def with_sign_in_form_visible(categories: list[dict] | None) -> list[dict]:
     return [*(categories or []), sign_in]
 
 
-def with_gmail_needs_reconnect(categories: list[dict] | None) -> list[dict]:
+def with_mailbox_needs_reconnect(categories: list[dict] | None, provider: MailboxProvider) -> list[dict]:
     # CREDENTIAL_ERROR would trigger credential fallback even as a secondary entry.
     return with_diagnostic_entry(
         categories,
         {
             "category": FailureCategory.WRONG_PAGE_STATE.value,
             "confidence_float": 1.0,
-            "reason_code": GMAIL_NEEDS_RECONNECT_REASON_CODE,
-            "reasoning": GMAIL_NEEDS_RECONNECT_REASON,
+            "reason_code": MAILBOX_NEEDS_RECONNECT_REASON_CODES[provider],
+            "reasoning": MAILBOX_NEEDS_RECONNECT_REASONS[provider],
         },
     )
 
@@ -1120,7 +1124,7 @@ _REASON_CODE_LITERALS = frozenset(
         UNSOLVED_CAPTCHA_BEFORE_BROWSER_LOSS_REASON_CODE,
         WORKER_CONTAINER_RESTARTED_REASON_CODE,
         SIGN_IN_FORM_VISIBLE_REASON_CODE,
-        GMAIL_NEEDS_RECONNECT_REASON_CODE,
+        *MAILBOX_NEEDS_RECONNECT_REASON_CODES.values(),
         SAVED_PROFILE_SIGNED_OUT_REASON_CODE,
         HAR_ANTI_BOT_DIAGNOSTIC_REASON_CODE,
         FAILURE_CLASSIFIER_V2_REASON_CODE,

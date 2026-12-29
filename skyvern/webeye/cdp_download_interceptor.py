@@ -387,12 +387,13 @@ _WEB_PAGE_TYPES = frozenset("asp aspx ashx asmx axd php jsp jspx jspa jsf faces 
 
 _FILENAME_PATH_SEPARATOR_RE = re.compile(r"[\\/]+")
 _FILENAME_CONTROL_CHAR_RE = re.compile(r"[\x00-\x1f\x7f]")
+# "#" and "%" would change the name in an address.
+_FILENAME_FORBIDDEN_CHAR_RE = re.compile(rf"[{file_api.FILENAME_FORBIDDEN_CHARS}#%]")
 _WINDOWS_DRIVE_RE = re.compile(r"^[A-Za-z]:[\\/]")
 
 # The variable a download filename template uses to keep the site's own name, e.g.
 # "{{ fund }}_{{ original_filename }}". It renders to a marker rather than to the name itself,
 # because the name only exists once the download lands; the marker is substituted at rename time.
-# Built from unreserved characters so the percent-encoding the renderer applies leaves it intact.
 ORIGINAL_FILENAME_TEMPLATE_VARIABLE = "original_filename"
 ORIGINAL_FILENAME_MARKER = "__skyvern_original_filename__"
 _ORIGINAL_FILENAME_JINJA_RE = re.compile(r"\{\{\s*" + ORIGINAL_FILENAME_TEMPLATE_VARIABLE + r"\s*\}\}")
@@ -1238,9 +1239,11 @@ def _split_file_type(name: str, source_extension: str) -> tuple[str, str]:
 
 
 def _download_suffix_stem_and_extension(download_suffix: str, source_extension: str) -> tuple[str, str]:
-    name = Path(_marked_download_suffix(download_suffix)).name  # defensive: never let a suffix escape the dir
+    name = _FILENAME_CONTROL_CHAR_RE.sub("", _marked_download_suffix(download_suffix))
+    # Without a separator or "..", the name cannot leave its folder.
+    name = _FILENAME_FORBIDDEN_CHAR_RE.sub("_", name).strip(" .")
     stem, suffix_ext = _split_file_type(name, source_extension)
-    return stem, suffix_ext or source_extension or ""
+    return stem, suffix_ext or file_api.sanitize_filename(source_extension)
 
 
 def original_filename_stem(original_filename: str | None, source_extension: str) -> str:
@@ -1253,7 +1256,7 @@ def original_filename_stem(original_filename: str | None, source_extension: str)
     name = normalize_download_filename(Path(original_filename or "").name)
     extension = Path(name).suffix
     stem, _ = _split_file_type(name, extension if extension[1:].lower() in _WEB_PAGE_TYPES else source_extension)
-    return _truncate_utf8_to_bytes(stem, _MAX_DOWNLOAD_FILENAME_BYTES).strip(" .")
+    return file_api.sanitize_filename(_truncate_utf8_to_bytes(stem, _MAX_DOWNLOAD_FILENAME_BYTES).strip(" ."))
 
 
 def _truncate_utf8_to_bytes(value: str, max_bytes: int) -> str:
@@ -1267,10 +1270,11 @@ def append_download_extension_if_missing(filename: str, extension: str) -> str:
     return f"{filename}{extension}"
 
 
-def _unique_download_filename(stem: str, extension: str, existing_names: set[str]) -> str:
-    existing_names = {file_api.sanitize_filename(Path(name).name) for name in existing_names}
-    stem = file_api.sanitize_filename(stem).strip(" .") or "download"
-    extension = file_api.sanitize_filename(extension)
+def dedupe_download_filename(stem: str, extension: str, existing_names: set[str]) -> str:
+    """``stem`` and ``extension`` are clean already: this only adds a counter and keeps the limit of 255 bytes."""
+    existing_names = {Path(name).name for name in existing_names}
+    existing_names |= {file_api.sanitize_filename(name) for name in existing_names}
+    stem = stem.strip(" .") or "download"
     counter = 1
     while True:
         counter_suffix = "" if counter == 1 else f"_{counter - 1}"
@@ -1281,7 +1285,7 @@ def _unique_download_filename(stem: str, extension: str, existing_names: set[str
             stem,
             _MAX_DOWNLOAD_FILENAME_BYTES - len(counter_suffix.encode("utf-8")) - len(bounded_extension.encode("utf-8")),
         ).strip(" .")
-        candidate = file_api.sanitize_filename(f"{bounded_stem}{counter_suffix}{bounded_extension}")
+        candidate = f"{bounded_stem}{counter_suffix}{bounded_extension}"
         if candidate not in existing_names:
             return candidate
         counter += 1
@@ -1296,7 +1300,9 @@ def unique_download_filename(filename: str, source_extension: str, existing_name
         else ""
     )
     stem = candidate[: -len(extension)] if extension else candidate
-    return _unique_download_filename(stem, extension, existing_names)
+    return dedupe_download_filename(
+        file_api.sanitize_filename(stem), file_api.sanitize_filename(extension), existing_names
+    )
 
 
 def download_filename_from_suffix(
@@ -1309,7 +1315,7 @@ def download_filename_from_suffix(
     stem, ext = _download_suffix_stem_and_extension(download_suffix, source_extension)
     if ORIGINAL_FILENAME_MARKER in stem:
         stem = stem.replace(ORIGINAL_FILENAME_MARKER, original_filename_stem(original_filename, source_extension))
-    return _unique_download_filename(stem, ext, existing_names)
+    return dedupe_download_filename(stem, ext, existing_names)
 
 
 def is_download_response(headers: dict[str, str], status_code: int, resource_type: str = "") -> bool:

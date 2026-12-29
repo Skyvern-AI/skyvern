@@ -2,13 +2,20 @@ import re
 from collections.abc import Mapping
 from datetime import UTC, datetime
 from enum import StrEnum
-from typing import Annotated
+from typing import Annotated, NamedTuple
 
 from pydantic import AfterValidator, BaseModel, Field
 
 DEFAULT_EMAIL_SENDER = "hello@skyvern.com"
 GMAIL_ORGANIZE_UNCERTAIN_ERROR_CODE = "gmail_organize_uncertain"
 GMAIL_TRIGGER_EMAIL_UNAVAILABLE_ERROR_CODE = "gmail_trigger_email_unavailable"
+OUTLOOK_TRIGGER_EMAIL_UNAVAILABLE_ERROR_CODE = "outlook_trigger_email_unavailable"
+
+
+class OutlookTriggerEmail(NamedTuple):
+    message_id: str
+    folder: str
+    counts_only: bool
 
 
 class EmailBodyFormat(StrEnum):
@@ -47,7 +54,7 @@ CONNECTED_ACCOUNT_OWNER_UNCONFIRMED_REASON = (
 )
 
 CONNECTED_ACCOUNT_EMBER_TEST_RUN_REASON = (
-    "Ember test runs can't use this Gmail account, including runs started with Test end-to-end; save the"
+    "Ember test runs can't use this {provider} account, including runs started with Test end-to-end; save the"
     " workflow and run it to use this account."
 )
 
@@ -85,7 +92,7 @@ ORGANIZE_MESSAGE_ID_REASON = (
     "any email in the mailbox. To change the email that started the run, turn on Use the email that started this "
     "agent (`trigger_email: true`)."
 )
-TRIGGER_EMAIL_NATIVE_ONLY_REASON = "trigger_email needs a Gmail account connected through Skyvern's own Google sign-in"
+TRIGGER_EMAIL_NATIVE_ONLY_REASON = "trigger_email needs a native Gmail or Outlook account"
 INBOX_FILTER_FIELDS = ("unread_only", "skip_label", "received_since_run_start", "received_after", "max_wait_seconds")
 INBOX_FILTERS_WITH_ONE_EMAIL_REASON = (
     "Unread only, skip label, received after and wait search the inbox, so they do not apply to one email: remove the "

@@ -5,7 +5,7 @@ from typing import Any, Literal
 from pydantic import BaseModel, Field, PrivateAttr, field_validator
 
 from skyvern.constants import ERROR_CODE_REASONING_MAX_LENGTH
-from skyvern.exceptions import GMAIL_NEEDS_RECONNECT_REASON
+from skyvern.exceptions import MAILBOX_NEEDS_RECONNECT_REASONS, MailboxProvider
 
 
 class ErrorType(StrEnum):
@@ -186,9 +186,11 @@ class GetTOTPVerificationCodeError(SkyvernDefinedError):
         super().__init__(reasoning=reasoning)
 
 
-class GmailNeedsReconnectError(SkyvernDefinedError):
+class MailboxNeedsReconnectError(SkyvernDefinedError):
     error_code: str = "OTP_ERROR"
-    reasoning: str = GMAIL_NEEDS_RECONNECT_REASON
+
+    def __init__(self, provider: MailboxProvider) -> None:
+        super().__init__(reasoning=MAILBOX_NEEDS_RECONNECT_REASONS[provider])
 
 
 class TimeoutGetTOTPVerificationCodeError(SkyvernDefinedError):

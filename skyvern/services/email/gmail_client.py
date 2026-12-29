@@ -16,8 +16,8 @@ from skyvern.forge.sdk.integrations.google.client import (
     error_from_response,
     is_rate_limit_refusal,
 )
-from skyvern.forge.sdk.integrations.http import compute_backoff
-from skyvern.services.email.response_limits import EMAIL_MAX_RESPONSE_BYTES, ResponseTooLargeError, get_capped
+from skyvern.forge.sdk.integrations.http import ResponseTooLargeError, compute_backoff
+from skyvern.services.email.response_limits import EMAIL_MAX_RESPONSE_BYTES, get_capped
 
 GMAIL_API_BASE = "https://gmail.googleapis.com/gmail/v1"
 GMAIL_RATE_LIMIT_REASONS = RATE_LIMIT_REASONS

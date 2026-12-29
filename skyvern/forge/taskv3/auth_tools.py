@@ -24,9 +24,10 @@ import structlog
 
 from skyvern.config import settings
 from skyvern.exceptions import (
-    GMAIL_NEEDS_RECONNECT_REASON,
+    MAILBOX_NEEDS_RECONNECT_REASONS,
     FailedToGetTOTPVerificationCode,
-    GmailNeedsReconnect,
+    MailboxNeedsReconnect,
+    MailboxProvider,
     NoTOTPSecretFound,
     NoTOTPVerificationCodeFound,
     SkyvernHTTPException,
@@ -346,7 +347,7 @@ class VerificationFailure(StrEnum):
     LINK_URL_UNUSABLE = "link_url_unusable"
     LINK_OPEN_FAILED = "link_open_failed"
     LINK_REJECTED_BY_SITE = "link_rejected_by_site"
-    GMAIL_NEEDS_RECONNECT = "gmail_needs_reconnect"
+    MAILBOX_NEEDS_RECONNECT = "mailbox_needs_reconnect"
 
 
 @dataclass
@@ -669,6 +670,8 @@ def build_auth_tools(
     # polls were failing at its timeout. One says little about the source; a second in a row is a
     # verdict on it. Shared by both tools, like the budget, because they drain one source.
     empty_answer_streak = 0
+    # The lost mailbox that an answer has named. The next call then waits for a person's code.
+    lost_mailbox: MailboxProvider | None = None
     # Fresh per poll call, so a code poll never marks a link poll's email as already read.
     last_poll_contexts: (
         tuple[EmailOTPVerificationContext, RawOTPVerificationContext, WebhookOTPVerificationContext] | None
@@ -761,11 +764,46 @@ def build_auth_tools(
         state.awaiting_link_since = state.link_wait_since = time.monotonic()
         return ToolResult.error(once)
 
+    def _mailbox_lost(
+        provider: MailboxProvider,
+        expected_otp_type: OTPType,
+        time_left: float,
+        *,
+        other_inbox_connected: bool = False,
+        waited_for_person: bool = False,
+    ) -> ToolResult:
+        """The run's reason tells a person to reconnect; the model hears what can still bring the value in this run."""
+        spent = _budget_spent(time_left)
+        is_code = expected_otp_type == OTPType.TOTP
+        if not is_code:
+            # Not armed: the agent may still sign in another way, and only it can see whether that worked.
+            state.awaiting_link_since = time.monotonic()
+        elif spent or not other_inbox_connected:
+            state.arm(VerificationFailure.MAILBOX_NEEDS_RECONNECT, _CODE_TOOL)
+        reason = state.last_status = MAILBOX_NEEDS_RECONNECT_REASONS[provider]
+        if spent:
+            return ToolResult.error(reason)
+        lost = f"Skyvern can't read the {provider.capitalize()} account that this login's mail goes to"
+        if other_inbox_connected:
+            return ToolResult.error(
+                f"{lost}. Another inbox may still receive it; {_time_left(time_left)}."
+                f"{_sources_checked(expected_otp_type)}"
+            )
+        value = "code" if is_code else "sign-in link"
+        if waited_for_person:
+            return ToolResult.error(f"No person has entered the {value} yet; {_time_left(time_left)}.")
+        return ToolResult.error(
+            f"{lost} until a person reconnects it in Integrations. Call this again to wait for a person to enter the "
+            f"{value}; {_time_left(time_left)}."
+        )
+
     async def _poll(expected_otp_type: OTPType) -> ToolResult | OTPValue:
         """One budget-accounted polling slice. A ToolResult is the model-facing answer to return as-is."""
-        nonlocal first_poll_started_at, empty_answer_streak, last_poll_contexts
+        nonlocal first_poll_started_at, empty_answer_streak, last_poll_contexts, lost_mailbox
         remaining = state.remaining_budget_seconds
         if remaining < _MIN_SLICE_SECONDS:
+            if lost_mailbox is not None:
+                return _mailbox_lost(lost_mailbox, expected_otp_type, remaining)
             return _budget_exhausted(expected_otp_type)
         if first_poll_started_at is None:
             first_poll_started_at = datetime.utcnow()
@@ -777,7 +815,7 @@ def build_auth_tools(
             if is_code and offer_link_tool
             else None
         )
-        email_context = EmailOTPVerificationContext()
+        email_context = EmailOTPVerificationContext(lost_mailbox_reported=lost_mailbox is not None)
         raw_context = RawOTPVerificationContext()
         webhook_context = WebhookOTPVerificationContext()
         last_poll_contexts = (email_context, raw_context, webhook_context)
@@ -824,24 +862,18 @@ def build_auth_tools(
             # A slice that delivered says nothing about why a later request came up empty.
             last_poll_contexts = None
             return otp_value
-        except GmailNeedsReconnect as exc:
+        except MailboxNeedsReconnect as exc:
             empty_answer_streak = 0
-            time_left = remaining - _charged()
-            may_still_arrive = exc.other_inbox_connected and not _budget_spent(time_left)
-            if not is_code:
-                # Not armed: the agent may still sign in another way, and only it can see whether that worked.
-                state.awaiting_link_since = time.monotonic()
-            elif not may_still_arrive:
-                state.arm(VerificationFailure.GMAIL_NEEDS_RECONNECT, _CODE_TOOL)
-            state.last_status = GMAIL_NEEDS_RECONNECT_REASON
-            if may_still_arrive:
-                # The reason tells a person to reconnect and run again, but this wait can still succeed.
-                return ToolResult.error(
-                    "Skyvern can't read the Gmail account that this login's mail goes to. Another inbox may still "
-                    f"receive it; {_time_left(time_left)}.{_sources_checked(expected_otp_type)}"
-                )
-            return ToolResult.error(GMAIL_NEEDS_RECONNECT_REASON)
+            lost_mailbox = exc.provider
+            return _mailbox_lost(
+                exc.provider,
+                expected_otp_type,
+                remaining - _charged(),
+                other_inbox_connected=exc.other_inbox_connected,
+                waited_for_person=email_context.lost_mailbox_reported,
+            )
         except (NoTOTPVerificationCodeFound, FailedToGetTOTPVerificationCode) as exc:
+            lost_mailbox = None
             elapsed = _charged()
             if not is_code and state.polling_spent_seconds + elapsed >= state.budget_seconds:
                 return _budget_exhausted(expected_otp_type)

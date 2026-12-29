@@ -117,7 +117,7 @@ from skyvern.forge.sdk.services.request_reads import RequestReads
 from skyvern.forge.sdk.trace import traced
 from skyvern.forge.sdk.workflow.models.block import BaseTaskBlock, BlockTypeVar, CodeFailure, PageOperationBudget
 from skyvern.forge.sdk.workflow.retry_policy import WORKFLOW_WEBHOOK_HTTP_TIMEOUT_SECONDS
-from skyvern.schemas.emails import EmailOrganizeAction
+from skyvern.schemas.emails import EmailOrganizeAction, OutlookTriggerEmail
 from skyvern.schemas.run_enums import RunEngine, RunType
 from skyvern.schemas.workflow_run_groups import DEFAULT_RUN_GROUP_LIMITS, RunGroupLimits
 from skyvern.schemas.workflows import BlockResult, CodeBlockFailureKind, FileStorageType, FileUploadDestination
@@ -3729,6 +3729,11 @@ class AgentFunction:
 
     async def revoke_departed_microsoft_credential(self, organization_id: str, credential_id: str) -> bool:
         return False
+
+    async def outlook_trigger_email(
+        self, organization_id: str, workflow_run_id: str, credential_id: str
+    ) -> OutlookTriggerEmail | None:
+        return None
 
     async def get_microsoft_credentials(
         self,

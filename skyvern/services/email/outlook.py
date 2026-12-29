@@ -12,6 +12,7 @@ from urllib.parse import parse_qs, quote, urlparse
 import httpx
 import structlog
 
+from skyvern.forge.sdk.integrations.http import ResponseTooLargeError
 from skyvern.forge.sdk.integrations.microsoft.client import (
     GRAPH_API_BASE,
     RETRYABLE_STATUSES,
@@ -32,7 +33,6 @@ from skyvern.services.email.gmail import GmailSendResult
 from skyvern.services.email.response_limits import (
     EMAIL_MAX_RESPONSE_BYTES,
     EMAIL_MAX_RETAINED_BODY_BYTES,
-    ResponseTooLargeError,
     body_bytes,
     get_capped,
     run_side_by_side,
@@ -41,6 +41,7 @@ from skyvern.services.email.types import EmailAttachment, EmailMessage
 from skyvern.utils.email_validation import SAFE_EMAIL_ADDRESS_PATTERN
 
 LOG = structlog.get_logger()
+IMMUTABLE_ID_HEADERS = {"Prefer": 'IdType="ImmutableId"'}
 _MAX_SUBJECT_FILTER_PAGES = 10
 _MAX_SUBJECT_FILTER_FETCHED = 250
 _MAX_ATTACHMENT_PAGES = 4
@@ -89,6 +90,29 @@ class OutlookMessageCandidate:
     message_id: str
     content: str
     received_datetime: datetime
+
+
+@dataclass(frozen=True)
+class NewMessagesPage:
+    # An ID and when that email was received, or None if Graph did not say.
+    messages: list[tuple[str, datetime | None]]
+    row_count: int
+    # Where the next page starts or, after the last one, the emails that come in from now on.
+    link: str
+    is_last: bool
+
+
+@dataclass(frozen=True)
+class NewMessage:
+    id: str
+    received_at: datetime | None
+    is_draft: bool
+    sender: str
+    internet_message_id: str | None
+    # In lowercase.
+    header_names: frozenset[str]
+    # None unless it was asked for.
+    metadata: EmailMessage | None
 
 
 class OutlookAPIError(GraphAPIError):
@@ -367,7 +391,7 @@ async def _get_json(
         try:
             headers = {"Authorization": f"Bearer {access_token}", "Accept": "application/json"}
             if prefer:
-                headers["Prefer"] = ", ".join(prefer)
+                headers["Prefer"] = ", ".join([*client.headers.get_list("Prefer"), *prefer])
             response = await get_capped(client, url, params=params, headers=headers, max_bytes=EMAIL_MAX_RESPONSE_BYTES)
         except ResponseTooLargeError:
             raise OutlookAPIError(
@@ -569,7 +593,7 @@ async def _search_folder_tree_by_display_name(
     return None
 
 
-async def _resolve_folder_id(client: httpx.AsyncClient, access_token: str, folder: str) -> str:
+async def resolve_folder_id(client: httpx.AsyncClient, access_token: str, folder: str) -> str:
     normalized = folder.strip() or "inbox"
     lower = normalized.lower()
     if lower in _WELL_KNOWN_FOLDERS:
@@ -701,15 +725,21 @@ async def _change_message(
 
 
 async def organize_messages(
-    *, access_token: str, messages: list[EmailMessage], action: EmailOrganizeAction, label: str | None, folder: str
+    *,
+    access_token: str,
+    messages: list[EmailMessage],
+    action: EmailOrganizeAction,
+    label: str | None,
+    folder: str,
+    immutable_ids: bool = False,
 ) -> list[str]:
     target = (label or "").strip()
     message_ids: list[str] = []
-    async with httpx.AsyncClient(timeout=20.0) as client:
+    async with httpx.AsyncClient(timeout=20.0, headers=IMMUTABLE_ID_HEADERS if immutable_ids else None) as client:
         destination = "archive"
         if action == EmailOrganizeAction.MOVE:
             try:
-                destination = await _resolve_folder_id(client, access_token, target)
+                destination = await resolve_folder_id(client, access_token, target)
             except OutlookAPIError as exc:
                 if exc.code == "folder_not_found":
                     exc.code = "organize_failed"
@@ -1178,13 +1208,13 @@ async def search_recent_otp_messages(
     return await _search(client)
 
 
-async def _attachments(
+async def list_attachment_metadata(
     client: httpx.AsyncClient,
     *,
     access_token: str,
     message_id: str,
-    raise_errors: bool = False,
-) -> list[EmailAttachment]:
+    allow_partial: bool = False,
+) -> tuple[list[EmailAttachment], bool]:
     attachments: list[EmailAttachment] = []
     request_url: str | None = f"{GRAPH_API_BASE}/me/messages/{quote(message_id, safe='')}/attachments"
     request_params: dict[str, Any] | None = {"$select": "id,name,contentType,size,isInline"}
@@ -1215,21 +1245,30 @@ async def _attachments(
             raw_next_link = payload.get("@odata.nextLink")
             request_url = _validated_next_link(raw_next_link)
             request_params = None
-        # Checks the raw link: a page cap or a rejected continuation both leave attachments unlisted.
-        if raw_next_link and raise_errors:
-            raise OutlookAPIError(
-                status=413,
-                code="attachment_list_truncated",
-                message="Not every attachment on the message could be listed for download",
-            )
     except OutlookAPIError as exc:
-        # A requested download must not look like an attachment-free message.
-        if exc.code == "reconnect_required" or raise_errors:
+        if exc.code == "reconnect_required" or not allow_partial:
             raise
-        LOG.warning(
-            "Failed to fetch Outlook message attachments",
-            status=exc.status,
-            code=exc.code,
+        LOG.warning("Failed to fetch Outlook message attachments", status=exc.status, code=exc.code)
+        return attachments, True
+    # A page cap or a rejected continuation both leave attachments unlisted.
+    return attachments, bool(raw_next_link)
+
+
+async def _attachments(
+    client: httpx.AsyncClient,
+    *,
+    access_token: str,
+    message_id: str,
+    raise_errors: bool = False,
+) -> list[EmailAttachment]:
+    attachments, incomplete = await list_attachment_metadata(
+        client, access_token=access_token, message_id=message_id, allow_partial=not raise_errors
+    )
+    if incomplete and raise_errors:
+        raise OutlookAPIError(
+            status=413,
+            code="attachment_list_truncated",
+            message="Not every attachment on the message could be listed for download",
         )
     return attachments
 
@@ -1315,6 +1354,67 @@ def _subject_matches(message: dict[str, Any], subject_filter: str | None) -> boo
     return subject_filter in item_subject.lower()
 
 
+def _message_fields(include_body: bool) -> str:
+    select_fields = [
+        "id",
+        "conversationId",
+        "subject",
+        "from",
+        "toRecipients",
+        "ccRecipients",
+        "receivedDateTime",
+        "bodyPreview",
+        "hasAttachments",
+        "isRead",
+        "webLink",
+        "categories",
+        "parentFolderId",
+    ]
+    if include_body:
+        select_fields.append("body")
+    return ",".join(select_fields)
+
+
+async def get_message(
+    *,
+    access_token: str,
+    message_id: str,
+    include_body: bool,
+    include_attachments: bool,
+    source_folder: str | None = None,
+) -> EmailMessage | None:
+    async with httpx.AsyncClient(timeout=20.0, headers=IMMUTABLE_ID_HEADERS) as client:
+        try:
+            folder_id = None
+            if source_folder is not None:
+                resolved = await resolve_folder_id(client, access_token, source_folder)
+                folder_id = (
+                    await _well_known_move_folder_id(client, access_token, resolved)
+                    if resolved in _WELL_KNOWN_FOLDERS
+                    else resolved
+                )
+                if not folder_id:
+                    return None
+            raw = await _get_json(
+                client,
+                f"{GRAPH_API_BASE}/me/messages/{quote(message_id, safe='')}",
+                access_token=access_token,
+                params={"$select": _message_fields(include_body)},
+            )
+            if folder_id is not None and raw.get("parentFolderId") != folder_id:
+                return None
+            attachments = (
+                await _attachments(client, access_token=access_token, message_id=message_id, raise_errors=True)
+                if include_attachments and raw.get("hasAttachments")
+                else []
+            )
+        except OutlookAPIError as exc:
+            if exc.status == 404:
+                return None
+            raise
+        return _message_from_graph(raw, attachments, include_body=include_body)
+
+
 async def list_folder_messages(
     *,
     access_token: str,
@@ -1332,29 +1432,12 @@ async def list_folder_messages(
     client: httpx.AsyncClient | None = None,
 ) -> list[EmailMessage]:
     async def _list(client_: httpx.AsyncClient, widen: bool) -> list[EmailMessage]:
-        folder_id = await _resolve_folder_id(client_, access_token, folder)
-        select_fields = [
-            "id",
-            "conversationId",
-            "subject",
-            "from",
-            "toRecipients",
-            "ccRecipients",
-            "receivedDateTime",
-            "bodyPreview",
-            "hasAttachments",
-            "isRead",
-            "webLink",
-            "categories",
-            "parentFolderId",
-        ]
-        if include_body:
-            select_fields.append("body")
+        folder_id = await resolve_folder_id(client_, access_token, folder)
         max_results_clamped = _clamp_max_results(max_results)
         params: dict[str, Any] = {
             "$top": min(100, max_results_clamped + len(exclude_ids)) if widen else max_results_clamped,
             "$orderby": "receivedDateTime desc",
-            "$select": ",".join(select_fields),
+            "$select": _message_fields(include_body),
         }
         filter_expression = _filter_expression(
             sender, newer_than_days, unread_only=unread_only, received_after=received_after
@@ -1450,6 +1533,123 @@ async def list_folder_messages(
         async with httpx.AsyncClient(timeout=20.0) as owned_client:
             return await _read(owned_client)
     return await _read(client)
+
+
+_NEW_MESSAGE_FIELDS = "id,from,receivedDateTime,isDraft,internetMessageId,internetMessageHeaders"
+_NEW_MESSAGE_METADATA_FIELDS = (
+    f"{_NEW_MESSAGE_FIELDS},conversationId,toRecipients,subject,bodyPreview,hasAttachments,isRead,categories"
+)
+
+
+def _delta_link(value: object) -> str:
+    link = _validated_next_link(value)
+    if link is None:
+        raise ValueError("invalid_delta_link")
+    return link
+
+
+async def list_new_messages(
+    client: httpx.AsyncClient,
+    *,
+    access_token: str,
+    folder_id: str,
+    received_since: datetime,
+    link: str | None = None,
+) -> NewMessagesPage | None:
+    """One page of the emails that came into a folder, or None if Graph no longer accepts the link."""
+    if link:
+        url, params = _delta_link(link), None
+    else:
+        url = f"{GRAPH_API_BASE}/me/mailFolders/{quote(folder_id, safe='')}/messages/delta"
+        params = {
+            "changeType": "created",
+            "$select": "id,receivedDateTime",
+            "$filter": f"receivedDateTime ge {_graph_datetime_parameter(received_since.replace(microsecond=0))}",
+        }
+    try:
+        page = await _get_json(client, url, access_token=access_token, params=params, prefer=("odata.maxpagesize=100",))
+    except OutlookAPIError as exc:
+        if link and (exc.status == 410 or (exc.code or "").casefold() == "syncstatenotfound"):
+            return None
+        raise
+    messages = []
+    for row in page["value"]:
+        if not isinstance(row, dict) or "@removed" in row:
+            continue
+        message_id = row.get("id")
+        if isinstance(message_id, str) and message_id:
+            messages.append((message_id, _graph_datetime(row.get("receivedDateTime"))))
+    is_last = "@odata.nextLink" not in page
+    return NewMessagesPage(
+        messages=messages,
+        row_count=len(page["value"]),
+        link=_delta_link(page.get("@odata.deltaLink" if is_last else "@odata.nextLink")),
+        is_last=is_last,
+    )
+
+
+async def get_new_message(
+    client: httpx.AsyncClient, *, access_token: str, message_id: str, include_metadata: bool
+) -> NewMessage | None:
+    """What decides whether an email is new and who sent it, or None if Graph's answer is malformed."""
+    raw = await _get_json(
+        client,
+        f"{GRAPH_API_BASE}/me/messages/{quote(message_id, safe='')}",
+        access_token=access_token,
+        params={"$select": _NEW_MESSAGE_METADATA_FIELDS if include_metadata else _NEW_MESSAGE_FIELDS},
+    )
+    if not isinstance(raw, dict) or not isinstance(raw.get("id"), str) or not raw["id"]:
+        return None
+    metadata = None
+    if include_metadata:
+        try:
+            metadata = _message_from_graph(raw, [], include_body=False)
+        except Exception:  # noqa: BLE001 - malformed provider metadata must not block the mailbox.
+            return None
+    sender, _ = _email_address(raw.get("from"))
+    internet_message_id = raw.get("internetMessageId")
+    return NewMessage(
+        id=raw["id"],
+        received_at=_graph_datetime(raw.get("receivedDateTime")),
+        is_draft=bool(raw.get("isDraft")),
+        sender=sender,
+        internet_message_id=internet_message_id if isinstance(internet_message_id, str) else None,
+        header_names=frozenset(
+            str(header.get("name")).casefold()
+            for header in raw.get("internetMessageHeaders") or []
+            if isinstance(header, dict)
+        ),
+        metadata=metadata,
+    )
+
+
+async def has_sent_copy(client: httpx.AsyncClient, *, access_token: str, internet_message_id: str) -> bool:
+    page = await _get_json(
+        client,
+        f"{GRAPH_API_BASE}/me/mailFolders/sentitems/messages",
+        access_token=access_token,
+        params={
+            "$filter": f"internetMessageId eq '{_escape_odata_string(internet_message_id)}'",
+            "$select": "id",
+            "$top": 1,
+        },
+    )
+    return bool(page["value"])
+
+
+async def get_message_body(client: httpx.AsyncClient, *, access_token: str, message_id: str) -> tuple[str, str] | None:
+    """The body and its content type, as plain text where Graph can convert it. None if Graph's answer has no body."""
+    raw = await _get_json(
+        client,
+        f"{GRAPH_API_BASE}/me/messages/{quote(message_id, safe='')}",
+        access_token=access_token,
+        params={"$select": "body"},
+        prefer=('outlook.body-content-type="text"',),
+    )
+    body = raw.get("body")
+    if not isinstance(body, dict) or not isinstance(content := body.get("content"), str):
+        return None
+    return content, str(body.get("contentType")).casefold()
 
 
 _ADDRESSED_FIELDS = "id,parentFolderId,isDraft,receivedDateTime,toRecipients,ccRecipients"

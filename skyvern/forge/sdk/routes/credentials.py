@@ -58,7 +58,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from skyvern.config import settings
 from skyvern.exceptions import (
     BITWARDEN_VERIFICATION_REQUIRED_MESSAGE,
-    GMAIL_NEEDS_RECONNECT_REASON,
+    MAILBOX_NEEDS_RECONNECT_REASONS,
     BitwardenCredentialsRejectedError,
     BitwardenUnlockError,
     BitwardenVerificationRequiredError,
@@ -71,6 +71,7 @@ from skyvern.exceptions import (
     OnePasswordServiceUnavailableError,
     OnePasswordSessionExpiredError,
     SkyvernHTTPException,
+    lost_mailbox_provider,
 )
 from skyvern.forge import app
 from skyvern.forge.agent_functions import OnePasswordTelemetryErrorClass, record_request_audit_event
@@ -197,7 +198,12 @@ from skyvern.forge.sdk.services.credentials import (
     parse_totp_config,
 )
 from skyvern.forge.sdk.services.onepassword_token_service import resolve_onepassword_token, to_status
-from skyvern.forge.sdk.services.request_principal import RequestPrincipal, get_request_principal, synthetic_user_id
+from skyvern.forge.sdk.services.request_principal import (
+    RequestPrincipal,
+    get_request_principal,
+    interactive_human_user_id,
+    synthetic_user_id,
+)
 from skyvern.forge.sdk.services.route_authorization import require_request_actions
 from skyvern.forge.sdk.workflow.browser_session_persistence import retrieve_persisted_workflow_browser_snapshot
 from skyvern.forge.sdk.workflow.models.credential_release import normalize_extra_site_urls
@@ -222,7 +228,7 @@ from skyvern.schemas.workflows import (
     WorkflowParameterYAML,
     WorkflowStatus,
 )
-from skyvern.services.otp_email import gmail_address_matches, gmail_otp_connections
+from skyvern.services.otp_email import find_lost_mailbox, mailbox_connections
 from skyvern.services.otp_service import (
     OTPValue,
     parse_otp_login,
@@ -1634,8 +1640,8 @@ def _humanize_test_failure(raw_reason: str | None) -> str:
     if not raw_reason:
         return "The login test failed. The credentials may be incorrect or the login page may have changed."
 
-    if GMAIL_NEEDS_RECONNECT_REASON in raw_reason:
-        return GMAIL_NEEDS_RECONNECT_REASON
+    if provider := lost_mailbox_provider(raw_reason):
+        return MAILBOX_NEEDS_RECONNECT_REASONS[provider]
 
     reason_lower = raw_reason.lower()
 
@@ -1676,15 +1682,16 @@ def _humanize_test_failure(raw_reason: str | None) -> str:
     return "The login test was unsuccessful. Please verify your credentials and the login URL, then try again."
 
 
-async def _gmail_to_reconnect(
+async def _account_to_reconnect(
     organization_id: str, credential_id: str, workflow_run: WorkflowRun
 ) -> AccountToReconnect | None:
-    """The lost Gmail that this login test waits for, or that ended it; None once it is connected again."""
+    """The lost account that this login test waits for, or that ended it; None once it is connected again."""
     is_running = workflow_run.status == WorkflowRunStatus.running
+    failed_provider = None if is_running else lost_mailbox_provider(workflow_run.failure_reason)
     if is_running:
         if not await read_code_wait_inbox_facts(organization_id, workflow_run.workflow_run_id):
             return None
-    elif GMAIL_NEEDS_RECONNECT_REASON not in (workflow_run.failure_reason or ""):
+    elif failed_provider is None:
         return None
     # A failed test of a login that was never saved has already deleted it.
     logins = await app.DATABASE.credentials.get_credentials_by_ids(
@@ -1693,11 +1700,18 @@ async def _gmail_to_reconnect(
     address = logins[0].totp_identifier if logins else None
     if not address:
         return None
-    _, lost = await gmail_otp_connections(organization_id)
-    connection = next((row for row in lost if gmail_address_matches(address, row.email_address)), None)
-    if connection is None or (is_running and await app.DATABASE.otp.has_other_otp_delivery(organization_id, address)):
+    connections = await asyncio.gather(
+        mailbox_connections(organization_id, "gmail"),
+        mailbox_connections(organization_id, "outlook"),
+    )
+    user_id = interactive_human_user_id(get_request_principal(), organization_id)
+    for group in connections:
+        group.lost.sort(key=lambda row: row.initiating_user_id != user_id)
+    lost = find_lost_mailbox(address, connections, provider=failed_provider)
+    if lost is None or (is_running and await app.DATABASE.otp.has_other_otp_delivery(organization_id, address)):
         return None
-    return AccountToReconnect(connection_id=connection.id, email_address=address)
+    provider, connection = lost
+    return AccountToReconnect(provider=provider, connection_id=connection.id, email_address=address)
 
 
 async def _get_credential_test_run(credential_id: str, workflow_run_id: str, organization_id: str) -> Any:
@@ -1774,7 +1788,7 @@ async def get_test_credential_status(
             workflow_run_id=workflow_run_id,
             status=status_str,
             failure_reason=_humanize_test_failure(workflow_run.failure_reason),
-            account_to_reconnect=await _gmail_to_reconnect(organization_id, credential_id, workflow_run),
+            account_to_reconnect=await _account_to_reconnect(organization_id, credential_id, workflow_run),
             browser_profile_id=None,
             tested_url=None,
             browser_profile_failure_reason=None,
@@ -1783,7 +1797,7 @@ async def get_test_credential_status(
         raise HTTPException(status_code=404, detail=f"Credential {credential_id} not found")
 
     failure_reason: str | None = None
-    if status == WorkflowRunStatus.failed or GMAIL_NEEDS_RECONNECT_REASON in (workflow_run.failure_reason or ""):
+    if status == WorkflowRunStatus.failed or lost_mailbox_provider(workflow_run.failure_reason):
         failure_reason = _humanize_test_failure(workflow_run.failure_reason)
     elif status == WorkflowRunStatus.timed_out:
         failure_reason = "The login page took too long to respond. Please check the URL and try again."
@@ -1821,7 +1835,7 @@ async def get_test_credential_status(
         workflow_run_id=workflow_run_id,
         status=status_str,
         failure_reason=failure_reason,
-        account_to_reconnect=await _gmail_to_reconnect(organization_id, credential_id, workflow_run),
+        account_to_reconnect=await _account_to_reconnect(organization_id, credential_id, workflow_run),
         browser_profile_id=browser_profile_id,
         tested_url=tested_url,
         browser_profile_failure_reason=browser_profile_failure_reason,

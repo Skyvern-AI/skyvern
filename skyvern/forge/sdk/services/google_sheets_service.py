@@ -1,12 +1,37 @@
+from collections.abc import Mapping
 from dataclasses import dataclass, field
-from typing import Any
+from typing import Any, Final
 from urllib.parse import quote
 
 import structlog
 
 from skyvern.config import settings
 from skyvern.forge.sdk.integrations.google import client as google_client
-from skyvern.schemas.google_sheets import GoogleSheetsAPIError, extract_spreadsheet_id, quote_sheet_name  # noqa: F401
+from skyvern.forge.sdk.integrations.google.mcp import (
+    GoogleAnswerTooLargeError,
+    GoogleApprovalNeededError,
+    GoogleMCPClient,
+    GoogleMCPError,
+    MCPAction,
+)
+from skyvern.forge.sdk.integrations.google.sheets_rows import (
+    append_anchor,
+    coerce_rows,
+    destination_columns,
+    destination_mismatch,
+    parse_values,
+    read_output,
+    write_output,
+)
+from skyvern.schemas.google_sheets import (
+    GoogleSheetsAPIError,
+    build_a1,
+    destination_start_column,
+    extract_a1_sheet_prefix,
+    extract_spreadsheet_id,
+    leading_column_offset,
+    quote_sheet_name,
+)
 
 LOG = structlog.get_logger()
 
@@ -452,3 +477,151 @@ async def get_sheet_headers(
             continue
         out.append(SheetHeader(letter=_column_index_to_letter(index), name=name))
     return out
+
+
+_MCP_ROWS: Final = [
+    "sheets.properties.sheetId",
+    "sheets.properties.title",
+    "sheets.merges",
+    "sheets.data.startRow",
+    "sheets.data.startColumn",
+    "sheets.data.rowData.values.userEnteredValue",
+    "sheets.data.rowData.values.userEnteredFormat",
+    "sheets.data.rowData.values.formattedValue",
+    "sheets.data.rowData.values.note",
+    "sheets.data.rowData.values.hyperlink",
+]
+# A few bytes can stand for millions of empty cells, which would hold up everything else the API's process does.
+_MCP_MAX_CELLS: Final = 500_000
+_MCP_MAX_HEADER_CHARS: Final = 16 * 1024 * 1024
+_MCP_FILLED_CELLS: Final = [
+    "sheets.properties.title",
+    "sheets.properties.gridProperties.rowCount",
+    "sheets.data.startRow",
+    "sheets.data.rowData.values.formattedValue",
+    "sheets.data.rowData.values.userEnteredValue",
+]
+
+
+async def _mcp_spreadsheet(
+    google: GoogleMCPClient, spreadsheet_id: str, fields: list[str], cells: str | None = None
+) -> dict[str, Any]:
+    window = {"ranges": [cells], "includeGridData": True} if cells else {}
+    arguments = {"spreadsheetId": spreadsheet_id, "fields": fields, **window}
+    content = (await google.read("sheets", "get_spreadsheet", arguments)).get("content") or {}
+    if not content.get("sheets"):
+        # Every spreadsheet has a tab, so this answer is not one, and must not read as an empty sheet.
+        raise GoogleMCPError(
+            status=502, code="unreadable_answer", message="Google could not do this just now. Try again."
+        )
+    cells_left = _MCP_MAX_CELLS
+    rows = (row for sheet in content["sheets"] for data in sheet.get("data") or [] for row in data.get("rowData") or [])
+    for row in rows:
+        # Google sends an entry for each empty row above a filled one, so an empty row counts too.
+        cells_left -= max(1, len(row.get("values") or []))
+        if cells_left < 0:
+            raise GoogleAnswerTooLargeError()
+    return content
+
+
+async def _mcp_change(google: GoogleMCPClient, spreadsheet_id: str, tool: str, **arguments: object) -> dict[str, Any]:
+    answer = await google.write("sheets", tool, {"spreadsheetId": spreadsheet_id, **arguments})
+    return answer.get("content") or {}
+
+
+def _mcp_target(inputs: Mapping[str, Any]) -> tuple[str, str]:
+    a1 = build_a1(inputs.get("sheet_name"), inputs.get("range"))
+    if not a1:
+        raise ValueError("Either sheet_name or range must be provided")
+    return extract_spreadsheet_id(inputs["spreadsheet_url"]), a1
+
+
+async def mcp_read_rows(google: GoogleMCPClient, inputs: Mapping[str, Any]) -> dict[str, Any]:
+    spreadsheet_id, a1 = _mcp_target(inputs)
+    return read_output(
+        await _mcp_spreadsheet(google, spreadsheet_id, _MCP_ROWS, a1),
+        spreadsheet_id=spreadsheet_id,
+        a1=a1,
+        sheet_name=inputs.get("sheet_name"),
+        has_header_row=inputs.get("has_header_row", True),
+        max_header_chars=_MCP_MAX_HEADER_CHARS,
+    )
+
+
+async def mcp_write_rows(google: GoogleMCPClient, inputs: Mapping[str, Any]) -> dict[str, Any]:
+    spreadsheet_id, a1 = _mcp_target(inputs)
+    parsed = parse_values(inputs.get("values") or "")
+    if isinstance(parsed, dict) and "cells" in parsed:
+        raise ValueError("An AI client cannot write cells with their formatting. Send rows of plain values")
+    rows = coerce_rows(
+        parsed,
+        inputs.get("column_mapping"),
+        column_offset=leading_column_offset(a1),
+        max_cells=_MCP_MAX_CELLS,
+    )
+    if not rows:
+        raise ValueError("values holds no rows, so there is nothing to write")
+    tab = inputs.get("sheet_name") or extract_a1_sheet_prefix(a1)
+    added = False
+    if tab and inputs.get("create_sheet_if_missing"):
+        found = await _mcp_spreadsheet(google, spreadsheet_id, ["sheets.properties.title"])
+        titles = {str((sheet.get("properties") or {}).get("title")).casefold() for sheet in found["sheets"]}
+        if tab.casefold() not in titles:
+            new_tab = {"addSheet": {"properties": {"title": tab}}}
+            await _mcp_change(google, spreadsheet_id, "update_spreadsheet", requests=[new_tab])
+            added = True
+    try:
+        return await _mcp_send_rows(google, spreadsheet_id, a1, tab, rows, inputs)
+    except GoogleMCPError as error:
+        if added:
+            error.finished_before = f"The tab {tab!r} was added to the spreadsheet before that."
+        raise
+
+
+async def _mcp_send_rows(
+    google: GoogleMCPClient,
+    spreadsheet_id: str,
+    a1: str,
+    tab: str | None,
+    rows: list[list[Any]],
+    inputs: Mapping[str, Any],
+) -> dict[str, Any]:
+    write_mode, column = inputs.get("write_mode") or "append", destination_start_column(inputs.get("range"))
+    range_sent, anchor_source = a1, "not_applicable"
+    if write_mode == "append" and column:
+        columns = destination_columns(tab, column=column, rows=rows)
+        try:
+            filled = await _mcp_spreadsheet(google, spreadsheet_id, _MCP_FILLED_CELLS, columns)
+        except GoogleMCPError as error:
+            # Without this look Google still finds the end of the rows itself, as it does for the workflow step.
+            if error.status == 401 or isinstance(error, GoogleApprovalNeededError):
+                raise
+            filled = {}
+        anchored = append_anchor(filled, sheet_title=tab, column=column)
+        range_sent, anchor_source = (anchored, "resolved") if anchored else (a1, "snapshot_unavailable")
+    # An append even where the free row is known: Google looks for the end again, so a row that somebody added
+    # meanwhile stays.
+    tool = "append_values" if write_mode == "append" else "update_values"
+    output = write_output(
+        await _mcp_change(google, spreadsheet_id, tool, range=range_sent, values=rows),
+        spreadsheet_id=spreadsheet_id,
+        write_mode=write_mode,
+        a1=a1,
+        range_sent=range_sent,
+        anchor_source=anchor_source,
+        rows=rows,
+    )
+    mismatch = destination_mismatch(
+        requested_a1=a1,
+        start_letters=column,
+        sheet_name=inputs.get("sheet_name"),
+        rows=rows,
+        updated_range=output["updated_range"],
+        write_mode=write_mode,
+    )
+    if mismatch:
+        raise GoogleMCPError(status=409, code="destination_mismatch", message=mismatch, outcome_unknown=True)
+    return output
+
+
+MCP_ACTIONS: Final[Mapping[str, MCPAction]] = {"read_rows": mcp_read_rows, "write_rows": mcp_write_rows}

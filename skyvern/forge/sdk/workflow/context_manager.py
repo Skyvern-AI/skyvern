@@ -1201,7 +1201,7 @@ class WorkflowRunContext:
 
     def mask_platform_smtp_for_agent(self, data: Any) -> Any:
         # Every text for an agent step's model comes through here, so a password that v3 made stays its placeholder.
-        data = skyvern_context.redact_new_account_passwords(data)
+        data = skyvern_context.hide_new_account_passwords(data)
         keys = self.platform_smtp_parameter_keys()
         placeholders = self.platform_smtp_placeholders()
         excluded = self.agent_unmasked_platform_secret_ids()

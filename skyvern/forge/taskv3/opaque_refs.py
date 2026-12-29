@@ -160,6 +160,13 @@ def is_address_in_texts(address: str, texts: Iterable[str]) -> bool:
     return any(uncut.search(text) for text in texts)
 
 
+def fill_in_names(text: str, names: Iterable[str], look_up: Callable[[str], Any]) -> str:
+    """Replace each of ``names`` in ``text`` by what ``look_up`` gives for it, in one pass, so that a value that was put
+    in isn't searched for names."""
+    longest_first = sorted(names, key=len, reverse=True)
+    return re.sub("|".join(map(re.escape, longest_first)), lambda name: look_up(name.group()), text)
+
+
 def _signing_values(part: str) -> list[tuple[str, str]]:
     """Return (raw, decoded) for each ``key=value`` pair of a query/fragment string that is a signing
     secret: either the key names one, or - when it doesn't - the decoded value's own shape (a JWT, or a

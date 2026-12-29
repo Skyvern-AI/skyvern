@@ -38,8 +38,8 @@ from skyvern.schemas.emails import (
     GMAIL_ORGANIZE_UNCERTAIN_ERROR_CODE,
     GMAIL_TRIGGER_EMAIL_UNAVAILABLE_ERROR_CODE,
     ORGANIZE_MESSAGE_ID_REASON,
+    OUTLOOK_TRIGGER_EMAIL_UNAVAILABLE_ERROR_CODE,
     RECEIVED_AFTER_UNPARSEABLE_REASON,
-    TRIGGER_EMAIL_NATIVE_ONLY_REASON,
     EmailOrganizeAction,
     GmailHopRefusal,
     normal_sender,
@@ -67,8 +67,8 @@ _CONNECTED_ACCOUNT_UNAVAILABLE_REASON = (
     "page directly in this block, and keep its folder, sender and subject free of template variables."
 )
 _TRIGGER_EMAIL_UNAVAILABLE_REASON = (
-    "This step changes only the email that started the run, and no Gmail trigger on this step's account started this "
-    "run. Nothing was changed. Send a matching email to test it."
+    "This step changes only the email that started the run, and no {provider} trigger on this step's account started "
+    "this run. Nothing was changed. Send a matching email to test it."
 )
 _EMPTY_MESSAGE_ID_REASON = (
     'The message ID was empty, so nothing was read. Outside a Gmail-triggered run, set the email input to {"id": '
@@ -95,7 +95,7 @@ class EmailInboxBlock(Block):
     connection_id: str | None = None
     credential_id: str | None = None
     message_id: str | None = None
-    # Organize only the email whose Gmail trigger delivery started this run; the id comes from that delivery record.
+    # Organize only the email whose trigger delivery started this run. The id comes from that delivery record.
     trigger_email: bool = False
     folder: str | None = None
     prompt: str | None = None
@@ -222,7 +222,8 @@ class EmailInboxBlock(Block):
         loop_index = workflow_run_context.get_block_metadata(self.label).get("current_index")
         saved_names: set[str] = set()
 
-        async with httpx.AsyncClient(timeout=20.0) as client:
+        headers = email.outlook.IMMUTABLE_ID_HEADERS if self.email_client == "outlook" and self.trigger_email else None
+        async with httpx.AsyncClient(timeout=20.0, headers=headers) as client:
             for message, email_output in zip(messages, email_outputs):
                 attachment_outputs = email_output.get("attachments") or []
                 for attachment, attachment_output in zip(message.attachments, attachment_outputs):
@@ -462,9 +463,9 @@ class EmailInboxBlock(Block):
                 workflow_run_block_id=workflow_run_block_id,
                 organization_id=organization_id,
             )
-        if self.trigger_email and self.email_client != "gmail":
+        if self.trigger_email and self.organize_action is None:
             return await self._failure(
-                failure_reason=TRIGGER_EMAIL_NATIVE_ONLY_REASON,
+                failure_reason="trigger_email is only used with organize_action",
                 workflow_run_block_id=workflow_run_block_id,
                 organization_id=organization_id,
             )
@@ -506,8 +507,24 @@ class EmailInboxBlock(Block):
             received_after = max(filter(None, (received_after, run_start)))
         criteria = self.prompt.strip() if self.prompt else ""
 
+        delivery = None
         if outlook_organize:
             assert self.credential_id is not None
+            # No account gives a run the email that a trigger delivered, so a missing one is the cause it reports.
+            if self.trigger_email:
+                delivery = await app.AGENT_FUNCTION.outlook_trigger_email(
+                    effective_org_id, workflow_run_id, self.credential_id
+                )
+                if delivery is None:
+                    return await self._failure(
+                        failure_reason=_TRIGGER_EMAIL_UNAVAILABLE_REASON.format(provider="Outlook"),
+                        error_codes=[OUTLOOK_TRIGGER_EMAIL_UNAVAILABLE_ERROR_CODE],
+                        workflow_run_block_id=workflow_run_block_id,
+                        organization_id=organization_id,
+                    )
+                # The editor shows the folder only on a move. The other actions save a default that nobody chose.
+                own_folder = self.folder if self.organize_action == EmailOrganizeAction.MOVE else None
+                folder_used = own_folder or delivery.folder
             try:
                 access_token = await app.AGENT_FUNCTION.get_microsoft_credentials(
                     organization_id=effective_org_id,
@@ -530,6 +547,18 @@ class EmailInboxBlock(Block):
                     "Nothing was changed.",
                     workflow_run_block_id=workflow_run_block_id,
                     organization_id=organization_id,
+                )
+            if delivery is not None and delivery.counts_only:
+                return await self._organize_for_filter(
+                    access_token=access_token,
+                    message_id=delivery.message_id,
+                    criteria=criteria,
+                    folder=folder_used or "inbox",
+                    workflow_run_context=workflow_run_context,
+                    workflow_run_id=workflow_run_id,
+                    workflow_run_block_id=workflow_run_block_id,
+                    organization_id=organization_id,
+                    effective_org_id=effective_org_id,
                 )
 
         async def _check() -> list[email.EmailMessage] | BlockResult:
@@ -562,7 +591,7 @@ class EmailInboxBlock(Block):
                         raise email.GmailAPIError(
                             status=403,
                             code=GMAIL_TRIGGER_EMAIL_UNAVAILABLE_ERROR_CODE,
-                            message=_TRIGGER_EMAIL_UNAVAILABLE_REASON,
+                            message=_TRIGGER_EMAIL_UNAVAILABLE_REASON.format(provider="Gmail"),
                         )
                     if refusal == GmailHopRefusal.resave_required:
                         raise email.GmailAPIError(
@@ -587,7 +616,7 @@ class EmailInboxBlock(Block):
                         raise email.GmailAPIError(
                             status=403,
                             code=EMBER_TEST_RUN_UNSUPPORTED_CODE,
-                            message=CONNECTED_ACCOUNT_EMBER_TEST_RUN_REASON,
+                            message=CONNECTED_ACCOUNT_EMBER_TEST_RUN_REASON.format(provider="Gmail"),
                         )
                     raise email.GmailAPIError(
                         status=404, code="integration_unavailable", message="Gmail integration unavailable"
@@ -653,6 +682,17 @@ class EmailInboxBlock(Block):
                         workflow_run_block_id=workflow_run_block_id,
                         organization_id=organization_id,
                     )
+                if delivery is not None:
+                    message = await email.outlook.get_message(
+                        access_token=access_token,
+                        message_id=delivery.message_id,
+                        source_folder=folder_used
+                        if self.organize_action in (EmailOrganizeAction.MOVE, EmailOrganizeAction.ARCHIVE)
+                        else None,
+                        include_body=self.include_body,
+                        include_attachments=self.download_attachments,
+                    )
+                    return [message] if message is not None else []
                 if self.message_id:
                     async with httpx.AsyncClient() as client:
                         raw = await get_json(
@@ -798,6 +838,7 @@ class EmailInboxBlock(Block):
                     action=self.organize_action,
                     label=self.organize_label,
                     folder=folder_used,
+                    immutable_ids=self.trigger_email,
                 )
             except email.OutlookAPIError as e:
                 return await self._api_failure(
@@ -851,6 +892,112 @@ class EmailInboxBlock(Block):
             output_data["downloaded_files"] = [file.model_dump() for file in downloaded_files]
             output_data["downloaded_file_urls"] = [file.url for file in downloaded_files]
         await self.record_output_parameter_value(workflow_run_context, workflow_run_id, output_data)
+        return await self.build_block_result(
+            success=True,
+            failure_reason=None,
+            output_parameter_value=output_data,
+            status=BlockStatus.completed,
+            workflow_run_block_id=workflow_run_block_id,
+            organization_id=organization_id,
+        )
+
+    async def _organize_for_filter(
+        self,
+        *,
+        access_token: str,
+        message_id: str,
+        criteria: str,
+        folder: str,
+        workflow_run_context: WorkflowRunContext,
+        workflow_run_id: str,
+        workflow_run_block_id: str,
+        organization_id: str | None,
+        effective_org_id: str,
+    ) -> BlockResult:
+        counts = {
+            "candidate_count": 0,
+            "matched_count": 0,
+            "judged_count": 0,
+            "left_alone_count": 0,
+            "undecided_count": 0,
+            "organized_count": 0,
+        }
+        try:
+            message = await email.outlook.get_message(
+                access_token=access_token,
+                message_id=message_id,
+                source_folder=folder,
+                include_body=True,
+                include_attachments=False,
+            )
+            if message is not None:
+                counts["candidate_count"] = 1
+                llm_key = await app.AGENT_FUNCTION.get_email_judge_llm_key(
+                    organization_id=effective_org_id,
+                    workflow_permanent_id=workflow_run_context.workflow_permanent_id,
+                    credential_id=self.credential_id,
+                    checked_label=self.checked_label,
+                )
+                try:
+                    verdict = await email.judge_email(
+                        criteria=criteria,
+                        email=message,
+                        organization_id=effective_org_id,
+                        with_reason=True,
+                        llm_key=llm_key,
+                    )
+                except (BaseLLMError, SkyvernContextWindowExceededError):
+                    verdict = None
+                counts["undecided_count"] = int(verdict is None)
+                counts["judged_count"] = int(verdict is not None)
+                if verdict is not None and verdict.matches:
+                    counts["matched_count"] = 1
+                    current = await email.outlook.get_message(
+                        access_token=access_token,
+                        message_id=message_id,
+                        source_folder=folder,
+                        include_body=False,
+                        include_attachments=False,
+                    )
+                    if current is not None:
+                        assert self.organize_action is not None
+                        await email.outlook.organize_messages(
+                            access_token=access_token,
+                            messages=[current],
+                            action=self.organize_action,
+                            label=self.organize_label,
+                            folder=folder,
+                            immutable_ids=True,
+                        )
+                        counts["organized_count"] = 1
+        except email.OutlookAPIError as exc:
+            counts["organized_count"] = exc.organized_count
+            # Graph can echo message details in an error. Only local error codes are safe to record.
+            safe_codes = ("reconnect_required", "organize_failed", GMAIL_ORGANIZE_UNCERTAIN_ERROR_CODE)
+            return await self._api_failure(
+                provider="Outlook",
+                exc=email.OutlookAPIError(
+                    status=exc.status,
+                    code=exc.code if exc.code in safe_codes else None,
+                    message=f"Outlook request failed (HTTP {exc.status}).",
+                ),
+                workflow_run_context=workflow_run_context,
+                workflow_run_id=workflow_run_id,
+                workflow_run_block_id=workflow_run_block_id,
+                organization_id=organization_id,
+                counts=counts,
+                decisions=[],
+            )
+
+        output_data: dict[str, Any] = {"emails": [], **counts}
+        await self.record_output_parameter_value(workflow_run_context, workflow_run_id, output_data)
+        if counts["undecided_count"]:
+            return await self._failure(
+                failure_reason="The AI model did not answer, so the email stayed in the inbox.",
+                workflow_run_block_id=workflow_run_block_id,
+                organization_id=organization_id,
+                output_parameter_value=output_data,
+            )
         return await self.build_block_result(
             success=True,
             failure_reason=None,
@@ -968,7 +1115,7 @@ class EmailInboxBlock(Block):
                 workflow_run_block_id=workflow_run_block_id,
                 organization_id=organization_id,
                 counts=counts,
-                decisions=decisions,
+                decisions=decisions or None,
             )
 
         output_data: dict[str, Any] = {
@@ -1016,7 +1163,7 @@ class EmailInboxBlock(Block):
             "error": exc.message,
             **(counts or {}),
         }
-        if decisions:
+        if decisions is not None:
             error_data["emails"] = decisions
         await self.record_output_parameter_value(workflow_run_context, workflow_run_id, error_data)
         if isinstance(exc, email.OutlookAPIError) and self.organize_action is not None and exc.status in (401, 403):

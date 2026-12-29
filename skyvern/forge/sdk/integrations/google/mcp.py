@@ -13,7 +13,7 @@ import httpx
 import structlog
 
 from skyvern.forge.sdk.integrations.google.client import GoogleAPIError, request
-from skyvern.forge.sdk.integrations.http import NOT_SENT
+from skyvern.forge.sdk.integrations.http import NOT_SENT, ResponseTooLargeError
 from skyvern.utils.contained_effects import contained_effect
 
 LOG = structlog.get_logger()
@@ -26,16 +26,30 @@ _NOT_RUN_CODES = frozenset({-32700, -32600, -32601, -32602, -32020, -32021})
 _SAID_MAX_CHARS = 500
 # Somebody waits for the answer, so when Google asks for a longer pause they hear that instead.
 _MAX_WAIT_SECONDS = 2.0
+# Reading a larger answer would hold up everything else this process does.
+_ANSWER_MAX_BYTES = 16 * 1024 * 1024
 
 
 class GoogleMCPError(GoogleAPIError):
     """``message`` is written for the caller. ``outcome_unknown`` says that Google may have made the change."""
 
-    outcome_unknown = False
+    def __init__(self, *, status: int, code: str | None, message: str, outcome_unknown: bool = False) -> None:
+        super().__init__(status=status, code=code, message=message)
+        self.outcome_unknown = outcome_unknown
 
 
 class GoogleApprovalNeededError(GoogleMCPError):
     """Google first asks the account's owner whether this call may run. It has not run."""
+
+
+class GoogleAnswerTooLargeError(GoogleMCPError):
+    def __init__(self, *, outcome_unknown: bool = False) -> None:
+        super().__init__(
+            status=413,
+            code="answer_too_large",
+            message="Google's answer is too large to use. Ask for less at a time.",
+            outcome_unknown=outcome_unknown,
+        )
 
 
 @dataclass(frozen=True, slots=True)
@@ -114,8 +128,11 @@ async def _post(
             },
             max_attempts=1 if write else 3,
             max_wait_seconds=_MAX_WAIT_SECONDS,
+            max_bytes=_ANSWER_MAX_BYTES,
             error_class=GoogleMCPError,
         )
+    except ResponseTooLargeError:
+        raise GoogleAnswerTooLargeError(outcome_unknown=write) from None
     except GoogleMCPError as lost:
         sent = not isinstance(lost.__cause__, NOT_SENT)
         raise _failure(lost.status, lost.code, "", write and sent) from None
@@ -197,6 +214,4 @@ def _failure(status: int, reason: str | None, said: str, write: bool) -> GoogleM
         sentence = f"Google did not carry out this request (HTTP {status})."
     else:
         sentence = "Google could not do this just now. Try again."
-    error = GoogleMCPError(status=status, code=reason, message=sentence)
-    error.outcome_unknown = outcome_unknown
-    return error
+    return GoogleMCPError(status=status, code=reason, message=sentence, outcome_unknown=outcome_unknown)

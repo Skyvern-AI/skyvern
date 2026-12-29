@@ -123,7 +123,6 @@ from skyvern.exceptions import (
     CODE_BLOCK_BROWSER_ACCESS_REFUSED_ERROR_CODE,
     CODE_BLOCK_BROWSER_CAPTURE_FAILED_ERROR_CODE,
     CODE_BLOCK_BROWSER_NOT_ACQUIRED_ERROR_CODE,
-    GMAIL_NEEDS_RECONNECT_REASON,
     RUN_FINALIZED_ELSEWHERE_REASON,
     AzureConfigurationError,
     BlockedHost,
@@ -140,8 +139,8 @@ from skyvern.exceptions import (
     DownloadSaveIncompleteError,
     FailedToGetTOTPVerificationCode,
     FailedToNavigateToUrl,
-    GmailNeedsReconnect,
     InvalidUrl,
+    MailboxNeedsReconnect,
     MalformedBranchEvaluationError,
     MissingBrowserState,
     MissingBrowserStatePage,
@@ -179,6 +178,7 @@ from skyvern.forge.failure_classifier import (
 from skyvern.forge.prompts import prompt_engine
 from skyvern.forge.sdk.api import email
 from skyvern.forge.sdk.api.files import (
+    FILENAME_FORBIDDEN_CHARS,
     _sibling_filename,
     calculate_sha256_for_file,
     classify_download_visibility,
@@ -561,6 +561,7 @@ from skyvern.webeye.cdp_download_interceptor import (
     ORIGINAL_FILENAME_TEMPLATE_VARIABLE,
     begin_replay_candidate_hold,
     claimed_type_rejection,
+    dedupe_download_filename,
     end_replay_candidate_holds,
     normalize_download_filename,
     replay_candidate_holds,
@@ -1124,7 +1125,7 @@ def extract_file_url_from_block_output(value: Any) -> str | None:
 
 
 def sanitize_filename(filename: str, default: str = "document") -> str:
-    sanitized = re.sub(r'[<>:"/\\|?*\x00-\x1f\ud800-\udfff]', "_", filename).strip(". ")
+    sanitized = re.sub(rf"[{FILENAME_FORBIDDEN_CHARS}\x00-\x1f]", "_", filename).strip(". ")
     return sanitized[:200] if sanitized else default
 
 
@@ -2320,7 +2321,7 @@ class Block(BaseModel, abc.ABC):
     def _value_by_name(self, workflow_run_context: WorkflowRunContext, name: str) -> Any:
         """A run value that a field names. An agent step's model picks the name, so a password v3 made stays closed."""
         value = workflow_run_context.get_value(name)
-        return skyvern_context.redact_new_account_passwords(value) if self._agent_smtp_isolation else value
+        return skyvern_context.hide_new_account_passwords(value) if self._agent_smtp_isolation else value
 
     async def _ember_lineage(self, workflow_run_context: WorkflowRunContext) -> bool | None:
         """Whether Copilot wrote any version of this workflow, or None when the lookup failed."""
@@ -3165,8 +3166,6 @@ class BaseTaskBlock(Block):
                 workflow_run_context,
                 extra_template_data={ORIGINAL_FILENAME_TEMPLATE_VARIABLE: ORIGINAL_FILENAME_MARKER},
             )
-            # encode the suffix to prevent invalid path style
-            self.download_suffix = quote(string=self.download_suffix, safe="")
             LOG.info(
                 "download_suffix_rendered",
                 block_label=self.label,
@@ -7185,8 +7184,8 @@ async def _poll_code_block_otp(
             # The poll ends itself at the budget after a last read; this limit only stops a read that hangs.
             timeout=budget_seconds + _CODE_BLOCK_OTP_LAST_READ_GRACE_SECONDS,
         )
-    except GmailNeedsReconnect:
-        raise CodeBlockOTPError(GMAIL_NEEDS_RECONNECT_REASON) from None
+    except MailboxNeedsReconnect as exc:
+        raise CodeBlockOTPError(exc.reason) from None
     except (asyncio.TimeoutError, NoTOTPVerificationCodeFound, FailedToGetTOTPVerificationCode):
         raise _otp_wait_failure(
             totp_identifier, expected_otp_type, email_context, raw_context, budget_seconds, webhook_context
@@ -13801,7 +13800,7 @@ class TextPromptBlock(Block):
                 workflow_run_id,
                 organization_id,
                 workflow_run_block_id=workflow_run_block_id,
-                data_sanitizer=skyvern_context.redact_new_account_passwords,
+                data_sanitizer=skyvern_context.hide_new_account_passwords,
             )
         except Exception as e:
             try:
@@ -14641,8 +14640,11 @@ class FileDestinationBlock(Block):
                 if verified is None:
                     raise ValueError("Could not read the registered browser cell download")
                 captured_name = Path(artifact.uri).name
-                name = artifact.download_filename or captured_name
-                filename = unique_download_filename(name, Path(name).suffix, names)
+                if run_name := artifact.download_filename:
+                    # The run named it already. Cleaned again, it would lose characters such as "&".
+                    filename = dedupe_download_filename(Path(run_name).stem, Path(run_name).suffix, names)
+                else:
+                    filename = unique_download_filename(captured_name, Path(captured_name).suffix, names)
                 if (
                     not verified.is_copy
                     and artifact.download_filename is None
@@ -20637,14 +20639,14 @@ class TaskV2Block(Block):
                 inherited_v2_trigger_type = current_context.trigger_type if current_context else None
                 task_v2 = await task_v2_service.initialize_task_v2(
                     organization=organization,
-                    user_prompt=skyvern_context.redact_new_account_passwords(resolved_prompt),
+                    user_prompt=skyvern_context.hide_new_account_passwords(resolved_prompt),
                     user_url=resolved_url,
                     parent_workflow_run_id=workflow_run_id,
                     proxy_location=workflow_run.proxy_location,
                     totp_identifier=resolved_totp_identifier,
                     totp_verification_url=resolved_totp_verification_url,
                     max_screenshot_scrolling_times=workflow_run.max_screenshot_scrolls,
-                    workflow_system_prompt=skyvern_context.redact_new_account_passwords(self.workflow_system_prompt),
+                    workflow_system_prompt=skyvern_context.hide_new_account_passwords(self.workflow_system_prompt),
                     trigger_type=inherited_v2_trigger_type,
                     # Pin the child to the parent's remote browser (CDP address + the
                     # headers its handshake authenticates with) so a cloud-browser run
@@ -23885,7 +23887,7 @@ class ConditionalBlock(Block):
         }
         if evaluation_error is not None:
             branch_metadata["evaluation_error"] = evaluation_error
-        branch_metadata = skyvern_context.redact_new_account_passwords_as_note(branch_metadata)
+        branch_metadata = skyvern_context.note_new_account_passwords(branch_metadata)
 
         status = BlockStatus.completed
         success = True

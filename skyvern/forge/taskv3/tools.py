@@ -172,7 +172,7 @@ from skyvern.forge.taskv3.loop import (
     set_request_record_on_error,
     telemetry_hash,
 )
-from skyvern.forge.taskv3.opaque_refs import OpaqueUrlRefs, is_address_in_texts
+from skyvern.forge.taskv3.opaque_refs import OpaqueUrlRefs, fill_in_names, is_address_in_texts
 from skyvern.forge.taskv3.pre_submit_capture import (
     SAVED_SECRET_FIELD_ATTR,
     WRITE_FIELD_STATE_JS,
@@ -192,7 +192,11 @@ from skyvern.utils.contained_effects import contained_effect
 from skyvern.utils.date_values import canonical_iso_date
 from skyvern.webeye import certificate_retry
 from skyvern.webeye.action_deadline import cancellable_driver_call, raise_if_cancelled, under_action_deadline
-from skyvern.webeye.actions.handler import _BLOB_RETENTION_ARMING_TIMEOUT_SECONDS, ScopedXhrDownloadCapture
+from skyvern.webeye.actions.handler import (
+    _BLOB_RETENTION_ARMING_TIMEOUT_SECONDS,
+    ScopedXhrDownloadCapture,
+    _find_credential_key_for_embedded_placeholders,
+)
 from skyvern.webeye.actions.key_names import normalize_key_chord
 from skyvern.webeye.browser_artifacts import HeldDownloadCopy
 from skyvern.webeye.browser_driver_errors import is_driver_error, is_driver_timeout_error
@@ -17855,21 +17859,39 @@ def build_browser_tools(
                     text = text.replace(token, value)
         return text
 
+    def _fill_in_address(address: str, *, names: list[str], look_up: Callable[[str], Any]) -> str:
+        # Each name on its own, because the lookup leaves a single placeholder inside a longer text as it is. Each
+        # lookup pins its own credential as the active one, so an address with several puts the earlier pin back.
+        ctx = skyvern_context.current()
+        run_id = ctx.workflow_run_id if ctx is not None else None
+        run = app.WORKFLOW_CONTEXT_MANAGER.workflow_run_contexts.get(run_id) if run_id else None
+        if ctx is None or run is None:
+            return fill_in_names(address, names, look_up)
+        earlier = ctx.active_credential_parameter_key
+        filled_in = fill_in_names(address, names, look_up)
+        ctx.active_credential_parameter_key = _find_credential_key_for_embedded_placeholders(run, address) or earlier
+        return filled_in
+
     def _look_up_for(text: str, url_is_target: bool) -> Callable[[str], Any] | None:
         # An address goes out as the model wrote it, unless the task gave it or it is just one placeholder. A token at its
         # start gets its link back: page text shows a longer address that way, and it stays on that link's own host.
-        if not url_is_target or resolve_typed_text is None or is_address_in_texts(text, task_texts):
+        if not url_is_target or resolve_typed_text is None:
             return resolve_typed_text
         ctx = skyvern_context.current()
         run_id = ctx.workflow_run_id if ctx is not None else None
         placeholders = (
             app.WORKFLOW_CONTEXT_MANAGER.registered_placeholder_ids_for_run(run_id) if run_id else frozenset()
         )
-        if text in placeholders:
-            return resolve_typed_text
         links = opaque_refs or OpaqueUrlRefs(masked=None, refs={})
+        names = [name for name in (*placeholders, *links.refs) if name in text]
+        if text in placeholders or is_address_in_texts(text, task_texts):
+            return (
+                functools.partial(_fill_in_address, names=names, look_up=resolve_typed_text)
+                if names
+                else resolve_typed_text
+            )
         link, rest = links.split_leading_token(text)
-        if any(name in rest for name in (*placeholders, *links.refs)):
+        if any(name in rest for name in names):
             record_address_not_filled_in()
         return lambda _: link + rest
 
@@ -17898,7 +17920,7 @@ def build_browser_tools(
             resolved = text
         if url_is_target:
             # The address can be any site's, so a password that v3 made stays a placeholder in it.
-            resolved = skyvern_context.redact_new_account_passwords(resolved)
+            resolved = skyvern_context.hide_new_account_passwords(resolved)
         else:
             resolved = skyvern_context.show_new_account_passwords(resolved)
             if page is not None:

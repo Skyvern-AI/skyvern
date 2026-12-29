@@ -562,8 +562,8 @@ def with_request_record_of(result: ToolResult) -> ToolResult:
 
 _ADDRESS_NOT_FILLED_IN: ContextVar[bool] = ContextVar("taskv3_address_not_filled_in", default=False)
 _ADDRESS_NOT_FILLED_IN_NOTE = (
-    "The address was used exactly as you wrote it; the placeholder in it was not filled in. Use an address from the "
-    "task, or a placeholder alone as the whole address."
+    "The placeholder in the address was not filled in. Use an address from the task, or a placeholder alone as the "
+    "whole address."
 )
 
 

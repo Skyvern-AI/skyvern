@@ -87,6 +87,9 @@ def build_a1(sheet_name: str | None, cell_range: str | None) -> str | None:
 
 
 def column_letters_to_index(letters: str) -> int:
+    if len(letters) > 3:
+        # Past ZZZ, the last column there is. Converting a very long text would take seconds.
+        return MAX_COLUMN_INDEX + 1
     index = 0
     for ch in letters:
         index = index * 26 + (ord(ch) - ord("A") + 1)
