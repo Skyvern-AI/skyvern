@@ -6906,7 +6906,7 @@ wheels = [
 
 [[package]]
 name = "skyvern"
-version = "1.0.59"
+version = "1.0.60"
 source = { editable = "." }
 dependencies = [
     { name = "cachetools" },
