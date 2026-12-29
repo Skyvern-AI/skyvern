@@ -243,6 +243,7 @@ dev = [
     "jinja2>=3.1.6,<4",
     "psutil>=7.0.0",
     "websocket-client>=1.9.0,<2",
+    "sqlglot>=28,<31",
 ]
 # Non-default group: rustwright never enters the default/server/local/cloud/dev
 # install sets. `uv export --no-default-groups --group rustwright` is an isolation probe;

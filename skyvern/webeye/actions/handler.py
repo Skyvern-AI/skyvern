@@ -106,7 +106,6 @@ from skyvern.exceptions import (
     ScrollMadeNoProgress,
     SecretInputMismatch,
     SecretReadbackResult,
-    SessionDownloadUnfinished,
     SkyvernException,
     SkyvernHTTPException,
     SkyvernPageAnalysisTimeout,
@@ -309,7 +308,7 @@ from skyvern.webeye.scraper.scraper import (
     structural_identity,
     trim_element_tree,
 )
-from skyvern.webeye.session_downloads import SessionDownloadWatch
+from skyvern.webeye.session_downloads import SessionDownloadWatch, deciding_downloads
 from skyvern.webeye.typed_logins import before_typing, check_new_account_password_site, record_typed_login
 from skyvern.webeye.utils.document import get_main_document_loader_id
 from skyvern.webeye.utils.dom import (
@@ -6170,6 +6169,8 @@ class ActionHandler:
             session_downloads = SessionDownloadWatch(task.organization_id, task.browser_session_id, run_id)
             await session_downloads.start()
         session_download_error: SkyvernException | None = None
+        # Kept apart, because the file can still arrive another way after the browser ended one download.
+        cut_download_error: SkyvernException | None = None
         signal_file_identities_before = {
             _download_signal_identity(file) for file in local_download_baseline + (session_download_baseline or [])
         }
@@ -6352,10 +6353,12 @@ class ActionHandler:
                             _poll_iterations += 1
                             session_download_growing = False
                             if session_downloads is not None:
-                                for download in await session_downloads.read():
-                                    if (session_download_error := download.refusal_error) is not None:
-                                        break
-                                    session_download_growing = session_download_growing or download.growing
+                                for download in deciding_downloads(await session_downloads.read())[:1]:
+                                    session_download_growing = download.growing
+                                    if download.cut_short:
+                                        cut_download_error = download.error
+                                    elif download.refusal:
+                                        session_download_error = download.error
                                 if session_download_error is not None:
                                     break
                             if session_download_growing:
@@ -6493,6 +6496,9 @@ class ActionHandler:
                                 download_triggered = True
                                 break
 
+                            if cut_download_error is not None:
+                                break
+
                             if (
                                 not task.browser_session_id
                                 and captured_download is not None
@@ -6583,13 +6589,17 @@ class ActionHandler:
                         elapsed_seconds=time.monotonic() - download_wait_started_at,
                     )
 
-            if not download_triggered and session_downloads is not None and session_download_error is None:
-                for download in await session_downloads.read():
-                    if (refusal_error := download.refusal_error) is not None:
-                        session_download_error = refusal_error
-                        break
-                    if download.growing:
-                        session_download_error = SessionDownloadUnfinished(download.unfinished_reason)
+            if (
+                not download_triggered
+                and session_downloads is not None
+                and session_download_error is None
+                and cut_download_error is None
+            ):
+                for download in deciding_downloads(await session_downloads.read())[:1]:
+                    if download.cut_short:
+                        cut_download_error = download.error
+                    else:
+                        session_download_error = download.error
 
             if not download_triggered and session_download_error is None:
                 if await _drain_and_move_staged_xhr(xhr_fallback_moved_paths, _remaining_download_wait_seconds()):
@@ -6671,8 +6681,8 @@ class ActionHandler:
                 # No file arrived. Any passively observed server 5xx is stamped once in the finally
                 # block after the observer is disabled and drained, so a request admitted before the
                 # wait ended but resolved during teardown is still credited.
-                if session_download_error is not None:
-                    results[-1] = ActionFailure(session_download_error, download_triggered=False)
+                if (not_saved := session_download_error or cut_download_error) is not None:
+                    results[-1] = ActionFailure(not_saved, download_triggered=False)
                 elif action.errors:
                     results[-1] = ActionFailure(
                         Exception("; ".join(error.reasoning for error in action.errors)),

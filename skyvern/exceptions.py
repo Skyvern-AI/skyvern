@@ -1330,7 +1330,8 @@ class SessionDownloadRefused(SkyvernException):
 
 
 class SessionDownloadNotSaved(SkyvernException):
-    """The browser session refused a download over a limit that a second attempt may not pass, or over an unknown one."""
+    """The session refused a download over a limit that a second attempt may not pass or that is unknown, or the browser
+    ended the download early."""
 
 
 class SessionDownloadUnfinished(SkyvernException):

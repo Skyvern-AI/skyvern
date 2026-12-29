@@ -239,7 +239,7 @@ from skyvern.webeye.navigation import (
     refusal_that_ended,
 )
 from skyvern.webeye.redacted_screen_mask import cover_before_picture
-from skyvern.webeye.session_downloads import SessionDownloadWatch
+from skyvern.webeye.session_downloads import SessionDownloadWatch, deciding_downloads
 from skyvern.webeye.typed_logins import before_typing, check_new_account_password_site, record_typed_login
 from skyvern.webeye.utils.challenge_signature import (
     CHALLENGE_VENDOR_FRAME_URL,
@@ -32173,7 +32173,7 @@ def _apply_download_signal(
                         if session_downloads is None:
                             return []
                         # A refused file ends the wait for this call's file too.
-                        return [d.download_id for d in await session_downloads.read() if d.growing or d.refusal]
+                        return [d.download_id for d in deciding_downloads(await session_downloads.read())]
                     run_id = resolve_run_download_id(context)
                     if run_id is None:
                         return None

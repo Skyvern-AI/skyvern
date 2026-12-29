@@ -240,6 +240,107 @@ const browser = await puppeteer.connect({
 If the connection is refused with `401`, check that the API key is sent in the `x-api-key` header
 and belongs to the organization that owns the session.
 
+#### Save a download
+
+To save a file that the session's browser downloads, read it in the page and write it yourself.
+`download.save_as()` (`saveAs()` in TypeScript) can't do that: Playwright looks for the file on your
+computer, but the browser runs on another one. You get an empty file in Python and an `ENOENT` error
+in TypeScript.
+
+<CodeGroup>
+```python Python
+import base64
+from pathlib import Path
+
+page = browser.contexts[0].pages[0]
+await page.evaluate("() => { URL.revokeObjectURL = () => {}; }")
+async with page.expect_download() as download_info:
+    await page.get_by_role("link", name="Download invoice").click()
+download = await download_info.value
+
+data = await page.evaluate(
+    """async (url) => {
+      const response = await fetch(url);
+      const type = response.headers.get("content-type") ?? "";
+      if (!response.ok || type.includes("text/html")) {
+        throw new Error(`Not the file: ${response.status} ${type}`);
+      }
+      return new Uint8Array(await response.arrayBuffer()).toBase64();
+    }""",
+    download.url,
+)
+Path("invoice.pdf").write_bytes(base64.b64decode(data))
+```
+
+```typescript Playwright
+import { writeFile } from "node:fs/promises";
+
+const page = browser.contexts()[0].pages()[0];
+await page.evaluate(() => {
+  URL.revokeObjectURL = () => {};
+});
+const downloadPromise = page.waitForEvent("download");
+await page.getByRole("link", { name: "Download invoice" }).click();
+const download = await downloadPromise;
+
+const data = await page.evaluate(async (url) => {
+  const response = await fetch(url);
+  const type = response.headers.get("content-type") ?? "";
+  if (!response.ok || type.includes("text/html")) {
+    throw new Error(`Not the file: ${response.status} ${type}`);
+  }
+  return new Uint8Array(await response.arrayBuffer());
+}, download.url());
+await writeFile("invoice.pdf", data);
+```
+</CodeGroup>
+
+This works for a file on the page's own domain and for one that the page makes itself (a `blob:` link).
+Many pages revoke such a link right after the click. The `URL.revokeObjectURL` line keeps it working.
+
+The example asks the site for the file a second time. That ends with an error if the file comes from
+another domain, if a form sends it back, or if its link works only once.
+
+Save such a file on its way to the browser. Your code asks the site for it from your computer, with the
+session's cookies, and hands it on. Replace `/export` with a part of the address that the click opens,
+before any redirect:
+
+<CodeGroup>
+```python Python
+from pathlib import Path
+
+bodies = {}
+
+
+async def keep_body(route):
+    response = await route.fetch()
+    bodies[route.request.url] = await response.body()
+    await route.fulfill(response=response)
+
+
+await page.context.route(lambda url: "/export" in url, keep_body)
+async with page.expect_download() as download_info:
+    await page.get_by_role("button", name="Export").click()
+download = await download_info.value
+Path("export.zip").write_bytes(bodies[download.url])
+```
+
+```typescript Playwright
+import { writeFile } from "node:fs/promises";
+
+const bodies = new Map<string, Buffer>();
+await page.context().route((url) => url.href.includes("/export"), async (route) => {
+  const response = await route.fetch();
+  bodies.set(route.request().url(), await response.body());
+  await route.fulfill({ response });
+});
+const downloadPromise = page.waitForEvent("download");
+await page.getByRole("button", { name: "Export" }).click();
+const download = await downloadPromise;
+await writeFile("export.zip", bodies.get(download.url())!);
+```
+</CodeGroup>
+
 ### Download files from an external Anchor session
 
 [Create a browser session](/api-reference/browser-sessions/create-a-session) with
