@@ -1208,8 +1208,8 @@ async def run_task_v3_agent_loop(
         outcome.reason = refs.resolve(outcome.reason)
         outcome.converted_from_reason = refs.resolve(outcome.converted_from_reason)
         outcome.extracted_output = refs.resolve_deep(outcome.extracted_output)
-    outcome.reason = skyvern_context.note_new_account_passwords(outcome.reason)
-    outcome.converted_from_reason = skyvern_context.note_new_account_passwords(outcome.converted_from_reason)
+    outcome.reason = skyvern_context.redact_new_account_passwords_as_note(outcome.reason)
+    outcome.converted_from_reason = skyvern_context.redact_new_account_passwords_as_note(outcome.converted_from_reason)
     outcome.extracted_output = skyvern_context.show_new_account_passwords(outcome.extracted_output)
     LOG.info(
         "taskv3 engine loop finished",

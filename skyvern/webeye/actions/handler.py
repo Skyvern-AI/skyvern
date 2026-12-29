@@ -11772,7 +11772,7 @@ async def handle_upload_file_action(
     # ************************************************************************************************************** #
     file_url = get_actual_value_of_parameter_if_secret_with_task(task, action.file_url)
     # The address can be any site's, so a password that v3 made stays a placeholder in it.
-    file_url = skyvern_context.hide_new_account_passwords(file_url)
+    file_url = skyvern_context.redact_new_account_passwords(file_url)
     decoded_url = urllib.parse.unquote(file_url)
     user_sources = f"{task.navigation_goal or ''}\n{task.navigation_payload or ''}"
     if (

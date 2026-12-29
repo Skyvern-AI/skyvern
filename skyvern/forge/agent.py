@@ -3782,7 +3782,7 @@ class ForgeAgent:
         block_renders = task_block.page_derived_renders if task_block is not None else {}
         page_derived_renders = {
             # Hidden as in the task row, which a render has to match to be trusted.
-            name: replace(render, segments=skyvern_context.hide_new_account_passwords(render.segments))
+            name: replace(render, segments=skyvern_context.redact_new_account_passwords(render.segments))
             for name, value in goal_fields.items()
             if value
             and (render := block_renders.get(name, NO_RENDER_RECORD if task.workflow_run_id else None)) is not None
