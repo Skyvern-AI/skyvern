@@ -1455,8 +1455,8 @@ class Settings(BaseSettings):
         if self.ENABLE_XAI:
             mapping["grok-4.5"] = {"llm_key": "XAI_GROK_4_5", "label": "Grok 4.5"}
 
-        # Their configs are registered only under ENABLE_OPENROUTER, so without it the dropdown
-        # would offer models that resolve to unregistered configs and fail at runtime.
+        # The block model selector no longer offers these two; saved blocks that name them still resolve here.
+        # Their configs are registered only under ENABLE_OPENROUTER.
         if self.ENABLE_OPENROUTER:
             mapping["deepseek-v4-flash"] = {"llm_key": "OPENROUTER_DEEPSEEK_V4_FLASH", "label": "DeepSeek V4 Flash"}
             mapping["mimo-v2.5"] = {"llm_key": "OPENROUTER_XIAOMI_MIMO_V2_5", "label": "Xiaomi MiMo V2.5"}
