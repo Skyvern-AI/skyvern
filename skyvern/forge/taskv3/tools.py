@@ -1145,11 +1145,30 @@ class _TypeaheadPick(NamedTuple):
 # reduced-query ladder as its last rung, where it may only reveal a vocabulary, never commit one.
 _SHORT_PREFIX_RUNG_CHARS = 2
 
-# The select_combobox refusals that mean "the value was not found on the list the typing showed" -- the
-# ones an Enter search can change.
-_ENTER_SEARCH_HINT_ERROR_CLASSES: frozenset[str | None] = frozenset(
-    {"ambiguous_rows", "no_matching_row", "rows_unread", "no_option_list"}
-)
+
+@dataclasses.dataclass
+class _RowSearch:
+    """What one call did to find the value's row, so its reply can say so whatever error it ends in."""
+
+    looked: bool = False
+    # A row that is the value was read, or a row was picked for it.
+    found: bool = False
+    # A row this tool could pick for the value was read, but the list was still changing or the field already shows it.
+    fits: bool = False
+    # False when the box refused the typed text.
+    took_text: bool = True
+    typed: list[str] = dataclasses.field(default_factory=list)
+    pre_value: str | None = None
+    # The box opened this call holding text that an earlier miss left there.
+    left_before: bool = False
+    document: object = None
+
+    def saw(self, labels: Iterable[object], value: str) -> None:
+        want = _exact_tier_key(value)
+        for label in labels:
+            self.looked = True
+            if want and _exact_tier_key(str(label or "")) == want:
+                self.found = True
 
 
 def _label_names_value(label: str, value: str) -> bool:
@@ -4752,7 +4771,7 @@ _FIND_CATEGORIES_JS = (
   const CHILD_ROLES = new Set(['option', 'menuitem', 'treeitem']);
   const cats = [];
   for (const el of pScopeAll()) {
-    if (el === field || cats.length >= 8) continue;
+    if (el === field || cats.length >= (args.max || 8)) continue;
     const tag = el.tagName;
     if (tag === 'INPUT' || tag === 'TEXTAREA' || tag === 'SELECT' || tag === 'SCRIPT' || tag === 'STYLE' || tag === 'LABEL' || tag === 'FORM') continue;
     const role = el.getAttribute('role');
@@ -4805,6 +4824,19 @@ _FIND_CATEGORIES_JS = (
   pQSA('[data-tv3-menu]').forEach((e) => e.removeAttribute('data-tv3-menu'));
   cats.forEach((c, i) => c.el.setAttribute('data-tv3-menu', String(i + 1)));
   return { count: cats.length, categories: cats.map((c, i) => (c.shows ? { n: i + 1, text: c.text, shows: c.shows } : { n: i + 1, text: c.text })) };
+}"""
+)
+
+# Whether any row a search listed is, holds or sits in a row that _FIND_CATEGORIES_JS marked. By element: a category's
+# accessible name can differ from the text the search listed.
+_ANY_ROW_UNDER_MENU_MARK_JS = (
+    r"""(ns) => {"""
+    + _PIERCED_QUERY_JS
+    + r"""
+  return ns.some((n) => {
+    const row = pQS(`[data-tv3-sugg="${n}"]`);
+    return !!row && (!!row.closest('[data-tv3-menu]') || !!row.querySelector('[data-tv3-menu]'));
+  });
 }"""
 )
 
@@ -5653,6 +5685,12 @@ _OWN_FIELD_SELECTIONS_JS = (
 }"""
 )
 
+# A fact, not an instruction: the reply it ends may offer another next step, such as opening a category.
+_ENTER_SEARCH_NOT_PRESSED = (
+    "This field declares Enter as its search key, and Enter was not pressed; select_combobox presses it when called "
+    "with press_enter=true."
+)
+
 # What the field declares about its Enter key, for select_combobox(press_enter=true). null when unreadable.
 _ENTER_SEARCH_FIELD_JS = (
     r"""(args) => {"""
@@ -5667,6 +5705,22 @@ _ENTER_SEARCH_FIELD_JS = (
   return { editable: editable, searchKey: searchKey, inForm: !!(el.form || el.closest('form')) };
 }"""
 )
+
+# An insert event is the browser's own word that a field took a key, also when the page empties the box at once. The
+# listener sits on the window because a widget can swap its input for a new one while it is typed into.
+_WATCH_TEXT_TAKEN_JS = r"""() => {
+  if (window.__tv3_took === undefined) {
+    window.addEventListener('input', (e) => {
+      if (String(e.inputType).startsWith('insert')) window.__tv3_took = true;
+    }, true);
+  }
+  window.__tv3_took = false;
+}"""
+
+_NOTE_LEFT_TEXT_JS = r"""(el, held) => {
+  el.__tv3_left = held;
+  el.addEventListener('input', () => { delete el.__tv3_left; }, { capture: true, once: true });
+}"""
 
 # A virtualized list can answer a search by rewriting the text of the row nodes it already had, and
 # those nodes carry the pre-snapshot mark: every row whose content changes after this runs is unmarked,
@@ -15731,16 +15785,21 @@ def _menu_open_note(found: dict[str, Any], selector: str, *, clicked_row: bool =
     )
 
 
-async def _categories_note(page: Any, selector: str, *, earlier_note: str = "") -> str | None:
+async def _categories_note(page: Any, selector: str, *, earlier_note: str = "", limit: int = 8) -> str | None:
     # Enrichment for the typeahead no-match path only: never lets the classifier's own failure become
     # the tool's failure, since a crash here would replace a real (if unhelpful) error with a worse one.
     try:
-        found = await page.evaluate(_FIND_CATEGORIES_JS, {"field": selector})
+        found = await page.evaluate(_FIND_CATEGORIES_JS, {"field": selector, "max": limit})
     except Exception:
         return None
     if not found or not found.get("count"):
         return None
-    items = "; ".join(_menu_mark_parts(found.get("categories") or [], 8, 80))
+    items = "; ".join(_menu_mark_parts(found.get("categories") or [], limit, 80))
+    partial = (
+        f" No more than {limit} rows are marked, so a later row may be a category too."
+        if found["count"] >= limit
+        else ""
+    )
     advice = (
         ""
         if earlier_note
@@ -15749,9 +15808,20 @@ async def _categories_note(page: Any, selector: str, *, earlier_note: str = "") 
     )
     return (
         "Some rows near this field carry an expand affordance and may be categories whose options are "
-        f"nested rather than shown in the flat list: {items}.{advice} These numbers are freshly assigned and change "
-        "whenever the list re-renders: act on the newest data-tv3-menu list, not an earlier one."
+        f"nested rather than shown in the flat list: {items}.{partial}{advice} These numbers are freshly assigned and "
+        "change whenever the list re-renders: act on the newest data-tv3-menu list, not an earlier one."
     )
+
+
+async def _categories_among(page: Any, selector: str, rows: list[dict[str, Any]]) -> str | None:
+    """The note on category rows, when at least one of `rows` is such a row."""
+    note = await _categories_note(page, selector, limit=15)
+    if note is None:
+        return None
+    try:
+        return note if await page.evaluate(_ANY_ROW_UNDER_MENU_MARK_JS, [o.get("n") for o in rows]) else None
+    except Exception:
+        return None
 
 
 def _spec(
@@ -22913,6 +22983,8 @@ def build_browser_tools(
         consumed: bool = False
 
     _live_row_offers: dict[str, _LiveRowOffer] = {}
+    # The current call's; each tool that picks a row starts a new one.
+    _row_search: list[_RowSearch] = [_RowSearch()]
 
     async def _discard_live_row_offer(selector: str) -> None:
         offer = _live_row_offers.pop(selector)
@@ -23257,6 +23329,7 @@ def build_browser_tools(
                 return _TypeaheadPick(None, None, False, None, clicked=False, declared=False)
             barred = found.get("barredExact")
             if isinstance(barred, str):
+                _row_search[0].found = True
                 verdict = ToolResult.error(
                     f"the exact option {_model_text(barred, 60)!r} in {selector}'s list is disabled, so it cannot be selected "
                     f"— {earlier_note or _NOT_FILLED}; no other option was picked in its place",
@@ -23277,9 +23350,14 @@ def build_browser_tools(
                     else:
                         hit = tuple(o for o in rows if tier_of(value, o) is not None)
                         choice = Refusal("held" if held else "unsettled", hit)
+                        pickable = _choice_tiers(typeahead=True)
+                        _row_search[0].fits = any(tier_of(value, row) in pickable for row in rows)
                     idx = None
             if choice is not None:
                 _log_choice("typeahead", choice, len(rows), value, **choice_facts)
+        _row_search[0].saw((o.get("text") for o in rows), value)
+        if rivals:
+            _row_search[0].fits = True
         also = ", ".join(repr(_model_text(t, 60)) for t in rivals[:5])
         also += ", which this tool does not pick because clicking it may leave the page or reset the form"
         if isinstance(choice, Refusal) and choice.reason == "refused_rival":
@@ -23315,6 +23393,7 @@ def build_browser_tools(
                 overflow=overflow,
                 refusal=choice if isinstance(choice, Refusal) else None,
             )
+        _row_search[0].found = True
         best_txt = next((str(o.get("text") or "") for o in rows if o.get("n") == idx), value)
         info = await _row_info(idx)
         from_focus = bool(info.get("fromFocus"))
@@ -23584,12 +23663,50 @@ def build_browser_tools(
         current = await _read_field_value(page, selector)
         if current is None or current == pre_value:
             return
-        if current.strip() and not any(current.strip().lower() == q.strip().lower() for q in typed):
+        if current.strip() and not _is_one_of(current, typed):
             return
         try:
             await input_dispatch.fill(page, selector, pre_value, timeout=_ACTION_TIMEOUT_MS)
         except Exception:
             LOG.debug("taskv3 pre-type value restore failed", selector=selector)
+
+    def _is_one_of(held: str, typed: list[str]) -> bool:
+        return any(held.strip().lower() == q.strip().lower() for q in typed)
+
+    async def _note_left_text(page: Any, selector: str) -> None:
+        # A page can take this text as the field's value without an input event, so the note words a reply and never
+        # decides what happens to the field.
+        search = _row_search[0]
+        held = await _read_field_value(page, selector)
+        if not held or held in _typed_saved_secrets:
+            return
+        if not (search.left_before if held == search.pre_value else _is_one_of(held, search.typed)):
+            return
+        with contextlib.suppress(Exception):
+            await page.eval_on_selector(selector, _NOTE_LEFT_TEXT_JS, held)
+
+    async def _start_row_search(page: Any, selector: str) -> None:
+        search = _row_search[0] = _RowSearch(document=await _document_id(page))
+        with contextlib.suppress(Exception):
+            left = await page.eval_on_selector(selector, "el => el.__tv3_left")
+            search.left_before = isinstance(left, str) and left == await _read_field_value(page, selector)
+
+    async def _text_refused(page: Any) -> bool:
+        try:
+            return await page.evaluate("() => window.__tv3_took") is False
+        except Exception:
+            return False
+
+    async def _document_id(page: Any) -> object:
+        # Differs for each document, and a page that only rewrites its URL while the user types keeps it.
+        try:
+            return await page.evaluate("() => performance.timeOrigin")
+        except Exception:
+            return None
+
+    async def _row_search_missed(page: Any) -> bool:
+        search = _row_search[0]
+        return search.looked and not search.found and await _document_id(page) == search.document
 
     async def _rows_reacted(page: Any, selector: str) -> bool:
         # Rows NEW since the pre-type snapshot: a menu opened on focus/click sits in that snapshot and does not count.
@@ -23694,6 +23811,7 @@ def build_browser_tools(
             await asyncio.sleep(wait)
             if await _rows_reacted(page, selector) or await _declared_list_answers(page, selector, text):
                 return None
+        _row_search[0].looked = True
         await _restore_pre_type_value(page, selector, pre_value, [text])
         # Only the input's text is read back: a widget that keeps its selection elsewhere may still have dropped it.
         restored = await _read_field_value(page, selector) == pre_value
@@ -23990,6 +24108,8 @@ def build_browser_tools(
             # Only a field the click could not reach can misroute its keys, and only that path restores.
             # A checked click, or a caret the field was confirmed to hold, leaves the page untagged and pays nothing.
             collateral.extend(await _capture_collateral(page, selector))
+        with contextlib.suppress(Exception):
+            await page.evaluate(_WATCH_TEXT_TAKEN_JS)
         try:
             skip_clear = pre_value == "" and (
                 await _caret_in_empty_field(page, selector) or await _holds_own_chips(page, selector)
@@ -23999,6 +24119,10 @@ def build_browser_tools(
             if not (_locator_never_resolved(exc) and await _follow_replaced_field(page, selector)):
                 raise
             await _clear_and_type(page, selector, typed, clear=await _read_field_value(page, selector) != "")
+        if await _text_refused(page):
+            # A masked field or an editor can cancel the key and write the text itself.
+            held = await _read_field_value(page, selector)
+            _row_search[0].took_text = held not in ("", pre_value) or _is_one_of(held or "", [typed])
         if collateral:
             collateral[:] = await _collateral_moved_while_typing(page, collateral)
         if not presnapshot_ok or reach not in ("click", "held"):
@@ -24169,7 +24293,8 @@ def build_browser_tools(
         if pick.verdict is not None:
             return _settled(pick.verdict)
         rows = pick.candidates or []
-        if len(rows) == 1 and not pick.overflow and not pick.note:
+        lone = len(rows) == 1 and not pick.overflow and not pick.note
+        if lone and not await _categories_among(page, selector, rows):
             # A lone row is either the site's empty-list text ("No Items.") or a single near match; only the
             # page's wording can tell them apart, so name the row and both next steps.
             only = _model_text(rows[0].get("text") or "", 80)
@@ -25570,6 +25695,7 @@ def build_browser_tools(
             if not await _anchor_typeable(page, selector) and await _anchor_has_list_semantics(page, selector):
                 return await _open_observe_pick(page, selector, text)
             opened_by_typing = await _list_opened_on_an_empty_field(page, selector)
+            await _start_row_search(page, selector)
             result = await _type_typeahead_commit(
                 page,
                 selector,
@@ -25579,7 +25705,8 @@ def build_browser_tools(
                 date_group=date_group,
                 without_click=without_click,
             )
-            return await _close_own_list_on_exit(page, selector, result, opened_by_typing=opened_by_typing)
+            result = await _close_own_list_on_exit(page, selector, result, opened_by_typing=opened_by_typing)
+            return await _with_enter_search_fact(page, selector, text, result)
         # The types that skip the typeahead probe still must not be typed into through an overlay.
         # They reach fill()/type(), which do no hit-testing, so nothing here would fail on its own --
         # the text simply lands in a field the person could not have reached.
@@ -26770,6 +26897,7 @@ def build_browser_tools(
         )
         rows = read or (found.get("options") or [])
         rows.sort(key=_n_order)
+        _row_search[0].saw((o.get("text") for o in rows), value)
         # Never auto-click a navigational row (`<a href>`/`<button>`/menuitem): `_FIND_MENU_JS` enumerates
         # them because it only reports, but clicking one would leave the form.
         options = [o for o in rows if not o.get("nav")]
@@ -27109,6 +27237,7 @@ def build_browser_tools(
             if held and n > len(held):
                 row_texts += [held[0]] * (n - len(held))
         contenders = contender_texts(value, row_texts)
+        _row_search[0].saw(row_texts, value)
 
         def _ambiguous_error() -> ToolResult:
             named = "; ".join(repr(_model_text(t, 60)) for t in contenders[:15])
@@ -27346,6 +27475,7 @@ def build_browser_tools(
                             break
                 if time.monotonic() >= hard_deadline:
                     break
+            _row_search[0].saw((o.get("text") for o in filtered), value)
             visible = next((o for o in filtered if unproven is not None and str(o.get("text") or "") == unproven), None)
             # The filter stays typed while it shows the row the refusal names, so the model can click that row.
             if (
@@ -27512,6 +27642,7 @@ def build_browser_tools(
                 + near,
                 error_class="list_no_match",
             )
+        _row_search[0].found = True
         matched = next((str(o.get("text") or "") for o in options if o.get("n") == idx), value)
         # Read the field's committable value BEFORE the click. The verifier then rests on a CHANGE from
         # this (passed as `typed`, with noSuggestionList so the always-true listClosed cannot stand in for
@@ -27727,6 +27858,7 @@ def build_browser_tools(
     ) -> ToolResult:
         # Every non-ok exit below must close the field's OWN list if the attempt left it open (D2) —
         # applied once here, at the exit, rather than at every refusal branch below.
+        await _start_row_search(page, selector)
         opened_by_typing = await _anchor_typeable(page, selector) and await _list_opened_on_an_empty_field(
             page, selector
         )
@@ -27743,7 +27875,10 @@ def build_browser_tools(
         )
         if earlier_note:
             result = _with_earlier_note(result, earlier_note)
-        return await _close_own_list_on_exit(page, selector, result, opened_by_typing=opened_by_typing)
+        result = await _close_own_list_on_exit(page, selector, result, opened_by_typing=opened_by_typing)
+        if await _row_search_missed(page):
+            await _note_left_text(page, selector)
+        return result if press_enter else await _with_enter_search_fact(page, selector, value, result)
 
     async def _commit_custom_combobox_attempt(
         page: Any,
@@ -27904,6 +28039,8 @@ def build_browser_tools(
                     await input_dispatch.type_keys(page, selector, rung, delay=15, timeout=_typing_timeout_ms(rung))
                 except Exception:
                     return []
+                if not _row_search[0].took_text:
+                    _row_search[0].took_text = not await _text_refused(page)
                 rung_pick = await _commit_typeahead(
                     page,
                     selector,
@@ -27994,6 +28131,7 @@ def build_browser_tools(
         typed_queries: list[str] = [query or value]
         if await _anchor_typeable(page, selector):
             open_before = await _own_list_open(page, selector)
+            _row_search[0].typed = typed_queries
             try:
                 pick, pre_value, pre_own, _ = await _type_and_commit(
                     page, selector, value, rounds=8, query=query, press_enter=press_enter, earlier_note=earlier_note
@@ -28014,8 +28152,12 @@ def build_browser_tools(
                 return _covered_error(exc.selector, exc.occluder)
             except _FieldNotEditable as exc:
                 return _not_editable_error(exc)
+            _row_search[0].looked = True
+            _row_search[0].pre_value = pre_value
             if pick.verdict is not None:
-                if pick.verdict.status != "ok" and not (pick.verdict.data or {}).get("navigated"):
+                if pick.verdict.status == "ok":
+                    _row_search[0].found = True
+                elif not (pick.verdict.data or {}).get("navigated"):
                     await _restore_pre_type_value(page, selector, pre_value, typed_queries)
                 return pick.verdict
             if pick.suggestion is None:
@@ -28048,13 +28190,18 @@ def build_browser_tools(
                     live_token = None
                     if not press_enter and pre_value == "" and not pre_own:
                         live_token = await _live_row_token(page, selector, pick.candidates, typed=typed_queries)
-                    if live_token is None:
+                    cats = await _categories_among(page, selector, pick.candidates) if press_enter else None
+                    keeps_search = bool(cats) and pre_value == "" and not pre_own
+                    if live_token is None and not keeps_search:
                         await _restore_pre_type_value(page, selector, pre_value, typed_queries)
+                        # The widget can drop or rebuild its rows when the old text comes back.
+                        cats = cats and await _categories_note(page, selector, limit=15)
                     # Some widgets search only part of what is typed, so the full label can answer with
                     # other rows; what to search for instead is the caller's call, not a rule's.
                     next_step = (
                         f"none of them is {value!r}: call select_combobox again with press_enter=true and one of "
-                        "these rows exactly as value, or a different search"
+                        f"these rows exactly as value{' if it carries no expand affordance' if cats else ''}, or a "
+                        "different search"
                         if press_enter
                         else f"none of them is {value!r}: pass one of these rows exactly as value, or a different search"
                         if query
@@ -28072,14 +28219,28 @@ def build_browser_tools(
                         choice=pick.refusal,
                         earlier_note=earlier_note,
                     )
+                    if cats:
+                        # Never release_own_list: the list has to stay open for the rows this names.
+                        refusal = dataclasses.replace(
+                            refusal,
+                            content=f"{refusal.content}. {cats}"
+                            + (" The search was left in the field to keep the list open." if keeps_search else ""),
+                            data={"stop_batch": True} if keeps_search else None,
+                        )
                     # The field's own text may be uncommitted (an earlier type()), so it is never reported
                     # as a fill — only named, so the caller can judge it.
                     if live_token is None and pre_value and _exact_tier_key(pre_value) == value_key:
                         return dataclasses.replace(
                             refusal,
-                            content=f"{selector} already shows {value!r} (restored as it was); several rows start "
-                            "with it, so none was picked — if the value it shows is acceptable, leave the field"
-                            + ("" if earlier_note else "; otherwise pass one row's full text")
+                            content=(
+                                f"{selector} still shows {value!r}, which an earlier call typed there without picking "
+                                "a row; the page may have accepted it since"
+                                if _row_search[0].left_before
+                                else f"{selector} already shows {value!r} (restored as it was)"
+                                + ("" if cats else "; several rows start with it, so none was picked")
+                                + " — if the value it shows is acceptable, leave the field"
+                                + ("" if earlier_note or cats else "; otherwise pass one row's full text")
+                            )
                             + f". {refusal.content}",
                         )
                     return refusal
@@ -28113,6 +28274,7 @@ def build_browser_tools(
                     and not await _own_list_open(page, selector)
                     and await _answers_as_search(page, selector)
                 ):
+                    _row_search[0].found = True
                     # A widget that takes a typed option closes the list it had open; asking again would undo that pick.
                     return unconfirmed_ok(
                         f"{selector} now reads {value!r}, which is one of its list's options, and its list is closed; "
@@ -28194,6 +28356,7 @@ def build_browser_tools(
                         # A shortened query is a piece of the value.
                         ladder_rung = brought_up = None
                     named = offered + (brought_up[0] if brought_up else [])
+                    _row_search[0].saw(named, value)
                     more = offered_total > len(offered)
                     # A search can take every row off a list the field declares, which then reads as no row at all.
                     left = shown[0] if shown else [] if (declared or {}).get("declared") else [value]
@@ -29124,20 +29287,21 @@ def build_browser_tools(
                     "press_enter",
                     error_class="unsupported_argument",
                 )
-        result = await _commit_custom_combobox(
+        return await _commit_custom_combobox(
             page, selector, value, search_text, press_enter=press_enter, live_offer=live_offer
         )
-        if press_enter or result.status != "error" or result.error_class not in _ENTER_SEARCH_HINT_ERROR_CLASSES:
+
+    async def _with_enter_search_fact(page: Any, selector: str, value: str, result: ToolResult) -> ToolResult:
+        # Stated for every miss, from what the call did: an error class added later needs no entry anywhere.
+        if _row_search[0].fits or not _row_search[0].took_text or not await _row_search_missed(page):
+            return result
+        if await _why_not_an_enter_search_field(page, selector) is not None:
             return result
         if await _earlier_unconfirmed_clicks(page, selector, value):
             # A press_enter call reports no earlier click, so its miss would call the field unfilled again.
             return result
-        if await _why_not_an_enter_search_field(page, selector) is not None:
-            return result
         return dataclasses.replace(
-            result,
-            content=f"{result.content.rstrip().rstrip('.')}. This field declares Enter as its search key: call "
-            "select_combobox again with press_enter=true (and a shorter search= if needed).",
+            result, content=f"{result.content.rstrip().rstrip('.')}. {_ENTER_SEARCH_NOT_PRESSED}"
         )
 
     async def _why_not_an_enter_search_field(page: Any, selector: str) -> str | None:

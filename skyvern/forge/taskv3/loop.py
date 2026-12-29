@@ -177,8 +177,7 @@ ToolErrorClass = Literal[
     "driver_timeout",
     "timeout_other",
     "handler_raised",
-    # `select_combobox` and typeahead outcomes. Kept apart from the classes above that the Enter-search hint
-    # reads (`_ENTER_SEARCH_HINT_ERROR_CLASSES` in tools.py), so naming a site never changes what the model sees.
+    # `select_combobox` and typeahead outcomes.
     "unproven_row",
     "option_disabled",
     "blank_value",
