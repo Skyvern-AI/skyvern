@@ -69,6 +69,7 @@ CATALOG_TOOL_NAMES = frozenset(
         "google_drive__download_files",
         "google_drive__list_folder",
         "google_drive__move_file",
+        "google_drive__read_file",
         "google_drive__search",
         "google_drive__download_from_drive",
         "google_drive__upload_files",

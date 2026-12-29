@@ -3955,7 +3955,7 @@ async def test_heal_max_steps_capped_by_org(
     ai_fallback_flag("o_test")
     monkeypatch.setattr("skyvern.config.settings.MAX_STEPS_PER_RUN", 25, raising=False)
     monkeypatch.setattr(CodeBlock, "record_output_parameter_value", AsyncMock(return_value=None))
-    # The task carries the org's own limit, not the global default of 25. Task V3 applies its floor later.
+    # The task carries the org's own limit, not the global default of 25.
     state = _install_db_fakes(
         monkeypatch,
         final_status=TaskStatus.completed,

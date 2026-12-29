@@ -89,7 +89,8 @@ class IntegrationAction(BaseModel):
     agent_step: Literal["tool", "saved_block_only"] = "tool"
     requires_workflow_integration_updates_enabled: bool = Field(default=False, exclude=True)
     # How a caller with no workflow of its own runs the action. "needs_run": our own code that keeps files on a run, as
-    # every block does. "never": it needs what earlier steps left on the run, a signed-in person, or a saved workflow.
+    # every block does, or parses them, which belongs in a worker. "never": it needs what earlier steps left on the run,
+    # a signed-in person, or a saved workflow.
     standalone: Literal["needs_run", "never"] | None = Field(default=None, exclude=True)
 
 
@@ -562,6 +563,60 @@ DRIVE_FIND_ACTION = IntegrationAction(
     needs=list(google_oauth_service.GOOGLE_DRIVE_SCOPES),
     runs_via="runner:google_drive_folder",
     requires_workflow_integration_updates_enabled=True,
+)
+
+# One output value of a run holds 2 MB, and a character takes up to four bytes.
+DRIVE_READ_MAX_CHARS = 500_000
+DRIVE_READ_FILE_ACTION = IntegrationAction(
+    id="read_file",
+    name="Read file",
+    description="Read the text of a Google Doc, a PDF, a Word file or a text file.",
+    inputs={
+        "type": "object",
+        "properties": {
+            "file_id": {
+                "type": "string",
+                "title": "File",
+                "format": "google_drive_file",
+                "pattern": r"\S",
+                "description": "The file's ID or its Drive link.",
+            },
+            "offset": {
+                "type": "integer",
+                "title": "Start at character",
+                "minimum": 0,
+                "default": 0,
+                "description": "Leave empty for the beginning. A part's next_offset is where the next part starts.",
+            },
+            "max_chars": {
+                "type": "integer",
+                "title": "Max characters",
+                "minimum": 1,
+                "maximum": DRIVE_READ_MAX_CHARS,
+                "description": "The longest text to return. Leave empty for as much as fits.",
+            },
+        },
+        "required": ["file_id"],
+    },
+    outputs={
+        "type": "object",
+        "properties": {
+            "id": {"type": "string", "title": "File ID"},
+            "name": {"type": "string", "title": "File name"},
+            "web_view_link": {"type": ["string", "null"], "title": "File link"},
+            "text": {"type": "string", "title": "Text"},
+            "total_chars": {"type": "integer", "title": "Characters in the file"},
+            "next_offset": {
+                "type": ["integer", "null"],
+                "title": "Next start",
+                "description": "Where the next part starts. Empty when the text ends here.",
+            },
+        },
+    },
+    needs=list(google_oauth_service.GOOGLE_DRIVE_SCOPES),
+    runs_via="runner:google_drive_folder",
+    requires_workflow_integration_updates_enabled=True,
+    standalone="needs_run",
 )
 
 _GOOGLE_CALENDAR_ENTRY_ID = "google_calendar"
@@ -1282,6 +1337,7 @@ SKYVERN_INTEGRATIONS: tuple[IntegrationEntry, ...] = (
             *DRIVE_FOLDER_ACTIONS,
             DRIVE_CREATE_FILE_ACTION,
             DRIVE_FIND_ACTION,
+            DRIVE_READ_FILE_ACTION,
             IntegrationAction(
                 id="download_from_drive",
                 name="Download from Google Drive",

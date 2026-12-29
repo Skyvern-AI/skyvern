@@ -1076,8 +1076,24 @@ class EmailInboxBlock(Block):
                                 immutable_ids=True,
                             )
                         except email.OutlookAPIError as exc:
+                            if exc.code != GMAIL_ORGANIZE_UNCERTAIN_ERROR_CODE:
+                                raise
                             # Without a clear answer from Outlook, the email moved if it left the folder.
-                            if exc.code != GMAIL_ORGANIZE_UNCERTAIN_ERROR_CODE or await still_in_folder():
+                            try:
+                                moved = await still_in_folder() is None
+                            except Exception:  # noqa: BLE001 - whatever fails here, the error of the move counts.
+                                moved = False
+                            if not moved:
+                                # Outlook can still finish the move, so the lists go by the folder that the email is in.
+                                decisions.append(
+                                    {
+                                        "id": message.id,
+                                        "matched": True,
+                                        "reason": verdict.reason,
+                                        "rule": None,
+                                        "unconfirmed": True,
+                                    }
+                                )
                                 raise
                         counts["organized_count"] = 1
                 # The page and the summary show a match as an email that left the inbox.

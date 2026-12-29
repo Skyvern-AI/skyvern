@@ -24,6 +24,7 @@ from skyvern.forge.sdk.integrations.connected_accounts import (
 from skyvern.forge.sdk.integrations.google import calendar as google_calendar
 from skyvern.forge.sdk.integrations.google.client import is_rate_limit_reason
 from skyvern.forge.sdk.integrations.google.drive_download import run_drive_download
+from skyvern.forge.sdk.integrations.google.drive_read import read_drive_file
 from skyvern.forge.sdk.integrations.http import RECONNECT_REQUIRED_CODE, ProviderAPIError
 from skyvern.forge.sdk.integrations.microsoft import onedrive
 from skyvern.forge.sdk.services import google_drive_service, google_oauth_service, microsoft_oauth_service
@@ -57,7 +58,7 @@ async def run_google_drive_folder_action(
     inputs: Mapping[str, Any],
     context: ActionRunContext | None = None,
 ) -> dict[str, Any]:
-    """List a folder, create a subfolder or move an item through one connected Google account of the organization."""
+    """List a folder, read a file, or create or move an item through one connected Google account."""
     if lookup_action("google_drive", action_id)[0] == "hidden":
         raise ActionRunFailed("Google Drive: this connected account is not available for this action yet.")
     # Minted for this organization's own connection, so both ends of a move go through one account of the
@@ -85,6 +86,8 @@ async def run_google_drive_folder_action(
                 kind=text_input(inputs, "kind") or "Files",
                 max_results=int(inputs.get("max_results") or 10),
             )
+        elif action_id == "read_file":
+            output = await read_drive_file(access_token=access_token, inputs=inputs)
         elif action_id == "create_folder":
             output = await google_drive_service.create_folder(
                 access_token=access_token,

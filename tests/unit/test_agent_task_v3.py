@@ -33,6 +33,7 @@ from structlog.testing import capture_logs
 
 import skyvern.webeye.cdp_download_interceptor as cdp_module
 from skyvern.config import Settings, settings
+from skyvern.constants import DEFAULT_MAX_STEPS_PER_RUN_FOR_ORGANIZATION
 from skyvern.errors.errors import UserDefinedError
 from skyvern.exceptions import (
     BROWSER_CONNECTION_LOST_ERROR_CODE,
@@ -229,6 +230,7 @@ async def _run_execute_task_v3(
     turn_dom_rate: float = 0.0,
     # Off by default: the start-page capture reads the page and screenshots before the loop starts.
     start_screenshot: bool = False,
+    organization_max_steps_per_run: int | None = None,
     **task_overrides: Any,
 ) -> tuple[Step, Any, AsyncMock, AsyncMock]:
     if not start_screenshot:
@@ -238,6 +240,7 @@ async def _run_execute_task_v3(
     agent = ForgeAgent()
     now = datetime.now(UTC)
     organization = make_organization(now)
+    organization.max_steps_per_run = organization_max_steps_per_run
     task = make_task(now, organization, **task_overrides)
     step = make_step(now, task, step_id="step-v3", status=StepStatus.created, order=0, output=None)
 
@@ -4450,22 +4453,34 @@ async def test_a_recovery_code_outline_reaches_the_model_goal_but_never_the_task
 
 
 @pytest.mark.asyncio
-async def test_a_workflow_owned_recovery_gets_the_step_floor_and_may_be_extended(
-    monkeypatch: pytest.MonkeyPatch,
+@pytest.mark.parametrize(
+    ("organization_limit", "run_limit", "cap", "ceiling"),
+    [
+        (DEFAULT_MAX_STEPS_PER_RUN_FOR_ORGANIZATION, None, MIN_ACTION_STEPS, None),
+        (4, None, 4, 4),
+        (16, None, 16, 16),
+        (30, None, MIN_ACTION_STEPS, 30),
+        (DEFAULT_MAX_STEPS_PER_RUN_FOR_ORGANIZATION, 6, 6, 6),
+    ],
+    ids=["sign_up_default", "own_4", "own_16", "own_30", "run_6"],
+)
+async def test_a_workflow_owned_recovery_gets_the_step_floor_unless_the_customer_chose_a_limit(
+    monkeypatch: pytest.MonkeyPatch, organization_limit: int, run_limit: int | None, cap: int, ceiling: int | None
 ) -> None:
-    # The code block AI fallback redoes the block's whole job, so a lower limit is raised to the v3 floor, and no
-    # ceiling keeps the loop from extending it.
+    """A customer who set a limit of 4 steps pays for 24 or more when a code block falls back to the AI."""
     outcome = LoopOutcome(status="completed", reason="done", billable_actions=["click"])
     _step, _task, loop_mock, _post = await _run_execute_task_v3(
         monkeypatch,
         outcome,
         workflow_owned_recovery=True,
-        max_steps_per_run=4,
+        organization_max_steps_per_run=organization_limit,
+        context_overrides={"max_steps_override": run_limit},
+        max_steps_per_run=min(organization_limit, settings.MAX_STEPS_PER_RUN),
         data_extraction_goal=None,
         extracted_information_schema=None,
     )
-    assert loop_mock.await_args.kwargs["max_action_steps"] == MIN_ACTION_STEPS
-    assert loop_mock.await_args.kwargs["max_action_steps_ceiling"] is None
+    assert loop_mock.await_args.kwargs["max_action_steps"] == cap
+    assert loop_mock.await_args.kwargs["max_action_steps_ceiling"] == ceiling
 
 
 @pytest.mark.asyncio

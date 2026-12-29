@@ -10035,7 +10035,8 @@ async def wrapper({default_args}):
                 workflow_system_prompt = "\n\n".join(part for part in (workflow_system_prompt, notes_section) if part)
             task_order, task_retry = await BaseTaskBlock.get_task_order(workflow_run_id, 0)
             # The lower of the global default and the org's per-run cap — execute_step gives
-            # task.max_steps_per_run precedence over the org's. Task V3 raises it to its step floor.
+            # task.max_steps_per_run precedence over the org's. Task V3 raises it to its step floor, or to a
+            # lower limit that the customer chose.
             heal_max_steps = settings.MAX_STEPS_PER_RUN
             if organization.max_steps_per_run is not None:
                 heal_max_steps = min(heal_max_steps, organization.max_steps_per_run)

@@ -52,6 +52,10 @@ _DRIVE_FILE_ID_PATTERN = re.compile(DRIVE_FILE_ID_PATTERN)
 
 _DEFAULT_BACKOFF_SECONDS = 1.0
 _FILE_PERMISSION_403_REASONS = frozenset({"insufficientFilePermissions", "teamDriveMembershipRequired"})
+_CANNOT_DOWNLOAD = (
+    "The connected Google account cannot download this Drive file. Check that it can view the file "
+    "(on a shared drive, that it is a member) and that the owner has not turned off downloading."
+)
 _sleep = asyncio.sleep
 # Drive rejects a page token replayed under different corpora, so picker tokens carry the mode they were issued in.
 _ALL_DRIVES_TOKEN_PREFIX = "all:"
@@ -217,10 +221,7 @@ def explain_access_error(
             "On a shared drive, its role must be Contributor or higher."
         )
     elif exc.status == 403 and exc.code in _FILE_PERMISSION_403_REASONS:
-        hint = (
-            "The connected Google account cannot download this Drive file. Check that it can view the file "
-            "(on a shared drive, that it is a member) and that the owner has not turned off downloading."
-        )
+        hint = _CANNOT_DOWNLOAD
     elif exc.status == 404 and exc.code == "notFound":
         hint = (
             "The connected Google account cannot see this Drive folder or file. Check the URL, and that "
@@ -727,7 +728,13 @@ def downloadable_file_from_payload(payload: Mapping[str, Any], file_id: str) -> 
     name = Path(str(raw_name)).name if raw_name else file_id
     safe_name = (
         "".join(character for character in name if character.isalnum() or character in "-_.% ").strip(". ") or file_id
-    )[:200]
+    )
+    # A file system limits the bytes of a name, and a letter outside ASCII takes several. Path takes all that follows
+    # the last dot for the extension, which in a title can be a whole sentence.
+    extension = Path(safe_name).suffix
+    extension = extension if len(extension.encode()) <= 20 else ""
+    stem = safe_name.removesuffix(extension).encode()[: 200 - len(extension.encode())]
+    safe_name = stem.decode(errors="ignore") + extension
 
     raw_size = payload.get("size")
     try:
@@ -794,6 +801,7 @@ async def download_file(
     resource_key: str | None = None,
     output_dir: str,
     max_size_mb: int,
+    export_mime_type: str | None = None,
 ) -> str:
     validated_file_id = extract_file_id(file_id)
     max_size_bytes = max_size_mb * 1024 * 1024
@@ -827,8 +835,9 @@ async def download_file(
         if prepared.export_mime_type is not None:
             # Drive caps exports at 10 MB and answers larger Docs with a non-retryable 403 exportSizeLimitExceeded.
             media_url = f"{file_url}/export"
-            media_params = {"mimeType": prepared.export_mime_type}
-        if metadata.size is not None and metadata.size > max_size_bytes:
+            media_params = {"mimeType": export_mime_type or prepared.export_mime_type}
+        # The size of a Google Doc counts its pictures, not what an export holds.
+        elif metadata.size is not None and metadata.size > max_size_bytes:
             raise DownloadFileMaxSizeExceeded(max_size_mb)
 
         destination_dir = Path(output_dir)
@@ -944,7 +953,7 @@ DRIVE_LIST_FOLDER_MAX_PAGES = 30
 DRIVE_ITEM_FIELDS = "id,name,mimeType,parents,driveId,webViewLink,trashed"
 DRIVE_LIST_FIELDS = "nextPageToken,files(id,name,mimeType,modifiedTime,size,webViewLink)"
 DRIVE_LIST_FIELDS_WITH_RESOURCE_KEYS = "nextPageToken,files(id,name,mimeType,modifiedTime,size,webViewLink,resourceKey)"
-DriveFolderOperation = Literal["list_folder", "create_folder", "create_file", "move_file", "search"]
+DriveFolderOperation = Literal["list_folder", "create_folder", "create_file", "move_file", "search", "read_file"]
 
 # Reasons Drive gives for a refused move or create, each with what the person can do about it.
 _FOLDER_ACTION_403_HINTS: dict[str, str] = {
@@ -963,9 +972,11 @@ _FOLDER_ACTION_403_HINTS: dict[str, str] = {
     ),
     "numChildrenInNonRootLimitExceeded": "The destination folder has reached Google Drive's item limit.",
     "teamDriveFileLimitExceeded": "The destination shared drive has reached Google Drive's item limit.",
+    "domainPolicy": "The administrator of this Google account has turned off apps that use Google Drive.",
 }
 _FOLDER_ACTION_PERMISSION_HINTS: dict[DriveFolderOperation, str] = {
     "search": "The connected Google account cannot search this Drive location.",
+    "read_file": _CANNOT_DOWNLOAD,
     "list_folder": (
         "The connected Google account cannot view this Drive folder. On a shared drive, it must be a member."
     ),
@@ -1012,6 +1023,8 @@ def folder_action_error(exc: GoogleDriveAPIError, operation: DriveFolderOperatio
         )
     elif exc.status == 429 or is_rate_limit_reason(exc.code or ""):
         hint = "Google Drive is limiting requests from this account. Run again in a few minutes."
+    elif exc.status == 403 and operation == "read_file":
+        hint = _CANNOT_DOWNLOAD
     else:
         hint = f"Google Drive could not complete this request (HTTP {exc.status})."
     return GoogleDriveAPIError(
@@ -1561,8 +1574,17 @@ def files_page_from_payload(payload: Mapping[str, Any], *, search_all_drives: bo
     )
 
 
+def text_part(text: str, inputs: Mapping[str, Any], default_chars: int) -> dict[str, Any]:
+    """The part of a file's text that the inputs ask for, and where the next part starts."""
+    start = int(inputs.get("offset") or 0)
+    end = start + int(inputs.get("max_chars") or default_chars)
+    return {"text": text[start:end], "total_chars": len(text), "next_offset": end if end < len(text) else None}
+
+
 _MCP_PAGE_SIZE = 100
 _MCP_MAX_PAGES = 10
+# An MCP answer holds 140,000 bytes, and a character can take three.
+_MCP_READ_CHARS = 40_000
 
 
 async def _mcp_file(google: GoogleMCPClient, file_id: str) -> dict[str, Any]:
@@ -1631,6 +1653,22 @@ async def mcp_find_files(google: GoogleMCPClient, inputs: Mapping[str, Any]) -> 
     return {"items": items, "count": len(items)}
 
 
+async def mcp_read_file(google: GoogleMCPClient, inputs: Mapping[str, Any]) -> dict[str, Any]:
+    file_id = extract_item_id(text_input(inputs, "file_id"))
+    file = await google.read("drive", "read_file_content", {"fileId": file_id})
+    if file.get("textFormattingNotSupported"):
+        raise ValueError("Google does not give AI clients the text of this kind of file")
+    text = file.get("fileContent") or ""
+    if not text.strip():
+        raise ValueError("Google returned no text for this file. It may be empty or hold only pictures")
+    return {
+        "id": file_id,
+        "name": file.get("title"),
+        "web_view_link": file.get("viewUrl"),
+        **text_part(text, inputs, _MCP_READ_CHARS),
+    }
+
+
 async def _mcp_create(google: GoogleMCPClient, folder: str, arguments: Mapping[str, Any]) -> dict[str, Any]:
     parent = await _mcp_folder(google, folder, "parent folder")
     # Without a parent Drive puts the item into My Drive.
@@ -1693,6 +1731,7 @@ async def mcp_move_file(google: GoogleMCPClient, inputs: Mapping[str, Any]) -> d
 MCP_ACTIONS: dict[str, MCPAction] = {
     "list_folder": mcp_list_folder,
     "search": mcp_find_files,
+    "read_file": mcp_read_file,
     "create_folder": mcp_create_folder,
     "create_file": mcp_create_file,
     "move_file": mcp_move_file,

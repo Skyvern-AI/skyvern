@@ -459,7 +459,12 @@ def _parse_pdf(
     return (
         "text",
         [ParserPart("content.txt", data=extracted_text.encode())],
-        {"truncated": stats.truncated, "total_pages": stats.page_count, "pages_included": stats.pages_included},
+        {
+            "truncated": stats.truncated,
+            "total_pages": stats.page_count,
+            "pages_included": stats.pages_included,
+            "pages_maybe_scanned": stats.pages_maybe_scanned,
+        },
     )
 
 

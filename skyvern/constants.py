@@ -99,6 +99,9 @@ AZURE_BLOB_STORAGE_MAX_UPLOAD_FILE_COUNT = 300
 # Largest file a step may load into memory. Steps that stream a file have their own limits.
 MAX_IN_MEMORY_FILE_MB = 512
 CUSTOMER_STORAGE_UPLOAD_MAX_BYTES = 1 * 1024 * 1024 * 1024  # 1 GB per file (FileUploadBlock)
+# Sign-up writes this number into each organization's row, so there it means that nobody chose a limit.
+# Changing it makes every older row look like a choice.
+DEFAULT_MAX_STEPS_PER_RUN_FOR_ORGANIZATION = 10
 DEFAULT_MAX_SCREENSHOT_SCROLLS = 3
 # Sanity ceiling for a user-supplied scroll count. Bounds the value well below the
 # INTEGER column limit (a larger value overflowed workflow_runs on insert) while
