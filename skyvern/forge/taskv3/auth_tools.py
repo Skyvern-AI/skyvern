@@ -47,6 +47,7 @@ from skyvern.forge.taskv3.loop import (
     ToolSpec,
 )
 from skyvern.forge.taskv3.opaque_refs import _MIN_REDACTED_QUERY_VALUE_CHARS, _OPAQUE_QUERY_VALUE_RE
+from skyvern.forge.taskv3.pre_submit_capture import hide_url_query
 from skyvern.forge.taskv3.tools import (
     NO_ONE_TIME_CODE_SOURCE,
     OBSERVE_URL_MAX_CHARS,
@@ -72,7 +73,14 @@ from skyvern.webeye.actions.handler import (
     generate_totp_value_from_secret,
     get_totp_secret_with_task,
 )
-from skyvern.webeye.navigation import record_task_nav_error_code, revalidate_redirect_chain
+from skyvern.webeye.internal_address_rules import refused_navigation
+from skyvern.webeye.navigation import (
+    driver_nav_error_code,
+    explain_refused_redirect,
+    goto_despite_interruption,
+    record_task_nav_error_code,
+    revalidate_redirect_chain,
+)
 
 LOG = structlog.get_logger()
 
@@ -94,6 +102,8 @@ _NOT_YET_RECENCY_SECONDS = 180.0
 _MAX_GIVEUP_DEFERRALS = 8
 # A body-less landing must not hold the tool for a full navigation timeout.
 _BODY_TEXT_TIMEOUT_MS = 5000
+# Chrome shows its error page a moment after it refused the load.
+_ERROR_PAGE_WAIT_SECONDS = 1.0
 
 _CODE_BUDGET_SPENT = "the verification code polling time is spent; no code arrived from the configured source."
 
@@ -144,17 +154,11 @@ _LINK_OPENED = (
     "the link."
 )
 
-_MOVED_BACK_QUOTE_CHARS = 300
+_PAGE_QUOTE_CHARS = 300
 
 _LINK_REFUSED = (
     "the sign-in link was refused (its destination is not allowed); finish the task as failed and say "
     "the sign-in link could not be opened."
-)
-
-_LATER_HOP_REFUSED = (
-    "a later hop of the sign-in link was refused (its destination is not allowed). Observe the page; if "
-    "it is blank or did not sign in, finish the task as failed and say the sign-in link could not be "
-    "opened."
 )
 
 _PAGE_UNAVAILABLE = (
@@ -260,8 +264,8 @@ def _moved_back_text(status: int, visible_text: str, signal: str) -> str:
     mask = context.hide_from_model if context is not None else str
     collapsed = mask(" ".join(mask(visible_text).split()))
     at = collapsed.lower().find(signal)
-    start = max(0, min(at - _MOVED_BACK_QUOTE_CHARS // 2, len(collapsed) - _MOVED_BACK_QUOTE_CHARS))
-    window = collapsed[start : start + _MOVED_BACK_QUOTE_CHARS]
+    start = max(0, min(at - _PAGE_QUOTE_CHARS // 2, len(collapsed) - _PAGE_QUOTE_CHARS))
+    window = collapsed[start : start + _PAGE_QUOTE_CHARS]
     return (
         f"opened the sign-in link in this tab. Its page answered HTTP {status}; part of its text is quoted "
         f'below. That text has the phrase "{signal}", so this tool then loaded the address the tab was at before the '
@@ -269,21 +273,72 @@ def _moved_back_text(status: int, visible_text: str, signal: str) -> str:
     )
 
 
-async def _navigate_back(page: Any, url: str, task_id: str) -> bool:
-    """Best-effort return to ``url``; the failure is logged type-only because both the validator's and
-    Playwright's messages embed the sign-in URL."""
-    if page.url == url:
-        return True
+def _is_policy_refusal(error: Exception) -> bool:
+    # UnresolvableHost is a BlockedHost subclass but means worker-side DNS failure, not policy.
+    return isinstance(error, SkyvernHTTPException) and not isinstance(error, UnresolvableHost)
+
+
+def _why_not_opened(error: Exception) -> str:
+    """The cause without an address: both the validator's and Playwright's messages embed the sign-in URL."""
+    if _is_policy_refusal(error):
+        return "it led to an address that is not allowed here"
+    return driver_nav_error_code(str(error)) or type(error).__name__
+
+
+async def _navigate_back(page: Any, url: str, task_id: str) -> str | None:
+    """Load ``url`` again. Returns why it did not load, or None."""
     try:
-        await page.goto(url, timeout=settings.BROWSER_LOADING_TIMEOUT_MS)
+        # A page can send a signed-in user on to an address that is not allowed, as the link did.
+        response = await explain_refused_redirect(
+            goto_despite_interruption(page, url, timeout=settings.BROWSER_LOADING_TIMEOUT_MS), validate_fetch_url, page
+        )
+        await revalidate_redirect_chain(response, validate_fetch_url, page.goto)
     except Exception as exc:
         LOG.warning(
             "task_v3 open_verification_link return navigation failed",
             task_id=task_id,
             error_type=type(exc).__name__,
         )
+        return _why_not_opened(exc)
+    return None
+
+
+async def _was_moved_to_refused_address(page: Any, since: float) -> bool:
+    """Whether the page itself moved on to an address that the browser refused, which leaves an empty error page."""
+    if refused_navigation(page, since) is None:
         return False
+    give_up_at = time.monotonic() + _ERROR_PAGE_WAIT_SECONDS
+    while not page.url.startswith("chrome-error:"):
+        if time.monotonic() >= give_up_at:
+            return False
+        await asyncio.sleep(0.05)
     return True
+
+
+def _session_evidence(
+    page: Any,
+    why_not_back: str | None,
+    cookies_before: list[tuple[str, str, str, str]] | None,
+    cookies_after: list[tuple[str, str, str, str]] | None,
+) -> str:
+    """Where the tab is now, and which cookies the link changed. A cookie's value can be the session, so names only."""
+    if why_not_back is None:
+        tab = "This tool then loaded the address the tab was at before the link; the tab is now at "
+        tab += f"{hide_url_query(page.url)}."
+    else:
+        tab = f"The address the tab was at before the link did not load again ({why_not_back})."
+    if cookies_before is None or cookies_after is None:
+        return f"{tab} The browser's cookies could not be read."
+    names = ", ".join(sorted({name for _, _, name, _ in set(cookies_after) - set(cookies_before)}))
+    if not names:
+        return f"{tab} No cookie is new or changed since the link was opened."
+    context = skyvern_context.current()
+    if context is not None:
+        names = context.hide_from_model(names)
+    return (
+        f"{tab} The cookies whose names are quoted below are new or changed since the link was opened."
+        f'{REQUEST_RECORD_PAGE_TEXT_HEADER} "{names[:_PAGE_QUOTE_CHARS]}"'
+    )
 
 
 class _ResponseWatch:
@@ -1059,7 +1114,10 @@ def build_auth_tools(
                 _register_link_for_redaction(validated_url)
             navigated = True
             response_watch.start()
-            response = await page.goto(validated_url, timeout=settings.BROWSER_LOADING_TIMEOUT_MS)
+            began = time.monotonic()
+            response = await explain_refused_redirect(
+                page.goto(validated_url, timeout=settings.BROWSER_LOADING_TIMEOUT_MS), validate_fetch_url, page
+            )
             await revalidate_redirect_chain(response, validate_fetch_url, page.goto)
         except Exception as exc:
             # Both the validator's message and Playwright's embed the target URL, so neither the
@@ -1071,7 +1129,7 @@ def build_auth_tools(
             )
             if navigated:
                 await record_task_nav_error_code(task.task_id, exc, validated_url)
-            session_possible = False
+            cause = _why_not_opened(exc)
             failure_data: dict[str, Any] | None = None
             if navigated:
                 # A sign-in needs a response: one the watch saw, a committed navigation, or a new cookie
@@ -1081,25 +1139,22 @@ def build_auth_tools(
                 saw_response = response_watch.seen
                 session_possible = (
                     saw_response is not False
-                    or page.url != pre_url
+                    # The browser's own error page is no response.
+                    or (page.url != pre_url and not page.url.startswith("chrome-error:"))
                     or cookies_before is None
                     or cookies_after is None
                     or cookies_before != cookies_after
                 )
-                # A refused hop leaves the tab on about:blank and a failed goto can leave it anywhere.
-                await _navigate_back(page, pre_url, task.task_id)
+                # The failure leaves the tab on an empty page, or shortly before one, whatever its URL says.
+                why_not_back = await _navigate_back(page, pre_url, task.task_id)
                 failure_data = {"page_state_changed": True}
-            # UnresolvableHost is a BlockedHost subclass but means worker-side DNS failure, not policy.
-            policy_refusal = isinstance(exc, SkyvernHTTPException) and not isinstance(exc, UnresolvableHost)
-            if session_possible:
-                if policy_refusal:
-                    return ToolResult.error(_LATER_HOP_REFUSED, data=failure_data)
-                return ToolResult.error(
-                    f"failed to open the sign-in link ({type(exc).__name__}). Observe the page; if it did "
-                    "not sign in, finish the task as failed and say the sign-in link could not be opened.",
-                    data=failure_data,
-                )
-            if policy_refusal:
+                if session_possible:
+                    return ToolResult.error(
+                        f"the sign-in link did not finish opening: {cause}. It may have signed in before that. "
+                        f"{_session_evidence(page, why_not_back, cookies_before, cookies_after)}",
+                        data=failure_data,
+                    )
+            if _is_policy_refusal(exc):
                 return _failed(
                     _LINK_REFUSED,
                     reason=VerificationFailure.LINK_REFUSED,
@@ -1107,7 +1162,7 @@ def build_auth_tools(
                     data=failure_data,
                 )
             return _failed(
-                f"failed to open the sign-in link ({type(exc).__name__}); nothing was signed in. Finish the "
+                f"failed to open the sign-in link ({cause}); nothing was signed in. Finish the "
                 "task as failed and say the sign-in link could not be opened.",
                 reason=VerificationFailure.LINK_OPEN_FAILED if navigated else VerificationFailure.LINK_URL_UNUSABLE,
                 tool="open_verification_link",
@@ -1130,11 +1185,18 @@ def build_auth_tools(
             lowered = (visible_text or "").lower()
             signal = next((phrase for phrase in app.AGENT_FUNCTION.MAGIC_LINK_CLOSE_SIGNALS if phrase in lowered), None)
             if signal is not None:
-                # _navigate_back reports True without loading when the tab is already there.
                 moved = page.url != pre_url
-                returned_to_origin = await _navigate_back(page, pre_url, task.task_id)
+                returned_to_origin = not moved or await _navigate_back(page, pre_url, task.task_id) is None
                 if moved and returned_to_origin and status is not None:
                     content = _moved_back_text(status, visible_text, signal)
+            elif await _was_moved_to_refused_address(page, began):
+                cookies_after = await _cookie_jar(page)
+                why_not_back = await _navigate_back(page, pre_url, task.task_id)
+                returned_to_origin = why_not_back is None
+                content = (
+                    "opened the sign-in link in this tab. Its page then moved on to an address that is not allowed "
+                    f"here. {_session_evidence(page, why_not_back, cookies_before, cookies_after)}"
+                )
         LOG.info(
             "task_v3 open_verification_link opened",
             task_id=task.task_id,

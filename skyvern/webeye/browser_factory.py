@@ -74,6 +74,7 @@ from skyvern.forge.sdk.core.skyvern_context import SkyvernContext, _file_identit
 from skyvern.forge.sdk.services.file_download_utils import publish_unique_download
 from skyvern.schemas.runs import ProxyLocation, ProxyLocationInput, get_tzinfo_from_proxy
 from skyvern.utils.url_validators import redact_url_query, redacted_url_origin, signed_url_ttl_remaining_seconds
+from skyvern.webeye import internal_address_rules
 from skyvern.webeye.attach_only import forbid
 from skyvern.webeye.attach_only import is_enforcing as attach_only_enforcing
 from skyvern.webeye.browser_acquisition_sample import (
@@ -1581,7 +1582,9 @@ async def _create_headless_chromium(
         browser_artifacts.applied_browser_profile_id = browser_profile_id
     try:
         try:
-            browser_context = await playwright.chromium.launch_persistent_context(**browser_args)
+            browser_context = await internal_address_rules.launch_persistent_context(
+                playwright.chromium, **browser_args
+            )
         except Exception as launch_error:
             if (
                 loaded_from_saved_profile
@@ -1607,7 +1610,9 @@ async def _create_headless_chromium(
                     browser_session_dir=fallback_dir,
                 )
                 browser_artifacts.mark_seed_load_failed()
-                browser_context = await playwright.chromium.launch_persistent_context(**browser_args)
+                browser_context = await internal_address_rules.launch_persistent_context(
+                    playwright.chromium, **browser_args
+                )
             else:
                 raise
     except BaseException:
@@ -1721,7 +1726,9 @@ async def _create_headful_chromium(
     # Temporal CancelledError) from launch through return, so the bridge/flock/registry never leak (SKY-15466).
     try:
         try:
-            browser_context = await playwright.chromium.launch_persistent_context(**browser_args)
+            browser_context = await internal_address_rules.launch_persistent_context(
+                playwright.chromium, **browser_args
+            )
         except Exception as launch_error:
             if (
                 loaded_from_saved_profile
@@ -1751,7 +1758,9 @@ async def _create_headful_chromium(
                 # orphaned. record_video_* was already popped from the shared browser_args, so no double recording.
                 carry_display_recording(browser_artifacts, fallback_artifacts)
                 browser_artifacts = fallback_artifacts
-                browser_context = await playwright.chromium.launch_persistent_context(**browser_args)
+                browser_context = await internal_address_rules.launch_persistent_context(
+                    playwright.chromium, **browser_args
+                )
             else:
                 raise
     except BaseException:

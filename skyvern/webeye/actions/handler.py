@@ -287,6 +287,7 @@ from skyvern.webeye.navigation import (
     SelfGetNavigation,
     SelfGetNavigationTarget,
     clear_task_nav_error_code,
+    explain_refused_redirect,
     read_download_navigation_target,
     record_task_nav_error_code,
     revalidate_redirect_chain,
@@ -11907,7 +11908,9 @@ async def handle_download_file_action(
             # the URL is usally requiring login credentials/cookides, so we should use browser navigation to access the URL instead of downloading the file directly
             validated_url = await asyncio.to_thread(validate_fetch_url, action.download_url)
             try:
-                response = await page.goto(validated_url, timeout=settings.BROWSER_LOADING_TIMEOUT_MS)
+                response = await explain_refused_redirect(
+                    page.goto(validated_url, timeout=settings.BROWSER_LOADING_TIMEOUT_MS), validate_fetch_url, page
+                )
             except Exception as e:
                 error = str(e)
                 # some cases use this method to download a file. but it will be redirected away soon
@@ -13135,7 +13138,9 @@ async def handle_goto_url_action(
     validated_url = await asyncio.to_thread(validate_fetch_url, action.url)
     cover_opened_redacted_values(page, validated_url)
     try:
-        response = await page.goto(validated_url, timeout=settings.BROWSER_LOADING_TIMEOUT_MS)
+        response = await explain_refused_redirect(
+            page.goto(validated_url, timeout=settings.BROWSER_LOADING_TIMEOUT_MS), validate_fetch_url, page
+        )
         await revalidate_redirect_chain(response, validate_fetch_url, page.goto)
     except Exception as navigation_error:
         await record_task_nav_error_code(task.task_id, navigation_error, url=validated_url)

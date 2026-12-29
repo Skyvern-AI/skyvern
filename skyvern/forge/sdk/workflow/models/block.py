@@ -585,6 +585,7 @@ from skyvern.webeye.navigation import (
     StartUrlSiteError,
     default_navigation_settle,
     driver_nav_error_code,
+    explain_refused_redirect,
     is_egress_attributable_navigation_failure,
     navigate_with_retry,
     record_task_nav_error_code,
@@ -7394,7 +7395,7 @@ def _bind_code_block_magic_link(
             settle=default_navigation_settle,
             log_url=redact_url_secrets(link),
             stop_retrying=lambda: workflow_run_id is not None and _run_lost_its_browser(workflow_run_id),
-            browser_context=getattr(_raw_code_block_page(page), "context", None),
+            page=_raw_code_block_page(page),
         )
 
     return magic_link
@@ -8205,7 +8206,9 @@ def _bind_code_block_open_page(
         else:
             opened = await page.context.new_page()
         try:
-            response = await opened.goto(resolved)
+            response = await explain_refused_redirect(
+                opened.goto(resolved), validate_fetch_url, _raw_code_block_page(opened)
+            )
             if settings.ENABLE_URL_VALIDATION:
                 await revalidate_redirect_chain(response, validate_fetch_url)
         except BaseException:

@@ -559,6 +559,7 @@ class Skyvern(AsyncSkyvern):
 
         from skyvern.library import local_browser_profile  # noqa: PLC0415
         from skyvern.library.skyvern_browser import SkyvernBrowser  # noqa: PLC0415
+        from skyvern.webeye import internal_address_rules  # noqa: PLC0415
 
         playwright = await self._get_playwright()
 
@@ -593,7 +594,9 @@ class Skyvern(AsyncSkyvern):
 
         browser_context = None
         try:
-            browser_context = await playwright.chromium.launch_persistent_context(
+            browser_context = await internal_address_rules.launch_persistent_context(
+                playwright.chromium,
+                allowed_hosts=("localhost", "127.0.0.1", "0.0.0.0", "::1"),
                 user_data_dir=str(user_data_path),
                 headless=headless,
                 args=launch_args,

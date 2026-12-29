@@ -29,7 +29,7 @@ from skyvern.exceptions import BlockedHost, SkyvernHTTPException
 from skyvern.forge.sdk.settings_manager import SettingsManager
 from skyvern.utils.url_validators import redacted_url_origin, validate_fetch_url
 from skyvern.webeye.http_interception import http_interception
-from skyvern.webeye.navigation import revalidate_redirect_chain
+from skyvern.webeye.navigation import explain_refused_redirect, revalidate_redirect_chain
 from skyvern.webeye.utils.page import JS_FUNCTION_DEFS, SkyvernFrame, ensure_png_bytes
 
 from .guards import CREDENTIAL_HINT, GuardError, validate_wait_until
@@ -251,12 +251,14 @@ async def do_navigate(
     # not failed, and reporting the weaker state beats a false failure on a usable page.
     started = time.monotonic()
     async with under_action_deadline(budget_ms=timeout if timeout > 0 else None):
-        response = await open_url(validated_url, timeout=timeout, wait_until="commit")
-        if settings.ENABLE_URL_VALIDATION:
-            try:
+        try:
+            response = await explain_refused_redirect(
+                open_url(validated_url, timeout=timeout, wait_until="commit"), validate_redirect, page
+            )
+            if settings.ENABLE_URL_VALIDATION:
                 await revalidate_redirect_chain(response, validate_redirect, open_url)
-            except BlockedHost as e:
-                raise GuardError(str(e), "Use a public HTTP(S) URL") from e
+        except BlockedHost as e:
+            raise GuardError(str(e), "Use a public HTTP(S) URL") from e
         requested = wait_until or "load"
         load_state = "commit"
         if requested != "commit":
