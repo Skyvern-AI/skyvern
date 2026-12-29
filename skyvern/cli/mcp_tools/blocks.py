@@ -111,7 +111,8 @@ BLOCK_SUMMARIES: dict[str, str] = {
     "web_search": "Search Google or Exa and optionally process the results with a prompt",
     "send_email": "Send an email via SMTP or from a connected Gmail account",
     "file_download": "Download a file from a page",
-    "file_upload": "Upload a file from S3/Azure to a page element",
+    "file_upload": "Send the run's downloaded files to S3, Azure, Google Drive or SFTP: every file so far, unless "
+    "prompt picks some",
     "goto_url": "Navigate directly to a URL without additional instructions",
     "download_to_s3": "Download a URL directly to S3 storage",
     "data_export": "Write schema-defined workflow records to a Parquet file",

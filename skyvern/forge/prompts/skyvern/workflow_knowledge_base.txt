@@ -588,6 +588,7 @@ blocks:
 ** FILE DOWNLOAD BLOCK (file_download) **
 
 Purpose: Download files from a website. This is the "File Download Block" in the UI.
+With download_target it also sends the files it downloaded itself to storage, so a loop round sends only its own. It takes the bucket, folder and credential fields of file_upload.
 
 Structure:
 block_type: file_download
@@ -600,6 +601,7 @@ max_retries: 0                                 # Optional: Number of retry attem
 max_steps_per_run: null                        # Optional
 parameter_keys: []                             # Optional: Parameters used in this block
 download_suffix: null                          # Optional: Full filename for the download
+download_target: website                       # Optional: s3, azure, google_drive or sftp (default: website, the files only stay in the run)
 totp_verification_url: null                    # Optional: TOTP verification URL
 totp_identifier: null                          # Optional: TOTP identifier
 disable_cache: false                           # Optional: Disable caching
@@ -621,12 +623,14 @@ blocks:
 
 ** CLOUD STORAGE BLOCK (file_upload) **
 
-Purpose: Upload files to storage. This is the "Cloud Storage Block" in the UI.
+Purpose: Send the run's downloaded files to storage. This is the "Cloud Storage Block" in the UI.
+It sends every file the run has downloaded so far, also those of earlier blocks and earlier loop rounds, unless prompt picks some by name. path is the target folder in S3 or Azure.
+file_download with download_target sends only the files it downloaded itself.
 
 Structure:
 block_type: file_upload
 label: <unique_label>
-storage_type: <s3|azure|google_drive>          # Optional: Storage backend (default: s3)
+storage_type: <s3|azure|google_drive|sftp>     # Optional: Storage backend (default: s3)
 s3_bucket: <bucket_name>                       # Optional: S3 bucket name
 aws_access_key_id: <access_key_id>             # Optional: AWS access key id
 aws_secret_access_key: <secret_access_key>     # Optional: AWS secret access key
@@ -637,10 +641,14 @@ azure_tenant_id: <tenant_id>                   # Optional: Entra ID tenant, for 
 azure_client_id: <client_id>                   # Optional: Entra ID app (client) ID, for service principal auth
 azure_client_secret: <client_secret>           # Optional: Entra ID client secret, for service principal auth
 azure_blob_container_name: <container_name>    # Optional: Azure blob container
-azure_folder_path: <folder_path>               # Optional: Azure folder path
 google_credential_id: <credential_id>          # Required for google_drive: Google OAuth credential ID
 google_drive_folder_id: <folder_id_or_url>     # Optional for google_drive: Drive folder ID or URL (defaults to My Drive root)
-path: <local_or_workspace_path>                # Optional: File path to upload
+sftp_host: <host>                              # Required for sftp: Server address
+sftp_username: <username>                      # Required for sftp: User name
+sftp_password: <password>                      # Required for sftp: Password, or sftp_private_key in its place
+sftp_remote_path: <target_folder>              # Optional for sftp: Folder on the server (default: the user's start folder)
+path: <target_folder>                          # Optional for s3 and azure: Folder in the bucket or container (default: the workflow run id)
+prompt: <which_files>                          # Optional: Which of these files to send (default: all). A model picks them by name alone, e.g. "Only {{ download_bill.file_name }}" with a name that a code block returned
 
 Use Cases:
 - Upload downloaded artifacts to S3
@@ -656,7 +664,7 @@ blocks:
     storage_type: s3
     s3_bucket: "my-reports"
     region_name: "us-west-2"
-    path: "/tmp/latest_report.pdf"
+    path: "monthly-reports"
 
 Google Drive example:
 blocks:
@@ -666,7 +674,6 @@ blocks:
     storage_type: google_drive
     google_credential_id: "cred_google_drive"
     google_drive_folder_id: "https://drive.google.com/drive/folders/folder_id"
-    path: "/tmp/latest_report.pdf"
 
 ** FILE PARSER BLOCK (file_url_parser) **
 
