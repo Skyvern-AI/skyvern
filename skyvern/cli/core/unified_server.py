@@ -11,20 +11,36 @@ import secrets
 from contextlib import AbstractAsyncContextManager, nullcontext, suppress
 from dataclasses import dataclass
 from typing import TypeAlias
+from urllib.parse import urlsplit
 
 import httpx
 import structlog
 from aiohttp import ClientWebSocketResponse, WSCloseCode, WSMessage, WSMsgType, web
 
+from skyvern.utils.url_validators import is_local_name_or_ip
+
 LOG = structlog.get_logger()
 
 _MAX_WS_MESSAGE_BYTES = 256 * 1024 * 1024
+# The origin of Chrome's own DevTools window. No website can have it.
+_DEVTOOLS_WINDOW_ORIGIN = "devtools://devtools"
 _WebSocket: TypeAlias = web.WebSocketResponse | ClientWebSocketResponse
 
 
 def _close_message(reason: str) -> bytes:
     """Cut a close reason to the 123 bytes of UTF-8 that a close frame can hold."""
     return reason.encode()[:123].decode(errors="ignore").encode()
+
+
+def _is_addressed_to_this_machine(request: web.Request) -> bool:
+    """False for a request under another name, and for one whose Origin is another address."""
+    host, origin = request.headers.get("Host", ""), request.headers.get("Origin", "")
+    try:
+        if origin not in ("", _DEVTOOLS_WINDOW_ORIGIN) and urlsplit(origin).netloc.lower() != host.lower():
+            return False
+        return is_local_name_or_ip(urlsplit(f"//{host}").hostname or "")
+    except ValueError:
+        return False
 
 
 @dataclass
@@ -53,7 +69,7 @@ class UnifiedServer:
 
     @web.middleware
     async def _auth_middleware(self, request: web.Request, handler: web.RequestHandler) -> web.StreamResponse:
-        """Check API key if configured."""
+        """Check the API key, or without one, that the request is addressed to this machine."""
         if self.config.api_key:
             provided_key = request.headers.get("x-api-key")
             # Use secrets.compare_digest to avoid leaking the configured API
@@ -69,6 +85,23 @@ class UnifiedServer:
                     {"error": "Unauthorized", "message": "Invalid or missing x-api-key"},
                     status=401,
                 )
+        elif not _is_addressed_to_this_machine(request):
+            LOG.warning(
+                "Refused a request that isn't addressed to this machine. Other addresses need --api-key",
+                method=request.method,
+                path=request.path,
+                host=request.headers.get("Host"),
+                origin=request.headers.get("Origin"),
+            )
+            return web.json_response(
+                {
+                    "error": "Forbidden",
+                    "message": "Without an API key, this server answers only requests to localhost, "
+                    "host.docker.internal or an IP address, and an Origin header must name the same address. "
+                    "To connect from another address, start it with --api-key.",
+                },
+                status=403,
+            )
         return await handler(request)
 
     def _setup_routes(self) -> None:

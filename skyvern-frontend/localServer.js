@@ -70,7 +70,7 @@ function resolvePostHogRuntimeConfig(env = process.env) {
   };
 }
 
-// Same values as Vite's server.allowedHosts: `.example.com` also covers its subdomains. An address counts as its host.
+// Same values as Vite's server.allowedHosts: `.example.com` also covers its subdomains.
 // A name that doesn't parse stays in the list, so a mistyped setting never counts as "not set".
 function resolveAllowedHosts(env = process.env) {
   return (env.VITE_ALLOWED_HOSTS ?? "")
@@ -216,7 +216,7 @@ function issueUiSessionNonceCookie(
   request,
   response,
   nonceManager,
-  acceptsHost = () => true,
+  acceptsHost,
 ) {
   if (
     request.method !== "GET" ||
@@ -619,6 +619,7 @@ if (isMainModule) {
 }
 
 export {
+  createHostCheck,
   createLocalServer,
   createRuntimeConfigHandler,
   createUiSessionHandler,

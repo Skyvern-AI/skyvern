@@ -381,19 +381,35 @@ class TestBrowserCommands:
         assert "x-api-key" in success_output
         assert "cdp_connect_headers" in success_output
 
-        async def listening_host(api_key: str | None) -> str:
+        async def answers(api_key: str | None, requests: list[tuple[str, dict[str, str]]]) -> tuple[str, list[int]]:
             listening_server = unified_server.UnifiedServer(
                 unified_server.UnifiedServerConfig(port=0, chrome_cdp_port=10222, api_key=api_key)
             )
             await listening_server.start()
             try:
                 assert listening_server._runner is not None
-                return listening_server._runner.addresses[0][0]
+                host, port = listening_server._runner.addresses[0][:2]
+                async with httpx.AsyncClient(base_url=f"http://127.0.0.1:{port}") as client:
+                    return host, [(await client.get(path, headers=headers)).status_code for path, headers in requests]
             finally:
                 await listening_server.stop()
 
-        assert asyncio.run(listening_host(None)) == "127.0.0.1"
-        assert asyncio.run(listening_host("test-key")) == "0.0.0.0"
+        to_this_machine = [
+            ("/health", {"Host": "localhost:9222"}),
+            ("/health", {"Host": "host.docker.internal:9222"}),
+            ("/health", {"Host": "192.168.1.20:9222"}),
+            ("/health", {"Host": "localhost:9222", "Origin": "http://localhost:9222"}),
+            ("/health", {"Host": "localhost:9222", "Origin": "devtools://devtools"}),
+        ]
+        to_another_address = [
+            ("/health", {"Host": "page.test:9222"}),
+            ("/health", {"Host": "page.test:9222", "Origin": "http://page.test:9222"}),
+            ("/health", {"Host": "localhost:9222", "Origin": "http://localhost:3000"}),
+            ("/devtools/browser/test", {"Host": "localhost:9222", "Origin": "http://page.test"}),
+        ]
+        assert asyncio.run(answers(None, to_this_machine + to_another_address)) == ("127.0.0.1", [200] * 5 + [403] * 4)
+        with_key = [("/health", headers | {"x-api-key": "test-key"}) for _, headers in to_another_address]
+        assert asyncio.run(answers("test-key", with_key)) == ("0.0.0.0", [200] * 4)
 
         browser_info = SimpleNamespace(
             cdp_ws_url="ws://127.0.0.1:10222/devtools/browser/test-browser",

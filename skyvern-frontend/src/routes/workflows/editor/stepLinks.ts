@@ -250,7 +250,7 @@ export function savedLinks(
   return linksFor(list, visible) ?? visible.shown;
 }
 
-/** Links that the server takes and that no run goes round in. */
+/** Links that the server takes. After an edit, no run goes round in them either. */
 function linksFor(list: StepList, picture: Picture): Links | null {
   const { shown } = picture;
   const lines = linesOf(list, picture);
@@ -260,19 +260,26 @@ function linksFor(list: StepList, picture: Picture): Links | null {
       ({ from, drawn, stored }) =>
         lines.get(from) === drawn && (!stored || lines.has(stored)),
     );
-  const isUntouched = loaded.length === lines.size;
+  const unedited = new Set(loaded.map(({ from }) => from));
+  const isUntouched = unedited.size === lines.size;
   const isHidden = ({ runs }: LoadedLink) => runs !== undefined;
   const stepIds = new Set(list.steps.map(({ id }) => id));
   const openEnds = [...lines.keys()].filter(
     (from) => !stepIds.has(lines.get(from) ?? ""),
   );
+  const newEnds = openEnds.filter((from) => !unedited.has(from));
   const openSteps = openEnds.filter((from) => stepIds.has(from));
   const conditionals = new Set(
     list.steps.filter(isConditionalNode).map(({ id }) => id),
   );
+  // Only the open ends of its branches follow the next step of an if/else itself.
+  const hiddenWays = loaded.filter(
+    ({ from, runs }) => runs && stepIds.has(runs) && !conditionals.has(from),
+  );
 
   const bestWith = (
     hidden: Array<LoadedLink>,
+    needsOne: boolean,
   ): { links: Links; wrong: number } | null => {
     const links = new Map(shown);
     const wanted = new Map(
@@ -313,33 +320,46 @@ function linksFor(list: StepList, picture: Picture): Links | null {
       // The server can miss the way from an empty branch to the step after the if/else.
       new Map([...links, ...[...wanted].filter(([, to]) => to)]),
       // A written end of a branch can close a circle that the runtime leaves open.
-      open(
-        openSteps.filter((from) => !loaded.some((link) => link.from === from)),
-      ),
+      open(newEnds),
       open(openSteps),
       open(openEnds),
     ];
-    return tries
-      .filter((links) => isAccepted(list, links) && !goesRound(list, links))
-      .map((links) => {
-        const runs = runLinks(list, links);
-        const wrong = [...wanted].filter(([from, to]) => runs.get(from) !== to);
-        return { links, wrong: wrong.length };
-      })
-      .reduce<{ links: Links; wrong: number } | null>(
-        (best, now) => (best && best.wrong <= now.wrong ? best : now),
-        null,
-      );
+    const bestOf = (ways: Array<Links>) =>
+      ways
+        .filter(
+          (links) =>
+            isAccepted(list, links) && (isUntouched || !goesRound(list, links)),
+        )
+        .map((links) => {
+          const runs = runLinks(list, links);
+          const wrong = [...wanted].filter(
+            ([from, to]) => runs.get(from) !== to,
+          );
+          // The canvas can't show that a hidden way is lost, so one counts more than all that it shows.
+          const lost = hiddenWays.filter(({ from, runs: before }) => {
+            const now = runs.get(from);
+            return now !== before && (!now || unedited.has(now));
+          });
+          return { links, wrong: wrong.length + lost.length * lines.size };
+        })
+        .reduce<{ links: Links; wrong: number } | null>(
+          (best, now) => (best && best.wrong <= now.wrong ? best : now),
+          null,
+        );
+    const found = bestOf(tries);
+    if (found || !needsOne) return found;
+    // As a last resort one if/else gives up its next step, so that its open branches end there.
+    return bestOf([...conditionals].map((id) => open([...newEnds, id])));
   };
 
   // An edit can make a hidden link impossible, or a hidden link would lead an edited step on: the others stay.
   const hidden = loaded.filter(isHidden);
   let kept = hidden;
-  let best = bestWith(kept);
+  let best = bestWith(kept, true);
   for (const link of hidden) {
     if (best?.wrong === 0) break;
     const rest = kept.filter((other) => other !== link);
-    const now = bestWith(rest);
+    const now = bestWith(rest, !best);
     if (best && (!now || now.wrong >= best.wrong)) continue;
     kept = rest;
     best = now;

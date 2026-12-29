@@ -8154,7 +8154,7 @@ _FILE_INPUT_FOR_JS = (
 )
 
 _TYPE_TARGET_PROBE_JS = (
-    r"""(arg) => {
+    r"""async function probe(arg) {
   const _q = """
     + _ROOT_QUERY_JS
     + r""";
@@ -8169,7 +8169,7 @@ _TYPE_TARGET_PROBE_JS = (
   if (!COVER_ONLY) try { _q.all('[data-tv3-catcher]').forEach((n) => n.removeAttribute('data-tv3-catcher')); } catch (e) { /* best-effort */ }
 """
     + _TARGET_READONLY_JS
-    + r"""  const RETEST_SCROLLABLE_CLIP = false;
+    + r"""  const CENTRE_IF_COVERED = false;
   const LAYER_IDENTITY = false;
   let disabled = false;
   try { disabled = !!(ctl.disabled || (ctl.matches && ctl.matches(':disabled'))); } catch (e) { /* best-effort */ }
@@ -8181,7 +8181,11 @@ _TYPE_TARGET_PROBE_JS = (
     }
   } catch (e) { /* best-effort */ }
   let r = el.getBoundingClientRect();
-  if (r.width === 0 || r.height === 0) return out;
+  if (r.width === 0 || r.height === 0) {
+    // A box that collapsed on the centring scroll leaves nothing to re-test; the covered verdict stands.
+    if (arg.centred) out.occluded = true;
+    return out;
+  }
   // A closed <details> (any content-visibility:hidden subtree) still lays its content out but never draws it,
   // so the hit test below can only land on whatever is drawn over that box; the browser's own verdict is the fact.
   try { if (el.checkVisibility && !el.checkVisibility()) out.unrendered = true; } catch (e) { /* best-effort */ }
@@ -8308,10 +8312,9 @@ _TYPE_TARGET_PROBE_JS = (
       }
     }
   } catch (e) { ownPopupOpen = false; }
-  // A viewport-pinned cover (fixed bar, sticky header) clears only by moving the FIELD out from under
-  // it -- centring, the same retry Playwright's click makes. A static cover is true at any scroll.
-  // Not when the field's own popup is open (aria-expanded): a scroll would close what it just opened.
-  if (hitResult.blocked && isPinned(hitResult.top, true) && !ownPopupOpen && !COVER_ONLY) {
+  // The click's reading: a viewport-pinned cover (fixed bar, sticky header) clears by centring the field, the same
+  // retry Playwright's click makes. Not when the field's own popup is open: a scroll would close what it just opened.
+  if (hitResult.blocked && isPinned(hitResult.top, true) && !ownPopupOpen && !COVER_ONLY && !CENTRE_IF_COVERED) {
     try { el.scrollIntoView({ block: 'center', inline: 'center', behavior: 'instant' }); } catch (e) { /* keep the rect */ }
     out.scrolled = true;
     const r2 = el.getBoundingClientRect();
@@ -8394,10 +8397,11 @@ _TYPE_TARGET_PROBE_JS = (
   // descendant (a link, another control), whose activation would replace the field's.
   const ownLabelBoundaryNode = ownLabelBoundary(top);
   const ownLabelHit = arg.allowOwnLabel !== false && ownLabelHitClear(top, el, ownLabelBoundaryNode);
-  // An own-label hit is folded in here via ownLabelHit and surfaces below as out.ownLabel.
+  // An own-label hit is folded in here via ownLabelHit and surfaces below as out.ownLabel. Being the only control in a
+  // box does not make a cover the field's own, so after centring that alone no longer lets the text through.
   const inFieldsOwnSubtree =
     related(top, el) ||
-    (unitOwnsOnlyThisField && related(unit, top) && related(unit, el)) ||
+    (!arg.centred && !arg.centredBefore && unitOwnsOnlyThisField && related(unit, top) && related(unit, el)) ||
     ownLabelHit;
   // Pinning still disqualifies a foreign cover, but not a verified own label that shares its pinned
   // ancestor with the control itself (a toggle and its label inside the same fixed toolbar): the pin
@@ -8465,6 +8469,24 @@ _TYPE_TARGET_PROBE_JS = (
       }
     }
   } catch (e) { /* best-effort: a thrown getAttribute must not disable occlusion detection */ }
+  // The page gets a frame to answer its own scroll event (a list that closes on scroll) before the second reading;
+  // the timer is for a background tab, where frames stop.
+  if (CENTRE_IF_COVERED && !out.skinned && !ownPopupOpen && !arg.centred) {
+    // The list, not its row: a list that redraws its rows on scroll is still open. A dialog that holds the field is
+    // not over it.
+    const drawn = (n) => n.checkVisibility({ visibilityProperty: true, opacityProperty: true });
+    let over = hitResult.top, wasOpen = false, closed = false;
+    try {
+      const popup = over.closest('[role="listbox"], [role="menu"], [role="dialog"]');
+      if (popup && !related(popup, el)) over = popup;
+      wasOpen = drawn(over);
+    } catch (e) { /* not known */ }
+    try { el.scrollIntoView({ block: 'center', inline: 'center', behavior: 'instant' }); } catch (e) { /* keep the rect */ }
+    await new Promise((done) => { requestAnimationFrame(() => setTimeout(done, 0)); setTimeout(done, 100); });
+    const again = await probe({ ...arg, centred: true });
+    try { closed = wasOpen && !drawn(over); } catch (e) { /* not known */ }
+    return { ...(again.exists ? again : out), scrolled: true, coverClosed: closed };
+  }
   // The model needs a handle on the thing in the way, not just the fact that something is. Walk from
   // the hit element outward and stop at the FIRST ancestor that still reads as a layer -- pinned,
   // view-sized, or self-declared -- so a small dialog panel that happened to be hit directly is walked
@@ -8736,7 +8758,6 @@ _TYPE_TARGET_PROBE_JS = (
           // that clips it is reached through assignedSlot and not through parentNode. The visibility
           // walk deliberately stays light-DOM (`domRelated` marks that distinction); this one cannot,
           // or the shape that enters the branch is the shape it declines to explain.
-          let reachableClip = false;
           if (!stillAtThePoint) {
             for (
               let n = el.assignedSlot || el.parentNode || el.host || null, hops = 0;
@@ -8801,23 +8822,12 @@ _TYPE_TARGET_PROBE_JS = (
                 : reachesY(edgeT2 - at.bottom, n.scrollTop - minScrollTop);
               const scrollableX = cs.overflowX === 'hidden' && n.clientWidth > 0 && canReachX;
               const scrollableY = cs.overflowY === 'hidden' && n.clientHeight > 0 && canReachY;
-              if ((!outX || scrollableX) && (!outY || scrollableY)) {
-                reachableClip = reachableClip || outX || outY;
-                continue;
-              }
+              if ((!outX || scrollableX) && (!outY || scrollableY)) continue;
               const clipperSelector = idSelector(n) || markerSelector(n);
               out.occluder = { clipped: true, selector: clipperSelector };
               out.occluder.layerKind = clipperSelector ? 'clipper' : 'unnamed';
               break;
             }
-          }
-          // The typing probe only: a field parked outside a scroller it can be scrolled into is brought in and
-          // re-tested, as the driver's own fill would, so only a cover still over it after the scroll refuses.
-          if (RETEST_SCROLLABLE_CLIP && reachableClip && !out.occluder && !ownPopupOpen) {
-            try { el.scrollIntoView({ block: 'nearest', inline: 'nearest', behavior: 'instant' }); } catch (e) { /* keep */ }
-            out.scrolled = true;
-            const r3 = el.getBoundingClientRect();
-            if (r3.width > 0 && r3.height > 0 && !hitTestAt(r3).blocked) out.occluded = false;
           }
         }
         return out;
@@ -9056,10 +9066,12 @@ _TYPE_TARGET_PROBE_JS = (
   return out;
 }"""
 )
-# The typing path's probe: the same reading, except that a field which only needs its scroller scrolled is re-tested.
+# The typing path's probe: the same reading, except that a covered field is centred and read again before it is refused.
 _TYPING_REACH_PROBE_JS = _TYPE_TARGET_PROBE_JS.replace(
-    "const RETEST_SCROLLABLE_CLIP = false;", "const RETEST_SCROLLABLE_CLIP = true;"
+    "const CENTRE_IF_COVERED = false;", "const CENTRE_IF_COVERED = true;"
 ).replace("const LAYER_IDENTITY = false;", "const LAYER_IDENTITY = true;")
+# For a field the layer check has just centred, so that the first look here is as strict as a second one.
+_TYPING_AFTER_CHECK_PROBE_JS = "(arg) => (" + _TYPING_REACH_PROBE_JS + ")({ ...arg, centredBefore: true })"
 _CLICK_COVER_PROBE_JS = _TYPE_TARGET_PROBE_JS.replace("const COVER_ONLY = false;", "const COVER_ONLY = true;")
 
 # The probe's readonly reading alone. Unlike the probe it scrolls nothing and re-mints no cover markers, so it can
@@ -22353,12 +22365,18 @@ def build_browser_tools(
                     await arg["el"].dispose()
         return isinstance(read, dict) and bool(read.get("exists")) and bool(read.get("readOnly"))
 
+    # Fields of the current typing call whose cover closed when the page scrolled to them.
+    closed_by_scroll: list[str] = []
+    # Fields the layer check centred before the typing call, each with whether that closed what was over it.
+    centred_by_check: dict[str, bool] = {}
+
     async def _reachable_for_typing(page: Any, selector: str) -> tuple[bool, bool, dict[str, Any] | None]:
         """(reachable, occluded, occluder). Raises when the field cannot accept typed text at all. Shared
         by both typing paths: fill() does no hit-testing, so without this a covered password or email
         field is filled silently -- no timeout to notice, and a person could not have reached it."""
+        js = _TYPING_AFTER_CHECK_PROBE_JS if selector in centred_by_check else _TYPING_REACH_PROBE_JS
         try:
-            probe = await _probe_evaluate(page, _TYPING_REACH_PROBE_JS, selector, await _probe_arg(page, selector))
+            probe = await _probe_evaluate(page, js, selector, await _probe_arg(page, selector))
         except Exception:
             probe = None
         if isinstance(probe, dict) and isinstance(probe.get("occluder"), dict) and _probe_was_isolated() is not True:
@@ -22368,6 +22386,8 @@ def build_browser_tools(
             probe_scrolled=isinstance(probe, dict) and probe.get("scrolled") is True,
             hit_on_document_root=isinstance(probe, dict) and probe.get("hitRoot") is True,
         )
+        if centred_by_check.get(selector) or (isinstance(probe, dict) and probe.get("coverClosed") is True):
+            closed_by_scroll.append(selector)
         if isinstance(probe, dict) and probe.get("exists"):
             # fill() waits for "enabled" and "editable" on its own, so without these the run pays a
             # second full timeout for a state the probe has already read.
@@ -25356,10 +25376,15 @@ def build_browser_tools(
         # Filled by a write into a date group, which every exit then closes.
         write: dict[str, Any] = {}
         result = None
+        closed_by_scroll.clear()
         try:
             result = await _type_text(args, write)
+            if closed_by_scroll:
+                line = f"The page scrolled to {closed_by_scroll[0]}, and what was open over it closed."
+                return dataclasses.replace(result, content=f"{result.content}\n{line}")
             return result
         finally:
+            centred_by_check.clear()
             if write:
                 await _end_date_write(write, result)
 
@@ -30293,6 +30318,9 @@ def build_browser_tools(
         probe = data.get("probe")
         if not data.get("isolated") or not isinstance(probe, dict) or not probe.get("exists"):
             return LayerCheck.OTHER, None
+        checked = str(data.get("selector") or "")
+        if "coverClosed" in probe:
+            centred_by_check[checked] = probe["coverClosed"] is True
         if not probe.get("occluded") or probe.get("skinned"):
             return LayerCheck.REACHABLE, None
         occluder = probe.get("occluder")
@@ -30300,9 +30328,10 @@ def build_browser_tools(
             return LayerCheck.OTHER, None
         if occluder.get("layerToken") != lease.token or occluder.get("layerState") != lease.state:
             return LayerCheck.OTHER, None
-        refusal = _covered_error(str(data.get("selector") or ""), occluder)
+        refusal = _covered_error(checked, occluder)
         if (refusal.data or {}).get(BLOCKING_LAYER_DATA_KEY) != lease:
             return LayerCheck.OTHER, None
+        centred_by_check.pop(checked, None)
         # A held call stands in for the full one, so it leaves the address the way the full path's ref and mark
         # wrappers leave it: the loop's repeat guard keys the call on these args after dispatch.
         for key in ("selector", "mark"):

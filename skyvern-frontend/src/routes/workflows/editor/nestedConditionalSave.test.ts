@@ -1275,8 +1275,46 @@ describe("conditional without a merge label", () => {
     ]),
     code("finish", null),
   ];
+  const elseSharesTheEnd = [
+    forLoop("each", [
+      conditional("check", "shared", [
+        { id: "b1", next: "first" },
+        { id: "b2", next: "other", isDefault: true },
+      ]),
+      code("first", null),
+      code("shared", "other"),
+      code("other", "last"),
+      code("last", null),
+    ]),
+  ];
+  const branchGoesBack = [
+    code("open", "check"),
+    conditional("check", null, [
+      { id: "b1", next: "again" },
+      { id: "b2", next: null, isDefault: true },
+    ]),
+    conditional("again", "check", [
+      { id: "a1", next: null },
+      { id: "a2", next: null, isDefault: true },
+    ]),
+  ];
+  const leadsBackToTheStart = [
+    code("open", "check"),
+    conditional("check", "open", [
+      { id: "b1", next: "inner" },
+      { id: "b2", next: "other", isDefault: true },
+    ]),
+    conditional("inner", "finish", [
+      { id: "i1", next: "work" },
+      { id: "i2", next: "wait", isDefault: true },
+    ]),
+    code("work", "finish"),
+    code("wait", null),
+    code("finish", null),
+    code("other", null),
+  ];
 
-  // Catches a second save that leads a branch to another step, or that makes runs fail with "Cycle detected".
+  // Catches a save that leads a branch to another step, that the server refuses, or that makes runs go in a circle.
   test.each<
     [
       string,
@@ -1323,9 +1361,43 @@ describe("conditional without a merge label", () => {
       threeLeadToTheLast,
       deletes("finish"),
       {
-        first: ["second", "second", "second"],
+        first: [null, "second", "shared"],
         second: [null, "shared", null],
         shared: [null, null, null],
+      },
+    ],
+    [
+      "deleting the last step, when the Else shares only the end of the If",
+      elseSharesTheEnd,
+      deletes("last"),
+      {
+        check: ["shared", "first", "other"],
+        first: [null],
+        shared: ["other"],
+        other: [null],
+      },
+    ],
+    [
+      "renaming a step of an agent that is stored with a circle",
+      branchGoesBack,
+      renames("open"),
+      {
+        renamed: ["check"],
+        check: [null, "again", null],
+        again: ["check", null, null],
+      },
+    ],
+    [
+      "deleting the only step of an Else, when the if/else leads back to the start",
+      leadsBackToTheStart,
+      deletes("other"),
+      {
+        open: ["check"],
+        check: [null, "inner", null],
+        inner: ["finish", "work", "wait"],
+        work: ["finish"],
+        wait: [null],
+        finish: [null],
       },
     ],
   ])(
