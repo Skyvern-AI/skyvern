@@ -277,9 +277,7 @@ def _is_own_domain(payload: dict[str, Any], from_email: str) -> bool:
     return bool(domain) and domain == mailbox_domain and domain not in {"gmail.com", "googlemail.com"}
 
 
-def authentication_results(payload: dict[str, Any]) -> list[list[str]]:
-    """Return each sender authentication verdict and its fields from the trusted mail server."""
-    results = first_header(payload, "authentication-results")
+def authentication_checks(results: str) -> list[list[str]]:
     checks: list[list[str]] = [[]]
     depth = 0
     tokens = r'\\.|(?:[\w-]+\.[\w-]+\s*=\s*)?(?:"(?:\\.|[^"\\])*"|[^\s();"\\]+)|[();"]'
@@ -303,7 +301,13 @@ def authentication_results(payload: dict[str, Any]) -> list[list[str]]:
                 value = re.sub(r"\\(.)", r"\1", value[1:-1])
             # The signature prefix is case-sensitive.
             checks[-1].append(name + separator + (value if name == "header.b" else value.lower()))
-    if depth:
+    return [] if depth else checks
+
+
+def authentication_results(payload: dict[str, Any]) -> list[list[str]]:
+    """Return each sender authentication verdict and its fields from the trusted mail server."""
+    checks = authentication_checks(first_header(payload, "authentication-results"))
+    if not checks:
         return []
     server = " ".join(checks[0])
     if server.strip().lower() != "mx.google.com":

@@ -100,8 +100,8 @@ INBOX_FILTERS_WITH_ONE_EMAIL_REASON = (
     "message ID, or turn off Use the email that started this agent."
 )
 SKIP_KNOWN_SENDERS_REASON = (
-    "Leave people you know alone works on a step that organizes email in a Gmail account connected on the Integrations "
-    "page."
+    "Leave people you know alone works on a step that organizes email in a Gmail or Outlook account connected on "
+    "the Integrations page."
 )
 CHECKED_LABEL_REASON = (
     "checked_label needs a prompt, a time bound (received_after or newer_than_days), and a step that organizes email in "
@@ -188,6 +188,7 @@ class EmailMessage(BaseModel):
     # A Google Group can put its own address in From; this is who sent the email to the group.
     group_sender_email: ProviderText | None = Field(default=None, exclude=True)
     is_from_colleague: bool = Field(default=False, exclude=True)
+    headers: list[tuple[str, str]] = Field(default_factory=list, exclude=True, repr=False)
     from_name: ProviderText | None = None
     to: list[ProviderText] = Field(default_factory=list)
     cc: list[ProviderText] = Field(default_factory=list)

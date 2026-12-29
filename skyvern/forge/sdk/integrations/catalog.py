@@ -312,7 +312,7 @@ def _organize_action(
             *_ORGANIZE_FIELDS,
             *(("organize_label",) if action in ORGANIZE_ACTIONS_WITH_LABEL else ()),
             "trigger_email",
-            *(() if outlook else ("skip_known_senders",)),
+            "skip_known_senders",
         ),
         email_client=email_client,
         **({"credential_source": "native"} if outlook else {}),

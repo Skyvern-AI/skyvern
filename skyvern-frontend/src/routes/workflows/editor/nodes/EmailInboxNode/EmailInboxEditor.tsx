@@ -412,9 +412,7 @@ function EmailInboxFilterFields({
         </>
       ) : null}
 
-      {data.organizeAction &&
-      data.emailClient === "gmail" &&
-      data.credentialSource !== "nango" ? (
+      {data.organizeAction && data.credentialSource !== "nango" ? (
         <div className="flex items-center justify-between gap-2">
           <FieldLabel
             field="skipKnownSenders"
@@ -518,11 +516,9 @@ function EmailInboxEditorBody({
       credentialSource: "native",
       connectionId: "",
       ...(data.organizeAction && { organizeAction: null, organizeLabel: null }),
-      ...(emailClient === "outlook" && {
-        skipSenders: [],
-        skipKnownSenders: false,
-        checkedLabel: null,
-      }),
+      skipSenders: [],
+      skipKnownSenders: false,
+      checkedLabel: null,
       ...clearMessageSelection,
       loadedSettings: undefined,
     });
