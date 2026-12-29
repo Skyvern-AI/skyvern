@@ -111,6 +111,7 @@ from skyvern.forge.sdk.ember.workflow_yaml import (
     effective_completion_contract,
     inherited_header_settings,
     inherited_workflow_settings,
+    mark_page_waits_in_yaml,
     merge_extra_http_headers,
     merge_private_workflow_settings,
     new_secret_field_locations,
@@ -4926,6 +4927,9 @@ async def _update_workflow(
             goal_rewritten_labels=goal_rewritten_labels,
         )
         workflow_yaml = goal_carry.workflow_yaml
+        workflow_yaml = mark_page_waits_in_yaml(
+            workflow_yaml, prior_yaml, ctx.persisted_workflow_yaml if isinstance(ctx, EmberContext) else None
+        )
         # Copilot never writes images, and writes notes only with the Doc editor; saved values are carried.
         workflow_yaml = drop_submitted_note_fields(workflow_yaml, keep_notes=ember_sees_notes(ctx))
         workflow_yaml, kept_note_labels, dropped_note_labels = carry_block_notes_from_versions(

@@ -1078,6 +1078,8 @@ def _summarize_tool_output(output: str) -> str:
                     entry["ai_fallback"] = {
                         key: str(value)[:120] for key in ("status", "failure_text") if (value := ai_fallback.get(key))
                     }
+                if block.get("page_still_loading"):
+                    entry["page_still_loading"] = str(block["page_still_loading"])[:200]
                 if block.get("parent_block_label"):
                     entry["parent_block_label"] = str(block["parent_block_label"])[:120]
                 block_summary.append(entry)

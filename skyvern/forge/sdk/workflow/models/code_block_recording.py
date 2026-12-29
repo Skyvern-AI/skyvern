@@ -449,12 +449,18 @@ class CodeBlockActionRecording:
                 status=status,
                 keep_final_status=final_write_blocked,
             )
+            still_loading = self.recording_page._still_loading()
+            if still_loading is not None:
+                still_loading.requests = self._workflow_run_context.mask_secrets_in_data(still_loading.requests)
+            output: AgentStepOutput | None = None
+            if success or still_loading is not None:
+                output = AgentStepOutput(action_results=[], page_still_loading=still_loading)
             if self._step is not None and (not final_write_blocked or task.status == status):
                 await app.DATABASE.tasks.update_step(
                     task_id=self._task.task_id,
                     step_id=self._step.step_id,
                     status=StepStatus.completed if success else StepStatus.failed,
-                    output=AgentStepOutput(action_results=[]) if success else None,
+                    output=output,
                     is_last=True,
                     organization_id=self._organization_id,
                     write_authority_for_run=run_write_authority,

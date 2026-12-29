@@ -7,6 +7,8 @@ from collections.abc import AsyncIterator, Awaitable, Callable
 from contextlib import asynccontextmanager
 from typing import Any, TypeVar
 
+import anyio
+
 from skyvern.config import settings
 from skyvern.exceptions import ActionDeadlineExceeded
 from skyvern.forge.sdk.core import skyvern_context
@@ -92,16 +94,20 @@ async def cancellable_driver_call(call: Callable[[], Awaitable[T]]) -> T:
         await asyncio.wait({call_task})
         return call_task.result()
     except asyncio.CancelledError:
-        # asyncio.wait does not forward cancellation. Cancel the call once it has had a chance to start, and again
-        # for every later cancellation (a deadline re-arm), as awaiting the task directly did; return only once it ends.
-        while True:
-            try:
-                await asyncio.sleep(0)
-                call_task.cancel()
-                await asyncio.wait({call_task})
-                break
-            except asyncio.CancelledError:
-                continue
+        # A cancelled anyio scope, such as that of an MCP tool, cancels again on every pass of the event loop. Without
+        # the shield, the loop below would never get past its sleep.
+        with anyio.CancelScope(shield=True):
+            # asyncio.wait does not forward cancellation. Cancel the call once it has had a chance to start, and again
+            # for every later cancellation (a deadline re-arm), as awaiting the task directly did; return only once
+            # it ends.
+            while True:
+                try:
+                    await asyncio.sleep(0)
+                    call_task.cancel()
+                    await asyncio.wait({call_task})
+                    break
+                except asyncio.CancelledError:
+                    continue
         raise
     finally:
         # The task ran in a copy of this context, so a write inside the call would otherwise be lost.
