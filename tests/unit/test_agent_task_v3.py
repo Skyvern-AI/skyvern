@@ -384,6 +384,7 @@ async def _run_execute_task_v3(
             recovery_credential_parameter_keys=recovery_credential_parameter_keys,
             recovery_code_progress=recovery_code_progress,
             start_url_site_error=start_url_site_error,
+            dialogs_since=time.monotonic(),
         )
     finally:
         skyvern_context.reset()
@@ -3406,6 +3407,7 @@ async def _run_execute_task_v3_download(
             close_browser_on_completion=True,
             browser_session_id=None,
             task_block=block,
+            dialogs_since=time.monotonic(),
         )
     finally:
         skyvern_context.reset()
@@ -5632,6 +5634,7 @@ async def test_execute_task_v3_native_browser_loss_after_the_last_action_fails_t
             close_browser_on_completion=True,
             browser_session_id=None,
             task_block=_make_block(NavigationBlock, navigation_goal="Fill in the first name"),
+            dialogs_since=time.monotonic(),
         )
     finally:
         skyvern_context.reset()
