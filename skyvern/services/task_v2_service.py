@@ -1584,7 +1584,7 @@ async def run_task_v2_helper(
         if extracted_data is not None:
             task_history_record["extracted_data"] = extracted_data
         # A block's output has the real password, and a compute step saves this history in the workflow's definition.
-        task_history.append(skyvern_context.redact_new_account_passwords(task_history_record))
+        task_history.append(skyvern_context.hide_new_account_passwords(task_history_record))
         # execute the extraction task
         workflow_run = await handle_block_result(
             task_v2_id,
@@ -2093,7 +2093,7 @@ async def _generate_loop_task(
     await app.DATABASE.observer.update_thought(
         thought_id=thought.observer_thought_id,
         organization_id=task_v2.organization_id,
-        output=skyvern_context.redact_new_account_passwords(output_value_obj),
+        output=skyvern_context.hide_new_account_passwords(output_value_obj),
     )
 
     # create ContextParameter for the loop over pointer that ForLoopBlock needs.
@@ -2113,7 +2113,7 @@ async def _generate_loop_task(
         workflow_run_id=workflow_run_id,
         output_parameter=loop_value_extraction_output_parameter,
         # The loop can open these values as links, and a link can be any site's.
-        value=skyvern_context.redact_new_account_passwords(extraction_output_value),
+        value=skyvern_context.hide_new_account_passwords(extraction_output_value),
     )
     url: str | None = None
     task_parameters: list[PARAMETER_TYPE] = []
@@ -3219,7 +3219,7 @@ async def _generate_task_v2_deliverable(
         output=task_v2_summary_resp,
     )
     return (
-        skyvern_context.redact_new_account_passwords_as_note(summary_description),
+        skyvern_context.note_new_account_passwords(summary_description),
         skyvern_context.show_new_account_passwords(summarized_output),
     )
 

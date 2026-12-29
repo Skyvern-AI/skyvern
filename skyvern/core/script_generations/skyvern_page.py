@@ -2092,7 +2092,7 @@ class SkyvernPage(Page):
                 elif field_type == "file":
                     await self.upload_file(
                         selector=selector,
-                        files=skyvern_context.redact_new_account_passwords(str(value)),
+                        files=skyvern_context.hide_new_account_passwords(str(value)),
                         ai="fallback",
                         prompt=f"Upload file for {label}",
                     )
@@ -3355,7 +3355,7 @@ class SkyvernPage(Page):
             elif method == "upload_file":
                 await self.upload_file(
                     selector=selector,
-                    files=skyvern_context.redact_new_account_passwords(str(planned_value)),
+                    files=skyvern_context.hide_new_account_passwords(str(planned_value)),
                     ai="fallback",
                     prompt=f"Upload file for {label}",
                 )

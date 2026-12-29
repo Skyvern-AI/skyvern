@@ -23,7 +23,7 @@ from skyvern.forge.failure_classifier import (
     with_final_har_user_match_claim,
     with_final_har_user_match_result,
 )
-from skyvern.forge.sdk.core.skyvern_context import redact_new_account_passwords
+from skyvern.forge.sdk.core.skyvern_context import hide_new_account_passwords
 from skyvern.forge.sdk.db._error_handling import db_operation
 from skyvern.forge.sdk.db.base_alchemy_db import read_retry
 from skyvern.forge.sdk.db.base_repository import BaseRepository
@@ -176,7 +176,7 @@ class TasksRepository(BaseRepository):
         # Sanitize text fields to remove NUL bytes and control characters
         # that PostgreSQL cannot store in text columns
         def _sanitize(v: str | None) -> str | None:
-            return redact_new_account_passwords(sanitize_postgres_text(v)) if isinstance(v, str) else v
+            return hide_new_account_passwords(sanitize_postgres_text(v)) if isinstance(v, str) else v
 
         navigation_goal = _sanitize(navigation_goal)
         data_extraction_goal = _sanitize(data_extraction_goal)
@@ -187,9 +187,9 @@ class TasksRepository(BaseRepository):
         workflow_system_prompt = _sanitize(workflow_system_prompt)
         # Workflow blocks pass datetimes and NULs in these. Normalizing them to their stored JSON form lets the
         # returned Task match the row without a re-read.
-        navigation_payload = redact_new_account_passwords(as_stored_json(navigation_payload))
-        extracted_information_schema = redact_new_account_passwords(as_stored_json(extracted_information_schema))
-        error_code_mapping = redact_new_account_passwords(as_stored_json(error_code_mapping))
+        navigation_payload = hide_new_account_passwords(as_stored_json(navigation_payload))
+        extracted_information_schema = hide_new_account_passwords(as_stored_json(extracted_information_schema))
+        error_code_mapping = hide_new_account_passwords(as_stored_json(error_code_mapping))
         model = as_stored_json(model)
         extra_http_headers = as_stored_json(extra_http_headers)
         cdp_connect_headers = as_stored_json(cdp_connect_headers)
