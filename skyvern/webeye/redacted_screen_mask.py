@@ -1,4 +1,4 @@
-"""Black bars over the values of inputs marked ``redacted``, drawn on the live page.
+"""Black bars over the values of inputs marked ``redacted`` and over passwords Task V3 made, drawn on the live page.
 
 Screenshots, the recording and the live view are pictures of that page; the model still reads the page text.
 """
@@ -7,6 +7,7 @@ import asyncio
 import contextlib
 import dataclasses
 import functools
+import re
 import secrets
 import urllib.parse
 import weakref
@@ -20,8 +21,14 @@ from skyvern.config import settings
 from skyvern.forge import app
 from skyvern.forge.sdk.core import skyvern_context
 from skyvern.forge.sdk.credential_site_policy import origin_of, site_of
+from skyvern.utils.contained_effects import contained_effect
 from skyvern.utils.redacted_input_values import redacted_value_pattern_source, redacted_values_sent
 from skyvern.webeye.browser_object_predicates import is_page_like
+from skyvern.webeye.utils.page import (
+    SECRET_VISUAL_MASK_SCRIPT,
+    apply_secret_visual_mask_to_active_element,
+    apply_secret_visual_mask_to_locator,
+)
 
 LOG = structlog.get_logger()
 
@@ -46,6 +53,8 @@ class _Cover:
     # A name of its own per browser, so pages cannot tell these runs by a fixed highlight name.
     name: str = dataclasses.field(default_factory=lambda: f"h{secrets.token_hex(4)}")
     values: frozenset[str] = frozenset()
+    # The passwords v3 made stay covered for as long as the browser is open here, whichever run uses it next.
+    made: frozenset[str] = frozenset()
     # Per site, each value the run sent there with the text that carried it. A site is covered for that text
     # only: a cover that knew more would tell a page which of the guesses it plants are right.
     given: dict[Hashable, set[tuple[str, str]]] = dataclasses.field(default_factory=dict)
@@ -58,9 +67,10 @@ class _Cover:
         return True
 
     def source(self, url: str | None) -> str | None:
-        return redacted_value_pattern_source(
-            {text for value, text in self.given.get(_site(url), ()) if value in self.values}
-        )
+        texts = {text for value, text in self.given.get(_site(url), ()) if value in self.values}
+        source = redacted_value_pattern_source(texts)
+        # A made password is no word of a language, so it is also found where a letter or a digit touches it.
+        return "|".join([source, *map(re.escape, texts & self.made)]) if source else None
 
 
 _covers: weakref.WeakKeyDictionary[BrowserContext, _Cover] = weakref.WeakKeyDictionary()
@@ -118,7 +128,17 @@ _BARS_SCRIPT = """
   const watch = (root) => {
     if (sheets.has(root)) return;
     sheets.set(root, null);
-    new MutationObserver(request).observe(root, { subtree: true, childList: true, characterData: true });
+    new MutationObserver((changes) => {
+      // The scan that finds a new field can be held back, so the field joins the known ones here.
+      for (const { addedNodes } of changes) {
+        for (const node of addedNodes) {
+          if (node.nodeType !== Node.ELEMENT_NODE) continue;
+          if (node.matches("input, textarea")) fields.push(node);
+          for (const field of node.querySelectorAll("input, textarea")) fields.push(field);
+        }
+      }
+      request();
+    }).observe(root, { subtree: true, childList: true, characterData: true });
   };
   const adopt = (root) => {
     let sheet = sheets.get(root);
@@ -205,6 +225,7 @@ _BARS_SCRIPT = """
     // document.open() drops a document's listeners; adding the same listener twice does nothing.
     document.addEventListener("input", request, true);
     document.addEventListener("change", request, true);
+    document.addEventListener("click", request, true);
     addEventListener("beforeprint", beforePrint);
     addEventListener("afterprint", afterPrint);
     if (document.documentElement) collect(document.documentElement, nodes, joined, fields);
@@ -237,6 +258,12 @@ _BARS_SCRIPT = """
     fields.forEach(check);
     quietUntil = performance.now() + 4 * (performance.now() - began);
   };
+  // Assigning .value fires no event, so the text fields are read again before each paint: a value a script copies into
+  // another field is covered before a picture can show it.
+  const read = () => {
+    if (source) for (const field of fields) if (field.nodeName !== "SELECT") check(field);
+    requestAnimationFrame(read);
+  };
   function request() {
     if (waiting) return;
     const wait = quietUntil - performance.now();
@@ -249,18 +276,21 @@ _BARS_SCRIPT = """
   }
   configure(config);
   scan();
+  requestAnimationFrame(read);
   // attachShadow() on an element already in the page fires no mutation, so every element is checked for a new open
   // shadow root on the timer below.
   const grown = () => {
     for (const root of sheets.keys()) {
+      // A scan starts at the document, so it never gets to a tree that has left the page.
+      if (!root.isConnected) continue;
       for (const element of root.querySelectorAll("*")) {
         if (element.shadowRoot && !sheets.has(element.shadowRoot)) return true;
       }
     }
     return false;
   };
-  // ponytail: fields are re-read twice a second because assigning .value fires no event, so a value set that way
-  // can show for up to half a second; read fields just before each capture if that window matters.
+  // ponytail: a new shadow root and a list are read twice a second, so the recording can show a value there for up to
+  // half a second; cover_before_picture() reads them right before a run takes a picture for its model.
   setInterval(() => {
     if (!source) return;
     if (grown()) request();
@@ -346,7 +376,7 @@ async def _draw(session: CDPSession, frame: dict, cover: _Cover, lift: bool = Fa
         )
 
 
-async def _draw_bars(browser_context: BrowserContext, frame: Frame, lift: bool = False) -> None:
+async def _draw_bars(browser_context: BrowserContext, frame: Frame, lift: bool = False, picture: bool = False) -> None:
     cover = _covers[browser_context]
     if not lift and not (cover.values and cover.given):
         return
@@ -356,6 +386,9 @@ async def _draw_bars(browser_context: BrowserContext, frame: Frame, lift: bool =
                 # A frame in a process of its own has its own session; every other frame is reached through its page's.
                 session = await browser_context.new_cdp_session(frame)
             except Exception:
+                if picture and frame.parent_frame:
+                    # The picture's page is drawn too, and this frame with it.
+                    return
                 session = await browser_context.new_cdp_session(frame.page)
             try:
                 for node in await _frames(session):
@@ -381,13 +414,22 @@ async def _draw_everywhere(browser_context: BrowserContext, lift: bool = False, 
     )
 
 
+async def cover_before_picture(page: Page) -> None:
+    """Call right before a run takes a picture of ``page`` for its model. All its documents are read again first, so a
+    value that a script has just put into a field, a list or the text is covered in that picture."""
+    with contained_effect("cover before a picture"):
+        if page.context in _covers:
+            await asyncio.gather(*(_draw_bars(page.context, frame, picture=True) for frame in page.frames))
+
+
 def _watch_page(browser_context: BrowserContext, page: Page) -> None:
     page.on("framenavigated", functools.partial(_draw_bars, browser_context))
 
 
 async def _cover(browser_context: BrowserContext, values: frozenset[str], keep_previous: bool = False) -> None:
+    made = frozenset(skyvern_context.new_account_passwords().values())
     if not settings.ENABLE_SECRET_VISUAL_MASKING:
-        values = frozenset()
+        values = made = frozenset()
     cover = _covers.get(browser_context)
     if cover is None:
         cover = _covers[browser_context] = _Cover()
@@ -396,6 +438,8 @@ async def _cover(browser_context: BrowserContext, values: frozenset[str], keep_p
             _watch_page(browser_context, page)
         # Pages already open belong to a browser an earlier connection used, which can have left its cover in them.
         await _draw_everywhere(browser_context, lift=True, blank=False)
+    cover.made |= made
+    values |= cover.made
     if keep_previous:
         values |= cover.values
     if values != cover.values:
@@ -471,18 +515,40 @@ async def _cover_focused(page: Page, cover: _Cover, sent: set[tuple[str, str]]) 
                 await session.detach()
 
 
+async def _cover_new_account_password(
+    realm: Page | Frame | None, target: str | Locator | ElementHandle | None, text: str
+) -> None:
+    """Cover the field that is about to receive a password v3 made, whatever the run's Mask Secrets setting.
+    The dots stay when the page turns a password box into plain text."""
+    if not settings.ENABLE_SECRET_VISUAL_MASKING or not skyvern_context.holds_new_account_password(text):
+        return
+    if isinstance(target, str):
+        target = cast(Page, realm).locator(target).first
+    if target is None:
+        await apply_secret_visual_mask_to_active_element(cast(Page, realm), skip_password_input=False)
+    elif hasattr(target, "wait_for"):
+        await apply_secret_visual_mask_to_locator(cast(Locator, target), timeout=settings.BROWSER_ACTION_TIMEOUT_MS)
+    else:
+        await cast(ElementHandle, target).evaluate(SECRET_VISUAL_MASK_SCRIPT)
+
+
 async def cover_typed_redacted_values(
     realm: Page | Frame | None, target: str | Locator | ElementHandle | None, text: str
 ) -> None:
     """Call before ``text`` is typed into ``target``, or into whatever has focus when it is None.
     ``realm`` is the page or frame a selector is read in, and can be None for a locator.
     """
+    with contained_effect("new account password cover"):
+        await _cover_new_account_password(realm, target, text)
     try:
         if realm is None:
             realm = cast(Locator, target).page
         page = realm if is_page_like(realm) else realm.page
+        made = {value for value in skyvern_context.new_account_passwords().values() if value in text}
+        if made:
+            await _cover(page.context, frozenset(), keep_previous=True)
         cover = _covers.get(page.context)
-        sent = cover and redacted_values_sent(text, cover.values)
+        sent = cover and redacted_values_sent(text, cover.values) | {(value, value) for value in made & cover.values}
         if not cover or not sent:
             return
         async with asyncio.timeout(_INSTALL_TIMEOUT_SECONDS):

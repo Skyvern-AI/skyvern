@@ -101,6 +101,7 @@ from skyvern.forge.taskv3.loop import (
     submissions_since,
     with_request_record_of,
 )
+from skyvern.forge.taskv3.new_account_password import build_new_account_password_tool, hand_over_before_typing
 from skyvern.forge.taskv3.opaque_refs import OpaqueUrlRefs, is_signed_url, mask_opaque_urls
 from skyvern.forge.taskv3.pre_submit_capture import UrlDisplay, hide_url_query
 from skyvern.forge.taskv3.run_arms import (
@@ -411,6 +412,8 @@ async def run_task_v3_agent_loop(
     url_display: UrlDisplay | None = None,
     on_look_screenshots: Callable[[list[bytes]], None] | None = None,
     on_page_action: Callable[[], None] | None = None,
+    # Gives the customer a password that this block made, before the block types it; without it none is made.
+    on_new_account_password: Callable[[str], Awaitable[None]] | None = None,
     extra_tools: list[ToolSpec] | None = None,
     extra_system_guidance: str = "",
     skills: TaskV3Skills | None = None,
@@ -935,10 +938,19 @@ async def run_task_v3_agent_loop(
         if context_texts
         else None
     )
+    password_tools: list[ToolSpec] = []
+    if (
+        on_new_account_password is not None
+        and ctx is not None
+        and not (page_free or refuse_input_entry or refuse_navigation)
+    ):
+        hand_over_before_typing(browser_tools, ctx, on_new_account_password)
+        password_tools = [build_new_account_password_tool(ctx)]
     tools = (
         browser_tools
         + (extra_tools or [])
         + ([application_context.tool] if application_context else [])
+        + password_tools
         + [finish_tool]
     )
     # Inside the guards and the answer audit, so listening starts only once a call runs: the audit's judge can take
@@ -1196,6 +1208,9 @@ async def run_task_v3_agent_loop(
         outcome.reason = refs.resolve(outcome.reason)
         outcome.converted_from_reason = refs.resolve(outcome.converted_from_reason)
         outcome.extracted_output = refs.resolve_deep(outcome.extracted_output)
+    outcome.reason = skyvern_context.note_new_account_passwords(outcome.reason)
+    outcome.converted_from_reason = skyvern_context.note_new_account_passwords(outcome.converted_from_reason)
+    outcome.extracted_output = skyvern_context.show_new_account_passwords(outcome.extracted_output)
     LOG.info(
         "taskv3 engine loop finished",
         status=outcome.status,

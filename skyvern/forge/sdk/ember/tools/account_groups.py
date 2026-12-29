@@ -44,7 +44,11 @@ from skyvern.forge.sdk.ember.context import EmberContext
 from skyvern.forge.sdk.ember.cost_telemetry import exclude_workflow_block_cost
 from skyvern.forge.sdk.ember.credential_resolution import load_credentials
 from skyvern.forge.sdk.ember.proposal_accept import accept_ember_proposal
-from skyvern.forge.sdk.ember.secret_scrub import scrub_secrets_from_structure, scrub_secrets_from_text
+from skyvern.forge.sdk.ember.secret_scrub import (
+    register_recorded_new_account_passwords,
+    scrub_secrets_from_structure,
+    scrub_secrets_from_text,
+)
 from skyvern.forge.sdk.ember.tools._shared import _executable_workflow_block_labels
 from skyvern.forge.sdk.ember.tools.credentials import (
     _credential_run_approval_error,
@@ -2286,6 +2290,7 @@ async def _final_output(ctx: EmberContext, principal: RequestPrincipal, row: Run
     value = run.outputs[key]
     row.output_state = _recorded_output_state(value)
     if row.output_state != "unavailable":
+        register_recorded_new_account_passwords(ctx, run.outputs)
         row.output = scrub_secrets_from_structure(ctx, {key: value})
     return row
 

@@ -4,9 +4,11 @@ import asyncio
 import builtins
 import datetime
 import hashlib
+import hmac
 import html
 import os
 import re
+import secrets
 import threading
 import time
 import unicodedata
@@ -16,7 +18,7 @@ from contextvars import ContextVar, Token
 from dataclasses import dataclass, field
 from enum import StrEnum
 from itertools import islice
-from typing import TYPE_CHECKING, Any, Callable, Collection, Iterable, Iterator, Literal, Protocol, TypedDict
+from typing import TYPE_CHECKING, Any, Callable, Collection, Iterable, Iterator, Literal, Mapping, Protocol, TypedDict
 from urllib.parse import urlsplit
 from zoneinfo import ZoneInfo
 
@@ -483,6 +485,16 @@ MAX_DIALOG_MESSAGE_CHARS = 500
 MODEL_HIDDEN_PLACEHOLDER = "[withheld: sign-in link]"
 # What the model gets instead of a whole text that still shows a hidden password once its escapes are undone.
 MODEL_WITHHELD_ESCAPED_TEXT = "[withheld: this text showed a saved password in an escaped form]"
+# Where a run's output gives the customer a password that v3 made: the last one typed, and all of them if several.
+NEW_ACCOUNT_PASSWORD_KEY = "new_account_password"
+NEW_ACCOUNT_PASSWORDS_KEY = "new_account_passwords"
+# The record beside a block's extracted information: each password that v3 made there, signed with the server's key.
+GENERATED_PASSWORDS_KEY = "generated_passwords"
+_GENERATED_PASSWORD_DOMAIN = b"skyvern.task_v3.generated_password.v1"
+# The start of the placeholder that a model gets for such a password.
+NEW_ACCOUNT_PASSWORD_PLACEHOLDER_PREFIX = "new_account_password_"
+# What a saved step shows instead: nobody should be able to take it for the password.
+NEW_ACCOUNT_PASSWORD_NOTE = f"[password made by Skyvern: see {NEW_ACCOUNT_PASSWORD_KEY} in the run's output]"
 
 
 # An apostrophe is legal inside a URL, so it is part of the span; a prose quote is trimmed with the
@@ -580,6 +592,26 @@ def _mask_url_span(raw: str, canonical: dict[str, str], window: int, form_length
             pos = start + 1
     out.append(raw[pos:])
     return "".join(out)
+
+
+def _replaced_in_strings(value: Any, replacements: Mapping[str, str]) -> Any:
+    """``value`` with each key of ``replacements`` replaced in every string inside it; itself if there are none."""
+    if not replacements:
+        return value
+    if isinstance(value, str):
+        for old, new in replacements.items():
+            value = value.replace(old, new)
+        return value
+    if isinstance(value, dict):
+        return {
+            _replaced_in_strings(key, replacements): _replaced_in_strings(item, replacements)
+            for key, item in value.items()
+        }
+    if isinstance(value, list):
+        return [_replaced_in_strings(item, replacements) for item in value]
+    if isinstance(value, tuple):
+        return tuple(_replaced_in_strings(item, replacements) for item in value)
+    return value
 
 
 def mask_opaque_urls_in_text(text: str, refs: dict[str, str], *, cut: bool = False) -> str:
@@ -869,6 +901,8 @@ class SkyvernContext:
     model_hidden_values: set[str] = field(default_factory=builtins.set)
     # Each model_hidden_values entry's escaped spellings, built once when the value is registered.
     model_hidden_escaped: dict[str, EscapedSecret] = field(default_factory=dict, repr=False)
+    # A sign-in link was opened. A page can echo any piece of it in a request's address, so none is shown any more.
+    holds_sign_in_link: bool = False
     # Values whose decoded showing withholds the whole text (a saved login's passwords on a confined run).
     model_withheld_when_decoded: set[str] = field(default_factory=builtins.set, repr=False)
     # Signed payload URLs the v3 loop minted opaque tokens for (token -> real URL, mirroring
@@ -877,6 +911,10 @@ class SkyvernContext:
     # per task on the assumption blocks run sequentially; a parallel block type must single-flight
     # this like workflow_block_engine_lock or one task's refs stomp another's mid-flight.
     opaque_url_refs: dict[str, str] = field(default_factory=dict)
+    # Placeholder -> the password v3 made for a new account. Kept for the whole run: a later block may sign in with it.
+    new_account_passwords: dict[str, str] = field(default_factory=dict, repr=False)
+    # Placeholder -> the site where that password was typed first, which is the site of its account.
+    new_account_password_sites: dict[str, str] = field(default_factory=dict, repr=False)
     refresh_working_page: bool = False
     # A reload one producer asked for and owns, separate from the shared flag above; never serialized or shown.
     page_reload_request: PageReloadRequest | None = field(default=None, repr=False, compare=False)
@@ -1293,6 +1331,18 @@ class SkyvernContext:
                 if value not in self.model_hidden_escaped:
                     self.model_hidden_escaped[value] = escaped_secret(value)
 
+    def add_new_account_password(self, password: str) -> str:
+        """Keep a password v3 made, hide it, and return the placeholder that stands for it."""
+        placeholder = f"{NEW_ACCOUNT_PASSWORD_PLACEHOLDER_PREFIX}{secrets.token_hex(4)}"
+        self.new_account_passwords[placeholder] = password
+        self.register_new_account_passwords()
+        return placeholder
+
+    def register_new_account_passwords(self) -> None:
+        """Hide every password v3 made that this run knows, also one that a parent or a child run made."""
+        for password in self.new_account_passwords.values():
+            self.register_secret_value(password, hide_from_model=True)
+
     def hide_from_model_in_any_escape(self, value: str) -> None:
         """Hide ``value`` from the model as it is and wherever a text writes it with escapes, and withhold a whole
         text whose decoding still shows it (`escaped_secrets`)."""
@@ -1302,19 +1352,20 @@ class SkyvernContext:
 
     def hide_from_model(self, text: str) -> str:
         """Return ``text`` with everything that must not reach the model's view of tool output replaced
-        by a model-safe surrogate: first each model_hidden_values entry by MODEL_HIDDEN_PLACEHOLDER
-        (longest value first so a substring value can't fragment a longer one), then each known payload
-        signed-URL by its opaque token (by PROVENANCE, not shape), then each escaped form of a
-        model_hidden_values entry. Same object when nothing matches."""
+        by a model-safe surrogate: first each model_hidden_values entry by MODEL_HIDDEN_PLACEHOLDER, or by its own
+        placeholder if v3 made it as a password (longest value first so a substring value can't fragment a longer
+        one), then each known payload signed-URL by its opaque token (by PROVENANCE, not shape), then each escaped
+        form of a model_hidden_values entry. Same object when nothing matches."""
+        shown = {password: placeholder for placeholder, password in self.new_account_passwords.items()}
         for value in sorted(self.model_hidden_values, key=len, reverse=True):
             if value and value in text:
-                text = text.replace(value, MODEL_HIDDEN_PLACEHOLDER)
+                text = text.replace(value, shown.get(value, MODEL_HIDDEN_PLACEHOLDER))
         text = mask_opaque_urls_in_text(text, self.opaque_url_refs)
         if self.model_hidden_escaped and any(marker in text for marker in ESCAPE_MARKERS):
             for value in sorted(self.model_hidden_escaped, key=len, reverse=True):
                 secret = self.model_hidden_escaped[value]
                 if secret.pattern.search(text):
-                    text = secret.pattern.sub(MODEL_HIDDEN_PLACEHOLDER, text)
+                    text = secret.pattern.sub(shown.get(value, MODEL_HIDDEN_PLACEHOLDER), text)
             withheld = [self.model_hidden_escaped[value] for value in self.model_withheld_when_decoded]
             if withheld and shows_escaped_secret(text, withheld):
                 LOG.info("Withheld a text whose decoding still shows a hidden value", withheld_chars=len(text))
@@ -1834,6 +1885,62 @@ def current() -> SkyvernContext | None:
         The current context, or None if there is none
     """
     return _context.get()
+
+
+def new_account_passwords() -> dict[str, str]:
+    context = current()
+    return context.new_account_passwords if context is not None else {}
+
+
+def holds_new_account_password(text: str | None) -> bool:
+    if not isinstance(text, str):
+        return False
+    return any(placeholder in text or password in text for placeholder, password in new_account_passwords().items())
+
+
+def hide_new_account_passwords(value: Any) -> Any:
+    """``value`` with each password v3 made in this run as its placeholder, for what a model reads or a prompt saves."""
+    return _replaced_in_strings(value, {password: name for name, password in new_account_passwords().items()})
+
+
+def show_new_account_passwords(value: Any) -> Any:
+    """``value`` with each placeholder as its password, for a page or for the customer's own data."""
+    return _replaced_in_strings(value, new_account_passwords())
+
+
+def note_new_account_passwords(value: Any) -> Any:
+    """``value`` with each password and each placeholder as a note, for the run's saved steps and its reason."""
+    made = new_account_passwords()
+    return _replaced_in_strings(value, dict.fromkeys([*made, *made.values()], NEW_ACCOUNT_PASSWORD_NOTE))
+
+
+def _generated_password_signature(password: str) -> str:
+    message = _GENERATED_PASSWORD_DOMAIN + b"\x00" + password.encode("utf-8", "surrogatepass")
+    return hmac.new(settings.SECRET_KEY.encode(), message, hashlib.sha256).hexdigest()
+
+
+def new_account_password_record(passwords: Iterable[str]) -> dict[str, str]:
+    return {_generated_password_signature(password): password for password in passwords}
+
+
+def recorded_new_account_passwords(outputs: Any) -> frozenset[str]:
+    """The passwords that saved block ``outputs`` record. An entry counts only if the server's key signed it, so a
+    customer's own fields, for example in the answer of a text prompt, never do."""
+    if isinstance(outputs, (list, tuple)):
+        return frozenset().union(*map(recorded_new_account_passwords, outputs))
+    if not isinstance(outputs, Mapping):
+        return frozenset()
+    record = outputs.get(GENERATED_PASSWORDS_KEY)
+    entries = record.items() if isinstance(record, Mapping) else ()
+    made = [text for sign, text in entries if isinstance(text, str) and sign == _generated_password_signature(text)]
+    return frozenset(made).union(*map(recorded_new_account_passwords, outputs.values()))
+
+
+def note_recorded_new_account_passwords(value: Any, outputs: Any) -> Any:
+    """``value`` with a note for each password that the saved ``outputs`` record."""
+    return _replaced_in_strings(
+        value, dict.fromkeys(recorded_new_account_passwords(outputs), NEW_ACCOUNT_PASSWORD_NOTE)
+    )
 
 
 def ensure_context() -> SkyvernContext:

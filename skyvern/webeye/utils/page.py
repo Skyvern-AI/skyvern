@@ -240,7 +240,7 @@ _FOCUSED_ELEMENT_JS = """
 _FOCUSED_ELEMENT_SCRIPT = f"() => {{ {_FOCUSED_ELEMENT_JS} return element; }}"
 
 _SECRET_VISUAL_MASK_ACTIVE_ELEMENT_SCRIPT = f"""
-    () => {{
+    (skipPasswordInput = true) => {{
         {_FOCUSED_ELEMENT_JS}
         if (!element) {{
             return false;
@@ -253,7 +253,8 @@ _SECRET_VISUAL_MASK_ACTIVE_ELEMENT_SCRIPT = f"""
             return false;
         }}
         if (
-            activeElementTagName === "input"
+            skipPasswordInput
+            && activeElementTagName === "input"
             && String(element.getAttribute("type") || "").toLowerCase() === "password"
         ) {{
             return true;
@@ -265,7 +266,7 @@ _SECRET_VISUAL_MASK_ACTIVE_ELEMENT_SCRIPT = f"""
 """
 
 
-async def apply_secret_visual_mask_to_active_element(page: Page) -> None:
+async def apply_secret_visual_mask_to_active_element(page: Page, *, skip_password_input: bool = True) -> None:
     try:
         # A focused field inside a frame leaves only the frame element active in the parent document, so follow
         # focus down to the document that holds the field. Each step enters a child frame, so the walk ends.
@@ -278,7 +279,9 @@ async def apply_secret_visual_mask_to_active_element(page: Page) -> None:
             if child is None:
                 break
             frame = child
-        if not await SkyvernFrame.evaluate(frame=frame, expression=_SECRET_VISUAL_MASK_ACTIVE_ELEMENT_SCRIPT):
+        if not await SkyvernFrame.evaluate(
+            frame=frame, expression=_SECRET_VISUAL_MASK_ACTIVE_ELEMENT_SCRIPT, arg=skip_password_input
+        ):
             LOG.info("Secret visual mask found no focused field to mask")
     except Exception:
         LOG.warning("Failed to apply secret visual mask to active element", exc_info=True)
@@ -1186,6 +1189,13 @@ async def _restore_invalid_viewport_before_screenshot(page: Page) -> None:
     await page.set_viewport_size(restored_viewport)
 
 
+async def _cover_values_before_picture(page: Page) -> None:
+    # Imported here because that module imports this one.
+    from skyvern.webeye.redacted_screen_mask import cover_before_picture
+
+    await cover_before_picture(page)
+
+
 async def _page_screenshot_helper(
     page: Page,
     file_path: str | None = None,
@@ -1205,6 +1215,7 @@ async def _page_screenshot_helper(
         except Exception:
             pass
     try:
+        await _cover_values_before_picture(page)
         return await _control_screenshot(
             page=page,
             file_path=file_path,
@@ -1778,6 +1789,7 @@ async def take_element_screenshot(
 
     if page.is_closed():
         raise FailedToTakeScreenshot(error_message="Page is closed")
+    await _cover_values_before_picture(page)
     try:
         return await locator.screenshot(timeout=timeout, animations="disabled")
     except Exception as error:

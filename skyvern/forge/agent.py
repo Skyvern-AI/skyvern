@@ -307,6 +307,7 @@ from skyvern.forge.taskv3.loop import (
     UntoldDownloads,
     submissions_across_contexts,
 )
+from skyvern.forge.taskv3.new_account_password import with_new_account_password, with_password_record
 from skyvern.forge.taskv3.pre_submit_capture import (
     PreSubmitCaptureRing,
     UrlDisplay,
@@ -3780,7 +3781,8 @@ class ForgeAgent:
         )
         block_renders = task_block.page_derived_renders if task_block is not None else {}
         page_derived_renders = {
-            name: render
+            # Hidden as in the task row, which a render has to match to be trusted.
+            name: replace(render, segments=skyvern_context.hide_new_account_passwords(render.segments))
             for name, value in goal_fields.items()
             if value
             and (render := block_renders.get(name, NO_RENDER_RECORD if task.workflow_run_id else None)) is not None
@@ -3839,6 +3841,22 @@ class ForgeAgent:
 
         async def _should_cancel() -> bool:
             return await self._task_run_stopped(task)
+
+        # On the block, so a retry's output also names the passwords of the tries before it.
+        typed_new_passwords = task_block._typed_new_account_passwords if task_block is not None else []
+
+        async def _hand_over_new_account_password(password: str) -> None:
+            typed = [*(made for made in typed_new_passwords if made != password), password]
+            handed_over = with_password_record({}, typed)
+            # The task's row last: the block's final output is built from it, and a failed write here types nothing.
+            if task_block is not None and workflow_run_context is not None and task.workflow_run_id:
+                await task_block.record_output_parameter_value(workflow_run_context, task.workflow_run_id, handed_over)
+            await app.DATABASE.tasks.update_task(
+                task_id=task.task_id,
+                organization_id=task.organization_id,
+                extracted_information=handed_over["extracted_information"],
+            )
+            typed_new_passwords[:] = typed
 
         input_dispatch.start_login_pace(_should_cancel)
 
@@ -4962,6 +4980,12 @@ class ForgeAgent:
                 on_look_screenshots=functools.partial(_store_look_screenshots, step),
                 # A code status the model has moved past is no longer what the run ends on.
                 on_page_action=verification_state.page_engaged,
+                # An agent step's child and a code block's AI fallback can end without giving their output to anybody.
+                on_new_account_password=(
+                    None
+                    if workflow_owned_recovery or (task_block is not None and task_block._agent_smtp_isolation)
+                    else _hand_over_new_account_password
+                ),
                 extra_tools=auth_tools + captcha_tools + capture_tools,
                 extra_system_guidance="\n\n".join(
                     part for part in (auth_guidance, captcha_guidance, workflow_system_guidance) if part
@@ -5242,8 +5266,12 @@ class ForgeAgent:
             # check that workflow secrets get, and a 4-digit code would scrub the "2024" out of a
             # date the customer asked for.
             extraction_secrets = {value for value in run_secrets if clears_numeric_secret_floor(value)}
+            # The customer reads a password that the run made here and nowhere else.
+            extraction_secrets.difference_update(skyvern_context.new_account_passwords().values())
             if extraction_secrets:
                 extracted_information = _redact_extracted_information(extracted_information, extraction_secrets)
+        # After the repair above, which drops a key that the schema does not have.
+        extracted_information = with_new_account_password(extracted_information, typed_new_passwords)
         # Emit one action-result per billable browser action so the per-step billing hook meters a
         # task_v3 run per action, exactly like the step engine — no billing-model change. (Reuses the
         # _TASKV3_TOOL_ACTION_TYPES map for per-action persistence.)
@@ -5630,11 +5658,18 @@ class ForgeAgent:
         context.task_id = task.task_id
         context.computer_use_on_page = task_block is not None and not isinstance(task_block, ComputerUseBlock)
         context.engine = engine
+        # Without an address of its own a block starts on the page of the block before, and an agent step's model
+        # writes the addresses of the blocks that it runs.
+        starts_on_given_url = not workflow_owned_recovery and (
+            task_block is None or bool(task_block.url and not task_block._agent_smtp_isolation)
+        )
         begin_block(
             context,
             task.task_id,
             BlockType.CODE if workflow_owned_recovery else task_block.block_type if task_block else None,
             task.url,
+            given_url=task.url if starts_on_given_url else None,
+            label=task_block.label if task_block else None,
         )
         context.navigation_goal = task.navigation_goal
         context.navigation_payload = task.navigation_payload
@@ -11272,7 +11307,7 @@ class ForgeAgent:
                                 if isinstance(action_result.data, (dict, list, str))
                                 else None,
                             )
-                            return action_result.data
+                            return skyvern_context.show_new_account_passwords(action_result.data)
                 # For CUA-style engines, the model returns its answer
                 # inside the CompleteAction's output field. Surface that as
                 # extracted_information when no EXTRACT action result is found.
@@ -11283,7 +11318,7 @@ class ForgeAgent:
 
         if complete_action_content:
             LOG.info("Using CompleteAction content as extracted information", task_id=task.task_id)
-            return complete_action_content
+            return skyvern_context.show_new_account_passwords(complete_action_content)
 
         if task.data_extraction_goal:
             LOG.warning(

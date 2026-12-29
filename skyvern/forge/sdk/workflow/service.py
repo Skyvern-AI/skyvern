@@ -6082,11 +6082,15 @@ class WorkflowService:
                     # task), so its solve attempt numbers must continue rather than restart.
                     challenge_solve_attempts=context.challenge_solve_attempts if context else {},
                     challenge_solve_receipts=context.challenge_solve_receipts if context else [],
+                    # Shared too: the parent run gets the child's output and has to know its passwords.
+                    new_account_passwords=context.new_account_passwords if context else {},
+                    new_account_password_sites=context.new_account_password_sites if context else {},
                 )
             )
 
             new_context = skyvern_context.current()
             if new_context:
+                new_context.register_new_account_passwords()
                 # Per-run flag lookups can wait on the flag provider, so a pinned caller's connection goes back to
                 # the pool for them.
                 async with app.DATABASE.workflow_runs.Session.released():

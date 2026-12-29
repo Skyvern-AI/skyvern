@@ -2034,7 +2034,7 @@ async def run_agent_step(
                 "declared_error_code": error_code,
             }
         return {
-            "output": state.answer,
+            "output": skyvern_context.show_new_account_passwords(state.answer),
             "stop_reason": stop_reason,
             "tool_calls": state.calls,
             "usage": {

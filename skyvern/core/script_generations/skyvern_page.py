@@ -1929,7 +1929,7 @@ class SkyvernPage(Page):
                 raise ValueError(f"LLM returned {type(json_response).__name__} instead of dict")
 
             result: dict[int, Any] = {}
-            for k, v in json_response.items():
+            for k, v in skyvern_context.show_new_account_passwords(json_response).items():
                 if v is None:
                     continue
                 try:
@@ -2092,7 +2092,7 @@ class SkyvernPage(Page):
                 elif field_type == "file":
                     await self.upload_file(
                         selector=selector,
-                        files=str(value),
+                        files=skyvern_context.hide_new_account_passwords(str(value)),
                         ai="fallback",
                         prompt=f"Upload file for {label}",
                     )
@@ -3243,7 +3243,7 @@ class SkyvernPage(Page):
             # Convert string keys to int (1-indexed from prompt -> 0-indexed)
             # Filter out null values
             result = {}
-            for k, v in json_response.items():
+            for k, v in skyvern_context.show_new_account_passwords(json_response).items():
                 if v is None:
                     continue
                 try:
@@ -3354,7 +3354,10 @@ class SkyvernPage(Page):
                     await locator.select_option(str(planned_value), timeout=settings.BROWSER_ACTION_TIMEOUT_MS)
             elif method == "upload_file":
                 await self.upload_file(
-                    selector=selector, files=str(planned_value), ai="fallback", prompt=f"Upload file for {label}"
+                    selector=selector,
+                    files=skyvern_context.hide_new_account_passwords(str(planned_value)),
+                    ai="fallback",
+                    prompt=f"Upload file for {label}",
                 )
             elif method == "fill_autocomplete":
                 await self.fill_autocomplete(selector=selector, value=str(planned_value), ai=None)

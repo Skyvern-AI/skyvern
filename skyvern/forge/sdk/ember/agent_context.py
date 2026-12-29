@@ -672,12 +672,15 @@ class AgentContext:
     secret_field_values: list[str] = field(default_factory=list)
     codeblock_redaction_parameters: dict[str, Any] = field(default_factory=dict)
     origin_run_redaction_registry: OriginRunRedactionRegistry | None = None
-    # Browsers a run carrying secrets executed in this turn. Only run_browser_code reads it, to keep
-    # screenshots, scripts and fetches (ways to carry a value off the page) out of its cells there.
+    # Browsers a run carrying secrets executed in this turn, or where a run made a password for a new account. Only
+    # run_browser_code reads it, to keep screenshots, scripts and fetches (ways to carry a value off the page) out of
+    # its cells there.
     secret_run_browser_session_ids: set[str] = field(default_factory=set)
-    # Keyed by (browser session, run): how to fetch the secrets that run has not handed over yet. A run
-    # that paused or was stopped at the ceiling returns before the worker publishes them.
-    awaited_run_secret_handoffs: dict[tuple[str, str], Callable[[], Awaitable[None]]] = field(default_factory=dict)
+    # Keyed by (browser session, run): how to fetch the secrets that run has not handed over yet, because it paused or
+    # was stopped at the ceiling. A browser call goes on once its entry is gone or the fetch returned True.
+    awaited_run_secret_handoffs: dict[tuple[str, str], Callable[[], Awaitable[bool | None]]] = field(
+        default_factory=dict
+    )
     # Browsers this turn minted, each mapped to the last run dispatched into it. A client's
     # browser_session_id is honoured only when it names a studio debug session, so these are
     # reachable by this turn alone and are closed when it ends rather than left to bill out their

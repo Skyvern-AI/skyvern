@@ -875,6 +875,9 @@ class WorkflowRunContext:
             for label, value in block_outputs.items():
                 workflow_run_context.values[f"{label}_output"] = value
                 workflow_run_context.register_block_reference_variable(label, value, carried=True)
+            if context:
+                for password in skyvern_context.recorded_new_account_passwords(block_outputs):
+                    context.add_new_account_password(password)
 
         for secret_parameter in secret_parameters:
             if isinstance(secret_parameter, AWSSecretParameter):
@@ -1197,6 +1200,8 @@ class WorkflowRunContext:
         }
 
     def mask_platform_smtp_for_agent(self, data: Any) -> Any:
+        # Every text for an agent step's model comes through here, so a password that v3 made stays its placeholder.
+        data = skyvern_context.hide_new_account_passwords(data)
         keys = self.platform_smtp_parameter_keys()
         placeholders = self.platform_smtp_placeholders()
         excluded = self.agent_unmasked_platform_secret_ids()
@@ -1378,6 +1383,17 @@ class WorkflowRunContext:
             self._step_notes_by_label = definition_step_notes(definition) if definition is not None else {}
         raw = self._step_notes_by_label.get(label)
         return format_notes_section(self._render_block_notes(raw, label) if raw else None)
+
+    def customer_gave_address(self, label: str | None) -> bool:
+        """Whether the workflow's block ``label`` has its address from the customer, and not from a page."""
+        # Imported here because workflow blocks import the run context.
+        from skyvern.forge.sdk.workflow.models.block import BaseTaskBlock, get_all_blocks
+
+        blocks = get_all_blocks(self.workflow.workflow_definition.blocks) if self.workflow is not None else []
+        return any(
+            isinstance(block, BaseTaskBlock) and block.label == label and block.customer_gave_address(self)
+            for block in blocks
+        )
 
     def _render_block_notes(self, raw: str, label: str) -> str:
         """Keep page data and credentials unrendered; a note must never fail its step."""

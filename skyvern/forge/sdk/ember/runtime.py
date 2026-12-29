@@ -446,8 +446,7 @@ async def browser_session_turn(ctx: AgentContext, *, session_id: str | None = No
             for owed, settle in list(handoffs.items()):
                 if owed[0] != held_session_id:
                     continue
-                await settle()
-                if owed in handoffs:
+                if await settle() is not True and owed in handoffs:
                     raise RunSecretsNotRegistered(owed[1])
         yield
 

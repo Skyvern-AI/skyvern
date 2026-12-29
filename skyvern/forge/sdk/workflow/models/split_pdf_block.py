@@ -86,7 +86,7 @@ class SplitPdfBlock(Block):
             and workflow_run_context.has_parameter(self.file_url)
             and workflow_run_context.has_value(self.file_url)
         ):
-            file_url_parameter_value = workflow_run_context.get_value(self.file_url)
+            file_url_parameter_value = self._value_by_name(workflow_run_context, self.file_url)
             if file_url_parameter_value:
                 self.file_url = extract_file_url_from_block_output(file_url_parameter_value) or file_url_parameter_value
             else:

@@ -242,6 +242,7 @@ def _register_link_for_redaction(url: str) -> None:
     context = skyvern_context.current()
     if context is None:
         return
+    context.holds_sign_in_link = True
     context.register_secret_value(url, hide_from_model=True)
     if len(url) > OBSERVE_URL_MAX_CHARS:
         context.register_secret_value(url[:OBSERVE_URL_MAX_CHARS], hide_from_model=True)

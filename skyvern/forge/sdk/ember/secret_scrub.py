@@ -3,11 +3,16 @@
 
 from __future__ import annotations
 
+from collections import defaultdict
 from collections.abc import Iterator, Mapping
+from functools import partial
 from typing import TYPE_CHECKING, Any
 
 import structlog
 
+from skyvern.forge import app
+from skyvern.forge.sdk.core.skyvern_context import GENERATED_PASSWORDS_KEY, recorded_new_account_passwords
+from skyvern.forge.sdk.db.enums import WorkflowRunStatus
 from skyvern.utils.secret_scrub import (
     REDACTED_SECRET_PLACEHOLDER,
     encoded_secret_variants,
@@ -141,7 +146,58 @@ def is_registered_scrub_value(ctx: AgentContext, value: object) -> bool:
     return isinstance(value, str) and value in _registered_scrub_values(ctx)
 
 
+def register_recorded_new_account_passwords(ctx: AgentContext, outputs: Any) -> frozenset[str]:
+    """Hide the passwords v3 made that ``outputs`` record, also if this chat or process never got the run's handoff."""
+    passwords = recorded_new_account_passwords(outputs)
+    for password in passwords:
+        register_secret_scrub_value(ctx, password)
+    return passwords
+
+
+async def register_saved_new_account_passwords(
+    ctx: AgentContext, session_id: str | None, workflow_run_id: str, read: defaultdict[str, set[str]] | None = None
+) -> bool:
+    """Hide the passwords that a run on this browser, and the runs it started, have saved so far: v3 saves a password
+    before it types it, so a page shows no other. True once all these runs have completed. ``read`` keeps the outputs
+    that were read, by run, so the next call with it reads only what was written since."""
+    read = defaultdict(set) if read is None else read
+    all_completed = True
+    run = await app.DATABASE.workflow_runs.get_workflow_run(workflow_run_id, organization_id=ctx.organization_id)
+    pending = [run] if run else []
+    while pending:
+        run = pending.pop()
+        # Its status was read before its outputs, so a run that had completed then has saved all that it made. A failed
+        # run is final too, but it can go on with its any-outcome block.
+        all_completed = all_completed and run.status == WorkflowRunStatus.completed
+        outputs = await app.DATABASE.workflow_runs.get_workflow_run_outputs_holding(
+            run.workflow_run_id, GENERATED_PASSWORDS_KEY, read[run.workflow_run_id]
+        )
+        if register_recorded_new_account_passwords(ctx, list(outputs.values())) and session_id:
+            ctx.secret_run_browser_session_ids.add(session_id)
+        read[run.workflow_run_id].update(outputs)
+        pending += await app.DATABASE.workflow_runs.get_workflow_runs_by_parent_workflow_run_id(
+            run.workflow_run_id, organization_id=ctx.organization_id
+        )
+    return all_completed
+
+
+async def _settle_new_account_passwords(
+    ctx: AgentContext, session_id: str, workflow_run_id: str, read: defaultdict[str, set[str]]
+) -> bool:
+    if await register_saved_new_account_passwords(ctx, session_id, workflow_run_id, read):
+        ctx.awaited_run_secret_handoffs.pop((session_id, workflow_run_id), None)
+    return True
+
+
+def hide_new_account_passwords_before_browser_calls(ctx: AgentContext, session_id: str, workflow_run_id: str) -> None:
+    """Until the run and those it started have completed, a tool call on its browser first hides what they saved."""
+    ctx.awaited_run_secret_handoffs[(session_id, workflow_run_id)] = partial(
+        _settle_new_account_passwords, ctx, session_id, workflow_run_id, defaultdict(set)
+    )
+
+
 def scrub_secrets_from_structure(ctx: AgentContext, obj: Any) -> Any:
+    register_recorded_new_account_passwords(ctx, obj)
     return _scrub_structure(_registered_scrub_values(ctx), obj)
 
 
