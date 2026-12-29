@@ -87,6 +87,15 @@ _PARAMETERS: dict[str, Any] = {
     },
 }
 
+_TYPE_INPUT = "generated_password"
+_TYPE_INPUT_SCHEMA = {
+    "type": "string",
+    "description": (
+        f"Instead of text: the placeholder (new_account_password_...) of a password that {NEW_ACCOUNT_PASSWORD_TOOL} "
+        "made. The field receives the real password."
+    ),
+}
+
 
 def generate_password(length: int, symbols: str) -> str:
     """A letter first, as some sites demand."""
@@ -148,7 +157,48 @@ def hand_over_before_typing(
         tool_spec.handler = wrapped
 
 
-def build_new_account_password_tool(context: SkyvernContext, workflow_rules: str) -> ToolSpec:
+def take_generated_passwords(tools: Sequence[ToolSpec], context: SkyvernContext) -> None:
+    """`type` gets an input of its own for a placeholder: one that was copied wrong is refused there before the page has
+    it, and ``text`` is typed as written. Only once a password exists: shown earlier, it led to fewer passwords."""
+
+    def refuse(reason: str) -> ToolResult:
+        return ToolResult("error", f"nothing was typed: {reason}", refused=True)
+
+    for tool_spec in tools:
+        if tool_spec.name != "type" or _TYPE_INPUT in tool_spec.parameters["properties"]:
+            continue
+        schema = tool_spec.parameters
+        properties = {**schema["properties"], _TYPE_INPUT: _TYPE_INPUT_SCHEMA}
+        tool_spec.parameters = {**schema, "properties": properties, "required": []}
+
+        async def wrapped(
+            args: dict[str, Any],
+            _handler: Callable[[dict[str, Any]], Awaitable[ToolResult]] = tool_spec.handler,
+        ) -> ToolResult:
+            text, placeholder = args.get("text"), str(args.get(_TYPE_INPUT) or "")
+            if not placeholder:
+                return refuse(f"type needs text or {_TYPE_INPUT}.") if text is None else await _handler(args)
+            if placeholder not in context.new_account_passwords:
+                made = " or ".join(context.new_account_passwords)
+                return refuse(
+                    f"{_TYPE_INPUT} takes only the whole placeholder of a password that this run made ({made}). "
+                    "Any other text goes into text."
+                )
+            if text not in (None, "", placeholder):
+                return refuse(f"give either text or {_TYPE_INPUT}, not both.")
+            # In place: the loop reads the arguments again after the call, for the saved action and its own guards.
+            args["text"] = placeholder
+            return await _handler(args)
+
+        tool_spec.handler = wrapped
+
+
+def build_new_account_password_tool(
+    context: SkyvernContext, workflow_rules: str, browser_tools: Sequence[ToolSpec]
+) -> ToolSpec:
+    if context.new_account_passwords:
+        take_generated_passwords(browser_tools, context)
+
     def refuse(outcome: str, message: str) -> ToolResult:
         LOG.info("taskv3 new account password", outcome=outcome)
         return ToolResult.error(message)
@@ -187,12 +237,14 @@ def build_new_account_password_tool(context: SkyvernContext, workflow_rules: str
         if accepted and not symbols:
             return ToolResult.error(f"symbols must hold at least one of {_POSSIBLE_SYMBOLS}")
         placeholder = context.add_new_account_password(generate_password(length, symbols))
+        take_generated_passwords(browser_tools, context)
         LOG.info("taskv3 new account password", outcome="made", length=length, has_symbols=bool(symbols))
         return ToolResult.ok(
-            f"password: {placeholder}\n"
-            "Type this placeholder exactly as given; the field receives the real password "
-            f"({length} characters{'' if symbols else ', no symbols'}). The run's history never shows it, so also put "
-            "the placeholder into extracted_output when you finish: the customer reads the real password there."
+            f"{placeholder}\n"
+            f"Give `type` this placeholder as {_TYPE_INPUT}, exactly as it stands here; the field receives the real "
+            f"password ({length} characters{'' if symbols else ', no symbols'}). The run's history never shows it, so "
+            "also put the placeholder into extracted_output when you finish: the customer reads the real password "
+            "there."
         )
 
     return ToolSpec(name=NEW_ACCOUNT_PASSWORD_TOOL, description=_DESCRIPTION, parameters=_PARAMETERS, handler=create)
