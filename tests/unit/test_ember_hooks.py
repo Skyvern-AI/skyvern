@@ -1096,13 +1096,6 @@ class TestNewToolOverlayConfigs:
         assert overlay.requires_browser is True
         assert overlay.post_hook is not None
 
-    def test_console_messages_overlay(self) -> None:
-        from skyvern.forge.sdk.ember.tools import _build_skyvern_mcp_overlays
-
-        overlay = _build_skyvern_mcp_overlays()["console_messages"]
-        assert overlay.hide_params == frozenset({"session_id", "cdp_url"})
-        assert overlay.requires_browser is True
-
     def test_tab_control_overlays_wire_their_pre_hooks(self) -> None:
         from skyvern.forge.sdk.ember.tools import _build_skyvern_mcp_overlays
 

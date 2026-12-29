@@ -35,6 +35,7 @@ import skyvern.webeye.cdp_download_interceptor as cdp_module
 from skyvern.exceptions import (
     ActionDeadlineExceeded,
     CompletionGateTerminationError,
+    DownloadCopyError,
     MissingBrowserStatePage,
     SkyvernContextWindowExceededError,
     StepTerminationError,
@@ -42,6 +43,7 @@ from skyvern.exceptions import (
 from skyvern.forge.sdk.api.llm.exceptions import LLMContentFilteredError, LLMProviderErrorRetryableTask
 from skyvern.forge.sdk.core import skyvern_context
 from skyvern.forge.sdk.core.skyvern_context import SkyvernContext
+from skyvern.forge.sdk.workflow.models.run_limits import LimitReached
 from skyvern.forge.taskv3 import auth_tools as auth_tools_module
 from skyvern.forge.taskv3 import captcha_tools as captcha_tools_module
 from skyvern.forge.taskv3 import loop as loop_module
@@ -76,6 +78,7 @@ from skyvern.forge.taskv3.loop import (
     FAILURE_EVIDENCE_MIN_TURNS,
     FINAL_TURN_GRANTED_EVENT,
     FINAL_TURN_RELEASED_EVENT,
+    MORE_STEPS_TOOL,
     NO_TOOL_CALL_NUDGE,
     PAGE_REFRESH_EXHAUSTED_GUARD,
     PAGE_STATE_STALL_GUARD,
@@ -528,7 +531,11 @@ async def test_perception_is_on_demand_never_injected() -> None:
 
 
 def _look_tool(
-    sink: list[tuple[str, dict[str, Any]]], *, image: bytes = b"\x89PNG-fake", fail_before_renumbering: bool = False
+    sink: list[tuple[str, dict[str, Any]]],
+    *,
+    image: bytes = b"\x89PNG-fake",
+    fail_before_renumbering: bool = False,
+    fail_after_renumbering: bool = False,
 ) -> ToolSpec:
     """A `look`-shaped tool: returns a text legend AND a transient screenshot the loop must show the
     model on the next call only (never persisted to the transcript). Like the real tool it reports
@@ -538,6 +545,8 @@ def _look_tool(
         sink.append(("look", args))
         if fail_before_renumbering:
             return ToolResult.error("look failed to capture the page: TimeoutError")
+        if fail_after_renumbering:
+            return ToolResult.error("look failed to render marks: OSError", data={"marks_renumbered": True})
         return ToolResult.ok("[1] button 'Next'", data={"marks_renumbered": True}, screenshots=[image])
 
     return ToolSpec(
@@ -1227,6 +1236,7 @@ async def test_deadline_seconds_exhausts_budget(monkeypatch: pytest.MonkeyPatch)
     # Deliberate contract change: the deadline trip grants one final observed turn before the run
     # actually ends, so one LLM call now runs (the raw literal moved to cap_trip).
     assert "deadline" not in outcome.reason
+    assert outcome.limit_reached == LimitReached(name="max_seconds", value=60)
     assert outcome.cap_trip == "deadline (60s) reached"
     assert caller.calls == 1
 
@@ -1498,7 +1508,7 @@ def test_the_dispatch_bound_margin_leaves_every_self_bounding_tool_its_own_timeo
     finish-time settle are absent on purpose: each caps itself at the loop deadline the margin sits on
     top of, so they are bounded structurally rather than by a constant to pin here."""
     owned_caps_ms = {
-        "click/type whole call": taskv3_tools_module._ACT_TOOL_TIMEOUT_MS,
+        "page tool whole call": taskv3_tools_module._ACT_TOOL_TIMEOUT_MS,
         "ref/mark resolution": taskv3_tools_module._ADDRESS_RESOLVE_TIMEOUT_MS,
         "verification code per call": auth_tools_module._PER_CALL_WAIT_SECONDS * 1000,
         "captcha solve": captcha_tools_module._SOLVE_CAPTCHA_CEILING_SECONDS * 1000,
@@ -1599,6 +1609,7 @@ async def test_budget_trip_grants_one_final_observed_turn() -> None:
     assert outcome.status == "completed"
     assert outcome.reason == "got what was needed"
     assert outcome.extracted_output == {"partial": 1}
+    assert outcome.limit_reached == LimitReached(name="max_turns", value=2)
     assert outcome.cap_trip == "max_turns (2) reached"
     assert caller.calls == 3  # the 2 budgeted turns plus exactly one granted final turn
     budget_msgs = [
@@ -2989,9 +3000,11 @@ async def test_failed_call_skips_only_same_mark_dependents() -> None:
 
 
 @pytest.mark.asyncio
-async def test_mid_batch_look_defers_every_later_mark_call() -> None:
+@pytest.mark.parametrize("look_fails", [False, True])
+async def test_mid_batch_look_defers_every_later_mark_call(look_fails: bool) -> None:
     # look() renumbers marks on every call, so a mark=3 queued behind a mid-batch look was chosen from
     # the OLD screenshot and now names an arbitrary element: it is deferred, not dispatched.
+    # A look that failed after that has no new screenshot, so the model must not be sent to one.
     type_calls: list[tuple[str, dict[str, Any]]] = []
     look_calls: list[tuple[str, dict[str, Any]]] = []
 
@@ -3012,7 +3025,7 @@ async def test_mid_batch_look_defers_every_later_mark_call() -> None:
             handler=type_handler,
             billable=True,
         ),
-        _look_tool(look_calls),
+        _look_tool(look_calls, fail_after_renumbering=look_fails),
         make_finish_tool(),
     ]
     script = [
@@ -3029,7 +3042,8 @@ async def test_mid_batch_look_defers_every_later_mark_call() -> None:
     assert len(look_calls) == 1
     assert len(type_calls) == 1  # the second mark=3 is deferred: its number predates the renumbering
     turn1_tool_msgs = [m for m in outcome.messages if m.get("role") == "tool" and m.get("name") == "type"]
-    assert any("renumbered" in m["content"] for m in turn1_tool_msgs)
+    said = "returned no new screenshot" if look_fails else "pick it again from the new one"
+    assert any(said in m["content"] for m in turn1_tool_msgs)
 
 
 @pytest.mark.asyncio
@@ -3065,14 +3079,18 @@ async def test_non_page_action_failure_does_not_mark_its_selector_or_arm_the_bat
 
 
 @pytest.mark.asyncio
-async def test_non_billable_failure_that_moved_the_page_still_stops_the_batch() -> None:
+@pytest.mark.parametrize(
+    ("after", "said"),
+    [("doc-2", "failed and changed the page"), (None, "whether it changed the page could not be read")],
+)
+async def test_non_billable_failure_that_moved_the_page_still_stops_the_batch(after: str | None, said: str) -> None:
     # A wait that times out BECAUSE the site navigated is not a field failure, but the page moved: the
     # probe runs around every known tool, so the rest of the batch (planned for the old page) is skipped.
-    readings = iter(["doc-1", "doc-2"])
+    readings = iter(["doc-1", after])
     click_calls: list[tuple[str, dict[str, Any]]] = []
 
     async def probe() -> str | None:
-        return next(readings, "doc-2")
+        return next(readings, after)
 
     async def wait_handler(args: dict[str, Any]) -> ToolResult:
         return ToolResult.error("wait timed out")
@@ -3093,7 +3111,7 @@ async def test_non_billable_failure_that_moved_the_page_still_stops_the_batch() 
     assert outcome.status == "terminated"
     assert click_calls == []
     click_msgs = [m for m in outcome.messages if m.get("role") == "tool" and m.get("name") == "click"]
-    assert any("changed the page" in m["content"] for m in click_msgs)
+    assert any(said in m["content"] for m in click_msgs)
 
 
 @pytest.mark.asyncio
@@ -3101,7 +3119,7 @@ async def test_non_billable_failure_that_moved_the_page_still_stops_the_batch() 
     ("data", "said"),
     [
         ({"stop_batch": True}, "left a list open"),
-        ({"stop_batch": True, "page_state_changed": True}, "changed the page"),
+        ({"stop_batch": True, "page_state_changed": True}, "failed and changed the page"),
         (_TIMED_OUT_WRITE_DATA, "may still be typing its text into whichever field has the focus"),
     ],
 )
@@ -3903,7 +3921,10 @@ async def test_action_step_budget_no_extension_without_page_change_evidence() ->
 
 
 @pytest.mark.asyncio
-async def test_action_step_budget_extension_repeats_but_is_bounded_at_a_multiple_of_the_original_cap() -> None:
+@pytest.mark.parametrize("model_asks", [False, True], ids=["page_evidence", "model_request"])
+async def test_action_step_budget_extension_repeats_but_is_bounded_at_a_multiple_of_the_original_cap(
+    model_asks: bool,
+) -> None:
     # A long form does not stop being long after one extension, so the grant repeats under the same
     # evidence predicate — but it is not unbounded. Each grant is half the ORIGINAL cap (linear, so
     # a run that has already spent 1.5x its budget draws the same size handout as one at first
@@ -3913,8 +3934,15 @@ async def test_action_step_budget_extension_repeats_but_is_bounded_at_a_multiple
     observe = _perception_tool("observe", [f"page {i}" for i in range(1, 20)])
     script: list[list[tuple[str, dict[str, Any]]]] = []
     for i in range(14):
-        script.append([("observe", {})])
-        script.append([("click", {"selector": f"#a{i}"})])
+        next_click = ("click", {"selector": f"#a{i}"})
+        if not model_asks:
+            script.append([("observe", {})])
+        elif i in (4, 6, 8, 10, 12):
+            script.append([next_click])  # stopped by the limit
+            # Either order in one turn: the request is honored before the action it is for.
+            script.append([(MORE_STEPS_TOOL, {}), next_click] if i % 4 else [next_click, (MORE_STEPS_TOOL, {})])
+            continue
+        script.append([next_click])
     with capture_logs() as logs:
         outcome, _ = await _run(
             script,
@@ -3922,6 +3950,7 @@ async def test_action_step_budget_extension_repeats_but_is_bounded_at_a_multiple
             max_action_steps=4,
             max_turns=80,
             max_tool_calls=200,
+            backstops_for_cap=taskv3_runaway_backstops,
         )
     assert outcome.status == "budget_exhausted"
     # 4 -> 6 -> 8 -> 10 -> 12, then the limit (4 * ACTION_BUDGET_EXTENSION_MAX_FACTOR) stops it.
@@ -3931,7 +3960,12 @@ async def test_action_step_budget_extension_repeats_but_is_bounded_at_a_multiple
     assert [entry["extensions_granted"] for entry in granted] == [1, 2, 3, 4]
     assert len(clicks) == 4 * ACTION_BUDGET_EXTENSION_MAX_FACTOR
     assert outcome.cap_trip == "Reached the maximum steps (12)"
-    refused = [entry for entry in logs if entry["event"] == ACTION_BUDGET_EXTENSION_REFUSED_EVENT]
+    assert {entry["requested"] for entry in granted} == {model_asks}
+    refused = [
+        entry
+        for entry in logs
+        if entry["event"] == ACTION_BUDGET_EXTENSION_REFUSED_EVENT and entry["max_action_steps"] == 12
+    ]
     assert refused and all(entry["gate_reason"] == "extension_limit_reached" for entry in refused)
 
 
@@ -4200,7 +4234,8 @@ async def test_action_step_budget_extension_respects_workflow_run_ceiling() -> N
 
 
 @pytest.mark.asyncio
-async def test_action_step_budget_extension_truncated_to_workflow_run_ceiling() -> None:
+@pytest.mark.parametrize("model_asks", [False, True], ids=["page_evidence", "model_request"])
+async def test_action_step_budget_extension_truncated_to_workflow_run_ceiling(model_asks: bool) -> None:
     # A pool remainder above the cap but below cap+extension truncates the grant to what the pool
     # can fund, rather than refusing outright or breaching it.
     clicks: list[tuple[str, dict[str, Any]]] = []
@@ -4219,6 +4254,9 @@ async def test_action_step_budget_extension_truncated_to_workflow_run_ceiling() 
         [("click", {"selector": "#e"})],  # extension would be 2; ceiling 5 truncates to 1
         [("finish", {"status": "completed", "reason": "done"})],
     ]
+    if model_asks:
+        script = [turn for turn in script if turn[0][0] != "observe"]
+        script.insert(5, [(MORE_STEPS_TOOL, {}), ("click", {"selector": "#e"})])
     with capture_logs() as logs:
         outcome, _ = await _run(
             script,
@@ -4226,6 +4264,7 @@ async def test_action_step_budget_extension_truncated_to_workflow_run_ceiling() 
             max_action_steps=4,
             max_action_steps_ceiling=5,
             max_turns=40,
+            backstops_for_cap=taskv3_runaway_backstops,
         )
     assert outcome.status == "completed"
     assert outcome.action_steps == 5
@@ -5015,20 +5054,21 @@ def test_cap_trip_relieved_only_for_the_guards_an_extension_actually_raises() ->
         max_tool_calls=500,
         total_tool_calls=20,
     )
-    assert _cap_trip_relieved("max_tokens (100) reached", **kwargs)
-    assert _cap_trip_relieved("max_turns (12) reached", **kwargs)
-    assert _cap_trip_relieved("max_tool_calls (25) reached", **kwargs)
-    assert not _cap_trip_relieved("deadline (1800s) reached", **kwargs)
-    assert not _cap_trip_relieved("Reached the maximum steps (24)", **kwargs)
+    tokens = LimitReached(name="max_tokens", value=100)
+    turns = LimitReached(name="max_turns", value=12)
+    calls = LimitReached(name="max_tool_calls", value=25)
+    assert _cap_trip_relieved(tokens, **kwargs)
+    assert _cap_trip_relieved(turns, **kwargs)
+    assert _cap_trip_relieved(calls, **kwargs)
+    assert not _cap_trip_relieved(LimitReached(name="max_seconds", value=1800), **kwargs)
+    assert not _cap_trip_relieved(LimitReached(name="max_steps", value=24), **kwargs)
     assert not _cap_trip_relieved(None, **kwargs)
     # Still tripped is still tripped: releasing here would resurrect the run into an immediate
     # re-trip. The reserve is part of the trip, so it is part of the relief.
-    assert not _cap_trip_relieved("max_tokens (100) reached", **{**kwargs, "total_tokens": 1000})
-    assert not _cap_trip_relieved(
-        "max_tokens (100) reached", **{**kwargs, "total_tokens": 950, "final_turn_token_reserve": 50}
-    )
-    assert not _cap_trip_relieved("max_turns (12) reached", **{**kwargs, "turns": 200})
-    assert not _cap_trip_relieved("max_tool_calls (25) reached", **{**kwargs, "total_tool_calls": 500})
+    assert not _cap_trip_relieved(tokens, **{**kwargs, "total_tokens": 1000})
+    assert not _cap_trip_relieved(tokens, **{**kwargs, "total_tokens": 950, "final_turn_token_reserve": 50})
+    assert not _cap_trip_relieved(turns, **{**kwargs, "turns": 200})
+    assert not _cap_trip_relieved(calls, **{**kwargs, "total_tool_calls": 500})
 
 
 @pytest.mark.asyncio
@@ -9586,6 +9626,7 @@ async def test_pre_batch_fingerprint_sample_is_bounded_by_an_already_elapsed_dea
 
     # Skipped page-changing calls invalidate a queued finish; skipped reads do not.
     assert outcome.status == expected_status
+    assert outcome.limit_reached == LimitReached(name="max_seconds", value=0)
     assert outcome.cap_trip is not None and "deadline" in outcome.cap_trip
     assert click_calls == []
     assert fp_calls["n"] == 0  # deadline already gone -- the hanging sampler was never awaited
@@ -10977,6 +11018,10 @@ _REPORT_LANDED = "Downloaded: report.csv (1.0 KB)"
         ("held_then_completed", ["completed", "completed"], [None, None], [0], []),
         ("held_then_failed", ["completed", "failed"], [None, None], [0], []),
         ("nothing_unsaved", ["completed"], [None], [], []),
+        ("untold_only", ["completed", "completed"], [None, None], [0], []),
+        ("untold_with_unsaved", ["completed", "completed"], [None, None], [0], []),
+        ("untold_file_landed", ["completed"], [_REPORT_LANDED], [], []),
+        ("untold_switched_off", ["completed"], [None], [], []),
         ("file_landed", ["completed"], [_REPORT_LANDED], [], []),
         ("hold_switched_off", ["completed"], [None], [], []),
         ("landed_hold_first", ["failed", "completed", "completed"], [_REPORT_LANDED, None, None], [1], [0]),
@@ -10984,6 +11029,7 @@ _REPORT_LANDED = "Downloaded: report.csv (1.0 KB)"
         ("justification_hold_not_stacked", ["completed", "terminated"], [None, None], [0], []),
         ("no_verdict_turn_left", ["completed"], [None], [], []),
         ("read_raises", ["completed"], [None], [], []),
+        ("untold_only_read_raises", ["completed", "completed"], [None, None], [0], []),
         ("start_url_file_held", ["completed", "completed"], [_REPORT_LANDED, _REPORT_LANDED], [], [0]),
         ("start_url_last_counted_turn", ["completed", "completed"], [_REPORT_LANDED, _REPORT_LANDED], [], [0]),
         ("start_url_granted_final_turn", ["completed"], [_REPORT_LANDED], [], [0]),
@@ -10992,6 +11038,8 @@ _REPORT_LANDED = "Downloaded: report.csv (1.0 KB)"
         ("start_url_unseen_failed_verdict", ["failed"], [None], [], []),
         ("start_url_unseen_limit_then_unsaved", ["completed", "completed", "completed"], [None, None, None], [1], []),
         ("start_url_unseen_then_terminated", ["completed", "terminated"], [None, None], [], []),
+        ("copy_error_unshown", ["failed", "failed"], [None, None], [0], []),
+        ("copy_error_shown_by_completed", ["completed", "failed"], [None, None], [], []),
     ],
 )
 async def test_a_completed_finish_with_no_file_and_unsaved_downloads_is_handed_back_once(
@@ -11001,18 +11049,27 @@ async def test_a_completed_finish_with_no_file_and_unsaved_downloads_is_handed_b
     settle_results = iter(settles)
     reads: list[int] = []
 
+    copy_error = DownloadCopyError("report.csv", OSError(28, "No space left on device"))
+
     async def settle(_staged: frozenset[str]) -> str | None:
+        if case.startswith("copy_error"):
+            raise copy_error
         return next(settle_results, None)
 
     async def unsaved_downloads() -> dict[str, int]:
         reads.append(1)
-        if case == "read_raises":
+        if case in ("read_raises", "untold_only_read_raises"):
             raise RuntimeError("tally unavailable")
         return (
             {}
-            if case in ("nothing_unsaved", "start_url_unseen_refusal", "start_url_unseen_failed_verdict")
+            if case in ("nothing_unsaved", "untold_only", "start_url_unseen_refusal", "start_url_unseen_failed_verdict")
             else {"capture_failed": 2}
         )
+
+    untold_fact = "The file big.bin is 11 GB. The limit is 10 GB per file, so it was not saved."
+
+    async def untold_downloads(_batch: str) -> dict[str, str]:
+        return {"refused:g1": untold_fact} if case.startswith("untold") else {}
 
     no_turn_left = case in ("no_verdict_turn_left", "start_url_last_counted_turn", "start_url_granted_final_turn")
     # Turn 1 is spent on an observe, so the finish runs on the final turn the budget grants, with none after it.
@@ -11041,8 +11098,9 @@ async def test_a_completed_finish_with_no_file_and_unsaved_downloads_is_handed_b
                 *([_recording_tool("observe", observe_calls)] if final_turn else []),
                 make_finish_tool(
                     download_settle=settle,
-                    file_landed_hold=case != "hold_switched_off",
+                    file_landed_hold=not case.endswith("switched_off"),
                     unsaved_downloads=unsaved_downloads,
+                    untold_downloads=untold_downloads,
                     activity=activity,
                     justify_stops=justified,
                     hold_completed_on_landed_file=case.startswith("start_url"),
@@ -11055,6 +11113,13 @@ async def test_a_completed_finish_with_no_file_and_unsaved_downloads_is_handed_b
 
     results = [str(m["content"]) for m in outcome.messages if m.get("role") == "tool" and m.get("name") == "finish"]
     assert len(results) == len(statuses), results
+    if case.startswith("copy_error"):
+        # The failed verdict is held only while no result has shown the error, and never claims that no file landed.
+        first = "unsaved_download_hold" if unsaved_held else "download_save_failed"
+        assert _finish_error_classes(logs) == [first, None]
+        assert str(copy_error) in results[0] and "no file has landed" not in results[0], results
+        assert outcome.status == "failed"
+        return
     unseen_held = [0] if unseen_facts is not None and statuses[0] == "completed" else []
     held_classes = {
         **dict.fromkeys(unsaved_held, "unsaved_download_hold"),
@@ -11064,10 +11129,16 @@ async def test_a_completed_finish_with_no_file_and_unsaved_downloads_is_handed_b
     assert _finish_error_classes(logs) == [held_classes.get(i) for i in range(len(statuses))]
     # A start URL's file the agent was never shown cannot make the block completed; with no turn left the budget ends it.
     assert outcome.status == ("budget_exhausted" if final_turn else statuses[-1])
-    assert [i for i, result in enumerate(results) if "capture_failed: 2" in result] == unsaved_held
+    assert [i for i, result in enumerate(results) if "capture_failed: 2" in result] == (
+        [] if case.startswith("untold_only") else unsaved_held
+    )
+    assert [i for i, result in enumerate(results) if untold_fact in result] == (
+        unsaved_held if case.startswith("untold") else []
+    )
     assert [i for i, result in enumerate(results) if "these files landed" in result] == landed_held
     for index in unsaved_held:
-        assert "no new file has landed" in results[index] and "retry it" in results[index]
+        assert "file has landed in this block" in results[index]
+        assert ("retry it" in results[index]) == (not case.startswith("untold_only"))
     if unseen_facts is not None and statuses[0] == "completed":
         # A limit-only unseen hold leaves the unsaved-download hold for a later failed save; neither stacks a third.
         # Held once for the unseen refusal, never again by the unsaved-download hold.
@@ -11165,12 +11236,8 @@ class _CountingGate:
 
 
 @pytest.mark.asyncio
-async def test_completion_gate_veto_refuses_the_finish_and_a_later_approved_finish_completes() -> None:
-    verdicts = iter([False, True])
-
-    async def gate() -> bool:
-        return next(verdicts)
-
+async def test_completion_gate_refuses_once_and_a_repeated_finish_stands_with_no_action_steps_left() -> None:
+    gate = _CountingGate()
     activity = ActivityRecency()
     click_calls: list[tuple[str, dict[str, Any]]] = []
     tools = [_billable_tool("click", click_calls), make_finish_tool(completion_gate=gate, activity=activity)]
@@ -11180,9 +11247,10 @@ async def test_completion_gate_veto_refuses_the_finish_and_a_later_approved_fini
         [("finish", {"status": "completed", "reason": "submitted"})],
     ]
     with capture_logs() as logs:
-        outcome, _ = await _run(script, tools, activity=activity, max_action_steps=5)
+        outcome, _ = await _run(script, tools, activity=activity, max_action_steps=1)
 
     assert _finish_error_classes(logs) == ["completion_gate_refusal", None]
+    assert gate.calls == 1
     assert (outcome.status, outcome.reason, outcome.gate_passed) == ("completed", "submitted", True)
     assert click_calls == [("click", {"selector": "#submit"})]
     assert _gate_refusals(outcome) == 1

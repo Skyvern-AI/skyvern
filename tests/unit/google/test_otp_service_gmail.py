@@ -152,6 +152,7 @@ async def test_get_otp_value_from_email_uses_gmail_scoped_credentials(monkeypatc
         organization_id="org_1",
         credential_id="goac_1",
         required_scopes=list(google_oauth_service.GOOGLE_GMAIL_SCOPES),
+        rejected_token=None,
     )
     search_messages_args = search_messages.await_args
     assert search_messages_args is not None

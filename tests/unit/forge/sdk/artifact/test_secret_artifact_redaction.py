@@ -7,7 +7,7 @@ import random
 import time
 import tracemalloc
 import zipfile
-from collections.abc import Callable
+from collections.abc import Callable, Iterator
 from concurrent.futures import ProcessPoolExecutor
 from datetime import UTC, datetime
 from itertools import repeat
@@ -1294,9 +1294,17 @@ def _traced_scan_peak(unit: str, mode: str) -> tuple[int, int, int]:
     return peak, len(data), len(stored)
 
 
+@pytest.fixture(scope="module")
+def memory_scan_pool() -> Iterator[ProcessPoolExecutor]:
+    # Two processes trace one unit each at a time, so a 2-vCPU CI shard keeps both CPUs busy; spawned, not forked,
+    # because the pytest process runs threads.
+    with ProcessPoolExecutor(2, mp_context=multiprocessing.get_context("spawn")) as pool:
+        yield pool
+
+
 @pytest.mark.parametrize("check", [*_LINEAR_CHECKS, "budget_256kb", *_MEMORY_CHECKS, "json_structure", "canary_recall"])
 def test_credential_shape_scan_is_linear_reads_every_canary_and_keeps_json_strings_apart(
-    monkeypatch: pytest.MonkeyPatch, check: str
+    monkeypatch: pytest.MonkeyPatch, request: pytest.FixtureRequest, check: str
 ) -> None:
     if check.startswith("linear"):
         _, mode, group = check.split("_")
@@ -1332,13 +1340,11 @@ def test_credential_shape_scan_is_linear_reads_every_canary_and_keeps_json_strin
         _, mode, group = check.split("_")
         shapes = (*[_shape_unit(shape, "\n") for shape in _SCAN_TRIGGER_SHAPES], *_MEMORY_SHAPES)
         units = shapes[int(group) :: _MEMORY_GROUPS[mode]]
-        # Two processes trace one unit each at a time, so a 2-vCPU CI shard keeps both CPUs busy; spawned, not forked,
-        # because the pytest process runs threads.
-        with ProcessPoolExecutor(2, mp_context=multiprocessing.get_context("spawn")) as pool:
-            for unit, (peak, data_size, stored_size) in zip(units, pool.map(_traced_scan_peak, units, repeat(mode))):
-                # The text, its decoded copy and the stored copy, never an entry per escape, line or span; a placeholder
-                # may be longer than the value it replaces, so the bound follows the larger text.
-                assert peak < 4.5 * max(data_size, stored_size), (unit, mode, peak / data_size)
+        pool: ProcessPoolExecutor = request.getfixturevalue("memory_scan_pool")
+        for unit, (peak, data_size, stored_size) in zip(units, pool.map(_traced_scan_peak, units, repeat(mode))):
+            # The text, its decoded copy and the stored copy, never an entry per escape, line or span; a placeholder
+            # may be longer than the value it replaces, so the bound follows the larger text.
+            assert peak < 4.5 * max(data_size, stored_size), (unit, mode, peak / data_size)
         return
     if check == "canary_recall":
         for snippet in _CANARY_SNIPPETS:

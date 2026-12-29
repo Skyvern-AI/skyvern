@@ -27,12 +27,10 @@ from skyvern.forge.taskv3.goal_composition import (
     compose_goal,
     executed_call_rows,
     goal_sources,
-    mint_presented,
     present_page_derived,
     render_block_context,
     typed_value_rows,
 )
-from skyvern.forge.taskv3.opaque_refs import OpaqueUrlRefs
 from skyvern.utils.token_counter import count_tokens
 from tests.unit._taskv3_block_fakes import make_block as _make_block
 from tests.unit._taskv3_block_fakes import output_param
@@ -275,9 +273,6 @@ def test_a_page_value_cannot_close_its_own_span() -> None:
     decoded, end = json.JSONDecoder().raw_decode(shown.text, len("Apply for ⟦"))
     assert decoded == value
     assert shown.text[end:] == "⟧ today"
-    # Minting reads the spans back; bracketed text it did not quote, such as a raw path, passes through.
-    assert mint_presented(shown.text, lambda text: text) == shown.text
-    assert mint_presented('see ⟦"C:\\Users"⟧\n', lambda text: text) == 'see ⟦"C:\\Users"⟧\n'
 
     # A signed URL that crosses a span edge becomes one page span, masked as one unit; the owner's words stay theirs.
     prefix, sig = "Open https://files.example.test/a?token=", "placeholder-signature"
@@ -305,9 +300,6 @@ def test_a_page_value_cannot_close_its_own_span() -> None:
     shown_adjacent = present_page_derived("navigation_goal", f"Open {base}{rest}.", adjacent)
     assert shown_adjacent is not None and shown_adjacent.spans == 1
     assert shown_adjacent.text == f'Open ⟦"{base}{rest}"⟧.'
-    assert "placeholder-signature" not in mint_presented(
-        shown_adjacent.text, OpaqueUrlRefs(masked=None, refs={}).mint_in_text
-    )
 
 
 def test_a_page_value_read_only_in_control_flow_is_not_presented() -> None:

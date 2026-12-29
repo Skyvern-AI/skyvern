@@ -88,7 +88,7 @@ from skyvern.services import workflow_run_group_service as group_service
 from skyvern.utils.templating import WorkflowSandboxedEnvironment
 from skyvern.webeye.browser_engine import SKYCDP_ENGINE_NAME, BrowserEngineMetadata, BrowserEngineSelection
 from skyvern.webeye.utils import page as page_module
-from skyvern.webeye.utils.challenge_signature import SolverExtensionCheck
+from skyvern.webeye.utils.challenge_signature import SolverExtensionCheck, SolverTimeLimit
 from skyvern.webeye.utils.page import ScreenshotMode
 from tests.unit._fingerprint_expectations import FINGERPRINT_TEST_SECRET_KEY
 from tests.unit.chromium_probe import chromium_available, full_chromium_available
@@ -1149,7 +1149,9 @@ class ScopeRecordingAgentFunction(AgentFunction):
             self.events.append("confirm")
         return default_result if self._confirm is None else self._confirm
 
-    async def solver_extension_check(self, page: object) -> SolverExtensionCheck | None:
+    async def solver_extension_check(
+        self, page: object, *, time_limit: SolverTimeLimit | None = None
+    ) -> SolverExtensionCheck | None:
         if self._record_arms:
             self.events.append("solve")
         return SolverExtensionCheck(found=True, solved=True) if self._auto_solve else None

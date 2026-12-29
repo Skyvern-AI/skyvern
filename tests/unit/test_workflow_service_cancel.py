@@ -90,6 +90,7 @@ async def test_completion_tags_write_final_status_execution_mode_and_primary_fai
             "skyvern.execution_mode": "code",
             "skyvern.failure_category": "PARAMETER_BINDING_ERROR",
         },
+        deletes=set(),
         caller_id="system:completion-tagging",
         known_run=workflow_run,
     )

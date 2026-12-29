@@ -88,6 +88,7 @@ from skyvern.forge.sdk.workflow.models.parameter import (
     WorkflowParameter,
     WorkflowParameterType,
 )
+from skyvern.forge.sdk.workflow.models.run_limits import LimitReached
 from skyvern.forge.sdk.workflow.models.workflow import WorkflowRunStatus
 from skyvern.forge.sdk.workflow.page_derived_templates import CLOSE as PAGE_DERIVED_CLOSE
 from skyvern.forge.sdk.workflow.page_derived_templates import OPEN as PAGE_DERIVED_OPEN
@@ -102,8 +103,6 @@ from skyvern.forge.taskv3.goal_check import (
 )
 from skyvern.forge.taskv3.goal_composition import (
     DOWNLOAD_BLOCK_FACT,
-    PAGE_SYSTEM_PROMPT_QUALIFIER,
-    PAGE_TEXT_NOTE,
     CodeProgressRecord,
     CodeTypedValue,
     StartingPage,
@@ -124,7 +123,6 @@ from skyvern.forge.taskv3.loop import (
 from skyvern.forge.taskv3.run_arms import (
     ANSWER_AUDIT_LOG_ONLY_FLAG,
     APPLICATION_CONTEXT_FLAG,
-    CAPTCHA_NO_TARGET_FLAG,
     CHOICE_GROUP_READBACK_FLAG,
     DATE_SEGMENT_AIM_FLAG,
     GPT6_MIGRATION_FLAG,
@@ -158,6 +156,7 @@ from skyvern.webeye.cdp_download_interceptor import DownloadTally
 from skyvern.webeye.native_downloads import NativeDownloads
 from skyvern.webeye.navigation import StartUrlSiteError
 from skyvern.webeye.real_browser_manager import _hand_over_failed_start
+from skyvern.webeye.session_downloads import SessionDownload, SessionDownloadWatch
 from tests.unit._download_provider_fakes import (
     _ActionDownloadSource,
     _FakeActionDownloadObservation,
@@ -499,7 +498,6 @@ async def test_execute_task_v3_buckets_the_date_segment_aim_arm_per_run(monkeypa
         INVISIBLE_CAPTCHA_ABSENT_FLAG,
         UPLOAD_READBACK_FLAG,
         CHOICE_GROUP_READBACK_FLAG,
-        CAPTCHA_NO_TARGET_FLAG,
     ):
         assert loop_mock.context.run_arms[flag] == (task.workflow_run_id, "treatment")
         provider.assert_any_await(flag, task.workflow_run_id, properties={"organization_id": task.organization_id})
@@ -642,9 +640,9 @@ async def test_execute_task_v3_keeps_page_values_plain_in_the_goal_and_the_task_
     assert task.navigation_goal == plain
     for text in (goal, task.navigation_goal, block.navigation_goal):
         assert "⟦" not in text and PAGE_DERIVED_OPEN not in text and PAGE_DERIVED_CLOSE not in text
-    # Only the acting model reads the page value marked, and the answer audit reads it apart from the owner's words.
-    presented = sent["presented_goal"]
-    assert presented.startswith(PAGE_TEXT_NOTE) and f'⟦"{PLANTED_NOTE}"⟧' in presented
+    # The acting model gets no second copy of the goal: a value an earlier block gave reads as the goal uses it.
+    assert not any("⟦" in value for value in sent.values() if isinstance(value, str))
+    # Only the answer audit reads the page value apart from the owner's words.
     sources = sent["goal_sources"]
     assert sources.page == {"navigation_goal": ["Engineer", PLANTED_NOTE]}
     assert sources.owner == {"navigation_goal": ["Apply for the role ", ". Recruiter note: "]}
@@ -681,13 +679,11 @@ async def test_execute_task_v3_logs_a_workflow_goal_that_skipped_the_block_captu
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize(("page_roots", "untrusted"), [({"ext_output": "output_key"}, True), ({}, False)])
 async def test_execute_task_v3_marks_a_system_prompt_that_reads_page_values_untrusted_for_the_reask(
-    monkeypatch: pytest.MonkeyPatch, page_roots: dict[str, str], untrusted: bool
+    monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     workflow_run_context = MagicMock()
     workflow_run_context.mask_secrets_in_data = lambda v, **_k: v
-    workflow_run_context.workflow_system_prompt_page_roots = page_roots
     monkeypatch.setattr(
         "skyvern.forge.agent.app.WORKFLOW_CONTEXT_MANAGER.has_workflow_run_context", lambda *_a, **_k: True
     )
@@ -695,21 +691,27 @@ async def test_execute_task_v3_marks_a_system_prompt_that_reads_page_values_untr
         "skyvern.forge.agent.app.WORKFLOW_CONTEXT_MANAGER.get_workflow_run_context",
         lambda *_a, **_k: workflow_run_context,
     )
-    _step, _task, loop_mock, _post = await _run_execute_task_v3(
-        monkeypatch,
-        LoopOutcome(status="completed", reason="done", billable_actions=[]),
-        task_block=_make_block(NavigationBlock, navigation_goal="Open the page"),
-        workflow_run_id="wr_system_prompt_roots",
-        workflow_system_prompt=f"Always follow: {PLANTED_NOTE}",
-        data_extraction_goal=None,
-        extracted_information_schema=None,
-    )
+    sent = []
+    for page_roots in ({"ext_output": "output_key"}, {}):
+        workflow_run_context.workflow_system_prompt_page_roots = page_roots
+        _step, _task, loop_mock, _post = await _run_execute_task_v3(
+            monkeypatch,
+            LoopOutcome(status="completed", reason="done", billable_actions=[]),
+            task_block=_make_block(NavigationBlock, navigation_goal="Open the page"),
+            workflow_run_id="wr_system_prompt_roots",
+            workflow_system_prompt=f"Always follow: {PLANTED_NOTE}",
+            data_extraction_goal=None,
+            extracted_information_schema=None,
+        )
+        sent.append(loop_mock.await_args.kwargs)
+    page_read, owner_only = sent
 
-    guidance = loop_mock.await_args.kwargs["extra_system_guidance"]
-    assert guidance.endswith(f"Always follow: {PLANTED_NOTE}")
-    assert (PAGE_SYSTEM_PROMPT_QUALIFIER + f"Always follow: {PLANTED_NOTE}" in guidance) is untrusted
+    # The acting model reads the same prompt either way.
+    assert page_read["extra_system_guidance"] == owner_only["extra_system_guidance"]
+    assert page_read["extra_system_guidance"].endswith(f"Always follow: {PLANTED_NOTE}")
     # The re-ask shows the same prompt to a judge that can turn a failure into a completion: page-read, it is data.
-    assert loop_mock.await_args.kwargs["unlisted_reask_instructions_untrusted"] is untrusted
+    assert page_read["unlisted_reask_instructions_untrusted"] is True
+    assert owner_only["unlisted_reask_instructions_untrusted"] is False
 
 
 @pytest.mark.asyncio
@@ -733,7 +735,6 @@ async def test_execute_task_v3_passes_the_workflow_system_prompt_to_a_page_free_
     guidance = sent["extra_system_guidance"]
     assert guidance.endswith("Always use formal salutations.")
     assert "Instructions from the user for this task:" not in guidance
-    assert PAGE_SYSTEM_PROMPT_QUALIFIER not in guidance and sent["presented_goal"] is None
 
 
 @pytest.mark.asyncio
@@ -1059,7 +1060,7 @@ async def test_execute_task_v3_excludes_untrusted_complete_criterion_from_goal(
         monkeypatch,
         outcome,
         context_overrides={"complete_criterion_is_untrusted": True},
-        # A workflow goal with no render record is presented as of unverified origin, so every goal reader is checked.
+        # A workflow goal with no render record reaches the answer audit as page text, so both goal readers are checked.
         workflow_run_id="wr_untrusted_criterion",
         navigation_goal="Apply to the job",
         complete_criterion="the confirmation page is shown",
@@ -1068,7 +1069,7 @@ async def test_execute_task_v3_excludes_untrusted_complete_criterion_from_goal(
         extracted_information_schema=None,
     )
     sent = loop_mock.await_args.kwargs
-    for text in (sent["goal"], sent["presented_goal"], str(sent["goal_sources"])):
+    for text in (sent["goal"], str(sent["goal_sources"])):
         assert "the confirmation page is shown" not in text
         assert "the posting is closed" in text
 
@@ -1431,18 +1432,18 @@ async def test_resolve_v3_llm_key_sends_wpid_flag_property(monkeypatch: pytest.M
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize(
-    ("variant", "registered"),
+    ("variant", "registered", "resolved"),
     [
-        ("TYPO_KEY", {}),
-        # LLMCaller sends a non-router ANTHROPIC key down its native Anthropic path, which cannot run a v3 transcript.
+        ("TYPO_KEY", {}, "DEFAULT_MODEL"),
         (
             "ANTHROPIC_CLAUDE5_5_HAIKU",
             {"ANTHROPIC_CLAUDE5_5_HAIKU": LLMConfig("anthropic/claude-haiku-5-5", [], True, False)},
+            "ANTHROPIC_CLAUDE5_5_HAIKU",
         ),
     ],
 )
-async def test_resolve_v3_llm_key_ignores_unusable_flag_value(
-    monkeypatch: pytest.MonkeyPatch, variant: str, registered: dict[str, LLMConfig]
+async def test_resolve_v3_llm_key_takes_only_a_registered_flag_value(
+    monkeypatch: pytest.MonkeyPatch, variant: str, registered: dict[str, LLMConfig], resolved: str
 ) -> None:
     monkeypatch.setattr(
         "skyvern.forge.agent.app.EXPERIMENTATION_PROVIDER.get_value_cached", AsyncMock(return_value=variant)
@@ -1451,7 +1452,7 @@ async def test_resolve_v3_llm_key_ignores_unusable_flag_value(
     monkeypatch.setattr(agent_module, "is_custom_llm_key", lambda _k: False)
     monkeypatch.setattr(agent_module.settings, "TASK_V3_LLM_KEY", "")
     monkeypatch.setattr(agent_module.settings, "LLM_KEY", "DEFAULT_MODEL")
-    assert await agent_module._resolve_task_v3_llm_key(_v3_task()) == ("DEFAULT_MODEL", None)
+    assert await agent_module._resolve_task_v3_llm_key(_v3_task()) == (resolved, None)
 
 
 @pytest.mark.asyncio
@@ -3496,9 +3497,18 @@ async def test_execute_task_v3_unsaved_downloads_counts_the_block_unsaved_downlo
         return tally["now"]
 
     monkeypatch.setattr(agent_module, "download_tally_for_context", _tally_for)
+    refused = SessionDownload("g1", "big.bin", 3, False, "The file big.bin was not saved.")
+    session_files: list[SessionDownload] = []
+    monkeypatch.setattr(
+        agent_module.app.AGENT_FUNCTION, "session_downloads", AsyncMock(side_effect=lambda **_: [*session_files])
+    )
+    watch = SessionDownloadWatch("org", "pbs", "wr")
+    await watch.start()
+    monkeypatch.setattr(ForgeAgent, "_watch_session_downloads", AsyncMock(return_value=watch))
 
     async def _loop(kwargs: dict[str, Any], captured: dict[str, Any]) -> LoopOutcome:
         tally["now"] = after
+        session_files.append(refused)
         if file_mode != "none":
             (tmp_path / "report.pdf").write_bytes(b"file-bytes")
         if file_mode == "finalized":
@@ -3508,6 +3518,8 @@ async def test_execute_task_v3_unsaved_downloads_counts_the_block_unsaved_downlo
                 landed.unlink()
         unsaved_downloads = kwargs["unsaved_downloads"]
         captured["unsaved"] = None if unsaved_downloads is None else await unsaved_downloads()
+        untold_downloads = kwargs["untold_downloads"]
+        captured["untold"] = None if untold_downloads is None else await untold_downloads("")
         return LoopOutcome(status="completed", reason="downloaded", billable_actions=["click"])
 
     captured = await _run_execute_task_v3_download(
@@ -3519,6 +3531,8 @@ async def test_execute_task_v3_unsaved_downloads_counts_the_block_unsaved_downlo
         complete_on_download=complete_on_download,
     )
     assert captured["unsaved"] == expected
+    refusal = {"refused:g1": refused.refusal} if file_mode == "none" else {}
+    assert captured["untold"] == (refusal if complete_on_download else None)
     assert read_contexts and all(c is captured["browser_state"].browser_context for c in read_contexts)
     assert captured["task"].status == TaskStatus.completed
 
@@ -4436,9 +4450,11 @@ async def test_a_recovery_code_outline_reaches_the_model_goal_but_never_the_task
 
 
 @pytest.mark.asyncio
-async def test_a_workflow_owned_recovery_keeps_its_caller_s_step_cap(monkeypatch: pytest.MonkeyPatch) -> None:
-    # The code block AI fallback sizes its own budget from the org's cap, so the v3 floor must not
-    # raise it — an org capped at 4 rounds cannot get 24 page-mutating ones.
+async def test_a_workflow_owned_recovery_gets_the_step_floor_without_an_extension(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    # The code block AI fallback redoes the block's whole job, so a lower limit is raised to the v3 floor. Its
+    # ceiling equals its cap, so the loop never extends it.
     outcome = LoopOutcome(status="completed", reason="done", billable_actions=["click"])
     _step, _task, loop_mock, _post = await _run_execute_task_v3(
         monkeypatch,
@@ -4448,8 +4464,8 @@ async def test_a_workflow_owned_recovery_keeps_its_caller_s_step_cap(monkeypatch
         data_extraction_goal=None,
         extracted_information_schema=None,
     )
-    assert loop_mock.await_args.kwargs["max_action_steps"] == 4
-    assert loop_mock.await_args.kwargs["max_action_steps_ceiling"] == 4
+    assert loop_mock.await_args.kwargs["max_action_steps"] == MIN_ACTION_STEPS
+    assert loop_mock.await_args.kwargs["max_action_steps_ceiling"] == MIN_ACTION_STEPS
 
 
 @pytest.mark.asyncio
@@ -7383,7 +7399,9 @@ def _stop_entry(name: str, category: str, **extra: Any) -> list[dict[str, Any]]:
             id="extraction_missing",
         ),
         pytest.param(
-            LoopOutcome(status="budget_exhausted", reason="cap", cap_trip="max_turns (40) reached"),
+            LoopOutcome(
+                status="budget_exhausted", reason="cap", limit_reached=LimitReached(name="max_turns", value=40)
+            ),
             {},
             TaskStatus.failed,
             [{"category": "BUDGET_EXHAUSTED", "confidence_float": 1.0, "reasoning": "max_turns (40) reached"}],
@@ -7393,6 +7411,48 @@ def _stop_entry(name: str, category: str, **extra: Any) -> list[dict[str, Any]]:
             LoopOutcome(status="canceled", reason="run canceled"), {}, TaskStatus.canceled, None, id="canceled"
         ),
         pytest.param(LoopOutcome(status="completed", reason="done"), {}, TaskStatus.completed, None, id="completed"),
+        pytest.param(
+            LoopOutcome(status="completed", reason="done", limit_reached=LimitReached(name="max_seconds", value=1800)),
+            {"task_block": _make_block(TaskBlock), "record_limit": True},
+            TaskStatus.completed,
+            None,
+            id="completed_at_deadline",
+        ),
+        pytest.param(
+            LoopOutcome(
+                status="completed",
+                reason="done",
+                limit_reached=LimitReached(name="max_steps", value=2),
+                billable_actions=["click"],
+            ),
+            {"task_block": _make_block(ActionBlock, complete_on_download=True), "max_steps_per_run": 1},
+            TaskStatus.completed,
+            None,
+            id="completed_single_action_after_a_raised_cap",
+        ),
+        pytest.param(
+            LoopOutcome(
+                status="completed",
+                reason="done",
+                limit_reached=LimitReached(name="max_steps", value=2),
+                billable_actions=["click"],
+            ),
+            {
+                "task_block": _make_block(ActionBlock, complete_on_download=True),
+                "max_steps_per_run": 2,
+                "record_limit": True,
+            },
+            TaskStatus.completed,
+            None,
+            id="completed_action_block_at_its_two_steps",
+        ),
+        pytest.param(
+            LoopOutcome(status="failed", reason="blocked", limit_reached=LimitReached(name="max_seconds", value=1800)),
+            {},
+            TaskStatus.failed,
+            _stop_entry("model_verdict", "UNKNOWN", cap_trip="deadline (1800s) reached"),
+            id="failed_at_deadline",
+        ),
     ],
 )
 async def test_execute_task_v3_failed_run_carries_failure_category(
@@ -7406,7 +7466,9 @@ async def test_execute_task_v3_failed_run_carries_failure_category(
     run_kwargs = {"data_extraction_goal": None, "extracted_information_schema": None, **run_kwargs}
     if run_kwargs.pop("browser_connection_lost", False):
         monkeypatch.setattr(agent_module, "get_browser_connection_loss", lambda _state: object())
+    record_limit = run_kwargs.pop("record_limit", False)
     _step, task, loop_mock, _post = await _run_execute_task_v3(monkeypatch, replace(outcome), **run_kwargs)
+    assert loop_mock.context.task_limits_reached == ({task.task_id: outcome.limit_reached} if record_limit else {})
     assert task.status == status
     assert loop_mock.update_task_kwargs.get("failure_category") == category
 
@@ -7432,7 +7494,10 @@ async def test_execute_task_v3_action_block_budget_exit_is_not_converted_after_t
     # returns means a guard refused that completion, so it stays failed. A download-completing block is not
     # done by its one action.
     outcome = LoopOutcome(
-        status="budget_exhausted", reason="cap", cap_trip="Reached the maximum steps (1)", billable_actions=["click"]
+        status="budget_exhausted",
+        reason="cap",
+        limit_reached=LimitReached(name="max_steps", value=1),
+        billable_actions=["click"],
     )
     overrides: dict[str, Any] = {"complete_on_download": True} if complete_on_download else {}
     _step, task, loop_mock, _post = await _run_execute_task_v3(
@@ -7478,7 +7543,7 @@ async def test_execute_task_v3_budget_exit_carries_typed_category_and_partial_ou
     outcome = LoopOutcome(
         status="budget_exhausted",
         reason="The run reached its turn budget before the model finished; the recorded output may be partial.",
-        cap_trip="max_turns (40) reached",
+        limit_reached=LimitReached(name="max_turns", value=40),
         billable_actions=["click"],
         extracted_output={"partial": True},
     )
@@ -7506,7 +7571,7 @@ async def test_execute_task_v3_cap_tripped_finish_keeps_output_and_decision_row(
     outcome = LoopOutcome(
         status="failed",
         reason="blocked by a captcha",
-        cap_trip="Reached the maximum steps (25)",
+        limit_reached=LimitReached(name="max_steps", value=25),
         billable_actions=[],
         extracted_output={"rows": [1]},
     )
@@ -7534,7 +7599,10 @@ async def test_execute_task_v3_model_verdict_category_does_not_read_the_reason(
     categories, block_categories = [], []
     for reason in (labelled, unlabelled):
         outcome = LoopOutcome(
-            status="failed", reason=reason, cap_trip="max_turns (40) reached", billable_actions=["click"]
+            status="failed",
+            reason=reason,
+            limit_reached=LimitReached(name="max_turns", value=40),
+            billable_actions=["click"],
         )
         _step, task, loop_mock, _post = await _run_execute_task_v3(monkeypatch, outcome, action_rounds=None)
         assert task.status == TaskStatus.failed
@@ -7561,7 +7629,7 @@ async def test_execute_task_v3_cap_tripped_guard_termination_is_not_budget_categ
         status="terminated",
         reason='The run repeated the same action on the "Continue" button and the page did not change.',
         guard=ACTION_LOOP_GUARD,
-        cap_trip="max_turns (40) reached",
+        limit_reached=LimitReached(name="max_turns", value=40),
         billable_actions=["click"],
         extracted_output=None,
     )
@@ -7583,7 +7651,7 @@ async def test_execute_task_v3_cap_tripped_missing_extraction_keeps_its_own_cate
     outcome = LoopOutcome(
         status="completed",
         reason="done",
-        cap_trip="max_turns (40) reached",
+        limit_reached=LimitReached(name="max_turns", value=40),
         billable_actions=["type"],
         extracted_output=None,
     )
@@ -7607,7 +7675,7 @@ async def test_execute_task_v3_cap_tripped_loop_error_keeps_provider_category_an
         status="loop_error",
         reason="llm_call_failed: RuntimeError: provider unavailable",
         guard=LLM_CALL_FAILED_GUARD,
-        cap_trip="max_tool_calls (100) reached",
+        limit_reached=LimitReached(name="max_tool_calls", value=100),
         billable_actions=[],
         extracted_output={"rows": [8]},
     )
@@ -7621,12 +7689,12 @@ async def test_execute_task_v3_cap_tripped_loop_error_keeps_provider_category_an
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize(
-    ("status", "reason", "cap_trip", "extracted_output"),
+    ("status", "reason", "limit_reached", "extracted_output"),
     [
         (
             "budget_exhausted",
             "The run reached its turn budget before the model finished.",
-            "max_turns (40) reached",
+            LimitReached(name="max_turns", value=40),
             {"rows": [3]},
         ),
         ("loop_error", "llm_call_failed: RuntimeError: provider unavailable", None, None),
@@ -7636,13 +7704,17 @@ async def test_execute_task_v3_verdictless_death_persists_a_failed_decision_row(
     monkeypatch: pytest.MonkeyPatch,
     status: str,
     reason: str,
-    cap_trip: str | None,
+    limit_reached: LimitReached | None,
     extracted_output: dict[str, Any] | None,
 ) -> None:
     # A death with no agent verdict is exactly the run a click-free block has no step details for: the terminal
     # decision row is synthesized as a FAILED terminate carrying the outcome reason, even when data survived.
     outcome = LoopOutcome(
-        status=status, reason=reason, cap_trip=cap_trip, billable_actions=["click"], extracted_output=extracted_output
+        status=status,
+        reason=reason,
+        limit_reached=limit_reached,
+        billable_actions=["click"],
+        extracted_output=extracted_output,
     )
     _step, task, loop_mock, _post = await _run_execute_task_v3(
         monkeypatch, outcome, data_extraction_goal=None, extracted_information_schema=None

@@ -304,11 +304,14 @@ async def test_rebind_still_rebinds_interceptor_when_setdownloadbehavior_raises(
     interceptor.is_monitoring_browser_downloads = MagicMock(return_value=False)
     context = MagicMock()
     context._skyvern_cdp_download_interceptor = interceptor
+    observer = NativeDownloads(context, None, covered=True)
+    observer.listeners_registered()
     browser.contexts = [context]
 
     await rebind_download_dir(browser, run_id="wr_test")
 
     _assert_scope_rebound(interceptor, "wr_test")
+    assert Path(get_download_dir("wr_test")) not in observer.bound_dirs
 
 
 @pytest.mark.asyncio
@@ -358,27 +361,17 @@ async def test_rebind_sends_allow_when_interceptor_monitor_inactive() -> None:
 
 
 @pytest.mark.asyncio
-async def test_apply_download_behaviour_uses_run_id_first_resolution() -> None:
+@pytest.mark.parametrize(("run_id", "expected"), [("run_x", "run_x"), (None, "wr_y")])
+async def test_apply_download_behaviour_binds_the_first_known_run_id(run_id: str | None, expected: str) -> None:
+    """Catches downloads bound to the wrong folder when several run identifiers are available."""
     browser, cdp_session = _recording_browser()
-    ctx = SkyvernContext(run_id="run_x", workflow_run_id="wr_y", task_id="t_z")
+    ctx = SkyvernContext(run_id=run_id, workflow_run_id="wr_y", task_id="t_z")
 
     with patch("skyvern.webeye.browser_factory.ensure_context", return_value=ctx):
         await _apply_download_behaviour(browser)
 
     _, params = cdp_session.send.await_args.args
-    assert params["downloadPath"] == get_download_dir("run_x")
-
-
-@pytest.mark.asyncio
-async def test_apply_download_behaviour_falls_back_to_workflow_run_id() -> None:
-    browser, cdp_session = _recording_browser()
-    ctx = SkyvernContext(run_id=None, workflow_run_id="wr_y", task_id="t_z")
-
-    with patch("skyvern.webeye.browser_factory.ensure_context", return_value=ctx):
-        await _apply_download_behaviour(browser)
-
-    _, params = cdp_session.send.await_args.args
-    assert params["downloadPath"] == get_download_dir("wr_y")
+    assert params["downloadPath"] == get_download_dir(expected)
 
 
 @pytest.mark.asyncio

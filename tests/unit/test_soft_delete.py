@@ -4,14 +4,17 @@ from datetime import datetime
 
 import pytest
 from sqlalchemy import Column, String, create_engine, select
-from sqlalchemy.orm import Session
+from sqlalchemy.orm import DeclarativeBase, Session
 
 from skyvern.forge.sdk.db._soft_delete import SoftDeleteMixin, exclude_deleted
-from skyvern.forge.sdk.db.models import Base
 
 
-# Test model that uses the mixin
-class FakeModel(SoftDeleteMixin, Base):
+# On the app's own base, this table would also show up in every other test of the same process.
+class FakeBase(DeclarativeBase):
+    pass
+
+
+class FakeModel(SoftDeleteMixin, FakeBase):
     __tablename__ = "fake_soft_delete_test"
     id = Column(String, primary_key=True)
 
@@ -20,7 +23,7 @@ class FakeModel(SoftDeleteMixin, Base):
 def db_session():
     """Create an in-memory SQLite database with the test model table."""
     engine = create_engine("sqlite:///:memory:")
-    Base.metadata.create_all(engine, tables=[FakeModel.__table__])
+    FakeBase.metadata.create_all(engine)
     with Session(engine) as session:
         yield session
 

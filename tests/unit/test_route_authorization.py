@@ -1,3 +1,4 @@
+import functools
 from types import SimpleNamespace
 
 from fastapi import APIRouter, FastAPI, WebSocket
@@ -27,8 +28,16 @@ def test_every_public_api_route_has_authorization_and_an_action(monkeypatch) -> 
     assert all(route_authorization._route_action(route_connection(route))[0] for route in routes)
 
 
+class _CallableEndpoint:
+    def __call__(self) -> dict[str, bool]:
+        return {"ok": True}
+
+
 def test_fastapi_router_dependencies_run_for_websocket_routes() -> None:
     router = APIRouter(dependencies=[ROUTE_AUTHORIZATION_DEPENDENCY])
+    # Neither endpoint has a __name__; the dependency must still let their requests through.
+    router.add_api_route("/partial", functools.partial(_CallableEndpoint()))
+    router.add_api_route("/instance", _CallableEndpoint())
 
     @router.get("/http")
     async def http_route() -> dict[str, bool]:
@@ -45,5 +54,7 @@ def test_fastapi_router_dependencies_run_for_websocket_routes() -> None:
 
     with TestClient(app) as client:
         assert client.get("/http").status_code == 200
+        assert client.get("/partial").json() == {"ok": True}
+        assert client.get("/instance").json() == {"ok": True}
         with client.websocket_connect("/ws") as websocket:
             assert websocket.receive_text() == "connected"

@@ -10,6 +10,7 @@ from playwright._impl._errors import Error as PlaywrightError
 from playwright.async_api import TimeoutError as PlaywrightTimeoutError
 
 from skyvern.exceptions import SkyvernPageAnalysisTimeout
+from skyvern.forge.sdk.workflow.context_manager import WorkflowContextManager, WorkflowRunContext
 from skyvern.webeye.actions import handler as handler_module
 from skyvern.webeye.actions.actions import ClickAction, UploadFileAction
 from skyvern.webeye.actions.handler import _wait_for_upload_processing
@@ -191,11 +192,31 @@ async def test_upload_fetch_failure_does_not_fall_through_to_click_success(local
 
 
 @pytest.mark.asyncio
-async def test_click_upload_fetch_failure_returns_action_failure() -> None:
-    file_url = "https://files.example.test/example.txt"
+@pytest.mark.parametrize(
+    ("file_url", "whole_value"),
+    [
+        ("https://files.example.test/placeholder_ab12_a?b=placeholder_ab12_b", None),
+        ("placeholder_ab12_a", "https://files.example.test/example.txt"),
+    ],
+)
+async def test_click_upload_fetch_failure_returns_action_failure(
+    monkeypatch: pytest.MonkeyPatch, file_url: str, whole_value: str | None
+) -> None:
+    """A click's file address is fetched as the model wrote it, unless it is one placeholder as a whole."""
+    run_context = WorkflowRunContext("title", "w_1", "wpid_1", "wr_1", MagicMock())
+    run_context.secrets = {"placeholder_ab12_a": "https://files.example.test/example.txt", "placeholder_ab12_b": "b"}
+    manager = WorkflowContextManager()
+    manager.workflow_run_contexts["wr_1"] = run_context
+    monkeypatch.setattr(handler_module.app, "WORKFLOW_CONTEXT_MANAGER", manager)
+    fetched: list[str] = []
+
+    async def fetch(url: str, **_: object) -> str:
+        fetched.append(url)
+        raise RuntimeError("fetch failed")
+
     element = MagicMock(get_id=Mock(return_value="file"), locator=MagicMock())
     dom = MagicMock(resolve_effective_click_target=AsyncMock(return_value=element))
-    task = MagicMock(organization_id="org")
+    task = MagicMock(organization_id="org", workflow_run_id="wr_1")
     page = MagicMock()
     listener = Mock()
     context = handler_module.skyvern_context.SkyvernContext(
@@ -208,12 +229,7 @@ async def test_click_upload_fetch_failure_returns_action_failure() -> None:
 
     with (
         patch.object(handler_module, "DomUtil", return_value=dom),
-        patch.object(handler_module, "get_actual_value_of_parameter_if_secret_with_task", return_value=file_url),
-        patch.object(
-            handler_module.handler_utils,
-            "download_file_api",
-            new=AsyncMock(side_effect=RuntimeError("fetch failed")),
-        ),
+        patch.object(handler_module.handler_utils, "download_file_api", new=fetch),
         patch.object(handler_module.skyvern_context, "current", return_value=context),
     ):
         results = await handler_module.chain_click(
@@ -224,6 +240,7 @@ async def test_click_upload_fetch_failure_returns_action_failure() -> None:
             element,
         )
 
+    assert fetched == [whole_value or file_url]
     assert len(results) == 1
     assert isinstance(results[0], ActionFailure)
     assert results[0].exception_message == f"Failed to download file from {file_url}: File download failed"
