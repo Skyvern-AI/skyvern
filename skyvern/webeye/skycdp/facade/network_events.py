@@ -145,6 +145,8 @@ class NetworkResponse:
         return 200 <= self._status < 300
 
     async def body(self) -> bytes:
+        if 300 <= self._status < 400:
+            raise CdpError("Response body is unavailable for redirect responses")
         return await self.request._page._network.response_body(self.request.request_id)
 
     async def text(self) -> str:
@@ -208,9 +210,16 @@ class NetworkObserver:
         request = NetworkRequest(self._page, str(request_id), params)
         # A redirect reuses the requestId and carries the previous hop's response, so the request we
         # are replacing becomes this one's `redirected_from` rather than being forgotten.
-        if params.get("redirectResponse") is not None:
-            request.redirected_from = self._requests.get(str(request_id))
+        previous = self._requests.get(str(request_id))
+        if params.get("redirectResponse") is not None and previous is not None:
+            # Chrome sends no `responseReceived` for that hop.
+            previous._response = NetworkResponse(previous, {"response": params["redirectResponse"]})
+            request.redirected_from = previous
         self._remember(str(request_id), request)
+        if request.redirected_from is not None:
+            # Nor does it send `loadingFinished` for it.
+            self._page._emit("response", request.redirected_from._response)
+            self._page._emit("requestfinished", request.redirected_from)
         self._page._emit("request", request)
 
     def _on_response_received(self, params: dict) -> None:
@@ -222,8 +231,8 @@ class NetworkObserver:
         if str(params.get("type") or "") == "Document" and params.get("frameId") == self._page._main_frame_id:
             # The main frame's document response is what `goto` returns, and it is the only thing
             # carrying the redirect chain the SSRF revalidation walks. Keeping the LAST one is
-            # deliberate: a redirect emits one of these per hop, and the final hop is the response
-            # Playwright hands back, with the earlier hops reachable through `redirected_from`.
+            # deliberate: the final hop is the response Playwright hands back, with the earlier hops
+            # reachable through `redirected_from`.
             self._last_document_response = response
         self._page._emit("response", response)
 

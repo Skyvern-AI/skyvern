@@ -1031,6 +1031,7 @@ class FakeWorkflowRunContext:
 
     values: dict = {}
     workflow_run_outputs: list = []
+    blocks_metadata: dict = {}
     include_secrets_in_templates = False
     organization_id: str | None = None
     workflow_title = "Test Workflow"

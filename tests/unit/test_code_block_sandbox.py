@@ -1445,6 +1445,7 @@ async def wrapper({default_args}):
             workflow_run_id = "wrid_test"
             browser_session_id = None
             workflow_run_outputs: list[object] = []
+            blocks_metadata: dict[str, object] = {}
             workflow = None
 
             reject_platform_smtp_template_references = WorkflowRunContext.reject_platform_smtp_template_references
@@ -1536,6 +1537,7 @@ async def wrapper({default_args}):
             workflow_run_id = "wrid_test"
             browser_session_id = "pbs_test"
             workflow_run_outputs: list[object] = []
+            blocks_metadata: dict[str, object] = {}
             workflow = None
 
             reject_platform_smtp_template_references = WorkflowRunContext.reject_platform_smtp_template_references

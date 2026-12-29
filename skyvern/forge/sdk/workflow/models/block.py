@@ -314,6 +314,11 @@ from skyvern.forge.sdk.workflow.code_block_first_navigation import (
     opens_with_navigation,
     uses_page,
 )
+from skyvern.forge.sdk.workflow.code_block_large_values import (
+    LARGE_CODE_CHARS,
+    inputs_with,
+    take_out_large_values,
+)
 from skyvern.forge.sdk.workflow.code_block_page_operations import (
     RoutePageMemberReads,
     read_page_member,
@@ -8465,6 +8470,8 @@ class CodeBlock(Block):
     _REFERENCED_FALLBACK_TOTAL_MAX_CHARS: ClassVar[int] = 40_000
 
     _template_roots: frozenset[str] = PrivateAttr(default=frozenset())
+    # Large values of the rendered `code` as JSON, by the name that stands for each; the code gets them as inputs.
+    _filled_in_values: dict[str, str] = PrivateAttr(default_factory=dict)
 
     def validate_code_template(self) -> None:
         masked_code, _ = mask_jinja_in_python_comments(self.code)
@@ -8708,8 +8715,9 @@ class CodeBlock(Block):
                 "and cannot be used as a parameter name."
             )
         parameter_defaults: dict[str, Any] = {}
-        if parameters:
-            for key, value in parameters.items():
+        inputs = inputs_with(self._filled_in_values, parameters or {})
+        if inputs:
+            for key, value in inputs.items():
                 # Python binds identifiers under their NFKC spelling, including in wrapper arguments.
                 name = unicodedata.normalize("NFKC", key)
                 if name in parameter_defaults:
@@ -8911,7 +8919,36 @@ async def wrapper({default_args}):
         self.format_potential_template_parameters(workflow_run_context)
         if reference_context is None:
             return None
-        return self.render_code_with_inert_slots(persisted_code, reference_context)
+        reference = self.render_code_with_inert_slots(persisted_code, reference_context)
+        self._take_out_large_values(persisted_code, reference_context)
+        return reference
+
+    def _take_out_large_values(self, source: str, workflow_run_context: WorkflowRunContext) -> None:
+        if "code" in self._prerendered_fields:
+            return
+
+        def render(finalize: Callable[[object], object]) -> str:
+            masked_code, masked_comments = mask_jinja_in_python_comments(source)
+            environment = jinja_sandbox_env.overlay(finalize=finalize)
+            template = environment.from_string(masked_code)
+            rendered = template.render(self._build_block_parameter_template_data(workflow_run_context))
+            # Jinja holds a template and its environment in a reference cycle, which would keep the large values.
+            environment.finalize = None
+            return restore_jinja_masked_comments(rendered, masked_comments)
+
+        rendered_chars = len(self.code)
+        self.code, values = take_out_large_values(self.code, render)
+        # A run can list one step twice. Its second rendering starts from this code, which still needs the first values.
+        self._filled_in_values = {**self._filled_in_values, **values}
+        if rendered_chars > LARGE_CODE_CHARS:
+            LOG.info(
+                "codeblock.large_rendered_code",
+                rendered_chars=rendered_chars,
+                code_chars=len(self.code),
+                values_given_as_inputs=len(values),
+                workflow_run_id=workflow_run_context.workflow_run_id,
+                block_label=self.label,
+            )
 
     def render_code_with_inert_slots(self, source: str, workflow_run_context: WorkflowRunContext) -> str | None:
         """The author's code under this run's template control flow, every value slot replaced by an inert name; None
@@ -11727,7 +11764,10 @@ async def wrapper({default_args}):
             )
             try:
                 errors = rendering_introduced_security_errors(
-                    label=self.label, authored_code=authored_code, rendered_code=self.code
+                    label=self.label,
+                    authored_code=authored_code,
+                    rendered_code=self.code,
+                    inputs=self._filled_in_values,
                 )
                 if errors:
                     raise CodeBlockRunnerSelectionError(str(errors[0]))
@@ -23159,17 +23199,24 @@ def _template_context_snapshot(workflow_run_context: WorkflowRunContext) -> Work
     """A context whose list/dict inputs are copies, so a reference render cannot mutate what the real render
     already consumed (the sandboxed environment lets a `{% set %}` call `pop()` or `update()`)."""
     snapshot = copy.copy(workflow_run_context)
-    snapshot.values = _isolated_containers(workflow_run_context.values)
-    snapshot.workflow_run_outputs = _isolated_containers(workflow_run_context.workflow_run_outputs)
+    snapshot.values, snapshot.workflow_run_outputs, snapshot.blocks_metadata = _isolated_containers(
+        [workflow_run_context.values, workflow_run_context.workflow_run_outputs, workflow_run_context.blocks_metadata]
+    )
     return snapshot
 
 
-def _isolated_containers(value: Any) -> Any:
-    if isinstance(value, dict):
-        return {key: _isolated_containers(item) for key, item in value.items()}
-    if isinstance(value, list):
-        return [_isolated_containers(item) for item in value]
-    return value
+def _isolated_containers(value: Any, copies: dict[int, Any] | None = None) -> Any:
+    """`value` with a copy of every list and dict in it. What is one object in `value` is one object in the copy."""
+    if not isinstance(value, (dict, list)):
+        return value
+    copies = {} if copies is None else copies
+    if id(value) not in copies:
+        copies[id(value)] = (
+            {key: _isolated_containers(item, copies) for key, item in value.items()}
+            if isinstance(value, dict)
+            else [_isolated_containers(item, copies) for item in value]
+        )
+    return copies[id(value)]
 
 
 def _template_emits_only_inert_slots(template_source: str) -> bool:

@@ -5957,6 +5957,7 @@ async def _execute_code_block(monkeypatch: pytest.MonkeyPatch, code: str) -> dic
         workflow_run_id = "wr_executor_witness"
         browser_session_id = None
         workflow_run_outputs: list[object] = []
+        blocks_metadata: dict[str, object] = {}
         workflow = None
 
         reject_platform_smtp_template_references = WorkflowRunContext.reject_platform_smtp_template_references
