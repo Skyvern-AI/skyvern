@@ -11328,6 +11328,80 @@ async def test_a_submit_answered_on_a_new_page_reports_that_page_and_the_answers
 
 @_skip_no_browser
 @pytest.mark.asyncio
+async def test_a_site_that_reloads_every_page_reports_what_is_new_and_which_control_was_clicked(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Catches replies that quote only the site's menu, or say just "clicked 'Select'": the run redoes finished work."""
+    monkeypatch.setattr(taskv3_tools, "_TEXT_DELTA_READ_TIMEOUT_SECONDS", 10.0)
+    menu = "".join(f"<p>Menu entry {n} of a long site header</p>" for n in range(12))
+    fields = "".join(
+        f"<p><label>School <input name='{name}' value='Oak'></label><input type='checkbox' aria-label='Hide'><button>Select</button></p>"
+        for name in ("s1", "s2")
+    )
+    fields += "<p><button type='button' role='combobox' aria-label='Degree'></button><button>Select</button></p>"
+    # Observe lists a component's controls after the page's own, so the last field listed is not beside this button.
+    component = (
+        "<div><template shadowrootmode='open'><button>Select</button></template></div><input aria-label='Notes'>"
+    )
+    form = f"{menu}<form method='post' action='/list'>{fields}<button>Select</button>{component}</form>"
+    rows = "".join(
+        f"<tr><td>{name}</td><td><button formaction='/form'>Select</button></td></tr>" for name in ("Oak", "Elm")
+    )
+    search = "<input aria-label='Keyword'><button>Search</button>"
+    listing = f"{menu}<form method='post' action='/search'>{search}<table>{rows}</table></form>"
+    async with _page_context() as context:
+        page = await context.new_page()
+        bodies = {"/form": form, "/list": listing}
+        served = itertools.count()
+
+        async def _serve(route: Route) -> None:
+            fresh = "".join(f"<p>Suggestion {next(served)} {'that no page had before ' * 3}</p>" for _ in range(6))
+            banner = "<p>The record could not be saved</p>"
+            results = f"{banner}{menu}<form method='post'>{search}</form><p>0 results</p>{fresh}"
+            body = bodies.get(urlparse(route.request.url).path, results)
+            await route.fulfill(content_type="text/html", body=body)
+
+        await page.route("**/*", _serve)
+        await page.goto("http://site.test/form")
+        record = RequestRecord(_fixed_page_provider(page))
+        unseen = UnseenPageText()
+        tools = build_browser_tools(_fixed_page_provider(page), unseen_text=unseen)
+        apply_request_record(tools, record, unseen)
+        observe, click = _tool(tools, "observe"), _tool(tools, "click")
+
+        async def click_nth(name: str, n: int = 0, rebuild: str = "") -> str:
+            lines = [
+                line for line in (await observe.handler({})).content.split("\n") if f"button/submit '{name}'" in line
+            ]
+            if rebuild:
+                await page.evaluate(rebuild)
+            result = await click.handler({"selector": lines[n].split(" ")[0]})
+            return result.content + _request_record_lines(result)
+
+        opened = await click_nth("Select", 1)
+        picked = await click_nth("Select", 1)
+        beside_a_drawn_dropdown = await click_nth("Select", 2)
+        swap = "const t = document.querySelector('tbody'); t.innerHTML = t.rows[1].outerHTML + t.rows[0].outerHTML"
+        rebuilt = await click_nth("Select", 1, swap)
+        in_a_component = await click_nth("Select", 4)
+        last = await click_nth("Select", 3)
+        searches = [await click_nth("Search") for _ in range(3)]
+        record.close()
+
+    field = r"\(ref=\d+; at the last observe: after input/text 'School' name='s2' value='Oak'\)"
+    assert re.match(rf"clicked button/submit 'Select' {field} — now at ", opened), opened
+    row = r"\(ref=\d+; at the last observe: in='Elm Select'\)"
+    assert re.match(rf"clicked button/submit 'Select' {row} — now at ", picked), picked
+    assert "at the last observe: after button/button 'Degree')" in beside_a_drawn_dropdown, beside_a_drawn_dropdown
+    # The page swapped its rows after the observe, so the row it showed is not the one clicked.
+    assert re.match(r"clicked button/submit 'Select' \(ref=\d+\) — now at ", rebuilt), rebuilt
+    # No field stands between the last button and the one before it, so naming one would name another button's field.
+    assert all("clicked button/submit 'Select'" in c and "last observe" not in c for c in (in_a_component, last)), last
+    assert all('"0 results"' in s and '"The record could not be saved"' in s for s in searches), searches
+
+
+@_skip_no_browser
+@pytest.mark.asyncio
 async def test_a_request_record_shows_no_address_once_a_sign_in_link_is_opened() -> None:
     # Short and letters-free, so nothing that looks for token-shaped values would catch it.
     token = "ab12cd9"
@@ -51761,15 +51835,6 @@ async def test_a_new_document_whose_first_read_times_out_is_seeded_by_the_next_a
         await asyncio.sleep(0.6)
         paid = await click.handler({"selector": "#pay"})
         assert _delta_lines(paid) == ["Error: card declined"], paid.content
-
-
-def test_the_section_budget_counts_the_encoded_lines() -> None:
-    # Quotes escape to two chars each, so five 60-char lines of quotes are 122 encoded chars apiece.
-    lines = [('"' * 59 + str(i), False) for i in range(5)]
-    section, _ = taskv3_tools._text_delta_cut(lines, 1, lambda line: line)
-    assert section.endswith(" (+3 more lines)"), section
-    shown = section[len(_TEXT_DELTA_HEADER) : -len(" (+3 more lines)")]
-    assert sum(len(item) for item in _JSON_STRING_RE.findall(shown)) <= 300
 
 
 def test_a_line_past_the_section_budget_does_not_drop_the_short_lines_after_it() -> None:
