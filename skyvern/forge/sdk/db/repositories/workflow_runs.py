@@ -140,6 +140,7 @@ from skyvern.forge.sdk.db.utils import (
 from skyvern.forge.sdk.log_artifacts import save_workflow_run_logs, workflow_log_attempt
 from skyvern.forge.sdk.schemas.persistent_browser_sessions import FORCED_WORKFLOW_SESSION_RUNNABLE_TYPE, is_final_status
 from skyvern.forge.sdk.schemas.tasks import Task
+from skyvern.forge.sdk.schemas.totp_codes import VerificationCodeRequest
 from skyvern.forge.sdk.services.audit_events import record_run_cancel_audit
 from skyvern.forge.sdk.services.request_principal import (
     UNATTRIBUTED_TASK_ACTOR,
@@ -3381,6 +3382,53 @@ class WorkflowRunsRepository(BaseRepository):
                     query = query.where(folder_access_filter)
             workflow_runs = (await session.scalars(query)).all()
             return [convert_to_workflow_run(workflow_run) for workflow_run in workflow_runs]
+
+    @read_retry()
+    @db_operation("get_verification_code_requests", log_errors=False)
+    async def get_verification_code_requests(
+        self, organization_id: str, started_after: datetime, user_id: str | None = None
+    ) -> list[VerificationCodeRequest]:
+        await _hidden_workflow_ids(organization_id)  # before checking out a connection
+        async with self.Session() as session:
+            query = (
+                select(
+                    WorkflowRunModel.workflow_run_id,
+                    WorkflowModel.title,
+                    WorkflowRunModel.verification_code_polling_started_at,
+                )
+                .join(WorkflowModel, WorkflowModel.workflow_id == WorkflowRunModel.workflow_id)
+                .where(
+                    WorkflowRunModel.organization_id == organization_id,
+                    WorkflowRunModel.status == WorkflowRunStatus.running.value,
+                    WorkflowRunModel.waiting_for_verification_code.is_(True),
+                    WorkflowRunModel.verification_code_polling_started_at > started_after,
+                )
+            )
+            no_member = [synthetic_user_id(organization_id), UNATTRIBUTED_TASK_ACTOR, EMBER_RUN_CREATOR]
+            if user_id is not None and user_id not in no_member:
+                # Ember's runs name the member who asked it in requested_by. A run whose starter is not known,
+                # or is a key ("<kind>:<id>"), is everybody's.
+                starter = case(
+                    (WorkflowRunModel.ember_session_id.is_not(None), WorkflowRunModel.requested_by),
+                    else_=WorkflowRunModel.created_by,
+                )
+                query = query.where(
+                    or_(
+                        starter == user_id,
+                        starter.is_(None),
+                        starter.contains(":", autoescape=True),
+                        starter.in_(no_member),
+                    )
+                )
+            folder_access_filter = await _folder_access_filter(organization_id, WorkflowRunModel.workflow_permanent_id)
+            if folder_access_filter is not None:
+                query = query.where(folder_access_filter)
+            return [
+                VerificationCodeRequest(
+                    workflow_run_id=run_id, workflow_title=title, verification_code_polling_started_at=started_at
+                )
+                for run_id, title, started_at in (await session.execute(query)).all()
+            ]
 
     @db_operation("get_latest_group_child_run_id")
     async def get_latest_group_child_run_id(

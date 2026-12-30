@@ -14819,6 +14819,7 @@ async def test_refused_fill_call_stops_the_rest_of_its_batch(fill_tool: str) -> 
 
 _PASSWORD = "placeholder_TlK9_password"
 _USERNAME = "placeholder_TlK9_username"
+_TYPED_CODE = "placeholder_Cd3f"
 # The exemption keys on tokens the run minted for a login's username slot, never on how a token reads:
 # a vault field, response path or parameter the customer named `username` also mints a `_username` token.
 
@@ -15010,7 +15011,11 @@ async def test_an_entry_that_failed_does_not_arm_the_guard() -> None:
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("text", ["Jane Doe", _PASSWORD], ids=["plain_text", "mask_off_swapped_placeholder"])
+@pytest.mark.parametrize(
+    "text",
+    ["Jane Doe", _PASSWORD, _TYPED_CODE],
+    ids=["plain_text", "mask_off_swapped_placeholder", "code_typed_by_a_person"],
+)
 async def test_ordinary_text_is_resubmitted_freely(text: str) -> None:
     # The guard's floor: it engages only on a credential placeholder. Widening what counts as one
     # would refuse re-entry on every ordinary form the fleet fills. A Mask-off run's swapped placeholder is a literal.
@@ -15026,7 +15031,12 @@ async def test_ordinary_text_is_resubmitted_freely(text: str) -> None:
         [("finish", {"status": "completed", "reason": "submitted"})],
     ]
     with capture_logs() as logs:
-        outcome, _ = await _run(script, tools, swapped_literal_tokens=frozenset({_PASSWORD}))
+        outcome, _ = await _run(
+            script,
+            tools,
+            swapped_literal_tokens=frozenset({_PASSWORD}),
+            login_budget_exempt_tokens=lambda: {_TYPED_CODE},
+        )
 
     assert [name for name, _ in calls] == ["type", "click"] * 3
     assert [e for e in logs if e["event"] == loop_module.CREDENTIAL_RESUBMIT_REFUSED_EVENT] == []

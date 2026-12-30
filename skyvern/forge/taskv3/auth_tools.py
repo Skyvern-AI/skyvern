@@ -13,9 +13,10 @@ artifacts/logs.
 from __future__ import annotations
 
 import asyncio
+import hashlib
 import time
 from dataclasses import dataclass, field
-from datetime import datetime
+from datetime import datetime, timedelta
 from enum import StrEnum
 from typing import Any, Sequence
 from urllib.parse import unquote_plus, urlsplit
@@ -37,7 +38,7 @@ from skyvern.forge import app
 from skyvern.forge.sdk.core import skyvern_context
 from skyvern.forge.sdk.core.skyvern_context import SkyvernContext
 from skyvern.forge.sdk.schemas.tasks import Task
-from skyvern.forge.sdk.schemas.totp_codes import OTPType
+from skyvern.forge.sdk.schemas.totp_codes import OTPType, RawTOTPCode, TOTPCode
 from skyvern.forge.sdk.services.credentials import wait_for_fresh_totp_window
 from skyvern.forge.taskv3.loop import (
     CONVERSION_VERIFICATION_STATUS,
@@ -57,6 +58,7 @@ from skyvern.forge.taskv3.tools import (
 )
 from skyvern.services.otp_email import EmailOTPVerificationContext
 from skyvern.services.otp_service import (
+    TYPED_IN_APP_SOURCE,
     MagicLinkSurfacing,
     OTPValue,
     RawOTPVerificationContext,
@@ -89,8 +91,10 @@ _LINK_TOOL = "open_verification_link"
 
 # One tool call polls at most this long, so a call made before the page has sent the code (or while
 # the source is still empty) returns and lets the model act instead of blocking the loop for the
-# whole budget.
+# whole budget. While a person is asked for the code, one call waits for all that is left instead.
 _PER_CALL_WAIT_SECONDS = 120.0
+# A person may type the code as the wait ends. The run then needs this long to enter it and to finish.
+_USE_CODE_SECONDS = 90.0
 # The poll loop fetches once per 10s sleep, so a slice shorter than that would never fetch; a tail
 # that small counts as spent.
 _MIN_SLICE_SECONDS = 10.0
@@ -106,6 +110,24 @@ _BODY_TEXT_TIMEOUT_MS = 5000
 _ERROR_PAGE_WAIT_SECONDS = 1.0
 
 _CODE_BUDGET_SPENT = "the verification code polling time is spent; no code arrived from the configured source."
+_NEWER_CODE_BUDGET_SPENT = (
+    "the verification code polling time is spent; no newer code arrived from the configured source."
+)
+_APP_ASKS_FOR_THE_CODE = (
+    " A person started this run, so the app can also ask them to type the code: in the first call if nothing else can "
+    "bring it, otherwise from the second call on. A call that asks them waits until the code is there or the polling "
+    "time is over."
+)
+
+_NEW_CODE_ARGUMENT = {
+    "new_code": {
+        "type": "boolean",
+        "description": (
+            "True skips the code that an earlier call returned, and older ones, and waits for a newer one. Without "
+            "it, a call can return the same code again while it is still valid."
+        ),
+    }
+}
 
 _CREDENTIAL_HAS_NO_CODE_SECRET = (
     "this credential has no usable one-time-code secret, so no code can be generated for it; "
@@ -191,12 +213,25 @@ def _time_left(remaining_seconds: float) -> str:
     return f"about {remaining_seconds / 60.0:.1f} minutes of polling time remain"
 
 
-def _code_not_yet(remaining_seconds: float, webhook_answers: str | None = None, sources: str = "") -> str:
+def _about_minutes(elapsed: timedelta) -> str:
+    minutes = round(elapsed.total_seconds() / 60)
+    if minutes < 1:
+        return "less than a minute"
+    return f"about {minutes} minute{'s' if minutes > 1 else ''}"
+
+
+def _code_not_yet(
+    remaining_seconds: float, webhook_answers: str | None = None, sources: str = "", earlier_code: str = ""
+) -> str:
     if _budget_spent(remaining_seconds):
-        spent = f"{_CODE_BUDGET_SPENT} It answered: {webhook_answers}." if webhook_answers else _CODE_BUDGET_SPENT
-        return f"{spent}{sources}"
+        spent = _NEWER_CODE_BUDGET_SPENT if earlier_code else _CODE_BUDGET_SPENT
+        answered = f" It answered: {webhook_answers}." if webhook_answers else ""
+        return f"{spent}{answered}{sources}{earlier_code}"
     answers = f" ({webhook_answers})" if webhook_answers else ""
-    return f"no verification code has arrived yet{answers}; {_time_left(remaining_seconds)}.{sources}"
+    newer = "newer " if earlier_code else ""
+    return (
+        f"no {newer}verification code has arrived yet{answers}; {_time_left(remaining_seconds)}.{sources}{earlier_code}"
+    )
 
 
 def _code_source_error(detail: str, remaining_seconds: float) -> str:
@@ -688,18 +723,44 @@ def _credential_totp_placeholder(task: Task, parameter_key: str | None) -> str |
     return placeholder if isinstance(placeholder, str) else None
 
 
+def _typed_code_facts(typed_at: datetime, *, returned_before: bool) -> str:
+    age = datetime.utcnow() - typed_at
+    left = timedelta(minutes=settings.TOTP_LIFESPAN_MINUTES) - age
+    same = "; an earlier call returned this same code" if returned_before else ""
+    return (
+        f"\nA person typed the code in the app {_about_minutes(age)} ago{same}. The placeholder can be typed more than "
+        f"once. Calls return this code for {_about_minutes(left)} more, unless a newer one arrives. A call with "
+        "new_code=true skips it and waits for a newer one."
+    )
+
+
+@dataclass(frozen=True)
+class _ReturnedCode:
+    """The code that the code tool returned last, and what makes a later poll skip it."""
+
+    returned_at: datetime
+    row_id: str | None
+    newer_than: datetime
+    # Only for a code without a stored row: a person may type the same digits again, and that is a newer code.
+    code_hash: str | None
+
+
 def build_auth_tools(
     task: Task,
     page_provider: PageProvider | None = None,
     state: VerificationState | None = None,
     allowed_credential_parameter_keys: Sequence[str] | None = None,
     bind_credential_codes: bool = False,
+    deadline_at: float | None = None,
+    asks_person: bool = False,
 ) -> tuple[list[ToolSpec], str]:
     """Return (tools, system-prompt guidance) for verification handling. The code tool is always offered and
     answers with a status when no code source can produce a code; the link tool needs a link source and a
     page to navigate. `state`, if given, is mutated as the tools poll and deliver values; pass its
     `block_finish` to `make_finish_tool`. A caller with no use for that gate can omit `state` entirely.
-    `bind_credential_codes` hands a code made from a credential's seed out as that credential's placeholder."""
+    `bind_credential_codes` hands a code made from a credential's seed out as that credential's placeholder.
+    `deadline_at` is the loop's end (time.monotonic clock); a wait for a typed code ends before it.
+    With `asks_person` the app can ask a person for the code; only then do the tools say so and take `new_code`."""
     if state is None:
         state = VerificationState(task=task)
     state.allowed_credential_parameter_keys = allowed_credential_parameter_keys
@@ -721,6 +782,9 @@ def build_auth_tools(
     # Links opened or passed over, so a code poll never hands one of them, or an older link, back.
     spent_links: set[str] = set()
     first_poll_started_at: datetime | None = None
+    # The stored row that the last delivering poll took its value from, if it was a stored one.
+    delivered_row: TOTPCode | RawTOTPCode | None = None
+    last_code: _ReturnedCode | None = None
     # Consecutive answers that delivered nothing: an exception, a bare None, or a slice whose webhook
     # polls were failing at its timeout. One says little about the source; a second in a row is a
     # verdict on it. Shared by both tools, like the budget, because they drain one source.
@@ -743,11 +807,27 @@ def build_auth_tools(
             raw_context,
             webhook_checked=webhook_context.responses > 0,
         )
-        return f" {sources}"
+        if not asks_person:
+            return f" {sources}"
+        # The other kind counts only while this task has not used one: the store still holds a used one.
+        observed = email_context.observed_otp_types | raw_context.observed_otp_types
+        arrived = ""
+        if expected_otp_type == OTPType.TOTP and OTPType.MAGIC_LINK in observed and not spent_links:
+            arrived = " A sign-in link has arrived."
+        elif expected_otp_type == OTPType.MAGIC_LINK and OTPType.TOTP in observed and last_code is None:
+            arrived = " A verification code has arrived."
+        return f" {sources}{arrived}"
+
+    def _earlier_code(skipped: _ReturnedCode | None) -> str:
+        if last_code is None:
+            return ""
+        only_newer = "; this call looked only for newer ones" if skipped is not None else ""
+        returned = _about_minutes(datetime.utcnow() - last_code.returned_at)
+        return f" An earlier call returned a code {returned} ago{only_newer}."
 
     def _code_answer(text: str, *, arm: VerificationFailure | None = None) -> ToolResult:
         """A code-tool status that carries no code. Stays a ToolResult.error: the loop sends the model
-        `content` only, and the error status routes a call that blocked for up to 120s through the
+        `content` only, and the error status routes a call that blocked for minutes through the
         batch-poisoning check, so a stale queued click cannot dispatch against a page that moved."""
         if arm is not None:
             state.arm(arm, _CODE_TOOL)
@@ -757,7 +837,8 @@ def build_auth_tools(
     def _budget_exhausted(expected_otp_type: OTPType) -> ToolResult:
         if expected_otp_type == OTPType.TOTP:
             return _code_answer(
-                f"{_CODE_BUDGET_SPENT}{_sources_checked(expected_otp_type)}", arm=VerificationFailure.BUDGET_EXHAUSTED
+                _code_not_yet(0.0, sources=_sources_checked(expected_otp_type), earlier_code=_earlier_code(None)),
+                arm=VerificationFailure.BUDGET_EXHAUSTED,
             )
         state.arm(VerificationFailure.BUDGET_EXHAUSTED, _LINK_TOOL)
         return ToolResult.error(_LINK_BUDGET_EXHAUSTED)
@@ -770,7 +851,12 @@ def build_auth_tools(
         return ToolResult.error(message, data=data)
 
     def _not_yet(
-        expected_otp_type: OTPType, detail: str, elapsed_seconds: float, *, webhook_answers: str | None
+        expected_otp_type: OTPType,
+        detail: str,
+        elapsed_seconds: float,
+        *,
+        webhook_answers: str | None,
+        skipped: _ReturnedCode | None,
     ) -> ToolResult:
         """A slice that timed out with nothing to hand over. `elapsed_seconds` is this slice's wait, which
         the caller's `finally` has not yet added to the running spend."""
@@ -790,7 +876,7 @@ def build_auth_tools(
         spent_out = _budget_spent(remaining)
         if expected_otp_type == OTPType.TOTP:
             return _code_answer(
-                _code_not_yet(remaining, webhook_answers, _sources_checked(expected_otp_type)),
+                _code_not_yet(remaining, webhook_answers, _sources_checked(expected_otp_type), _earlier_code(skipped)),
                 arm=VerificationFailure.BUDGET_EXHAUSTED if spent_out else None,
             )
         state.awaiting_link_since = state.link_wait_since = time.monotonic()
@@ -804,6 +890,7 @@ def build_auth_tools(
         return ToolResult.error(
             f"no sign-in link available yet ({detail}); about {remaining / 60.0:.1f} minutes of polling "
             f"budget remain. If the page has not sent one, trigger it first, then call {tool} again."
+            f"{_sources_checked(expected_otp_type) if asks_person else ''}"
         )
 
     def _code_empty(text: str, *, reason: VerificationFailure) -> ToolResult:
@@ -826,6 +913,7 @@ def build_auth_tools(
         *,
         other_inbox_connected: bool = False,
         waited_for_person: bool = False,
+        skipped: _ReturnedCode | None = None,
     ) -> ToolResult:
         """The run's reason tells a person to reconnect; the model hears what can still bring the value in this run."""
         spent = _budget_spent(time_left)
@@ -846,15 +934,20 @@ def build_auth_tools(
             )
         value = "code" if is_code else "sign-in link"
         if waited_for_person:
-            return ToolResult.error(f"No person has entered the {value} yet; {_time_left(time_left)}.")
+            earlier_code = _earlier_code(skipped) if is_code else ""
+            return ToolResult.error(
+                f"No person has entered {'a newer' if earlier_code else 'the'} {value} yet; {_time_left(time_left)}."
+                f"{earlier_code}"
+            )
         return ToolResult.error(
             f"{lost} until a person reconnects it in Integrations. Call this again to wait for a person to enter the "
             f"{value}; {_time_left(time_left)}."
         )
 
-    async def _poll(expected_otp_type: OTPType) -> ToolResult | OTPValue:
-        """One budget-accounted polling slice. A ToolResult is the model-facing answer to return as-is."""
-        nonlocal first_poll_started_at, empty_answer_streak, last_poll_contexts, lost_mailbox
+    async def _poll(expected_otp_type: OTPType, skipped: _ReturnedCode | None = None) -> ToolResult | OTPValue:
+        """One budget-accounted polling slice, for a newer code than `skipped` if given. A ToolResult is the
+        model-facing answer to return as-is."""
+        nonlocal first_poll_started_at, delivered_row, empty_answer_streak, last_poll_contexts, lost_mailbox
         remaining = state.remaining_budget_seconds
         if remaining < _MIN_SLICE_SECONDS:
             if lost_mailbox is not None:
@@ -875,6 +968,8 @@ def build_auth_tools(
         webhook_context = WebhookOTPVerificationContext()
         last_poll_contexts = (email_context, raw_context, webhook_context)
         started = time.monotonic()
+        slice_seconds = min(remaining, _PER_CALL_WAIT_SECONDS)
+        person_seconds = remaining if deadline_at is None else min(remaining, deadline_at - started - _USE_CODE_SECONDS)
         charged: float | None = None
 
         def _charged() -> float:
@@ -882,15 +977,21 @@ def build_auth_tools(
             # Read once, so the time left the model is told matches the spend `finally` records.
             nonlocal charged
             if charged is None:
-                charged = max(time.monotonic() - started, _MIN_SLICE_SECONDS)
+                # A person's countdown ends early if the run does, so once it ran out there is no time for another wait.
+                waited = remaining if raw_context.person_wait_over else time.monotonic() - started
+                charged = max(waited, _MIN_SLICE_SECONDS)
             return charged
 
         try:
             otp_value = await resolve_otp_value(
                 task,
                 expected_otp_type=expected_otp_type,
-                max_wait_seconds=min(remaining, _PER_CALL_WAIT_SECONDS),
+                max_wait_seconds=slice_seconds,
+                person_max_wait_seconds=person_seconds,
+                ask_person=asks_person,
                 poll_started_at=first_poll_started_at,
+                created_after=skipped.newer_than if skipped else None,
+                rejected_code_hash=skipped.code_hash if skipped else None,
                 allowed_credential_parameter_keys=allowed_credential_parameter_keys,
                 min_remaining_seconds=state.totp_min_remaining_seconds,
                 surface_magic_link=surface_magic_link,
@@ -905,10 +1006,12 @@ def build_auth_tools(
                         _code_not_yet(
                             state.remaining_budget_seconds - _charged(),
                             sources=_sources_checked(expected_otp_type),
+                            earlier_code=_earlier_code(skipped),
                         ),
                         reason=VerificationFailure.NO_CODE_TWICE,
                     )
                 return _empty_answer(_NO_LINK_ONCE, _NO_LINK_AVAILABLE, reason=VerificationFailure.NO_LINK_TWICE)
+            delivered_row = raw_context.delivered_row
             empty_answer_streak = 0
             # Cleared here, not at delivery: several paths reach a value that is never handed to the
             # model -- a link when a code was asked for, a code when a link was, a link the browser
@@ -926,6 +1029,7 @@ def build_auth_tools(
                 remaining - _charged(),
                 other_inbox_connected=exc.other_inbox_connected,
                 waited_for_person=email_context.lost_mailbox_reported,
+                skipped=skipped,
             )
         except (NoTOTPVerificationCodeFound, FailedToGetTOTPVerificationCode) as exc:
             lost_mailbox = None
@@ -952,7 +1056,9 @@ def build_auth_tools(
             empty_answer_streak = 0
             if exc.webhook_diagnostics:
                 detail = f"{detail}: {exc.webhook_diagnostics}"
-            return _not_yet(expected_otp_type, detail, elapsed, webhook_answers=exc.webhook_diagnostics)
+            return _not_yet(
+                expected_otp_type, detail, elapsed, webhook_answers=exc.webhook_diagnostics, skipped=skipped
+            )
         except Exception as exc:
             LOG.warning(
                 "task_v3 verification tool lookup failed",
@@ -1002,7 +1108,7 @@ def build_auth_tools(
                 cached_otp_value = None
                 return _deliver_code(cached)
 
-        polled = await _poll(OTPType.TOTP)
+        polled = await _poll(OTPType.TOTP, skipped=last_code if args.get("new_code") else None)
         if isinstance(polled, ToolResult):
             return polled
         otp_value = polled
@@ -1036,6 +1142,7 @@ def build_auth_tools(
         return _deliver_code(otp_value)
 
     def _deliver_code(otp_value: OTPValue) -> ToolResult:
+        nonlocal last_code
         if bind_credential_codes and otp_value.from_credential_seed:
             # The digits never reach the model. It types the credential's placeholder, and the field write
             # judges that page against the credential's saved sites before it generates the code there.
@@ -1054,7 +1161,28 @@ def build_auth_tools(
             # Redact the code from this task's artifacts/logs (task-scoped, so bare tasks are covered).
             context.register_secret_value(code)
         state.record_delivery("get_verification_code")
-        return ToolResult.ok(f"verification_code: {code}")
+        row = delivered_row
+        returned_before = row is not None and last_code is not None and last_code.row_id == row.totp_code_id
+        # A credential's own code is always the current one, so there is nothing to skip.
+        if asks_person and not otp_value.from_credential_seed:
+            now = datetime.utcnow()
+            last_code = (
+                _ReturnedCode(now, row.totp_code_id, row.created_at + timedelta(microseconds=1), None)
+                if row is not None
+                else _ReturnedCode(now, None, now, hashlib.sha256(code.encode()).hexdigest())
+            )
+        placeholder = app.WORKFLOW_CONTEXT_MANAGER.code_for_model(task.workflow_run_id, code)
+        if placeholder == code:
+            return ToolResult.ok(f"verification_code: {code}")
+        length = len(skyvern_context.strip_multi_field_totp_code_separators(code))
+        answer = (
+            f"verification_code: {placeholder}\n"
+            f"Type this placeholder exactly as given: the input gets all {length} characters of the code, or only the "
+            "ones that `characters` names."
+        )
+        if row is not None and row.source == TYPED_IN_APP_SOURCE:
+            answer += _typed_code_facts(row.created_at, returned_before=returned_before)
+        return ToolResult.ok(answer)
 
     async def _open_verification_link(args: dict[str, Any]) -> ToolResult:
         nonlocal cached_otp_value, first_poll_started_at
@@ -1225,9 +1353,9 @@ def build_auth_tools(
                 "to a couple of minutes for the code and the total wait per task is limited. It returns the "
                 "code, or says that no code has arrived yet (with the polling time left), that no code source "
                 "is configured, that the polling time is spent, or that the code source returned an error. "
-                "Never invent or guess a code."
+                "Never invent or guess a code." + (_APP_ASKS_FOR_THE_CODE if asks_person else "")
             ),
-            parameters={"type": "object", "properties": {}},
+            parameters={"type": "object", "properties": _NEW_CODE_ARGUMENT if asks_person else {}},
             handler=_get_verification_code,
             billable=False,
         )

@@ -1033,6 +1033,10 @@ class WorkflowRunContext:
         self.bitwarden_login_sites: dict[str, list[LoginSite]] = {}
         self.materialized_file_paths: dict[str, tuple[str, str]] = {}
         self.runtime_otp_values: set[str] = set()
+        # One-time codes that a person typed in the app, each with the placeholder that a model got for it, if any.
+        self.typed_code_placeholders: dict[str, str | None] = {}
+        # Code identifiers whose last wait in this run ended without a code, or whose last code a person typed.
+        self.ask_person_at_once_for: set[str] = set()
         # The live `secrets` and `runtime_otp_values` of every run started from this one; they outlive its context.
         self.started_run_secrets: list[tuple[dict[str, Any], set[str]]] = []
         self._failure_evidence_capture: _FailureEvidenceCapture | None = None
@@ -1969,6 +1973,29 @@ class WorkflowRunContext:
         if value in self.secrets.values():
             return
         self.secrets[self.generate_random_secret_id()] = value
+
+    def register_typed_code(self, code: str) -> None:
+        self.register_runtime_otp_value(code)
+        self.typed_code_placeholders.setdefault(code, None)
+
+    def typed_code_placeholder(self, code: str) -> str | None:
+        """What a model gets for a one-time code that a person typed in the app; None for any other value."""
+        if code not in self.typed_code_placeholders:
+            return None
+        placeholder = self.typed_code_placeholders[code]
+        if placeholder is None:
+            placeholder = self.typed_code_placeholders[code] = self.register_secret_value(code)
+            self.card_secret_ids.add(placeholder)
+        return placeholder
+
+    def secret_input_placeholder(self, identifier: str) -> str | None:
+        """The placeholder of the secret input that holds this email address, phone number, or other identifier."""
+        secret_inputs = secret_input_placeholders(self)
+        wanted = normalize_identifier(identifier)
+        for placeholder, secret in self.secrets.items():
+            if placeholder in secret_inputs and normalize_identifier(str(secret)) == wanted:
+                return placeholder
+        return None
 
     async def _get_credential_vault_and_item_ids(self, credential_id: str) -> tuple[str, str]:
         """
@@ -3850,8 +3877,30 @@ class WorkflowContextManager:
             # script generation emit a code fetch in place of the typed value.
             codes |= current_context.runtime_secret_values - current_context.model_hidden_values
         if workflow_run_id is not None and workflow_run_id in self.workflow_run_contexts:
-            codes |= self.workflow_run_contexts[workflow_run_id].runtime_otp_values
+            context = self.workflow_run_contexts[workflow_run_id]
+            codes |= context.runtime_otp_values
+            codes |= {placeholder for placeholder in context.typed_code_placeholders.values() if placeholder}
         return codes
+
+    def code_for_model(self, workflow_run_id: str | None, code: str) -> str:
+        """A placeholder that the run resolves if a person typed the code in the app, else the code itself."""
+        context = self.workflow_run_contexts.get(workflow_run_id) if workflow_run_id else None
+        return (context.typed_code_placeholder(code) if context is not None else None) or code
+
+    def is_typed_code(self, workflow_run_id: str | None, text: str) -> bool:
+        """Whether text is a one-time code that a person typed in the app for this run."""
+        context = self.workflow_run_contexts.get(workflow_run_id) if workflow_run_id else None
+        return context is not None and text in context.typed_code_placeholders
+
+    def typed_codes_hidden_from_model(self, workflow_run_id: str | None) -> set[str]:
+        """The typed codes that a model got a placeholder for, whatever Mask Secrets says. The floor for numbers
+        holds: a code of four or five digits can also be a year or a house number on the page."""
+        context = self.workflow_run_contexts.get(workflow_run_id) if workflow_run_id else None
+        if context is None:
+            return set()
+        return collect_redactable_secret_values(
+            {}, [code for code, placeholder in context.typed_code_placeholders.items() if placeholder]
+        )
 
     def runtime_secret_values_for_artifacts(self, workflow_run_id: str | None = None) -> set[str]:
         """Engine-minted runtime secrets, such as a v3-resolved verification code, redact under the global switch
@@ -3889,12 +3938,14 @@ class WorkflowContextManager:
         return frozenset(self.workflow_run_contexts[workflow_run_id].login_identifier_secret_ids)
 
     def is_card_secret_text(self, workflow_run_id: str | None, text: str | None) -> bool:
-        """Whether text names a card number or CVV held by this run, alone or among other placeholders."""
+        """Whether text names a card number or CVV held by this run, alone or among other placeholders, or is a
+        one-time code that a person typed in the app: these are covered on the page whatever Mask Secrets says."""
         if workflow_run_id is None or not isinstance(text, str) or not text:
             return False
         context = self.workflow_run_contexts.get(workflow_run_id)
-        return context is not None and any(
-            token in context.card_secret_ids for token in context.find_embedded_placeholder_tokens(text)
+        return context is not None and (
+            text in context.typed_code_placeholders
+            or any(token in context.card_secret_ids for token in context.find_embedded_placeholder_tokens(text))
         )
 
     def is_secret_text(self, workflow_run_id: str | None, text: str | None) -> bool:

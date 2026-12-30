@@ -91,6 +91,9 @@ def create_forge_stub_app() -> ForgeApp:
     # Sync card-provenance predicate — an auto-mocked AsyncMock is truthy and would read every typed
     # secret as card data.
     fake_app_module.WORKFLOW_CONTEXT_MANAGER.is_card_secret_text = MagicMock(return_value=False)
+    fake_app_module.WORKFLOW_CONTEXT_MANAGER.code_for_model = lambda _workflow_run_id, code: code
+    fake_app_module.WORKFLOW_CONTEXT_MANAGER.is_typed_code = MagicMock(return_value=False)
+    fake_app_module.WORKFLOW_CONTEXT_MANAGER.typed_codes_hidden_from_model = MagicMock(return_value=set())
     fake_app_module.WORKFLOW_SERVICE = _LazyNamespace()
     fake_app_module.BROWSER_MANAGER = _LazyNamespace()
     # get_for_task is a sync lookup returning None when no browser state is registered; _LazyNamespace

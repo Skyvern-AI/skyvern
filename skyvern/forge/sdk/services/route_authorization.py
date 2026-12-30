@@ -164,6 +164,7 @@ ROUTE_ACTIONS: Mapping[str, str] = {
     "skyvern.forge.sdk.routes.credentials.get_onepassword_token_status": "vault_provider.status",
     "skyvern.forge.sdk.routes.credentials.get_test_credential_status": "credential.list",
     "skyvern.forge.sdk.routes.credentials.get_totp_codes": "credential.list",
+    "skyvern.forge.sdk.routes.credentials.get_verification_code_requests": "workflow_run.read",
     "skyvern.forge.sdk.routes.credentials.import_onepassword_credentials": "credential.create",
     "skyvern.forge.sdk.routes.credentials.list_bitwarden_items": "vault_provider.list",
     "skyvern.forge.sdk.routes.credentials.list_onepassword_items": "vault_provider.list",

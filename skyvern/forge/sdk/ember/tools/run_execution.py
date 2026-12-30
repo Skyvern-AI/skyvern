@@ -372,7 +372,8 @@ from skyvern.schemas.proxy_location import ProxyLocationInput, runtime_proxy_loc
 from skyvern.schemas.proxy_pinning import isp_geo_target_as_location
 from skyvern.schemas.self_heal import HealEpisodeDetail, HealStatus
 from skyvern.schemas.workflows import BlockStatus, BlockType
-from skyvern.services.otp_service import read_code_wait_inbox_facts
+from skyvern.services.otp_service import end_code_wait_after, read_code_wait_inbox_facts
+from skyvern.utils.contained_effects import contained_effect
 from skyvern.utils.files import initialize_skyvern_state_file
 from skyvern.utils.raw_secret_redaction import redact_raw_secrets_for_prompt, redact_totp_runtime_values
 from skyvern.webeye.actions.action_types import ActionType
@@ -387,6 +388,7 @@ from ._shared import (
     _current_executable_workflow_block_labels,
     _current_finally_block_label,
     _current_workflow_block_labels,
+    _ember_seconds_remaining,
     _executable_workflow_block_labels,
     _failed_run_block_labels,
     _fallback_page_info,
@@ -6632,6 +6634,18 @@ async def _run_blocks_with_minted_browser_claim(
                     exit_reason = "paused"
                     run_paused = True
                     break
+
+                if (
+                    run is not None
+                    and run.waiting_for_verification_code
+                    and workflow_run.workflow_run_id not in ctx.budget_expiry_state.leavable_run_ids
+                    and (turn_seconds_left := _ember_seconds_remaining(ctx)) is not None
+                ):
+                    # The turn cancels this run when its time is up, so the wait for a typed code ends before that.
+                    with contained_effect(
+                        "end the code wait with the turn", workflow_run_id=workflow_run.workflow_run_id
+                    ):
+                        await end_code_wait_after(run, turn_seconds_left)
 
                 if progress_enabled and run is not None:
                     inbox_facts = await read_code_wait_inbox_facts(ctx.organization_id, workflow_run.workflow_run_id)

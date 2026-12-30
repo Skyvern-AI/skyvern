@@ -160,6 +160,7 @@ from skyvern.webeye.internal_address_rules import RefusedNavigation
 from skyvern.webeye.native_downloads import record_named_download
 from skyvern.webeye.real_browser_state import RealBrowserState
 from skyvern.webeye.utils.captcha_solver import ChallengeOutcome, ChallengeStatus
+from skyvern.webeye.utils.page import mask_otp_values_in_html
 from tests.unit._frame_document_fakes import (
     FrameDocumentRequest,
     PageEvents,
@@ -3343,6 +3344,7 @@ def _credential_totp_run(
     window_wait: Callable[[_FakePage], None] | None = None,
     page: Any = None,
     bind_credential_codes: bool | None = None,
+    asks_person: bool = False,
 ) -> Any:
     """A workflow run whose login credential carries a TOTP field, wired through the real resolvers:
     the typed-text resolver v3 injects and the VerificationState that owns the one-time code.
@@ -3409,6 +3411,7 @@ def _credential_totp_run(
         resolve_typed_text=lambda text: get_actual_value_of_parameter_if_secret_with_task(task, text),
         credential_release_guard=guard,
         resolve_totp_placeholder=state.resolve_totp_placeholder,
+        asks_person=asks_person,
     )
     if bind_credential_codes is not None:
         tools += build_auth_tools(task, None, state=state, bind_credential_codes=bind_credential_codes)[0]
@@ -20082,42 +20085,89 @@ async def test_an_ordinary_value_typed_into_one_character_boxes_is_not_a_secret_
     assert trail.secret_entered_in_loop is False
 
 
+def _code_parts_html(count: int, maxlength: int) -> str:
+    # Named in words, and the page never moves a digit from one input to the next.
+    names = ["one", "two", "three", "four", "five", "six"][:count]
+    inputs = "".join(f'<input class="box" maxlength="{maxlength}" aria-label="Code character {n}">' for n in names)
+    return f'<div id="code">{inputs}</div>'
+
+
+# Each box allows two characters, but the page keeps one and moves on to the next box.
+_CODE_BOXES_MOVE_ON_HTML = (
+    '<div id="code">'
+    + _plain_boxes(6).replace('maxlength="1"', 'maxlength="2"')
+    + "</div>"
+    + _SPREAD_ACROSS_BOXES_JS.replace("{keep}", "6")
+)
+
+
 @_skip_no_browser
 @pytest.mark.asyncio
 @pytest.mark.parametrize(
-    "html",
+    ("html", "typed", "parts"),
     [
-        pytest.param(_code_boxes_html("number"), id="typed-one-per-box"),
-        pytest.param(_CODE_BOXES_SPREAD_HTML, id="spread-by-the-page"),
+        pytest.param(_code_boxes_html("number"), None, [None], id="stored-code-one-per-box"),
+        pytest.param(_CODE_BOXES_SPREAD_HTML, None, [None], id="stored-code-spread-by-the-page"),
+        pytest.param(_code_boxes_html("number"), "482913", [None], id="typed-code-one-per-box"),
+        pytest.param(_code_parts_html(6, 1), "482913", ["1", "2", "3", "4", "5", "6"], id="typed-code-in-named-boxes"),
+        pytest.param(_code_parts_html(2, 3), "482913", ["1-3", "4-6"], id="typed-code-in-two-inputs"),
+        pytest.param(_CODE_BOXES_MOVE_ON_HTML, "482913", [None], id="typed-code-moved-on-by-the-page"),
     ],
 )
-async def test_a_stored_totp_typed_into_one_character_boxes_goes_one_digit_per_box_as_one_secret(
-    monkeypatch: pytest.MonkeyPatch, html: str
+async def test_a_code_the_model_may_not_see_fills_a_split_field_as_one_secret(
+    monkeypatch: pytest.MonkeyPatch, html: str, typed: str | None, parts: list[str | None]
 ) -> None:
+    """Catches a code that cannot get into a split field, and its digits in what the model reads afterwards."""
     async with _content_page(html) as page:
-        with _credential_totp_run(monkeypatch, seed=_TOTP_SEED, page=page) as run:
+        with _credential_totp_run(monkeypatch, seed=_TOTP_SEED, page=page, asks_person=bool(typed)) as run:
+            type_tool = _tool(run.tools, "type").handler
+            names = await page.eval_on_selector_all(".box", "els => els.map((e) => e.getAttribute('aria-label'))")
+            boxes = [f'[aria-label="{name}"]' for name in names]
+            text = _TOTP_PLACEHOLDER
+            if typed:
+                run_context = app.WORKFLOW_CONTEXT_MANAGER.workflow_run_contexts["wr_totp"]
+                run_context.register_typed_code(typed)
+                text = run_context.typed_code_placeholder(typed)
+            results = []
+            if typed:
+                # A part that the named input cannot hold goes nowhere, also with exactly as many boxes from there on.
+                limit = await page.eval_on_selector(".box", "el => el.maxLength")
+                refused = await type_tool({"selector": boxes[0], "text": text, "characters": f"1-{len(typed)}"})
+                assert refused.status == "error" and f"takes at most {limit}," in refused.content, refused.content
+                assert await page.eval_on_selector_all(".box", _BOXES_JS) == ""
+            if typed and len(parts) > 1:
+                # Without `characters`, the input that the model named takes what it can hold.
+                results.append(await type_tool({"selector": boxes[0], "text": text}))
+                assert results[0].entry_unconfirmed, results[0].content
+                assert await page.eval_on_selector(".box", "el => el.value") == typed[: len(typed) // len(parts)]
             before = time.time()
-            r = await _tool(run.tools, "type").handler(
-                {"selector": '[aria-label="Code character 1"]', "text": _TOTP_PLACEHOLDER}
-            )
+            for box, part in zip(boxes, parts):
+                results.append(await type_tool({"selector": box, "text": text, "characters": part}))
+                assert not results[-1].entry_unconfirmed, results[-1].content
             after = time.time()
             held = await page.eval_on_selector_all(".box", _BOXES_JS)
             # A controlled widget re-rendering the boxes drops their per-box tags; the code must stay masked.
             await page.evaluate(
-                "document.getElementById('code').innerHTML = [...document.querySelectorAll('.box')].map((b, i) => "
-                '`<input class="box" type="number" maxlength="1" aria-label="Code character ${i + 1}" '
-                "value=\"${b.value}\">`).join('')"
+                "document.getElementById('code').innerHTML = [...document.querySelectorAll('.box')].map((b) => "
+                '`<input class="box" type="number" maxlength="${b.getAttribute("maxlength") || b.value.length}" '
+                "aria-label=\"${b.getAttribute('aria-label')}\" value=\"${b.value}\">`).join('')"
             )
             observed = (await _tool(run.tools, "observe").handler({})).content
-    assert r.status == "ok", r.content
-    assert "Code character 6" in observed, observed
+            saved = mask_otp_values_in_html(await page.content())
+            covered = await page.eval_on_selector_all(
+                ".box", "els => els.every((e) => getComputedStyle(e).webkitTextSecurity === 'disc')"
+            )
+    assert [r.status for r in results] == ["ok"] * len(results), results
+    assert covered or not typed
+    assert names[-1] in observed, observed
     for line in observed.splitlines():
         if "Code character" in line:
             assert "value=" not in line or "value='(hidden)'" in line, line
+    assert re.findall(r'value="(\d+)"', saved) == []
     totp = pyotp.TOTP(_TOTP_SEED)
-    assert held in {totp.at(before), totp.at(after)}
-    assert run.context.runtime_secret_values == {held}
-    assert held not in r.content and _TOTP_PLACEHOLDER not in r.content
+    assert held in ({typed} if typed else {totp.at(before), totp.at(after)})
+    assert typed or run.context.runtime_secret_values == {held}
+    assert not any(held in r.content or text in r.content for r in results)
 
 
 @_skip_no_browser

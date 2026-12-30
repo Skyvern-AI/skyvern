@@ -477,6 +477,9 @@ class WorkflowRun(BaseModel):
     totp_verification_url: str | None = None
     totp_identifier: str | None = None
     otp_request_id: str | None = Field(default=None, exclude=True)
+    waiting_for_verification_code: bool = Field(default=False, exclude=True)
+    verification_code_identifier: str | None = Field(default=None, exclude=True)
+    verification_code_polling_started_at: datetime | None = Field(default=None, exclude=True)
     failure_reason: str | None = None
     failure_category: list[dict[str, Any]] | None = None
     retried_from_workflow_run_id: str | None = None
@@ -732,6 +735,10 @@ class WorkflowRunResponseBase(BaseModel):
     webhook_failure_reason: str | None = None
     totp_verification_url: str | None = None
     totp_identifier: str | None = None
+    # Only for the app's run page, and only while the run waits, so webhooks and other answers stay as they are.
+    waiting_for_verification_code: bool = Field(default=False, exclude_if=lambda waiting: not waiting)
+    verification_code_identifier: str | None = Field(default=None, exclude_if=lambda value: value is None)
+    verification_code_polling_started_at: datetime | None = Field(default=None, exclude_if=lambda value: value is None)
     extra_http_headers: dict[str, str] | None = None
     cdp_connect_headers: dict[str, str] | None = None
     queued_at: datetime | None = None

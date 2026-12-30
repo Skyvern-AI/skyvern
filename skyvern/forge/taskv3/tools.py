@@ -7465,6 +7465,15 @@ _CODE_BOX_ENABLE_WAIT_MS = 1500
 # Fewer adjacent one-character boxes (initials, a two-box suffix) are separate fields, not one segmented field.
 _CODE_BOX_MIN = 4
 _CODE_BOX_SEPARATOR_RE = re.compile(r"[\s-]")
+# For a run whose model gets a placeholder for a code: it cannot type a part of a text that it does not see.
+_CHARACTERS_ARGUMENT = {
+    "characters": {
+        "type": "string",
+        "description": "For a code that the page splits over several inputs: which of its characters go into this "
+        "input, for example 1-3 or 4, counted without spaces and dashes. Leave it out to type the whole text",
+    },
+}
+_CHARACTERS_RE = re.compile(r"\s*(\d+)\s*(?:-\s*(\d+)\s*)?")
 
 
 def _typing_timeout_ms(text: str) -> int:
@@ -10244,7 +10253,7 @@ _DATE_SEGMENT_READBACK_JS = (
 # may carry the group's label). `before` counts the boxes right before the target. With `arg.tag`, a run of
 # exactly `arg.n` is tagged data-tv3-codebox=i and its boxes marked for OTP masking; with `arg.secret` the document
 # also records the group size as mark_totp_box does, so masking survives a widget remounting the boxes untagged.
-# With `arg.read` the run is instead every isOtpDigitBox box, whatever its maxlength, on both sides of the target,
+# With `arg.read` the run is instead every otpBoxSize box, whatever its maxlength, on both sides of the target,
 # whose own shape is not checked; a run of exactly `arg.n` is marked for masking before its values are returned, so
 # the digits of a partial or wrong code stay hidden. There the group size is recorded only for a code a secret
 # source produced (`arg.secret`), and only when every box is a digit box.
@@ -10257,8 +10266,7 @@ _CODE_BOX_GROUP_JS = (
     + OTP_INPUT_PRIVACY_JS
     + r"""
   const isCodeBox = (el) =>
-    isOtpDigitBox(el)
-    && (arg.read || String(el.getAttribute('maxlength') || '').trim() === '1')
+    (arg.read ? otpBoxSize(el) > 0 : isOtpDigitBox(el) && String(el.getAttribute('maxlength') || '').trim() === '1')
     && String(el.getAttribute('role') || '').trim().toLowerCase() !== 'spinbutton';
   if (!arg.read) _q.all('[data-tv3-codebox]').forEach((e) => e.removeAttribute('data-tv3-codebox'));
   const target = _q.find(arg.sel) || (arg.el && arg.el.isConnected ? arg.el : null);
@@ -10380,6 +10388,32 @@ _CODE_BOX_GROUP_JS = (
   return { values: group.map((el) => String(el.value ?? '')) };
 }"""
 )
+
+# An input that takes a part of a code of `length` characters. The document keeps the length and the input's
+# maxlength, so page reads also hide the inputs that a widget builds anew.
+_MARK_CODE_PART_JS = r"""(el, length) => {
+  const root = el.ownerDocument.documentElement;
+  const previous = Number(root.getAttribute('data-skyvern-otp-filled'));
+  const minimum = Number.isInteger(previous) && previous >= 2 ? Math.min(previous, length) : length;
+  const sizes = new Set((root.getAttribute('data-skyvern-otp-parts') || '').split(' ').filter(Boolean));
+  const size = Number(el.getAttribute('maxlength'));
+  if (size > 1 && size < length) sizes.add(String(size));
+  el.setAttribute('data-skyvern-otp-box', '1');
+  root.setAttribute('data-skyvern-otp-filled', String(minimum));
+  root.setAttribute('data-skyvern-otp-parts', [...sizes].join(' '));
+}"""
+
+# The cover in pictures sits on the input itself, so an input that the page builds anew has none. A rule for inputs of
+# the same kind stays.
+_COVER_INPUTS_OF_THIS_KIND_JS = """(el) => {
+  if (!(el.maxLength > 0)) return;
+  const mode = el.getAttribute('inputmode');
+  const kind = `input[maxlength="${el.maxLength}"]` + (mode ? `[inputmode="${CSS.escape(mode)}"]` : ':not([inputmode])');
+  const sheet = new CSSStyleSheet();
+  sheet.replaceSync(`${kind} { -webkit-text-security: disc !important; }`);
+  const root = el.getRootNode();
+  root.adoptedStyleSheets = [...root.adoptedStyleSheets, sheet];
+}"""
 
 # Per tagged box: null once any box is gone (the field was replaced or the page moved on), else its value and
 # whether it is still disabled or readonly.
@@ -18002,6 +18036,18 @@ CREDENTIAL_RELEASE_BOUND_REASON = (
 )
 
 
+def _part_of_code(code: str, characters: Any) -> str:
+    asked = _CHARACTERS_RE.fullmatch(str(characters))
+    first, last = (int(asked[1]), int(asked[2] or asked[1])) if asked else (0, 0)
+    if not 1 <= first <= last <= len(code):
+        raise ToolRefusal(
+            f"characters={characters!r} names no part of a text of {len(code)} characters, so nothing was typed. "
+            "It takes one position or a range, for example 1-3.",
+            error_class="unsupported_argument",
+        )
+    return code[first - 1 : last]
+
+
 def build_browser_tools(
     page_provider: PageProvider,
     *,
@@ -18028,6 +18074,8 @@ def build_browser_tools(
     url_display: UrlDisplay | None = None,
     open_tabs: Callable[[], Awaitable[list[Any]]] | None = None,
     file_pickers: FilePickerWatch | None = None,
+    # The app can ask a person for a code in this run, so the model may get a placeholder for one.
+    asks_person: bool = False,
 ) -> list[ToolSpec]:
     """Raw-browser tools that resolve their page from `page_provider` on every call.
 
@@ -18137,12 +18185,22 @@ def build_browser_tools(
         # them, and a field that receives one is masked, so no screenshot shows it either.
         return settings.ENABLE_SECRET_VISUAL_MASKING and _confines_secrets()
 
-    def _masks_typed_secrets() -> bool:
+    def _is_hidden_code(text: str | None) -> bool:
+        ctx = skyvern_context.current()
+        return (
+            ctx is not None
+            and text is not None
+            and app.WORKFLOW_CONTEXT_MANAGER.is_typed_code(ctx.workflow_run_id, text)
+        )
+
+    def _masks_typed_secrets(typed: str | None = None) -> bool:
         ctx = skyvern_context.current()
         return (
             settings.ENABLE_SECRET_VISUAL_MASKING
             and ctx is not None
-            and app.WORKFLOW_CONTEXT_MANAGER.mask_secrets_enabled_for_run(ctx.workflow_run_id)
+            and (
+                app.WORKFLOW_CONTEXT_MANAGER.mask_secrets_enabled_for_run(ctx.workflow_run_id) or _is_hidden_code(typed)
+            )
         )
 
     async def _mask_typed_secret_field(field: Any, *, timeout: float = _ACTION_TIMEOUT_MS) -> None:
@@ -25740,15 +25798,16 @@ def build_browser_tools(
 
     def _resolves_to_one_time_code(raw_text: str) -> bool:
         # The provenance _resolve_text judges a one-time code by: a TOTP placeholder, or a value that resolves
-        # to a vault's TOTP marker.
+        # to a vault's TOTP marker. The placeholder of a code that a person typed in the app resolves to the code.
         if is_unresolved_totp_placeholder(raw_text):
             return True
         if resolve_typed_text is None:
             return False
         try:
-            return is_totp_sentinel(resolve_typed_text(raw_text))
+            resolved = resolve_typed_text(raw_text)
         except Exception:
             return False
+        return is_totp_sentinel(resolved) or _is_hidden_code(resolved)
 
     async def _code_box_group(
         page: Any, selector: str, n: int, *, tag: bool, secret: bool = False
@@ -25941,6 +26000,57 @@ def build_browser_tools(
             error_class="text_not_held",
         )
 
+    async def _part_to_type(page: Any, selector: str, text: str, args: dict[str, Any], *, secret: bool) -> str:
+        if secret and not _is_hidden_code(text):
+            # An authenticator key is one too: each call makes a new code from it, so two parts could be of two codes.
+            raise ToolRefusal(
+                "a stored credential cannot be split across inputs, so nothing was typed. Without `characters`, a call "
+                "types all of it.",
+                error_class="not_editable",
+            )
+        code = skyvern_context.strip_multi_field_totp_code_separators(text)
+        part = _part_of_code(code, args["characters"])
+        if secret:
+            # Messages quote what a call typed.
+            _typed_saved_secrets[part] = args["text"]
+            await _mark_code_part(page, selector, code)
+        return part
+
+    async def _mark_code_part(page: Any, selector: str, code: str) -> None:
+        with contextlib.suppress(Exception):
+            await page.locator(selector).first.evaluate(_MARK_CODE_PART_JS, len(code), timeout=2000)
+
+    async def _hidden_code_outcome(page: Any, selector: str, text: str, result: ToolResult) -> ToolResult:
+        # The model gets no digits of a code that a person typed, so it cannot see how much of it an input took.
+        if (
+            not (asks_person and _is_hidden_code(text))
+            or (result.status == "error" and result.error_class not in ("text_not_held", "value_changed_by_page"))
+            or not await _post_match_count(page, selector)
+        ):
+            return result
+        code = skyvern_context.strip_multi_field_totp_code_separators(text)
+        held = skyvern_context.strip_multi_field_totp_code_separators(await _read_field_value(page, selector) or "")
+        if _code_boxes_hold(held, code):
+            return ToolResult.ok(
+                f"typed into {selector}; all {len(code)} characters of the code are now in this one input"
+            )
+        if not held or held.casefold() not in code.casefold():
+            return result
+        # The page may have moved the other characters into the inputs around this one.
+        await _mark_code_part(page, selector, code)
+        boxes = await _code_box_group_value(page, selector, len(code), secret=True, mask=_masks_typed_secrets(text))
+        if _code_boxes_hold(boxes, code):
+            return ToolResult.ok(
+                f"typed into {selector}; the page spread the code over {len(code)} inputs, which now hold all of it"
+            )
+        return ToolResult(
+            "ok",
+            f"typed into {selector}, but this input now holds only {len(held)} of the code's {len(code)} characters. "
+            "With `characters`, a call types a part of the code into one input.",
+            ok_class="held_differs",
+            entry_unconfirmed=True,
+        )
+
     async def type_text(args: dict[str, Any]) -> ToolResult:
         # Filled by a write into a date group, which every exit then closes.
         write: dict[str, Any] = {}
@@ -25972,6 +26082,12 @@ def build_browser_tools(
         # A code the model types as is never resolves, so _resolve_text did not mask its field.
         if text == args.get("text", "") and _is_runtime_secret(text) and _masks_typed_secrets():
             await _mask_typed_secret_field(page.locator(selector).first)
+        if asks_person and _is_hidden_code(text) and settings.ENABLE_SECRET_VISUAL_MASKING:
+            with contextlib.suppress(Exception):
+                await page.locator(selector).first.evaluate(_COVER_INPUTS_OF_THIS_KIND_JS, timeout=2000)
+        named_part = asks_person and args.get("characters") not in (None, "")
+        if named_part:
+            text = await _part_to_type(page, selector, text, args, secret=resolved_secret)
         press_enter = args.get("press_enter")
         without_click = args.get("without_click") is True
         # The tab's URL, like click's: the re-ask's URL rule reads where an Enter submission started.
@@ -26061,6 +26177,12 @@ def build_browser_tools(
         maxlength: int | None = None
         if text:
             field_type, maxlength = await _field_shape(page, selector)
+        if named_part and maxlength is not None and len(text) > maxlength:
+            raise ToolRefusal(
+                f"characters={args['characters']!r} names {len(text)} characters, but {selector} takes at most "
+                f"{maxlength}, so nothing was typed. With `characters`, a call types into this one input only.",
+                error_class="unsupported_argument",
+            )
         password_anchor = input_dispatch.secret_fill_anchor(page) if field_type == "password" else None
         # One box of a field of one-character boxes cannot hold more than one character, so a longer text is
         # either written one character per box and read back from every box, or not written at all.
@@ -26103,21 +26225,38 @@ def build_browser_tools(
                     code,
                     boxes_before=boxes_before,
                     secret=resolved_secret,
-                    mask=typed_secret and _masks_typed_secrets(),
+                    mask=typed_secret and _masks_typed_secrets(text),
                     press_enter=bool(press_enter),
                     url_before=url_before,
                 )
+        if asks_person and maxlength is not None and len(text) > maxlength and _is_hidden_code(text):
+            # The page may move on while the code is typed, so the rest of it goes into the inputs after this one.
+            await _mark_code_part(page, selector, skyvern_context.strip_multi_field_totp_code_separators(text))
         # A typeahead silently rejects raw typed text — it only accepts a picked suggestion — and the
         # model does not reliably reach for select_combobox on its own. So after typing into a plain text
         # field, check whether the page REACTED with a suggestion list and, if so, commit the best match
         # here. Detection is behavioral (no per-site rules), so this holds across ATSes; non-text inputs
         # and append/enter typing skip it and fill normally (fast path, no polling).
-        # A tel field, and a text field typed with Enter, skip the typeahead path below and take the native fill.
+        # Keys go to whatever has the focus, and a page can move it on after each one, so a named part of several
+        # characters is written in one step.
+        one_write = named_part and len(text) > 1
+        # A tel field, a text field typed with Enter, and such a part skip the typeahead path below and take the
+        # native fill.
         native_one_time_code = bool(
-            text and clear and not box_text and (field_type == "tel" or (press_enter and field_type == "text"))
+            text
+            and clear
+            and not box_text
+            and (field_type == "tel" or ((press_enter or one_write) and field_type == "text"))
         ) and (await _is_one_time_code_field(page, selector, text))
         native_release_url = await _field_release_url(page, selector) if native_one_time_code else None
-        if text and clear and not press_enter and not box_text and field_type not in _NON_TYPEAHEAD_TYPES:
+        if (
+            text
+            and clear
+            and not press_enter
+            and not one_write
+            and not box_text
+            and field_type not in _NON_TYPEAHEAD_TYPES
+        ):
             # A non-typeable anchor (a button/div, not an <input>/<textarea>/contenteditable) can never
             # take page.fill()'s keystrokes — but one that declares list semantics is a click-to-open
             # single-select in disguise, so route it to the same open→enumerate→pick path select_combobox
@@ -26136,6 +26275,7 @@ def build_browser_tools(
                 date_group=date_group,
                 without_click=without_click,
             )
+            result = await _hidden_code_outcome(page, selector, text, result)
             result = await _close_own_list_on_exit(page, selector, result, opened_by_typing=opened_by_typing)
             return await _with_enter_search_fact(page, selector, text, result)
         # The types that skip the typeahead probe still must not be typed into through an overlay.
@@ -26233,11 +26373,12 @@ def build_browser_tools(
                     record_entry_variant(variant)
                     return timed_out
             if box_text and await _read_field_value(page, selector) != text:
-                return ToolResult.error(
+                not_entered = ToolResult.error(
                     f"typed into {selector}, but it takes one character and does not hold the typed text "
                     "afterwards, so the text is NOT entered. Re-observe the field before typing again.",
                     error_class="text_not_held",
                 )
+                return await _hidden_code_outcome(page, selector, text, not_entered)
         elif text:
             # Keys go to whatever has focus, so a wrapper or label is focused first and the field focus lands on is
             # the one checked. The caret is then moved to the end, which collapses a synchronous select-on-focus.
@@ -26320,6 +26461,7 @@ def build_browser_tools(
             if clear and text and not box_text
             else ToolResult.ok(f"typed into {selector}")
         )
+        entry = await _hidden_code_outcome(page, selector, text, entry)
         if entry.status == "error":
             return entry
         if password_anchor is not None:
@@ -26784,7 +26926,7 @@ def build_browser_tools(
             held = await _read_field_value(page, selector)
             in_boxes = held != text and _code_boxes_hold(
                 await _code_box_group_value(
-                    page, selector, len(text), secret=resolved_secret, mask=secret and _masks_typed_secrets()
+                    page, selector, len(text), secret=resolved_secret, mask=secret and _masks_typed_secrets(text)
                 ),
                 text,
             )
@@ -26798,6 +26940,13 @@ def build_browser_tools(
             held, entered = await read()
         if entered:
             return entry_outcome(selector, EntryMatch.SAME, shown=None)
+        if held is None and asks_person:
+            return ToolResult.error(
+                f"typed a one-time code into {selector}, but the field could not be read back afterwards, so the code "
+                "is NOT confirmed. The page may have put a new input in its place that holds it: re-observe before "
+                "typing again.",
+                error_class="text_not_held",
+            )
         if held is None or len(held) >= len(text):
             return not_entered
         await _require_single_target(page, selector)
@@ -31165,8 +31314,15 @@ def build_browser_tools(
         _spec(
             "type",
             "Type text into an input/textarea by its observe ref (e.g. ref=12), a CSS selector, or mark=N from the "
-            "last look(); clears first by default. One call with the whole text on the first box of a field split "
-            "into four or more one-character boxes (for example a code field) can fill every box, one character each.",
+            "last look(); clears first by default. "
+            + (
+                # In place of the other sentence: with both, the model types the whole code into the first input.
+                "With `characters`, a call types a part of a code into one input, so a code that is split over several "
+                "inputs takes one call per input."
+                if asks_person
+                else "One call with the whole text on the first box of a field split into four or more one-character "
+                "boxes (for example a code field) can fill every box, one character each."
+            ),
             _obj(
                 {
                     "selector": {"type": "string"},
@@ -31182,6 +31338,7 @@ def build_browser_tools(
                         "description": "If another element is drawn over the field, focus the field without a click, then type. "
                         "Month/day/year segments, grid cells and buttons that open a list are still clicked",
                     },
+                    **(_CHARACTERS_ARGUMENT if asks_person else {}),
                 },
                 ["text"],
             ),

@@ -209,6 +209,7 @@ def workflow_context_manager_factory() -> Callable[..., WorkflowContextManager]:
             mask_secrets=mask_secrets,
             secrets=dict(secrets or {}),
             runtime_otp_values=set(runtime_otp_values or set()),
+            typed_code_placeholders={},
             attempt_number=attempt_number,
             redacted_values=redacted_values,
             started_run_secrets=[],
