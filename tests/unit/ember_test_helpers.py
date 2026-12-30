@@ -1417,6 +1417,7 @@ def make_ember_ctx(**overrides: object) -> EmberContext:
         workflow_yaml="",
         browser_session_id=None,
         stream=MagicMock(),
+        api_key="sk-test",
     )
     defaults.update(overrides)
     return EmberContext(**defaults)

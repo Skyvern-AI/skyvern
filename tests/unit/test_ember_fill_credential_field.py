@@ -3372,6 +3372,7 @@ async def _acquisition_arm(
         manager.browser_operation = arm.browser_operation
         monkeypatch.setattr(copilot_runtime.app, "PERSISTENT_SESSIONS_MANAGER", manager)
         monkeypatch.setattr(copilot_runtime, "get_skyvern", MagicMock(return_value=MagicMock()))
+        monkeypatch.setattr("skyvern.cli.core.session_manager._organization_sessions", {})
 
         async def prepared(_ctx: AgentContext, **_kwargs: Any) -> tuple[None, None, None]:
             return None, None, None

@@ -70,6 +70,7 @@ def _agent_ctx(browser_session_id: str = "pbs_1") -> AgentContext:
         workflow_yaml="",
         browser_session_id=browser_session_id,
         stream=MagicMock(),
+        api_key="sk-test",
     )
 
 

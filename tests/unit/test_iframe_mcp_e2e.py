@@ -24,6 +24,7 @@ from mcp.types import Tool as MCPTool
 from playwright.async_api import BrowserContext as PlaywrightBrowserContext
 from playwright.async_api import Frame, Page, Route, async_playwright
 
+from skyvern.cli.core import session_manager
 from skyvern.cli.core.browser_ops import get_observe_document_id
 from skyvern.cli.core.guards import STALE_FRAME_HINT
 from skyvern.cli.core.result import BrowserContext, ErrorCode
@@ -261,6 +262,7 @@ async def test_ember_advertised_frame_tool_chain_real_browser(
         ]
     )
     ember_ctx = make_ember_ctx(browser_session_id=None)
+    monkeypatch.setitem(session_manager._organization_sessions, ember_ctx.organization_id, mcp_session)
     server = SkyvernOverlayMCPServer(
         transport=object(),
         overlays=overlays,
@@ -381,14 +383,15 @@ async def test_ember_advertised_frame_tool_chain_real_browser(
 
 @pytest.mark.asyncio
 async def test_mcp_evaluate_and_screenshot_uses_working_frame(mcp_session: SessionState) -> None:
+    """A script reads the selected frame, and a NaN in its value does not make FastMCP refuse the whole result."""
     await skyvern_frame_switch(name="editor")
 
     result = await skyvern_evaluate_and_screenshot(
-        expression="document.querySelector('#editor-only-sentinel')?.textContent ?? null",
+        expression="[document.querySelector('#editor-only-sentinel')?.textContent ?? null, 0 / 0]",
         inline=True,
     )
 
-    assert result["data"]["result"] == "editor-frame"
+    assert result["data"]["result"] == ["editor-frame", None]
 
 
 @pytest.mark.asyncio

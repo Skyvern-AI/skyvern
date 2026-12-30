@@ -18,6 +18,7 @@ from starlette.requests import Request
 from starlette.responses import JSONResponse
 from starlette.routing import Route
 from starlette.testclient import TestClient
+from starlette.types import Message
 
 from skyvern.cli.core import client as client_mod
 from skyvern.cli.core import ember_sessions, mcp_http_auth, session_manager
@@ -430,27 +431,31 @@ def test_stateful_fastmcp_transport_rejects_exact_session_id_from_another_organi
     assert session_manager._current_organization_id.get() is None
 
 
-def test_stateless_transport_falls_back_to_legacy_after_unsupported_discovery_probe(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
+def test_stateless_transport_serves_both_protocol_versions(monkeypatch: pytest.MonkeyPatch) -> None:
+    """An SDK upgrade must not lock out initialize clients, nor cut off a running tool when the connection drops."""
     server = FastMCP("protocol-version-test")
+    tool_started = asyncio.Event()
+    finished: list[str] = []
 
     @server.tool
-    async def ping() -> str:
-        return "pong"
+    async def slow(version: str) -> None:
+        tool_started.set()
+        await asyncio.sleep(0.2)
+        finished.append(version)
 
     monkeypatch.setattr(mcp_http_auth, "validate_mcp_api_key", AsyncMock(return_value=_build_validation("org_pv")))
-    app = server.http_app(
-        path="/",
-        middleware=[Middleware(mcp_http_auth.MCPAPIKeyMiddleware)],
-        stateless_http=True,
-        json_response=True,
-    )
+    middleware = [Middleware(mcp_http_auth.MCPAPIKeyMiddleware)]
+    app = server.http_app(path="/", middleware=middleware, stateless_http=True, json_response=True)
 
     headers = {
         "accept": "application/json, text/event-stream",
         "content-type": "application/json",
         "x-api-key": "sk_pv",
+    }
+    modern_meta = {
+        "io.modelcontextprotocol/protocolVersion": "2026-07-28",
+        "io.modelcontextprotocol/clientInfo": {"name": "test-client", "version": "1"},
+        "io.modelcontextprotocol/clientCapabilities": {},
     }
     with TestClient(app) as client:
         discovery_response = client.post(
@@ -458,18 +463,13 @@ def test_stateless_transport_falls_back_to_legacy_after_unsupported_discovery_pr
             headers={
                 **headers,
                 "mcp-protocol-version": "2026-07-28",
+                "mcp-method": "server/discover",
             },
             json={
                 "jsonrpc": "2.0",
                 "id": "discover-1",
                 "method": "server/discover",
-                "params": {
-                    "_meta": {
-                        "io.modelcontextprotocol/protocolVersion": "2026-07-28",
-                        "io.modelcontextprotocol/clientInfo": {"name": "test-client", "version": "1"},
-                        "io.modelcontextprotocol/clientCapabilities": {},
-                    }
-                },
+                "params": {"_meta": modern_meta},
             },
         )
         legacy_response = client.post(
@@ -492,12 +492,45 @@ def test_stateless_transport_falls_back_to_legacy_after_unsupported_discovery_pr
             json={"jsonrpc": "2.0", "id": 3, "method": "tools/list", "params": {}},
         )
 
-    assert discovery_response.status_code == 400
-    assert "Unsupported protocol version: 2026-07-28" in discovery_response.json()["error"]["message"]
+    assert discovery_response.status_code == 200
+    assert discovery_response.json()["result"]["supportedVersions"] == ["2026-07-28"]
     assert legacy_response.status_code == 200
     assert legacy_response.json()["result"]["protocolVersion"] == "2025-11-25"
     assert legacy_tools_response.status_code == 200
-    assert [tool["name"] for tool in legacy_tools_response.json()["result"]["tools"]] == ["ping"]
+    assert [tool["name"] for tool in legacy_tools_response.json()["result"]["tools"]] == ["slow"]
+
+    streaming_app = server.http_app(path="/", middleware=middleware, stateless_http=True)
+
+    async def leave_during_call(version: str) -> None:
+        tool_started.clear()
+        params = {"name": "slow", "arguments": {"version": version}, "_meta": modern_meta}
+        body = json.dumps({"jsonrpc": "2.0", "id": 4, "method": "tools/call", "params": params}).encode()
+        call_headers = {**headers, "mcp-protocol-version": version, "mcp-method": "tools/call", "mcp-name": "slow"}
+        messages: Iterator[Message] = iter([{"type": "http.request", "body": body}, {"type": "http.disconnect"}])
+
+        async def receive() -> Message:
+            message = next(messages)
+            if message["type"] == "http.disconnect":
+                await tool_started.wait()
+            return message
+
+        async def send(_message: Message) -> None:
+            pass
+
+        scope = {
+            "type": "http",
+            "method": "POST",
+            "path": "/",
+            "query_string": b"",
+            "headers": [(name.encode(), value.encode()) for name, value in call_headers.items()],
+        }
+        await streaming_app(scope, receive, send)
+
+    with TestClient(streaming_app) as client:
+        client.portal.call(leave_during_call, "2025-11-25")
+        client.portal.call(leave_during_call, "2026-07-28")
+
+    assert finished == ["2025-11-25", "2026-07-28"]
 
 
 @pytest.mark.asyncio
