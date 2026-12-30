@@ -242,6 +242,45 @@ def _input_kind_label(kind: object) -> str:
     return kind if isinstance(kind, str) and kind in _INPUT_KIND_LABELS else "other"
 
 
+_VALID_EDITING_COMMANDS = {
+    "deleteBackward",
+    "deleteForward",
+    "insertNewline",
+    "moveWordLeft",
+    "moveWordLeftAndModifySelection",
+    "moveWordRight",
+    "moveWordRightAndModifySelection",
+    "moveToLeftEndOfLine",
+    "moveToLeftEndOfLineAndModifySelection",
+    "moveToRightEndOfLine",
+    "moveToRightEndOfLineAndModifySelection",
+    "selectAll",
+}
+
+_COPY_SELECTED_TEXT_EXPRESSION = """
+(() => {
+  const active = document.activeElement;
+  if (active) {
+    const tag = active.tagName?.toLowerCase();
+    const type = active.type?.toLowerCase();
+    const selectableField =
+      tag === "textarea" ||
+      (tag === "input" && type !== "password");
+    if (
+      selectableField &&
+      typeof active.selectionStart === "number" &&
+      typeof active.selectionEnd === "number"
+    ) {
+      const start = Math.min(active.selectionStart, active.selectionEnd);
+      const end = Math.max(active.selectionStart, active.selectionEnd);
+      if (start !== end) return String(active.value ?? "").slice(start, end);
+    }
+  }
+  return window.getSelection()?.toString() ?? "";
+})()
+"""
+
+
 @dataclasses.dataclass
 class CdpInputChannel:
     client_id: str
@@ -465,6 +504,16 @@ def _validate_key_event(msg: dict) -> dict | None:
     if isinstance(vk, int) and 0 <= vk <= _MAX_VK_CODE:
         result["windowsVirtualKeyCode"] = vk
 
+    commands = msg.get("commands")
+    if isinstance(commands, list):
+        validated_commands = [
+            editing_command
+            for editing_command in commands
+            if isinstance(editing_command, str) and editing_command in _VALID_EDITING_COMMANDS
+        ]
+        if validated_commands:
+            result["commands"] = validated_commands
+
     return result
 
 
@@ -640,12 +689,15 @@ async def _dispatch_copy_selection(
         result = await asyncio.wait_for(
             cdp_session.send(
                 "Runtime.evaluate",
-                {"expression": "window.getSelection()?.toString() ?? ''", "returnByValue": True},
+                {"expression": _COPY_SELECTED_TEXT_EXPRESSION, "returnByValue": True},
             ),
             timeout=_COPY_SELECTION_TIMEOUT_SECONDS,
         )
         text = result.get("result", {}).get("value")
         if isinstance(text, str):
+            encoded = text.encode("utf-8")
+            if len(encoded) > MAX_CLIPBOARD_PASTE_BYTES:
+                text = encoded[:MAX_CLIPBOARD_PASTE_BYTES].decode("utf-8", errors="ignore")
             reply = {"kind": "copied-text", "text": text}
         else:
             LOG.warning(

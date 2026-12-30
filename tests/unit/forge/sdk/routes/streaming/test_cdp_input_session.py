@@ -634,6 +634,161 @@ class TestNavigateEvent:
         assert session.sent == []
 
 
+class TestInteractiveInputDispatch:
+    def test_key_event_preserves_supported_editing_commands(self) -> None:
+        assert cdp_input._validate_key_event(
+            {
+                "eventType": "rawKeyDown",
+                "key": "ArrowLeft",
+                "code": "ArrowLeft",
+                "modifiers": 4,
+                "windowsVirtualKeyCode": 37,
+                "commands": ["moveToLeftEndOfLine"],
+            }
+        ) == {
+            "type": "rawKeyDown",
+            "key": "ArrowLeft",
+            "code": "ArrowLeft",
+            "modifiers": 4,
+            "windowsVirtualKeyCode": 37,
+            "commands": ["moveToLeftEndOfLine"],
+        }
+
+    def test_key_event_drops_unknown_editing_commands(self) -> None:
+        validated = cdp_input._validate_key_event(
+            {
+                "eventType": "rawKeyDown",
+                "key": "a",
+                "code": "KeyA",
+                "commands": ["selectAll", "notARealEditingCommand"],
+            }
+        )
+
+        assert validated is not None
+        assert validated["commands"] == ["selectAll"]
+
+    def test_key_event_preserves_word_selection_command(self) -> None:
+        validated = cdp_input._validate_key_event(
+            {
+                "eventType": "rawKeyDown",
+                "key": "ArrowRight",
+                "code": "ArrowRight",
+                "modifiers": 9,
+                "windowsVirtualKeyCode": 39,
+                "commands": ["moveWordRightAndModifySelection"],
+            }
+        )
+
+        assert validated is not None
+        assert validated["commands"] == ["moveWordRightAndModifySelection"]
+
+    def test_mouse_move_preserves_pressed_buttons(self) -> None:
+        assert cdp_input._validate_mouse_event(
+            {
+                "eventType": "mouseMoved",
+                "x": 10,
+                "y": 20,
+                "button": "left",
+                "buttons": 1,
+            }
+        ) == {
+            "type": "mouseMoved",
+            "x": 10,
+            "y": 20,
+            "button": "left",
+            "buttons": 1,
+            "clickCount": 0,
+            "modifiers": 0,
+        }
+
+    @pytest.mark.asyncio
+    async def test_insert_text_dispatches_through_cdp(self) -> None:
+        session = _FakeSession("s")
+        input_session = _FakeInputSession(session)
+        channel = SimpleNamespace(interactor="user", client_id="c1")
+        websocket = _FakeWebSocket([json.dumps({"type": "insertText", "text": "from local clipboard"})])
+
+        await cdp_input._run_input_loop(
+            websocket,
+            channel,
+            input_session,
+            "browser_session_id",
+            "pbs_test",
+        )
+
+        assert _dispatched(session) == [("Input.insertText", {"text": "from local clipboard"})]
+
+    @pytest.mark.asyncio
+    async def test_copy_selected_text_returns_remote_selection(self) -> None:
+        class _SelectionWebSocket(_BlockingWebSocket):
+            async def send_json(self, data: dict) -> None:
+                await super().send_json(data)
+                self.disconnected.set()
+
+        class _SelectionSession(_FakeSession):
+            async def send(self, method: str, params: dict) -> dict | None:
+                self.sent.append((method, params))
+                if method == "Runtime.evaluate":
+                    return {"result": {"value": "selected remotely"}}
+                return None
+
+        session = _SelectionSession("s")
+        input_session = _FakeInputSession(session)
+        channel = SimpleNamespace(interactor="user", client_id="c1")
+        websocket = _SelectionWebSocket([json.dumps({"type": "copySelection"})])
+
+        await cdp_input._run_input_loop(
+            websocket,
+            channel,
+            input_session,
+            "browser_session_id",
+            "pbs_test",
+        )
+
+        assert websocket.sent_json == [{"kind": "copied-text", "text": "selected remotely"}]
+
+    @pytest.mark.asyncio
+    async def test_copy_evaluation_failure_keeps_input_channel_usable(self) -> None:
+        class _NavigatingSession(_FakeSession):
+            async def send(self, method: str, params: dict) -> dict | None:
+                if method == "Runtime.evaluate":
+                    raise PlaywrightError("Execution context was destroyed")
+                return await super().send(method, params)
+
+        session = _NavigatingSession("s")
+        websocket = _FakeWebSocket(
+            [
+                json.dumps({"type": "copySelection"}),
+                json.dumps({"type": "insertText", "text": "still typing"}),
+            ]
+        )
+
+        await cdp_input._run_input_loop(
+            websocket,
+            SimpleNamespace(interactor="user", client_id="c1"),
+            _FakeInputSession(session),
+            "browser_session_id",
+            "pbs_test",
+        )
+
+        assert websocket.sent_json == [{"kind": "copied-text", "failed": True}]
+        assert websocket.closed is None
+        assert _dispatched(session) == [("Input.insertText", {"text": "still typing"})]
+
+    @pytest.mark.asyncio
+    async def test_copy_cancellation_propagates(self) -> None:
+        class _CancelledSession(_FakeSession):
+            async def send(self, method: str, params: dict) -> dict | None:
+                raise asyncio.CancelledError()
+
+        websocket = _FakeWebSocket([])
+        with pytest.raises(asyncio.CancelledError):
+            await cdp_input._dispatch_copy_selection(
+                _CancelledSession("s"), "browser_session_id", "pbs_test", websocket
+            )
+        assert websocket.sent_json == []
+
+
 def _history(current_index: int, *urls: str) -> dict:
     return {
         "currentIndex": current_index,

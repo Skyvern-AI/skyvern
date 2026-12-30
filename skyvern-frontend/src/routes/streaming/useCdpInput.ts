@@ -1,6 +1,7 @@
 import { useCallback, useEffect, useRef, useState } from "react";
 import { useCredentialGetter } from "@/hooks/useCredentialGetter";
 import { useLogging } from "@/hooks/useLogging";
+import { copyText } from "@/util/copyText";
 import { getWebSocketProtocols, hasWebSocketCredential } from "@/util/env";
 import {
   heldButtonName,
@@ -125,6 +126,49 @@ const NAVIGATE_ERROR_MESSAGES: Record<string, string> = {
   blocked: "That destination isn't allowed.",
   invalid_url: "Enter a valid http(s) URL.",
 };
+
+function isShortcut(e: React.KeyboardEvent, key: string): boolean {
+  return (e.metaKey || e.ctrlKey) && !e.altKey && e.key.toLowerCase() === key;
+}
+
+function editingCommandsFor(e: React.KeyboardEvent): string[] {
+  if (isShortcut(e, "a")) {
+    return ["selectAll"];
+  }
+  if (e.altKey && !e.metaKey && !e.ctrlKey) {
+    if (e.key === "Enter") {
+      return ["insertNewline"];
+    }
+    if (e.key === "ArrowLeft") {
+      return [e.shiftKey ? "moveWordLeftAndModifySelection" : "moveWordLeft"];
+    }
+    if (e.key === "ArrowRight") {
+      return [e.shiftKey ? "moveWordRightAndModifySelection" : "moveWordRight"];
+    }
+  }
+  if (e.metaKey && !e.ctrlKey && !e.altKey) {
+    if (e.key === "ArrowLeft") {
+      return [
+        e.shiftKey
+          ? "moveToLeftEndOfLineAndModifySelection"
+          : "moveToLeftEndOfLine",
+      ];
+    }
+    if (e.key === "ArrowRight") {
+      return [
+        e.shiftKey
+          ? "moveToRightEndOfLineAndModifySelection"
+          : "moveToRightEndOfLine",
+      ];
+    }
+  }
+  if (!e.metaKey && !e.ctrlKey && !e.altKey) {
+    if (e.key === "Backspace") return ["deleteBackward"];
+    if (e.key === "Delete") return ["deleteForward"];
+    if (e.key === "Enter") return ["insertNewline"];
+  }
+  return [];
+}
 
 function isEditableTarget(target: EventTarget | null) {
   return (
@@ -333,11 +377,17 @@ export function useCdpInput({
             onPasteFailedRef.current?.();
           }
           if (msg.kind === "copied-text") {
-            onCopiedTextRef.current?.(
+            const text =
               msg.failed !== true && typeof msg.text === "string"
                 ? msg.text
-                : null,
-            );
+                : null;
+            if (onCopiedTextRef.current) {
+              onCopiedTextRef.current(text);
+            } else if (text) {
+              void copyText(text).catch(() =>
+                console.error("Failed to copy remote selection"),
+              );
+            }
           }
           if (
             msg.kind === "selectPopup" &&
@@ -673,7 +723,7 @@ export function useCdpInput({
         y: press.y,
         button: press.button,
         buttons: mouseButtons(e),
-        clickCount: 1,
+        clickCount: Math.max(1, Math.min(e.detail || 1, 3)),
         modifiers: getModifiers(e),
       });
     };
@@ -720,7 +770,7 @@ export function useCdpInput({
         y: coords.y,
         button: mouseButtonName(e.button),
         buttons: mouseButtons(e) | mouseButtonBit(e.button),
-        clickCount: 1,
+        clickCount: Math.max(1, Math.min(e.detail || 1, 3)),
         modifiers: getModifiers(e),
       });
     },
@@ -751,7 +801,7 @@ export function useCdpInput({
         y: coords.y,
         button: mouseButtonName(e.button),
         buttons: mouseButtons(e),
-        clickCount: 1,
+        clickCount: Math.max(1, Math.min(e.detail || 1, 3)),
         modifiers: getModifiers(e),
       });
     },
@@ -882,6 +932,11 @@ export function useCdpInput({
   const handleKeyDown = useCallback(
     (e: React.KeyboardEvent) => {
       if (!interactive || !userIsControlling) return;
+      if (isShortcut(e, "v") && !onClipboardPasteRef.current) {
+        interceptedKeysRef.current.add(e.code);
+        e.stopPropagation();
+        return;
+      }
       const clipboardModifier = e.metaKey || e.ctrlKey;
       const key = e.key.toLowerCase();
       if (
@@ -943,7 +998,13 @@ export function useCdpInput({
         }
         return;
       }
-      if (clipboardModifier && key === "c" && onClipboardCopyRef.current) {
+      if (isShortcut(e, "c") && !onClipboardCopyRef.current) {
+        interceptedKeysRef.current.add(e.code);
+        e.stopPropagation();
+        copySelection();
+        return;
+      }
+      if (isShortcut(e, "c") && onClipboardCopyRef.current) {
         onClipboardCopyRef.current();
         if (!forwardCopyShortcutRef.current) {
           interceptedKeysRef.current.add(e.code);
@@ -951,7 +1012,8 @@ export function useCdpInput({
         }
       }
       interceptedKeysRef.current.delete(e.code);
-      const isPrintable = e.key.length === 1;
+      const isPrintable =
+        e.key.length === 1 && !e.metaKey && (!e.ctrlKey || e.altKey);
       const windowsVirtualKeyCode = virtualKeyCodeFor(e);
       const payload: Record<string, unknown> = {
         type: "keyEvent",
@@ -964,6 +1026,8 @@ export function useCdpInput({
       if (windowsVirtualKeyCode !== undefined) {
         payload.windowsVirtualKeyCode = windowsVirtualKeyCode;
       }
+      const commands = editingCommandsFor(e);
+      if (commands.length) payload.commands = commands;
       sendInputEvent(payload);
     },
     [
@@ -971,6 +1035,7 @@ export function useCdpInput({
       userIsControlling,
       sendInputEvent,
       pasteClipboard,
+      copySelection,
       cancelNativePasteWait,
     ],
   );
@@ -981,11 +1046,18 @@ export function useCdpInput({
     (e: React.ClipboardEvent) => {
       if (!interactive || !userIsControlling) return;
       // The URL bar input lives inside the container; its own paste must stay local.
-      if (!onClipboardPasteRef.current || isEditableTarget(e.target)) return;
+      if (isEditableTarget(e.target)) return;
+      const text = e.clipboardData.getData("text/plain");
+      if (!text) return;
       e.preventDefault();
-      onClipboardPasteRef.current(e.clipboardData.getData("text/plain"));
+      e.stopPropagation();
+      if (onClipboardPasteRef.current) {
+        onClipboardPasteRef.current(text);
+      } else {
+        sendInputEvent({ type: "insertText", text });
+      }
     },
-    [interactive, userIsControlling],
+    [interactive, userIsControlling, sendInputEvent],
   );
 
   const handleKeyUp = useCallback(
