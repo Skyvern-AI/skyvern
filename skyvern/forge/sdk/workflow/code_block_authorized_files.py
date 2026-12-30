@@ -391,6 +391,8 @@ class BlockDownloadLog:
         self.start_tally_readable = context is not None
         self._pages: list[Any] = []
         self._downloads: list[DownloadLike] = []
+        # Read back from the browser provider's storage by a claim of this block, by the name the copy got in the run.
+        self.stored_copies_read: dict[str, DownloadLike] = {}
         self._finished: set[int] = set()
         self._overlapped: set[int] = set()
         self._completions: list[asyncio.Future[Any]] = []
@@ -494,14 +496,20 @@ class BlockDownloadLog:
         The same equivalence the registered rows are matched under: whatever spelling can select a row must
         also count as a collision here, or a sibling's row could be taken as the claim's own.
         """
-        return self.shares_name_with(*_download_name_spellings(download), excluding=download)
+        return self.shares_name_with(*_download_name_spellings(download), excluding=(download,))
 
-    def shares_name_with(self, *names: str, excluding: DownloadLike | None = None) -> bool:
+    def shares_stored_name(self, download: DownloadLike) -> bool:
+        """As ``shares_name``, but a download whose stored copy was read back no longer counts: the listing that a
+        later claim takes before its click already holds that copy, so the claim cannot mistake it for its own."""
+        read = self.stored_copies_read.values()
+        return self.shares_name_with(*_download_name_spellings(download), excluding=(download, *read))
+
+    def shares_name_with(self, *names: str, excluding: tuple[DownloadLike, ...] = ()) -> bool:
         """True when any download this block started, other than ``excluding``, could own a row registered
         under one of ``names``."""
         patterns = [_registered_row_pattern(name) for name in names]
         for other in self._downloads:
-            if other is excluding:
+            if any(other is excluded for excluded in excluding):
                 continue
             other_names = _download_name_spellings(other)
             if any(pattern.fullmatch(other_name) for pattern in patterns for other_name in other_names):
