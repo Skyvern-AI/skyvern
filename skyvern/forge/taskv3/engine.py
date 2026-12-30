@@ -648,7 +648,8 @@ async def run_task_v3_agent_loop(
             organization_id=organization_id,
             resolve_typed_text=resolve_typed_text,
             task_texts=[
-                model_goal,
+                # Not `model_goal`: it can quote an address that an earlier block read on a page.
+                judged_goal,
                 goal_instructions,
                 *([model_starting_url] if model_starting_url and starting_url_given else []),
                 *string_leaves([refs.masked, error_code_mapping]),

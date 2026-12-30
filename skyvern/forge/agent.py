@@ -289,12 +289,13 @@ from skyvern.forge.sdk.workflow.models.validators import normalize_blank_totp_id
 from skyvern.forge.sdk.workflow.models.workflow import Workflow, WorkflowRun, WorkflowRunStatus
 from skyvern.forge.sdk.workflow.page_derived_templates import NO_RENDER_RECORD, UNVERIFIED_ROOT_CLASSES
 from skyvern.forge.taskv3 import input_dispatch
+from skyvern.forge.taskv3.earlier_blocks import read_block_record
 from skyvern.forge.taskv3.goal_check import (
     BLOCK_COMPLETION_CHECK_PROMPT_NAME,
     GOAL_CHECK_PROMPT_NAME,
     GoalJudge,
 )
-from skyvern.forge.taskv3.goal_composition import CodeProgressRecord, StartingPage, StartUrlDownload
+from skyvern.forge.taskv3.goal_composition import BlockRecord, CodeProgressRecord, StartingPage, StartUrlDownload
 from skyvern.forge.taskv3.loop import (
     ACTION_BLOCK_TARGET_ACTION_RESERVE,
     COMPLETION_GATE_GUARD,
@@ -3739,8 +3740,25 @@ class ForgeAgent:
                 page_free_validation = bool(router_result.effective_without_page_information)
             except Exception:
                 LOG.warning("task_v3 validation evidence router failed; staying page-aware", task_id=task.task_id)
+        block_record: BlockRecord | None = None
+        # A condition check and a page-free validation judge what they are given, and act on no page.
+        if task_block is not None and not page_free_validation and not task_block.is_internal_evaluation:
+            try:
+                block_record = await read_block_record(task)
+            except Exception as exc:
+                # No exc_info: the frames below hold the run's secrets.
+                LOG.warning(
+                    "task_v3 could not read what the earlier blocks recorded",
+                    task_id=task.task_id,
+                    workflow_run_id=task.workflow_run_id,
+                    error_type=type(exc).__name__,
+                )
         framing = render_block_context(
-            task, task_block, page_free_validation=page_free_validation, start_url_download=start_url_download
+            task,
+            task_block,
+            record=block_record,
+            page_free_validation=page_free_validation,
+            start_url_download=start_url_download,
         )
         # Surface the customer's completion/termination criteria (trusted task config, like the navigation
         # goal). Withhold a complete_criterion flagged untrusted (LLM-derived from page content) so it can't be
@@ -3765,12 +3783,16 @@ class ForgeAgent:
             criteria_precedence=task.task_type == TaskType.validation,
             error_codes=offered_error_codes(task.error_code_mapping),
             framing=framing,
+            earlier_blocks=block_record,
             code_progress=recovery_code_progress,
         )
         goal = compose_goal(goal_fields["navigation_goal"] or "", directives)
         # The codes say how the run may end, never what to answer, and nothing records whether a description's template
         # read a page. The answer audit takes this goal as the owner's instructions, so no check reads the codes.
-        checks_goal = compose_goal(goal_fields["navigation_goal"] or "", replace(directives, error_codes=None))
+        # Nor the earlier blocks' record: it holds page text, and what an earlier block did proves nothing of this one.
+        checks_goal = compose_goal(
+            goal_fields["navigation_goal"] or "", replace(directives, error_codes=None, earlier_blocks=None)
+        )
         block_renders = task_block.page_derived_renders if task_block is not None else {}
         page_derived_renders = {
             # Hidden as in the task row, which a render has to match to be trusted.

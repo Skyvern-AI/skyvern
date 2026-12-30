@@ -1,5 +1,7 @@
 from __future__ import annotations
 
+import dataclasses
+from bisect import bisect_left
 from datetime import datetime
 from typing import TYPE_CHECKING, Any, Callable
 
@@ -21,6 +23,7 @@ if TYPE_CHECKING:
 
 from skyvern.forge.sdk.db.models import (
     RunExecutionLeaseModel,
+    TaskModel,
     TaskV2Model,
     ThoughtModel,
     WorkflowRunBlockModel,
@@ -56,6 +59,38 @@ def _lease_authorizes_block(lease_row: Any, expected_owner: str, block_attempt_n
         and lease_row.owner_id == expected_owner
         and (lease_row.attempt_number or 1) == (block_attempt_number or 1)
     )
+
+
+@dataclasses.dataclass(frozen=True)
+class BlockRow:
+    """The columns of a block's row that say where in its run it ran and how it ended."""
+
+    workflow_run_block_id: str
+    parent_workflow_run_block_id: str | None
+    block_workflow_run_id: str | None
+    task_id: str | None
+    label: str | None
+    block_type: str
+    status: str
+    finish_reason: str | None
+    failure_reason: str | None
+    current_index: int | None
+    created_at: datetime
+
+
+@dataclasses.dataclass(frozen=True)
+class BlocksStartedBefore:
+    own: BlockRow
+    # Oldest first, without loops and conditions; `older_left_out` when the limit cut some off.
+    earlier: list[BlockRow]
+    older_left_out: bool
+    # Each loop and condition that started before the task's block, and each block around one of these blocks, by id.
+    containers: dict[str, BlockRow]
+    # A block's tasks, oldest first, by the block's id. One that is tried again keeps its row, which names only the last.
+    task_ids: dict[str, list[str]]
+
+
+_CONTAINER_BLOCK_TYPES = (BlockType.FOR_LOOP.value, BlockType.WHILE_LOOP.value, BlockType.CONDITIONAL.value)
 
 
 class ObserverRepository(BaseRepository):
@@ -949,6 +984,77 @@ class ObserverRepository(BaseRepository):
                 )
             ).first()
             return RunEngine(engine) if engine else None
+
+    @db_operation("get_blocks_started_before_task")
+    async def get_blocks_started_before_task(
+        self, task_id: str, organization_id: str, limit: int
+    ) -> BlocksStartedBefore | None:
+        """The task's block and the newest `limit` blocks that the same attempt of its run started before it. None when
+        no block has the task."""
+        block = WorkflowRunBlockModel
+        columns = [getattr(block, field.name) for field in dataclasses.fields(BlockRow)]
+        async with self.Session() as session:
+            own = (
+                await session.execute(
+                    select(*columns, block.workflow_run_id, block.attempt_number)
+                    .where(block.task_id == task_id, block.organization_id == organization_id)
+                    .limit(1)
+                )
+            ).first()
+            if own is None:
+                return None
+            newest = (
+                await session.execute(
+                    select(*columns)
+                    .where(
+                        block.organization_id == organization_id,
+                        block.workflow_run_id == own.workflow_run_id,
+                        func.coalesce(block.attempt_number, 1) == (own.attempt_number or 1),
+                        block.created_at < own.created_at,
+                    )
+                    .order_by(block.created_at.desc())
+                    .limit(limit + 1)
+                )
+            ).all()
+            own_row = BlockRow(*own[: len(columns)])
+            started = [BlockRow(*row) for row in reversed(newest[:limit])]
+            containers = {row.workflow_run_block_id: row for row in started if row.block_type in _CONTAINER_BLOCK_TYPES}
+            earlier = [row for row in started if row.workflow_run_block_id not in containers]
+            level = [own_row, *started]
+            while parent_ids := {row.parent_workflow_run_block_id for row in level} - {None, *containers}:
+                rows = await session.execute(
+                    select(*columns).where(
+                        block.organization_id == organization_id, block.workflow_run_block_id.in_(parent_ids)
+                    )
+                )
+                level = [BlockRow(*row) for row in rows]
+                containers.update({row.workflow_run_block_id: row for row in level})
+            oldest = next(iter(started), own_row)
+            tasks = (
+                await session.execute(
+                    select(TaskModel.task_id, TaskModel.created_at)
+                    .where(
+                        TaskModel.organization_id == organization_id,
+                        TaskModel.workflow_run_id == own.workflow_run_id,
+                        or_(TaskModel.attempt_number.is_(None), TaskModel.attempt_number == (own.attempt_number or 1)),
+                        # The AI fallback of a code block makes its task before its row.
+                        or_(TaskModel.created_at >= oldest.created_at, TaskModel.task_id == oldest.task_id),
+                    )
+                    .order_by(TaskModel.created_at)
+                )
+            ).all()
+        run_task_ids, made_at = [made.task_id for made in tasks], [made.created_at for made in tasks]
+        place = {made_id: at for at, made_id in enumerate(run_task_ids)}
+        task_ids: dict[str, list[str]] = {}
+        taken: set[str] = set()
+        # Newest first: an agent step makes its task when it first acts, after those of blocks that ran inside it.
+        for row in (own_row, *reversed(earlier)):
+            if (last := place.get(row.task_id or "")) is not None:
+                first = min(last, bisect_left(made_at, row.created_at))
+                tries = [made_id for made_id in run_task_ids[first : last + 1] if made_id not in taken]
+                taken.update(tries)
+                task_ids[row.workflow_run_block_id] = tries
+        return BlocksStartedBefore(own_row, earlier, len(newest) > limit, containers, task_ids)
 
     @db_operation("set_workflow_run_block_engine_by_task_id")
     async def set_workflow_run_block_engine_by_task_id(
