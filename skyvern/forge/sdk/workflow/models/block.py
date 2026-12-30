@@ -6530,7 +6530,7 @@ def _withhold_typed_keys(action: Action, description: str) -> str:
 _CALL_METHOD = re.compile(r"[A-Za-z_]\w*(?:\.[A-Za-z_]\w*)+")
 
 
-def _call_shape(action: Action) -> str:
+def call_shape(action: Action) -> str:
     """A call as the recovery sees it: the method, the target selector, and a URL's scheme, host and path.
     The argument is never read: the recorder appends it to the description, and credentials arrive encoded in it."""
     description = action.description or ""
@@ -9669,12 +9669,13 @@ async def wrapper({default_args}):
     def _compose_heal_goal(self, *, workflow_run_context: WorkflowRunContext) -> str:
         return workflow_run_context.mask_secrets_in_data(self.prompt or "")
 
-    def _secret_screen_forms(self, workflow_run_context: WorkflowRunContext) -> set[str]:
+    @classmethod
+    def _secret_screen_forms(cls, workflow_run_context: WorkflowRunContext) -> set[str]:
         """Every form a registered secret or placeholder id can take in text. Unfloored, so a short secret such as a
         PIN fails closed; the JSON-escaped forms catch a secret inside a value that is itself a JSON string."""
         encoded = {
             variant
-            for secret in (*self._registered_secret_values(workflow_run_context), *workflow_run_context.secrets)
+            for secret in (*cls._registered_secret_values(workflow_run_context), *workflow_run_context.secrets)
             for variant in (*expand_secret_encodings(secret), repr(secret)[1:-1])
             if variant
         }
@@ -9695,6 +9696,27 @@ async def wrapper({default_args}):
             typed_values.append(CodeTypedValue(line=line, target=target, value=value))
         return tuple(typed_values)
 
+    @classmethod
+    def recorded_call_secret_check(cls, workflow_run_context: WorkflowRunContext) -> Callable[[Action], bool]:
+        """Whether a recorded call shows a secret of the run in any form, also an encoded one."""
+        secrets = cls._secret_screen_forms(workflow_run_context)
+        link_secrets = {secret for secret in secrets if len(secret) >= MIN_SECRET_LENGTH}
+        for secret in cls._registered_secret_values(workflow_run_context):
+            secrets |= _base64_alignments(secret)
+
+        def shows_a_secret(action: Action) -> bool:
+            shape = call_shape(action)
+            # The shape drops a URL's query and fragment, so a registered link whose token sits in the path is whole
+            # only in the original URL.
+            original = (
+                (action.url, unquote(action.url), unquote_plus(action.url)) if isinstance(action, GotoUrlAction) else ()
+            )
+            return any(
+                secret in form for form in (shape, unquote(shape), unquote_plus(shape)) for secret in secrets
+            ) or any(secret in form for form in original for secret in link_secrets)
+
+        return shows_a_secret
+
     def _secret_free_executed_calls(
         self,
         *,
@@ -9702,25 +9724,14 @@ async def wrapper({default_args}):
         recorded_actions: Iterable[Action],
         redaction_parameters: dict[str, Any],
     ) -> tuple[CodeExecutedCall, ...]:
-        secrets = self._secret_screen_forms(workflow_run_context)
-        link_secrets = {secret for secret in secrets if len(secret) >= MIN_SECRET_LENGTH}
-        for secret in self._registered_secret_values(workflow_run_context):
-            secrets |= _base64_alignments(secret)
+        shows_a_secret = self.recorded_call_secret_check(workflow_run_context)
         calls: list[CodeExecutedCall] = []
         for action in recorded_actions:
-            shape = _call_shape(action)
-            # The shape drops a URL's query and fragment, so a registered link whose token sits in the path is whole
-            # only in the original URL.
-            original = (
-                (action.url, unquote(action.url), unquote_plus(action.url)) if isinstance(action, GotoUrlAction) else ()
-            )
-            if any(
-                secret in form for form in (shape, unquote(shape), unquote_plus(shape)) for secret in secrets
-            ) or any(secret in form for form in original for secret in link_secrets):
+            if shows_a_secret(action):
                 description: object = _WITHHELD_CALL_DESCRIPTION
             else:
                 redacted = redact_recorded_action_payload(
-                    {"description": shape}, workflow_run_context, redaction_parameters
+                    {"description": call_shape(action)}, workflow_run_context, redaction_parameters
                 )
                 description = redacted.get("description")
             if not isinstance(description, str) or not description:

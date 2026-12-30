@@ -22,20 +22,27 @@ MAX_HANDOFF_URL_CHARS = 200
 # The persisted finish_reason is model prose too: capped at write time, masked of run secrets.
 MAX_PERSISTED_FINISH_REASON_CHARS = 2000
 _URL_RE = re.compile(r"https?://\S+")
+# A URL inside a selector ends at its quote.
+_QUOTED_URL_RE = re.compile(r"""https?://[^\s"'\\]+""")
 _TRAILING_PUNCT = ")]}>.,;:!?'\""
 _DEFAULT_PORTS = {"http": 80, "https": 443}
+
+
+def _mask_signed_url(match: re.Match[str]) -> str:
+    url = match.group(0).rstrip(_TRAILING_PUNCT)
+    trailer = match.group(0)[len(url) :]
+    return ("[signed-url]" if is_signed_url(url) else url) + trailer
 
 
 def mask_signed_urls_in_text(text: str) -> str:
     """Replace any signing-shaped URL (server-minted tokens the run's secret registry cannot know).
     Trailing prose punctuation is split off the match so it cannot defeat the shape check."""
+    return _URL_RE.sub(_mask_signed_url, text)
 
-    def _mask(match: re.Match[str]) -> str:
-        url = match.group(0).rstrip(_TRAILING_PUNCT)
-        trailer = match.group(0)[len(url) :]
-        return ("[signed-url]" if is_signed_url(url) else url) + trailer
 
-    return _URL_RE.sub(_mask, text)
+def mask_signed_urls_in_record(text: str) -> str:
+    """``mask_signed_urls_in_text`` for a text that can also hold a selector or a line of code."""
+    return _QUOTED_URL_RE.sub(_mask_signed_url, mask_signed_urls_in_text(text))
 
 
 def _bare_parts(url: str | None) -> tuple[str, str, str] | None:

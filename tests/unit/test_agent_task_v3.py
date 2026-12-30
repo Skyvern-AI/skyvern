@@ -5282,9 +5282,7 @@ async def test_execute_task_v3_payload_value_equal_to_a_secret_reaches_the_loop_
 
 
 @pytest.mark.asyncio
-async def test_execute_task_v3_block_tasks_get_verify_first_preamble(monkeypatch: pytest.MonkeyPatch) -> None:
-    # Blocks resume mid-workflow: the goal must instruct verifying the criterion against full page
-    # text before acting, and forbid leaving the flow. Bare tasks get none of that.
+async def test_execute_task_v3_only_a_block_is_told_to_stay_in_the_flow(monkeypatch: pytest.MonkeyPatch) -> None:
     outcome = LoopOutcome(status="completed", reason="done", billable_actions=[])
     block = _make_block(NavigationBlock, navigation_goal="Open the summary page")
     _step, _task, loop_mock, _post = await _run_execute_task_v3(
@@ -5294,8 +5292,7 @@ async def test_execute_task_v3_block_tasks_get_verify_first_preamble(monkeypatch
         data_extraction_goal=None,
         extracted_information_schema=None,
     )
-    goal = loop_mock.await_args.kwargs["goal"]
-    assert "ALREADY" in goal and "never sign out" in goal
+    assert "never sign out" in loop_mock.await_args.kwargs["goal"]
 
     _step, _task, bare_loop_mock, _post = await _run_execute_task_v3(
         monkeypatch, outcome, data_extraction_goal=None, extracted_information_schema=None

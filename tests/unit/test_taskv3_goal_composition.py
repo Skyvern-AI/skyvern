@@ -377,20 +377,9 @@ def test_executed_calls_come_before_the_outline_in_start_order_and_mark_the_one_
     assert rows[0].split()[-1] == rows[1].split()[-1] != rows[2].split()[-1]
     assert outline.startswith("Code outline")
 
-
-def test_with_no_failing_line_only_the_calls_are_shown() -> None:
-    record = CodeProgressRecord(
-        before=(),
-        failed_step=None,
-        failed_line=None,
-        after=(),
-        executed_calls=(CodeExecutedCall(line=None, description="locator.click #only-call", failed=False),),
-    )
-
-    goal = compose_goal("Apply", GoalDirectives(code_progress=record))
-
-    assert "#only-call" in goal
-    assert "Code outline" not in goal
+    no_failing_line = CodeProgressRecord(before=(), failed_step=None, failed_line=None, after=(), executed_calls=calls)
+    goal = compose_goal("Apply", GoalDirectives(code_progress=no_failing_line))
+    assert "#open-panel" in goal and "Code outline" not in goal
 
 
 def test_executed_calls_over_the_cap_keep_the_newest_whole_rows_and_count_the_rest_first() -> None:
