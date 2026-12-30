@@ -32706,6 +32706,7 @@ class PageLoadWatch:
 
 
 REQUEST_RECORD_MAX = 8
+_UNSENT_ADDRESSES_SHOWN = 3
 # Calls that do not act on the page, so a request sent while they run is still the last submitting call's.
 _REQUEST_RECORD_PASSIVE = _PAGE_READ_TOOL_NAMES | {"wait"}
 # The longest standard method and its space, ahead of the URL cap the download lines use.
@@ -32722,7 +32723,7 @@ _INVISIBLE_CATEGORIES = frozenset({"Cc", "Cf", "Zl", "Zp"})
 _REQUEST_METHODS = frozenset({"POST", "PUT", "PATCH", "DELETE", "HEAD", "OPTIONS", "CONNECT", "TRACE"})
 
 
-@dataclasses.dataclass
+@dataclasses.dataclass(eq=False)
 class _SentRequest:
     request: Request
     tool: str
@@ -32736,17 +32737,42 @@ class _SentRequest:
     after: float | None = None
     status: int | None = None
     reported: bool = False
+    # A later non-GET request went to the same address.
+    sent_again: bool = False
     waiter: asyncio.Future[None] | None = None
+
+    @property
+    def address(self) -> tuple[str, str]:
+        return _request_address(self.request.url)
+
+    @property
+    def answered_error(self) -> bool:
+        return self.status is not None and self.status >= 400
+
+    @property
+    def accepted(self) -> bool:
+        return self.status is not None and self.status < 400
+
+
+def _request_address(url: str) -> tuple[str, str]:
+    parsed = urlparse(url)
+    return parsed.netloc, parsed.path or "/"
 
 
 class RequestRecord:
     """The last non-GET requests this run's pages sent from the start of an acting call, and how the site answered
     each.
 
-    It listens on the context from one acting call until the next starts or the run closes, so a tab the call opens is
+    It records from one acting call until the next starts or the run closes, so a tab the call opens is
     included from its first request, a form the page sends again after the call returned is too, and a service
     worker's request is not; an answer that comes later is read off the request, and only `loaded_after_refusal`
-    waits."""
+    waits.
+
+    `_submission` is what the last submitting call that sent any request sent, one entry per address, and `_filled` the
+    field entries that no submitting call followed. `_earlier` is the submission before it, kept while all of
+    `_submission` was sent by script after its call returned: that is a form or the page's own traffic, and nothing in
+    the requests tells which.
+    The listener stays on the context between recorded calls, so a read can state that nothing went there again."""
 
     def __init__(
         self,
@@ -32768,7 +32794,14 @@ class RequestRecord:
         self._unlisted = 0
         self._unattached_logged = False
         self._running: int | None = None
-        self._stop: Callable[[], None] | None = None
+        # The call requests are recorded under: tool, turn, number, and the only addresses recorded, None for any.
+        self._recording: tuple[str, int | None, int, frozenset[tuple[str, str]] | None] | None = None
+        self._context: BrowserContext | None = None
+        self._submission: list[_SentRequest] = []
+        self._earlier: list[_SentRequest] = []
+        self._filled: list[tuple[str, int | None]] = []
+        # The calls that sent more than the record or their submission holds.
+        self._unrecorded_calls: set[int] = set()
         self._loads: PageLoadWatch | None = None
 
     # Built with the result, not in the request hook: that hook runs in Playwright's task, where the run's
@@ -32823,9 +32856,15 @@ class RequestRecord:
         if not evicted.reported:
             self._evicted += 1
         self._sent.remove(evicted)
-        if evicted.waiter is not None:
-            evicted.waiter.cancel()
+        self._stop_unheld([evicted])
         return True
+
+    def _stop_unheld(self, requests: list[_SentRequest]) -> None:
+        """Stops reading the answers of those of `requests` that neither the record nor a submission still holds."""
+        held = [*self._sent, *self._submission, *self._earlier]
+        for sent in requests:
+            if sent.waiter is not None and sent not in held:
+                sent.waiter.cancel()
 
     @staticmethod
     def _answer(sent: _SentRequest) -> str | None:
@@ -32848,9 +32887,78 @@ class RequestRecord:
         first_byte = sent.request.timing.get("responseStart", -1) if response is not None else -1
         sent.after = first_byte / 1000 if first_byte >= 0 else time.monotonic() - sent.started
 
+    def _on_request(self, request: Request) -> None:
+        try:
+            if request.method == "GET":
+                return
+            address = _request_address(request.url)
+            for held in [*self._submission, *self._earlier]:
+                if held.address == address:
+                    held.sent_again = True
+            if self._recording is None or request.service_worker is not None:
+                return
+            tool, turn, call, only_addresses = self._recording
+            if only_addresses is not None and address not in only_addresses:
+                return
+            if not self._make_room():
+                self._unrecorded_calls.add(call)
+                return
+            self._numbered += 1
+            sent = _SentRequest(
+                request,
+                tool,
+                turn,
+                call,
+                time.monotonic(),
+                self._numbered,
+                after_return=self._running != call,
+                navigation=request.is_navigation_request(),
+            )
+            with contextlib.suppress(Exception):
+                sent.page = request.frame.page
+            sent.waiter = asyncio.ensure_future(self._read_answer(sent))
+            self._sent.append(sent)
+            if only_addresses is None:
+                self._add_to_submission(sent)
+        except Exception:
+            LOG.debug("taskv3 request record request hook failed", exc_info=True)
+
+    def _add_to_submission(self, sent: _SentRequest) -> None:
+        before = [*self._submission, *self._earlier]
+        if not self._submission or self._submission[0].call != sent.call:
+            # Of two such submissions in a row the older stays: it is the one a call was seen to send, if either is.
+            if not self._earlier:
+                self._earlier = self._submission
+            self._submission, self._filled = [], []
+        if not sent.after_return or sent.navigation:
+            self._earlier = []
+        others = [held for held in self._submission if held.address != sent.address]
+        # Full, the first addresses stay: a page's own traffic keeps coming after the form was sent.
+        if len(others) < REQUEST_RECORD_MAX:
+            self._submission = [*others, sent]
+        else:
+            self._unrecorded_calls.add(sent.call)
+        self._stop_unheld(before)
+
+    def _detach(self) -> None:
+        if self._context is not None:
+            with contextlib.suppress(Exception):
+                self._context.remove_listener("request", self._on_request)
+        self._context = None
+        before = [*self._submission, *self._earlier]
+        self._submission, self._earlier, self._filled = [], [], []
+        self._stop_unheld(before)
+
+    def _begin(self, tool: str, only_addresses: frozenset[tuple[str, str]] | None = None) -> int:
+        self._calls += 1
+        self._unlisted = 0
+        self._recording = (tool, current_turn(), self._calls, only_addresses)
+        self._running = self._calls
+        return self._calls
+
     async def listen(self, tool: str) -> int | None:
         """Starts recording for one acting call, ending the previous call's recording; returns the call's number."""
-        self.stop()
+        self._pause()
         try:
             context = (await self._page_provider()).context
         except Exception:
@@ -32859,56 +32967,112 @@ class RequestRecord:
                 self._unattached_logged = True
                 LOG.info("taskv3 request record could not attach", exc_info=True)
             return None
-        self._calls += 1
-        self._unlisted = 0
-        call, turn = self._calls, current_turn()
-
-        def on_request(request: Request) -> None:
-            try:
-                if request.method == "GET" or request.service_worker is not None or not self._make_room():
-                    return
-                self._numbered += 1
-                sent = _SentRequest(
-                    request,
-                    tool,
-                    turn,
-                    call,
-                    time.monotonic(),
-                    self._numbered,
-                    after_return=self._running != call,
-                    navigation=request.is_navigation_request(),
-                )
-                with contextlib.suppress(Exception):
-                    sent.page = request.frame.page
-                sent.waiter = asyncio.ensure_future(self._read_answer(sent))
-                self._sent.append(sent)
-            except Exception:
-                LOG.debug("taskv3 request record request hook failed", exc_info=True)
-
-        def stop() -> None:
-            with contextlib.suppress(Exception):
-                context.remove_listener("request", on_request)
-
+        if context is not self._context:
+            self._detach()
         try:
             self._loads = PageLoadWatch(context)
-            # On the context, not each page: a tab the action opens sends its first requests before a listener
-            # added when the context announces the tab is on.
-            context.on("request", on_request)
+            if self._context is None:
+                # On the context, not each page: a tab the action opens sends its first requests before a listener
+                # added when the context announces the tab is on.
+                context.on("request", self._on_request)
+                self._context = context
         except Exception:
             LOG.info("taskv3 request record could not attach", exc_info=True)
             return None
-        self._running, self._stop = call, stop
-        return call
+        return self._begin(tool)
+
+    def watch(self, tool: str) -> int | None:
+        """Starts one acting call that cannot submit. Only its requests to the last submission's addresses are recorded:
+        a page can send its form again by itself once a field is typed."""
+        self._pause()
+        addresses = frozenset(sent.address for sent in [*self._submission, *self._earlier])
+        return self._begin(tool, addresses) if addresses else None
+
+    def acted(self, tool: str, may_submit: bool) -> None:
+        """An acting call succeeded. One that may have submitted ends the entries before it, whatever it sent: the form
+        may have gone by GET or to another address."""
+        if may_submit:
+            self._filled = []
+        elif tool in FILL_TOOLS and self._submission:
+            self._filled.append((tool, current_turn()))
+
+    def _unsent(self) -> tuple[list[_SentRequest], list[_SentRequest]]:
+        """The requests of the last submission and of the one before it that were not sent again, once a field was
+        filled in after them. Empty unless the site answered one of them with an error status: a field filled in after
+        an accepted form often has nothing to send."""
+        unsent = [sent for sent in self._submission if not sent.sent_again]
+        earlier = [sent for sent in self._earlier if not sent.sent_again]
+        if not self._filled or not any(sent.answered_error for sent in [*unsent, *earlier]):
+            return [], []
+        return unsent, earlier
+
+    @property
+    def unsent_statuses(self) -> list[int | None]:
+        """The answers of the requests behind the unsent line, empty when a read shows no such line."""
+        return [sent.status for group in self._unsent() for sent in group]
+
+    def _unsent_line(self) -> str | None:
+        unsent, earlier = self._unsent()
+        if not (unsent or earlier):
+            return None
+        turns: dict[str, list[int]] = {}
+        for tool, turn in self._filled:
+            seen = turns.setdefault(tool, [])
+            if turn is not None and turn not in seen:
+                seen.append(turn)
+        entries = " and ".join(
+            f"your {tool}" + (f" at turn{'s' * (len(at) > 1)} {', '.join(map(str, at[-3:]))}" if at else "")
+            for tool, at in turns.items()
+        )
+
+        def by(sent: _SentRequest) -> str:
+            return f"your {sent.tool}" + (f" at turn {sent.turn}" if sent.turn is not None else "")
+
+        def addresses(requests: list[_SentRequest]) -> str:
+            # Error statuses, then accepted ones, then unanswered. Within each, a page load and a request seen during
+            # the call come before the page's own later traffic.
+            ranked = sorted(
+                requests,
+                key=lambda sent: (not sent.answered_error, sent.status is None, not sent.navigation, sent.after_return),
+            )
+            shown, cut = ranked[:_UNSENT_ADDRESSES_SHOWN], ranked[_UNSENT_ADDRESSES_SHOWN:]
+            # Listed beside the errors: without it, an accepted form whose beacons failed reads as refused.
+            accepted = next((sent for sent in cut if sent.accepted), None)
+            if accepted is not None and not any(sent.accepted for sent in shown):
+                shown.append(accepted)
+                cut.remove(accepted)
+            listed = [
+                f"{self._shown(sent)} ({f'answered {sent.status}' if sent.status is not None else 'no answer seen'})"
+                for sent in shown
+            ]
+            if cut:
+                listed.append(f"and {len(cut)} more not listed")
+            return ", ".join(listed)
+
+        since = (
+            f"Since {by((unsent or earlier)[0])}, {entries} filled in fields. No non-GET request has gone since then to"
+        )
+        groups = [group for group in (unsent, earlier) if group]
+        unrecorded = (
+            " Some requests sent then were not recorded."
+            if any(group[0].call in self._unrecorded_calls for group in groups)
+            else ""
+        )
+        if unsent and earlier:
+            return (
+                f"{since} an address {by(earlier[0])} sent to: {addresses(earlier)}; or to one the page sent to after "
+                f"{by(unsent[0])} returned: {addresses(unsent)}.{unrecorded}"
+            )
+        return f"{since} an address that {(unsent or earlier)[0].tool} sent to: {addresses(unsent or earlier)}.{unrecorded}"
 
     def returned(self, call: int) -> None:
         """Requests sent from now on are reported as sent after `call` returned."""
         if self._running == call:
             self._running = None
 
-    def stop(self) -> None:
-        stop, self._stop, self._running = self._stop, None, None
-        if stop is not None:
-            stop()
+    def _pause(self) -> None:
+        """Ends the previous call's recording and its load watch; the request listener stays."""
+        self._recording = self._running = None
         if self._loads is not None:
             self._loads.close()
             self._loads = None
@@ -32996,6 +33160,8 @@ class RequestRecord:
                 lines.append(
                     f"{self._shown(sent)}, {by}, not answered when this result was built ({now - sent.started:.1f} s)."
                 )
+        if tool in _PAGE_READ_TOOL_NAMES and (unsent := self._unsent_line()) is not None:
+            lines.append(unsent)
         answered_on.discard(None)
         return lines, statuses, bool(own), frozenset(answered_on)
 
@@ -33081,7 +33247,8 @@ class RequestRecord:
         return RequestAnswers("\n".join(lines), answered_on, dialogs)
 
     def close(self) -> None:
-        self.stop()
+        self._pause()
+        self._detach()
         for sent in self._sent:
             if sent.waiter is not None:
                 sent.waiter.cancel()
@@ -33092,9 +33259,10 @@ def apply_request_record(
     tools: list[ToolSpec], record: RequestRecord | None, unseen_text: UnseenPageText | None = None
 ) -> None:
     """Every call that may submit starts recording the non-GET requests the run's pages send; every result reports the
-    record's answers it has not reported yet, and a read also the requests still unanswered. A result that reports an
-    answer from the page the call ended on also quotes that page when no read showed it to the model. Every result also
-    reports the browser dialogs no result has reported yet."""
+    record's answers it has not reported yet, and a read also the requests still unanswered and, once fields were
+    filled in after a submission the site answered with an error status, that nothing has gone to its addresses since.
+    A result that reports an answer from the page the call ended on also quotes that page when no read showed it to
+    the model. Every result also reports the browser dialogs no result has reported yet."""
     if record is None:
         return
     for tool_spec in tools:
@@ -33106,13 +33274,13 @@ def apply_request_record(
             _handler: Callable[[dict[str, Any]], Awaitable[ToolResult]] = tool_spec.handler,
             _tool_name: str = tool_spec.name,
         ) -> ToolResult:
-            call = None
+            call = watched = None
             wait = unseen_text.during_wait if unseen_text is not None else None
             began = wait.started if wait is not None else time.monotonic()
             if _may_submit(_tool_name, args):
                 call = await record.listen(_tool_name)
             elif _tool_name not in _REQUEST_RECORD_PASSIVE:
-                record.stop()
+                watched = record.watch(_tool_name)
 
             answered = False
 
@@ -33129,6 +33297,7 @@ def apply_request_record(
                     lines=len(lines),
                     own=int(own),
                     statuses=statuses,
+                    unsent=record.unsent_statuses,
                     dialogs=len(dialogs),
                     tool_call_seq=current_tool_call_seq(),
                 )
@@ -33147,8 +33316,10 @@ def apply_request_record(
                     set_request_record_on_error(answers.lines, answers.dialogs)
                 raise
             finally:
-                if call is not None:
-                    record.returned(call)
+                if (started := call or watched) is not None:
+                    record.returned(started)
+            if result.status == "ok":
+                record.acted(_tool_name, _may_submit(_tool_name, args))
             answers = report()
             if answers is None:
                 # A deadline can still fire after the handler returns, when the result here is discarded.
