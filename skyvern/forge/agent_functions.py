@@ -722,15 +722,23 @@ async def _get_cached_svg_shape(svg_key: str, *, use_local_cache: bool = True) -
     return svg_shape
 
 
+def _unshared_key(key: str) -> str:
+    """Where this process keeps a description that no other organization may get."""
+    return f"unshared-{skyvern_context.ensure_context().organization_id}-{key}"
+
+
 async def _set_svg_cache(
     svg_key: str,
     svg_shape: str,
     *,
     ex: int | timedelta | None = CACHE_EXPIRE_TIME,
     cache_locally: bool = True,
+    shared: bool = True,
 ) -> None:
     if cache_locally:
-        _cache_svg_shape_locally(svg_key, svg_shape, ex=ex)
+        _cache_svg_shape_locally(svg_key if shared else _unshared_key(svg_key), svg_shape, ex=ex)
+    if not shared:
+        return
     try:
         await app.CACHE.set(svg_key, svg_shape, ex=ex)
     except Exception:
@@ -746,7 +754,11 @@ async def _set_css_shape_cache(
     css_shape: str,
     *,
     ex: int | timedelta | None = CACHE_EXPIRE_TIME,
+    shared: bool = True,
 ) -> None:
+    if not shared:
+        _cache_svg_shape_locally(_unshared_key(shape_key), css_shape, ex=ex)
+        return
     try:
         await app.CACHE.set(shape_key, css_shape, ex=ex)
     except Exception:
@@ -910,6 +922,7 @@ async def _convert_svg_to_string(
     svg_html: str | None = None,
     svg_key: str | None = None,
     llm_api_handler: LLMAPIHandler | None = None,
+    shared: bool = True,
 ) -> None:
     """Convert an SVG element to a string description. Assumes element has already passed eligibility checks."""
     element_id = element.get("id", "")
@@ -921,7 +934,8 @@ async def _convert_svg_to_string(
     refresh_svg_cache = False
     use_cache_resilience = not await _is_svg_convert_cache_resilience_disabled()
     async with _svg_conversion_lock_scope(svg_key, use_lock=use_cache_resilience):
-        svg_shape = await _get_cached_svg_shape(svg_key, use_local_cache=use_cache_resilience)
+        svg_shape = None if shared else _get_svg_shape_from_local_cache(_unshared_key(svg_key))
+        svg_shape = svg_shape or await _get_cached_svg_shape(svg_key, use_local_cache=use_cache_resilience)
 
         if svg_shape:
             LOG.debug("SVG loaded from cache", element_id=element_id, key=svg_key, shape=svg_shape)
@@ -961,7 +975,7 @@ async def _convert_svg_to_string(
                     if not svg_shape or not recognized:
                         raise Exception("Empty or unrecognized SVG shape replied by secondary llm")
                     LOG.info("SVG converted by LLM", element_id=element_id, key=svg_key, shape=svg_shape)
-                    await _set_svg_cache(svg_key, svg_shape, cache_locally=use_cache_resilience)
+                    await _set_svg_cache(svg_key, svg_shape, cache_locally=use_cache_resilience, shared=shared)
                     break
                 except LLMProviderError:
                     LOG.info(
@@ -978,6 +992,7 @@ async def _convert_svg_to_string(
                             INVALID_SHAPE,
                             ex=timedelta(hours=1),
                             cache_locally=use_cache_resilience,
+                            shared=shared,
                         )
                     else:
                         await asyncio.sleep(0.5 * (2**retry))
@@ -1003,6 +1018,7 @@ async def _convert_svg_to_string(
                             INVALID_SHAPE,
                             ex=timedelta(weeks=1),
                             cache_locally=use_cache_resilience,
+                            shared=shared,
                         )
                     else:
                         await asyncio.sleep(0.5 * (2**retry))
@@ -1020,7 +1036,7 @@ async def _convert_svg_to_string(
     if svg_shape != INVALID_SHAPE:
         # refresh the cache expiration
         if refresh_svg_cache:
-            await _set_svg_cache(svg_key, svg_shape, cache_locally=use_cache_resilience)
+            await _set_svg_cache(svg_key, svg_shape, cache_locally=use_cache_resilience, shared=shared)
         element["attributes"]["alt"] = svg_shape
     if "children" in element:
         del element["children"]
@@ -1035,6 +1051,7 @@ async def _convert_css_shape_to_string(
     *,
     llm_api_handler: LLMAPIHandler | None = None,
     screenshot_admission: asyncio.Semaphore | None = None,
+    shared: bool = True,
 ) -> None:
     element_id: str = element.get("id", "")
 
@@ -1045,9 +1062,9 @@ async def _convert_css_shape_to_string(
     shape_hash = hash_object.hexdigest()
     shape_key = _get_shape_cache_key(shape_hash)
 
-    css_shape: str | None = None
+    css_shape: str | None = None if shared else _get_svg_shape_from_local_cache(_unshared_key(shape_key))
     try:
-        css_shape = await app.CACHE.get(shape_key)
+        css_shape = css_shape or await app.CACHE.get(shape_key)
     except Exception:
         LOG.warning(
             "Failed to loaded CSS shape cache",
@@ -1127,7 +1144,7 @@ async def _convert_css_shape_to_string(
                     if not css_shape or not recognized:
                         raise Exception("Empty or unrecognized css shape replied by secondary llm")
                     LOG.info("CSS Shape converted by LLM", element_id=element_id, key=shape_key, shape=css_shape)
-                    await _set_css_shape_cache(shape_key, css_shape)
+                    await _set_css_shape_cache(shape_key, css_shape, shared=shared)
                     break
                 except LLMProviderError:
                     LOG.info(
@@ -1139,7 +1156,7 @@ async def _convert_css_shape_to_string(
                     )
                     if retry == CSS_SHAPE_CONVERTION_ATTEMPTS - 1:
                         # set the invalid css shape to cache to avoid retry in the near future
-                        await _set_css_shape_cache(shape_key, INVALID_SHAPE, ex=timedelta(hours=1))
+                        await _set_css_shape_cache(shape_key, INVALID_SHAPE, ex=timedelta(hours=1), shared=shared)
                 except asyncio.TimeoutError:
                     LOG.warning(
                         "Timeout to call LLM to parse css shape. Going to abort the convertion directly.",
@@ -1158,7 +1175,7 @@ async def _convert_css_shape_to_string(
                     )
                     if retry == CSS_SHAPE_CONVERTION_ATTEMPTS - 1:
                         # set the invalid css shape to cache to avoid retry in the near future
-                        await _set_css_shape_cache(shape_key, INVALID_SHAPE, ex=timedelta(weeks=1))
+                        await _set_css_shape_cache(shape_key, INVALID_SHAPE, ex=timedelta(weeks=1), shared=shared)
             else:
                 LOG.info(
                     "Max css shape convertion retry, going to abort the convertion.",
@@ -1181,7 +1198,7 @@ async def _convert_css_shape_to_string(
         element["attributes"] = dict()
     if css_shape != INVALID_SHAPE:
         # refresh the cache expiration
-        await _set_css_shape_cache(shape_key, css_shape)
+        await _set_css_shape_cache(shape_key, css_shape, shared=shared)
         element["attributes"]["shape-description"] = css_shape
     return None
 
@@ -2189,8 +2206,9 @@ class AgentFunction:
         return True
 
     def may_record_runs(self, organization_id: str | None) -> bool:
-        """Whether this organization's runs may make and store recordings: videos, pictures, page copies, model
-        text, console logs and network logs. Script files, PDFs and downloads are always stored."""
+        """Whether this organization's runs may be recorded: videos, pictures, page copies, model text, console logs
+        and network logs, as files, in the database or in our logs. Inputs, results, script files, PDFs and downloads
+        always stay."""
         return True
 
     async def resolve_recording_video_size(
@@ -4170,6 +4188,8 @@ class AgentFunction:
             svg_css_converter_llm_api_handler = None
             if settings.ENABLE_CSS_SVG_PARSING and _svg_css_converter_llm_api_handler_available():
                 svg_css_converter_llm_api_handler = _get_org_aware_svg_css_converter_llm_api_handler()
+            # All organizations share the stored descriptions of icons, and one can repeat a text of the page.
+            shared = self.may_record_runs(context.organization_id)
             # page won't be in the context.frame_index_map, so the index is going to be 0
             skyvern_frame = await SkyvernFrame.create_instance(frame=frame, engine_selection=engine_selection)
             current_frame_index = context.frame_index_map.get(frame, 0)
@@ -4227,6 +4247,7 @@ class AgentFunction:
                             step=step,
                             llm_api_handler=svg_css_converter_llm_api_handler,
                             screenshot_admission=css_shape_screenshot_admission,
+                            shared=shared,
                         )
                         for elem, sf in eligible_css_shapes
                     ]
@@ -4249,6 +4270,7 @@ class AgentFunction:
                         svg_html=svg_html,
                         svg_key=svg_key,
                         llm_api_handler=svg_css_converter_llm_api_handler,
+                        shared=shared,
                     )
 
                 svg_representatives, svg_duplicates = _partition_svgs_by_cache_key(

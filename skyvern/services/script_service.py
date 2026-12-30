@@ -63,6 +63,7 @@ from skyvern.forge.sdk.artifact.models import ArtifactType
 from skyvern.forge.sdk.artifact.storage.base import get_download_retry_started_at, is_file_from_retry_attempt
 from skyvern.forge.sdk.core import skyvern_context
 from skyvern.forge.sdk.core.hashing import diagnostic_fingerprint
+from skyvern.forge.sdk.db import unstored_run_texts
 from skyvern.forge.sdk.db.enums import TaskType, is_recipe_billing_workflow_run_trigger_type
 from skyvern.forge.sdk.executor.run_liveness import (
     block_outcome_authority,
@@ -124,6 +125,7 @@ from skyvern.forge.sdk.workflow.models.block import (
     render_failure_reason,
     render_failure_record,
     task_block_failure_category,
+    without_explanations,
 )
 from skyvern.forge.sdk.workflow.models.parameter import (
     PARAMETER_TYPE,
@@ -872,6 +874,7 @@ async def _record_output_parameter_value(
     workflow_id: str,
     organization_id: str,
     output: dict[str, Any] | list | str | None,
+    stored_output: dict[str, Any] | list | str | None,
     label: str | None = None,
 ) -> OutputParameter | None:
     if not label:
@@ -904,7 +907,10 @@ async def _record_output_parameter_value(
     await app.DATABASE.workflow_runs.create_or_update_workflow_run_output_parameter(
         workflow_run_id=workflow_run_id,
         output_parameter_id=output_parameter.output_parameter_id,
-        value=output,
+        value=stored_output,
+    )
+    unstored_run_texts.hand_to_parent(
+        output_parameter.output_parameter_id, output, row_is_whole=stored_output is output
     )
     return output_parameter
 
@@ -1125,12 +1131,15 @@ async def _update_workflow_block(
         )
         if browser_connection_lost:
             error_codes = list(dict.fromkeys([*(error_codes or []), BROWSER_CONNECTION_LOST_ERROR_CODE]))
+        stored_output = final_output
+        if workflow_run_block_id == context.parent_workflow_run_block_id:
+            stored_output = _stored_loop_output(context.workflow_run_id, context.organization_id, label, final_output)
         updated_block = await app.DATABASE.observer.update_workflow_run_block(
             workflow_run_block_id=workflow_run_block_id,
             organization_id=context.organization_id if context else None,
             status=status,
             failure_reason=failure_reason,
-            output=final_output,
+            output=stored_output,
             ai_fallback_triggered=ai_fallback_triggered,
             error_codes=[BROWSER_CONNECTION_LOST_ERROR_CODE] if browser_connection_lost else None,
             outcome_authority_for_run=block_outcome_authority,
@@ -1154,6 +1163,7 @@ async def _update_workflow_block(
             context.workflow_id,
             context.organization_id,
             final_output,
+            stored_output,
             label,
         )
 
@@ -1231,6 +1241,15 @@ async def _run_cached_function(cached_fn: Callable, *, login_label: str | None =
     if login_label is not None:
         await _record_authored_login_credentials(login_label)
     return await cached_fn(page=run_context.page, context=run_context)
+
+
+def _stored_loop_output(workflow_run_id: str, organization_id: str, label: str | None, output: Any) -> Any:
+    """The copy of a loop's output that the database keeps; the running workflow keeps the whole one."""
+    if app.AGENT_FUNCTION.may_record_runs(organization_id):
+        return output
+    workflow = app.WORKFLOW_CONTEXT_MANAGER.get_workflow_run_context(workflow_run_id).workflow
+    loop_block = _find_block_definition(workflow.workflow_definition.blocks, label) if workflow and label else None
+    return without_explanations(loop_block, output)
 
 
 def _append_to_loop_output(

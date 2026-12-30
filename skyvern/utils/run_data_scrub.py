@@ -20,6 +20,7 @@ from cachetools import TTLCache
 from pydantic.deprecated.json import pydantic_encoder
 
 from skyvern.config import settings
+from skyvern.constants import SCRUBBED_VALUE
 from skyvern.exceptions import WorkflowRunContextNotInitialized
 from skyvern.forge import app
 from skyvern.forge.sdk.artifact.models import ArtifactType
@@ -527,6 +528,9 @@ _ERROR_ROW_MACHINE_KEYS: tuple[str, ...] = ("error_type", "error_code")
 # code and confidence. Its `reasoning` can quote the run's failure text.
 _FAILURE_CATEGORY_MACHINE_KEYS: tuple[str, ...] = ("category", "confidence_float", "reason_code")
 
+# Keys of a step's output that hold what the page showed and the model wrote; the others are codes, counts and times.
+_STEP_OUTPUT_CONTENTS: frozenset[str] = frozenset({"action_results", "actions_and_results", "browser_metadata"})
+
 # Block output keys read back by the engine: the terminal outcome copies failure_category onto the run, and the
 # download count subtracts the generated and withdrawn file ids. A withheld output keeps them, less their free text.
 _BLOCK_OUTPUT_WITHHELD_KEPT_KEYS: frozenset[str] = frozenset(
@@ -735,6 +739,36 @@ def stored_text_matches(stored: str | None, original: str | None, workflow_run_i
     if stored == _withheld_text(original.encode("utf-8", errors="surrogatepass")):
         return True
     return stored == scrub_run_text(original, workflow_run_id)
+
+
+def stored_run_copy(value: Any, *, organization_id: str | None) -> Any:
+    """`value` as its row holds it: for an organization whose runs are not recorded, a fixed text or nothing."""
+    if not value or app.AGENT_FUNCTION.may_record_runs(organization_id):
+        return value
+    return SCRUBBED_VALUE if isinstance(value, str) else None
+
+
+def stored_step_output(output: dict[str, Any], *, organization_id: str | None) -> dict[str, Any]:
+    """A step's output as its row holds it: for such an organization, without the page's and the model's texts."""
+    if app.AGENT_FUNCTION.may_record_runs(organization_id):
+        return output
+    kept = {key: value for key, value in output.items() if key not in _STEP_OUTPUT_CONTENTS}
+    kept["errors"] = [{**error, "reasoning": SCRUBBED_VALUE} for error in output.get("errors", [])]
+    if still_loading := output.get("page_still_loading"):
+        kept["page_still_loading"] = {**still_loading, "requests": []}
+    return kept
+
+
+def only_decision(answer: Any) -> Any:
+    """What stays of a model's answer on conditions: the number and the result of each, and nothing else it wrote."""
+    if isinstance(answer, list):
+        return [only_decision(entry) for entry in answer]
+    if not isinstance(answer, dict):
+        return answer if isinstance(answer, bool) else None
+    if "evaluations" in answer:
+        return {"evaluations": only_decision(answer["evaluations"])}
+    kept = {"condition_index": int, "result": bool}
+    return {key: answer[key] for key, kind in kept.items() if type(answer.get(key)) is kind}
 
 
 def scrub_run_value(obj: Any, workflow_run_id: str | None = None, *, redacted_inputs: bool = True) -> Any:

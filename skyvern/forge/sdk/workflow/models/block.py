@@ -243,6 +243,7 @@ from skyvern.forge.sdk.core.aiohttp_helper import aiohttp_request
 from skyvern.forge.sdk.core.hashing import diagnostic_fingerprint
 from skyvern.forge.sdk.core.skyvern_context import SkyvernContext
 from skyvern.forge.sdk.credential_site_policy import LoginSite, describe_release_scope
+from skyvern.forge.sdk.db import unstored_run_texts
 from skyvern.forge.sdk.db.datetime_utils import naive_utc_now
 from skyvern.forge.sdk.db.enums import TaskType, WorkflowRunStatus
 from skyvern.forge.sdk.db.exceptions import NotFoundError
@@ -262,7 +263,7 @@ from skyvern.forge.sdk.experimentation.workflow_block_engine import (
     task_v3_disabled,
     workflow_block_engine_override,
 )
-from skyvern.forge.sdk.forge_log import exception_log_fields
+from skyvern.forge.sdk.forge_log import exception_log_fields, may_log_run_texts
 from skyvern.forge.sdk.integrations.connected_accounts import resolve_account_token
 from skyvern.forge.sdk.integrations.credential_resolution import CONNECT_ACCOUNT_DIRECTLY, is_retired_account_id
 from skyvern.forge.sdk.models import Step, StepStatus
@@ -376,6 +377,7 @@ from skyvern.forge.sdk.workflow.exceptions import (
     RenderFailureKind,
     TemplateRenderCause,
     WorksheetNotFound,
+    has_render_failure_record,
 )
 from skyvern.forge.sdk.workflow.loop_download_filter import (
     DOWNLOADED_FILE_SIGS_KEY,
@@ -523,6 +525,7 @@ from skyvern.services.error_detection_service import detect_user_defined_errors_
 from skyvern.utils.contained_effects import contained_effect
 from skyvern.utils.parquet_export import ParquetExportError, export_parquet_records
 from skyvern.utils.prompt_engine import PROMPT_HARD_CEILING_TOKENS
+from skyvern.utils.run_data_scrub import only_decision
 from skyvern.utils.secret_redaction import (
     MIN_NUMERIC_SECRET_LENGTH,
     MIN_SECRET_LENGTH,
@@ -1532,6 +1535,10 @@ class Block(BaseModel, abc.ABC):
     _agent_smtp_isolation: bool = PrivateAttr(default=False)
     # Names the parent agent step resolves before the run's files, so its code child's read_run_file hides them too.
     _run_file_reserved_names: frozenset[str] = PrivateAttr(default=frozenset())
+    # Set, for an organization without recordings, on a block that decides a condition, on a loop, on an agent step, on
+    # a block that runs another workflow, and on a block whose template fails: its rows get `_stored_output`, without
+    # what a model wrote, and only the running workflow has the whole output.
+    _stores_only_decision: bool = PrivateAttr(default=False)
 
     # Fields this class renders as Jinja. Declared per class; the effective set is the
     # union over the MRO, so a subclass never shadows what its base renders.
@@ -1768,6 +1775,20 @@ class Block(BaseModel, abc.ABC):
 
         return own_llm_key
 
+    def _stored_output(self, output: Any) -> Any:
+        """The copy of this block's output that the database keeps; the running workflow keeps the whole one."""
+        return without_explanations(self, output) if self._stores_only_decision else output
+
+    async def _write_output_row(self, workflow_run_id: str, output: Any) -> None:
+        await app.DATABASE.workflow_runs.create_or_update_workflow_run_output_parameter(
+            workflow_run_id=workflow_run_id,
+            output_parameter_id=self.output_parameter.output_parameter_id,
+            value=self._stored_output(output),
+        )
+        unstored_run_texts.hand_to_parent(
+            self.output_parameter.output_parameter_id, output, row_is_whole=not self._stores_only_decision
+        )
+
     async def record_output_parameter_value(
         self,
         workflow_run_context: WorkflowRunContext,
@@ -1781,11 +1802,7 @@ class Block(BaseModel, abc.ABC):
         self._output_recorded_this_execution = True
         if run_lease_tasks_enabled() and await run_lease_lost(workflow_run_id):
             return
-        await app.DATABASE.workflow_runs.create_or_update_workflow_run_output_parameter(
-            workflow_run_id=workflow_run_id,
-            output_parameter_id=self.output_parameter.output_parameter_id,
-            value=value,
-        )
+        await self._write_output_row(workflow_run_id, value)
         LOG.info(
             "Registered output parameter value",
             sampling=True,
@@ -1817,6 +1834,7 @@ class Block(BaseModel, abc.ABC):
         # Blocks that re-raise a formatting error as another exception type keep the original on __cause__.
         format_exc = _exception_in_cause_chain(exc, FailedToFormatJinjaStyleParameter)
         if format_exc is not None and format_exc.available_keys:
+            self._stores_only_decision = not app.AGENT_FUNCTION.may_record_runs(workflow_run_context.organization_id)
             failure_output["available_keys"] = [
                 self._redact_registered_secrets(key, workflow_run_context) for key in format_exc.available_keys
             ]
@@ -1867,7 +1885,7 @@ class Block(BaseModel, abc.ABC):
         if workflow_run_block_id:
             await app.DATABASE.observer.update_workflow_run_block(
                 workflow_run_block_id=workflow_run_block_id,
-                output=output_parameter_value,
+                output=self._stored_output(output_parameter_value),
                 status=status,
                 failure_reason=failure_reason,
                 organization_id=organization_id,
@@ -2373,6 +2391,9 @@ class Block(BaseModel, abc.ABC):
     ) -> None:
         if self.block_type in {BlockType.CODE, BlockType.FOR_LOOP, BlockType.WHILE_LOOP, BlockType.WEB_SEARCH}:
             return
+        # A description retells the block's rendered values, so it isn't made where they are not stored.
+        if not app.AGENT_FUNCTION.may_record_runs(organization_id):
+            return
         # The description prompt carries the block's recipients, subject and body to an LLM and into its logs.
         if isinstance(self, SendEmailBlock) and self.transport in (EmailTransport.GMAIL, EmailTransport.OUTLOOK):
             return
@@ -2581,6 +2602,7 @@ class Block(BaseModel, abc.ABC):
         # execute_safe raises before any child work.
         otel_trace.get_current_span().set_attribute("block_type", self.block_type.value)
         self._output_recorded_this_execution = False
+        self._stores_only_decision = False
         self._typed_new_account_passwords = []
         workflow_run_block_id = None
         engine: RunEngine | None = None
@@ -5006,11 +5028,7 @@ class ForLoopBlock(Block):
             output_parameter_id=self.output_parameter.output_parameter_id,
         )
         try:
-            await app.DATABASE.workflow_runs.create_or_update_workflow_run_output_parameter(
-                workflow_run_id=workflow_run_id,
-                output_parameter_id=self.output_parameter.output_parameter_id,
-                value=outputs_with_loop_values,
-            )
+            await self._write_output_row(workflow_run_id, outputs_with_loop_values)
         except Exception:
             LOG.warning(
                 "Failed to incrementally persist for-loop output",
@@ -5470,6 +5488,7 @@ class ForLoopBlock(Block):
         **kwargs: dict,
     ) -> BlockResult:
         workflow_run_context = self.get_workflow_run_context(workflow_run_id)
+        self._stores_only_decision = not app.AGENT_FUNCTION.may_record_runs(organization_id)
         try:
             loop_over_values = await self.get_loop_over_parameter_values(
                 workflow_run_context=workflow_run_context,
@@ -5731,11 +5750,7 @@ class WhileLoopBlock(Block):
             output_parameter_id=self.output_parameter.output_parameter_id,
         )
         try:
-            await app.DATABASE.workflow_runs.create_or_update_workflow_run_output_parameter(
-                workflow_run_id=workflow_run_id,
-                output_parameter_id=self.output_parameter.output_parameter_id,
-                value=outputs_with_loop_values,
-            )
+            await self._write_output_row(workflow_run_id, outputs_with_loop_values)
         except Exception:
             LOG.warning(
                 "Failed to incrementally persist while-loop output",
@@ -6217,6 +6232,7 @@ class WhileLoopBlock(Block):
         **kwargs: dict,
     ) -> BlockResult:
         workflow_run_context = self.get_workflow_run_context(workflow_run_id)
+        self._stores_only_decision = not app.AGENT_FUNCTION.may_record_runs(organization_id)
 
         if not self.loop_blocks:
             LOG.info(
@@ -6777,18 +6793,19 @@ def _register_code_block_secret(workflow_run_context: WorkflowRunContext, value:
     workflow_run_context.register_runtime_otp_value(value)
 
 
-def _code_block_safe_print(
-    *values: Any,
-    parameters: dict[str, Any],
-    sep: str = " ",
-    end: str = "\n",
-    file: Any = None,
-    flush: bool = False,
-) -> None:
-    del file
-    rendered = io.StringIO()
-    print(*values, sep=sep, end=end, file=rendered, flush=flush)
-    print(app.AGENT_FUNCTION.redact_codeblock_parameter_values(rendered.getvalue(), parameters), end="", flush=flush)
+def _bind_code_block_print(organization_id: str | None, parameters: dict[str, Any]) -> Callable[..., None]:
+    """A closure, not a partial: block code can reach a partial's .keywords and change what it is bound to."""
+
+    def safe_print(*values: Any, sep: str = " ", end: str = "\n", file: Any = None, flush: bool = False) -> None:
+        del file
+        rendered = io.StringIO()
+        print(*values, sep=sep, end=end, file=rendered, flush=flush)
+        # Our logs collect whatever this process prints.
+        if may_log_run_texts({"organization_id": organization_id}):
+            text = app.AGENT_FUNCTION.redact_codeblock_parameter_values(rendered.getvalue(), parameters)
+            print(text, end="", flush=flush)
+
+    return safe_print
 
 
 def is_registered_secret(value: str, workflow_run_context: WorkflowRunContext) -> bool:
@@ -8677,10 +8694,9 @@ class CodeBlock(Block):
         code = textwrap.indent(textwrap.dedent(code), "    ")
         runtime_variables: dict[str, Callable[[], Awaitable[dict[str, Any]]]] = {}
         safe_vars = self.build_safe_vars()
-        # Built fresh for print alone: block code can reach a partial's .keywords and empty this dict.
-        safe_vars["print"] = partial(
-            _code_block_safe_print,
-            parameters=app.AGENT_FUNCTION.codeblock_credential_redaction_parameters(
+        safe_vars["print"] = _bind_code_block_print(
+            organization_id,
+            app.AGENT_FUNCTION.codeblock_credential_redaction_parameters(
                 app.AGENT_FUNCTION.serialize_codeblock_parameters(parameters or {}), credential_parameter_keys
             ),
         )
@@ -23490,6 +23506,69 @@ def _trim_branch_evaluations(branch_evaluations: list[dict] | None) -> list[dict
     return trimmed
 
 
+def _value_without_explanations(value: Any) -> Any:
+    """A loop's value, or an output of no known block, as a row keeps it: the outputs in it lose the model's words."""
+    if isinstance(value, (list, tuple)):
+        return [_value_without_explanations(one) for one in value]
+    if not isinstance(value, dict):
+        return value
+    left_out: frozenset[str] = frozenset()
+    if CONDITIONAL_DEBUG_OUTPUT_FIELDS <= value.keys():
+        left_out = CONDITIONAL_DEBUG_OUTPUT_FIELDS
+    elif {"tool_calls", "stop_reason"} <= value.keys():
+        left_out = frozenset({"tool_calls"})
+    elif has_render_failure_record(value):
+        left_out = frozenset({"available_keys"})
+    return {key: None if key in left_out else _value_without_explanations(one) for key, one in value.items()}
+
+
+def without_explanations(block: Block | None, output: Any) -> Any:
+    """`output` of `block` with each decision in it, but not with what a model wrote about the decision."""
+    if block is None:
+        return _value_without_explanations(output)
+    if has_render_failure_record(output):
+        # The names that a failed template could have used can be a model's own words. The rounds come from a while loop
+        # of saved code whose condition has a wrong name.
+        return {
+            key: without_explanations(block, value) if key == "loop_output_values" else value
+            for key, value in output.items()
+            if key != "available_keys"
+        }
+    if isinstance(block, (ForLoopBlock, WhileLoopBlock)) and isinstance(output, list):
+        children = {child.output_parameter.key: child for child in block.loop_blocks}
+
+        def stored(entry: dict[str, Any]) -> dict[str, Any]:
+            if not (parameter := entry["output_parameter"]):
+                return entry
+            # Saved code can run a step that the workflow's definition doesn't have.
+            child = children.get(parameter["key"])
+            entry = {**entry, "output_value": without_explanations(child, entry["output_value"])}
+            if "loop_value" in entry:
+                entry["loop_value"] = _value_without_explanations(entry["loop_value"])
+            return entry
+
+        return [[stored(entry) for entry in iteration] for iteration in output]
+    if isinstance(block, ConditionalBlock) and isinstance(output, dict) and "evaluations" in output:
+        evaluations = [
+            {key: None if key == "rendered_expression" else value for key, value in evaluation.items()}
+            for evaluation in output["evaluations"] or []
+        ]
+        return {**output, "evaluations": evaluations or None, "llm_prompt": None, "llm_response": None}
+    if isinstance(block, BaseTaskBlock) and block._stores_only_decision and output:
+        # Either the output of a task or the model's bare answer.
+        if not isinstance(output, dict) or output.keys() - TaskOutput.model_fields.keys():
+            return only_decision(output)
+        return {**output, "extracted_information": only_decision(output.get("extracted_information"))}
+    if block.block_type == BlockType.AGENT_STEP and isinstance(output, dict) and "tool_calls" in output:
+        ours = ("tool", "block_type", "label", "status")
+        calls = [{key: call[key] for key in ours if key in call} for call in output["tool_calls"]]
+        return {**output, "tool_calls": calls}
+    if isinstance(block, WorkflowTriggerBlock) and isinstance(output, dict) and "outputs" in output:
+        # As the child's own rows hold them.
+        return {**output, "outputs": unstored_run_texts.recall(output.get("workflow_run_id"), "outputs")}
+    return output
+
+
 class BranchCondition(BaseModel):
     """Represents a single conditional branch edge within a ConditionalBlock."""
 
@@ -23680,6 +23759,7 @@ async def _evaluate_prompt_branch_conditions_batch(
         extraction_block._allow_blank_start = True
         extraction_block.mark_data_extraction_goal_prerendered()
         extraction_block.mark_internal_evaluation(branch_check=True)
+        extraction_block._stores_only_decision = not app.AGENT_FUNCTION.may_record_runs(organization_id)
 
         LOG.info(
             "Conditional branch ExtractionBlock created (batched)",
@@ -24100,6 +24180,7 @@ class ConditionalBlock(Block):
                         next_label,
                     )
 
+        self._stores_only_decision = not app.AGENT_FUNCTION.may_record_runs(organization_id)
         branch_metadata: BlockMetadata = {
             "branch_taken": next_block_label,
             "branch_index": matched_index,
@@ -24421,6 +24502,7 @@ class WorkflowTriggerBlock(Block):
         from skyvern.forge.sdk.workflow.models.workflow import WorkflowRequestBody, WorkflowRunStatus  # noqa: PLC0415
 
         workflow_run_context = self.get_workflow_run_context(workflow_run_id)
+        self._stores_only_decision = not app.AGENT_FUNCTION.may_record_runs(organization_id)
 
         # Helper to record output and build a failed block result in one step.
         # This ensures downstream blocks referencing block_X_output see the
@@ -24671,7 +24753,10 @@ class WorkflowTriggerBlock(Block):
                     )
 
                     try:
-                        with _child_on_desktop(run_desktop, organization_id, workflow_run_id, triggered_run_id):
+                        with (
+                            _child_on_desktop(run_desktop, organization_id, workflow_run_id, triggered_run_id),
+                            unstored_run_texts.whole_outputs_of_child() as whole_outputs,
+                        ):
                             # The opt-out flag is persisted on the child's workflow_run row at
                             # spawn time (setup_workflow_run above), so execute_workflow reads
                             # it from the DB. This works identically for sync and async triggers.
@@ -24701,6 +24786,13 @@ class WorkflowTriggerBlock(Block):
                             for output_param, run_output_param in child_output_params:
                                 child_outputs[output_param.key] = run_output_param.value
                             output_data["outputs"] = child_outputs
+                            if self._stores_only_decision:
+                                unstored_run_texts.remember(triggered_run_id, "outputs", child_outputs)
+                                output_data["outputs"] = child_outputs | {
+                                    output_param.key: whole_outputs[output_param.output_parameter_id]
+                                    for output_param, _ in child_output_params
+                                    if output_param.output_parameter_id in whole_outputs
+                                }
                         except Exception:
                             LOG.warning(
                                 "Failed to fetch child workflow outputs",
