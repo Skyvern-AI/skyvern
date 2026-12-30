@@ -3663,32 +3663,46 @@ async def test_a_navigate_onto_a_ready_document_lets_the_rest_of_its_batch_run()
 
 
 @pytest.mark.asyncio
-async def test_page_probe_change_across_failed_call_stops_batch() -> None:
+@pytest.mark.parametrize(
+    ("first", "after", "ran"),
+    [
+        pytest.param("click", "/form|doc-2", 0, id="failed_call"),
+        pytest.param("select_combobox", "/other|doc-2", 0, id="fill_opened_another_page"),
+        pytest.param("select_combobox", "/form?picked=1|doc-1", 1, id="fill_changed_only_the_address"),
+    ],
+)
+async def test_page_probe_change_across_a_call_stops_batch(first: str, after: str, ran: int) -> None:
     # A billable tool's error carries no data flag, but the page_probe sampled before and after the
-    # dispatch shows the page changed underneath it -- still poisoning.
+    # dispatch shows the page changed underneath it -- still poisoning. An ok fill says only that the
+    # address changed, which a pick can do on the same document.
     click_calls: list[tuple[str, dict[str, Any]]] = []
     type_calls: list[tuple[str, dict[str, Any]]] = []
     probe_calls = {"n": 0}
 
     async def probe() -> str | None:
         probe_calls["n"] += 1
-        return "A" if probe_calls["n"] == 1 else "B"
+        return "/form|doc-1" if probe_calls["n"] == 1 else after
+
+    async def fill(args: dict[str, Any]) -> ToolResult:
+        return ToolResult.ok("selected", data={"address_changed": True})
 
     tools = [
         _erroring_tool("click", click_calls, billable=True),
+        ToolSpec(name="select_combobox", description="s", parameters={}, handler=fill),
         _recording_tool("type", type_calls),
         make_finish_tool(),
     ]
     script = [
-        [("click", {"selector": "#ok"}), ("type", {"selector": "#x"})],
+        [(first, {"selector": "#ok"}), ("type", {"selector": "#x"})],
         [("finish", {"status": "completed", "reason": "recovered"})],
     ]
     outcome, _ = await _run(script, tools, page_probe=probe)
 
     assert outcome.status == "completed"
-    assert len(type_calls) == 0  # the probe changed across the failed call -- batch stopped
+    assert len(type_calls) == ran
     turn1_tool_msgs = [m for m in outcome.messages if m.get("role") == "tool"]
-    assert any(m.get("name") == "type" and "skipped" in m["content"] for m in turn1_tool_msgs)
+    skipped = any(m.get("name") == "type" and "skipped" in m["content"] for m in turn1_tool_msgs)
+    assert skipped == (ran == 0)
 
 
 @pytest.mark.asyncio
