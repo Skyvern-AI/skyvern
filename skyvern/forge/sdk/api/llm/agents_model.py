@@ -7,6 +7,7 @@ import json
 import math
 import re
 import time
+import uuid
 from collections.abc import AsyncIterator, Callable, Iterator, Sequence
 from dataclasses import dataclass, field, replace
 from itertools import count
@@ -35,6 +36,7 @@ from agents.usage import Usage
 from litellm.completion_extras import responses_api_bridge
 from litellm.litellm_core_utils.core_helpers import safe_deep_copy
 from litellm.types.llms.openai import ResponsesAPIResponse
+from litellm.types.utils import Choices as LiteLLMChoices
 from litellm.types.utils import ModelResponse as LiteLLMModelResponse
 from litellm.types.utils import Usage as LiteLLMUsage
 from litellm.utils import CustomStreamWrapper
@@ -451,11 +453,14 @@ class _ProgressGuardedStream:
         stream: AsyncStream[ChatCompletionChunk],
         model: str,
         telemetry: ModelCallTelemetry | None,
+        unique_call_id: Callable[[str | None], str],
     ) -> None:
         self._stream = stream
         self._iterator = stream.__aiter__()
         self._model = model
         self._telemetry = telemetry
+        self._unique_call_id = unique_call_id
+        self._call_ids: dict[int, str] = {}
         self._last_progress = asyncio.get_running_loop().time()
         self._made_progress = False
         self._chunks_seen = 0
@@ -493,6 +498,11 @@ class _ProgressGuardedStream:
         if _is_stream_progress(chunk):
             self._made_progress = True
             self._last_progress = asyncio.get_running_loop().time()
+        for choice in chunk.choices:
+            for call in (choice.delta.tool_calls if choice.delta else None) or ():
+                if call.index not in self._call_ids:
+                    self._call_ids[call.index] = self._unique_call_id(call.id)
+                call.id = self._call_ids[call.index]
         return chunk
 
 
@@ -731,13 +741,22 @@ class SkyvernLitellmModel(LitellmModel):
         agent_name: str | None = None,
         prefix_anchors: PrefixAnchors | None = None,
         observer: ModelCallObserver | None = None,
+        call_ids: set[str] | None = None,
     ) -> None:
         super().__init__(model=model, base_url=base_url, api_key=api_key)
         self.next_model_call_index = next_model_call_index
+        self._call_ids = set() if call_ids is None else call_ids
         self.agent_name = agent_name
         self.observer = observer
         # The default suits a caller whose input only grows; one that rewrites earlier items must pass its own.
         self.prefix_anchors = prefix_anchors or _every_tool_output_and_user_message
+
+    def _unique_call_id(self, call_id: str | None) -> str:
+        # The Agents SDK ends a run on an empty or repeated ID, which some OpenAI-compatible servers send.
+        if not call_id or call_id in self._call_ids:
+            call_id = f"call_{uuid.uuid4().hex}"
+        self._call_ids.add(call_id)
+        return call_id
 
     async def get_response(
         self,
@@ -966,13 +985,16 @@ class SkyvernLitellmModel(LitellmModel):
                 if isinstance(usage, LiteLLMUsage):
                     _capture_usage(telemetry, usage)
                 _capture_chat_stop_metadata(telemetry, result)
+            for choice in result.choices:
+                for call in (choice.message.tool_calls if isinstance(choice, LiteLLMChoices) else None) or ():
+                    call.id = self._unique_call_id(call.id)
             return result
 
         response, response_stream = result
         if telemetry is not None and isinstance(response_stream, CustomStreamWrapper):
             telemetry.served_provider = response_stream.custom_llm_provider
             telemetry.served_model = response_stream.model
-        guarded_stream = _ProgressGuardedStream(response_stream, self.model, telemetry)
+        guarded_stream = _ProgressGuardedStream(response_stream, self.model, telemetry, self._unique_call_id)
         if telemetry is None:
             return response, cast(AsyncStream[ChatCompletionChunk], guarded_stream)
         capturing_stream = _UsageCapturingStream(guarded_stream, telemetry)
@@ -1207,6 +1229,7 @@ class SkyvernLitellmProvider(LitellmProvider):
         self._prefix_anchors = prefix_anchors
         self._observer = observer
         self._model_call_indices = count(1)
+        self._call_ids: set[str] = set()
 
     @property
     def base_url(self) -> str | None:
@@ -1225,4 +1248,5 @@ class SkyvernLitellmProvider(LitellmProvider):
             agent_name=self._agent_name,
             prefix_anchors=self._prefix_anchors,
             observer=self._observer,
+            call_ids=self._call_ids,
         )

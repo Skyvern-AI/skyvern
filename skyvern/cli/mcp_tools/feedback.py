@@ -24,7 +24,7 @@ def _feedback_context() -> dict[str, str]:
         "skyvern_version": "unknown",
     }
     with suppress(Exception):
-        client_info = get_context().session.client_params.clientInfo
+        client_info = get_context().session.client_params.client_info
         for key, value in (("client_name", client_info.name), ("client_version", client_info.version)):
             if isinstance(value, str) and value:
                 context[key] = value[:200]

@@ -2071,24 +2071,34 @@ class SkyvernOverlayMCPServer(MCPServer):
     def requires_browser(self, tool_name: str) -> bool:
         return self._overlays.get(tool_name, SchemaOverlay()).requires_browser
 
+    @contextmanager
+    def _caller_identity(self) -> Iterator[None]:
+        ctx = self._context_provider()
+        if not ctx.api_key:
+            raise RuntimeError("Ember agent context missing api_key")
+        override_token = set_api_key_override(ctx.api_key)
+        try:
+            with request_session_scope(ctx.organization_id):
+                yield
+        finally:
+            reset_api_key_override(override_token)
+
     async def connect(self) -> None:
-        with _reporting_lifecycle_failure("connect"):
-            ctx = self._context_provider()
-            if not ctx.api_key:
-                raise RuntimeError("Ember agent context missing api_key")
+        with _reporting_lifecycle_failure("connect"), self._caller_identity():
             stack = AsyncExitStack()
             await stack.__aenter__()
             client = Client(self._transport)
-            # The in-process transport's server task copies context vars once, at client entry, so a
-            # per-call override never reaches tool bodies; without this they authenticate as the server key.
-            override_token = set_api_key_override(ctx.api_key)
-            try:
-                with request_session_scope(ctx.organization_id):
-                    await stack.enter_async_context(client)
-            finally:
-                reset_api_key_override(override_token)
+            await stack.enter_async_context(client)
             self._client = client
             self._exit_stack = stack
+
+    async def _dispatch(self, mcp_name: str, mcp_args: dict[str, Any]) -> FastMCPCallToolResult:
+        if not self._client:
+            raise RuntimeError("Not connected — call connect() first")
+        # The in-process transport runs a request with the context vars of the code that sends it, so without
+        # this the tool body authenticates as the server key.
+        with self._caller_identity():
+            return await self._client.call_tool(mcp_name, mcp_args, raise_on_error=False)
 
     async def cleanup(self) -> None:
         if self._exit_stack:
@@ -2133,7 +2143,7 @@ class SkyvernOverlayMCPServer(MCPServer):
 
             overlay = self._overlays.get(ember_name, SchemaOverlay())
 
-            schema = _apply_schema_overlay(tool.inputSchema, overlay)
+            schema = _apply_schema_overlay(tool.input_schema, overlay)
             schema = _requested_output_path_choices(schema, requested_output_path_choices)
             description = overlay.description or tool.description or ""
             if overlay.description_suffix:
@@ -2655,8 +2665,7 @@ class SkyvernOverlayMCPServer(MCPServer):
                                 dispatch_started = True
                                 try:
                                     raw_result = await asyncio.wait_for(
-                                        self._client.call_tool(mcp_name, mcp_args, raise_on_error=False),
-                                        timeout=overlay.timeout,
+                                        self._dispatch(mcp_name, mcp_args), timeout=overlay.timeout
                                     )
                                 except BaseException:
                                     phases.unwind()
@@ -2693,10 +2702,7 @@ class SkyvernOverlayMCPServer(MCPServer):
             else:
                 phases.enter("dispatch")
                 dispatch_started = True
-                raw_result = await asyncio.wait_for(
-                    self._client.call_tool(mcp_name, mcp_args, raise_on_error=False),
-                    timeout=overlay.timeout,
-                )
+                raw_result = await asyncio.wait_for(self._dispatch(mcp_name, mcp_args), timeout=overlay.timeout)
                 projected_result, timing_raw_mcp, failed, _ = await _project_result(raw_result)
                 _log_mcp_timing(
                     ember_ctx,
@@ -3039,7 +3045,7 @@ class SkyvernOverlayMCPServer(MCPServer):
                 phases.enter("dispatch")
                 dispatch_started = True
                 try:
-                    raw = await self._client.call_tool(mcp_tool_name, merged_args, raise_on_error=False)
+                    raw = await self._dispatch(mcp_tool_name, merged_args)
                     if uses_shared_browser_outcome:
                         browser_outcome = _normalize_browser_call_outcome(
                             raw_tool_name=mcp_tool_name,

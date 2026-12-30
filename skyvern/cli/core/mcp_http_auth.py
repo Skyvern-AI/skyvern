@@ -14,6 +14,7 @@ from threading import RLock
 from typing import Any, cast
 from urllib.parse import urlsplit, urlunsplit
 
+import anyio
 import structlog
 from fastapi import HTTPException
 from fastmcp.server.dependencies import get_http_request
@@ -21,7 +22,7 @@ from mcp.server.auth.middleware.bearer_auth import AuthenticatedUser
 from mcp.server.auth.provider import AccessToken
 from starlette.requests import Request
 from starlette.responses import JSONResponse
-from starlette.types import ASGIApp, Receive, Scope, Send
+from starlette.types import ASGIApp, Message, Receive, Scope, Send
 
 from skyvern.config import settings
 from skyvern.forge import app
@@ -721,6 +722,24 @@ def request_organization_id() -> str | None:
     return getattr(getattr(request, "state", None), "organization_id", None)
 
 
+def _hide_disconnect(scope: Scope, receive: Receive) -> Receive:
+    """Let a tool finish when its client's connection drops. The SDK would cancel it at any point, and leave a browser
+    connection open or a change without its record."""
+    if scope["method"] != "POST":
+        return receive
+    body_complete = False
+
+    async def receive_body() -> Message:
+        nonlocal body_complete
+        if body_complete:
+            await anyio.sleep_forever()
+        message = await receive()
+        body_complete = message["type"] == "http.request" and not message.get("more_body", False)
+        return message
+
+    return receive_body
+
+
 class MCPAPIKeyMiddleware:
     """Require x-api-key or Authorization: Bearer for MCP HTTP transport."""
 
@@ -753,7 +772,7 @@ class MCPAPIKeyMiddleware:
         try:
             # Keyed like the state files, so on a stateful server a scoped key never inherits another key's browser.
             with request_session_scope(scope["state"]["state_owner_id"]):
-                await self.app(scope, receive, send)
+                await self.app(scope, _hide_disconnect(scope, receive), send)
         finally:
             reset_api_key_override(token)
 
