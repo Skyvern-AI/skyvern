@@ -213,6 +213,7 @@ from skyvern.forge.sdk.core.skyvern_context import (
     normalize_multi_field_totp_code,
     redact_multi_field_totp_element_data,
 )
+from skyvern.forge.sdk.db import unstored_run_texts
 from skyvern.forge.sdk.db.datetime_utils import naive_utc_now
 from skyvern.forge.sdk.db.enums import TaskType
 from skyvern.forge.sdk.db.exceptions import NotFoundError
@@ -3361,6 +3362,7 @@ class ForgeAgent:
             browser_session_id=workflow_run.browser_session_id,
             download_timeout=task_block.download_timeout,
             include_extracted_text=task_block.include_extracted_text,
+            stores_only_decision=task_block._stores_only_decision,
         )
         LOG.info(
             "Created a new task for workflow run",
@@ -11525,6 +11527,8 @@ class ForgeAgent:
                 if task.workflow_run_id is None:
                     cleanup_context.clear_multi_field_totp_state(task.task_id)
                     cleanup_context.clear_multi_field_totp_rejection(task.task_id)
+            if task.workflow_run_id is None:
+                unstored_run_texts.forget([task.task_id])
 
     async def _clean_up_task(
         self,

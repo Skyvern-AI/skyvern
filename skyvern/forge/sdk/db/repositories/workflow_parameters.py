@@ -49,7 +49,9 @@ from skyvern.forge.sdk.db.models import (
     WorkflowParameterModel,
 )
 from skyvern.forge.sdk.db.repositories.workflow_runs import _folder_access_filter
+from skyvern.forge.sdk.db.unstored_run_texts import remember
 from skyvern.forge.sdk.db.utils import (
+    as_stored_json,
     convert_to_aws_secret_parameter,
     convert_to_ember_chat_message,
     convert_to_output_parameter,
@@ -120,7 +122,12 @@ from skyvern.forge.sdk.workflow.models.parameter import (
     WorkflowParameterType,
 )
 from skyvern.forge.sdk.workflow.models.workflow import EMBER_TEST_WORKFLOW_CREATOR
-from skyvern.utils.run_data_scrub import ACTION_JSON_SCRUBBED_KEYS, scrub_run_text, scrub_run_value
+from skyvern.utils.run_data_scrub import (
+    ACTION_JSON_SCRUBBED_KEYS,
+    scrub_run_text,
+    scrub_run_value,
+    stored_run_copy,
+)
 from skyvern.webeye.actions.actions import Action
 
 LOG = structlog.get_logger()
@@ -798,8 +805,8 @@ class WorkflowParametersRepository(BaseRepository):
                 data_extraction_goal=data_extraction_goal,
                 extracted_information_schema=extracted_information_schema,
                 llm=llm,
-                llm_prompt=scrub_run_text(llm_prompt),
-                llm_response=scrub_run_text(llm_response),
+                llm_prompt=scrub_run_text(stored_run_copy(llm_prompt, organization_id=organization_id)),
+                llm_response=scrub_run_text(stored_run_copy(llm_response, organization_id=organization_id)),
                 suggested_title=suggested_title,
                 source_task_generation_id=source_task_generation_id,
             )
@@ -2962,9 +2969,19 @@ class WorkflowParametersRepository(BaseRepository):
                 finished_at=action.finished_at,
                 created_by=action.created_by,
             )
+            owner = action.organization_id
+            new_action.reasoning = stored_run_copy(action_payload["reasoning"], organization_id=owner)
+            new_action.intention = stored_run_copy(new_action.intention, organization_id=owner)
+            new_action.response = stored_run_copy(action_payload["response"], organization_id=owner)
+            # An element's id can be a selector that quotes the page.
+            new_action.element_id = stored_run_copy(action.element_id, organization_id=owner)
+            new_action.skyvern_element_data = stored_run_copy(new_action.skyvern_element_data, organization_id=owner)
+            new_action.action_json = stored_run_copy(action_payload, organization_id=owner)
             session.add(new_action)
             await session.commit()
             await session.refresh(new_action)
+            if new_action.action_json is None:
+                remember(action.task_id, new_action.action_id, as_stored_json(action_payload))
             return hydrate_action(new_action)
 
     @traced(name="skyvern.db.upsert_recorded_action")
@@ -2999,6 +3016,13 @@ class WorkflowParametersRepository(BaseRepository):
             "finished_at": action.finished_at,
             "created_by": action.created_by,
         }
+        owner = action.organization_id
+        values["reasoning"] = stored_run_copy(action_payload["reasoning"], organization_id=owner)
+        values["intention"] = stored_run_copy(values["intention"], organization_id=owner)
+        values["response"] = stored_run_copy(action_payload["response"], organization_id=owner)
+        values["element_id"] = stored_run_copy(action.element_id, organization_id=owner)
+        values["skyvern_element_data"] = stored_run_copy(values["skyvern_element_data"], organization_id=owner)
+        values["action_json"] = stored_run_copy(action_payload, organization_id=owner)
         async with self.Session() as session:
             stmt = pg_insert(ActionModel).values(**values)
             stmt = stmt.on_conflict_do_update(
@@ -3032,7 +3056,9 @@ class WorkflowParametersRepository(BaseRepository):
                 )
             ).first()
             if action:
-                action.reasoning = scrub_run_text(reasoning, action.workflow_run_id)
+                action.reasoning = scrub_run_text(
+                    stored_run_copy(reasoning, organization_id=organization_id), action.workflow_run_id
+                )
                 await session.commit()
                 await session.refresh(action)
                 return Action.model_validate(action)

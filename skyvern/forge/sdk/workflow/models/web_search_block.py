@@ -323,6 +323,7 @@ class WebSearchBlock(Block):
                 format_exc = format_exc.__cause__
             if isinstance(format_exc, FailedToFormatJinjaStyleParameter) and format_exc.available_keys:
                 available_keys = format_exc.available_keys
+                self._stores_only_decision = not app.AGENT_FUNCTION.may_record_runs(organization_id)
 
         try:
             context = self.get_workflow_run_context(workflow_run_id)

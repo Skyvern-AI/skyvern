@@ -159,6 +159,7 @@ from skyvern.forge.sdk.cache.factory import CacheFactory
 from skyvern.forge.sdk.core import aiohttp_helper, skyvern_context
 from skyvern.forge.sdk.core.security import generate_skyvern_webhook_signature
 from skyvern.forge.sdk.core.skyvern_context import SkyvernContext
+from skyvern.forge.sdk.db import unstored_run_texts
 from skyvern.forge.sdk.db._sentinels import _UNSET
 from skyvern.forge.sdk.db.datetime_utils import naive_utc_now, to_naive_utc
 from skyvern.forge.sdk.db.enums import (
@@ -9669,7 +9670,7 @@ class WorkflowService:
     ) -> WorkflowRun:
         if on_execution_authority is not None:
             on_execution_authority(attempt_number, dispatch_claim_started_at)
-        with track_run(workflow_run_id, "workflow_run", attempt_number):
+        with track_run(workflow_run_id, "workflow_run", attempt_number), unstored_run_texts.forgotten_at_exit():
             if not await acquire_run_lease(workflow_run_id):
                 if on_finalization_denied is not None:
                     on_finalization_denied()

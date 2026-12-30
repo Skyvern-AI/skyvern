@@ -89,6 +89,7 @@ class AgentStepBlock(Block):
         **kwargs: dict,
     ) -> BlockResult:
         run_context = self.get_workflow_run_context(workflow_run_id)
+        self._stores_only_decision = not app.AGENT_FUNCTION.may_record_runs(organization_id)
         try:
             # The flag is read first because it gates access; the block's model only overrides which usable key runs.
             llm_key = await read_flag_llm_key(workflow_run_id, organization_id, run_context.workflow_permanent_id)
