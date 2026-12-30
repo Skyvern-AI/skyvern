@@ -297,7 +297,7 @@ def _loop_passes(row: BlockRow, containers: Mapping[str, BlockRow], cover: _Cove
 
 
 def action_words(
-    action: Action, *, cover: _Cover, shows_a_secret: Callable[[Action], bool], typed: Collection[str]
+    action: Action, *, cover: _Cover, shows_a_secret: Callable[[str, str], bool], typed: Collection[str]
 ) -> str | None:
     """One stored page action in words; None for a row that records no action on the page. A name, address, or option
     that touches a secret is left out, and a code block's call that ``shows_a_secret`` is named by its method alone.
@@ -324,7 +324,7 @@ def action_words(
     words: str | None
     if action.description and not from_v3:
         call = call_shape(action)
-        shown = None if shows_a_secret(action) else _shown(call, cover, QUOTED_MAX_CHARS)
+        shown = None if shows_a_secret(call, "") else _shown(call, cover, QUOTED_MAX_CHARS)
         words = f"Called {quote_page_value(shown or call.split(' ', 1)[0])}"
         if not succeeded:
             words = f"{words}, which raised an error"
@@ -351,9 +351,9 @@ def _name_and_kind(element: Mapping[str, Any] | None) -> tuple[str | None, Any]:
     return name if isinstance(name, str) else None, kind
 
 
-def _address(action: GotoUrlAction, cover: _Cover, shows_a_secret: Callable[[Action], bool]) -> str | None:
+def _address(action: GotoUrlAction, cover: _Cover, shows_a_secret: Callable[[str, str], bool]) -> str | None:
     """The address that was opened, or None when it touches a secret, also inside a longer Base64 text."""
-    return None if shows_a_secret(action) else cover(action.url)
+    return None if shows_a_secret(call_shape(action), action.url) else cover(action.url)
 
 
 def _picked(action: Action, cover: _Cover) -> str | None:

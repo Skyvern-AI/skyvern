@@ -767,12 +767,11 @@ one-off client if that is clearer than shell quoting.
 Examples:
 
 ```bash
-curl -sS -H "Authorization: Bearer <token>" \
+echo "Authorization: Bearer $TOKEN" | curl -sS -H @- \
   "http://localhost:<port>/api/..."
 
-curl -sS -X POST \
+echo "<auth-header>: $TOKEN" | curl -sS -X POST -H @- \
   -H "Content-Type: application/json" \
-  -H "<auth-header>: <token>" \
   -d '{"example":"value"}' \
   "http://localhost:<port>/api/..."
 ```

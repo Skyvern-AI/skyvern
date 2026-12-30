@@ -714,6 +714,7 @@ def make_claimed_download_mock(
     failure: str | None = None,
     failure_error: BaseException | None = None,
     context: object | None = None,
+    guid: str | None = None,
 ) -> Download:
     """A Playwright ``Download`` double for the value a ``page.expect_download`` claim resolves to.
     ``spec`` is the real class so the attach guard's ``isinstance`` check sees what it does live."""
@@ -728,6 +729,8 @@ def make_claimed_download_mock(
         download.failure.return_value = failure
     download.suggested_filename = suggested_filename
     download.page = SimpleNamespace(context=context)
+    if guid is not None:
+        download._impl_obj = SimpleNamespace(_artifact=SimpleNamespace(absolute_path=f"/driver-downloads/{guid}"))
     return download
 
 
