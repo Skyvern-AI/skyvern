@@ -20,6 +20,8 @@ from rich.prompt import Confirm, Prompt
 from rich.syntax import Syntax
 from rich.table import Table
 
+from skyvern.utils.env_paths import EnvIntent, read_backend_env_value
+
 from .console import console
 from .lazy import SkyvernTyperGroup
 from .setup_commands import (
@@ -254,10 +256,7 @@ def _save_profile(profile: MCPProfile, overwrite: bool = False) -> Path:
     return path
 
 
-def _prompt_for_manual_source() -> MCPProfile:
-    env_key, env_base_url = _get_env_credentials()
-    default_base_url = env_base_url or _DEFAULT_BASE_URL
-
+def _prompt_for_manual_source(default_base_url: str) -> MCPProfile:
     api_key = _prompt_text("Skyvern API key", password=True)
     base_url = _prompt_text("Skyvern base URL (remote configs derive /mcp automatically)", default=default_base_url)
     return _build_profile(_MANUAL_SOURCE_NAME, api_key, base_url)
@@ -539,6 +538,8 @@ def _select_profile(profile_name: str | None, discovered: list[SwitchTarget]) ->
     if profile_name:
         return _load_profile(profile_name)
 
+    # Read before the choices load the saved login: its address belongs to the saved key, not to a typed one.
+    typed_key_url = read_backend_env_value("SKYVERN_BASE_URL", intent=EnvIntent.CLOUD) or _DEFAULT_BASE_URL
     choices = _collect_profile_choices(discovered)
 
     table = Table(show_header=True, header_style="bold")
@@ -576,7 +577,7 @@ def _select_profile(profile_name: str | None, discovered: list[SwitchTarget]) ->
     )
 
     if int(selected) == manual_choice_index:
-        return _prompt_for_manual_source()
+        return _prompt_for_manual_source(typed_key_url)
 
     return choices[int(selected) - 1].profile
 

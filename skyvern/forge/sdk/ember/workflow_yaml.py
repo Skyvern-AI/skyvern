@@ -770,15 +770,12 @@ def _text_outside_scalars(text: str) -> str:
     pieces, end = [], 0
     for token in yaml.scan(text, Loader=yaml.BaseLoader):
         if isinstance(token, yaml.ScalarToken):
-            start_mark, end_mark = token.start_mark, token.end_mark
-            # The stubs type a token's marks as optional, but the scanner sets both on every token it yields.
-            assert start_mark is not None and end_mark is not None
-            start = start_mark.index
+            start = token.start_mark.index
             if token.style in ("|", ">"):
                 # A block scalar's header line can end in a comment, which is not part of the value.
-                start = text.find("\n", start) + 1 or end_mark.index
+                start = text.find("\n", start) + 1 or token.end_mark.index
             pieces.append(text[end:start])
-            end = max(start, end_mark.index)
+            end = max(start, token.end_mark.index)
     pieces.append(text[end:])
     return "\n".join(pieces)
 
