@@ -126,28 +126,34 @@ async def test_public_remote_browser_address_connects_with_caller_headers(
         "skyvern.utils.url_validators.socket.getaddrinfo",
         lambda host, port, *args, **kwargs: [(socket.AF_INET, socket.SOCK_STREAM, 0, "", ("93.184.216.34", port or 0))],
     )
-    browser_address = "wss://browser.example.test/devtools/browser/id"
     request = TaskRunRequest(
         prompt="run",
-        browser_address=browser_address,
+        browser_address=" wss://key@browser.example.test/devtools/browser/id?name=My Browser ",
         cdp_connect_headers={"X-Provider-Auth": "provider-value"},
     )
-    expected_browser = object()
-    connect_over_cdp = AsyncMock(return_value=expected_browser)
-    playwright = cast(Playwright, SimpleNamespace(chromium=SimpleNamespace(connect_over_cdp=connect_over_cdp)))
+    dialed: list[tuple[str, dict[str, str] | None]] = []
 
-    browser = await connect_over_cdp_with_diagnostics(
-        playwright,
-        request.browser_address or "",
-        headers=request.cdp_connect_headers,
+    async def pinned(url: str, *, headers: dict[str, str] | None, **_: Any) -> None:
+        dialed.append((url, headers))
+
+    monkeypatch.setattr("skyvern.webeye.cdp_retry.open_first_pinned_websocket", pinned)
+    expected_context = object()
+    monkeypatch.setattr(
+        "skyvern.webeye.cdp_retry._connect_over_relay",
+        AsyncMock(return_value=SimpleNamespace(contexts=[expected_context])),
     )
 
-    assert browser is expected_browser
-    connect_over_cdp.assert_awaited_once_with(
-        browser_address,
-        timeout=30_000,
-        headers={"X-Provider-Auth": "provider-value"},
+    context, _artifacts, _cleanup = await browser_factory._connect_to_cdp_browser(
+        cast(Playwright, object()), request.browser_address or "", cdp_connect_headers=request.cdp_connect_headers
     )
+
+    assert context is expected_context
+    assert dialed == [
+        (
+            "wss://key:@browser.example.test/devtools/browser/id?name=My%20Browser",
+            {"X-Provider-Auth": "provider-value"},
+        )
+    ]
 
 
 @pytest.mark.asyncio
@@ -247,7 +253,7 @@ async def test_cdp_connect_never_logs_a_credential_bearing_remote_url(monkeypatc
     async def fake_connect(*_args: Any, **_kwargs: Any) -> Any:
         return fake_browser
 
-    monkeypatch.setattr(browser_factory, "_connect_over_cdp_with_diagnostics", fake_connect)
+    monkeypatch.setattr(browser_factory, "connect_over_checked_cdp_address", fake_connect)
 
     with structlog.testing.capture_logs() as logs:
         await browser_factory._connect_to_cdp_browser(cast(Playwright, object()), routed_url)
@@ -281,7 +287,7 @@ async def test_cdp_connect_reports_the_context_it_returned(
     reused = SimpleNamespace(pages=[])
     created = SimpleNamespace(pages=[])
     browser = SimpleNamespace(contexts=[reused] * existing, new_context=AsyncMock(return_value=created))
-    monkeypatch.setattr(browser_factory, "_connect_over_cdp_with_diagnostics", AsyncMock(return_value=browser))
+    monkeypatch.setattr(browser_factory, "connect_over_checked_cdp_address", AsyncMock(return_value=browser))
 
     context, artifacts, _ = await browser_factory._connect_to_cdp_browser(
         MagicMock(), "http://127.0.0.1:9222", extra_http_headers=headers

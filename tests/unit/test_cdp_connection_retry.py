@@ -82,12 +82,22 @@ class TestRetryBehavior:
         pw.chromium.connect_over_cdp.assert_awaited_once()
 
     @pytest.mark.asyncio
-    async def test_validates_browser_address_by_default(self, monkeypatch: pytest.MonkeyPatch) -> None:
-        monkeypatch.setattr(settings, "ENV", "prod")
+    @pytest.mark.parametrize(
+        ("env", "browser_address"),
+        [
+            ("prod", "http://10.0.0.5:9224"),
+            ("prod", "ws:/10.0.0.5:9224/devtools"),
+            ("local", "ws://10.0.0.5:9224\\@localhost:9224/devtools"),
+        ],
+    )
+    async def test_validates_browser_address_by_default(
+        self, monkeypatch: pytest.MonkeyPatch, env: str, browser_address: str
+    ) -> None:
+        monkeypatch.setattr(settings, "ENV", env)
         pw = _make_playwright(["browser"])
 
         with pytest.raises(BlockedHost):
-            await connect_over_cdp_with_retry(pw, "http://10.0.0.5:9224")
+            await connect_over_cdp_with_retry(pw, browser_address)
 
         pw.chromium.connect_over_cdp.assert_not_awaited()
 

@@ -18,6 +18,7 @@ from skyvern.exceptions import CdpConnectionConfigurationError
 from skyvern.utils.url_validators import validate_browser_host
 from skyvern.webeye.browser_acquisition_sample import note_cdp_connect_attempts
 from skyvern.webeye.cdp_credentials import LIVE_VIEW_PATH_SEGMENT, marked_credential_segment
+from skyvern.webeye.cdp_discovery import CdpDiscoveryError, cdp_version_url
 
 LOG = structlog.get_logger()
 DEFAULT_CDP_CONNECT_TIMEOUT_MS = 30_000
@@ -319,7 +320,11 @@ def build_cdp_configuration_error(
     remote_browser_url: str,
     error: Exception,
 ) -> CdpConnectionConfigurationError | None:
-    discovery_error = parse_cdp_discovery_error(error)
+    discovery_error: tuple[int, str] | None
+    if isinstance(error, CdpDiscoveryError) and error.http_status is not None:
+        discovery_error = (error.http_status, cdp_version_url(remote_browser_url))
+    else:
+        discovery_error = parse_cdp_discovery_error(error)
     if discovery_error is None:
         return None
 
