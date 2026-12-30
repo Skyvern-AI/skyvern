@@ -582,7 +582,11 @@ async def test_multi_field_totp_browser_privacy_after_fill(monkeypatch: pytest.M
     monkeypatch.setattr(
         agent_module.app,
         "WORKFLOW_CONTEXT_MANAGER",
-        SimpleNamespace(workflow_run_contexts={}, get_secret_values_for_run=lambda _: []),
+        SimpleNamespace(
+            workflow_run_contexts={},
+            get_secret_values_for_run=lambda _: [],
+            is_card_secret_text=lambda _workflow_run_id, _text: False,
+        ),
     )
 
     # Privacy is a document property: exercise real serialization and capture after a real fill.
