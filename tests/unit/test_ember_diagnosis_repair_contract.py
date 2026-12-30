@@ -100,7 +100,7 @@ from skyvern.utils.secret_scrub import clear_session_scrub_values
 from skyvern.webeye.actions.action_types import ActionType
 from skyvern.webeye.actions.actions import Action, ActionStatus
 from skyvern.webeye.utils.captcha_solver import ChallengeOutcome, ChallengeStatus
-from skyvern.webeye.utils.challenge_signature import LandedPage
+from skyvern.webeye.utils.challenge_signature import ChallengeRefusal, LandedPage, TurnstileState
 from tests.unit.ember_test_helpers import make_stub_html_artifact
 
 
@@ -5652,6 +5652,7 @@ def test_the_update_lever_is_read_from_the_workflow_the_run_executed_not_a_later
         ("cloudflare", "absent", LandedPage("https://app.example/denied", 403, after_click=True)),
         ("cloudflare", "absent", LandedPage("https://app.example/denied", 403, after_click=True, same_page=False)),
         ("cloudflare", "absent", LandedPage("https://app.example/denied", 403, after_click=True, same_page=True)),
+        ("cloudflare", "absent", LandedPage("https://app.example/denied", None, after_click=True, unread=True)),
     ],
 )
 async def test_a_build_test_that_met_a_hard_block_hands_the_model_the_solver_receipt(
@@ -5728,8 +5729,11 @@ async def test_a_build_test_that_met_a_hard_block_hands_the_model_the_solver_rec
     assert vendor in notices
     assert status in notices
     assert "`vendor_handler:challenged`" in notices and "`frame_scan`" in notices
-    landing = ("solver clicked a checkbox", "`403`", "`https://app.example/denied`")
-    assert [fact in notices for fact in landing] == [landed_on is not None] * 3
+    landing = ("solver clicked a checkbox", "`https://app.example/denied`")
+    assert [fact in notices for fact in landing] == [landed_on is not None] * 2
+    unread = landed_on.unread if landed_on else None
+    assert ("HTTP status `403`" in notices) is (unread is False)
+    assert ("which the solver could not check" in notices) is (unread is True)
     same_page = landed_on.same_page if landed_on else None
     assert ("which stayed the same" in notices) is (same_page is True)
     assert ("The challenge was gone" in notices) is (same_page is False)
@@ -5824,6 +5828,7 @@ def test_a_shared_solver_receipt_reads_back_whole_when_the_writer_adds_a_key(sta
         attempts=("vendor_handler:challenged", "extension:found_none"),
         unread=("presence_probe",),
         landed_on=LandedPage("https://app.example/denied", 403, after_click=True),
+        turnstiles=(TurnstileState("cf-chl-widget-0", refusal=ChallengeRefusal(400, "110200")),),
     ).receipt()
 
     receipt = solver_receipt({**written, "added_by_a_later_writer": "x"})
