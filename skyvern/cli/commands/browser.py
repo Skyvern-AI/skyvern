@@ -37,11 +37,14 @@ from skyvern.cli.commands._output import emit_tool_result as shared_emit_tool_re
 from skyvern.cli.commands._output import (
     output,
     output_error,
+    run_tool,
 )
 from skyvern.cli.commands._star_line import print_star_line_once
 from skyvern.cli.commands._state import CLIState, clear_state, load_state, save_state
 from skyvern.cli.core.artifacts import save_artifact
 from skyvern.cli.core.browser_ops import (
+    _ALLOWED_EXECUTE_TOOLS,
+    MAX_EXECUTE_STEPS,
     do_act,
     do_extract,
     do_find,
@@ -81,6 +84,8 @@ from skyvern.cli.core.session_ops import do_session_close, do_session_create, do
 from skyvern.cli.core.telemetry import capture_cli_tool_call
 from skyvern.cli.lazy import SkyvernTyperGroup
 from skyvern.cli.mcp_tools._element_state import DEFAULT_ACTION_TIMEOUT_MS
+from skyvern.cli.mcp_tools.browser import skyvern_execute as tool_execute
+from skyvern.cli.mcp_tools.browser import skyvern_frame_switch as tool_frame_switch
 from skyvern.cli.mcp_tools.browser import skyvern_login as tool_login
 from skyvern.cli.mcp_tools.browser import skyvern_run_task as tool_run_task
 from skyvern.cli.mcp_tools.inspection import skyvern_har_start, skyvern_har_stop
@@ -1741,6 +1746,95 @@ def wait(
         _handle_tool_error(
             e, tool="skyvern_wait", hint="Condition was not met within timeout.", json_output=json_output
         )
+
+
+def _redact_batch_output(result: dict[str, Any]) -> dict[str, Any]:
+    data = result.get("data") or {}
+    if result["ok"]:
+        for entry in data.get("results", []):
+            (entry.get("data") or {}).pop("sdk_equivalent", None)
+        return result
+
+    failed = data.get("error_step")
+    receipt = {key: data.get(key) for key in ("steps_completed", "steps_total", "error_step")}
+    receipt["results"] = [
+        {key: entry[key] for key in ("step", "tool", "ok", "wall_ms")} for entry in data.get("results", [])
+    ]
+    message = "The batch did not finish."
+    if failed is not None:
+        message = f"Batch stopped at step {failed} (zero-based)."
+    elif receipt["results"]:
+        message = "Actions ran but the final observation was unavailable."
+    return {
+        "ok": False,
+        "action": "skyvern_execute",
+        "data": receipt,
+        "error": {"message": message, "hint": "Inspect the page before retrying. Earlier actions may have completed."},
+    }
+
+
+@browser_app.command("execute")
+def execute(
+    steps: str = typer.Argument(..., help="JSON file with an array of {tool, params} steps, or - for stdin."),
+    session: str | None = typer.Option(None, help="Browser session ID."),
+    cdp: str | None = typer.Option(None, "--cdp", help="CDP WebSocket URL."),
+    json_output: bool = typer.Option(False, "--json", help="Output as JSON."),
+) -> None:
+    """Run browser steps in order, stopping at the first failure."""
+    try:
+        batch = json.load(sys.stdin) if steps == "-" else json.loads(Path(steps).read_text(encoding="utf-8-sig"))
+    except (OSError, ValueError, RecursionError):
+        output_error("Cannot read steps as UTF-8 JSON.", action="execute", json_mode=json_output)
+    if not isinstance(batch, list) or not 1 <= len(batch) <= MAX_EXECUTE_STEPS:
+        output_error(f"Expected an array of 1 to {MAX_EXECUTE_STEPS} steps.", action="execute", json_mode=json_output)
+    for i, step in enumerate(batch):
+        if (
+            not isinstance(step, dict)
+            or not isinstance(step.get("tool"), str)
+            or step["tool"] not in _ALLOWED_EXECUTE_TOOLS
+            or not isinstance(step.get("params", {}), dict)
+            or step.keys() - {"tool", "params"}
+        ):
+            output_error(
+                f"Step {i} needs a supported tool and optional params object.",
+                hint=f"Available tools: {', '.join(sorted(_ALLOWED_EXECUTE_TOOLS))}",
+                action="execute",
+                json_mode=json_output,
+            )
+
+    try:
+        connection = _resolve_connection(session, cdp)
+    except typer.BadParameter as exc:
+        output_error(str(exc), action="execute", json_mode=json_output)
+
+    async def _run() -> dict[str, Any]:
+        state = load_state() if not session and not cdp else None
+        if state and any(x is not None for x in (state.frame_selector, state.frame_name, state.frame_index)):
+            frame = await tool_frame_switch(
+                selector=state.frame_selector,
+                name=state.frame_name,
+                index=state.frame_index,
+                session_id=connection.session_id,
+                cdp_url=connection.cdp_url,
+            )
+            if not frame["ok"]:
+                output_error("Cannot restore the selected frame.", action="execute", json_mode=json_output)
+        return await tool_execute(steps=batch, session_id=connection.session_id, cdp_url=connection.cdp_url)
+
+    async def _execute() -> dict[str, Any]:
+        try:
+            result = await _run()
+        except Exception as exc:
+            raise RuntimeError("Batch interrupted.") from exc
+        return _redact_batch_output(result)
+
+    run_tool(
+        _execute,
+        json_output=json_output,
+        action="execute",
+        telemetry_tool_name="skyvern_execute",
+        hint_on_exception="Check the browser before retrying.",
+    )
 
 
 @browser_app.command("act")

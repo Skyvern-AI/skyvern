@@ -104,7 +104,24 @@ skyvern browser act --prompt "Fill the shipping form and click Continue"
 ```
 
 Use `act` when the fields and buttons are clearly labeled and the flow stays on one page.
-If you need tighter control, break the work into `click`, `type`, `select`, `press-key`, and `wait`.
+For known selectors, run up to 20 ordered steps in one CLI call. Pass a JSON file with
+`skyvern browser execute steps.json --json`, or read steps from stdin with `-`.
+
+```bash
+skyvern browser execute - --json <<'JSON'
+[
+  {"tool": "type", "params": {"selector": "#city", "text": "Seattle"}},
+  {"tool": "click", "params": {"selector": "#continue"}},
+  {"tool": "wait", "params": {"selector": "#summary", "state": "visible"}}
+]
+JSON
+```
+
+The command uses the active browser or an explicit `--session` or `--cdp`. It runs the same
+steps as `skyvern_execute` and exits nonzero on the first failure. Check `data.results` and
+the zero-based `data.error_step` before retrying. Earlier actions stay in effect.
+`steps_completed` counts attempts, including a failed step. Run only trusted batches
+and keep passwords out of step files.
 
 ### Throwaway autonomous trial
 
