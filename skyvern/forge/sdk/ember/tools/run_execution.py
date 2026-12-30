@@ -430,11 +430,13 @@ from .frontier import (
     _workflow_with_runtime_block_goal_context,
     _workflow_with_runtime_frontier_anchor,
     _workflow_with_runtime_frontier_starter_url_seed,
+    can_open_a_page,
     first_steps_on_the_page,
     plan_restored_request,
     recheck_suffix_outputs,
     refused_verified_source,
     resumes_with_other_inputs,
+    run_state_used,
     upstream_outputs_not_supplied,
     whole_request_outputs,
 )
@@ -2527,6 +2529,8 @@ class _RunExecution:
     saved_profile_not_loaded: SavedProfileNotLoaded | None = None
     workflow_proxy_not_used: SavedProfileNotLoaded | None = None
     earlier_steps_not_run: str | None = None
+    state_used_by: list[str] = dataclass_field(default_factory=list)
+    browser_used_by: list[str] = dataclass_field(default_factory=list)
     proposal_owner_turn_id: str | None = None
     proposal_revision: int | None = None
     outcome: RecordedRunOutcome | None = None
@@ -2616,7 +2620,10 @@ class _ExecutionResult(dict[str, Any]):
             data["browser_start"] = {
                 **data.get("browser_start", {}),
                 "earlier_steps_not_run": execution.earlier_steps_not_run,
+                "state_used_by": execution.state_used_by,
             }
+        if execution.saved_profile_not_loaded or execution.workflow_proxy_not_used or execution.missed_fixed_ip:
+            data["browser_start"] = {**data.get("browser_start", {}), "browser_used_by": execution.browser_used_by}
 
 
 def _record_completed_run_outputs(
@@ -5513,6 +5520,8 @@ async def _run_blocks_with_minted_browser_claim(
             parameter_values=data,
         )
     profile_not_loaded = saved_profile.not_loaded
+    if explicit_blank and not loads_saved_profile and profile_not_loaded == SavedProfileNotLoaded.LOOKUP_FAILED:
+        profile_not_loaded = SavedProfileNotLoaded.BLANK_BROWSER_REQUESTED
     run_proxy_location: ProxyLocationInput = snapshot.workflow.proxy_location
     if run_proxy_location is None and settings.RUNTIME_PROXY_DEFAULT_NONE_ENABLED:
         run_proxy_location = runtime_proxy_location(None)
@@ -5526,6 +5535,20 @@ async def _run_blocks_with_minted_browser_claim(
             and not await _chat_browser_matches(ctx, snapshot.workflow, seed_profile_id, fixed_ip)
         )
     )
+    left_out_blocks = get_all_blocks(
+        [
+            block
+            for block in get_all_blocks(top_level_blocks)
+            if block.label in block_labels and block.label not in labels_to_execute
+        ]
+    )
+    left_out_state = {run_state_used(block, snapshot.workflow) for block in left_out_blocks} - {None}
+    state_used = {
+        block.label: used
+        for block in get_all_blocks(executing_blocks)
+        if (used := run_state_used(block, snapshot.workflow))
+    }
+    execution.browser_used_by = [label for label, used in state_used.items() if used == "browser"]
     page_expected: bool | None = None
     page_steps: dict[str, bool] = {}
     if not starts_at_workflow_head:
@@ -5615,6 +5638,18 @@ async def _run_blocks_with_minted_browser_claim(
         if not _run_starts_at_workflow_head(
             block_labels[0], _executable_workflow_block_labels(workflow.workflow_definition)
         ):
+            if (
+                refused_resume_outputs is None
+                and not planner_needs_whole_request
+                and not runs_on_chat_page
+                and not any(map(can_open_a_page, left_out_blocks))
+                # A step that opens its own page can still need a file that one of them leaves.
+                and (page_expected or "files" not in left_out_state)
+            ):
+                # They would repeat their effects without giving the later steps a page.
+                return _WholeRequestRefusal(
+                    "page_left_out", "it starts on an empty page and none of the steps left out opens another."
+                )
             return []
         # A test from the first step does not start without the workflow's profile and fixed IP.
         profile = saved_profile
@@ -5654,6 +5689,8 @@ async def _run_blocks_with_minted_browser_claim(
         left_out = ", ".join(label for label in block_labels if label not in labels_to_execute)
         reason = whole.text.rstrip(".")
         execution.earlier_steps_not_run = f"The whole request could not start: {reason}. Steps left out: {left_out}"
+        if left_out_state:
+            execution.state_used_by = list(state_used)
         # What passes without the steps before it proves nothing about the whole workflow.
         start_provenance = "unanchored"
         lacks = whole.browser_lacks

@@ -27,6 +27,7 @@ from skyvern.forge.sdk.encrypt.base import TokenDecryptionError
 from skyvern.forge.sdk.encrypt.totp_fields import encrypt_totp_field, stored_totp_fields, totp_code_digest
 from skyvern.forge.sdk.schemas.email_forwarding import ForwardingAddressStatus, ForwardingMatchMode
 from skyvern.forge.sdk.schemas.totp_codes import (
+    ForwardedEmailWithoutCode,
     OTPType,
     RawTOTPCode,
     TOTPCode,
@@ -549,6 +550,52 @@ class OTPRepository(BaseRepository):
                     organization_id=organization_id,
                 )
         return codes, len(rows)
+
+    @db_operation("get_forwarded_emails_without_code")
+    async def get_forwarded_emails_without_code(
+        self, organization_id: str, limit: int, totp_identifier: str | None = None
+    ) -> list[ForwardedEmailWithoutCode]:
+        inbox = OrganizationInboundEmailModel
+        query = (
+            select(
+                TOTPCodeModel.totp_code_id,
+                TOTPCodeModel.totp_identifier,
+                TOTPCodeModel.organization_id,
+                TOTPCodeModel.source,
+                TOTPCodeModel.created_at,
+                TOTPCodeModel.modified_at,
+                TOTPCodeModel.expired_at,
+                inbox.forwarding_address_id,
+            )
+            .select_from(inbox)
+            .join(TOTPCodeModel, TOTPCodeModel.totp_code_id == inbox.totp_code_id)
+            .where(
+                inbox.organization_id == organization_id,
+                TOTPCodeModel.organization_id == organization_id,
+                TOTPCodeModel.parse_status == "raw",
+                TOTPCodeModel.totp_identifier != SCRUBBED_VALUE,
+            )
+        )
+        if totp_identifier:
+            query = query.where(_identifier_filter(totp_identifier))
+        query = query.order_by(inbox.created_at.desc(), inbox.inbound_email_id.desc()).limit(limit)
+        async with self.Session() as session:
+            rows = (await session.execute(query)).all()
+        return [
+            ForwardedEmailWithoutCode(
+                totp_code_id=row.totp_code_id,
+                totp_identifier=row.totp_identifier,
+                organization_id=row.organization_id,
+                source=row.source,
+                created_at=row.created_at,
+                modified_at=row.modified_at,
+                expired_at=row.expired_at,
+                forwarding_address_id=row.forwarding_address_id,
+                code="",
+                content="",
+            )
+            for row in rows
+        ]
 
     @db_operation("has_other_otp_delivery")
     async def has_other_otp_delivery(self, organization_id: str, totp_identifier: str) -> bool:

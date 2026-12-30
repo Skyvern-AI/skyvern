@@ -284,7 +284,7 @@ from skyvern.forge.sdk.workflow.models.block import (
     _is_goto_only,
     _runs_task_v3,
 )
-from skyvern.forge.sdk.workflow.models.credential_release import CredentialReleaseGuard
+from skyvern.forge.sdk.workflow.models.credential_release import ArmedSecret, CredentialReleaseGuard
 from skyvern.forge.sdk.workflow.models.parameter import WorkflowParameter, WorkflowParameterType
 from skyvern.forge.sdk.workflow.models.validators import normalize_blank_totp_identifier
 from skyvern.forge.sdk.workflow.models.workflow import Workflow, WorkflowRun, WorkflowRunStatus
@@ -1679,26 +1679,32 @@ def recovery_credential_release_guard(
         return None
     workflow_run_context = app.WORKFLOW_CONTEXT_MANAGER.get_workflow_run_context(task.workflow_run_id)
     guard = CredentialReleaseGuard(workflow_run_id=task.workflow_run_id, block_label=task.title)
-    for key in parameter_keys:
-        tested_url = workflow_run_context.credential_tested_urls.get(key)
+
+    def secrets_of(key: str) -> list[Any]:
         fields = workflow_run_context.get_value_or_none(key)
-        secrets = (
-            [
-                workflow_run_context.get_original_secret_value_or_none(placeholder)
-                for field, placeholder in fields.items()
-                if field not in NON_SECRET_CREDENTIAL_FIELDS
-            ]
-            if isinstance(fields, dict)
-            else []
-        )
-        armed = guard.arm_login(
+        if not isinstance(fields, dict):
+            return []
+        return [
+            workflow_run_context.get_original_secret_value_or_none(placeholder)
+            for field, placeholder in fields.items()
+            if field not in NON_SECRET_CREDENTIAL_FIELDS
+        ]
+
+    def arm(key: str, secrets: list[Any]) -> list[ArmedSecret]:
+        return guard.arm_login(
             secrets,
             key,
-            tested_url=tested_url,
+            tested_url=workflow_run_context.credential_tested_urls.get(key),
             vault_sites=workflow_run_context.bitwarden_login_sites.get(key),
             enforce_vault_sites=enforce_vault_sites,
             extra_site_urls=workflow_run_context.credential_extra_site_urls.get(key, ()),
         )
+
+    enforced_values: set[str] = set()
+    for key in parameter_keys:
+        secrets = secrets_of(key)
+        armed = arm(key, secrets)
+        enforced_values.update(entry.secret_value for entry in armed if entry.enforced)
         if not any(entry.enforced for entry in armed):
             if refuse_siteless:
                 for secret in secrets:
@@ -1706,12 +1712,17 @@ def recovery_credential_release_guard(
             LOG.info(
                 "taskv3_credential_release_unarmed",
                 parameter_key=key,
-                has_tested_url=bool(tested_url),
+                has_tested_url=bool(workflow_run_context.credential_tested_urls.get(key)),
                 observed=bool(armed),
                 refused_everywhere=refuse_siteless,
                 task_id=task.task_id,
                 workflow_run_id=task.workflow_run_id,
             )
+    # A value that another credential of the run holds too may also go to that one's sites. Only values already held
+    # to a site are added, so this never refuses more.
+    for key in run_credential_parameter_keys(task.workflow_run_id):
+        if key not in parameter_keys and (shared := [value for value in secrets_of(key) if value in enforced_values]):
+            arm(key, shared)
     if not guard.is_armed:
         return None
     guard.log_armed()

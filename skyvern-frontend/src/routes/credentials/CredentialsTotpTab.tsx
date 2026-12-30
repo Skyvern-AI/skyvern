@@ -1,4 +1,6 @@
 import { useIsBelowMd } from "@/hooks/useIsBelowMd";
+import { useForwardingCapability } from "@/hooks/useEmailForwarding";
+import { ForwardingInbox } from "@/components/emailForwarding/ForwardingInbox";
 import {
   PhoneCard,
   PhoneCardIcon,
@@ -70,6 +72,7 @@ import { safeHttpUrl } from "@/util/httpUrl";
 
 type OtpTypeFilter = "all" | OtpTypeValue;
 type CredentialsTotpTabVariant = "twoFactor" | "magicLink";
+type OpenInbox = ((addressId: string) => void) | null;
 
 type Props = {
   variant?: CredentialsTotpTabVariant;
@@ -88,7 +91,32 @@ function otpTypeLabel(otpType: OtpTypeValue | null): string {
   }
 }
 
+function renderOpenInbox(code: TotpCode, onOpenInbox: OpenInbox) {
+  const addressId = code.forwarding_address_id;
+  if (!addressId || !onOpenInbox) {
+    return null;
+  }
+  return (
+    <Button
+      type="button"
+      variant="outline"
+      size="sm"
+      className="ml-2"
+      onClick={() => onOpenInbox(addressId)}
+    >
+      Open inbox
+    </Button>
+  );
+}
+
 function renderCodeContent(code: TotpCode) {
+  if (code.forwarding_address_id) {
+    return (
+      <span className="whitespace-nowrap font-normal text-muted-foreground">
+        No code yet
+      </span>
+    );
+  }
   if (!code.code) {
     return null;
   }
@@ -115,10 +143,20 @@ function renderCodeContent(code: TotpCode) {
   return code.code;
 }
 
-function VerificationCard({ code }: { code: TotpCode }) {
+function VerificationCard({
+  code,
+  onOpenInbox,
+}: {
+  code: TotpCode;
+  onOpenInbox: OpenInbox;
+}) {
   const navigate = useNavigate();
   const magicLink = code.otp_type === OtpType.MagicLink;
-  const Icon = magicLink ? Link2Icon : LockClosedIcon;
+  const Icon = code.forwarding_address_id
+    ? EnvelopeClosedIcon
+    : magicLink
+      ? Link2Icon
+      : LockClosedIcon;
   const title =
     code.totp_identifier || (magicLink ? "Magic link" : "Verification code");
   const href = magicLink && code.code ? safeHttpUrl(code.code) : null;
@@ -159,15 +197,18 @@ function VerificationCard({ code }: { code: TotpCode }) {
         ) : null
       }
     >
-      {code.code && (
-        <div className="min-w-0 font-semibold text-foreground [overflow-wrap:anywhere] [&>a]:inline-flex [&>a]:min-h-10 [&>a]:items-center [&>span]:max-w-full">
+      {(code.code || code.forwarding_address_id) && (
+        <div className="min-w-0 font-semibold text-foreground [overflow-wrap:anywhere] [&>a]:inline-flex [&>a]:min-h-10 [&>a]:items-center [&>span]:max-w-full [&_button]:min-h-10">
           {renderCodeContent(code)}
+          {renderOpenInbox(code, onOpenInbox)}
         </div>
       )}
       <PhoneCardMeta>
-        <span className="font-medium text-foreground/80">
-          {otpTypeLabel(code.otp_type)}
-        </span>
+        {!code.forwarding_address_id && (
+          <span className="font-medium text-foreground/80">
+            {otpTypeLabel(code.otp_type)}
+          </span>
+        )}
         <span>{compactLocalDateTime(code.created_at)}</span>
       </PhoneCardMeta>
       {(code.source || code.expired_at) && (
@@ -186,6 +227,9 @@ function VerificationCard({ code }: { code: TotpCode }) {
 function CredentialsTotpTab({ variant = "twoFactor" }: Props) {
   const isPhone = useIsBelowMd();
   const [pushOpen, setPushOpen] = useState(false);
+  const [inboxAddressId, setInboxAddressId] = useState<string | null>(null);
+  const canReadInbox = useForwardingCapability("read");
+  const onOpenInbox = canReadInbox ? setInboxAddressId : null;
   const isCloud = useContext(CloudContext);
   const [identifierFilter, setIdentifierFilter] = useState("");
   const [otpTypeFilter, setOtpTypeFilter] = useState<OtpTypeFilter>("all");
@@ -221,7 +265,6 @@ function CredentialsTotpTab({ variant = "twoFactor" }: Props) {
   const {
     data,
     isLoading,
-    isFetching,
     isFeatureUnavailable,
     isError,
     isCredentialAccountMissing,
@@ -229,9 +272,26 @@ function CredentialsTotpTab({ variant = "twoFactor" }: Props) {
     params: queryParams,
   });
 
-  const codes = data ?? [];
+  const loadFailed = isError && !isCredentialAccountMissing;
+  const codes = loadFailed || !data ? [] : data;
   const hasFilters =
     identifierFilter.trim() !== "" || otpTypeFilter !== "all" || limit !== 50;
+
+  const openInboxId = canReadInbox ? inboxAddressId : null;
+  const inboxDialog = (
+    <Dialog
+      open={openInboxId !== null}
+      onOpenChange={(open) => !open && setInboxAddressId(null)}
+    >
+      <DialogContent
+        aria-describedby={undefined}
+        className="max-h-[85vh] max-w-3xl overflow-y-auto max-md:[overflow-wrap:anywhere] max-md:[&_.text-xs]:text-[13px] max-md:[&_button]:min-h-11"
+      >
+        <DialogTitle>Forwarding inbox</DialogTitle>
+        {openInboxId && <ForwardingInbox addressId={openInboxId} />}
+      </DialogContent>
+    </Dialog>
+  );
 
   const pushForm = (
     <PushTotpCodeForm
@@ -333,9 +393,9 @@ function CredentialsTotpTab({ variant = "twoFactor" }: Props) {
             )}
           </div>
         </div>
-        {isLoading || isFetching ? (
+        {isLoading ? (
           <PhoneListSkeleton />
-        ) : isFeatureUnavailable || (isError && !isCredentialAccountMissing) ? (
+        ) : isFeatureUnavailable || loadFailed ? (
           <PhoneListMessage>
             Couldn’t load {variantArtifactPlural}.
           </PhoneListMessage>
@@ -348,10 +408,15 @@ function CredentialsTotpTab({ variant = "twoFactor" }: Props) {
         ) : (
           <PhoneList>
             {codes.map((code) => (
-              <VerificationCard key={code.totp_code_id} code={code} />
+              <VerificationCard
+                key={code.totp_code_id}
+                code={code}
+                onOpenInbox={onOpenInbox}
+              />
             ))}
           </PhoneList>
         )}
+        {inboxDialog}
       </div>
     );
   }
@@ -507,7 +572,7 @@ function CredentialsTotpTab({ variant = "twoFactor" }: Props) {
                 </TableRow>
               </TableHeader>
               <TableBody>
-                {isLoading || isFetching ? (
+                {isLoading ? (
                   <TableRow>
                     <TableCell colSpan={6}>
                       <div className="space-y-2 p-2">
@@ -519,21 +584,22 @@ function CredentialsTotpTab({ variant = "twoFactor" }: Props) {
                   </TableRow>
                 ) : null}
 
-                {!isLoading && !isFetching && codes.length === 0 ? (
+                {!isLoading && codes.length === 0 ? (
                   <TableRow>
                     <TableCell
                       colSpan={6}
                       className="text-center text-sm text-neutral-600 dark:text-slate-300"
                     >
-                      {isMagicLink
-                        ? "No magic links yet. Paste a magic link message above or connect an email account."
-                        : "No 2FA codes yet. Paste a verification message above or configure automatic forwarding."}
+                      {loadFailed
+                        ? `Couldn’t load ${variantArtifactPlural}.`
+                        : isMagicLink
+                          ? "No magic links yet. Paste a magic link message above or connect an email account."
+                          : "No 2FA codes yet. Paste a verification message above or configure automatic forwarding."}
                     </TableCell>
                   </TableRow>
                 ) : null}
 
                 {!isLoading &&
-                  !isFetching &&
                   codes.map((code) => (
                     <TableRow key={code.totp_code_id}>
                       <TableCell className="font-mono text-xs">
@@ -543,14 +609,22 @@ function CredentialsTotpTab({ variant = "twoFactor" }: Props) {
                         {renderCodeContent(code)}
                       </TableCell>
                       <TableCell>
-                        <Badge variant="outline">
-                          {otpTypeLabel(code.otp_type)}
-                        </Badge>
+                        {!code.forwarding_address_id && (
+                          <Badge variant="outline">
+                            {otpTypeLabel(code.otp_type)}
+                          </Badge>
+                        )}
                         {code.source ? (
-                          <span className="ml-2 text-xs text-neutral-600 dark:text-slate-400">
+                          <span
+                            className={cn(
+                              "text-xs text-neutral-600 dark:text-slate-400",
+                              !code.forwarding_address_id && "ml-2",
+                            )}
+                          >
                             {code.source}
                           </span>
                         ) : null}
+                        {renderOpenInbox(code, onOpenInbox)}
                       </TableCell>
                       <TableCell className="text-xs">
                         {code.workflow_run_id}
@@ -580,6 +654,7 @@ function CredentialsTotpTab({ variant = "twoFactor" }: Props) {
           </div>
         )}
       </div>
+      {inboxDialog}
     </div>
   );
 }

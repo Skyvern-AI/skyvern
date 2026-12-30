@@ -1417,6 +1417,8 @@ export type OtpType = (typeof OtpType)[keyof typeof OtpType];
 export type TotpCode = {
   totp_code_id: string;
   totp_identifier: string | null;
+  // Set only on a forwarded email that has no code yet.
+  forwarding_address_id?: string;
   code: string;
   content: string;
   workflow_run_id: string | null;

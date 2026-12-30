@@ -68,6 +68,7 @@ from skyvern.forge.taskv3.goal_composition import CodeTypedValue, GoalSources, S
 from skyvern.forge.taskv3.llm_call_params import reasoning_effort_with_summary
 from skyvern.forge.taskv3.loop import (
     BROWSER_LOST_GUARD,
+    CODE_DELIVERED_DATA_KEY,
     CODE_TOOL_NAME,
     PERCEPTION_RETAIN_CHARS_HIGH,
     LoopOutcome,
@@ -3070,7 +3071,10 @@ async def test_block_completion_judge_skips_blocks_that_verify_their_own_complet
     outcome, verdicts = await _run_then_judge_block(
         monkeypatch,
         _achieving_judge(prompts),
-        script=[[("observe", {})], [("finish", {"status": "completed", "reason": "done"})]],
+        script=[
+            [("observe", {})],
+            [("finish", {"status": "completed", "reason": "done", "extracted_output": {}})],
+        ],
         goal="Open the settings page.",
         **scope,
     )
@@ -3133,8 +3137,10 @@ def _code_delivering_tool() -> ToolSpec:
     async def handler(args: dict[str, Any]) -> ToolResult:
         ctx = skyvern_context.current()
         assert ctx is not None
+        known = "482913" in ctx.runtime_secret_values
         ctx.register_secret_value("482913")
-        return ToolResult.ok("verification_code: 482913")
+        # Only a known code needs the flag; a new one must count by growing the run's secret set.
+        return ToolResult.ok("verification_code: 482913", data={CODE_DELIVERED_DATA_KEY: True} if known else None)
 
     return ToolSpec(
         name="fetch_code", description="fetch_code", parameters={"type": "object", "properties": {}}, handler=handler
@@ -3143,21 +3149,38 @@ def _code_delivering_tool() -> ToolSpec:
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize(
-    ("step", "judged"),
+    ("step", "known", "judged"),
     [
-        (("type", {"selector": "#first", "text": "John"}), True),
-        (("type", {"selector": "#first", "text": f"{RANDOM_SECRET_ID_PREFIX}password_1"}), False),
-        (("fetch_code", {}), False),
-        (("navigate", {"url": f"https://example.test/login?t={RANDOM_SECRET_ID_PREFIX}token_1"}), False),
+        (("type", {"selector": "#first", "text": "John"}), "482913", True),
+        (("type", {"selector": "#first", "text": f"{RANDOM_SECRET_ID_PREFIX}password_1"}), None, False),
+        (("fetch_code", {}), None, False),
+        (("fetch_code", {}), "482913", False),
+        (("type", {"selector": "#first", "text": "482913"}), "482913", False),
+        (("open_verification_link", {}), "https://example.test/magic", False),
+        (("navigate", {"url": f"https://example.test/login?t={RANDOM_SECRET_ID_PREFIX}token_1"}), None, False),
     ],
-    ids=["plain_type", "credential_placeholder", "verification_code", "navigate_placeholder"],
+    ids=[
+        "plain_type",
+        "credential_placeholder",
+        "verification_code",
+        "known_code_delivered_again",
+        "known_code_typed",
+        "known_sign_in_link_opened",
+        "navigate_placeholder",
+    ],
 )
 async def test_block_completion_judge_never_judges_a_block_that_entered_a_secret(
-    monkeypatch: pytest.MonkeyPatch, step: tuple[str, Any], judged: bool
+    monkeypatch: pytest.MonkeyPatch, step: tuple[str, Any], known: str | None, judged: bool
 ) -> None:
     # The judge's screenshot could show the secret, and v3 tools apply no visual secret mask.
     prompts: list[str] = []
-    skyvern_context.set(SkyvernContext())
+
+    async def open_link(args: dict[str, Any]) -> ToolResult:
+        return ToolResult.ok("opened the sign-in link", data={"page_state_changed": True})
+
+    link_tool = ToolSpec("open_verification_link", "", {"type": "object", "properties": {}}, open_link)
+    # What an earlier block of the run registered: the same value again adds nothing to the run's secret set.
+    skyvern_context.set(SkyvernContext(runtime_secret_values={known} if known else set()))
     try:
         outcome, (verdict,) = await _run_then_judge_block(
             monkeypatch,
@@ -3165,7 +3188,7 @@ async def test_block_completion_judge_never_judges_a_block_that_entered_a_secret
             # An observe after the secret: the flag must outlive the entry that set it.
             script=[[step], [("observe", {})], [("finish", {"status": "completed", "reason": "done"})]],
             goal="Sign in.",
-            extra_tools=[_code_delivering_tool()],
+            extra_tools=[_code_delivering_tool(), link_tool],
         )
     finally:
         skyvern_context.reset()

@@ -4751,8 +4751,15 @@ async def test_recovery_guard_refuses_the_block_credential_off_site_and_admits_i
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     # The recovery task carries the block's credential placeholders and can resolve them, so the
-    # value must still be confined to the site the credential was saved against.
-    _stub_recovery_run_context(monkeypatch, tested_url="https://portal-example.com/login")
+    # value must still be confined to the site the credential was saved against. Another login of the run
+    # that holds the same username opens its own site for that username only.
+    context = _stub_recovery_run_context(monkeypatch, tested_url="https://portal-example.com/login")
+    context.parameters["other_login"] = WorkflowParameter.model_construct(
+        key="other_login", workflow_parameter_type=WorkflowParameterType.CREDENTIAL_ID
+    )
+    context.values["other_login"] = {"username": "placeholder_u2", "password": "placeholder_p2"}
+    context.secrets |= {"placeholder_u2": "demo_business_user", "placeholder_p2": "0ther-value"}
+    context.credential_tested_urls["other_login"] = "https://idp-example.org/login"
     task = make_task(datetime.now(UTC), make_organization(datetime.now(UTC)), workflow_run_id="wr_test")
 
     guard = agent_module.recovery_credential_release_guard(task, ["portal_credential"], enforce_vault_sites=True)
@@ -4763,6 +4770,10 @@ async def test_recovery_guard_refuses_the_block_credential_off_site_and_admits_i
     with pytest.raises(CodeBlockCredentialReleaseError):
         guard.check_release(armed[0], "https://phisher-signin.net/login", operation="taskv3.type")
     guard.check_release(armed[0], "https://accounts.portal-example.com/signin", operation="taskv3.type")
+    assert guard.refused_release("demo_business_user", "https://idp-example.org/login") is None
+    assert guard.refused_release("demo_business_user", "https://phisher-signin.net/login") is not None
+    assert guard.refused_release("s3cret-value", "https://idp-example.org/login") is not None
+    assert guard.refused_release("0ther-value", "https://phisher-signin.net/login") is None
 
 
 @pytest.mark.asyncio

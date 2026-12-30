@@ -71,6 +71,7 @@ from skyvern.forge.sdk.services.credentials import (
     is_totp_sentinel,
     is_unresolved_totp_placeholder,
 )
+from skyvern.forge.sdk.workflow.context_manager import RANDOM_SECRET_ID_PREFIX, SECRET_SUBSTRING_MIN_LENGTH
 from skyvern.forge.sdk.workflow.models.credential_release import (
     CodeBlockCredentialReleaseError,
     CredentialReleaseGuard,
@@ -1936,7 +1937,7 @@ _UNQUALIFIED_HIT = (
 
 
 def _layer_text_clause(occluder: dict[str, Any] | None, layer_selector: str | None) -> str:
-    """The sentence quoting what a layer named only by its own text says, or "" when the probe read none."""
+    """The sentence quoting the text a layer shows, or "" when the probe read none."""
     nodes = (occluder or {}).get("text")
     if not isinstance(nodes, list) or not all(isinstance(node, str) for node in nodes):
         return ""
@@ -2321,6 +2322,73 @@ _OFF_CANVAS_JS = r"""(el, r) => {
   }
   return true;
 }"""
+
+# What makes a box the containing block of a fixed descendant, from its computed style.
+_FIXED_BLOCK_JS = r"""(cs) => {
+  const any = (...values) => values.some((v) => v && v !== 'none');
+  const will = cs.willChange || '';
+  if (any(cs.filter, cs.backdropFilter) || /filter/.test(will)) return true;
+  // The rest has no effect on an inline box, nor has containment on a table row or a row group.
+  if (cs.display === 'inline') return false;
+  if (any(cs.transform, cs.translate, cs.rotate, cs.scale, cs.perspective, cs.offsetPath) || cs.transformStyle === 'preserve-3d'
+    || /transform|translate|rotate|scale|perspective|offset-path/.test(will)) return true;
+  return !/-row$|-group$/.test(cs.display) && (/paint|layout|strict|content/.test(cs.contain || '')
+    || cs.contentVisibility === 'auto' || /(^|, ?)contain(,|$)/.test(will));
+}"""
+
+# Whether an ancestor's `overflow` applies to `el`, by the browser's own rule: only a box on the containing-block chain
+# clips, so a fixed box escapes all up to one that contains fixed boxes, an absolute one all up to a positioned one.
+# The returned function takes every ancestor of `el` in flat-tree order, nearest first, with its computed style.
+_OVERFLOW_APPLIES_JS = (
+    r"""((boxes) => {
+  const containsFixed = """
+    + _FIXED_BLOCK_JS
+    + r""";
+  const topLayer = (n) => Element.prototype.matches.call(n, ':modal,:popover-open');
+  // Kept by style object, so what was read lasts only as long as the caller holds on to that style.
+  const boxOf = (cs) => {
+    let box = boxes.get(cs);
+    if (!box) boxes.set(cs, box = { position: cs.position, display: cs.display, holds: null, toViewport: null });
+    return box;
+  };
+  const holdsOf = (a, cs) => {
+    const fixed = a instanceof SVGForeignObjectElement || containsFixed(cs);
+    return { fixed, absolute: fixed || cs.position !== 'static' || /(^|, ?)position(,|$)/.test(cs.willChange || ''),
+      // A clip path or a mask draws all that is inside through the clips above its box, also what the box does not hold.
+      drawn: cs.clipPath !== 'none' || !/^none(, none)*$/.test(cs.maskImage || 'none') };
+  };
+  // The viewport takes the overflow of html, and that of body when html sets none and neither has containment.
+  const contained = (cs) => cs.contain !== 'none' || cs.contentVisibility !== 'visible' || cs.containerType !== 'normal';
+  const viewportTakes = (a, cs, box) => {
+    if (!(a instanceof HTMLBodyElement)) return a instanceof HTMLHtmlElement;
+    if (box.toViewport === null) {
+      const html = getComputedStyle(a.ownerDocument.documentElement);
+      box.toViewport = html.overflow === 'visible' && !contained(html) && !contained(cs);
+    }
+    return box.toViewport;
+  };
+  return (el) => {
+    let position = getComputedStyle(el).position, escaped = topLayer(el);
+    return (a, cs) => {
+      const box = boxOf(cs);
+      // A box with `display: contents` is not there.
+      if (escaped || box.display === 'contents' || viewportTakes(a, cs, box)) return false;
+      // The browser places everything in the top layer as fixed or absolute.
+      escaped = (box.position === 'fixed' || box.position === 'absolute') && topLayer(a);
+      if (position === 'fixed' || (position === 'absolute' && box.position === 'static')) {
+        const holds = box.holds || (box.holds = holdsOf(a, cs));
+        if (!holds[position]) {
+          if (holds.drawn) position = box.position;
+          return false;
+        }
+      }
+      position = box.position;
+      // Overflow has no effect on an inline box, a table row or a row group; an <svg> is inline and does clip.
+      return !/^inline$|-row$|-group$/.test(box.display) || a instanceof SVGSVGElement;
+    };
+  };
+})(new WeakMap())"""
+)
 
 # Emits `root`'s semantic matches merged in document order with its "pointer roots" (named elements `q` does not
 # match, styled cursor:pointer, the only trace a delegated click listener leaves; v1 lists them via
@@ -2938,6 +3006,7 @@ _WITH_POINTER_ROOTS_JS = (
       const own = getComputedStyle(el);
       if (!clipContainsPoint(el, own, x, y) || clipHides(el, own)) return true;
     }
+    const applies = overflowApplies(el);
     // Ancestor clip paths constrain descendant ink at the same centre point the click targets.
     for (let ancestor = flatParent(el), i = 0; ancestor && i < 64; ancestor = flatParent(ancestor), i++) {
       if (nodeTypeOf.call(ancestor) === 1) {
@@ -2945,7 +3014,7 @@ _WITH_POINTER_ROOTS_JS = (
         if (!clipContainsPoint(ancestor, ancestorStyle, x, y) || clipHides(ancestor, ancestorStyle)) return true;
         const clipX = ancestorStyle.overflowX === 'hidden' || ancestorStyle.overflowX === 'clip';
         const clipY = ancestorStyle.overflowY === 'hidden' || ancestorStyle.overflowY === 'clip';
-        if (clipX || clipY) {
+        if (applies(ancestor, ancestorStyle) && (clipX || clipY)) {
           const bounds = bcr.call(ancestor), width = (v) => parseFloat(v) || 0;
           const clipAxisX = ancestorStyle.overflowX === 'clip';
           const clipAxisY = ancestorStyle.overflowY === 'clip';
@@ -3146,23 +3215,23 @@ _WITH_POINTER_ROOTS_JS = (
     }
     return false;
   };
+  const overflowApplies = """
+    + _OVERFLOW_APPLIES_JS
+    + r""";
   // Painted and not inside a collapsed overflow container (a closed mega-menu): such items must not
-  // spend the cap ahead of a visible target. Only a zero-size clip box is trusted, since a sized one
-  // may scroll or be escaped by a positioned descendant. Nothing is hit-tested, as for semantic
-  // controls: one under a transient overlay is still listed, and a click on it reports what covers it.
+  // spend the cap ahead of a visible target. Only a box with no size on an axis it clips is trusted, since a
+  // sized one may scroll. Nothing is hit-tested, as for semantic controls: one under a transient overlay is
+  // still listed, and a click on it reports what covers it.
   const painted = (el, r) => {
     if (el.checkVisibility && !el.checkVisibility({ opacityProperty: true, visibilityProperty: true })) return false;
-    // No ancestor above a fixed box clips it, and html/body overflow applies to the viewport.
-    if (getComputedStyle(el).position === 'fixed') return true;
-    for (let a = parentOf.call(el), i = 0; a && i < 64; a = parentOf.call(a), i++) {
-      const tag = localNameOf.call(a);
-      if (tag === 'body' || tag === 'html') break;
+    const applies = overflowApplies(el);
+    for (let a = flatParent(el), i = 0; a && i < 64; a = flatParent(a), i++) {
       const cs = getComputedStyle(a);
-      if (/hidden|clip/.test(cs.overflowX + cs.overflowY)) {
-        const b = bcr.call(a);
-        if (b.width === 0 || b.height === 0) return false;
-      }
-      if (cs.position === 'fixed') break;
+      if (!applies(a, cs) || !/hidden|clip/.test(cs.overflowX + cs.overflowY)) continue;
+      const b = bcr.call(a);
+      const shut = (size, overflow) => size === 0 && overflow !== 'visible'
+        && !(overflow === 'clip' && /[1-9]/.test(cs.overflowClipMargin));
+      if (shut(b.width, cs.overflowX) || shut(b.height, cs.overflowY)) return false;
     }
     return true;
   };
@@ -6258,25 +6327,27 @@ _SCROLL_SETTLE_JS = """async () => {
   }
 }"""
 
-# What makes a box the containing block of a fixed descendant, from its computed style.
-_FIXED_BLOCK_JS = r"""(cs) => [cs.transform, cs.translate, cs.rotate, cs.scale, cs.perspective, cs.filter, cs.backdropFilter].some((v) => v && v !== 'none')
-  || /paint|layout|strict|content/.test(cs.contain || '') || cs.contentVisibility === 'auto'
-  || /transform|translate|rotate|scale|perspective|filter/.test(cs.willChange || '')"""
-
-_CLIPS_AWAY_JS = r"""  // Whether `ancestor` clips `box` away, per axis: scroll/auto do not count, since a click's own
+_CLIPS_AWAY_JS = r"""  // Taken off the prototype, so neither a property set on an element nor a form field named `scrollWidth` is read.
+  const getter = (proto, name) => {
+    const d = Object.getOwnPropertyDescriptor(proto, name);
+    return d && d.get ? d.get : function () { return this[name]; };
+  };
+  const boxOf = Element.prototype.getBoundingClientRect;
+  const [scrollWidthOf, clientWidthOf, scrollHeightOf, clientHeightOf] =
+    ['scrollWidth', 'clientWidth', 'scrollHeight', 'clientHeight'].map((name) => getter(Element.prototype, name));
+  // Whether `ancestor` clips `box` away, per axis: scroll/auto do not count, since a click's own
   // auto-scroll reaches them. The rect is read only after the overflow test, because this runs per ancestor.
-  const clipsAway = (cs, ancestor, box, countClip) => {
-    // A caller whose box may be a positioned descendant passes countClip=false, so `clip` cannot drop it.
-    const axisClips = (v) => v === 'hidden' || (countClip && v === 'clip');
+  const clipsAway = (cs, ancestor, box) => {
+    const axisClips = (v) => v === 'hidden' || v === 'clip';
     const clipX = axisClips(cs.overflowX);
     const clipY = axisClips(cs.overflowY);
     if (!clipX && !clipY) return false;
-    const ar = ancestor.getBoundingClientRect();
+    const ar = boxOf.call(ancestor);
     const bw = (v) => parseFloat(v) || 0;
     // The clip edge is the padding box, not the border box getBoundingClientRect returns. `overflow-clip-margin`
     // moves that edge only on an axis that is `clip`, since it has no effect under `hidden`.
-    const clipAxisX = !!countClip && cs.overflowX === 'clip';
-    const clipAxisY = !!countClip && cs.overflowY === 'clip';
+    const clipAxisX = cs.overflowX === 'clip';
+    const clipAxisY = cs.overflowY === 'clip';
     const ocm = clipAxisX || clipAxisY ? cs.overflowClipMargin || '' : '';
     const toBorderBox = ocm.indexOf('border-box') !== -1;
     const toContentBox = ocm.indexOf('content-box') !== -1;
@@ -6298,6 +6369,17 @@ _CLIPS_AWAY_JS = r"""  // Whether `ancestor` clips `box` away, per axis: scroll/
       (clipY && (box.bottom <= edgeT || box.top >= edgeB))
     );
   };
+  // A scroll container can bring a box anywhere in its own box on an axis it scrolls, so an outer clip on that axis is
+  // tested against the container instead. These are its edges on the axes it scrolls, to put over the box's own.
+  const scrollEdges = (cs, a) => {
+    const scrolling = /auto|scroll|overlay/;
+    const more = (content, shown) => shown > 0 && content > shown;
+    const x = scrolling.test(cs.overflowX) && more(scrollWidthOf.call(a), clientWidthOf.call(a));
+    const y = scrolling.test(cs.overflowY) && more(scrollHeightOf.call(a), clientHeightOf.call(a));
+    if (!x && !y) return null;
+    const { left, right, top, bottom } = boxOf.call(a);
+    return { ...(x && { left, right }), ...(y && { top, bottom }) };
+  };
 """
 
 # Every page reader's "not on screen" test, which never throws: aria-hidden="true" (ignored on a `skinned` control
@@ -6309,16 +6391,11 @@ _OFFSCREEN_MARKED_JS = (
 """
     + _CLIPS_AWAY_JS
     + r"""
-  const getter = (proto, name) => {
-    const d = Object.getOwnPropertyDescriptor(proto, name);
-    return d && d.get ? d.get : function () { return this[name]; };
-  };
   const slotOf = getter(Element.prototype, 'assignedSlot');
   const parentOf = getter(Node.prototype, 'parentNode');
   const typeOf = getter(Node.prototype, 'nodeType');
   const hostOf = getter(ShadowRoot.prototype, 'host');
   const rectsOf = Element.prototype.getClientRects;
-  const boxOf = Element.prototype.getBoundingClientRect;
   const matches = Element.prototype.matches;
   const shows = Element.prototype.checkVisibility;
   // A styled checkbox clips away its native input and marks it aria-hidden, yet a person still uses it through the
@@ -6346,13 +6423,9 @@ _OFFSCREEN_MARKED_JS = (
     for (const n of path) marks.set(n, hit);
     return hit;
   };
-  const scrollWidthOf = getter(Element.prototype, 'scrollWidth');
-  const clientWidthOf = getter(Element.prototype, 'clientWidth');
-  const scrollHeightOf = getter(Element.prototype, 'scrollHeight');
-  const clientHeightOf = getter(Element.prototype, 'clientHeight');
   const shadowOf = getter(Element.prototype, 'shadowRoot');
-  const fixedBlockOf = """
-    + _FIXED_BLOCK_JS
+  const overflowApplies = """
+    + _OVERFLOW_APPLIES_JS
     + r""";
   const clipping = (v) => v === 'hidden' || v === 'clip';
   const scrolling = (v) => v === 'auto' || v === 'scroll' || v === 'overlay';
@@ -6362,14 +6435,10 @@ _OFFSCREEN_MARKED_JS = (
     if (s && s.cs) return s;
     const cs = getComputedStyle(n);
     const ox = cs.overflowX, oy = cs.overflowY;
-    s = { cs, position: cs.position, contents: cs.display === 'contents', clips: clipping(ox) || clipping(oy),
-      scrollX: scrolling(ox), scrollY: scrolling(oy), fixedBlock: null };
+    s = { cs, contents: cs.display === 'contents', clips: clipping(ox) || clipping(oy),
+      scrollX: scrolling(ox), scrollY: scrolling(oy) };
     styles.set(n, s);
     return s;
-  };
-  const fixedBlock = (s) => {
-    if (s.fixedBlock === null) s.fixedBlock = !!fixedBlockOf(s.cs);
-    return s.fixedBlock;
   };
   // Every clip box with content and neither width nor height, filled by `scanPage`.
   const empty = new Set();
@@ -6407,31 +6476,15 @@ _OFFSCREEN_MARKED_JS = (
       if (!out && (boxed || bySize)) {
         const r = boxOf.call(el);
         const box = { left: r.left, right: r.right, top: r.top, bottom: r.bottom };
-        // Only ancestors on the containing-block chain clip a box: a fixed box escapes all up to one that contains
-        // fixed boxes, an absolute one all up to a positioned one.
-        let flow = styleOf(el).position;
+        const applies = overflowApplies(el);
         for (let a = up(el), steps = 0; a && a !== document.body && a !== document.documentElement && steps < 40; a = up(a), steps++) {
           if (typeOf.call(a) !== 1) continue;
           const s = styleOf(a);
-          if (s.contents) continue;
-          if (flow === 'fixed' && !fixedBlock(s)) continue;
-          if (flow === 'absolute' && s.position === 'static' && !fixedBlock(s)) continue;
+          if (!applies(a, s.cs)) continue;
           if (bySize && empty.has(a)) { out = true; break; }
-          if (byMark && boxed && s.clips && clipsAway(s.cs, a, box, true)) { out = true; break; }
-          // A scroll container can bring the box anywhere in its own box on an axis it scrolls, so an outer clip
-          // on that axis is tested against the container instead.
-          if (s.scrollX || s.scrollY) {
-            if (s.rect === undefined) {
-              const sx = s.scrollX && scrollWidthOf.call(a) > clientWidthOf.call(a);
-              const sy = s.scrollY && scrollHeightOf.call(a) > clientHeightOf.call(a);
-              s.rect = sx || sy ? boxOf.call(a) : null;
-              s.sx = sx;
-              s.sy = sy;
-            }
-            if (s.rect && s.sx) { box.left = s.rect.left; box.right = s.rect.right; }
-            if (s.rect && s.sy) { box.top = s.rect.top; box.bottom = s.rect.bottom; }
-          }
-          flow = s.position;
+          if (byMark && boxed && s.clips && clipsAway(s.cs, a, box)) { out = true; break; }
+          if (s.edges === undefined) s.edges = scrollEdges(s.cs, a);
+          Object.assign(box, s.edges);
         }
       }
       verdicts[kind].set(el, out);
@@ -7050,21 +7103,27 @@ _DRAWN_FOR_SELECT_JS = (
   const OPENS = `${DRAWN_LIST},[aria-haspopup],[aria-expanded]`;
   // Left out as <input type=submit> is: it is the form's.
   const isSubmit = (n) => _tag(n) === 'BUTTON' && n.type === 'submit' && !!n.form && !n.matches(OPENS);
+  const overflowApplies = """
+    + _OVERFLOW_APPLIES_JS
+    + r""";
   // Opacity 0 is a list faded out, `clip` text kept for screen readers.
   const unseen = (cs) => parseFloat(cs.opacity) === 0 || (cs.clip !== 'auto' && /absolute|fixed/.test(cs.position));
   return (el) => {
+    const up = (n) => { const p = n.assignedSlot || _parentOf(n); return p && p.nodeType === 11 ? p.host || null : p; };
     // Some libraries hide a wrapper and leave the select its size.
     let hider = el;
     if (getComputedStyle(el).visibility === 'visible' && seen(el.getBoundingClientRect())) {
+      const applies = overflowApplies(el);
       const hides = (n) => {
-        const cs = getComputedStyle(n);
-        return unseen(cs) || (cs.overflow !== 'visible' && !seen(n.getBoundingClientRect()));
+        const cs = getComputedStyle(n), clips = n !== el && applies(n, cs) && cs.overflow !== 'visible';
+        return unseen(cs) || (clips && !seen(n.getBoundingClientRect()));
       };
-      while (hider && hider.nodeType === 1 && !hides(hider)) hider = _parentOf(hider);
+      while (hider && hider.nodeType === 1 && !hides(hider)) hider = up(hider);
       if (!hider || hider.nodeType !== 1) return null;
     }
     const label = _nativeProxy(el);
-    if (!label || hider.contains(label)) return null;
+    if (!label) return null;
+    for (let n = label; n; n = up(n)) if (n === hider) return null;
     const labels = new Set([label, ...nativeLabelsOf(el)].filter((l) => !l.contains(el)));
     let budget = 3000;
     const read = (kids, clip, shown, found) => {
@@ -8154,7 +8213,10 @@ _PAINT_VISIBLE_JS = (
     + r"""
 """
     + _CLIPS_AWAY_JS
-    + r"""  // forPaint asks "would a person SEE this", not "could a person interact with it": a scrim with
+    + r"""  const overflowApplies = """
+    + _OVERFLOW_APPLIES_JS
+    + r""";
+  // forPaint asks "would a person SEE this", not "could a person interact with it": a scrim with
   // pointer-events:none is still seen even though clicks pass through it, so the paint scan
   // (layerShowsPaint) passes forPaint=true to keep such a child in view. Every other caller omits it
   // and keeps the interaction-strict default.
@@ -8170,11 +8232,13 @@ _PAINT_VISIBLE_JS = (
     let ownCs;
     try { ownCs = getComputedStyle(n); } catch (e) { return false; }
     if ((!forPaint && ownCs.pointerEvents === 'none') || ownCs.visibility === 'hidden') return false;
+    const applies = overflowApplies(n);
+    let box = r;
     let steps = 0;
     for (
       let a = n;
       a && a !== document.body && a !== document.documentElement && steps < 40;
-      a = a.parentNode || a.host || null, steps++
+      a = a.assignedSlot || a.parentNode || a.host || null, steps++
     ) {
       // A ShadowRoot reached mid-walk (nodeType 11, not 1) carries no style of its own -- skip
       // straight to its host via the update expression's `.host` fallback rather than stopping
@@ -8189,7 +8253,10 @@ _PAINT_VISIBLE_JS = (
       if (parseFloat(cs.opacity) === 0) return false;
       // A carousel/wizard routinely keeps an inactive slide's markup in the DOM, translated out of
       // its own overflow:hidden container -- present, sized, but never painted.
-      if (a !== n && clipsAway(cs, a, r, false)) return false;
+      if (a === n || !applies(a, cs)) continue;
+      if (clipsAway(cs, a, box)) return false;
+      // What a person can scroll to can be used, but it is not seen yet.
+      if (!forPaint) box = { left: box.left, right: box.right, top: box.top, bottom: box.bottom, ...scrollEdges(cs, a) };
     }
     return true;
   };
@@ -8770,7 +8837,7 @@ _TYPE_TARGET_PROBE_JS = (
     // Visibility-filtered like the controls loop below: an invisible heading or dialog inside the
     // layer (a hidden template, a not-yet-shown step) is not what a person actually sees naming it.
     const headingNameOf = (n) => {
-      const h = deepAll(n, 'h1,h2,h3,h4,h5,h6', visible)[0];
+      const h = deepAll(n, 'h1,h2,h3,h4,h5,h6', (h) => visible(h, true))[0];
       return h ? boundedClean(h.textContent, 80) : '';
     };
     // Does an element draw a surface a person can see -- a non-transparent background, an image, a
@@ -8899,13 +8966,8 @@ _TYPE_TARGET_PROBE_JS = (
           const cy = r.top + r.height / 2;
           const at = { left: cx, right: cx, top: cy, bottom: cy };
           // Ask the browser whether the control is STILL AT the click point before believing any
-          // clip found by rect arithmetic. `clipsAway` compares two rectangles and so cannot see
-          // that an overflow ancestor does not clip a positioned descendant whose containing block
-          // is above it -- a `height:0` wrapper around a `position:absolute` card reads as clipping
-          // a card it does not touch. That was harmless while the rule only ever made visible()
-          // answer NO; asserting a named clipper to the model off the same arithmetic is not. If el
-          // is in the hit stack here it is present and merely covered, which is the no-reading
-          // message's case, so leave the reading alone.
+          // clip found by rect arithmetic. If el is in the hit stack here it is present and merely
+          // covered, which is the no-reading message's case, so leave the reading alone.
           let hitStack = null;
           try {
             const root2 = el.getRootNode();
@@ -8915,10 +8977,9 @@ _TYPE_TARGET_PROBE_JS = (
           const stillAtThePoint = !!hitStack && Array.prototype.indexOf.call(hitStack, el) !== -1;
           // COMPOSED ancestry, the same walk `related` made to decide this bail is the field's own
           // container: a slotted control renders inside its component's shadow tree, so the wrapper
-          // that clips it is reached through assignedSlot and not through parentNode. The visibility
-          // walk deliberately stays light-DOM (`domRelated` marks that distinction); this one cannot,
-          // or the shape that enters the branch is the shape it declines to explain.
+          // that clips it is reached through assignedSlot and not through parentNode.
           if (!stillAtThePoint) {
+            const applies = overflowApplies(el);
             for (
               let n = el.assignedSlot || el.parentNode || el.host || null, hops = 0;
               n && n !== document.body && n !== document.documentElement && hops < 40;
@@ -8927,7 +8988,7 @@ _TYPE_TARGET_PROBE_JS = (
               if (n.nodeType !== 1) continue;
               let cs;
               try { cs = getComputedStyle(n); } catch (e) { break; }
-              if (!clipsAway(cs, n, at, true)) continue;
+              if (!applies(n, cs) || !clipsAway(cs, n, at)) continue;
               // `hidden` is programmatically SCROLLABLE, and the driver's actionability scroll uses
               // that: measured, a row parked below the fold of a nonzero hidden container is scrolled
               // to and clicked successfully. Calling it a collapsed panel refuses a control that
@@ -9004,35 +9065,36 @@ _TYPE_TARGET_PROBE_JS = (
       if (dialog) layerName = ownName(dialog) || headingNameOf(dialog);
     }
     if (!layerName) layerName = headingNameOf(layer);
-    // A layer named only by the start of its own text may be the page's reply to the last action, and that start
-    // can stop before the part that matters. Its raw visible text outside its controls, fields, templates, scripts and
-    // invisible boxes rides beside the name, uncleaned and unjoined so the mask in Python sees what the page holds.
+    // A layer may be the page's reply to the last action, and its name can leave out the part that matters. Its raw
+    // visible text outside its controls, fields, templates, scripts and invisible boxes rides beside the name, uncleaned
+    // and unjoined so the mask in Python sees what the page holds.
     const layerText = [];
     let layerTextCut = false;
-    if (!layerName) {
-      layerName = boundedClean(layer.textContent, 60);
-      if (layerName && layerKind === 'qualified') {
-        const shownBy = new Map();
-        let read = 0;
-        let nodes = 0;
-        const walker = document.createTreeWalker(layer, NodeFilter.SHOW_TEXT);
-        for (let t = walker.nextNode(); t; t = walker.nextNode()) {
-          if (++nodes > 5000) { layerTextCut = true; break; }
-          const p = t.parentElement;
-          const v = t.nodeValue;
-          if (!p || !v) continue;
-          if (p.closest('script,style,template,noscript,textarea,select,option,datalist,'
-            + '[contenteditable]:not([contenteditable="false"]),button,a[href],[role="button"],[role="link"],'
-            + '[role="checkbox"],[role="radio"],[role="option"],[role="menuitem"],[role="menuitemcheckbox"],'
-            + '[role="menuitemradio"],[role="switch"],[role="tab"]')) continue;
-          let seen = shownBy.get(p);
-          if (seen === undefined) { seen = visible(p, true); shownBy.set(p, seen); }
-          if (!seen) continue;
-          if (read + v.length > 2000) { layerText.push(v.slice(0, 2000 - read)); layerTextCut = true; break; }
-          layerText.push(v);
-          read += v.length;
-        }
+    const given = layerName;
+    if (!layerName) layerName = boundedClean(layer.textContent, 60);
+    if (layerName && layerKind === 'qualified') {
+      const shownBy = new Map();
+      let read = 0;
+      let nodes = 0;
+      const walker = document.createTreeWalker(layer, NodeFilter.SHOW_TEXT);
+      for (let t = walker.nextNode(); t; t = walker.nextNode()) {
+        if (++nodes > 5000) { layerTextCut = true; break; }
+        const p = t.parentElement;
+        const v = t.nodeValue;
+        if (!p || !v) continue;
+        if (p.closest('script,style,template,noscript,textarea,select,option,datalist,'
+          + '[contenteditable]:not([contenteditable="false"]),button,a[href],[role="button"],[role="link"],'
+          + '[role="checkbox"],[role="radio"],[role="option"],[role="menuitem"],[role="menuitemcheckbox"],'
+          + '[role="menuitemradio"],[role="switch"],[role="tab"]')) continue;
+        let seen = shownBy.get(p);
+        if (seen === undefined) { seen = visible(p, true); shownBy.set(p, seen); }
+        if (!seen) continue;
+        if (read + v.length > 2000) { layerText.push(v.slice(0, 2000 - read)); layerTextCut = true; break; }
+        layerText.push(v);
+        read += v.length;
       }
+      // A dialog that shows only its title says nothing more.
+      if (given && boundedClean(layerText.join(''), 2000) === given) layerText.length = 0;
     }
     if (!layerName) layerName = layer.tagName ? layer.tagName.toLowerCase() : 'layer';
     const layerSelector = idSelector(layer) || markerSelector(layer);
@@ -10288,44 +10350,34 @@ _DATE_SEGMENT_READBACK_JS = (
     "el => [el.value, el.textContent].filter(v => v != null && String(v).trim() !== '').join('|')"
 )
 
-# The run of rendered maxlength=1 boxes (domUtils' isOtpDigitBox, not a date spinbutton, disabled ones included)
-# from the target on, widened one container at a time while shorter than `arg.n` and inside the nearest form,
-# section-like or group boundary. A container widens the run only when its boxes read as one field: no visible
-# text but separators and no other control between them, and names that differ at most by digits (the first box
-# may carry the group's label). `before` counts the boxes right before the target. With `arg.tag`, a run of
-# exactly `arg.n` is tagged data-tv3-codebox=i and its boxes marked for OTP masking; with `arg.secret` the document
-# also records the group size as mark_totp_box does, so masking survives a widget remounting the boxes untagged.
-# With `arg.read` the run is instead every otpBoxSize box, whatever its maxlength, on both sides of the target,
-# whose own shape is not checked; a run of exactly `arg.n` is marked for masking before its values are returned, so
-# the digits of a partial or wrong code stay hidden. There the group size is recorded only for a code a secret
-# source produced (`arg.secret`), and only when every box is a digit box.
-_CODE_BOX_GROUP_JS = (
-    r"""(arg) => {
-  const _q = """
-    + _ROOT_QUERY_JS
-    + r""";
-"""
-    + OTP_INPUT_PRIVACY_JS
-    + r"""
-  const isCodeBox = (el) =>
-    (arg.read ? otpBoxSize(el) > 0 : isOtpDigitBox(el) && String(el.getAttribute('maxlength') || '').trim() === '1')
-    && String(el.getAttribute('role') || '').trim().toLowerCase() !== 'spinbutton';
-  if (!arg.read) _q.all('[data-tv3-codebox]').forEach((e) => e.removeAttribute('data-tv3-codebox'));
-  const target = _q.find(arg.sel) || (arg.el && arg.el.isConnected ? arg.el : null);
-  if (!target) return arg.read ? { values: [] } : { run: 0, before: 0, ok: false };
-  if (!arg.read && !isCodeBox(target)) return { run: 0, before: 0, ok: false };
+# Walks out from `target` one container at a time up to the nearest boundary, handing `visit` each run of rendered boxes
+# (`isBox`) around it that reads as one field, whose first box may carry the label, until `visit` returns true. `whole`
+# is false when an input beside the run reads as part of the field too, such as a first box that takes the whole code, or
+# when some of the boxes, not all, are `visibility: hidden` or a pixel wide; `seen` keeps what each container holds, for
+# callers that walk from many boxes.
+_EACH_BOX_RUN_JS = r"""(target, isBox, visit, seen = new Map()) => {
   const BOUNDARY_TAGS = ['form', 'fieldset', 'section', 'article', 'main', 'aside', 'nav', 'header', 'footer', 'dialog'];
+  const isBoundary = (el) =>
+    BOUNDARY_TAGS.includes((el.tagName || '').toLowerCase())
+    || ['group', 'radiogroup'].includes(String(el.getAttribute('role') || '').trim().toLowerCase());
+  // An ordinary field beside the row is much wider than its boxes.
+  const looksLike = (el, box) =>
+    ['text', 'number', 'tel', 'password', 'search'].includes((el.getAttribute('type') || 'text').toLowerCase())
+    && el.offsetWidth < 2 * box.offsetWidth;
+  // Each node once: a form reads `childNodes` or `shadowRoot` as a control of that name, which can lead back up.
   const nodesUnder = (root) => {
-    const out = [];
+    const out = new Set();
     const pending = [root];
     while (pending.length) {
       const node = pending.pop();
-      if (node !== root) out.push(node);
+      if (out.has(node)) continue;
+      out.add(node);
       const children = [...(node.childNodes || [])];
       if (node.shadowRoot) children.unshift(...node.shadowRoot.childNodes);
       for (let i = children.length - 1; i >= 0; i--) pending.push(children[i]);
     }
-    return out;
+    out.delete(root);
+    return [...out];
   };
   const shown = (el) => !!el && el.getClientRects().length > 0 && el.offsetWidth > 1 && el.offsetHeight > 1;
   const nameKey = (el) =>
@@ -10345,17 +10397,22 @@ _CODE_BOX_GROUP_JS = (
   const SEPARATORS = /[\s\-\u2010-\u2015_.\/|:\u00b7\u2022]+/g;
   const CONTROL_TAGS = ['select', 'textarea', 'button', 'label'];
   // A label wrapping a box (in the light DOM or inside the box's shadow host) is that box's own, not another control.
+  // Never a climb by parent: a form reads `parentElement`, and the document `host`, as a control or form of that name.
   const holdsBox = (node, boxes) =>
     boxes.some((b) => {
-      for (let p = b; p; p = otpComposedParent(p)) if (p === node) return true;
+      for (let p = b; p; ) {
+        if (node.contains(p)) return true;
+        const root = p.getRootNode();
+        p = root.nodeType === 11 ? root.host : null;
+      }
       return false;
     });
-  const oneField = (nodes, boxes) => {
+  const oneField = (nodes, order, boxes) => {
     const keys = new Set(boxes.slice(1).map(nameKey));
     if (keys.size > 1) return false;
     for (let b = 0; b + 1 < boxes.length; b++) {
-      const from = nodes.indexOf(boxes[b]);
-      const to = nodes.indexOf(boxes[b + 1]);
+      const from = order.get(boxes[b]);
+      const to = order.get(boxes[b + 1]);
       for (let i = from + 1; i < to; i++) {
         const node = nodes[i];
         if (node.nodeType === 3) {
@@ -10369,6 +10426,86 @@ _CODE_BOX_GROUP_JS = (
     }
     return true;
   };
+  const isInput = (el) => (el.tagName || '').toLowerCase() === 'input';
+  const held = (container) => {
+    const known = seen.get(container);
+    if (known && known.inputs.includes(target)) return known;
+    const nodes = known ? known.nodes : nodesUnder(container);
+    const inputs = nodes.filter((el) => isInput(el) && (el === target || el.getClientRects().length > 0));
+    const order = new Map(nodes.map((node, i) => [node, i]));
+    const verdicts = new Map();
+    const readsAsOne = (first, last) => {
+      const key = first + '-' + last;
+      if (!verdicts.has(key)) verdicts.set(key, oneField(nodes, order, inputs.slice(first, last + 1)));
+      return verdicts.get(key);
+    };
+    const visible = new Set(inputs.filter((el) => shown(el) && getComputedStyle(el).visibility === 'visible'));
+    const holds = { nodes, inputs, visible, readsAsOne };
+    if (!known) seen.set(container, holds);
+    return holds;
+  };
+  for (let container = otpComposedParent(target), depth = 0; container && depth < 8; depth++) {
+    if (['html', 'body'].includes((container.tagName || '').toLowerCase())) return;
+    const { inputs, visible, readsAsOne } = held(container);
+    const at = inputs.indexOf(target);
+    let start = at;
+    while (start > 0 && isBox(inputs[start - 1])) start--;
+    let end = at;
+    while (end + 1 < inputs.length && isBox(inputs[end + 1])) end++;
+    const boxes = inputs.slice(start, end + 1);
+    // Unrelated one-character fields are never widened into a group; they fall back to the single-box fill.
+    if (boxes.length > 1 && !readsAsOne(start, end)) return;
+    const joins = (el, first, last) => !!el && looksLike(el, target) && readsAsOne(first, last);
+    let whole = false;
+    try {
+      whole =
+        !joins(inputs[start - 1], start - 1, end)
+        && !joins(inputs[end + 1], start, end + 1)
+        && boxes.every((box) => visible.has(box) === visible.has(target));
+    } catch (e) {
+      // Only reported, so a failed read here must not cost the write.
+    }
+    if (visit({ boxes, at: at - start, whole }) || isBoundary(container)) return;
+    container = otpComposedParent(container);
+  }
+}"""
+
+# A box `type` can spread a text over: domUtils' isOtpDigitBox with maxlength=1, disabled ones included, not a date
+# spinbutton. Needs OTP_INPUT_PRIVACY_JS in scope.
+_IS_CODE_BOX_JS = r"""(el) =>
+  isOtpDigitBox(el)
+  && String(el.getAttribute('maxlength') || '').trim() === '1'
+  && String(el.getAttribute('role') || '').trim().toLowerCase() !== 'spinbutton'"""
+
+# `near` and `ok` decide a write: the boxes seen by the time a run from the target on has `arg.n` or more, and whether
+# it has exactly that many. `total`, `before` and `whole` describe the widest row and are only reported, since a wider
+# container may join independent fields. With `arg.tag` that run is tagged data-tv3-codebox=i and marked for OTP
+# masking; with `arg.secret` the document also records the group size as mark_totp_box does, so masking survives a
+# widget remounting the boxes untagged.
+# With `arg.read` the run is instead every otpBoxSize box, whatever its maxlength, on both sides of the target,
+# whose own shape is not checked; a run of exactly `arg.n` is marked for masking before its values are returned, so
+# the digits of a partial or wrong code stay hidden. There the group size is recorded only for a code a secret
+# source produced (`arg.secret`), and only when every box is a digit box.
+_CODE_BOX_GROUP_JS = (
+    r"""(arg) => {
+  const _q = """
+    + _ROOT_QUERY_JS
+    + r""";
+"""
+    + OTP_INPUT_PRIVACY_JS
+    + r"""
+  const isCodeBox = """
+    + _IS_CODE_BOX_JS
+    + r""";
+  const isReadBox = (el) =>
+    otpBoxSize(el) > 0 && String(el.getAttribute('role') || '').trim().toLowerCase() !== 'spinbutton';
+  const eachBoxRun = """
+    + _EACH_BOX_RUN_JS
+    + r""";
+  if (!arg.read) _q.all('[data-tv3-codebox]').forEach((e) => e.removeAttribute('data-tv3-codebox'));
+  const target = _q.find(arg.sel) || (arg.el && arg.el.isConnected ? arg.el : null);
+  if (!target) return arg.read ? { values: [] } : null;
+  if (!arg.read && !isCodeBox(target)) return null;
   const recordGroupSize = (n) => {
     const root = target.ownerDocument.documentElement;
     const previous = Number(root.getAttribute('data-skyvern-otp-filled'));
@@ -10377,43 +10514,38 @@ _CODE_BOX_GROUP_JS = (
       String(Number.isInteger(previous) && previous >= 2 ? Math.min(previous, n) : n),
     );
   };
-  let run = 1;
-  let before = 0;
+  let row = { total: 1, before: 0, whole: true };
+  let from = 0;
+  let earlier = 0;
+  let ok = false;
   let group = [target];
-  for (let container = otpComposedParent(target), depth = 0; container && depth < 8; depth++) {
-    const tag = (container.tagName || '').toLowerCase();
-    if (tag === 'html' || tag === 'body') break;
-    const nodes = nodesUnder(container);
-    const inputs = nodes.filter(
-      (el) => (el.tagName || '').toLowerCase() === 'input' && (el === target || el.getClientRects().length > 0),
-    );
-    const at = inputs.indexOf(target);
-    let start = at;
-    while (start > 0 && isCodeBox(inputs[start - 1])) start--;
-    let end = at;
-    while (end + 1 < inputs.length && isCodeBox(inputs[end + 1])) end++;
-    // Unrelated one-character fields are never widened into a group; they fall back to the single-box fill.
-    if (end > start && !oneField(nodes, inputs.slice(start, end + 1))) break;
-    run = Math.max(run, end - at + 1);
-    before = Math.max(before, at - start);
+  const visit = ({ boxes, at, whole }) => {
     if (arg.read) {
-      group = inputs.slice(start, end + 1);
-      if (group.length >= arg.n) break;
-    } else if (end - at + 1 === arg.n) {
-      if (arg.tag) {
-        inputs.slice(at, end + 1).forEach((el, i) => {
-          el.setAttribute('data-tv3-codebox', String(i));
-          el.setAttribute('data-skyvern-otp-box', '1');
-        });
-        if (arg.secret) recordGroupSize(arg.n);
-      }
-      return { run, before, ok: true };
+      group = boxes;
+      return group.length >= arg.n;
     }
-    const role = String(container.getAttribute('role') || '').trim().toLowerCase();
-    if (end - at + 1 > arg.n || BOUNDARY_TAGS.includes(tag) || role === 'group' || role === 'radiogroup') break;
-    container = otpComposedParent(container);
+    row = { total: boxes.length, before: at, whole };
+    if (from >= arg.n) return false;
+    const on = boxes.slice(at);
+    from = Math.max(from, on.length);
+    earlier = Math.max(earlier, at);
+    ok = on.length === arg.n;
+    if (ok && arg.tag) {
+      on.forEach((el, i) => {
+        el.setAttribute('data-tv3-codebox', String(i));
+        el.setAttribute('data-skyvern-otp-box', '1');
+      });
+      if (arg.secret) recordGroupSize(arg.n);
+    }
+    return false;
+  };
+  try {
+    eachBoxRun(target, arg.read ? isReadBox : isCodeBox, visit);
+  } catch (e) {
+    // Once the write is settled, only the report of the wider row is lost.
+    if (from < arg.n) throw e;
   }
-  if (!arg.read) return { run, before, ok: false };
+  if (!arg.read) return { ...row, near: earlier + from, ok };
   if (group.length !== arg.n) return { values: [] };
   group.forEach((el) => el.setAttribute('data-skyvern-otp-box', '1'));
   if (arg.secret && group.every((el) => isOtpDigitBox(el))) recordGroupSize(arg.n);
@@ -10724,10 +10856,11 @@ _SKINNED_CHECKBOX_PROBE_JS = (
         if (n === t || n === el) return true;
       }
       if (!hit) return null;
+      const applies = overflowApplies(t);
       for (let n = t.assignedSlot || t.parentNode || t.host, hops = 0; n && hops < 256; hops++, n = n.assignedSlot || n.parentNode || n.host || null) {
         if (n.nodeType !== 1) continue;
-        const o = getComputedStyle(n).overflow;
-        if (o === 'visible') continue;
+        const s = getComputedStyle(n), o = s.overflow;
+        if (!applies(n, s) || o === 'visible') continue;
         const c = n.getBoundingClientRect();
         if (x >= c.left && x < c.right && y >= c.top && y < c.bottom) continue;
         if (retried || !(/auto|scroll/.test(o) || n.scrollHeight > n.clientHeight || n.scrollWidth > n.clientWidth)) return null;
@@ -12244,6 +12377,23 @@ def _near_suffix(near: object, field: Callable[[str, int], str]) -> str:
     return f" near=[{', '.join(entries)}]" if entries else ""
 
 
+class _CodeBoxGroup(NamedTuple):
+    """What `_CODE_BOX_GROUP_JS` found: `near` and `matched` decide a write, the rest is only reported."""
+
+    near: int
+    matched: bool
+    total: int
+    before: int
+    whole: bool
+
+
+def _box_place(box: object) -> str:
+    match box:
+        case [int(place), int(count)] if count >= _CODE_BOX_MIN:
+            return f" box={place} of {count}"
+    return ""
+
+
 def _names_not_shown(e: dict[str, Any]) -> tuple[str, ...]:
     # Both are compared as the line shows them: a name past a clip still prints, and a long one is not printed twice.
     shown = [
@@ -13251,6 +13401,27 @@ async (__tv3TextArgs) => {
       if (!byArg.has(arg)) byArg.set(arg, fn(box, arg));
       return byArg.get(arg);
     };
+  };
+  // A code box's place in its row and the row's length, by the walk `type` names a place with.
+  const _isCodeBox = """
+    + _IS_CODE_BOX_JS
+    + r""";
+  const _eachBoxRun = """
+    + _EACH_BOX_RUN_JS
+    + r""";
+  const _boxContainers = new Map();
+  const _boxPlace = (el) => {
+    let place = null;
+    if (_isCodeBox(el)) {
+      try {
+        _eachBoxRun(el, _isCodeBox, ({ boxes, at, whole }) => {
+          place = whole ? [at + 1, boxes.length] : null;
+        }, _boxContainers);
+      } catch (e) {
+        // A form control named like a DOM property breaks the reads of its form: the row inside it stands.
+      }
+    }
+    return place;
   };
   // Controls of one kind under box, one shadow level deep, counted only as far as 2. A native input the
   // page hides beside an ARIA proxy of the same kind is that proxy's form value, not a second option.
@@ -14666,6 +14837,9 @@ async (__tv3TextArgs) => {
   const _fixedBlock = """
     + _FIXED_BLOCK_JS
     + r""";
+  const _overflowApplies = """
+    + _OVERFLOW_APPLIES_JS
+    + r""";
   // Whether some scroll could bring box `b` of `node` into the viewport. Errs towards true: any
   // scroll container with overflow above the node counts, whichever way it scrolls. A fixed box does
   // not move with the ancestors above it unless one of them re-anchors it (any transform, filter,
@@ -14931,6 +15105,10 @@ async (__tv3TextArgs) => {
     // in the persistent conversation prefix, so an uncapped label is paid for on every later turn.
     Object.assign(rec, _stateFields(el));
     if (el.getAttribute('aria-required') === 'true' || el.required) rec.required = true;
+    try {
+      const place = _boxPlace(el);
+      if (place) rec.box = place;
+    } catch (e) { /* fail open: the line keeps what it has */ }
     const isChoice = el.type === 'checkbox' || el.type === 'radio' || role === 'checkbox' || role === 'radio';
     const isToggle = !isChoice && _isToggleChoice(el);
     if (isToggle) rec.toggle_choice = true;
@@ -15706,13 +15884,12 @@ async (__tv3TextArgs) => {
     });
     const drawn = (b) => b.right - b.left >= 2 && b.bottom - b.top >= 2;
     const view = { left: 0, right: window.innerWidth, top: 0, bottom: window.innerHeight };
-    // The part of the viewport that the content of `el` can show in. A fixed box leaves the clips above it up to a box
-    // that contains fixed ones, an absolute box up to a positioned one.
+    // The part of the viewport that the content of `el` can show in.
     const clipOf = _memo((el) => {
       const cs = styleOf(el);
+      const applies = _overflowApplies(el);
       let up = _layoutParentOf(el);
-      while (up && (cs.position === 'fixed' || (cs.position === 'absolute' && styleOf(up).position === 'static'))
-        && !_fixedBlock(styleOf(up))) up = _layoutParentOf(up);
+      while (up && !applies(up, styleOf(up))) up = _layoutParentOf(up);
       const box = { ...(up ? clipOf(up) : view) };
       if (el === document.body || el === document.documentElement || cs.display === 'contents') return box;
       const r = _bcr.call(el);
@@ -17466,22 +17643,24 @@ _CLIPPED_ROW_CLICK_OFFSET_JS = (
   const MIN = """
     + str(_CLIPPED_ROW_MIN_VISIBLE_PX)
     + r""";
+  const overflowApplies = """
+    + _OVERFLOW_APPLIES_JS
+    + r""";
   const r = el.getBoundingClientRect();
   if (!(r.width > 0 && r.height > 0)) return null;
   let top = Math.max(r.top, 0), left = Math.max(r.left, 0);
   let bottom = Math.min(r.bottom, window.innerHeight), right = Math.min(r.right, window.innerWidth);
   const up = (n) => n.assignedSlot || n.parentElement || (n.parentNode && n.parentNode.host) || null;
+  const applies = overflowApplies(el);
   for (let a = up(el), i = 0; a && i < 64; a = up(a), i++) {
-    if (a.localName === 'html' || a.localName === 'body') break;
     const cs = getComputedStyle(a);
-    if (/auto|scroll|hidden|clip/.test(cs.overflowY + ' ' + cs.overflowX)) {
+    if (applies(a, cs) && /auto|scroll|hidden|clip/.test(cs.overflowY + ' ' + cs.overflowX)) {
       const c = a.getBoundingClientRect();
       top = Math.max(top, c.top + a.clientTop);
       bottom = Math.min(bottom, c.top + a.clientTop + a.clientHeight);
       left = Math.max(left, c.left + a.clientLeft);
       right = Math.min(right, c.left + a.clientLeft + a.clientWidth);
     }
-    if (cs.position === 'fixed') break;
   }
   if (bottom - top < MIN || right - left < MIN) return null;
   if (top <= r.top && bottom >= r.bottom && left <= r.left && right >= r.right) return null;
@@ -18563,34 +18742,58 @@ def build_browser_tools(
                     text = text.replace(token, value)
         return text
 
-    def _fill_in_address(address: str, *, names: list[str], look_up: Callable[[str], Any]) -> str:
+    def _fill_in_text(text: str, *, names: list[str], look_up: Callable[[str], Any]) -> str:
         # Each name on its own, because the lookup leaves a single placeholder inside a longer text as it is. Each
-        # lookup pins its own credential as the active one, so an address with several puts the earlier pin back.
+        # lookup pins its own credential as the active one, so a text with several puts the earlier pin back.
         ctx = skyvern_context.current()
         run_id = ctx.workflow_run_id if ctx is not None else None
         run = app.WORKFLOW_CONTEXT_MANAGER.workflow_run_contexts.get(run_id) if run_id else None
         if ctx is None or run is None:
-            return fill_in_names(address, names, look_up)
+            return fill_in_names(text, names, look_up)
         earlier = ctx.active_credential_parameter_key
-        filled_in = fill_in_names(address, names, look_up)
-        ctx.active_credential_parameter_key = _find_credential_key_for_embedded_placeholders(run, address) or earlier
+        filled_in = fill_in_names(text, names, look_up)
+        ctx.active_credential_parameter_key = _find_credential_key_for_embedded_placeholders(run, text) or earlier
         return filled_in
 
+    def _single_placeholder_in(text: str) -> str | None:
+        """The one placeholder in a longer text, unless the text makes it a longer name that the task doesn't hold."""
+        ctx = skyvern_context.current()
+        run_id = ctx.workflow_run_id if ctx is not None else None
+        run = app.WORKFLOW_CONTEXT_MANAGER.workflow_run_contexts.get(run_id) if run_id else None
+        tokens = run.find_embedded_placeholder_tokens(text) if run is not None else []
+        if run is None or len(tokens) != 1 or tokens[0] == text or is_unresolved_totp_placeholder(text):
+            return None
+        value = str(run.secrets.get(tokens[0]) or "")
+        if is_totp_sentinel(value) or value in run.runtime_otp_values:
+            return None
+        # The site check doesn't see a shorter value inside a longer text.
+        if len(value) < SECRET_SUBSTRING_MIN_LENGTH:
+            return None
+        name = re.escape(re.findall(rf"{re.escape(tokens[0])}\w*", text)[0])
+        # The task holds a longer name when the saved value itself goes on there, as in `<username>_2024`.
+        given = name == tokens[0] or any(re.search(rf"{name}(?!\w)", task_text) for task_text in task_texts)
+        return tokens[0] if given else None
+
     def _look_up_for(text: str, url_is_target: bool) -> Callable[[str], Any] | None:
+        if resolve_typed_text is None:
+            return None
+        links = opaque_refs or OpaqueUrlRefs(masked=None, refs={})
+        if not url_is_target:
+            if (placeholder := _single_placeholder_in(text)) is None:
+                return resolve_typed_text
+            names = [placeholder, *(link for link in links.refs if link in text)]
+            return functools.partial(_fill_in_text, names=names, look_up=resolve_typed_text)
         # An address goes out as the model wrote it, unless the task gave it or it is just one placeholder. A token at its
         # start gets its link back: page text shows a longer address that way, and it stays on that link's own host.
-        if not url_is_target or resolve_typed_text is None:
-            return resolve_typed_text
         ctx = skyvern_context.current()
         run_id = ctx.workflow_run_id if ctx is not None else None
         placeholders = (
             app.WORKFLOW_CONTEXT_MANAGER.registered_placeholder_ids_for_run(run_id) if run_id else frozenset()
         )
-        links = opaque_refs or OpaqueUrlRefs(masked=None, refs={})
         names = [name for name in (*placeholders, *links.refs) if name in text]
         if text in placeholders or is_address_in_texts(text, task_texts):
             return (
-                functools.partial(_fill_in_address, names=names, look_up=resolve_typed_text)
+                functools.partial(_fill_in_text, names=names, look_up=resolve_typed_text)
                 if names
                 else resolve_typed_text
             )
@@ -19954,6 +20157,8 @@ def build_browser_tools(
             added = bodies[index][len(unqualified[index]) :]
             if _OBSERVE_NTH_RE.fullmatch(place) and f" nth={place}" not in added:
                 bodies[index] += f" nth={place}"
+        # After the qualifiers, so a row's place never costs a line the id or name that says which row it is.
+        bodies = [body + _box_place(e.get("box")) for e, body in zip(elements, bodies, strict=True)]
         for e, body, bare in zip(elements, bodies, unqualified, strict=True):
             held = f" value={_field(e['value'], OBSERVE_DISPLAY_WIDTHS['value'])}" if e.get("value") else ""
             _observe_manifest[e["ref"]] |= {
@@ -21531,43 +21736,11 @@ def build_browser_tools(
                 f"{found} {another_way}".rstrip(),
                 error_class="covered",
             )
-        # A layer that is quoted is reported, not prescribed for: its text may be the page answering the last action,
-        # which closing it and retrying the same field does not address.
-        if (said or facts_only) and not parts:
-            return ToolResult.error(
-                f"{selector} is covered by {layer_desc}, so it cannot be {verb}{also}.{said} {none_found}.",
-                data=blocker,
-                error_class="covered",
-            )
-        if said or facts_only:
-            return ToolResult.error(
-                f"{selector} is covered by {layer_desc}, so it cannot be {verb}{also}.{said} Its controls: "
-                f"{controls_desc}.",
-                data=blocker,
-                error_class="covered",
-            )
-        if not parts:
-            # The probe names controls by tag, role, pointer cursor and inline onclick; a close wired by a script
-            # listener is none of those, so an empty list is no evidence the layer has no way out.
-            none_found = (
-                none_found
-                if (occluder or {}).get("frame")
-                else "The probe found no named controls on it, but it may still have an unlabeled close (an icon or "
-                f"an ×): read get_html of {layer_selector or 'the layer'} to find it, close the layer, then retry "
-                f"{selector}"
-            )
-            return ToolResult.error(
-                f"{selector} is covered by {layer_desc}, so it cannot be {verb}{also}. {none_found}.",
-                data=blocker,
-                error_class="covered",
-            )
+        # What gets past the layer is left to the model: the layer may be the page answering the last action, which
+        # closing it and retrying does not address, and a control on it may do more than close it.
+        listed = f"Its controls: {controls_desc}." if parts else f"{none_found}."
         return ToolResult.error(
-            f"{selector} is covered by {layer_desc}, so it cannot be {verb}{also}. "
-            # The layer may be a general modal, not just a consent wall -- these are every control
-            # found on it, not confirmed dismissers, since a destructive or navigational action
-            # (e.g. "Delete account") is not distinguishable here from a close/cancel button.
-            f"Its controls: {controls_desc}. Pick whichever one actually closes or dismisses the "
-            f"layer, then retry {selector}.",
+            f"{selector} is covered by {layer_desc}, so it cannot be {verb}{also}.{said} {listed}",
             data=blocker,
             error_class="covered",
         )
@@ -23207,6 +23380,9 @@ def build_browser_tools(
     closed_by_scroll: list[str] = []
     # Fields the layer check centred before the typing call, each with whether that closed what was over it.
     centred_by_check: dict[str, bool] = {}
+
+    # Placeholders of the current typing call that no saved value replaced.
+    typed_as_text: list[str] = []
 
     def _saying_it_closed(result: ToolResult, selector: str) -> ToolResult:
         line = f"The page scrolled to {selector}, and what was open over it closed."
@@ -26101,18 +26277,17 @@ def build_browser_tools(
 
     async def _code_box_group(
         page: Any, selector: str, n: int, *, tag: bool, secret: bool = False
-    ) -> tuple[int, int, bool]:
-        # (boxes from the target on, boxes right before it, whether the boxes from it on number exactly n)
+    ) -> _CodeBoxGroup | None:
         try:
             probe = await page.evaluate(
                 _CODE_BOX_GROUP_JS, {**await _probe_arg(page, selector), "n": n, "tag": tag, "secret": secret}
             )
         except Exception:
-            return 0, 0, False
-        if not isinstance(probe, dict) or not isinstance(probe.get("run"), int):
-            return 0, 0, False
-        before = probe.get("before")
-        return probe["run"], before if isinstance(before, int) else 0, probe.get("ok") is True
+            return None
+        match probe:
+            case {"near": int(near), "ok": bool(ok), "total": int(total), "before": int(before), "whole": bool(whole)}:
+                return _CodeBoxGroup(near=near, matched=ok, total=total, before=before, whole=whole)
+        return None
 
     async def _code_box_group_value(page: Any, selector: str, n: int, *, secret: bool, mask: bool) -> str | None:
         # The values of the run of exactly n boxes around the target, joined, when each box holds one character.
@@ -26142,7 +26317,7 @@ def build_browser_tools(
         selector: str,
         text: str,
         *,
-        boxes_before: int,
+        row: _CodeBoxGroup,
         secret: bool,
         mask: bool,
         press_enter: bool,
@@ -26151,13 +26326,24 @@ def build_browser_tools(
         record_typed_login(page, text)
         n = len(text)
         url_before_fill = await _url(_current_page())
-        field = f"the {n}-box code field at {selector}"
+        first = row.before + 1 if row.whole else 1
+        field = f"the {n} boxes of the code field at {selector}"
+        unwritten = ""
+        if not row.whole:
+            field = f"{n} boxes of the code field, from {selector} on"
+            if row.before:
+                unwritten = f"; the {row.before} box(es) before it were not written"
+        elif n < row.total:
+            field = f"boxes {first}..{row.before + n} of the {row.total}-box code field, from {selector} on"
+            unwritten = f"; the other {row.total - n} box(es) were not written"
 
         def outcome(name: str, typed: int) -> None:
             # Read before any Enter: whether the entry alone moved the page on. `url` is cached, not a browser read.
             LOG.info(
                 "taskv3 code box group fill",
                 boxes=n,
+                first_box=row.before + 1,
+                row_boxes=row.total,
                 typed=typed,
                 outcome=name,
                 press_enter=press_enter,
@@ -26189,7 +26375,8 @@ def build_browser_tools(
             # A widget that rejects a code may remount fresh boxes at the target, which drops our tags; a group of
             # n boxes still there is the same field, so it is tagged again and read, not taken for a page that
             # moved on.
-            if not (await _code_box_group(page, selector, n, tag=True, secret=secret))[2]:
+            again = await _code_box_group(page, selector, n, tag=True, secret=secret)
+            if again is None or not again.matched:
                 return None
             return await _code_box_state(page, n)
 
@@ -26231,14 +26418,15 @@ def build_browser_tools(
             if state[i].get("locked"):
                 outcome("box_disabled", typed)
                 return ToolResult.error(
-                    f"typed one character per box into {field}, but box {i + 1} stayed disabled, so the code is "
-                    f"NOT entered: {kept} of {n} boxes hold a character. Re-observe the field before typing again.",
+                    f"typed one character per box into {field}, but box {first + i} stayed disabled, so the "
+                    f"code is NOT entered: {kept} of {n} boxes hold a character. Re-observe the field "
+                    "before typing again.",
                     error_class="disabled",
                 )
             outcome("box_not_held", typed)
             return ToolResult.error(
-                f"typed one character per box into {field}, but box {i + 1} did not keep its character, so the "
-                f"code is NOT entered: {kept} of {n} boxes hold a character. Re-observe the field before typing "
+                f"typed one character per box into {field}, but box {first + i} did not keep its character, "
+                f"so the code is NOT entered: {kept} of {n} boxes hold a character. Re-observe the field before typing "
                 "again.",
                 error_class="text_not_held",
             )
@@ -26255,13 +26443,7 @@ def build_browser_tools(
             remounted = True
         if _code_boxes_hold("".join(str(box_state.get("value") or "") for box_state in state), text):
             outcome("filled", n)
-            filled = f"typed one character into each of the {n} boxes of the code field at {selector}"
-            if boxes_before:
-                filled = (
-                    f"typed one character into each of boxes {boxes_before + 1}..{boxes_before + n} of the "
-                    f"{boxes_before + n}-box code field, from {selector} on; the {boxes_before} box(es) before it "
-                    "were not written"
-                )
+            filled = f"typed one character into each of {field}{unwritten}"
             if not press_enter:
                 return ToolResult.ok(filled)
             await input_dispatch.press(page, f'[data-tv3-codebox="{n - 1}"]', "Enter")
@@ -26270,7 +26452,7 @@ def build_browser_tools(
         if remounted:
             outcome("reset", n)
             return ToolResult.error(
-                f"typed one character into each box of {field}, but the page then reset the boxes, replacing them "
+                f"typed one character per box into {field}, but the page then reset the boxes, replacing them "
                 f"with new ones of which {kept} of {n} hold a character, so the code is NOT entered. The page may "
                 "have rejected it. Re-observe the field before typing again.",
                 error_class="text_not_held",
@@ -26278,14 +26460,14 @@ def build_browser_tools(
         if kept == n:
             outcome("changed", n)
             return ToolResult.error(
-                f"typed one character into each box of {field}, but afterwards the boxes hold a different code "
+                f"typed one character per box into {field}, but afterwards the boxes hold a different code "
                 "than the one typed. The page changed it, and it was left as the page set it. Re-observe the "
                 "field before typing again.",
                 error_class="value_changed_by_page",
             )
         outcome("not_held", n)
         return ToolResult.error(
-            f"typed one character into each box of {field}, but afterwards only {kept} of the {n} boxes hold a "
+            f"typed one character per box into {field}, but afterwards only {kept} of the {n} boxes hold a "
             "character, so the code is NOT entered. Re-observe the field before typing again.",
             error_class="text_not_held",
         )
@@ -26346,8 +26528,13 @@ def build_browser_tools(
         write: dict[str, Any] = {}
         result = None
         closed_by_scroll.clear()
+        typed_as_text.clear()
         try:
             result = await _type_text(args, write)
+            if typed_as_text and result.status != "error":
+                result.content += (
+                    f"\n{', '.join(typed_as_text)} was typed as text: no saved value was put in its place."
+                )
             return _saying_it_closed(result, closed_by_scroll[0]) if closed_by_scroll else result
         finally:
             centred_by_check.clear()
@@ -26366,6 +26553,8 @@ def build_browser_tools(
         text = await _resolve_text(
             args.get("text", ""), operation="type", page=page, selector=selector, replaces=bool(clear)
         )
+        names = re.findall(rf"{RANDOM_SECRET_ID_PREFIX}\w+", args.get("text", ""))
+        typed_as_text.extend(dict.fromkeys(name for name in names if name in text))
         # A secret source resolved the text, or it is a value a tool delivered as secret (a one-time code typed as is).
         resolved_secret = text != args.get("text", "")
         typed_secret = resolved_secret or _is_runtime_secret(text)
@@ -26482,18 +26671,26 @@ def build_browser_tools(
             stored_credential = text != raw_text and not _resolves_to_one_time_code(raw_text)
             # A code copied as shown ("482 913", "482-913") keeps only what goes into the boxes.
             code = text if stored_credential else _CODE_BOX_SEPARATOR_RE.sub("", text)
-            run, boxes_before, matched = await _code_box_group(page, selector, len(code), tag=False)
-            if boxes_before + run >= _CODE_BOX_MIN:
+            row = await _code_box_group(page, selector, len(code), tag=False)
+            if row is not None and row.near >= _CODE_BOX_MIN:
                 if stored_credential:
                     return ToolResult.error(
-                        f"{selector} is one of {boxes_before + run} boxes that take a code typed one character per "
+                        f"{selector} is one of {row.total} boxes that take a code typed one character per "
                         "box, and a stored credential cannot be split across boxes, so nothing was typed. "
                         "Type the code the page asks for.",
                         error_class="not_editable",
                     )
-                if not matched:
+                if not row.matched:
+                    LOG.info(
+                        "taskv3 code box group refused",
+                        first_box=row.before + 1,
+                        row_boxes=row.total,
+                        characters=len(code),
+                    )
+                    place = f"is box {row.before + 1} of {row.total} one-character boxes," if row.whole else "has"
+                    boxes_on = f"{row.total - row.before}{'' if row.whole else ' one-character boxes'}"
                     return ToolResult.error(
-                        f"the field at {selector} has {run} one-character boxes from that box on, but the text has "
+                        f"the field at {selector} {place} {boxes_on} from that box on, but the text has "
                         f"{len(code)} characters once spaces and dashes are dropped. The length does not match the box count, "
                         "so nothing was typed. A text is written one character per box from the box it is typed into, "
                         "so a text for the whole field goes into the first box.",
@@ -26503,7 +26700,8 @@ def build_browser_tools(
                 if blocked is not None:
                     return blocked
                 # Only a code a secret source produced marks the document; an ordinary value never does.
-                if not (await _code_box_group(page, selector, len(code), tag=True, secret=resolved_secret))[2]:
+                tagged = await _code_box_group(page, selector, len(code), tag=True, secret=resolved_secret)
+                if tagged is None or not tagged.matched:
                     return ToolResult.error(
                         f"the one-character boxes at {selector} changed before they could be typed into, so "
                         "nothing was typed. Re-observe the field before typing again.",
@@ -26513,7 +26711,7 @@ def build_browser_tools(
                     page,
                     selector,
                     code,
-                    boxes_before=boxes_before,
+                    row=row,
                     secret=resolved_secret,
                     mask=typed_secret and _masks_typed_secrets(text),
                     press_enter=bool(press_enter),

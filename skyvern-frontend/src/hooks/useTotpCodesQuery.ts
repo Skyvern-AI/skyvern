@@ -33,6 +33,7 @@ function useTotpCodesQuery({
 
   const searchParams = useMemo(() => {
     const result = new URLSearchParams();
+    result.set("include_emails_without_code", "true");
     if (params.totp_identifier) {
       result.set("totp_identifier", params.totp_identifier);
     }
@@ -64,6 +65,8 @@ function useTotpCodesQuery({
       }
       return failureCount < 3;
     },
+    staleTime: 0,
+    refetchInterval: (query) => (query.state.data ? 10_000 : false),
     ...queryOptions,
   });
 
