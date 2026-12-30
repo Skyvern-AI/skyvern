@@ -24095,8 +24095,8 @@ def build_browser_tools(
         return any(held.strip().lower() == q.strip().lower() for q in typed)
 
     async def _note_left_text(page: Any, selector: str) -> None:
-        # A page can take this text as the field's value without an input event, so the note words a reply and never
-        # decides what happens to the field.
+        # A page can take this text as the field's value without an input event, so the note words a reply and lets a
+        # new Enter search replace the text, but never counts the field as filled.
         search = _row_search[0]
         held = await _read_field_value(page, selector)
         if not held or held in _typed_saved_secrets:
@@ -28638,7 +28638,11 @@ def build_browser_tools(
                     if not press_enter and pre_value == "" and not pre_own:
                         live_token = await _live_row_token(page, selector, pick.candidates, typed=typed_queries)
                     cats = await _categories_among(page, selector, pick.candidates) if press_enter else None
-                    keeps_search = bool(cats) and pre_value == "" and not pre_own
+                    # Text an earlier miss left in the box is that call's search, not a value to put back. A kept offer of
+                    # that call would empty the box and send Escape at the agent's next action, so it goes too.
+                    keeps_search = bool(cats) and not pre_own and (pre_value == "" or _row_search[0].left_before)
+                    if keeps_search and selector in _live_row_offers:
+                        await _discard_live_row_offer(selector)
                     if live_token is None and not keeps_search:
                         await _restore_pre_type_value(page, selector, pre_value, typed_queries)
                         # The widget can drop or rebuild its rows when the old text comes back.
@@ -28667,16 +28671,27 @@ def build_browser_tools(
                         earlier_note=earlier_note,
                     )
                     if cats:
+                        held = await _read_field_value(page, selector) if keeps_search else None
                         # Never release_own_list: the list has to stay open for the rows this names.
                         refusal = dataclasses.replace(
                             refusal,
                             content=f"{refusal.content}. {cats}"
-                            + (" The search was left in the field to keep the list open." if keeps_search else ""),
+                            + (
+                                f" No row was picked; the search {_quoted_held(held)} was left in the field to keep "
+                                "the list open."
+                                if held
+                                else ""
+                            ),
                             data={"stop_batch": True} if keeps_search else None,
                         )
                     # The field's own text may be uncommitted (an earlier type()), so it is never reported
                     # as a fill — only named, so the caller can judge it.
-                    if live_token is None and pre_value and _exact_tier_key(pre_value) == value_key:
+                    if (
+                        live_token is None
+                        and not keeps_search
+                        and pre_value
+                        and _exact_tier_key(pre_value) == value_key
+                    ):
                         return dataclasses.replace(
                             refusal,
                             content=(
