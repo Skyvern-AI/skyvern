@@ -927,7 +927,7 @@ Google Sheets' **Read rows** and **Write rows** add the [Google Sheets Read](#go
 |--------|--------------|
 | **Upload files** | [Cloud Storage](#cloud-storage) with **Save files to** set to `Google Drive` |
 | **Save website downloads to Drive** | [File Download](#file-download) with a Google Drive destination |
-| **List folder**, **Create folder**, **Move file**, **Create file**, **Find a file or folder**, **Download from Google Drive** | The fields below |
+| **List folder**, **Create folder**, **Move file**, **Create file**, **Find a file or folder**, **Read file**, **Download from Google Drive** | The fields below |
 
 A folder field takes a folder ID or link, a shared drive's ID for its top level, or `root` for My Drive.
 
@@ -947,6 +947,9 @@ A folder field takes a folder ID or link, a shared drive's ID for its top level,
 | | **Look in** | text | A folder to search. Only its direct contents are searched. Leave empty to search every drive. |
 | | **Find** | select | `Files` (default), `Folders` or `Files and folders` |
 | | **Max results** | number | 1–100 (default: 10) |
+| **Read file** | **File** | text | Required. A Google Doc, PDF, Word file or text file: its ID or Drive link. |
+| | **Start at character** | number | Where to begin in a long file (default: 0) |
+| | **Max characters** | number | 1–500000. The longest text to return. Leave empty for as much as fits. |
 | **Download from Google Drive** | **Files and folders** | list | Required. Drive file or folder IDs or links, up to 1000. |
 | | **Include subfolders** | switch | Default: off |
 
@@ -959,11 +962,12 @@ Number and switch fields take a fixed value, not a parameter reference.
 | **Move file** | `id`, `name`, `web_view_link`, `parent_id`, `previous_parent_ids`, `moved` |
 | **Create file** | `id`, `name`, `web_view_link`, `parent_id` |
 | **Find a file or folder** | `items` (each with `id`, `name`, `web_view_link`), `count` |
+| **Read file** | `id`, `name`, `web_view_link`, `text`, `total_chars`, `next_offset` (empty when the text ends here) |
 | **Download from Google Drive** | `downloaded_file_urls`, `files`, `errors` |
 
 Every action needs an account connected with **Connect** on the Google Drive row.
 
-The six actions in the tables above are also [Agent block](#agent) tools, named **List Drive folder**, **Create Drive folder**, **Move Drive file**, **Create Drive file**, **Find in Drive** and **Download from Drive** in that block's **Tools** list. Check one and the model can call it while the block runs, on a connected Google account the run may use.
+The seven actions in the tables above are also [Agent block](#agent) tools, named **List Drive folder**, **Create Drive folder**, **Move Drive file**, **Create Drive file**, **Find in Drive**, **Read Drive file** and **Download from Drive** in that block's **Tools** list. Check one and the model can call it while the block runs, on a connected Google account the run may use.
 
 ### Gmail
 

@@ -23,7 +23,7 @@ keywords:
   - coding agent
 ---
 
-Skyvern's hosted MCP server gives your AI client browser and automation tools. Your assistant can open a cloud browser, click and type, extract data, log in with stored credentials, and build and run agents, all from a chat or a coding session.
+Skyvern's hosted MCP server gives your AI client browser and automation tools. Your assistant can open a cloud browser, click and type, extract data, log in with stored credentials, build and run agents, and use the apps you connected to Skyvern, all from a chat or a coding session.
 
 The hosted server is at:
 
@@ -303,11 +303,21 @@ Your assistant picks tools from your request. "Go to Hacker News and get the top
 | Logins | `skyvern_login`, `skyvern_credential_list` | Log in with stored credentials, including 2FA |
 | Agents | `skyvern_workflow_create`, `skyvern_workflow_run`, `skyvern_workflow_status` | Build, run and monitor agents |
 | Schedules and code | `skyvern_schedule_create`, `skyvern_script_get_code` | Schedule agents and inspect cached code |
+| Connected apps | `skyvern_integration` | Find, read or change something in an app connected on your Integrations page, such as a file, a sheet or a calendar, without a browser |
 | Ember | `skyvern_ember_send`, `skyvern_ember_check`, `skyvern_ember_list`, `skyvern_ember_stop`, `skyvern_ember_answer`, `skyvern_ember_decide` | Ask Ember (the chat that builds agents in Studio) to build, test or fix an agent, then watch, steer or stop its turn, and pass on the user's answers and decisions |
 | Findings | `skyvern_finding_list`, `skyvern_finding_update`, `skyvern_finding_apply_fix`, `skyvern_finding_automatic_changes` | Read the Findings Skyvern Cloud writes about your agents, then mute, resolve, reopen or apply a prepared fix, and choose whether Skyvern applies fixes itself |
 | Feedback | `skyvern_feedback` | Report a Skyvern problem or missing capability to the team that runs the server |
 
 Other tools cover tabs, iframes, file upload, network and console inspection, browser profiles, folders and stored browser state.
+
+### Use your connected apps
+
+On Skyvern Cloud, your assistant can use the apps connected on the [Integrations page](/cloud/integrations) directly. "Find the latest briefing script in my Drive" becomes three calls to `skyvern_integration`: `list` shows the apps and accounts, `describe` shows what the search needs, and `run` does it. No browser opens and you don't build an agent.
+
+- **Accounts**: if the client signed in through the browser for an organization, it can use the accounts you connected and the accounts shared with the organization. With an API key it can use only shared accounts. See [Integrations](/cloud/integrations#mcp).
+- **Changes**: `list` marks each action as a read or a write. The tool tells the assistant to run a write only when you asked for it. Most clients also ask you before they use the tool. If you allow the tool permanently, you allow its writes too.
+- **What others can see**: some actions, such as reading rows from a sheet, start a run with one step. Its inputs and output are in your organization's run history, where other members can open them, also when the account is personal.
+- **Slow actions**: after about 45 seconds, an action that starts a run gives the assistant the run's ID, so it can check the result later. Any other action that takes that long, such as a Drive search, fails. If it was a write, the change may still have been made, so have the assistant check the app before it tries again.
 
 ### Limit the tool list with scopes
 
@@ -316,8 +326,8 @@ The full list of tools is a lot of context for some clients. A scope serves a sm
 | Scope | Tools (about) | Use it to |
 |---|---:|---|
 | `all` (default) | 130 | Everything |
-| `operate` | 40 | Create, run and monitor agents, act on their Findings, and ask Ember to build. No browser tools. |
-| `build` | 70 | Create and edit agents, with a browser for inspecting pages |
+| `operate` | 41 | Create, run and monitor agents, act on their Findings, use connected apps, and ask Ember to build. No browser tools. |
+| `build` | 73 | Create and edit agents, with a browser for inspecting pages |
 | `browser` | 55 | Drive a browser directly |
 | `lean` | 35 | A small browser set with direct actions and schema-constrained output |
 
