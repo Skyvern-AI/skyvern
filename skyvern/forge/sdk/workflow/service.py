@@ -12867,6 +12867,9 @@ class WorkflowService:
                 block_type=block.block_type,
                 agent_reason=agent_reason,
             )
+            if attempt.valid_to_run_code:
+                # The script may have changed the page that the condition before this block was checked on.
+                app.WORKFLOW_CONTEXT_MANAGER.get_workflow_run_context(workflow_run_id).true_condition = None
             agent_execution = await self._dispatch_workflow_run_block(
                 workflow_run_id,
                 lambda: block.execute_safe(

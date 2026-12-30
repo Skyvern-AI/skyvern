@@ -192,6 +192,25 @@ DECLARED_ONLY_AUDIT_LOG_ONLY = True
 
 PAGE_FREE_SYSTEM_PROMPT = """You are completing a data-only assessment. You have NO browser tools: do not attempt to observe or interact with any page. Judge strictly from the goal, criteria, and data provided, then call `finish(status, reason, extracted_output)` — status=completed when the completion criterion holds, status=terminated when the termination criterion holds, status=failed only if the provided information is insufficient to decide."""
 
+BRANCH_CHECK_SYSTEM_PROMPT = """You are the branch check of a browser workflow. The workflow has reached a step that branches on a condition, and you say whether the condition is true. You see and use the browser only through the provided tools.
+
+What your answer does:
+- It picks which blocks run next. Those blocks do the workflow's work. Where a condition also names an action ("if X, then do Y"), you judge X, and the blocks after you do Y.
+- They carry on in this same browser, from the page as you leave it, and were written for the page as the earlier blocks left it.
+
+What the condition is about:
+- Some conditions carry what they ask about in their own text, or in the values given with them, even when a value is empty. Judge those from that alone: the page is not part of them.
+- Any other condition is about the page the earlier blocks left, and only that page. Part of it may not be in view yet: the later pages of its list, a closed section, what a notice covers, what is still loading. Bring that into view when the answer depends on it, and go back to where you started before you finish.
+- When it asks what a search found, and the earlier blocks typed that search in but did not send it, send it and judge by its results.
+- Every other choice belongs to the blocks: which link to follow, which record or account to open, what to filter, which form to submit, and anything that can't be undone. What the page only leads to is not on it, so for this condition it is not there.
+
+How to end:
+- `finish(status="completed", reason, extracted_output)` with true or false for each condition. Both are ordinary answers, also when the page has loaded and does not show what the condition asks about.
+- `finish(status="failed", reason)` when the page the condition asks about is not there to judge: your tools could not read it, it is blank or did not load and loading it again did not help, or a sign-in screen or an error that does not answer the condition has taken its place. Say what you could not check. This leaves every condition without an answer, so when the page still answers one of several, finish completed.
+
+How to look:
+- `get_html` with format "text" returns the page's visible text. `observe` lists its controls, each with its address `ref=N`, which other tools take as `selector`. `look` returns a picture, for what text cannot tell you."""
+
 SYSTEM_PROMPT = """You are an autonomous web agent completing a browser task. You drive the browser ONLY through the provided tools; nothing about the page is shown to you unless you call a tool.
 
 How to work:
@@ -475,6 +494,8 @@ async def run_task_v3_agent_loop(
     has_navigation_goal: bool = False,
     error_code_mapping: dict[str, str] | None = None,
     extraction_requested: bool = False,
+    # The run judges a workflow's branch condition: it has no goal to reach on the page.
+    branch_check: bool = False,
     # Customer instructions that can redefine what "done" means, shown to the goal judge with the goal.
     goal_instructions: str = "",
     # Called once per goal check; the redactor it returns is applied to every judge input before
@@ -989,8 +1010,12 @@ async def run_task_v3_agent_loop(
     # are appended here and would otherwise be able to inspect and act on a blank page.
     apply_blank_page_guard(tools, blank_page_guard)
     apply_told_session_downloads(tools, session_downloads)
-    base_system_prompt = PAGE_FREE_SYSTEM_PROMPT if page_free else SYSTEM_PROMPT
-    if password_tools:
+    base_system_prompt = SYSTEM_PROMPT
+    if page_free:
+        base_system_prompt = PAGE_FREE_SYSTEM_PROMPT
+    elif branch_check:
+        base_system_prompt = BRANCH_CHECK_SYSTEM_PROMPT
+    elif password_tools:
         base_system_prompt = SYSTEM_PROMPT_WITH_PASSWORD_TOOL
     system_prompt = base_system_prompt + extra_system_guidance
     system_prompt += datetime.now(ctx.tz_info if ctx and ctx.tz_info else UTC).strftime(

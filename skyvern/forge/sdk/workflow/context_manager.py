@@ -152,6 +152,8 @@ from skyvern.utils.templating import (
 )
 
 if TYPE_CHECKING:
+    from playwright.async_api import Page
+
     from skyvern.forge.sdk.workflow.models.block import SendEmailBlock
     from skyvern.forge.sdk.workflow.models.workflow import Workflow, WorkflowRunParameter
     from skyvern.webeye.browser_artifacts import DownloadBinding
@@ -300,6 +302,23 @@ class BlockOutcome:
     status: BlockStatus
     error_codes: list[str]
     failure_reason: str | None
+
+
+@dataclass(frozen=True)
+class TrueCondition:
+    """A plain-language condition that was just found true, kept for the one block it leads to."""
+
+    checked_by: str
+    block_label: str
+    # As the check's model was given it, so a secret is still its placeholder.
+    text: str
+    # The tab and address the check ended on.
+    page: "Page"
+    url: str
+
+    def __deepcopy__(self, memo: dict[int, Any]) -> "TrueCondition":
+        # A copy of a running block must not copy its live page.
+        return self
 
 
 jinja_sandbox_env = WorkflowSandboxedEnvironment()
@@ -748,6 +767,8 @@ class WorkflowRunContext:
     attempt_number: int = 1
     # The run's own outcome, set before the any-outcome block runs; the summary reports it over block statuses.
     run_status: WorkflowRunStatus | None = None
+    # Kept apart from values, like block_outcomes, so no template can see it.
+    true_condition: TrueCondition | None = None
     run_failure_reason: str | None = None
     # The names of the inputs that an event filled in this run, set before its first block.
     event_inputs: frozenset[str] = frozenset()

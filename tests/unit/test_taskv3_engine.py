@@ -45,6 +45,7 @@ from skyvern.forge.taskv3 import engine as engine_mod
 from skyvern.forge.taskv3 import loop as loop_mod
 from skyvern.forge.taskv3 import tools as tools_mod
 from skyvern.forge.taskv3.engine import (
+    BRANCH_CHECK_SYSTEM_PROMPT,
     DEFAULT_MAX_TOOL_CALLS,
     DEFAULT_MAX_TURNS,
     MAX_TOOL_CALLS_PER_ACTION_STEP,
@@ -2862,6 +2863,7 @@ async def _system_prompt_for_run() -> str:
 
 _SYSTEM_PROMPT_SHA256 = "cb330d2c23d5fc0102ab893d2fdfd2ea4aafef77d5e032c2cea954995df7b23a"
 _PAGE_FREE_SYSTEM_PROMPT_SHA256 = "f2467a7f82ea2db5e08b6da7576a3e58371295af0569cfe143d59903d2580f37"
+_BRANCH_CHECK_SYSTEM_PROMPT_SHA256 = "f8ed763699665339cfc420b0a9039d1f0b7d87dafbadfc23ee56cff03c54276d"
 
 
 def test_system_prompts_are_pinned() -> None:
@@ -2872,6 +2874,9 @@ def test_system_prompts_are_pinned() -> None:
     assert hashlib.sha256(SYSTEM_PROMPT.encode()).hexdigest() == _SYSTEM_PROMPT_SHA256, message.format("SYSTEM_PROMPT")
     assert hashlib.sha256(PAGE_FREE_SYSTEM_PROMPT.encode()).hexdigest() == _PAGE_FREE_SYSTEM_PROMPT_SHA256, (
         message.format("PAGE_FREE_SYSTEM_PROMPT")
+    )
+    assert hashlib.sha256(BRANCH_CHECK_SYSTEM_PROMPT.encode()).hexdigest() == _BRANCH_CHECK_SYSTEM_PROMPT_SHA256, (
+        message.format("BRANCH_CHECK_SYSTEM_PROMPT")
     )
     # Pinned as an exact edit of the hashed base, since CodeQL flags any hash of a value whose name says "password".
     expected_with_tool = SYSTEM_PROMPT.replace(

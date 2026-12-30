@@ -1045,6 +1045,7 @@ class FakeWorkflowRunContext:
     reject_platform_smtp_template_references = WorkflowRunContext.reject_platform_smtp_template_references
     agent_unmasked_platform_secret_ids = staticmethod(set)
     login_identifier_secret_ids: frozenset[str] = frozenset()
+    true_condition = None
 
     def __init__(self, secrets: dict[str, str] | None = None) -> None:
         self.secrets = secrets or {}

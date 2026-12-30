@@ -364,6 +364,9 @@ class BlockRecord:
     older_left_out: bool = False
     # Page actions that the block itself already has on record: a cached script's, or an earlier try's.
     own_actions: tuple[str, ...] = ()
+    # The condition whose answer led straight to this block, and the label of the block that checked it.
+    true_condition: str | None = None
+    checked_by: str = ""
 
 
 EARLIER_BLOCKS_TOKEN_BUDGET = 1_500
@@ -426,6 +429,12 @@ def _rows_and_what_they_list(record: BlockRecord, token_budget: int) -> tuple[li
     newest_first: list[tuple[str, tuple[str, ...], str]] = []
     if record.own_actions:
         newest_first.append(("- This block, before this attempt: ", record.own_actions, ""))
+    if record.true_condition:
+        checked = (
+            f"- Block {quote_page_value(record.checked_by)} checked, with this page open, whether this is true: "
+            f"{quote_page_value(record.true_condition)}"
+        )
+        newest_first.append((checked, (), " It was true, and that is why this block runs."))
     for block in reversed(record.earlier):
         start = f"- Block {quote_page_value(block.label)}{f', {_in_loop(block.passes)}' if block.passes else ''}: "
         if block.ran_a_workflow:
@@ -448,9 +457,16 @@ def _rows_and_what_they_list(record: BlockRecord, token_budget: int) -> tuple[li
     if older_left_out:
         rows.append(older)
     own_actions = listed.pop(0) if record.own_actions and listed else ()
+    true_condition = record.true_condition if listed else None
+    if true_condition:
+        listed.pop(0)
     earlier = [replace(block, actions=actions) for block, actions in zip(reversed(record.earlier), listed)]
     return rows[::-1], replace(
-        record, earlier=tuple(earlier[::-1]), older_left_out=older_left_out, own_actions=own_actions
+        record,
+        earlier=tuple(earlier[::-1]),
+        older_left_out=older_left_out,
+        own_actions=own_actions,
+        true_condition=true_condition,
     )
 
 
@@ -482,6 +498,8 @@ class GoalDirectives:
     framing: str = ""
     earlier_blocks: BlockRecord | None = None
     code_progress: CodeProgressRecord | None = None
+    # The extraction goal is a branch condition, which is judged and not brought about.
+    branch_check: bool = False
 
 
 def compose_goal(navigation_goal: str, directives: GoalDirectives) -> str:
@@ -492,7 +510,9 @@ def compose_goal(navigation_goal: str, directives: GoalDirectives) -> str:
     land last so run-shaped context never separates a criterion from the goal it qualifies.
     """
     goal = navigation_goal
-    if directives.data_extraction_goal:
+    if directives.data_extraction_goal and directives.branch_check:
+        goal = f"{goal}\n\n{directives.data_extraction_goal}".strip()
+    elif directives.data_extraction_goal:
         goal = (
             f"{goal}\n\nWhen the page goal is met, extract the requested data and return it as the "
             f"`extracted_output` argument to finish. Data to extract: {directives.data_extraction_goal}"
@@ -575,7 +595,13 @@ def render_block_context(
     page_free_validation: bool = False,
     start_url_download: StartUrlDownload | None = None,
 ) -> str:
-    """The block-kind framing (mid-flow / page-free validation / validation / action); ``""`` for a bare task."""
+    """The block-kind framing (mid-flow / page-free validation / validation / action).
+
+    ``""`` for a bare task or a branch check.
+    """
+    if task_block is not None and task_block.is_branch_check:
+        # The engine's branch-check system prompt says all of it: a check has no goal to reach on the page.
+        return ""
     pieces: list[str] = []
     if task_block is not None and not page_free_validation and not task_block.is_internal_evaluation:
         pieces.append(
