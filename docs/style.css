@@ -93,6 +93,7 @@
 .sk-hero-right {
     padding: 32px 40px 32px 0;
     display: flex;
+    flex-direction: column;
     align-items: center;
     justify-content: center;
     border-left: 1px solid var(--sk-border);
@@ -124,6 +125,19 @@
     display: flex;
     gap: 12px;
     flex-wrap: wrap;
+}
+
+.sk-hero-note {
+    font-size: 13px;
+    line-height: 1.5;
+    color: var(--sk-text-muted);
+    margin: 16px 0 0 0;
+    width: 100%;
+    max-width: 440px;
+}
+
+.sk-hero-right .sk-hero-note {
+    max-width: 360px;
 }
 
 /* --- Monospace utility --- */
