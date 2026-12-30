@@ -11433,9 +11433,18 @@ async def test_a_click_reports_how_the_site_answered_the_request_it_sent() -> No
 @_skip_no_browser
 @pytest.mark.asyncio
 @pytest.mark.parametrize(
-    "answered", ["with_the_click", "after_the_click", "rejected_after_the_click", "navigated_after_the_click"]
+    "answered",
+    [
+        "with_the_click",
+        "accepted_with_the_click",
+        "after_the_click",
+        "rejected_after_the_click",
+        "navigated_after_the_click",
+    ],
 )
 async def test_a_clicks_answer_is_reported_once_beside_the_page_text_it_drew(answered: str) -> None:
+    with_the_click = answered.endswith("with_the_click")
+    apply_status = 200 if answered == "accepted_with_the_click" else 401
     release = asyncio.Event()
     # The site answers the sign-in with 401 and draws the outcome into the same document (a code step, or a rejection),
     # or loads a code page.
@@ -11457,9 +11466,11 @@ async def test_a_clicks_answer_is_reported_once_beside_the_page_text_it_drew(ans
 
         async def _serve(route: Route) -> None:
             if route.request.method == "POST":
-                if answered != "with_the_click":
+                path = urlparse(route.request.url).path
+                if not with_the_click or path == "/collect":
                     await release.wait()
-                await route.fulfill(status=401, content_type="application/json", body="{}")
+                status = {"/apply": apply_status, "/collect": 428}.get(path, 403 if "/refused" in path else 204)
+                await route.fulfill(status=status, content_type="application/json", body="{}")
             else:
                 await route.fulfill(
                     content_type="text/html", body=code_page if "/code" in route.request.url else sign_in
@@ -11481,12 +11492,45 @@ async def test_a_clicks_answer_is_reported_once_beside_the_page_text_it_drew(ans
             await asyncio.wait_for(finished.wait(), 5)
             return result
 
-        if answered == "with_the_click":
+        if with_the_click:
             click_spec.handler = click_until_answered
         apply_request_record(tools, record)
-        if answered == "with_the_click":
+        if with_the_click:
             click = _request_record_lines(await _tool(tools, "click").handler({"selector": "#go"}))
             after = _request_record_lines(await _tool(tools, "observe").handler({}))
+            # A later click sends nothing, then the page posts by itself: either click may have sent the form.
+            await page.evaluate("document.body.insertAdjacentHTML('beforeend', '<button id=other>Other</button>')")
+            await _tool(tools, "click").handler({"selector": "#other"})
+            await page.evaluate("void fetch('/collect', {method: 'POST'})")
+            for number in range(12):
+                await page.evaluate("async path => { await fetch(path, {method: 'POST'}); }", f"/late/{number}")
+            await _tool(tools, "observe").handler({})
+            # The page posts to other addresses while a call that cannot submit runs, then sends the form again.
+            typed = []
+            for path in ("/metrics", "/apply"):
+                if path == "/apply":
+                    # Answered only now, after the later requests pushed it out of the record.
+                    async with page.expect_response("**/collect"):
+                        release.set()
+                    late_answer = _request_record_lines(await _tool(tools, "observe").handler({}))
+                await page.evaluate(
+                    "path => { document.body.innerHTML = '<input id=code>';"
+                    " document.querySelector('#code').oninput = () => fetch(path, {method: 'POST'}); }",
+                    path,
+                )
+                sent = await _tool(tools, "type").handler({"selector": "#code", "text": "123456"})
+                read = await _tool(tools, "observe").handler({})
+                typed.append((_request_record_lines(sent), _request_record_lines(read)))
+            # One click sends four requests the site refuses and one it accepts.
+            await page.evaluate(
+                "() => { document.body.innerHTML = '<button id=next>Continue</button><input id=city>';"
+                " document.querySelector('#next').onclick = () => ['/refused/1', '/refused/2', '/refused/3',"
+                " '/refused/4', '/step'].forEach(path => fetch(path, {method: 'POST'})); }"
+            )
+            async with page.expect_response("**/step"), page.expect_response("**/refused/4"):
+                await _tool(tools, "click").handler({"selector": "#next"})
+            await _tool(tools, "type").handler({"selector": "#city", "text": "Denver"})
+            mixed = _request_record_lines(await _tool(tools, "observe").handler({}))
             record.close()
         else:
             recorded_click = click_spec.handler
@@ -11521,9 +11565,21 @@ async def test_a_clicks_answer_is_reported_once_beside_the_page_text_it_drew(ans
             )
             record.close()
 
-    if answered == "with_the_click":
-        assert "POST site.test/apply answered 401" in click, click
+    if with_the_click:
+        assert f"POST site.test/apply answered {apply_status}" in click, click
         assert not after, after
+        # Without it, a run that filled in a field after a refused submit and never sent it reads as submitted; after an
+        # accepted one it could prompt a second submit. Both addresses were reported or dropped, so only it names them.
+        (_, unsent), (resent, unsent_after_resend) = typed
+        assert ("POST site.test/apply (answered 401)" in unsent) == (apply_status == 401), unsent
+        assert ("site.test/apply" in unsent or "site.test/collect" in unsent) == (apply_status == 401), unsent
+        assert "POST site.test/collect (answered 428)" in late_answer, late_answer
+        assert f"POST site.test/apply (answered {apply_status})" in late_answer, late_answer
+        standing = [line for line in unsent_after_resend.splitlines() if "POST site.test/collect" in line]
+        assert len(standing) == 1 and "/apply" not in standing[0], typed
+        assert "POST site.test/apply" in resent + unsent_after_resend, typed
+        # Without the accepted answer or the count, a form the site took reads as refused and is sent twice.
+        assert "POST site.test/step (answered 204)" in mixed and "1 more not listed" in mixed, mixed
         return
     clicks = [m["content"] for m in outcome.messages if m.get("role") == "tool" and m.get("name") == "click"]
     late = [m["content"] for m in outcome.messages if m.get("role") == "user" and "answered 401" in m["content"]]
