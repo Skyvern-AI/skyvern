@@ -452,8 +452,18 @@ async def connect_over_checked_cdp_address(
     names_host = any(name.lower() == "host" for name in headers or {})
     try:
         if urlparse(browser_address).hostname == "host.docker.internal" and not names_host:
-            with contextlib.suppress(Exception):
+            try:
                 return await dial(headers=headers)
+            except BlockedHost:
+                raise
+            except Exception as error:
+                LOG.warning(
+                    "Retrying CDP connection to host.docker.internal with localhost as the Host header",
+                    error_type=type(error).__name__,
+                    http_status=(error.http_status if isinstance(error, CdpDiscoveryError) else None)
+                    or _refused_http_status(error),
+                )
+                note_cdp_connect_attempts(2)
             # Chrome answers only when the Host header names localhost or an IP address.
             headers = {**(headers or {}), "Host": "localhost"}
         return await dial(headers=headers)
