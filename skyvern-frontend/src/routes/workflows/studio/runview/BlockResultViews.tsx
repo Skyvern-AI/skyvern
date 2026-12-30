@@ -6,6 +6,7 @@ import {
   OpenInNewWindowIcon,
 } from "@radix-ui/react-icons";
 import {
+  Fragment,
   type ReactNode,
   useCallback,
   useEffect,
@@ -36,7 +37,9 @@ import {
 import { StatusDot } from "../../workflowRun/StatusDot";
 import { formatFileSize, runValueText } from "../runProjections";
 import {
+  AMOUNT,
   type BlockView,
+  DATE,
   type PagedFile,
   type ResultEmail,
   type ResultFile,
@@ -86,7 +89,88 @@ function useDrawnRows(atATime = ROWS_AT_A_TIME) {
   return { limit: batches * atATime, drawMore };
 }
 
-const AMOUNT = /^[-+(]*[$€£¥]?\s?\d[\d.,]*\s?[%€]?\)?$/;
+/** Whether an element is on the screen now, and not scrolled away in a box around it. */
+function useOnScreen() {
+  const [element, setElement] = useState<HTMLElement | null>(null);
+  const [onScreen, setOnScreen] = useState(true);
+  useEffect(() => {
+    if (!element || typeof IntersectionObserver === "undefined") return;
+    const observer = new IntersectionObserver((entries) => {
+      for (const entry of entries) setOnScreen(entry.isIntersecting);
+    });
+    observer.observe(element);
+    return () => observer.disconnect();
+  }, [element]);
+  return { ref: setElement, onScreen };
+}
+
+/** Fades a table out on each side where it goes on. A mask on the scroller would fade the buttons around the table, too. */
+function EdgeFades({ small }: { small: boolean }) {
+  const table = useOnScreen();
+  const leftEdge = useOnScreen();
+  const rightEdge = useOnScreen();
+  const fade = cn(
+    "sticky w-10 to-transparent",
+    small ? "from-slate-elevation3" : "from-slate-elevation1",
+    !table.onScreen && "invisible",
+  );
+  return (
+    <div
+      ref={table.ref}
+      aria-hidden
+      className="pointer-events-none absolute inset-0 flex justify-between"
+    >
+      <div ref={leftEdge.ref} className="absolute inset-y-0 left-0 w-0.5" />
+      <div ref={rightEdge.ref} className="absolute inset-y-0 right-0 w-0.5" />
+      <div
+        className={cn(
+          fade,
+          "left-0 bg-gradient-to-r",
+          leftEdge.onScreen && "invisible",
+        )}
+      />
+      <div
+        className={cn(
+          fade,
+          "right-0 bg-gradient-to-l",
+          rightEdge.onScreen && "invisible",
+        )}
+      />
+    </div>
+  );
+}
+
+const LONGEST_LINE = 24;
+
+/** A text in a narrow column breaks once at most, between two words, so that no name and no number is cut. */
+function NarrowText({ text }: { text: string }) {
+  const middle = Math.floor(text.length / 2);
+  const before = text.lastIndexOf(" ", middle);
+  const after = text.indexOf(" ", middle);
+  const space =
+    before < 0 || (after >= 0 && after - middle < middle - before)
+      ? after
+      : before;
+  const lines =
+    space < 0 ? [text] : [text.slice(0, space), text.slice(space + 1)];
+  if (lines.some((line) => line.length > LONGEST_LINE)) {
+    return (
+      <span className="line-clamp-2 min-w-[20ch] [overflow-wrap:anywhere]">
+        {text}
+      </span>
+    );
+  }
+  return (
+    <>
+      {lines.map((line, index) => (
+        <Fragment key={index}>
+          {index > 0 ? " " : null}
+          <span className="whitespace-nowrap">{line}</span>
+        </Fragment>
+      ))}
+    </>
+  );
+}
 
 function SheetTable({
   sheet: {
@@ -113,30 +197,31 @@ function SheetTable({
     { length: Math.min(limit, rowCount) },
     (_, index) => rowAt(index),
   );
-  const cell = "max-w-[280px] truncate border border-border";
+  const cell = small
+    ? "border border-border"
+    : "max-w-[280px] truncate border border-border";
   const edge = cn(
     cell,
     "bg-slate-elevation3 px-1 text-center text-xs font-normal tabular-nums text-muted-foreground max-md:text-[13px]",
   );
-  const numberWidth = small ? 32 : 40;
+  const numberWidth = small ? 24 : 40;
   return (
-    <>
+    // As wide as the table, so ListEnd is also reached after a scroll sideways.
+    <div className="relative min-w-min">
       <table
         className={cn(
           "w-full border-collapse",
           small ? "text-xs max-md:text-[13px]" : "text-sm",
         )}
-        style={{
-          minWidth: numberWidth + width * (small ? 72 : 112),
-          maxWidth: numberWidth + width * 280,
-        }}
+        style={{ maxWidth: numberWidth + width * 280 }}
       >
         <colgroup>
           <col style={{ width: numberWidth }} />
           {/* Equal shares. A column with a longer text takes more. */}
-          {indexes.map((index) => (
-            <col key={index} style={{ width: `${100 / width}%` }} />
-          ))}
+          {!small &&
+            indexes.map((index) => (
+              <col key={index} style={{ width: `${100 / width}%` }} />
+            ))}
         </colgroup>
         <thead>
           <tr>
@@ -152,7 +237,7 @@ function SheetTable({
                   className={cn(edge, "py-1")}
                   title={name}
                 >
-                  {name}
+                  {small ? <NarrowText text={name} /> : name}
                 </th>
               );
             })}
@@ -173,18 +258,21 @@ function SheetTable({
               </th>
               {indexes.map((index) => {
                 const text = runValueText(row[index]) ?? "";
+                const amount = AMOUNT.test(text);
+                const whole = small && (amount || DATE.test(text));
                 return (
                   <td
                     key={index}
                     className={cn(
                       cell,
                       "text-foreground",
-                      small ? "px-2 py-1" : "px-3 py-2",
-                      AMOUNT.test(text) && "text-right tabular-nums",
+                      small ? "px-1 py-1" : "px-3 py-2",
+                      amount && "text-right tabular-nums",
+                      whole && "whitespace-nowrap",
                     )}
                     title={text}
                   >
-                    {text}
+                    {small && !whole ? <NarrowText text={text} /> : text}
                   </td>
                 );
               })}
@@ -197,7 +285,8 @@ function SheetTable({
       ) : (
         <CutNote shown={rowCount - (hasHeader ? 1 : 0)} total={total} />
       )}
-    </>
+      <EdgeFades small={small} />
+    </div>
   );
 }
 
@@ -364,7 +453,7 @@ function RowTitle({
         className={cn(
           ROW_TITLE_CLASS,
           ROW_LINK_CLASS,
-          "rounded focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-ring",
+          "block rounded leading-5 focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-ring",
         )}
       >
         {title}

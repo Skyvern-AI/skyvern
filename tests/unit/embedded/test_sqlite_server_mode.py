@@ -54,8 +54,12 @@ def patched_env_writes(monkeypatch: pytest.MonkeyPatch):  # type: ignore[no-unty
 
     # The bootstrap changes this setting, and monkeypatch puts it back after the test.
     monkeypatch.setattr(settings, "SKYVERN_BASE_URL", settings.SKYVERN_BASE_URL)
-    with patch("skyvern.forge.sdk.services.local_org_auth_token_service._write_env") as write_env:
-        yield write_env
+    service = "skyvern.forge.sdk.services.local_org_auth_token_service"
+    with (
+        patch(f"{service}._write_env"),
+        patch(f"{service}.save_local_api_key", return_value=settings.SKYVERN_BASE_URL) as save_key,
+    ):
+        yield save_key
 
 
 @pytest.mark.asyncio

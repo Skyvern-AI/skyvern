@@ -237,6 +237,36 @@ def resolve_backend_env_path(
     return backend_env_path_for_scope(fallback_scope, basename)
 
 
+def own_server_url(base_url: str | None) -> str | None:
+    """Return the address of a self-hosted server, or None if it is empty or Skyvern Cloud's."""
+    return base_url if base_url and base_url.rstrip("/") != "https://api.skyvern.com" else None
+
+
+def save_local_api_key(
+    env_path: Path, api_key: str, *, base_url: str | None = None, port: int | str | None = None
+) -> str:
+    """Save a local server's API key with the server's address, and return the address.
+
+    The SDK sends a key that is saved without an address to Skyvern Cloud.
+    """
+    from dotenv import dotenv_values, set_key  # noqa: PLC0415
+
+    env_path = env_path.resolve()
+    env_path.parent.mkdir(parents=True, exist_ok=True)
+    env_path.touch()
+    saved = dotenv_values(env_path, encoding="utf-8-sig")
+    address = (
+        own_server_url(base_url)
+        or own_server_url(saved.get("SKYVERN_BASE_URL"))
+        or f"http://localhost:{port or saved.get('PORT') or 8000}"
+    )
+    # The address goes first, so that a stop in between leaves no local key without one.
+    for name, value in (("SKYVERN_BASE_URL", address), ("SKYVERN_API_KEY", api_key)):
+        if saved.get(name) != value:
+            set_key(env_path, name, value, quote_mode="never")
+    return address
+
+
 def env_scope_label(scope: EnvScope | str) -> str:
     normalized_scope = _normalize_env_scope(scope)
     if normalized_scope is EnvScope.LEGACY:

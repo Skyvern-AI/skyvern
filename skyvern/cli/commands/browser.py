@@ -90,7 +90,11 @@ from skyvern.schemas.runs import BrowserType
 from skyvern.utils.env_paths import EnvIntent
 from skyvern.webeye.utils.page import SkyvernFrame
 
-browser_app = typer.Typer(cls=SkyvernTyperGroup, help="Browser automation commands.", no_args_is_help=True)
+browser_app = typer.Typer(
+    cls=SkyvernTyperGroup,
+    help="Open a browser and work in it: run a task, click, type, extract data, take screenshots.",
+    no_args_is_help=True,
+)
 session_app = typer.Typer(cls=SkyvernTyperGroup, help="Manage browser sessions.", no_args_is_help=True)
 frame_app = typer.Typer(cls=SkyvernTyperGroup, help="Manage iframe context.", no_args_is_help=True)
 state_app = typer.Typer(cls=SkyvernTyperGroup, help="Save and load browser auth state.", no_args_is_help=True)

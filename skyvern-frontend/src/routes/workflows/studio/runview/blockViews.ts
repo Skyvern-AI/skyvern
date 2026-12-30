@@ -4,6 +4,7 @@ import { statusIsAFailureType, statusIsFinalized } from "@/routes/tasks/types";
 import {
   isBlockItem,
   type WorkflowRunBlock,
+  type WorkflowRunTimelineItem,
 } from "../../types/workflowRunTypes";
 import type {
   WorkflowBlock,
@@ -19,28 +20,173 @@ import {
   getLoopIterationGroups,
 } from "../../workflowRun/workflowTimelineUtils";
 import { runValueText } from "../runProjections";
-import { failureOf } from "./blockFailure";
+import { failureLine, failureOf } from "./blockFailure";
 import * as readers from "./blockReaders";
 import {
+  AMOUNT,
   type BlockReader,
   type BlockReading,
   type BlockSource,
   type BlockView,
   contentOf,
   counted,
+  DATE,
   listOf,
   recordOf,
   shown,
   textOf,
 } from "./blockResult";
+import { failedBlockRuns } from "./failingBlock";
 import { withFileNames } from "./variableRunValue";
 
-const readRounds: BlockReader = ({ block, children }) => {
-  const rounds = getLoopIterationGroups(children).map(({ index, items }) => ({
-    index: index ?? 0,
-    newest: items.find(isBlockItem),
-    status: aggregateIterationStatus(items),
-  }));
+type Cell = { text: string; words: boolean; money: boolean };
+
+/** What a row's fields say. A stored file's address carries a signature, so it is shown by its name. */
+function cellsOf(value: unknown): Map<string, Cell> {
+  const row = shown(value);
+  const entries =
+    typeof row === "object" && row !== null ? Object.entries(row) : [];
+  return new Map(
+    entries.flatMap<[string, Cell]>(([key, item]) => {
+      const named = withFileNames(item);
+      const text = typeof named === "number" ? String(named) : textOf(named);
+      if (!text) return [];
+      const amount = AMOUNT.test(text);
+      return [
+        [
+          key,
+          {
+            text,
+            words: named === item && !amount && !DATE.test(text),
+            money: amount && !/^\d+$/.test(text),
+          },
+        ],
+      ];
+    }),
+  );
+}
+
+/**
+ * What a loop over a table's rows calls its rounds: the words that tell the rows apart best, and up to two more
+ * fields while rounds share a name. The one that differs the most stands first, and an amount stands last.
+ */
+function rowTitles(values: Array<unknown>): Array<string | null> {
+  const rows = values.map(cellsOf);
+  const titlesBy = (fields: Array<{ key: string }>) =>
+    rows.map((row) =>
+      fields.flatMap(({ key }) => row.get(key)?.text ?? []).join(" · "),
+    );
+  const differentBy = (fields: Array<{ key: string }>) =>
+    new Set(titlesBy(fields)).size;
+  const fields = [...new Set(rows.flatMap((row) => [...row.keys()]))]
+    .map((key) => {
+      const cells = rows.flatMap((row) => row.get(key) ?? []);
+      const different = new Set(cells.map(({ text }) => text)).size;
+      const words =
+        cells.filter((cell) => cell.words).length * 2 > cells.length;
+      return {
+        key,
+        different,
+        words,
+        telling: words && different > 1,
+        named: /(name|title|label)$/i.test(key),
+        money: !words && cells.some((cell) => cell.money),
+      };
+    })
+    .sort(
+      (a, b) =>
+        Number(b.telling) - Number(a.telling) ||
+        b.different - a.different ||
+        Number(b.named) - Number(a.named) ||
+        Number(b.words) - Number(a.words) ||
+        Number(a.money) - Number(b.money),
+    );
+  let picked = fields.slice(0, 1);
+  while (picked.length < 3 && differentBy(picked) < rows.length) {
+    const best = fields
+      .map((field) => [...picked, field])
+      .map((all) => ({ all, different: differentBy(all) }))
+      .reduce((a, b) => (b.different > a.different ? b : a), {
+        all: picked,
+        different: differentBy(picked),
+      });
+    if (best.all === picked) break;
+    picked = best.all;
+  }
+  const titles = titlesBy(
+    [...picked].sort(
+      (a, b) => Number(a.money) - Number(b.money) || b.different - a.different,
+    ),
+  );
+  return rows.map(
+    (row, index) =>
+      titles[index] ||
+      (fields.flatMap(({ key }) => row.get(key)?.text ?? [])[0] ?? null),
+  );
+}
+
+// Each row of the timeline asks for its round's name again on every render.
+const knownTitles = new WeakMap<Array<unknown>, Array<string | null>>();
+
+export function loopIterationTitle(
+  loop: WorkflowRunBlock,
+  index: number,
+  items: Array<WorkflowRunTimelineItem>,
+): string | null {
+  const list = loop.loop_values;
+  const values = listOf(list);
+  const value = withFileNames(shown(values[index]));
+  if (list && value !== null && typeof value === "object") {
+    const titles = knownTitles.get(list) ?? rowTitles(values);
+    knownTitles.set(list, titles);
+    return titles[index] ?? null;
+  }
+  const title = runValueText(value);
+  if (title) return title;
+  // The timeline and the result pane receive the steps in opposite orders.
+  const newest = items
+    .filter(isBlockItem)
+    .reduce<WorkflowRunBlock | null>(
+      (latest, { block }) =>
+        !latest || block.created_at > latest.created_at ? block : latest,
+      null,
+    );
+  const fallback = newest?.current_value;
+  const start = fallback?.trimStart()[0];
+  if (start === "{" || start === "[") return null;
+  return runValueText(withFileNames(fallback));
+}
+
+const readRounds: BlockReader = (source) => {
+  const { block, children } = source;
+  const rounds = getLoopIterationGroups(children).map(({ index, items }) => {
+    const status = aggregateIterationStatus(items);
+    const failedStep =
+      status === Status.Failed
+        ? failedBlockRuns(items)
+            .reverse()
+            .find(
+              (step) =>
+                textOf(step.failure_reason) ??
+                textOf(recordOf(shown(step.output)).reason),
+            )
+        : null;
+    return {
+      index: index ?? 0,
+      newest: items.find(isBlockItem),
+      title: loopIterationTitle(block, index ?? 0, items),
+      text: failedStep
+        ? failureLine({
+            ...source,
+            block: failedStep,
+            definition: null,
+            inputs: null,
+            file: null,
+          })
+        : null,
+      status,
+    };
+  });
   const planned = Array.isArray(block.loop_values)
     ? keptItems(block.loop_values).total
     : null;
@@ -48,9 +194,6 @@ const readRounds: BlockReader = ({ block, children }) => {
   const ran = planned
     ? `${rounds.length} of ${counted(planned, "iteration")} ran`
     : `${counted(rounds.length, "iteration")} ran`;
-  const values = listOf(block.loop_values);
-  // A stored file's address carries a signature, so it is shown by its name.
-  const titleOf = (value: unknown) => runValueText(withFileNames(shown(value)));
   return {
     sentence:
       rounds.length === 0
@@ -63,12 +206,10 @@ const readRounds: BlockReader = ({ block, children }) => {
             {
               kind: "rows",
               total: rounds.length,
-              rows: rounds.map(({ index, newest, status }) => ({
+              rows: rounds.map(({ index, newest, status, title, text }) => ({
                 lead: String(index + 1),
-                title:
-                  titleOf(values[index]) ??
-                  titleOf(newest?.block.current_value) ??
-                  `Iteration ${index + 1}`,
+                title: title ?? `Iteration ${index + 1}`,
+                text,
                 side: newest ? blockTag(newest.block) : null,
                 status,
                 iteration: index,

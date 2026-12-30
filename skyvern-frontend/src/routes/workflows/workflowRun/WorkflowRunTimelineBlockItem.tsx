@@ -22,7 +22,7 @@ import { cn } from "@/util/utils";
 import { workflowBlockTitle } from "../editor/nodes/types";
 import { WorkflowBlockIcon } from "../editor/nodes/WorkflowBlockIcon";
 import { ToolCallIcon } from "../editor/nodes/AgentStepNode/ToolCallIcon";
-import { blockTag } from "../studio/runview/blockViews";
+import { blockTag, loopIterationTitle } from "../studio/runview/blockViews";
 import {
   type AgentStepTrailEntry,
   agentStepCallActions,
@@ -1732,6 +1732,7 @@ function LoopIterationRow({
 
   const iterationIndex = group.index !== null ? group.index : groupIndex;
   const iterationNumber = iterationIndex + 1;
+  const title = loopIterationTitle(loopBlock, iterationIndex, group.items);
   const isActiveIteration =
     isWorkflowRunBlock(activeItem) &&
     activeItem.workflow_run_block_id === loopBlock.workflow_run_block_id &&
@@ -1798,9 +1799,24 @@ function LoopIterationRow({
             className="flex min-w-0 flex-1 cursor-pointer items-center gap-1.5 rounded text-left outline-none focus-visible:ring-1 focus-visible:ring-foreground/40"
           >
             <StatusDot status={status} isFinalized={!!workflowRunIsFinalized} />
-            <span className="min-w-0 flex-1 truncate text-muted-foreground">
-              Iteration {iterationNumber}
-            </span>
+            {title ? (
+              <>
+                <span className="sr-only">Iteration {iterationNumber}</span>
+                <span
+                  aria-hidden
+                  className="shrink-0 tabular-nums text-muted-foreground"
+                >
+                  {iterationNumber}
+                </span>
+                <span className="min-w-0 flex-1 truncate" title={title}>
+                  {title}
+                </span>
+              </>
+            ) : (
+              <span className="min-w-0 flex-1 truncate text-muted-foreground">
+                Iteration {iterationNumber}
+              </span>
+            )}
           </button>
         </div>
       </div>

@@ -1,6 +1,9 @@
 import { Status } from "@/api/types";
 
-import { describeCodeBlockFailure } from "../../workflowRun/codeBlockFailure";
+import {
+  describeCodeBlockFailure,
+  formatCodeBlockErrorCode,
+} from "../../workflowRun/codeBlockFailure";
 import { formatFailureReason } from "../../workflowRun/failureReasonFormat";
 import {
   type BlockSource,
@@ -85,6 +88,22 @@ function withoutReason(status: Status | null): string {
   if (status === Status.TimedOut) return "The block ran out of time";
   if (status === Status.Terminated) return "The block ended the run";
   return "The block failed and gave no reason";
+}
+
+// The headings of an error in the code that say nothing about its cause.
+const GENERAL_HEADINGS = ["unspecified", "user_code_error"].map(
+  formatCodeBlockErrorCode,
+);
+
+/** Why a step failed, in one line. */
+export function failureLine(source: BlockSource): string {
+  const { sentence } = failureOf(source);
+  if (!GENERAL_HEADINGS.includes(sentence)) return sentence;
+  const [, own] =
+    /(?:Reason: |CodeBlock failed with )(.+)/.exec(
+      source.block.failure_reason ?? "",
+    ) ?? [];
+  return own?.replace(/[:\s]+$/, "") || sentence;
 }
 
 export function failureOf(source: BlockSource): BlockFailure {

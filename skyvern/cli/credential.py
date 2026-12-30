@@ -14,7 +14,7 @@ from .lazy import SkyvernTyperGroup
 
 credential_app = typer.Typer(
     cls=SkyvernTyperGroup,
-    help="MCP-parity credential commands (list/get/delete). Use `skyvern credentials add` for secure creation.",
+    help="List, show, and delete saved logins. To add one: skyvern credentials add",
     no_args_is_help=True,
 )
 

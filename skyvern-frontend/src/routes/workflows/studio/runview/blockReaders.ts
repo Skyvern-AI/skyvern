@@ -1,4 +1,5 @@
 import { Status } from "@/api/types";
+import { statusIsAFailureType } from "@/routes/tasks/types";
 import {
   buildSpreadsheetUrl,
   columnLettersToIndex,
@@ -27,7 +28,7 @@ import {
 import { getConditionalEvaluationError } from "../../workflowRun/workflowTimelineUtils";
 import { isEmptyRunValue } from "../runProjections";
 import { maskAddress, STORAGE_LABEL } from "./blockCardPrompt";
-import { requestedHost } from "./blockFailure";
+import { failureOf, requestedHost } from "./blockFailure";
 import {
   type BlockReader,
   type BlockSource,
@@ -867,14 +868,53 @@ export const readHttp: BlockReader = (source) => {
     };
   }
   const status = numberOf(output.status_code);
-  if (status === null) return { given };
+  const failed =
+    block.status !== null && statusIsAFailureType({ status: block.status });
+  const reason =
+    block.status === Status.Completed ? null : textOf(block.failure_reason);
+  // The server writes "HTTP 503 (after 3 tries): the answer" or "Request timed out after 30 seconds (after 3 tries)",
+  // and the pane has its own words for what stands before the tries.
+  const [, tries = "", answer] =
+    /^\s*(?:HTTP\s+\d{3}\b|Request timed out after \d+ seconds)(\s\(after \d+ tries\))?:?\s*([\s\S]*)$/i.exec(
+      reason ?? "",
+    ) ?? [];
+  if (status === null || status === 0) {
+    if (!failed) return { given };
+    const { sentence, detail } = failureOf(source);
+    return {
+      given,
+      sentence: `${sentence}${tries}`,
+      detail: textOf(
+        answer ?? (detail?.trim() === sentence.trim() ? null : detail),
+      ),
+    };
+  }
+  const body = recordOf(output.response_body);
+  const error = recordOf(body.error);
+  const detail = failed
+    ? (textOf(body.message) ??
+      textOf(body.error_description) ??
+      textOf(body.error) ??
+      textOf(error.message) ??
+      textOf(body.detail) ??
+      textOf(body.title))
+    : null;
+  const messageOnly =
+    detail !== null &&
+    Object.keys(body).length === 1 &&
+    (!isRecord(body.error) || Object.keys(error).length === 1);
+  // An old run saved its body under another name, and the server cuts a large one out.
+  const bodyStands =
+    output.response_body !== undefined &&
+    !isTruncationMarker(output.response_body);
   return {
     tag: String(status),
-    sentence: `${httpStatusText(status)} from ${host}`,
+    sentence: `${httpStatusText(status)} from ${host}${tries}`,
     detail:
-      block.status === Status.Completed ? null : textOf(block.failure_reason),
+      detail ??
+      (answer === undefined ? reason : bodyStands ? null : textOf(answer)),
     given,
-    made: partsOf(bodyPart(output.response_body)),
+    made: messageOnly ? [] : partsOf(bodyPart(output.response_body)),
   };
 };
 

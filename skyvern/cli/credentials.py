@@ -28,9 +28,7 @@ from .commands._tty import is_interactive, require_interactive_or_flag
 from .console import console
 from .core.api_key_errors import raise_for_rejected_api_key
 
-credentials_app = typer.Typer(
-    help="Manage stored credentials for secure login. Use `credential` commands for MCP-parity list/get/delete."
-)
+credentials_app = typer.Typer(help="Save a login, a card, or a secret for your agents, and manage them.")
 
 
 @credentials_app.callback()
