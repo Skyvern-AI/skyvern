@@ -329,6 +329,8 @@ Additional fields in **Advanced Settings:**
 |-------|------|-------------|
 | **Force OCR** | switch | PDF only: ignore the PDF's text layer and read the pages with vision OCR. Skyvern already does this when the text layer is empty or scrambled; turn it on when the text layer is unreadable in another way. OCR is slower, costs more, and reads at most the first 50 pages. |
 
+**Force OCR** (Advanced Settings, `force_ocr` in YAML, default off) applies to PDFs only. It makes Skyvern ignore the PDF's embedded text layer and read the pages with vision OCR instead. Skyvern already falls back to OCR when the text layer is empty or scrambled, so turn this on only when the text layer is unreadable in some other way. OCR is slower, costs more, and reads at most the first 50 pages, so a longer PDF loses the remaining pages.
+
 <Frame>
 <img width="400" src="/images/cloud/file_parse_block.png" alt="File Parser block configuration with File URL, Data Schema, and Model fields" />
 </Frame>
