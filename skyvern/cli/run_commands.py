@@ -77,12 +77,7 @@ async def _cleanup_mcp_resources() -> None:
         try:
             await close_all_sessions()
         finally:
-            try:
-                await close_skyvern()
-            finally:
-                http_auth = sys.modules.get("skyvern.cli.core.mcp_http_auth")
-                if http_auth is not None:
-                    await http_auth.close_auth_db()
+            await close_skyvern()
 
 
 def _cleanup_mcp_resources_blocking() -> None:

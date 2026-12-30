@@ -69,8 +69,6 @@ HEALTH_PATHS = {"/health", "/healthz"}
 # the TypeScript side.
 SKYVERN_AUTH_TEMPLATE_NAME = "skyvern-auth-template"
 _MCP_ALLOWED_TOKEN_TYPES = (OrganizationAuthTokenType.api,)
-_auth_db: AgentDB | None = None
-_auth_db_lock = RLock()
 _api_key_cache_lock = RLock()
 # Cache entries are namespace-separated by key prefix:
 # `cache_key(...)` stores MCPAPIKeyValidation, `_oauth_cache_key(...)` stores
@@ -395,33 +393,8 @@ _API_KEY_CACHE_MAX_SIZE = _resolve_api_key_cache_max_size()
 
 
 def get_auth_db() -> AgentDB:
-    global _auth_db
-    # Guard singleton init in case HTTP transport is served with threaded workers.
-    with _auth_db_lock:
-        if _auth_db is None:
-            _auth_db = app.AGENT_FUNCTION.build_mcp_auth_db(
-                settings.DATABASE_STRING,
-                debug_enabled=settings.DEBUG_MODE,
-            )
-            LOG.info("MCP auth DB initialized", db_class=type(_auth_db).__name__)
-    return _auth_db
-
-
-async def close_auth_db() -> None:
-    """Dispose the auth DB engine used by HTTP middleware, if initialized."""
-    global _auth_db
-    with _auth_db_lock:
-        db = _auth_db
-        _auth_db = None
-    with _api_key_cache_lock:
-        _api_key_validation_cache.clear()
-    if db is None:
-        return
-
-    try:
-        await db.engine.dispose()
-    except Exception:
-        LOG.warning("Failed to dispose MCP auth DB engine", exc_info=True)
+    # Not an engine of its own: every pool on this login counts against the same pooler client limit.
+    return app.DATABASE
 
 
 def cache_key(api_key: str) -> str:
