@@ -8347,6 +8347,38 @@ _VALIDATION_PAGE_HTML = """
 """
 
 
+# Send clicks a hidden submit button outside the form, as a page does once its captcha is solved. The page checks its
+# own fields again and again, and while the browser refuses the name, the page checks and sends a second form.
+_REFUSED_SEND_HTML = """<!doctype html><html><body><div id="host"></div><script>
+const root = document.getElementById('host').attachShadow({ mode: 'open' });
+root.innerHTML = `<button id="hidden" form="apply" hidden></button>
+  <form id="apply" oninput="this.checkValidity()"><label>Email <input id="email" type="email"></label>
+  <label>PIN <input id="pin" type="password"></label>
+  <label>Name <input id="name" required></label> <label>Phone <input id="phone"></label>
+  <fieldset><legend>Can you drive?</legend>
+    <label><input id="yes" type="radio" name="drive" required> Yes</label>
+    <label><input id="no" type="radio" name="drive" required> No</label></fieldset>
+  <button id="draft">Save draft</button></form><button id="send" type="button">Send</button><p id="sent"></p>
+  <form id="news" novalidate onsubmit="return false"><label>Topic <input required></label></form>`;
+const [form, pin, name, draft, send, sent, news] = ['apply', 'pin', 'name', 'draft', 'send', 'sent', 'news'].map((id) => root.getElementById(id));
+send.onclick = () => root.getElementById('hidden').click();
+pin.oninput = () => pin.setCustomValidity(pin.value.length < 6 ? `${pin.value} is too short` : '');
+name.oninvalid = () => {
+  news.requestSubmit();
+  news.checkValidity();
+};
+draft.onclick = (e) => {
+  form.checkValidity();
+  e.preventDefault();
+};
+form.onsubmit = (e) => {
+  e.preventDefault();
+  sent.textContent = 'Thank you';
+  name.value = '';
+  form.checkValidity();
+};</script></body></html>"""
+
+
 @_skip_no_browser
 @pytest.mark.asyncio
 async def test_observe_digest_surfaces_validation_text_without_aria() -> None:
@@ -8446,6 +8478,31 @@ async def test_observe_flags_invalid_fields_with_validation_message() -> None:
         assert by_sel["#name"]["invalid"] is True  # aria-invalid without a native message
         assert "invalid" not in by_sel["#empty"]  # empty required is *required, not invalid
         assert "invalid" not in by_sel["#agree"]  # unchecked required checkbox: .value is "on", not a state
+    # The browser's refusal to send is in no text node. Each press reports it, and observe marks the refused fields, empty
+    # ones too, but not the optional Phone.
+    async with _live_page(_REFUSED_SEND_HTML) as page:
+        tools = build_browser_tools(_fixed_page_provider(page))
+        observe, click, type_tool = _tool(tools, "observe"), _tool(tools, "click"), _tool(tools, "type")
+        await type_tool.handler({"selector": "#email", "text": "mara.holt"})
+        assert not _delta_lines(await type_tool.handler({"selector": "#pin", "text": "2468"}))  # the page checks itself
+        first, *fields = _delta_lines(await click.handler({"selector": "#send"}))
+        assert first == "The browser refuses to send the form."
+        assert [field.split("': ")[0] for field in fields] == ["'Email", "'PIN", "'Name", "'Can you drive?"], fields
+        reason = await page.evaluate("host.shadowRoot.getElementById('name').validationMessage")
+        assert reason and fields[2] == f"'Name': {reason}"
+        observed = (await observe.handler({})).content
+        assert observed.count("*invalid=") == 5, observed
+        assert "2468" not in observed + "".join(fields)  # the page's own message quotes it
+        assert _delta_lines(await click.handler({"selector": "#send"})) == [first]
+        assert not _delta_lines(await type_tool.handler({"selector": "#email", "text": "mara.holt@example.test"}))
+        await type_tool.handler({"selector": "#pin", "text": "246813"})
+        await click.handler({"selector": "#yes"})
+        sent = await type_tool.handler({"selector": "#name", "text": "Mara Holt", "press_enter": True})
+        assert _delta_lines(sent) == ["Thank you"]  # not the name, which the page empties and checks after the send
+        saved = await click.handler({"selector": "#draft"})  # it checks the empty name again
+        assert saved.status == "ok" and not _delta_lines(saved)
+        assert "*invalid" not in (await observe.handler({})).content
+        assert _delta_lines(await click.handler({"selector": "#send"})) == [first, fields[2]]
 
 
 @_skip_no_browser
