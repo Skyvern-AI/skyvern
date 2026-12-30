@@ -686,7 +686,11 @@ async def test_a_resume_refused_after_preparation_lets_its_rerun_close_the_brows
     monkeypatch: pytest.MonkeyPatch, refused_on_settings_check: bool
 ) -> None:
     harness = await install_run_blocks_harness(
-        monkeypatch, workflow_yaml=SEARCH_THEN_SELECT_WORKFLOW_YAML, polled_status="running"
+        monkeypatch,
+        workflow_yaml=SEARCH_THEN_SELECT_WORKFLOW_YAML.replace(
+            "the selected result.", "the first of {{ run_search_output }}."
+        ),
+        polled_status="running",
     )
     owned = OwnedRunRow(monkeypatch)
     close = AsyncMock(return_value=True)
@@ -704,6 +708,7 @@ async def test_a_resume_refused_after_preparation_lets_its_rerun_close_the_brows
             fire_when=owned.polled,
             block_labels=("run_search", "select_first_result"),
             labels_to_execute=["select_first_result"],
+            block_outputs_to_seed={"run_search": {"results": []}},
             frontier_start_label="select_first_result",
         )
     await settle_cancelled_tools()

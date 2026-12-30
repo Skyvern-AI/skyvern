@@ -400,6 +400,8 @@ class AgentContext:
     # cannot be resumed, the stored order is not the run order, or it refills credentials. The
     # chat's browser is not a safe target for any of those. Consumed and cleared by that run.
     frontier_requires_own_browser: bool = False
+    # The plan left steps of the request out, but no browser is known to hold what they leave.
+    frontier_needs_whole_request: bool = False
     # Where the planned run starts from, stamped once per plan and consumed by that run. Only a
     # non-``unanchored`` start can credit its labels as composition-verified.
     frontier_start_provenance: FrontierStartProvenance | None = None
@@ -606,6 +608,7 @@ class AgentContext:
     frontier_origin_reused_labels: list[str] = field(default_factory=list)
     frontier_origin_output_refusal: OriginOutputRefusalDetail | None = None
     frontier_named_output_refusal: OriginOutputRefusalDetail | None = None
+    frontier_output_refusals: dict[str, OriginOutputRefusalDetail] = field(default_factory=dict)
     # Source page of an in-flight scout action, captured before it may navigate away.
     pending_scout_source_url: str | None = None
     pending_scout_selector_candidates: list[ScoutedSelectorCandidate] | None = None

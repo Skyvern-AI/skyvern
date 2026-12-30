@@ -81,6 +81,8 @@ Any other run uses a personal Google or Outlook account only for the person it a
 
 If the agent was saved by someone else, open it and save it yourself. An Ember test run uses a personal Google account only when you approve it on the **Couldn't test** card.
 
+An AI client that runs a single action, without an agent, follows a different rule. See [MCP](#mcp).
+
 Accounts of the earlier **Connected Gmail** and **Connected Google Drive** types no longer work, and the Integrations page no longer lists them. New accounts of these types can't be added: **Connect** on the Gmail and Google Drive rows always uses the steps above. To replace one, click **Connect** on the Gmail or Google Drive row and follow the steps above. Then open each agent that used the old account, pick the new account in its blocks, and save the agent. A Gmail block that still names an old account reads **Saved Gmail account is unavailable. Pick another account.** For each Gmail trigger that reads the old account, note its settings, delete it, and add it again with the new account and those settings. You can't change the account of an existing trigger. The new trigger checks only mail that arrives after it is turned on.
 
 Ember offers these connections in the Studio chat too. When an agent needs Google Sheets, Gmail, Google Drive or Outlook, it shows a card with a **Connect** button that opens Google's or Microsoft's consent window, then lets you pick the account on the card. Each integration gets its own card. The Gmail card asks for read-only mail access, or for permission to organize mail when a step labels, archives, moves or marks emails read. For Outlook, the card offers **Enable sending** or **Enable email organization** when the step needs that permission. You can add it to an account you already connected. With role-based access control on, a role without the grant sees **Admin required** on the card's button. [Your first agent with Ember](/cloud/quickstart) shows where the card appears.
@@ -464,6 +466,15 @@ How agents pick a vault item at run time, and how to reference items in an agent
 Click **Set up →** on the **MCP** row, or **Integrations → MCP** in the sidebar, to open **Connect Skyvern with MCP** at `/integrations/mcp`. Pick your client: **Claude Code**, **Cursor**, **Codex CLI**, **ChatGPT**, **Claude Desktop**, **Windsurf**, **Hermes** or **OpenClaw**. The page shows the recommended setup for that client, with commands you can copy. Browser sign-in (OAuth) methods need no API key. API key methods come pre-filled with your key, unless your organization enables [role-based access control](/cloud/account#roles) and withholds **API keys: View** from your role. You then read **An organization admin manages API keys. Use an OAuth method for this client, or ask an admin for a key.**
 
 <img src="/images/cloud/cloud-integrations-mcp.png" alt="Connect Skyvern with MCP with Claude Code selected and the Browser sign-in steps" />
+
+Your AI client can also use the accounts connected on this page directly, without a browser or an agent. Ask it to find a file, read a sheet or add a calendar event, and it uses the [`skyvern_integration`](/developers/getting-started/mcp#use-your-connected-apps) tool. Which accounts it can use depends on how the client connects:
+
+| How the client connects | Accounts it can use |
+|---|---|
+| Browser sign-in, for an organization | The accounts you connected, personal ones included, and the accounts shared with the organization. A client you connected before this was possible uses only the shared accounts until you sign in again. |
+| An API key, or a key from `skyvern login` | Only the accounts shared with the organization. If an older `skyvern login` key is refused, run `skyvern login` again, then `skyvern setup`. |
+
+In a personal workspace, both can use every Google and Microsoft account connected there. With [role-based access control](/cloud/account#roles) on, your role must let you create and run agents, view their runs, and view connected accounts.
 
 Per-client details, tool scopes and troubleshooting are on [MCP and coding agents](/developers/getting-started/mcp).
 

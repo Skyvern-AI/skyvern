@@ -85,7 +85,7 @@ Give each integration its own key, so you can revoke one without breaking the ot
 3. Pick **Expires after**: **30 days**, **90 days**, **6 months**, **1 year** or **Custom date**, which takes any date from tomorrow to a year from today. The default is **1 year**, and a year is the longest a created key can last.
 4. Click **Create key**, then copy the key. It is shown once.
 
-Signing in with `skyvern login` creates a key too. Each sign-in you authorize adds a key named `CLI sign-in` with the date and your email, which expires in 90 days, so you can revoke one computer's copy without touching the others. That key carries only what the CLI, its MCP server and the SDK call, so it cannot manage API keys, billing, roles or organization settings, delete a credential, buy or release a phone number, or create, update, enable or disable a schedule. One user can authorize at most 10 CLI sign-ins an hour; further sign-ins are refused with `429` and `Too many CLI sign-ins in the last hour. Try again later.`
+Signing in with `skyvern login` creates a key too. Each sign-in you authorize adds a key named `CLI sign-in` with the date and your email, which expires in 90 days, so you can revoke one computer's copy without touching the others. That key carries only what the CLI, its MCP server and the SDK call, so it cannot manage API keys, billing, roles or organization settings, delete a credential, buy or release a phone number, or create, update, enable or disable a schedule. In an organization, its MCP server can use only the [connected accounts](/cloud/integrations#mcp) that are shared. One user can authorize at most 10 CLI sign-ins an hour; further sign-ins are refused with `429` and `Too many CLI sign-ins in the last hour. Try again later.`
 
 ### Change the default key
 
@@ -185,7 +185,7 @@ Every token response includes a refresh token, whatever scopes you request. The 
 Every credential belongs to one organization and reaches only that organization's agents, runs, credentials and data. A request can't read or change another organization's resources.
 
 - The organization API key can call every endpoint your organization can reach. There are no read-only, per-endpoint or per-agent keys.
-- An OAuth token acts as the person who signed in, in their organization, with their [role](#roles). Its OAuth scopes (`profile`, `email` and the like) describe who signed in. They don't limit what the token can do. When anyone in an organization, Admin or Member, signs in to an MCP client, the client gets a key bound to that person, which can't read or rotate the organization's API key. Through that key an Admin can't use the actions that stay Admin-only whether or not role-based access control is on (see [Roles](#roles)); those need a signed-in session.
+- An OAuth token acts as the person who signed in, in their organization, with their [role](#roles). Its OAuth scopes (`profile`, `email` and the like) describe who signed in. They don't limit what the token can do. When anyone in an organization, Admin or Member, signs in to an MCP client, the client gets a key bound to that person, which can't read or rotate the organization's API key. Through that key an Admin can't use the actions that stay Admin-only whether or not role-based access control is on (see [Roles](#roles)); those need a signed-in session. With that key, the client can also use the person's own [connected accounts](/cloud/integrations#mcp) for single actions. A client you connected before this was possible uses only the shared accounts until you sign in again.
 - MCP tool scopes (`operate`, `build`, `browser`, `lean`, `all`) only change which tools a client sees. They are not a security boundary.
 - Usage from any credential is billed to the organization.
 
@@ -439,6 +439,7 @@ Go to **Settings → Audit log**. Every Admin and Member can open it. Personal w
 | **Run recording access** | The same, for a run's recording, session replay or audio |
 | **Run network-capture access** | The same, for a run's network capture, trace or archive |
 | **Accessed stored credential** | A run read a stored credential. The actor is the person who started the run, or **Workflow run** when no person did, and **Related resource IDs** in **Details** names the run. |
+| **Ran integration action** | An AI client ran, or tried to run, one action on a [connected account](/cloud/integrations#mcp). The resource ID names the integration and the action, such as `google_drive.search`. The account's ID and how the action ended are in the `details` column of the [export](#export-with-the-api). The inputs and the output are not recorded here. |
 | **Viewed by Skyvern staff** | Skyvern staff read data while acting as a user in your organization |
 | **Request sent by Skyvern staff** | Skyvern staff sent another request, one that can read or change data, while acting as a user in your organization |
 
