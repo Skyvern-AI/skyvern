@@ -44061,17 +44061,25 @@ _UNLANDED_TOOL_ARGS = {
 @pytest.mark.asyncio
 @pytest.mark.parametrize(
     ("rows", "shield"),
-    [*itertools.product(_UNLANDED_ROWS, ["on", "off"]), ("role-option", "opens_page")],
+    [
+        *itertools.product(_UNLANDED_ROWS, ["on", "off"]),
+        ("role-option", "opens_page"),
+        ("role-option", "typing_opens_page"),
+    ],
 )
 @pytest.mark.parametrize("tool", list(_UNLANDED_TOOL_ARGS))
 async def test_a_suggestion_click_that_never_lands_is_not_reported_as_selected(
     tool: str, rows: str, shield: str
 ) -> None:
-    opens_page = shield == "opens_page"
+    typing_opens_page = shield == "typing_opens_page"
+    opens_page = shield == "opens_page" or typing_opens_page
     args = _UNLANDED_TOOL_ARGS[tool]
     html = _unlanded_click_html(rows, shield="off" if opens_page else shield)
-    if opens_page:
-        html = html.replace("commit(d); });", "location.href = 'https://forms.test/results'; });")
+    go = "location.href = 'https://forms.test/results';"
+    if typing_opens_page:
+        html = html.replace("var q = input.value.trim()", f"if (input.value) {go} var q = ''; input.value.trim()")
+    elif opens_page:
+        html = html.replace("commit(d); });", f"{go} }});")
         if tool == "select_combobox":
             args = {**args, "search": "Alpha Ridge"}
 
@@ -44088,8 +44096,11 @@ async def test_a_suggestion_click_that_never_lands_is_not_reported_as_selected(
         value = await page.input_value("#q")
     content = _without_delta(r)
     if opens_page:
-        assert r.status == "ok" and re.search(r"https://forms\.test/results\b", content), content
-        assert "nothing was selected" not in content, content
+        if typing_opens_page and tool != "type":
+            assert r.error_class == "typing_navigated", content
+        else:
+            assert r.status == "ok" and "nothing was selected" not in content, content
+        assert re.search(r"https://forms\.test/results\b", content), content
         assert value == "Alpha Ridge", content
         return
     if shield == "off":

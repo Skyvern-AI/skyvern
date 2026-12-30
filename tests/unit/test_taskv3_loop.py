@@ -3664,19 +3664,27 @@ async def test_a_navigate_onto_a_ready_document_lets_the_rest_of_its_batch_run()
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize(
-    ("first", "after", "ran"),
+    ("first", "after", "queued", "ran"),
     [
-        pytest.param("click", "/form|doc-2", 0, id="failed_call"),
-        pytest.param("select_combobox", "/other|doc-2", 0, id="fill_opened_another_page"),
-        pytest.param("select_combobox", "/form?picked=1|doc-1", 1, id="fill_changed_only_the_address"),
+        pytest.param("click", "/form|doc-2", ["type"], [], id="failed_call"),
+        pytest.param("select_combobox", "/other|doc-2", ["type", "observe"], [], id="fill_opened_another_page"),
+        pytest.param(
+            "select_combobox", "/other|doc-2", ["observe", "finish", "type"], ["observe"], id="observe_queued_next"
+        ),
+        pytest.param("select_combobox", "/form?picked=1|doc-1", ["type"], ["type"], id="fill_changed_only_the_address"),
+        pytest.param(
+            "select_option", "/other|doc-2", ["observe", "finish"], ["observe"], id="failed_fill_opened_a_page"
+        ),
     ],
 )
-async def test_page_probe_change_across_a_call_stops_batch(first: str, after: str, ran: int) -> None:
+async def test_page_probe_change_across_a_call_stops_batch(
+    first: str, after: str, queued: list[str], ran: list[str]
+) -> None:
     # A billable tool's error carries no data flag, but the page_probe sampled before and after the
     # dispatch shows the page changed underneath it -- still poisoning. An ok fill says only that the
     # address changed, which a pick can do on the same document.
     click_calls: list[tuple[str, dict[str, Any]]] = []
-    type_calls: list[tuple[str, dict[str, Any]]] = []
+    queued_calls: list[tuple[str, dict[str, Any]]] = []
     probe_calls = {"n": 0}
 
     async def probe() -> str | None:
@@ -3686,23 +3694,27 @@ async def test_page_probe_change_across_a_call_stops_batch(first: str, after: st
     async def fill(args: dict[str, Any]) -> ToolResult:
         return ToolResult.ok("selected", data={"address_changed": True})
 
+    async def failed_fill(args: dict[str, Any]) -> ToolResult:
+        return ToolResult.error("did not commit", data={"address_changed": True})
+
     tools = [
         _erroring_tool("click", click_calls, billable=True),
         ToolSpec(name="select_combobox", description="s", parameters={}, handler=fill),
-        _recording_tool("type", type_calls),
+        ToolSpec(name="select_option", description="s", parameters={}, handler=failed_fill),
+        _recording_tool("type", queued_calls),
+        _recording_tool("observe", queued_calls),
         make_finish_tool(),
     ]
     script = [
-        [(first, {"selector": "#ok"}), ("type", {"selector": "#x"})],
+        [(first, {"selector": "#ok"}), *((name, {}) for name in queued)],
         [("finish", {"status": "completed", "reason": "recovered"})],
     ]
     outcome, _ = await _run(script, tools, page_probe=probe)
 
     assert outcome.status == "completed"
-    assert len(type_calls) == ran
-    turn1_tool_msgs = [m for m in outcome.messages if m.get("role") == "tool"]
-    skipped = any(m.get("name") == "type" and "skipped" in m["content"] for m in turn1_tool_msgs)
-    assert skipped == (ran == 0)
+    assert [name for name, _ in queued_calls] == ran
+    skipped = [m["name"] for m in outcome.messages if m.get("role") == "tool" and "skipped" in m["content"]]
+    assert skipped == queued[len(ran) :]
 
 
 @pytest.mark.asyncio

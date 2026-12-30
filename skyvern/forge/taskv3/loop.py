@@ -18,6 +18,7 @@ import asyncio
 import copy
 import dataclasses
 import hashlib
+import itertools
 import json
 import re
 import secrets
@@ -2981,6 +2982,10 @@ def _observe_summary_fields(result: ToolResult) -> dict[str, int]:
     }
 
 
+def _after_leading_observes(calls: list[tuple[str, str, dict[str, Any]]]) -> list[tuple[str, str, dict[str, Any]]]:
+    return list(itertools.dropwhile(lambda call: call[1] == "observe", calls))
+
+
 def _append_skipped_tool_results(
     messages: list[dict[str, Any]], remaining: list[tuple[str, str, dict[str, Any]]], reason: str
 ) -> None:
@@ -5753,6 +5758,8 @@ async def run_agent_tool_loop(
         # A refusal leaves its value in the field, so no click after it -- toggle or not -- may run.
         batch_had_refusal = False
         batch_entry_unconfirmed = False
+        # Why the rest of the batch is held once a field entry opened another page. Observes queued next still run.
+        page_opened_hold: str | None = None
         marks_stale: str | None = None
         # Loop events minted this batch, emitted only after every progress signal the batch can
         # produce has been absorbed (see the end-of-batch emission below).
@@ -5786,6 +5793,13 @@ async def run_agent_tool_loop(
                 st.canonical.progress(_ProgressEvidence.CROSS_BATCH_MOVEMENT)
         batch_fp_after: str | None = None
         for idx, (tool_call_id, tool_name, args) in enumerate(tool_calls):
+            if page_opened_hold is not None and tool_name != "observe":
+                _append_skipped_tool_results(
+                    st.messages,
+                    tool_calls[idx:],
+                    f"{page_opened_hold} — re-queue these only from an observe made after that",
+                )
+                break
             # Publish the previous call's action before this one runs, while the page still holds
             # what that action left behind. At the top because every exit below is a `break` or a
             # pre-dispatch `continue`; the closing hand-off flushes the last iteration's work.
@@ -7059,24 +7073,19 @@ async def run_agent_tool_loop(
                 )
                 # A site can put a picked value in the address of the same document, so only the nonce counts.
                 nonces = [probe.rpartition("|")[2] if probe else None for probe in (probe_before, probe_after)]
-                unread = None in nonces
-                if unread or nonces[0] != nonces[1]:
+                if None in nonces:
+                    page_opened_hold = "whether another page opened while a field was being filled could not be read"
+                elif nonces[0] != nonces[1]:
+                    page_opened_hold = "another page opened while a field was being filled"
+                skipped_calls = _after_leading_observes(tool_calls[idx + 1 :])
+                if page_opened_hold is not None and skipped_calls:
                     LOG.info(
                         "taskv3 batch calls skipped",
-                        reason="probe_unread" if unread else "probe_changed",
-                        skipped=len(tool_calls[idx + 1 :]),
+                        reason="probe_unread" if None in nonces else "probe_changed",
+                        skipped=len(skipped_calls),
                         after_tool=tool_name,
                         tool_call_seq=st.total_tool_calls,
                     )
-                    _append_skipped_tool_results(
-                        st.messages,
-                        tool_calls[idx + 1 :],
-                        "whether another page opened while a field was being filled could not be read — observe first "
-                        "before re-queuing these"
-                        if unread
-                        else "another page opened while a field was being filled — observe it before re-queuing these",
-                    )
-                    break
 
             # A toggle can auto-advance a wizard, leaving the batch's failed field on the step behind it.
             # Read off the click's own before/after URL comparison, so the check costs nothing extra.
@@ -7151,7 +7160,23 @@ async def run_agent_tool_loop(
                 # Read only after the accounting above, which treats this call as any other failed one.
                 effect_unknown = not poisoned and bool(result_data.get(EFFECT_UNKNOWN_DATA_KEY))
                 if poisoned or effect_unknown:
-                    if tool_calls[idx + 1 :]:
+                    # The entry that set the hold has already logged the calls it skips.
+                    if page_opened_hold is not None:
+                        continue
+                    if (
+                        tool_name in FILL_TOOLS
+                        and result_data.get("address_changed")
+                        and not (result_data.get("stop_batch") or result_data.get(EFFECT_UNKNOWN_DATA_KEY))
+                    ):
+                        page_opened_hold = (
+                            "a field entry in this batch failed and changed the page"
+                            if call_moved_page or probe_read
+                            else "a field entry in this batch failed, and whether it changed the page could not be read"
+                        )
+                    skipped_calls = tool_calls[idx + 1 :]
+                    if page_opened_hold is not None:
+                        skipped_calls = _after_leading_observes(skipped_calls)
+                    if skipped_calls:
                         if list_left_open:
                             skip_reason = "list_left_open"
                         elif call_moved_page:
@@ -7165,11 +7190,13 @@ async def run_agent_tool_loop(
                         LOG.info(
                             "taskv3 batch calls skipped",
                             reason=skip_reason,
-                            skipped=len(tool_calls[idx + 1 :]),
+                            skipped=len(skipped_calls),
                             after_tool=tool_name,
                             after_error_class=result.error_class or "other",
                             tool_call_seq=st.total_tool_calls,
                         )
+                    if page_opened_hold is not None:
+                        continue
                     _append_skipped_tool_results(
                         st.messages,
                         tool_calls[idx + 1 :],
