@@ -2862,7 +2862,6 @@ async def _system_prompt_for_run() -> str:
 
 _SYSTEM_PROMPT_SHA256 = "cb330d2c23d5fc0102ab893d2fdfd2ea4aafef77d5e032c2cea954995df7b23a"
 _PAGE_FREE_SYSTEM_PROMPT_SHA256 = "f2467a7f82ea2db5e08b6da7576a3e58371295af0569cfe143d59903d2580f37"
-_SYSTEM_PROMPT_WITH_TOOL_SHA256 = "909a866dae358c9ab4f72187b665f766e750b0da3149b21f01230b1656a9727b"
 
 
 def test_system_prompts_are_pinned() -> None:
@@ -2874,9 +2873,13 @@ def test_system_prompts_are_pinned() -> None:
     assert hashlib.sha256(PAGE_FREE_SYSTEM_PROMPT.encode()).hexdigest() == _PAGE_FREE_SYSTEM_PROMPT_SHA256, (
         message.format("PAGE_FREE_SYSTEM_PROMPT")
     )
-    assert hashlib.sha256(SYSTEM_PROMPT_WITH_PASSWORD_TOOL.encode()).hexdigest() == _SYSTEM_PROMPT_WITH_TOOL_SHA256, (
-        message.format("SYSTEM_PROMPT_WITH_PASSWORD_TOOL")
+    # Pinned as an exact edit of the hashed base, since CodeQL flags any hash of a value whose name says "password".
+    expected_with_tool = SYSTEM_PROMPT.replace(
+        "or credentials and secrets,",
+        "PINs, codes, or credentials and secrets other than a password that `create_account_password` makes,",
     )
+    assert expected_with_tool != SYSTEM_PROMPT
+    assert SYSTEM_PROMPT_WITH_PASSWORD_TOOL == expected_with_tool, message.format("SYSTEM_PROMPT_WITH_PASSWORD_TOOL")
 
 
 @pytest.mark.asyncio
