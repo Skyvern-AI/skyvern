@@ -738,6 +738,8 @@ def create_api_app() -> FastAPI:
             "/v1/triggers",
             "/api/v1/triggers",
             "/api/v1/integrations/actions",
+            "/v1/integrations/mcp-servers",
+            "/api/v1/integrations/mcp-servers",
         )
         sensitive_paths = (
             "/v1/agent_feedback",

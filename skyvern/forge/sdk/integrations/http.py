@@ -1,15 +1,34 @@
 import asyncio
-from collections.abc import Awaitable, Callable
+from collections.abc import Awaitable, Callable, Iterator
+from contextlib import contextmanager
 from datetime import UTC, datetime
 from email.utils import parsedate_to_datetime
 from typing import Any
 
 import httpx
 
+try:
+    from opentelemetry.instrumentation import utils as instrumentation
+except ModuleNotFoundError as exc:
+    # The standalone server can install the API without the instrumentation package.
+    if exc.name != "opentelemetry.instrumentation":
+        raise
+    instrumentation = None
+
 RECONNECT_REQUIRED_CODE = "reconnect_required"
 RETRYABLE_STATUSES = frozenset({429, 500, 502, 503, 504})
 # These fail before any byte of the request leaves, so a write is known not to have been sent.
 NOT_SENT = (httpx.ConnectError, httpx.ConnectTimeout, httpx.PoolTimeout)
+
+
+@contextmanager
+def untraced() -> Iterator[None]:
+    """HTTP spans keep the URL's path, which can hold secrets."""
+    if instrumentation is None:
+        yield
+        return
+    with instrumentation.suppress_instrumentation(), instrumentation.suppress_http_instrumentation():
+        yield
 
 
 class ProviderAPIError(RuntimeError):

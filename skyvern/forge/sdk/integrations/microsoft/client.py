@@ -1,5 +1,4 @@
-from collections.abc import Awaitable, Callable, Iterator
-from contextlib import contextmanager
+from collections.abc import Awaitable, Callable
 from typing import Any, TypeVar
 
 import aiofiles
@@ -11,15 +10,8 @@ from skyvern.forge.sdk.integrations.http import (
     RETRYABLE_STATUSES,
     ProviderAPIError,
     send_with_retry,
+    untraced,
 )
-
-try:
-    from opentelemetry.instrumentation import utils as instrumentation
-except ModuleNotFoundError as exc:
-    # The standalone server can install the API without the instrumentation package.
-    if exc.name != "opentelemetry.instrumentation":
-        raise
-    instrumentation = None
 
 GRAPH_API_BASE = "https://graph.microsoft.com/v1.0"
 
@@ -35,21 +27,11 @@ def is_retryable(outcome: httpx.Response | httpx.TransportError) -> bool:
     return isinstance(outcome, httpx.TransportError) or outcome.status_code in RETRYABLE_STATUSES
 
 
-@contextmanager
-def _untraced() -> Iterator[None]:
-    """HTTP spans keep the URL's path, which here holds file names, sharing links and upload session secrets."""
-    if instrumentation is None:
-        yield
-        return
-    with instrumentation.suppress_instrumentation(), instrumentation.suppress_http_instrumentation():
-        yield
-
-
 async def _send(
     send: Callable[[httpx.AsyncClient], Awaitable[httpx.Response]], *, max_attempts: int, timeout: float
 ) -> httpx.Response:
     try:
-        with _untraced():
+        with untraced():
             async with httpx.AsyncClient(timeout=timeout) as client:
                 return await send_with_retry(
                     lambda: send(client),
