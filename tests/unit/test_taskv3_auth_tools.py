@@ -1696,7 +1696,11 @@ def _stored_code_tools(
         await asyncio.sleep(0.01)
 
     run = SimpleNamespace(
-        workflow_id="w_1", workflow_permanent_id="wpid_1", started_at=_TASK_CREATED_AT - timedelta(minutes=10)
+        workflow_id="w_1",
+        workflow_permanent_id="wpid_1",
+        started_at=_TASK_CREATED_AT - timedelta(minutes=10),
+        trigger_type=None,
+        copilot_session_id=None,
     )
     monkeypatch.setattr(otp_service.app, "WORKFLOW_CONTEXT_MANAGER", WorkflowContextManager())
     monkeypatch.setattr(

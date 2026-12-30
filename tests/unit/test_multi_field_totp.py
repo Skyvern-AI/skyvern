@@ -303,6 +303,7 @@ def test_secret_navigation_payload_stashes_secret_and_replaces_model_value(
     manager = SimpleNamespace(
         workflow_run_contexts={"workflow": workflow_context},
         get_workflow_run_context=lambda _workflow_run_id: workflow_context,
+        code_for_model=lambda _workflow_run_id, code: code,
     )
     monkeypatch.setattr(agent_module.app, "WORKFLOW_CONTEXT_MANAGER", manager)
     task = SimpleNamespace(
@@ -418,7 +419,11 @@ async def test_external_stash_survives_pop_missing_code_and_id_only_refresh(
     monkeypatch.setattr(
         agent_module.app,
         "WORKFLOW_CONTEXT_MANAGER",
-        SimpleNamespace(workflow_run_contexts={}, get_secret_values_for_run=lambda _: []),
+        SimpleNamespace(
+            workflow_run_contexts={},
+            get_secret_values_for_run=lambda _: [],
+            code_for_model=lambda _workflow_run_id, code: code,
+        ),
     )
 
     render = MagicMock(wraps=agent_module.prompt_engine.load_prompt)
@@ -2566,6 +2571,7 @@ async def test_execute_step_rebound_group_requires_expected_value(
             get_workflow_run_context=lambda _workflow_run_id: workflow_context,
             has_workflow_run_context=lambda _workflow_run_id: True,
             get_one_time_codes_for_run=lambda _workflow_run_id: set(),
+            is_card_secret_text=lambda _workflow_run_id, _text: False,
         ),
     )
     tree = json.loads((Path(__file__).parent / "fixtures" / "otp_page_elements.json").read_text())
@@ -5451,7 +5457,11 @@ async def test_secret_button_fill_preserves_delivery_through_planned_terminate(m
         box["attributes"]["style"] = ""
     fresh.generate_scraped_page_without_screenshots = AsyncMock(return_value=fresh)
     workflow = _CredentialContext(_SEED)
-    manager = SimpleNamespace(workflow_run_contexts={"workflow": workflow}, get_workflow_run_context=lambda _: workflow)
+    manager = SimpleNamespace(
+        workflow_run_contexts={"workflow": workflow},
+        get_workflow_run_context=lambda _: workflow,
+        is_card_secret_text=lambda _workflow_run_id, _text: False,
+    )
     monkeypatch.setattr(agent_module.app, "WORKFLOW_CONTEXT_MANAGER", manager)
     monkeypatch.setattr(agent_module, "_generate_multi_field_totp_hint", lambda _: _HINT)
     monkeypatch.setattr(handler, "time", SimpleNamespace(time=lambda: 60.0, perf_counter=lambda: 60.0))

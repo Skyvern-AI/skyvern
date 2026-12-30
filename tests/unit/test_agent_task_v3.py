@@ -4666,6 +4666,8 @@ def _capture_allowed_credential_keys(
         state: VerificationState | None = None,
         allowed_credential_parameter_keys: Sequence[str] | None = None,
         bind_credential_codes: bool = False,
+        deadline_at: float | None = None,
+        asks_person: bool = False,
     ) -> tuple[list[ToolSpec], str]:
         sink.append(allowed_credential_parameter_keys)
         if bound_sink is not None:
@@ -7120,6 +7122,8 @@ async def test_execute_task_v3_hands_the_loop_the_live_verification_gate(monkeyp
         state: Any = None,
         allowed_credential_parameter_keys: Any = None,
         bind_credential_codes: bool = False,
+        deadline_at: float | None = None,
+        asks_person: bool = False,
     ) -> tuple[list[Any], str]:
         seen_states.append(state)
         return [], ""
@@ -7153,6 +7157,8 @@ async def test_execute_task_v3_pins_credential_before_building_auth_tools(
         state: Any = None,
         allowed_credential_parameter_keys: Any = None,
         bind_credential_codes: bool = False,
+        deadline_at: float | None = None,
+        asks_person: bool = False,
     ) -> tuple[list[Any], str]:
         ctx = skyvern_context.current()
         seen_keys.append(ctx.active_credential_parameter_key if ctx else None)
@@ -7188,6 +7194,8 @@ async def test_execute_task_v3_withholds_the_page_provider_from_auth_tools_when_
         state: Any = None,
         allowed_credential_parameter_keys: Any = None,
         bind_credential_codes: bool = False,
+        deadline_at: float | None = None,
+        asks_person: bool = False,
     ) -> tuple[list[Any], str]:
         seen_providers.append(page_provider)
         return [], ""

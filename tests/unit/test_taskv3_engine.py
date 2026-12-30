@@ -216,12 +216,21 @@ async def test_engine_terminate_accepted_immediately() -> None:
 
 
 @pytest.mark.asyncio
-async def test_engine_exposes_browser_and_finish_tools_no_task_ecosystem() -> None:
+@pytest.mark.parametrize("asks_person", [False, True], ids=["own-key-only", "both-kinds-of-login"])
+async def test_engine_exposes_browser_and_finish_tools_no_task_ecosystem(asks_person: bool) -> None:
+    """Catches a typed code that can't be split over inputs because another login of the block has its own key."""
     caller = _ScriptedCaller([[("finish", {"status": "completed", "reason": "x"})]])
-    await run_task_v3_agent_loop(page_provider=_fixed_page_provider(_FakePage()), llm_caller=caller, goal="x")
-    sent = {t["function"]["name"] for t in (caller.sent_tools or [])}
-    assert {"observe", "type", "click", "file_upload", "finish"} <= sent
-    assert not ({"act", "extract", "validate", "run_task", "login"} & sent)
+    await run_task_v3_agent_loop(
+        page_provider=_fixed_page_provider(_FakePage()),
+        llm_caller=caller,
+        goal="x",
+        asks_person=asks_person,
+        credential_totp_usable=True,
+    )
+    sent = {t["function"]["name"]: t["function"] for t in (caller.sent_tools or [])}
+    assert {"observe", "type", "click", "file_upload", "finish"} <= set(sent)
+    assert not ({"act", "extract", "validate", "run_task", "login"} & set(sent))
+    assert ("characters" in sent["type"]["parameters"]["properties"]) is asks_person
 
 
 @pytest.mark.asyncio
