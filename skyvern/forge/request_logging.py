@@ -176,6 +176,7 @@ _SENSITIVE_ENDPOINT_PATTERNS = (
     re.compile(r"^POST /oauth/(?:token|consent|callback|session)$"),
     # Key connection saves carry an app's API key.
     re.compile(r"^(?:POST|PUT) /(?:api/)?v1/integrations/oauth/[^/]+/connections(?:/[^/]+/key)?$"),
+    re.compile(r"^(?:POST|PUT) /(?:api/)?v1/integrations/mcp-servers(?:/.*)?$", re.DOTALL),
     # These answers hold their own credential: the path of a hosted payment session, or a machine's enrollment code.
     re.compile(
         r"^POST /(?:api/)?v1/(?:billing/(?:portal|checkout|change-tier|credit-packs|trial/charge/cancel)|checkout/.+"

@@ -16,20 +16,22 @@ import structlog
 
 from skyvern.forge.sdk.integrations.google.client import GoogleAPIError, request
 from skyvern.forge.sdk.integrations.http import NOT_SENT, ResponseTooLargeError
+from skyvern.forge.sdk.integrations.mcp import (
+    ANSWER_MAX_BYTES,
+    NOT_RUN_CODES,
+    PROTOCOL_VERSION,
+    message_in,
+    quoted,
+    request_meta,
+)
 from skyvern.utils.contained_effects import contained_effect
 
 LOG = structlog.get_logger()
 
 GoogleMCPServer = Literal["calendar", "drive", "gmail", "sheets"]
 
-_PROTOCOL_VERSION = "2026-07-28"
-# JSON-RPC errors about the request itself, so Google ran nothing.
-_NOT_RUN_CODES = frozenset({-32700, -32600, -32601, -32602, -32020, -32021})
-_SAID_MAX_CHARS = 500
 # Somebody waits for the answer, so when Google asks for a longer pause they hear that instead.
 _MAX_WAIT_SECONDS = 2.0
-# Reading a larger answer would hold up everything else this process does.
-_ANSWER_MAX_BYTES = 16 * 1024 * 1024
 
 
 class GoogleMCPError(GoogleAPIError):
@@ -55,7 +57,7 @@ class GoogleApprovalNeededError(GoogleMCPError):
         self.choices: dict[str, str] = dict(zip(values, choice.get("enumNames") or values, strict=False))
         # Google puts the question into the title, and repeats it as the message when it has no preview to show.
         parts = " ".join(dict.fromkeys(filter(None, (self.title, self.preview))))
-        question = f" Google asks: {_quoted(parts)}" if parts else ""
+        question = f" Google asks: {quoted(parts)}" if parts else ""
         super().__init__(
             status=403,
             code="approval_needed",
@@ -138,12 +140,8 @@ async def _post(
     params = {
         "name": tool,
         "arguments": dict(arguments),
-        "_meta": {
-            "io.modelcontextprotocol/protocolVersion": _PROTOCOL_VERSION,
-            "io.modelcontextprotocol/clientInfo": {"name": "Skyvern", "version": "1.0.0"},
-            # Without this, Google refuses a call that needs approval instead of saying what it asks.
-            "io.modelcontextprotocol/clientCapabilities": {"elicitation": {"form": {}}},
-        },
+        # Without this, Google refuses a call that needs approval instead of saying what it asks.
+        "_meta": request_meta({"elicitation": {"form": {}}}),
     }
     if owners_answer is not None:
         google_state, choice = owners_answer
@@ -158,14 +156,14 @@ async def _post(
             headers={
                 "Accept": "application/json, text/event-stream",
                 "Accept-Language": "en",
-                "MCP-Protocol-Version": _PROTOCOL_VERSION,
+                "MCP-Protocol-Version": PROTOCOL_VERSION,
                 # Google's guide leaves these two out, but its servers refuse a call without them.
                 "Mcp-Method": "tools/call",
                 "Mcp-Name": tool,
             },
             max_attempts=1 if write else 3,
             max_wait_seconds=_MAX_WAIT_SECONDS,
-            max_bytes=_ANSWER_MAX_BYTES,
+            max_bytes=ANSWER_MAX_BYTES,
             error_class=GoogleMCPError,
         )
     except ResponseTooLargeError:
@@ -175,22 +173,8 @@ async def _post(
         raise _failure(lost.status, lost.code, "", write and sent) from None
 
 
-def _message(response: httpx.Response) -> dict[str, Any]:
-    """The JSON-RPC message in the reply, which Google sends as JSON or as an event stream. Empty when there is none."""
-    text = response.text
-    if "text/event-stream" in response.headers.get("content-type", ""):
-        # Not splitlines(), which also cuts at characters that a file name can hold.
-        data = [line.removeprefix("data:") for line in text.split("\n") if line.startswith("data:")]
-        text = data[-1] if data else ""
-    try:
-        message = json.loads(text)
-    except ValueError:
-        return {}
-    return message if isinstance(message, dict) and "jsonrpc" in message else {}
-
-
 def _answer(response: httpx.Response, write: bool, call: str) -> dict[str, Any]:
-    message = _message(response)
+    message = message_in(response.text, response.headers.get("content-type", ""))
     result = message.get("result") or {}
     if result.get("resultType") == "input_required":
         raise GoogleApprovalNeededError(call, result)
@@ -211,18 +195,12 @@ def _answer(response: httpx.Response, write: bool, call: str) -> dict[str, Any]:
     if not response.is_success:
         status = response.status_code
     elif "error" in message:
-        status = 400 if code in _NOT_RUN_CODES else 500
+        status = 400 if code in NOT_RUN_CODES else 500
     else:
         status = code if isinstance(code, int) else 500
     reasons = [detail.get("reason") for detail in error.get("details") or []]
     reason = next(filter(None, reasons), None) or error.get("status") or (str(code) if code else None)
     raise _failure(status, reason, said or error.get("message") or "", write)
-
-
-def _quoted(text: str) -> str:
-    """Google's words, which can hold a title that a stranger chose, in quotes that they cannot close."""
-    line = " ".join(text.split()).replace('"', "'")
-    return f'"{line[:_SAID_MAX_CHARS]}{"…" if len(line) > _SAID_MAX_CHARS else ""}"'
 
 
 def _failure(status: int, reason: str | None, said: str, write: bool) -> GoogleMCPError:
@@ -233,11 +211,11 @@ def _failure(status: int, reason: str | None, said: str, write: bool) -> GoogleM
     elif outcome_unknown and said:
         # Google can leave the error code out, also when it only refused.
         unless_clear = "Unless that says that nothing was done, check before you try again."
-        sentence = f"Google reported a problem with this change: {_quoted(said)} {unless_clear}"
+        sentence = f"Google reported a problem with this change: {quoted(said)} {unless_clear}"
     elif outcome_unknown:
         sentence = "Google did not confirm this change, so it may have been made. Check before you try again."
     elif said:
-        sentence = f"Google did not carry out this request. Google answered: {_quoted(said)}"
+        sentence = f"Google did not carry out this request. Google answered: {quoted(said)}"
     elif refused:
         sentence = f"Google did not carry out this request (HTTP {status})."
     else:

@@ -89,7 +89,7 @@ with its own browser. Use these only when the user names Ember or Copilot.
 
 | Tool | Purpose |
 |------|---------|
-| `skyvern_integration` | List the connected apps with their actions and accounts, describe one action, or run it; no browser needed. Run a write only when the user asked for it |
+| `skyvern_integration` | List the connected apps with their actions and accounts, describe one action, or run it; no browser needed. An MCP server that was added to Skyvern shows its tools when you list it by its ID. Run a write only when the user asked for it |
 
 ## Workflow blocks
 

@@ -222,12 +222,13 @@ class PinnedIPTransport(httpx.AsyncHTTPTransport):
         caller_trace = request.extensions.get("trace")
 
         async def trace(event: str, info: dict[str, Any]) -> None:
+            # The caller's comes first, so that it can wrap the connection's `read` too.
+            if caller_trace is not None:
+                await caller_trace(event, info)
             if event.endswith(("connect_tcp.complete", "start_tls.complete")):
                 stream = info["return_value"]
                 if not isinstance(stream.read, _PacedReads):
                     stream.read = _PacedReads(stream.read)
-            if caller_trace is not None:
-                await caller_trace(event, info)
 
         request.extensions = {**request.extensions, "trace": trace}
         response = await self._send(request)

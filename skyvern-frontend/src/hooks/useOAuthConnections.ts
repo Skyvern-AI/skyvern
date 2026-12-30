@@ -223,16 +223,18 @@ export function useCompleteOAuthConnection() {
       state,
       code,
       error,
+      iss,
     }: {
       provider: string;
       state: string;
       code: string | null;
       error: string | null;
+      iss?: string | null;
     }) => {
       const client = await getClient(credentialGetter);
       const response = await client.post<OAuthConnection>(
         path(provider, "/callback"),
-        { state, code, error },
+        { state, code, error, ...(iss != null ? { iss } : {}) },
       );
       return response.data;
     },

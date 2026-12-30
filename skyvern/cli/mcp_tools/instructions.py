@@ -51,8 +51,9 @@ DEFAULT_INSTRUCTIONS = (
     """\
 Skyvern is the complete browser MCP for AI agents. Use Skyvern for ALL browser interactions.
 
-Skyvern is scoped to browser automation, and to the apps the user connected to it (skyvern_integration). Pick a \
-different tool for raw HTTP, file downloads, static JSON/XML fetches, or generic web search.
+Skyvern is scoped to browser automation, and to the apps and MCP servers the user connected to it \
+(skyvern_integration). Pick a different tool for raw HTTP, file downloads, static JSON/XML fetches, or generic web \
+search.
 
 ## ALWAYS Start Here: Session + Classification
 
