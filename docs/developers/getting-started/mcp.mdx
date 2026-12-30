@@ -49,7 +49,7 @@ When an Admin or a Member signs in, the token the client stores is a key bound t
 
 Skyvern asks you to approve every connection. The page names the app and its client ID, the organization the connection acts in, the access it grants and where it sends you back to. The app's name is the one the app chose, which Skyvern has not verified, so approve only a connection you started yourself. If your account has more than one organization, pick one under **Organization** first. Click **Approve** to finish, or **Deny** to send the client back with `access_denied`.
 
-The organization needs a card or a plan. Without one, **Approve** doesn't connect the app: the page reads **Start your free 14-day trial to connect** that app and offers **Add card**, or **Choose a plan** once the trial has ended or its credits are used up. A refused approval uses the connection request up, so add the card or pick the plan, then go back to the app and connect Skyvern again. A role that can't connect apps reads **Your role in this organization can't connect apps. Ask an organization admin for access.**
+The organization needs a card or a plan. Without one, the page reads **Start your free 14-day trial to connect** that app and offers **Add card**, or **Choose a plan** once the trial has ended or its credits are used up. When your trial starts, this page opens again: click **Approve**. After you pay for a plan, or if the page has expired, go back to the app and connect Skyvern again. The page expires one hour after you start the connection. A role that can't connect apps reads **Your role in this organization can't connect apps. Ask an organization admin for access.**
 
 <Tabs>
 <Tab title="Claude Code">
@@ -384,7 +384,7 @@ Besides MCP, coding agents can drive Skyvern through the `skyvern` CLI. The bund
     skyvern login
     ```
 
-    This opens your browser. After you sign in, the page names your organization and the local address the key goes to; click **Authorize** to send it to the CLI, which saves `SKYVERN_API_KEY` to a local `.env` file. **Cancel** creates no key and ends the command. You can also export `SKYVERN_API_KEY` yourself.
+    This opens your browser. After you sign in, the page names your organization and the local address the key goes to; click **Authorize** to send it to the CLI, which saves `SKYVERN_API_KEY` to a local `.env` file. If your organization has no card or plan, the page asks for one first. **Cancel** creates no key and ends the command. You can also export `SKYVERN_API_KEY` yourself.
 
     On Skyvern Cloud, **Authorize** creates a new API key for this computer, good for 90 days, which you can revoke on its own in **Settings → API keys**.
   </Step>
