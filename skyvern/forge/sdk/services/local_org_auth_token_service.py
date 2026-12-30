@@ -8,6 +8,7 @@ from dotenv import set_key
 from jwt.exceptions import PyJWTError
 from pydantic import ValidationError
 
+from skyvern.client import SkyvernEnvironment
 from skyvern.config import settings
 from skyvern.constants import DEFAULT_MAX_STEPS_PER_RUN_FOR_ORGANIZATION
 from skyvern.forge import app
@@ -132,7 +133,7 @@ async def ensure_local_api_key(api_key: str) -> tuple[str, str] | None:
 
 
 async def regenerate_local_api_key() -> tuple[str, str, str, str | None]:
-    """Create a fresh API key for the local organization and persist it to env files.
+    """Create a fresh API key for the local organization and persist it to env files, with this server's address.
 
     Returns:
         tuple: (api_key, org_id, backend_env_path, frontend_env_path_or_none)
@@ -154,6 +155,11 @@ async def regenerate_local_api_key() -> tuple[str, str, str, str | None]:
 
     backend_env_path = resolve_backend_env_path()
     _write_env(backend_env_path, "SKYVERN_API_KEY", api_key)
+    # The SDK sends a key without an address to Skyvern Cloud.
+    base_url = settings.SKYVERN_BASE_URL
+    if base_url.rstrip("/") in ("", SkyvernEnvironment.CLOUD.value):
+        base_url = f"http://localhost:{settings.PORT}"
+    _write_env(backend_env_path, "SKYVERN_BASE_URL", base_url)
 
     frontend_env_path = resolve_frontend_env_path()
     if frontend_env_path:
@@ -162,7 +168,9 @@ async def regenerate_local_api_key() -> tuple[str, str, str, str | None]:
         LOG.warning("Frontend directory not found; skipping VITE_SKYVERN_API_KEY update")
 
     settings.SKYVERN_API_KEY = api_key
+    settings.SKYVERN_BASE_URL = base_url
     os.environ["SKYVERN_API_KEY"] = api_key
+    os.environ["SKYVERN_BASE_URL"] = base_url
 
     LOG.info(
         "Local API key regenerated",

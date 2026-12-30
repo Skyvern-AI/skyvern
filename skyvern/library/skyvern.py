@@ -3,12 +3,14 @@ from __future__ import annotations
 import asyncio
 import os
 import pathlib
+import re
 import tempfile
+from collections.abc import Iterator, Mapping
 from typing import TYPE_CHECKING, Any
 
 import httpx
 import structlog
-from dotenv import load_dotenv
+from dotenv import dotenv_values, load_dotenv
 
 from skyvern.client import AsyncSkyvern, BrowserSessionResponse, SkyvernEnvironment
 from skyvern.client.core import RequestOptions
@@ -22,6 +24,7 @@ from skyvern.library.constants import DEFAULT_AGENT_HEARTBEAT_INTERVAL, DEFAULT_
 from skyvern.schemas.credential_type import CredentialType
 from skyvern.schemas.proxy_location import ProxyLocationInput, proxy_location_to_request
 from skyvern.schemas.run_enums import RunEngine, RunStatus
+from skyvern.utils.env_paths import EnvIntent, backend_env_path_candidates
 from skyvern.webeye.cdp_credentials import session_router_session_id, session_router_url_without_credentials
 
 LOG = structlog.get_logger()
@@ -86,6 +89,64 @@ def _get_browser_session_url(browser_session: BrowserSessionResponse) -> str:
     return f"https://app.skyvern.com/browser-session/{browser_session.browser_session_id}"
 
 
+def _find_api_key(base_url: str | None) -> tuple[str | None, str | None]:
+    """Return the API key for a client that was given none, and the address it goes to, or None and the error.
+
+    A key that is saved with a SKYVERN_BASE_URL belongs to that server, so it is never sent to another one.
+    """
+    wanted = base_url or os.environ.get("SKYVERN_BASE_URL")
+    skipped = None
+    for place in _api_key_places():
+        # httpx puts the whole key into its error if the key holds a line break or an invisible character.
+        api_key = re.sub(r"[^!-~]", "", place.get("SKYVERN_API_KEY") or "")
+        address = place.get("SKYVERN_BASE_URL") or None
+        if api_key and (not wanted or not address or address.rstrip("/") == wanted.rstrip("/")):
+            return api_key, wanted or address
+        if api_key:
+            skipped = skipped or address
+    if wanted and skipped:
+        return None, _wrong_server_error(skipped, wanted, in_code=bool(base_url))
+    return None, (
+        "No Skyvern API key found. Run `skyvern login`, or set SKYVERN_API_KEY. "
+        "You get a key at https://app.skyvern.com/settings/api-keys"
+    )
+
+
+def _api_key_places() -> Iterator[Mapping[str, str | None]]:
+    yield os.environ
+    for path in backend_env_path_candidates(intent=EnvIntent.CLOUD):
+        try:
+            values = dotenv_values(path, encoding="utf-8-sig")
+        except (OSError, UnicodeError):
+            continue
+        yield values
+
+
+def _wrong_server_error(saved: str, wanted: str, *, in_code: bool) -> str:
+    key_server, server = _address_without_login(saved), _address_without_login(wanted)
+    if in_code:
+        repair = f"Pass a key for {server or 'that server'} with `api_key=`"
+        other_repair = f'use `base_url="{saved}"`'
+    else:
+        # `api_key=` would not help here: with a key in the code, the SDK does not read SKYVERN_BASE_URL.
+        repair = f"Set SKYVERN_API_KEY to a key for {server or 'that server'}"
+        other_repair = f"set SKYVERN_BASE_URL to {saved}"
+    # Only the address exactly as it was saved finds the key again.
+    if key_server == saved:
+        repair += f", or {other_repair}"
+    unnamed = "an address without http://"
+    return (
+        f"Your saved Skyvern API key is for {key_server or unnamed}, "
+        f"but this program calls {server or (unnamed if key_server else 'another one')}. {repair}."
+    )
+
+
+def _address_without_login(address: str) -> str:
+    # Without http:// in front, it could be a key that was saved as the address by mistake.
+    parts = re.match(r"(https?://)(?:.*@)?([\w.:/%~\[\]-]*)", address, re.DOTALL | re.IGNORECASE)
+    return "".join(parts.groups()) if parts else ""
+
+
 class Skyvern(AsyncSkyvern):
     """Main entry point for the Skyvern SDK.
 
@@ -96,7 +157,10 @@ class Skyvern(AsyncSkyvern):
     Example:
         ```python
 
-        # Remote mode: Connect to Skyvern Cloud (API key required)
+        # Remote mode: Connect to Skyvern Cloud. The key comes from `skyvern login` or SKYVERN_API_KEY.
+        skyvern = Skyvern()
+
+        # Or give the key in the code:
         skyvern = Skyvern(api_key="your-api-key")
 
         # Local/embedded mode (run `skyvern quickstart` first):
@@ -147,8 +211,8 @@ class Skyvern(AsyncSkyvern):
     def __init__(
         self,
         *,
-        api_key: str,
-        environment: SkyvernEnvironment = SkyvernEnvironment.CLOUD,
+        api_key: str | None = None,
+        environment: SkyvernEnvironment | None = None,
         base_url: str | None = None,
         headers: dict[str, str] | None = None,
         timeout: float | None = None,
@@ -158,11 +222,14 @@ class Skyvern(AsyncSkyvern):
         """Remote mode: Connect to Skyvern Cloud or self-hosted instance.
 
         Args:
-            api_key: API key for authenticating with Skyvern.
-                Can be found on the settings page: https://app.skyvern.com/settings
-            environment: The Skyvern environment to connect to. Use SkyvernEnvironment.CLOUD
-                for Skyvern Cloud or SkyvernEnvironment.PRODUCTION/STAGING for self-hosted
-                instances. Defaults to SkyvernEnvironment.CLOUD.
+            api_key: Your Skyvern API key. Get one at https://app.skyvern.com/settings/api-keys.
+                If omitted, the SDK looks for SKYVERN_API_KEY in the environment, then in ./.skyvern/.env,
+                ~/.skyvern/.env (where `skyvern login` saves it), and ./.env. A key with a SKYVERN_BASE_URL
+                beside it only goes to that server. A key without one goes to Skyvern Cloud, unless you name
+                another server.
+            environment: The Skyvern environment to connect to. Defaults to SkyvernEnvironment.CLOUD.
+                If api_key, environment, and base_url are all omitted, the SDK calls the SKYVERN_BASE_URL
+                that is set or saved with the key, if there is one.
             base_url: Override the base URL for the Skyvern API. If not provided, uses the default URL for
                 the specified environment.
             headers: Additional headers to send with every API request.
@@ -171,6 +238,12 @@ class Skyvern(AsyncSkyvern):
             httpx_client: Custom httpx AsyncClient for making API requests.
                 If not provided, a default client will be created.
         """
+        if api_key is None:
+            api_key, address_or_error = _find_api_key(base_url or (environment.value if environment else None))
+            if api_key is None:
+                raise ValueError(address_or_error)
+            base_url = address_or_error
+        environment = environment or SkyvernEnvironment.CLOUD
         super().__init__(
             base_url=base_url,
             environment=environment,

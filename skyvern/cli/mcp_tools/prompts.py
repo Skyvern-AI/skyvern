@@ -397,7 +397,7 @@ or what the data looks like), not the schema.
 Leave run_with and code_version out. Workflows created via MCP then use run_with="agent" and \
 code_version=2, for both JSON and YAML definitions.
 
-Every run uses the AI agent. Runs save no new scripts, and Skyvern Cloud replays none: there, \
+Runs save no new scripts, and Skyvern Cloud replays none: there, \
 run_with="code" runs the AI agent too. A self-hosted server can replay a script that an earlier \
 version saved.
 
