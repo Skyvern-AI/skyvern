@@ -326,7 +326,12 @@ def workflow_run(
         max=3600,
         help="Max wait time in seconds when --wait is set.",
     ),
-    run_with: str | None = typer.Option(None, "--run-with", help="Execution mode (e.g., 'code' for cached script)."),
+    run_with: str | None = typer.Option(
+        None,
+        "--run-with",
+        help="Execution mode: 'agent' or 'code'. 'code' replays a script that an earlier version saved, "
+        "on a self-hosted server only.",
+    ),
     json_output: bool = typer.Option(False, "--json", help="Output as JSON."),
 ) -> None:
     """Run a workflow."""

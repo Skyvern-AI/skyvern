@@ -25,6 +25,8 @@ from skyvern.utils.env_paths import (
     resolve_backend_env_path,
 )
 
+from .commands._output import output_error
+from .commands._tty import is_interactive
 from .console import console
 from .database import setup_postgresql
 from .llm_setup import setup_llm_providers, update_or_add_env_var
@@ -607,6 +609,12 @@ def init_app_factory() -> typer.Typer:
     ) -> None:
         """Run full initialization when no subcommand is provided."""
         if ctx.invoked_subcommand is None:
+            if not is_interactive():
+                output_error(
+                    "skyvern init asks questions, and nobody is here to answer them.",
+                    hint="For Skyvern Cloud, run: skyvern login. "
+                    "For your own server, run: skyvern quickstart --non-interactive",
+                )
             init_env(no_postgres=no_postgres, database_string=database_string, env_scope=env_scope)
 
     @app.command(name="browser")

@@ -121,7 +121,7 @@ skyvern workflow status --run-id wr_789
 ```
 
 Each navigation block runs with visual reasoning + verification. Split complex flows into
-multiple blocks (one per page/step). First run uses AI; subsequent runs replay cached scripts.
+multiple blocks (one per page/step).
 
 ### Repeated/production
 
@@ -132,8 +132,6 @@ skyvern workflow status --run-id wr_789
 ```
 
 Split into one block per step. Use **navigation** blocks for actions, **extraction** for data.
-First run uses AI; subsequent runs replay a cached script (10-100x faster).
-Set `--run-with agent` to force AI mode for debugging.
 
 ## Step 5: Verify
 

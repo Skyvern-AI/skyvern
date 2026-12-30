@@ -13,6 +13,7 @@ from skyvern.utils.strings import is_uuid
 
 if TYPE_CHECKING:
     from skyvern.errors.errors import UserDefinedError
+    from skyvern.webeye.utils.challenge_signature import TurnstileState
 
 # Representative modules that indicate the local extra is installed enough for
 # embedded/browser import graphs. Keep this list intentionally small, but include
@@ -716,6 +717,9 @@ class CaptchaSolveError(SkyvernException):
     dedicated typed arm (logged as a handled failure) instead of the generic
     "Unhandled exception" arm. Cloud captcha-solve exceptions subclass this too.
     """
+
+    # The Cloudflare Turnstile widgets that the solver read before it gave up.
+    turnstiles: "tuple[TurnstileState, ...]" = ()
 
 
 class CaptchaNotSolvedInTime(CaptchaSolveError):

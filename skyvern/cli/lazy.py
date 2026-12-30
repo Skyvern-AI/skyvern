@@ -82,15 +82,20 @@ def _resolve_lazy_command(name: str) -> click.BaseCommand:
 
 
 class _LazyPlaceholder(click.Command):
-    """A lightweight stand-in that renders help text without importing anything."""
+    """Show registered help and installation instructions for an unavailable command."""
 
     def __init__(self, name: str, help_text: str, install_extra: str) -> None:
         self.install_extra = install_extra
+        self.install_command = f'pip install "skyvern[{install_extra}]"'
         super().__init__(
             name=name,
             help=help_text,
+            short_help=f"{help_text} Not installed yet: {escape(self.install_command)}",
             context_settings={"allow_extra_args": True, "ignore_unknown_options": True},
         )
+
+    def get_help(self, ctx: click.Context) -> str:
+        return f"These commands aren't installed yet. Run:\n\n  {self.install_command}\n\nThen run your command again."
 
     def get_short_help_str(self, limit: int = 150) -> str:
         return self.help or ""
@@ -99,6 +104,10 @@ class _LazyPlaceholder(click.Command):
         try:
             real = _resolve_lazy_command(self.name or "")
         except ImportError as exc:
+            if "--json" in ctx.args:
+                from skyvern.cli.commands._output import output_error  # noqa: PLC0415
+
+                output_error(str(exc), json_mode=True, exc=exc, install_extra=self.install_extra)
             _handle_missing_dep(exc, install_extra=self.install_extra)
             raise  # unreachable — _handle_missing_dep raises typer.Exit, but satisfies linters
         return real.invoke(ctx)
@@ -161,6 +170,17 @@ class LazyTyperGroup(SkyvernTyperGroup):
                 return _LazyPlaceholder(cmd_name, help_text, install_extra)
 
         return None
+
+    def invoke(self, ctx: click.Context) -> Any:
+        args = ctx.args
+        try:
+            return super().invoke(ctx)
+        except ImportError as exc:
+            from skyvern.cli.commands._output import _missing_module_name, output_error  # noqa: PLC0415
+
+            if _missing_module_name(exc) is None:
+                raise
+            output_error(str(exc), json_mode="--json" in args, exc=exc)
 
     def format_commands(self, ctx: click.Context, formatter: click.HelpFormatter) -> None:
         """Render all commands (eager + lazy) using pre-registered help text."""

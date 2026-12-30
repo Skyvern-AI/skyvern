@@ -1,7 +1,8 @@
 import typer
+from rich.markup import render as render_markup
 
 from skyvern._cli_bootstrap import configure_cli_bootstrap_logging as _configure_cli_bootstrap_logging
-from skyvern.cli.lazy import LazyTyperGroup, register_lazy_command
+from skyvern.cli.lazy import LazyTyperGroup, _LazyPlaceholder, register_lazy_command
 
 _cli_logging_configured = False
 
@@ -33,6 +34,7 @@ register_lazy_command(
     "skyvern.cli.config_command",
     "config_app",
     "Read and update organization settings (max_steps_per_run, webhook URL, retries, artifact URL expiry).",
+    install_extra="local",
 )
 register_lazy_command("workflow", "skyvern.cli.workflow", "workflow_app", "Workflow management commands.")
 register_lazy_command(
@@ -61,7 +63,7 @@ register_lazy_command(
     "browser",
     "skyvern.cli.commands.browser",
     "browser_app",
-    "Browser automation commands.",
+    "Open a browser and work in it.",
     install_extra="local",
 )
 register_lazy_command(
@@ -112,7 +114,7 @@ def login_command(
         help="Frontend URL (e.g. http://localhost:8080 for local dev)",
     ),
     timeout: int = typer.Option(
-        300,
+        3600,
         "--timeout",
         help="Timeout in seconds waiting for browser authentication",
     ),
@@ -131,7 +133,7 @@ def signup_command(
         help="Frontend URL (e.g. http://localhost:8080 for local dev)",
     ),
     timeout: int = typer.Option(
-        300,
+        3600,
         "--timeout",
         help="Timeout in seconds waiting for browser authentication",
     ),
@@ -192,7 +194,9 @@ def _walk_command_tree(cmd: object, prefix: str = "", max_depth: int = 1, _curre
     import click as _click  # noqa: PLC0415
 
     name = prefix or getattr(cmd, "name", None) or "skyvern"
-    info: dict = {"name": name, "help": (getattr(cmd, "help", "") or "").strip()}
+    info: dict = {"name": name, "help": render_markup((getattr(cmd, "help", "") or "").strip(), emoji=False).plain}
+    if isinstance(cmd, _LazyPlaceholder):
+        info["install"] = cmd.install_command
 
     options = []
     arguments = []

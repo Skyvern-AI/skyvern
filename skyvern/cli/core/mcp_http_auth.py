@@ -35,6 +35,7 @@ from skyvern.forge.sdk.services.org_auth_service import (
     _API_KEY_VALIDATION_MAX_RETRIES,
     _API_KEY_VALIDATION_RETRY_DELAY_SECONDS,
     _API_KEY_VALIDATION_RETRY_EXHAUSTED_MESSAGE,
+    _INVALID_API_KEY_DETAIL,
     record_api_key_hint,
     resolve_org_from_api_key,
     revalidate_api_key_state,
@@ -872,7 +873,9 @@ class MCPAPIKeyMiddleware:
                         oauth_service_error.detail or _OAUTH_SERVICE_UNAVAILABLE_MSG
                     )
                 else:
-                    response = _unauthorized_response(e.detail or "Invalid Bearer token")
+                    # A rejected sign-in token ends here too, and its owner has no API key to copy.
+                    detail = "Could not validate credentials" if e.detail == _INVALID_API_KEY_DETAIL else e.detail
+                    response = _unauthorized_response(detail or "Invalid Bearer token")
             elif e.status_code == 503:
                 response = _service_unavailable_response(e.detail or _VALIDATION_RETRY_EXHAUSTED_MESSAGE)
             else:

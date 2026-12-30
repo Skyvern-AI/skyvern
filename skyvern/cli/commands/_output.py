@@ -8,6 +8,7 @@ from typing import Any, Callable, Coroutine, NoReturn
 
 import typer
 from rich.console import Console
+from rich.markup import escape
 from rich.table import Table
 
 from skyvern._cli_bootstrap import mark_cli_command
@@ -49,9 +50,17 @@ def output(
         console.print(table)
     elif isinstance(data, dict):
         for key, value in data.items():
-            console.print(f"[bold]{key}:[/bold] {value}")
+            console.print(f"[bold]{key}:[/bold] {escape(str(value))}")
     else:
         console.print(str(data))
+
+
+def _missing_module_name(exc: BaseException | None) -> str | None:
+    while isinstance(exc, ImportError):
+        if isinstance(exc, ModuleNotFoundError):
+            return exc.name if exc.name and exc.name.partition(".")[0] != "skyvern" else None
+        exc = exc.__cause__
+    return None
 
 
 def output_error(
@@ -62,9 +71,13 @@ def output_error(
     json_mode: bool = False,
     exit_code: int = 1,
     exc: BaseException | None = None,
+    install_extra: str = "local",
 ) -> NoReturn:
     if stale_frame_selection_in(exc):
         hint = STALE_FRAME_HINT
+    if module_name := _missing_module_name(exc):
+        message = f"This command needs a part that isn't installed ({module_name})."
+        hint = f'Run: pip install "skyvern[{install_extra}]"'
     if json_mode:
         envelope: dict[str, Any] = {
             "schema_version": ENVELOPE_SCHEMA_VERSION,
@@ -80,9 +93,9 @@ def output_error(
         json.dump(envelope, sys.stdout, indent=2, default=str)
         sys.stdout.write("\n")
         raise SystemExit(exit_code)
-    console.print(f"[red]Error: {message}[/red]")
+    console.print(f"[red]Error: {escape(message)}[/red]")
     if hint:
-        console.print(f"[yellow]Hint: {hint}[/yellow]")
+        console.print(f"[yellow]Hint: {escape(hint)}[/yellow]")
     raise SystemExit(exit_code)
 
 
