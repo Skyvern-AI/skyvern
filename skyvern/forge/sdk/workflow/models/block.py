@@ -439,7 +439,8 @@ from skyvern.forge.sdk.workflow.page_derived_templates import (
     RUN_OUTPUT_ROOTS,
     PageDerivedCapture,
     PageDerivedRender,
-    classify_roots,
+    classify_goal_roots,
+    loop_source_is_event_filled,
     loop_source_is_page_derived,
     render_page_derived,
 )
@@ -3034,7 +3035,7 @@ class BaseTaskBlock(Block):
 
     def customer_gave_address(self, workflow_run_context: WorkflowRunContext) -> bool:
         """Whether the customer wrote the address or gave its values with the run. A page can choose the address that an
-        earlier block's output, a loop over one, or a parent run passes on."""
+        earlier block's output, a loop over one, or a parent run passes on, and a stranger the one of an event."""
         # A run overwrites ``url`` with the rendered address.
         template = self._raw_templates.get("url", self.url)
         if not template:
@@ -3043,8 +3044,8 @@ class BaseTaskBlock(Block):
         if workflow_run_context.has_parameter(template):
             # The address is the name of a run value, which is a template too.
             names, template = {template}, str(workflow_run_context.values.get(template))
-        names |= jinja2_meta.find_undeclared_variables(jinja_sandbox_env.parse(template))
-        return not classify_roots(names, workflow_run_context, self.label, jinja_sandbox_env)
+        names |= get_jinja_template_variable_roots(template, jinja_sandbox_env)
+        return not classify_goal_roots(names, workflow_run_context, self.label, jinja_sandbox_env)
 
     def record_page_derived_render(self, field: str, render: PageDerivedRender) -> None:
         self._page_derived_renders[field] = render
@@ -5085,6 +5086,9 @@ class ForLoopBlock(Block):
         loop_is_page_derived = loop_source_is_page_derived(
             self.loop_over, self.loop_variable_reference, workflow_run_context, self.label, jinja_sandbox_env
         )
+        loop_is_event_filled = loop_source_is_event_filled(
+            self.loop_over, self.loop_variable_reference, workflow_run_context, self.label, jinja_sandbox_env
+        )
 
         loop_baseline_pages = await self._snapshot_loop_baseline_pages(
             workflow_run_id, organization_id, browser_session_id
@@ -5158,6 +5162,9 @@ class ForLoopBlock(Block):
                 workflow_run_context.set_value(context_parameter.key, context_parameter.value)
                 if loop_is_page_derived:
                     workflow_run_context.page_derived_context_keys.add(context_parameter.key)
+                # The others didn't get the loop's value.
+                if self.loop_over is not None and context_parameter.source.key == self.loop_over.key:
+                    workflow_run_context.event_filled_context_keys[context_parameter.key] = loop_is_event_filled
 
             each_loop_output_values: list[dict[str, Any]] = []
 
@@ -8404,8 +8411,8 @@ _LATE_SAFE_GLOBALS = frozenset(
 CODE_BLOCK_DIALOG_POLICY_HELPER_NAME = "set_dialog_policy"
 
 _NO_PAGE_AFTER_NEW_ACCOUNT_PASSWORD = (
-    "Code can't use `page`, `globals`, `locals`, or `vars` here, because Skyvern made a password for a new account in "
-    "this run. Use page_goto, page_click, page_fill, and page_extract instead. Code without these names still runs."
+    "Code can't use `page`, `globals`, `locals`, or `vars` here, because Skyvern made a password in this run. "
+    "Use page_goto, page_click, page_fill, and page_extract instead. Code without these names still runs."
 )
 
 # Injected names that act on the run's browser, its page or the block's downloaded files.

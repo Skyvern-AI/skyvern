@@ -599,6 +599,8 @@ class AgentContext:
     repair_origin_input_values: tuple[tuple[WorkflowParameter, WorkflowRunParameter], ...] = field(
         default=(), repr=False
     )
+    # The names of those inputs that an event filled, so that a test run doesn't take them for the customer's own words.
+    repair_origin_event_inputs: frozenset[str] = frozenset()
     repair_origin_is_copilot_run: bool = False
     # Block outputs the same run recorded, or why they cannot be used; loaded only when a run was named.
     repair_origin_outputs: OutputCarrier = field(default=None, repr=False)
@@ -675,7 +677,7 @@ class AgentContext:
     secret_field_values: list[str] = field(default_factory=list)
     codeblock_redaction_parameters: dict[str, Any] = field(default_factory=dict)
     origin_run_redaction_registry: OriginRunRedactionRegistry | None = None
-    # Browsers a run carrying secrets executed in this turn, or where a run made a password for a new account. Only
+    # Browsers a run carrying secrets executed in this turn, or where a run made a password for an account. Only
     # run_browser_code reads it, to keep screenshots, scripts and fetches (ways to carry a value off the page) out of
     # its cells there.
     secret_run_browser_session_ids: set[str] = field(default_factory=set)

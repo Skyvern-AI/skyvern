@@ -288,7 +288,12 @@ from skyvern.forge.sdk.workflow.models.credential_release import CredentialRelea
 from skyvern.forge.sdk.workflow.models.parameter import WorkflowParameter, WorkflowParameterType
 from skyvern.forge.sdk.workflow.models.validators import normalize_blank_totp_identifier
 from skyvern.forge.sdk.workflow.models.workflow import Workflow, WorkflowRun, WorkflowRunStatus
-from skyvern.forge.sdk.workflow.page_derived_templates import NO_RENDER_RECORD, UNVERIFIED_ROOT_CLASSES
+from skyvern.forge.sdk.workflow.page_derived_templates import (
+    NO_RENDER_RECORD,
+    UNVERIFIED_ROOT_CLASSES,
+    PageDerivedRender,
+    owner_render,
+)
 from skyvern.forge.taskv3 import input_dispatch
 from skyvern.forge.taskv3.earlier_blocks import read_block_record
 from skyvern.forge.taskv3.goal_check import (
@@ -3576,6 +3581,7 @@ class ForgeAgent:
         from skyvern.forge.taskv3.goal_composition import (
             GoalDirectives,
             compose_goal,
+            customer_texts,
             goal_sources,
             present_page_derived,
             render_block_context,
@@ -3820,12 +3826,20 @@ class ForgeAgent:
             goal_fields["navigation_goal"] or "", replace(directives, error_codes=None, earlier_blocks=None)
         )
         block_renders = task_block.page_derived_renders if task_block is not None else {}
+
+        def without_record(text: str) -> PageDerivedRender:
+            # Outside a workflow the caller wrote every field.
+            return NO_RENDER_RECORD if task.workflow_run_id else owner_render(text)
+
         page_derived_renders = {
             # Hidden as in the task row, which a render has to match to be trusted.
-            name: replace(render, segments=skyvern_context.redact_new_account_passwords(render.segments))
+            name: replace(
+                render,
+                segments=skyvern_context.redact_new_account_passwords(render.segments),
+                strict_segments=skyvern_context.redact_new_account_passwords(render.strict_segments),
+            )
             for name, value in goal_fields.items()
-            if value
-            and (render := block_renders.get(name, NO_RENDER_RECORD if task.workflow_run_id else None)) is not None
+            if value and (render := block_renders.get(name) or without_record(value))
         }
         presented_fields = {
             name: shown
@@ -3837,8 +3851,12 @@ class ForgeAgent:
             if workflow_run_context is not None and task.workflow_system_prompt
             else {}
         )
-        # Only the answer audit reads the goal by author. The acting model and the task row keep the raw goal; the
-        # completion judge and the re-ask read `checks_goal`.
+        system_prompt_render = without_record(task.workflow_system_prompt or "")
+        if workflow_run_context is not None and task.workflow_system_prompt:
+            notes_label = (task_block._notes_label or task_block.label) if task_block is not None else None
+            system_prompt_render = workflow_run_context.system_prompt_render(task.workflow_system_prompt, notes_label)
+        # Only the answer audit and the password tool read the goal by author. The acting model and the task row keep the
+        # raw goal; the completion judge and the re-ask read `checks_goal`.
         audit_goal_sources = goal_sources(goal_fields, presented_fields) if presented_fields else None
         if presented_fields or system_prompt_page_roots:
             withheld = {
@@ -5008,6 +5026,10 @@ class ForgeAgent:
                 ),
                 unlisted_reask_instructions_untrusted=bool(system_prompt_page_roots),
                 goal_sources=audit_goal_sources,
+                customer_texts=customer_texts(
+                    {**goal_fields, "workflow_system_prompt": task.workflow_system_prompt},
+                    {**page_derived_renders, "workflow_system_prompt": system_prompt_render},
+                ),
                 checks_goal=checks_goal,
                 terminate_premise_check=not is_custom_llm_key(llm_caller.original_llm_key),
                 # Unfenced across both populations, unlike the settle probe above: that fence exists

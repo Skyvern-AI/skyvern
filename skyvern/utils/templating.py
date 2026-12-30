@@ -153,9 +153,9 @@ def get_missing_variables(template_source: str, template_data: dict) -> set[str]
     return missing_vars
 
 
-def get_jinja_template_variable_roots(template_source: str) -> set[str]:
-    """Return undeclared Jinja names used by a template without rendering it."""
-    env = SandboxedEnvironment(undefined=StrictUndefined)
+def get_jinja_template_variable_roots(template_source: str, env: SandboxedEnvironment | None = None) -> set[str]:
+    """Return undeclared Jinja names used by a template without rendering it. ``env`` adds the filters that it knows."""
+    env = env.overlay() if env else SandboxedEnvironment(undefined=StrictUndefined)
     env.globals = {}
     return meta.find_undeclared_variables(env.parse(template_source))
 

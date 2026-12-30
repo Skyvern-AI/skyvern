@@ -390,6 +390,7 @@ from skyvern.forge.sdk.workflow.models.run_limits import (
     get_effective_workflow_run_max_elapsed_time_minutes,
 )
 from skyvern.forge.sdk.workflow.models.tags import (
+    EVENT_INPUTS_RUN_TAG_KEY,
     INTEGRATION_PLATFORM_RUN_TAG_KEY,
     CallerType,
     TagSource,
@@ -5768,6 +5769,7 @@ class WorkflowService:
         post_dispatch_effects: list[Callable[[], Awaitable[None]]] | None = None,
         integration_platform: str | None = None,
         run_parameter_values: dict[str, dict[str, Any]] | None = None,
+        event_inputs: str | None = None,
     ) -> WorkflowRun:
         """
         Create a workflow run and its parameters. Validate the workflow and the organization. If there are missing
@@ -5787,6 +5789,7 @@ class WorkflowService:
         :param run_parameter_values: When given, the run's parameter values are put here under its id, as a read of
             them would return them. Left unset when the batch insert fell back to per-row inserts or a stored value
             does not convert.
+        :param event_inputs: The tag that names the inputs that an event filled; ``event_inputs_tag`` makes it.
         :return: The created workflow run.
         """
         async with (
@@ -6250,6 +6253,15 @@ class WorkflowService:
                         keys[run_parameter.workflow_parameter_id]: run_parameter.value
                         for run_parameter in created_run_parameters
                     }
+                # Not best effort: without this tag, a repeated run would take the event's text for the customer's.
+                if event_inputs is not None:
+                    await app.DATABASE.tags.apply_system_run_tag_changes(
+                        workflow_run_id=workflow_run.workflow_run_id,
+                        organization_id=organization.organization_id,
+                        sets={EVENT_INPUTS_RUN_TAG_KEY: event_inputs},
+                        caller_id=CREATION_RUN_TAG_CALLER_ID,
+                        known_run=workflow_run,
+                    )
                 apply_creation_tags = partial(
                     self._apply_creation_run_tags_best_effort,
                     workflow=workflow,
@@ -10270,6 +10282,7 @@ class WorkflowService:
                 attempt_number=attempt_number,
                 parent_workflow_run_id=workflow_run.parent_workflow_run_id,
                 requested_by=getattr(workflow_run, "requested_by", None),
+                trigger_type=getattr(workflow_run, "trigger_type", None),
             )
         except WorkflowAttemptDispatchSuperseded:
             raise

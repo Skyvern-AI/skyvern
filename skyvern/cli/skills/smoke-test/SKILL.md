@@ -452,7 +452,7 @@ To run `/smoke-test` in a GitHub Action (or any CI), the runner needs:
 1. **Claude Code** in headless mode (`claude -p "/smoke-test"`)
 2. **ANTHROPIC_API_KEY** — for Claude Code
 3. **GITHUB_TOKEN** — for posting smoke test reports as PR comments (Step 8)
-4. **Playwright browser** — `pip install skyvern && playwright install chromium` (required for `local=true` sessions that can reach localhost)
+4. **Playwright browser** — `pip install "skyvern[server]" && playwright install chromium` (required for `local=true` sessions that can reach localhost)
 5. **Your app running** — started in a prior CI step
 
 Cloud browser sessions (`local=false`) work for publicly reachable URLs (e.g., preview deploys) without Playwright installed, but cannot reach localhost.

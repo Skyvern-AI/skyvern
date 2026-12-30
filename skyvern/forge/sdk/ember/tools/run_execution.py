@@ -354,6 +354,7 @@ from skyvern.forge.sdk.workflow.models.parameter import (
     WorkflowParameterType,
     is_sensitive_workflow_parameter,
 )
+from skyvern.forge.sdk.workflow.models.tags import event_inputs_tag
 from skyvern.forge.sdk.workflow.models.workflow import (
     EMBER_TEST_WORKFLOW_CREATOR,
     Workflow,
@@ -3899,7 +3900,7 @@ async def _bind_origin_run_redaction_registry(
         parameters=dict(serialized),
         contains_sensitive_values=bool(sensitive_parameter_keys or credential_ids),
         contains_all_sensitive_values=not awaiting_runtime_secret_values,
-        # A password that the run makes for a new account is known only from the handoff.
+        # A password that the run makes for an account is known only from the handoff.
         awaiting_runtime_secret_values=awaiting_runtime_secret_values or can_make_password,
         artifact_parameters=dict(serialized_artifact_parameters),
         secret_field_values=tuple(dict.fromkeys(secret_field_values)),
@@ -3938,7 +3939,7 @@ async def _complete_origin_run_redaction_registry_from_runtime(
         parameters["copilot_run_runtime_secret_values"] = tuple(sorted(runtime_secret_values))
         artifact_parameters["copilot_run_runtime_secret_values"] = tuple(sorted(runtime_secret_values))
         if registry.browser_session_id:
-            # A run that got no secret carries one all the same once it made a password for a new account.
+            # A run that got no secret carries one all the same once it made a password for an account.
             ctx.secret_run_browser_session_ids.add(registry.browser_session_id)
     for value in registry.secret_field_values:
         register_secret_field_value(ctx, value, session_id=registry.browser_session_id)
@@ -6069,6 +6070,7 @@ async def _run_blocks_with_minted_browser_claim(
         )
 
         current_context = skyvern_context.current()
+        event_inputs = [key for key in reused_origin_input_keys if key in ctx.repair_origin_event_inputs]
 
         def prepare_run(workflow_run_id: str | None = None) -> Awaitable[WorkflowRun]:
             return workflow_service.prepare_workflow(
@@ -6089,6 +6091,7 @@ async def _run_blocks_with_minted_browser_claim(
                 created_by=EMBER_RUN_CREATOR,
                 requested_by=requesting_user_id(ctx.organization_id),
                 workflow_run_id=workflow_run_id,
+                event_inputs=event_inputs_tag(event_inputs) if event_inputs else None,
             )
 
         try:
@@ -6360,7 +6363,7 @@ async def _run_blocks_with_minted_browser_claim(
             origin_registry.contains_sensitive_values or origin_registry.awaiting_runtime_secret_values
         ):
             # A parallel tool call on this browser waits for the run: its one-time codes, worker-resolved
-            # secrets, and passwords for new accounts reach the scrubber only when it ends.
+            # secrets, and the passwords that it makes reach the scrubber only when it ends.
             run_session_lock = browser_session_lock(ctx, session_id=run_session_id)
             await run_session_lock.acquire()
             secret_run_session_lock = run_session_lock

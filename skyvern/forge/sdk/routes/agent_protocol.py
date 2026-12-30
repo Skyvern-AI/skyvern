@@ -234,7 +234,14 @@ from skyvern.forge.sdk.workflow.models.parameter import (
     WorkflowParameterType,
     is_secret_input_parameter,
 )
-from skyvern.forge.sdk.workflow.models.tags import CallerType, TagSource, TagWriteContext
+from skyvern.forge.sdk.workflow.models.tags import (
+    EVENT_INPUTS_RUN_TAG_KEY,
+    EVERY_INPUT,
+    CallerType,
+    TagSource,
+    TagWriteContext,
+    event_inputs_of_run,
+)
 from skyvern.forge.sdk.workflow.models.validators import is_reserved_tag_key
 from skyvern.forge.sdk.workflow.models.workflow import (
     WORKFLOW_HUMAN_SAVE,
@@ -5208,13 +5215,12 @@ async def retry_workflow_run(
             status_code=http_status.HTTP_400_BAD_REQUEST,
             detail="The inputs of this run have been removed, so it can't be retried. Start a new run instead.",
         )
-    original_run_metadata = None
+    # If the tags can't be read, every input counts as filled by an event.
+    original_tags = {EVENT_INPUTS_RUN_TAG_KEY: EVERY_INPUT}
     try:
-        original_run_metadata = _user_writable_run_metadata(
-            await app.DATABASE.tags.get_active_grouped_tags_for_run(
-                workflow_run_id=original_workflow_run.workflow_run_id,
-                organization_id=current_org.organization_id,
-            )
+        original_tags = await app.DATABASE.tags.get_active_grouped_tags_for_run(
+            workflow_run_id=original_workflow_run.workflow_run_id,
+            organization_id=current_org.organization_id,
         )
     except Exception:
         LOG.warning(
@@ -5226,7 +5232,7 @@ async def retry_workflow_run(
     legacy_workflow_request = workflow_service.workflow_request_body_from_existing_run(
         workflow_run=original_workflow_run,
         parameters=original_workflow_run_parameters,
-        run_metadata=original_run_metadata,
+        run_metadata=_user_writable_run_metadata(original_tags),
     )
     if guarded_retry:
         legacy_workflow_request.otp_request_id = otp_request_id
@@ -5256,6 +5262,10 @@ async def retry_workflow_run(
                 ignore_inherited_workflow_system_prompt=original_workflow_run.ignore_inherited_workflow_system_prompt,
                 tag_write_context=_tag_write_context_from_caller(caller),
                 created_by=user_id,
+                # What a parent run passed on can come from a page, and the new run has no parent to tell so.
+                event_inputs=EVERY_INPUT
+                if original_workflow_run.parent_workflow_run_id
+                else event_inputs_of_run(original_tags, original_trigger_type),
             )
         except MissingBrowserAddressError as e:
             raise HTTPException(status_code=400, detail=str(e)) from e
