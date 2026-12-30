@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import asyncio
+import contextlib
 import errno
 import secrets
 from http import HTTPStatus
@@ -29,9 +30,11 @@ from skyvern.webeye.browser_errors import (
     BrowserCdpConnectionError,
     BrowserTargetClosedError,
     BrowserTimeoutError,
+    BrowserUnresponsiveError,
 )
 from skyvern.webeye.cdp_connection import redact_cdp_url, strip_browser_address_discriminator
 from skyvern.webeye.cdp_discovery import CdpDiscoveryError, resolve_websocket_url
+from skyvern.webeye.silent_tabs import releasing_silent_tabs
 
 if TYPE_CHECKING:
     from skyvern.webeye.browser_engine import BrowserEngineSelection
@@ -261,6 +264,7 @@ async def connect_over_cdp_with_retry(
     selection: BrowserEngineSelection | None = None,
     validate_browser_address: bool = True,
     retry: bool = True,
+    release_silent_tabs: bool = False,
 ) -> Browser:
     browser_address = strip_browser_address_discriminator(browser_address)
     browser_address_for_logs = log_browser_address or redact_cdp_url(browser_address)
@@ -319,8 +323,12 @@ async def connect_over_cdp_with_retry(
                         connect_target = None
             connect_started = True
             if connect_target is None:
-                browser = await playwright.chromium.connect_over_cdp(direct_address, headers=headers)
+                async with (
+                    releasing_silent_tabs(direct_address, headers) if release_silent_tabs else contextlib.nullcontext()
+                ):
+                    browser = await playwright.chromium.connect_over_cdp(direct_address, headers=headers)
             else:
+                # release_silent_tabs has no effect here: only a session's connect sets it, and that skips validation.
                 connect_url, connect_ips, connect_port, tls_name, connect_headers = connect_target
                 offset = connect_round % len(connect_ips)
                 connect_round += 1
@@ -377,7 +385,7 @@ async def connect_over_cdp_with_retry(
                     )
                 if not is_retryable_error and connect_started and _is_selected_engine_error(e, selection):
                     raise BrowserCdpAcquisitionError(_CDP_ACQUISITION_DIAGNOSTIC) from None
-                if log_browser_address is not None:
+                if log_browser_address is not None and not isinstance(e, BrowserUnresponsiveError):
                     error_type = BrowserCdpConnectionError if is_retryable_error else RuntimeError
                     raise error_type(f"CDP connection to {log_browser_address} failed ({type(e).__name__})") from None
                 raise

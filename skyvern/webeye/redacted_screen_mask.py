@@ -69,8 +69,11 @@ class _Cover:
     def source(self, url: str | None) -> str | None:
         texts = {text for value, text in self.given.get(_site(url), ()) if value in self.values}
         source = redacted_value_pattern_source(texts)
+        made = "|".join(map(re.escape, sorted(texts & self.made, key=len, reverse=True)))
+        if not source or not made:
+            return source
         # A made password is no word of a language, so it is also found where a letter or a digit touches it.
-        return "|".join([source, *map(re.escape, texts & self.made)]) if source else None
+        return f"(?:{source}|(?={made}))(?=({made})|)"
 
 
 _covers: weakref.WeakKeyDictionary[BrowserContext, _Cover] = weakref.WeakKeyDictionary()
@@ -242,7 +245,7 @@ _BARS_SCRIPT = """
       });
       let first = 0;
       for (const match of text.matchAll(pattern)) {
-        const end = match.index + match[0].length;
+        const end = match.index + Math.max(...match.slice(1).map((value) => (value || "").length));
         while (first + 1 < nodes.length && starts[first + 1] <= match.index) first++;
         let last = first;
         while (last + 1 < nodes.length && starts[last + 1] < end) last++;

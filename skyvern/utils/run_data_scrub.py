@@ -32,7 +32,7 @@ from skyvern.forge.sdk.workflow.reached_download_target import (
 )
 from skyvern.utils.redacted_input_values import (
     redacted_value_address_finder,
-    redacted_value_pattern_source,
+    redacted_value_finder,
     scrub_redacted_values_from_bytes,
     scrub_text_bytes,
     unique_json_keys,
@@ -326,18 +326,23 @@ def _scrub_stored_copy(data: bytes, scrub: StoredCopyScrub) -> bytes:
     try:
         if scrub.saved_values is None:
             raise _WithholdData
-        # Redacted inputs go first: an address has to be whole to match, and a short saved number can be part of it.
-        if scrub.redacted_values:
-            data = scrub_redacted_values_from_bytes(
-                data, scrub.redacted_values, json_document=json_document, html_document=html_document
-            )
-        # A saved value can be a part of a credential that nobody saved: replaced first, it would hide the rest from the
-        # scan.
+        # A redacted input or a saved value can be a part of a credential that nobody saved: replaced first, it would
+        # hide the rest from the scan.
         if settings.ENABLE_ARTIFACT_CREDENTIAL_SHAPE_SCRUB:
             data = redact_credential_shapes_from_bytes(
                 data,
                 json_document=json_document,
                 placeholder_ids=scrub.placeholder_ids,
+                saved_values=scrub.saved_values,
+                input_spans=redacted_value_finder(scrub.redacted_values),
+            )
+        # Before the saved values: an address has to be whole to match, and a short saved number can be part of it.
+        if scrub.redacted_values:
+            data = scrub_redacted_values_from_bytes(
+                data,
+                scrub.redacted_values,
+                json_document=json_document,
+                html_document=html_document,
                 saved_values=scrub.saved_values,
             )
         # The known-value scrub before this one has not seen those of the runs that this run started.
@@ -466,10 +471,10 @@ def scrub_shared_console_log(
     placeholder_ids: frozenset[str],
 ) -> bytes:
     """For a log that all runs of a browser wrote into; the storing run's own scrub comes later. Each run's inputs get
-    their own pattern, since a date in one can match the start of a longer value in another."""
+    their own pattern, so a new run compiles only its own."""
     text = redact_multi_field_totp_artifact_bytes(data).decode("utf-8", errors="replace")
-    sources = [source for values in inputs_by_run if (source := redacted_value_pattern_source(values))]
-    inputs = [re.compile(source, re.IGNORECASE) for source in sources]
+    finders = filter(None, map(redacted_value_finder, inputs_by_run))
+    inputs = (span for find in finders for span in find(text))
     kept_ids = placeholder_ids if settings.ENABLE_ARTIFACT_CREDENTIAL_SHAPE_SCRUB else None
     # The browser writes whole addresses into its log, and a page can split a value over the boxes of one.
     address_spans = redacted_value_address_finder(inputs_by_run) if any(inputs_by_run) else None
