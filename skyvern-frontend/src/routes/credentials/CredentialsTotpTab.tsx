@@ -264,7 +264,8 @@ function CredentialsTotpTab({ variant = "twoFactor" }: Props) {
 
   const {
     data,
-    isLoading,
+    isLoading: isAsking,
+    errorUpdateCount,
     isFeatureUnavailable,
     isError,
     isCredentialAccountMissing,
@@ -272,7 +273,10 @@ function CredentialsTotpTab({ variant = "twoFactor" }: Props) {
     params: queryParams,
   });
 
-  const loadFailed = isError && !isCredentialAccountMissing;
+  // TanStack Query drops the error while it repeats a failed first load.
+  const asksAgain = isAsking && errorUpdateCount > 0;
+  const isLoading = isAsking && !asksAgain;
+  const loadFailed = (isError || asksAgain) && !isCredentialAccountMissing;
   const codes = loadFailed || !data ? [] : data;
   const hasFilters =
     identifierFilter.trim() !== "" || otpTypeFilter !== "all" || limit !== 50;

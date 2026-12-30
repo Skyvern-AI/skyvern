@@ -24,6 +24,10 @@ type UseTotpCodesQueryReturn = ReturnType<
   isCredentialAccountMissing: boolean;
 };
 
+function isNotFound(error: unknown): boolean {
+  return isAxiosError(error) && error.response?.status === 404;
+}
+
 function useTotpCodesQuery({
   params,
   enabled = true,
@@ -59,14 +63,10 @@ function useTotpCodesQuery({
       });
       return response.data;
     },
-    retry(failureCount, error) {
-      if (isAxiosError(error) && error.response?.status === 404) {
-        return false;
-      }
-      return failureCount < 3;
-    },
+    retry: (failureCount, error) => !isNotFound(error) && failureCount < 3,
     staleTime: 0,
-    refetchInterval: (query) => (query.state.data ? 10_000 : false),
+    refetchInterval: ({ state }) =>
+      state.data || (state.error && !isNotFound(state.error)) ? 10_000 : false,
     ...queryOptions,
   });
 
