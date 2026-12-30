@@ -388,11 +388,16 @@ def reset_cli_runtime_entry() -> Iterator[None]:
     Both outlive the test, and the pair trips the CLI-only guard that refuses an API key
     against the default production URL in any later test that builds a cloud client. The env
     load also records SKYVERN_ENV_INTENT unconditionally, which config reads for env precedence.
+    `skyvern browser` also copies the key and the address into the shared settings.
     """
     entered = cli_bootstrap._CLI_RUNTIME_PREPARED
     command_running = cli_bootstrap._CLI_COMMAND_RUNNING
     loaded = {name: os.environ.get(name) for name in ("SKYVERN_API_KEY", "SKYVERN_BASE_URL", "SKYVERN_ENV_INTENT")}
+    sign_in = settings.SKYVERN_API_KEY, settings.SKYVERN_BASE_URL
+    configured = settings.model_fields_set & {"SKYVERN_API_KEY", "SKYVERN_BASE_URL"}
     yield
+    settings.SKYVERN_API_KEY, settings.SKYVERN_BASE_URL = sign_in
+    settings.model_fields_set.difference_update({"SKYVERN_API_KEY", "SKYVERN_BASE_URL"} - configured)
     cli_bootstrap._CLI_RUNTIME_PREPARED = entered
     cli_bootstrap._CLI_COMMAND_RUNNING = command_running
     for name, value in loaded.items():

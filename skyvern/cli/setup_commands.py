@@ -64,9 +64,9 @@ class MCPToolScope(str, Enum):  # Keep in sync with scopes.MCPScope; ratchet tes
 # ---------------------------------------------------------------------------
 
 
-def _get_env_credentials() -> tuple[str, str]:
+def _get_env_credentials(uses_saved_key: bool = True) -> tuple[str, str]:
     """Read cloud SKYVERN_API_KEY and SKYVERN_BASE_URL from environment or scoped env files."""
-    load_backend_env_files(intent=EnvIntent.CLOUD)
+    load_backend_env_files(intent=EnvIntent.CLOUD, uses_saved_key=uses_saved_key)
 
     api_key = os.environ.get("SKYVERN_API_KEY", "")
     base_url = os.environ.get("SKYVERN_BASE_URL", "https://api.skyvern.com")
@@ -821,7 +821,7 @@ def _resolve_setup_credentials(*, api_key_flag: str | None, yes: bool, local: bo
         return resolved_key, env_url
 
     resolved_key = _acquire_api_key(api_key_flag, yes)
-    _, env_url = _get_env_credentials()
+    _, env_url = _get_env_credentials(uses_saved_key=not api_key_flag)
     return resolved_key, env_url
 
 

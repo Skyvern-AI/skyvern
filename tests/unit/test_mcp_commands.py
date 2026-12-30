@@ -45,7 +45,7 @@ def test_save_profile_command_sanitizes_prompted_api_key_and_warns(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     monkeypatch.setattr("skyvern.cli.mcp_commands._profile_store_dir", lambda: tmp_path)
-    monkeypatch.setattr("skyvern.cli.mcp_commands._get_env_credentials", lambda: ("", ""))
+    monkeypatch.setattr("skyvern.cli.mcp_commands._get_env_credentials", lambda **_: ("", ""))
     monkeypatch.setattr("skyvern.cli.mcp_commands.Prompt.ask", lambda *args, **kwargs: "\x1b[Cprompt-key-1234567890")
 
     result = CliRunner().invoke(mcp_app, ["profile", "save", "Work Prod"])

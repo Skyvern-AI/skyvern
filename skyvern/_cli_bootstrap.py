@@ -76,13 +76,13 @@ def configure_cli_runtime_logging() -> None:
     _RUNTIME_LOGGING_CONFIGURED = True
 
 
-def prepare_cli_runtime(intent: "EnvIntent | str") -> Path:
+def prepare_cli_runtime(intent: "EnvIntent | str", uses_saved_key: bool = True) -> Path:
     """Load intent-scoped env files, then configure logging that imports settings."""
     global _CLI_RUNTIME_PREPARED
 
     from skyvern.utils.env_paths import load_backend_env_files  # noqa: PLC0415
 
-    env_path = load_backend_env_files(intent=intent)
+    env_path = load_backend_env_files(intent=intent, uses_saved_key=uses_saved_key)
     configure_cli_runtime_logging()
     _CLI_RUNTIME_PREPARED = True
     return env_path

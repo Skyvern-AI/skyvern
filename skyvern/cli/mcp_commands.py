@@ -891,7 +891,7 @@ def save_profile_command(
     ),
     overwrite: bool = typer.Option(False, "--overwrite", help="Replace an existing profile with the same name."),
 ) -> None:
-    env_key, env_base_url = _get_env_credentials()
+    env_key, env_base_url = _get_env_credentials(uses_saved_key=not api_key)
     resolved_api_key = api_key or env_key
     if not resolved_api_key:
         resolved_api_key = _prompt_text("Skyvern API key", password=True)

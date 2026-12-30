@@ -87,7 +87,7 @@ def workflow_callback(
     ),
 ) -> None:
     """Load workflow CLI environment and optional API key override."""
-    prepare_cli_runtime(intent=EnvIntent.CLOUD)
+    prepare_cli_runtime(intent=EnvIntent.CLOUD, uses_saved_key=not api_key)
     if api_key:
         from skyvern.config import settings  # noqa: PLC0415
 

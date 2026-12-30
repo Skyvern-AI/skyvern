@@ -33,7 +33,7 @@ def _patch_detection(monkeypatch: pytest.MonkeyPatch, *, claude_code: bool = Fal
 
 
 def _patch_env(monkeypatch: pytest.MonkeyPatch, env: tuple[str, str] = _FAKE_ENV) -> None:
-    monkeypatch.setattr("skyvern.cli.setup_commands._get_env_credentials", lambda: env)
+    monkeypatch.setattr("skyvern.cli.setup_commands._get_env_credentials", lambda **_: env)
     monkeypatch.setattr("skyvern.cli.setup_commands.capture_setup_event", lambda *a, **kw: None)
 
 

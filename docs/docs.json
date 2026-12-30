@@ -350,6 +350,18 @@
       "destination": "/developers/getting-started/quickstart"
     },
     {
+      "source": "/running-tasks/credits",
+      "destination": "/cloud/account#how-credits-are-used"
+    },
+    {
+      "source": "/credits",
+      "destination": "/cloud/account#how-credits-are-used"
+    },
+    {
+      "source": "/building-agents/credentials",
+      "destination": "/credentials"
+    },
+    {
       "source": "/running-automations/run-a-task",
       "destination": "/developers/getting-started/quickstart"
     },
@@ -388,6 +400,14 @@
     {
       "source": "/workflows/introduction",
       "destination": "/cloud/studio"
+    },
+    {
+      "source": "/workflows/overview",
+      "destination": "/cloud/studio"
+    },
+    {
+      "source": "/workflows/code-caching",
+      "destination": "/developers/browser-automation#replay-agents-as-cached-code"
     },
     {
       "source": "/workflows/workflow-blocks",
@@ -528,6 +548,14 @@
     {
       "source": "/api-reference/api-reference/agent/get-run-timeline",
       "destination": "/api-reference/runs/get-run-timeline"
+    },
+    {
+      "source": "/api-reference/agents/run-an-agent",
+      "destination": "/api-reference/runs/run-an-agent"
+    },
+    {
+      "source": "/api-reference/files/upload-file",
+      "destination": "/api-reference/files/upload-a-file"
     },
     {
       "source": "/api-reference/api-reference/workflows/get-workflows",
@@ -830,6 +858,14 @@
       "destination": "/developers/getting-started/quickstart"
     },
     {
+      "source": "/cloud/building-workflows/run-with-code",
+      "destination": "/developers/browser-automation#replay-agents-as-cached-code"
+    },
+    {
+      "source": "/cloud/building-workflows/caching",
+      "destination": "/developers/browser-automation#replay-agents-as-cached-code"
+    },
+    {
       "source": "/cloud/building-workflows/scheduling",
       "destination": "/cloud/runs#schedule-an-agent"
     },
@@ -1011,6 +1047,14 @@
     },
     {
       "source": "/developers/features/code-caching",
+      "destination": "/developers/browser-automation#replay-agents-as-cached-code"
+    },
+    {
+      "source": "/developers/features/code-generation",
+      "destination": "/developers/browser-automation#replay-agents-as-cached-code"
+    },
+    {
+      "source": "/developers/optimization/code-caching",
       "destination": "/developers/browser-automation#replay-agents-as-cached-code"
     },
     {
