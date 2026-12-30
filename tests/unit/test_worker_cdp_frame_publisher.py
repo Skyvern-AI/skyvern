@@ -76,7 +76,9 @@ def fake_storage(monkeypatch: pytest.MonkeyPatch) -> AsyncMock:
     save_mock = AsyncMock()
     fake_app = SimpleNamespace(
         STORAGE=SimpleNamespace(save_streaming_file=save_mock),
-        AGENT_FUNCTION=SimpleNamespace(should_publish_streaming_frame=AsyncMock(return_value=True)),
+        AGENT_FUNCTION=SimpleNamespace(
+            should_publish_streaming_frame=AsyncMock(return_value=True), may_record_runs=lambda _organization_id: True
+        ),
     )
     monkeypatch.setattr(publisher_module, "app", fake_app)
     return save_mock
