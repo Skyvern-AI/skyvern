@@ -18,7 +18,12 @@ from urllib.parse import quote
 import httpx
 
 from skyvern.forge.sdk.api.email import normalize_recipients, render_html_body, validate_recipient
-from skyvern.forge.sdk.integrations.google.mcp import GoogleMCPClient, GoogleMCPError, MCPAction
+from skyvern.forge.sdk.integrations.google.mcp import (
+    GoogleApprovalNeededError,
+    GoogleMCPClient,
+    GoogleMCPError,
+    MCPAction,
+)
 from skyvern.schemas.emails import (
     INBOX_FILTERS_WITH_ONE_EMAIL_REASON,
     RECEIVED_AFTER_UNPARSEABLE_REASON,
@@ -783,9 +788,9 @@ async def _mcp_filters(
         f"-{skip_words}" if skip_words else "",
         _build_folder_query(sender, inputs.get("subject"), days, unread_only=unread_only),
         # Google's after: takes only whole days.
-        _newer_than_query(received_after) if received_after else "",
+        _newer_than_query(received_after, google.started_at) if received_after else "",
     )
-    now, sender_words = datetime.now(UTC), _words(sender or "")
+    sender_words = _words(sender or "")
 
     def fits(message: Mapping[str, Any]) -> bool:
         labels, received = message.get("labelIds") or [], _mcp_received(message)
@@ -796,7 +801,7 @@ async def _mcp_filters(
         if received is None:
             return True
         # Gmail counts whole days, so an email can be almost a day older than asked.
-        too_old = days is not None and (now - received).days > max(1, days)
+        too_old = days is not None and (google.started_at - received).days > max(1, days)
         return not too_old and (received_after is None or received >= received_after)
 
     def from_sender(message: Mapping[str, Any]) -> bool:
@@ -942,7 +947,8 @@ async def mcp_read_inbox(google: GoogleMCPClient, inputs: Mapping[str, Any]) -> 
     for message, result in zip(found, results, strict=True):
         if isinstance(result, GoogleMCPError):
             if not emails:
-                raise result
+                # The owner can still approve one of these, which no other refusal allows.
+                raise next((error for error in results if isinstance(error, GoogleApprovalNeededError)), result)
             subject, from_email = message.get("subject"), message.get("sender")
             skipped.append(
                 {"id": message["id"], "subject": subject, "from_email": from_email, "reason": result.message}

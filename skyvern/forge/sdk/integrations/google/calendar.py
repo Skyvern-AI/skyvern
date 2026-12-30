@@ -348,7 +348,7 @@ def _mcp_event_output(event: Mapping[str, Any]) -> dict[str, Any]:
 
 
 async def mcp_find_events(google: GoogleMCPClient, inputs: Mapping[str, Any]) -> dict[str, Any]:
-    now = datetime.datetime.now(datetime.UTC).isoformat(timespec="seconds")
+    now = google.started_at.isoformat(timespec="seconds")
     arguments: dict[str, Any] = {
         "calendarId": calendar_reference(text_input(inputs, "calendar_id")),
         "startTime": _timestamp(inputs, "time_min") or now,

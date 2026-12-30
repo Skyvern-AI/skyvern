@@ -3,7 +3,9 @@ a new one needs no change here."""
 
 from __future__ import annotations
 
+import json
 import re
+from contextlib import suppress
 from typing import Annotated, Any, Literal
 
 import httpx
@@ -17,13 +19,22 @@ from ._session import get_skyvern
 from .response import _response_size_bytes, within_response_limits
 from .workflow import _trim_outputs_to_fit
 
+# The command line loads this module without the MCP library.
+with suppress(ImportError):
+    from fastmcp.server.context import Context
+    from fastmcp.server.dependencies import get_context
+    from mcp.types import ElicitRequest, ElicitRequestFormParams, ElicitResult, InputRequiredResult
+    from mcp_types.version import MODERN_PROTOCOL_VERSIONS
+
 _ACTION = "skyvern_integration"
 _ROUTE = "api/v1/integrations/actions"
 # The API answers within about 45 seconds. Giving up before it does would leave the result of a change unknown.
 _TIMEOUT_SECONDS = 90
 _ID = re.compile(r"[A-Za-z0-9_-]{1,128}")
+_CHOICE = "choice"
 # The API's answer to a key that lacks a permission, as a `skyvern login` key made before this tool does.
 _MISSING_PERMISSION_DETAIL = "The API key does not have the required scope."
+_DO_WHAT_IT_SAYS = "Do what the message says. If it names a problem with the inputs, fix that before you run it again."
 _CHECK_THE_APP = "Check the app to see whether the change was made. Do not run this again before you know."
 _TOO_LARGE = (
     "The action finished, but its output is too large to return whole. If it was a read, ask for less through its "
@@ -103,6 +114,54 @@ async def _request(
     return payload
 
 
+def _context() -> Context | None:
+    try:
+        return get_context()
+    except RuntimeError:
+        return None
+
+
+def _answer() -> dict[str, Any] | None:
+    """What the user chose, when this call is the repeat that brings the answer to `_question`."""
+    context = _context()
+    if context is None or context.request_state is None:
+        return None
+    answer = (context.input_responses or {}).get(_CHOICE)
+    if not isinstance(answer, ElicitResult):
+        return None
+    choice = (answer.content or {}).get(_CHOICE) if answer.action == "accept" else None
+    if answer.action == "accept" and not isinstance(choice, str):
+        # An empty form is no answer, so the question comes again.
+        return None
+    return {"state": json.loads(context.request_state), "choice": choice}
+
+
+def _question(payload: dict[str, Any]) -> InputRequiredResult | None:
+    """What the app asks the user before it goes on, when it asks something and this client can show it."""
+    asked, context = payload.get("question"), _context()
+    if asked is None or context is None or context.request_context is None:
+        return None
+    capabilities = context.session.client_capabilities
+    forms = capabilities.elicitation if capabilities is not None else None
+    # An empty capability means forms.
+    if forms is None or (forms.form is None and forms.url is not None):
+        return None
+    if context.request_context.protocol_version not in MODERN_PROTOCOL_VERSIONS:
+        return None
+    choices = [{"const": choice["value"], "title": choice["label"]} for choice in asked["choices"]]
+    form = ElicitRequestFormParams(
+        message=asked["message"],
+        requested_schema={
+            "type": "object",
+            "properties": {_CHOICE: {"type": "string", "title": asked["title"], "oneOf": choices}},
+            "required": [_CHOICE],
+        },
+    )
+    return InputRequiredResult(
+        input_requests={_CHOICE: ElicitRequest(params=form)}, request_state=json.dumps(asked["state"])
+    )
+
+
 def _run_result(payload: dict[str, Any], timer: Timer) -> dict[str, Any]:
     run_id = payload.get("workflow_run_id")
     if payload.get("status") == "failed":
@@ -114,7 +173,7 @@ def _run_result(payload: dict[str, Any], timer: Timer) -> dict[str, Any]:
             error=make_error(
                 ErrorCode.ACTION_FAILED,
                 payload.get("reason") or "The action failed.",
-                _CHECK_THE_APP if unclear else "Fix what the message names before you run it again.",
+                _CHECK_THE_APP if unclear else _DO_WHAT_IT_SAYS,
                 {"change_may_have_been_made": unclear, "run_id": run_id},
             ),
         )
@@ -176,7 +235,7 @@ async def skyvern_integration(
             )
         ),
     ] = None,
-) -> dict[str, Any]:
+) -> dict[str, Any] | InputRequiredResult:
     """Use an app that the user connected to Skyvern, such as their files, calendar, messages or tasks, without a
     browser or a workflow. Start with operation=list, and describe an action before you run it. A write changes the
     user's data in that app: run one only when the user asked for it, and never repeat one whose answer says that the
@@ -201,7 +260,10 @@ async def skyvern_integration(
     with Timer() as timer:
         try:
             if operation == "run":
-                payload = await _request("POST", f"{_ROUTE}/run", body={**needed, "inputs": inputs or {}})
+                body = {**needed, "inputs": inputs or {}}
+                if (answer := _answer()) is not None:
+                    body["approval"] = answer
+                payload = await _request("POST", f"{_ROUTE}/run", body=body)
             elif operation == "describe":
                 # Only ids travel in the address, which servers may log; any other input stays here.
                 chosen = [
@@ -218,5 +280,5 @@ async def skyvern_integration(
                 _ACTION, ok=False, timing_ms=timer.timing_ms, error=make_error(exc.code, exc.message, exc.hint)
             )
     if operation == "run":
-        return _run_result(payload, timer)
+        return _question(payload) or _run_result(payload, timer)
     return make_result(_ACTION, data=payload, timing_ms=timer.timing_ms)

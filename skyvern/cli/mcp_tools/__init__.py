@@ -8,6 +8,8 @@ AI assistants like Claude.
 from __future__ import annotations
 
 import functools
+import hmac
+import os
 from typing import Any
 
 try:
@@ -51,7 +53,10 @@ else:
     if _fastmcp_settings.http_host_origin_protection is None:
         _fastmcp_settings.http_host_origin_protection = False
 
+from skyvern.cli.core.client import get_active_api_key
 from skyvern.cli.mcp_tools.browser import EITHER_STATE_OUTPUT_SCHEMA
+from skyvern.config import settings
+from skyvern.forge.sdk.core.security import secret_key_is_public
 
 from .agent_skill import (
     skyvern_agent_skill_delete,
@@ -296,9 +301,24 @@ def _web_dest(title: str) -> ToolAnnotations:
     return ToolAnnotations(title=title, readOnlyHint=False, openWorldHint=True, destructiveHint=True)
 
 
+def _request_state_security() -> Any:
+    """Seals what a tool gives a client to hold while its user answers a question. Any API process can get the repeated
+    call, so all of them need the same key."""
+    if _FASTMCP_IMPORT_ERROR is not None:
+        return None
+    from mcp.server.request_state import RequestStateSecurity  # noqa: PLC0415
+
+    secret = settings.SECRET_KEY
+    key = os.urandom(32)
+    if not secret_key_is_public(secret):
+        key = hmac.digest(secret.encode(), b"skyvern-mcp-request-state", "sha256")
+    return RequestStateSecurity(keys=[key], bind_principal=lambda _: get_active_api_key())
+
+
 mcp = _FastMCP(
     "Skyvern",
     instructions=DEFAULT_INSTRUCTIONS,
+    request_state_security=_request_state_security(),
 )
 _add_telemetry_middleware()
 _add_argument_validation_middleware()
