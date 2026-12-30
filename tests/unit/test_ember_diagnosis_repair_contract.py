@@ -5829,6 +5829,7 @@ def test_a_shared_solver_receipt_reads_back_whole_when_the_writer_adds_a_key(sta
         unread=("presence_probe",),
         landed_on=LandedPage("https://app.example/denied", 403, after_click=True),
         turnstiles=(TurnstileState("cf-chl-widget-0", refusal=ChallengeRefusal(400, "110200")),),
+        other_captchas=("a reCAPTCHA",),
     ).receipt()
 
     receipt = solver_receipt({**written, "added_by_a_later_writer": "x"})

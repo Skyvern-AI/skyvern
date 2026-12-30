@@ -87,40 +87,55 @@ async def test_solve_captcha_page_unavailable_is_error(monkeypatch: pytest.Monke
 
 
 @pytest.mark.parametrize(
-    ("outcome", "claims_solved"),
+    ("outcome", "told"),
     [
-        pytest.param(_SOLVED, True, id="checkbox-click"),
-        pytest.param(ChallengeOutcome(ChallengeStatus.SOLVED, arm="token"), False, id="token-written-not-rechecked"),
+        pytest.param(_SOLVED, ["captcha solved", "retry"], id="checkbox-click"),
+        pytest.param(
+            ChallengeOutcome(ChallengeStatus.SOLVED, arm="token"), ["unconfirmed"], id="token-written-not-rechecked"
+        ),
+        pytest.param(
+            ChallengeOutcome(
+                ChallengeStatus.SOLVED, arm="extension", turnstiles=(TurnstileState("cf-chl-widget-0", passed=True),)
+            ),
+            ["captcha solved", "retry"],
+            id="the-only-widget-has-passed",
+        ),
         pytest.param(
             ChallengeOutcome(
                 ChallengeStatus.SOLVED,
                 arm="extension",
+                extension_label="Cloudflare",
                 turnstiles=(
                     TurnstileState("cf-chl-widget-0", passed=True),
                     TurnstileState("cf-chl-widget-1", hidden=True),
                 ),
             ),
-            True,
+            ["Cloudflare widget has passed"],
             id="another-widget-still-pending",
         ),
         pytest.param(
-            ChallengeOutcome(ChallengeStatus.SOLVED, arm="extension", other_captchas=("a reCAPTCHA",)),
-            True,
+            ChallengeOutcome(
+                ChallengeStatus.SOLVED,
+                arm="extension",
+                extension_label="Cloudflare",
+                other_captchas=("a reCAPTCHA",),
+            ),
+            ["Cloudflare widget has passed"],
             id="another-captcha-named",
         ),
     ],
 )
 @pytest.mark.asyncio
 async def test_solve_captcha_solved_returns_ok(
-    monkeypatch: pytest.MonkeyPatch, outcome: ChallengeOutcome, claims_solved: bool
+    monkeypatch: pytest.MonkeyPatch, outcome: ChallengeOutcome, told: list[str]
 ) -> None:
-    """Catches a token write the page was not rechecked for being told to the agent as "captcha solved"."""
+    """Catches "captcha solved" for a token that was not rechecked, and "retry submit" beside an open captcha."""
     monkeypatch.setattr(captcha_tools, "solve_challenge", AsyncMock(return_value=outcome))
     tools, _ = captcha_tools.build_captcha_tools(_task(), _provider(object()), organization_id="o_1")
     result = await tools[0].handler({})
     assert (result.status, result.ok_class) == ("ok", "solved")
-    assert ("captcha solved" in result.content) is claims_solved
-    assert ("unconfirmed" in result.content) is not claims_solved
+    claims = ("captcha solved", "retry", "unconfirmed", "Cloudflare widget has passed")
+    assert [claim for claim in claims if claim in result.content] == told
     assert turnstiles_sentence(outcome.turnstiles) in result.content
     assert outcome.other_captchas_sentence() in result.content
     assert captcha_tools._RECAPTCHA_RESPONSE_LIFETIME not in result.content
@@ -667,7 +682,9 @@ async def test_capped_solve_never_enters_lifecycle_scope(
         assert ("often passes on its own" in result.content) is not marker_leaves
         assert "found none" not in result.content
     # A Turnstile that passed without a click does not speak for a captcha frame that could not be measured.
-    unmeasured = SimpleNamespace(url="https://client-api.arkoselabs.com/fc/gc/", parent_frame=page.main_frame)
+    unmeasured = SimpleNamespace(
+        url="https://client-api.arkoselabs.com/fc/gc/", parent_frame=page.main_frame, is_detached=lambda: False
+    )
     page.markers, page.frames = 1, [unmeasured]
     agent_function.check = SolverExtensionCheck(
         found=True,
