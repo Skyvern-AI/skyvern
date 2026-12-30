@@ -2699,6 +2699,8 @@ _TOOL_CALL_RECORD_FIELDS = frozenset(
 OBSERVE_SUMMARY_FIELDS = frozenset(
     {
         "text_dropped",
+        "short_texts_listed",
+        "short_text_chars",
         "hidden_listed",
         "hidden_dropped",
         "hidden_dropped_off_canvas",
@@ -4277,6 +4279,10 @@ def _read_label(tool_name: str, args_key: str) -> str:
 
 
 _COMPACTED_PREFIX = "[superseded "
+# How `observe` starts a line that quotes a text of the page, and the line that says it left some out.
+PAGE_TEXT_LINE = "text: "
+MORE_PAGE_TEXTS_LINE = "note: the page shows more short texts than are listed here"
+EARLIER_PAGE_TEXTS_LINE = "note: the page also showed texts that an earlier observe listed"
 
 
 @dataclass(slots=True)
@@ -4305,7 +4311,9 @@ class _PerceptionStore:
     Read bodies are budgeted by size (`PERCEPTION_RETAIN_CHARS_HIGH`/`_LOW`) and rewritten only in
     epochs, so between epochs each request is a byte prefix of the next. Tools that issue handles
     (`observe`, `look`) keep exactly one body and elide the older one at once: the next call renumbers
-    refs/marks, so a stale legend addresses the wrong control and fails open.
+    refs/marks, so a stale legend addresses the wrong control and fails open. An elided `observe` keeps the page's
+    texts: without them, a hint that always stood on the page reads as its answer to the last action. Each stays once,
+    where the agent first read it.
 
     A re-read whose bytes equal a body still shown becomes a marker citing it. Nothing is predicted: the
     read ran, and this compares what it returned. A marker is not an entry, and an epoch moves a cited
@@ -4315,6 +4323,7 @@ class _PerceptionStore:
     entries: dict[int, _PerceptionEntry] = field(default_factory=dict)
     # marker message index -> (cited body index, turn the marker's read was taken, the marker's own delta)
     markers: dict[int, tuple[int, int, str]] = field(default_factory=dict)
+    kept_texts: set[str] = field(default_factory=set)
     unchanged_marks: int = 0
     epoch_rewrites: int = 0
     retained_chars_peak: int = 0
@@ -4427,8 +4436,21 @@ class _PerceptionStore:
 
     def _elide(self, messages: list[dict[str, Any]], index: int) -> None:
         entry = self.entries[index]
-        messages[index]["content"] = self._placeholder(entry) + entry.delta
+        body = messages[index]["content"].removesuffix(entry.delta)
+        texts = self._page_texts(body) if entry.tool == "observe" else ""
+        messages[index]["content"] = self._placeholder(entry) + texts + entry.delta
         entry.shown = False
+
+    def _page_texts(self, body: str) -> str:
+        lines = body.split("\n")
+        texts = [line for line in lines if line.startswith(PAGE_TEXT_LINE)]
+        kept = [line for line in texts if line not in self.kept_texts]
+        self.kept_texts.update(kept)
+        if len(kept) < len(texts):
+            kept.append(EARLIER_PAGE_TEXTS_LINE)
+        if MORE_PAGE_TEXTS_LINE in lines:
+            kept.append(MORE_PAGE_TEXTS_LINE)
+        return "".join(f"\n{line}" for line in kept)
 
     def _move_cited_bodies(self, messages: list[dict[str, Any]]) -> None:
         citing: dict[int, list[int]] = {}
