@@ -30,9 +30,10 @@ from structlog.testing import capture_logs
 
 from skyvern.cli.core import client as client_module
 from skyvern.cli.core.client import get_active_api_key
+from skyvern.cli.core.ember_sessions import registered_ember_session
 from skyvern.cli.core.guards import VALID_WAIT_UNTIL
 from skyvern.cli.core.result import ErrorCode, make_error
-from skyvern.cli.core.session_manager import RequestFailureLog, get_current_session
+from skyvern.cli.core.session_manager import RequestFailureLog
 from skyvern.cli.mcp_tools import mcp
 from skyvern.cli.mcp_tools._element_state import action_deadline_error, element_state_error
 from skyvern.cli.mcp_tools.blocks import (
@@ -4421,7 +4422,8 @@ class TestPageRequestFailures:
             _attach_mocked_browser_session(monkeypatch, page)
 
             def _tool_body() -> None:
-                ensure_hooks_on_all_pages(get_current_session(), [page])
+                state = registered_ember_session("pbs_failures", organization_id=ctx.organization_id)
+                ensure_hooks_on_all_pages(state, [page])
 
             server = _make_server(
                 ctx,

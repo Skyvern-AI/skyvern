@@ -150,7 +150,7 @@ class EmberToolSurface:
                     "transport_name": self.alias_map.get(name),
                     "overlay": _overlay_fingerprint(self.overlays.get(name)),
                     "description": getattr(advertised_by_name.get(name), "description", None),
-                    "input_schema": getattr(advertised_by_name.get(name), "inputSchema", None),
+                    "input_schema": getattr(advertised_by_name.get(name), "input_schema", None),
                 }
                 for name in self.ordered_mcp_names
             ],

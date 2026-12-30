@@ -132,6 +132,7 @@ def _install_codeblock_fastmcp_trace_guard() -> None:
     from fastmcp import telemetry as base_telemetry
     from fastmcp.client import telemetry as client_telemetry
     from fastmcp.server import telemetry as server_telemetry
+    from mcp.shared import _otel as sdk_telemetry
     from opentelemetry.trace import NoOpTracer
 
     noop_tracer = NoOpTracer()
@@ -147,6 +148,18 @@ def _install_codeblock_fastmcp_trace_guard() -> None:
 
         guarded_get_tracer._skyvern_codeblock_guard = True  # type: ignore[attr-defined]
         telemetry.get_tracer = guarded_get_tracer
+
+    sdk_tracer = sdk_telemetry._tracer
+    if getattr(sdk_tracer, "_skyvern_codeblock_guard", False) is True:
+        return
+
+    class GuardedTracer:
+        _skyvern_codeblock_guard = True
+
+        def __getattr__(self, name: str) -> Any:
+            return getattr(sdk_tracer if current_codeblock_log_redactor() is None else noop_tracer, name)
+
+    sdk_telemetry._tracer = GuardedTracer()  # type: ignore[assignment]
 
 
 def _render_opaque_log_values(value: Any, redactor: Callable[[Any], Any]) -> Any:

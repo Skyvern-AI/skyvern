@@ -35,7 +35,7 @@ from typing import Any
 import structlog
 from fastmcp.exceptions import ValidationError as FastMCPValidationError
 from fastmcp.server.middleware import CallNext, Middleware, MiddlewareContext
-from fastmcp.tools.tool import ToolResult
+from fastmcp.tools import ToolResult
 from mcp.types import TextContent
 
 from skyvern.cli.core.result import ErrorCode, make_error, make_result

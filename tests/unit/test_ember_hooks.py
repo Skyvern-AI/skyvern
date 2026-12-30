@@ -672,6 +672,7 @@ class TestMCPFailedStepLoopDetection:
         initial_flow_evidence = [{"step": 1, "evidence": {"source_tool": "existing"}}]
         initial_pending_observation = SimpleNamespace(tool_name="click", url="https://existing")
         ctx = SimpleNamespace(
+            api_key="sk-test",
             organization_id="o_test",
             workflow_permanent_id="wpid_test",
             browser_session_continuity_generation=0,

@@ -12,6 +12,7 @@ from typing import Any
 
 try:
     from fastmcp import FastMCP as _FastMCP
+    from fastmcp import settings as _fastmcp_settings
     from mcp.types import ToolAnnotations
 except ImportError as fastmcp_import_error:
     _FASTMCP_IMPORT_ERROR: ImportError | None = fastmcp_import_error
@@ -44,6 +45,11 @@ except ImportError as fastmcp_import_error:
 
 else:
     _FASTMCP_IMPORT_ERROR = None
+    # Each subscription holds a request open on the hosted server, and the tool list never changes while it runs.
+    _fastmcp_settings.enable_subscriptions_listen = False
+    # A tunnel or reverse proxy in front of a loopback server forwards its public Host header.
+    if _fastmcp_settings.http_host_origin_protection is None:
+        _fastmcp_settings.http_host_origin_protection = False
 
 from skyvern.cli.mcp_tools.browser import EITHER_STATE_OUTPUT_SCHEMA
 

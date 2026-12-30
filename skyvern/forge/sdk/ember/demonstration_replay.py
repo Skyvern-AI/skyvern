@@ -146,7 +146,7 @@ async def _replay_events(
         nonlocal failed_call_count
         call_id = next_call_id()
         parsed = parse_tool_output(output.content if isinstance(output, CallToolResult) else output)
-        if isinstance(output, CallToolResult) and output.isError and parsed.get("ok") is not False:
+        if isinstance(output, CallToolResult) and output.is_error and parsed.get("ok") is not False:
             parsed = {**parsed, "ok": False}
         if parsed.get("ok") is False:
             failed_call_count += 1

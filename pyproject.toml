@@ -98,7 +98,7 @@ server = [
     "google-cloud-storage>=3.13.1,<4",
     "openai>=1.68.2",
     # The server imports Copilot at startup, and Copilot uses names added after 0.14 (run error handlers).
-    "openai-agents>=0.19.4,<0.20",
+    "openai-agents>=0.20.0,<0.21",
     "python-dotenv==1.2.2",
     "sqlalchemy[mypy]>=2.0.29,<3",
     "aiohttp>=3.14.3,<4",
@@ -135,9 +135,9 @@ server = [
     "pypdf>=7.4.0,<8",
     "pdfplumber>=0.11.10,<0.12",
     "beautifulsoup4>=4.14.3,<5",
-    # <3.4: 3.4.3 enables HostOriginGuardMiddleware by default (421 on public hosts, SKY-12003).
-    # cloud_app passes allowed_hosts/allowed_origins when supported; validate against 3.4.x before raising.
-    "fastmcp>=3.4.7,<3.5",
+    # Capped to a minor version because these change HTTP defaults: 3.4.3 answered 421 on public hosts.
+    # Run the hosted MCP tests against a new one before raising the cap.
+    "fastmcp>=4.2.11,<4.3",
     "psutil>=7.0.0",
     "tiktoken>=0.13.0",
     "anthropic>=1.17.0,<1.18",
@@ -177,7 +177,7 @@ cloud = [
     # Remote-browser vendor SDKs used only by cloud-side factories.
     "browser-use-sdk>=3.11.0,<4",
     "anchorbrowser>=0.11,<0.12",
-    "openai-agents>=0.19.4,<0.20",
+    "openai-agents>=0.20.0,<0.21",
     "stripe>=15.5.0,<16",
     "temporalio[opentelemetry]>=1.6.0,<2",
     "temporalio>=1.6.0,<2",
@@ -285,7 +285,7 @@ override-dependencies = [
     "jsonschema>=4.23.0",
     "python-dotenv>=1.0.0",
     # An override replaces every package's openai requirement, the SDK's and LiteLLM's
-    # included, so it carries openai-agents 0.19's floor and LiteLLM's <3 cap itself.
+    # included, so it carries openai-agents 0.20's floor and LiteLLM's <3 cap itself.
     "openai>=2.45.0,<3",
     # litellm exact-pins aiohttp; relax so the security-patched
     # 3.14.x resolves for cloud/source installs (plain pip keeps litellm's pin).

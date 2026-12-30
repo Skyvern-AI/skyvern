@@ -13,6 +13,7 @@ import subprocess
 import sys
 import threading
 import time
+from contextlib import suppress
 from typing import TYPE_CHECKING, Annotated, Any, Literal, cast
 
 if TYPE_CHECKING:
@@ -210,6 +211,10 @@ def _watch_stdin_eof(
 
 def _start_stdin_eof_watcher() -> tuple[threading.Event, threading.Event]:
     stop, shutdown_complete = threading.Event(), threading.Event()
+    # The MCP SDK points fd 0 at the null device while it serves, which looks like a closed client to the watcher.
+    # It serves a stdin on any other descriptor in place, so both keep reading the client's pipe.
+    with suppress(AttributeError, OSError, ValueError):
+        sys.stdin = os.fdopen(os.dup(sys.stdin.fileno()))
     threading.Thread(
         target=_watch_stdin_eof,
         args=(stop, shutdown_complete),

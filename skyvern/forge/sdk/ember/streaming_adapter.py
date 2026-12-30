@@ -17,8 +17,9 @@ from typing import TYPE_CHECKING, Any
 
 import structlog
 from agents import Agent, FunctionTool
-from agents.items import RunItem
+from agents.items import RunItem, ToolCallItem
 from agents.stream_events import RawResponsesStreamEvent, RunItemStreamEvent
+from openai.types.responses import ResponseFunctionToolCall, ResponseOutputItemDoneEvent
 
 from skyvern.config import settings
 from skyvern.forge import app
@@ -407,6 +408,8 @@ async def stream_to_sse(
     # carry the same iteration value; it advances after the matching result.
     iteration = 0
 
+    shown_call_ids: set[str] = set()
+
     codegen_tracker = _CodegenProgressTracker() if settings.EMBER_CODEGEN_PROGRESS_ENABLED else None
 
     narrator_state = ctx.narrator_state or NarratorState()
@@ -414,10 +417,21 @@ async def stream_to_sse(
 
     try:
         async for event in result.stream_events():
-            if codegen_tracker is not None and isinstance(event, RawResponsesStreamEvent):
-                await codegen_tracker.on_raw_event(event.data, stream, ctx, iteration)
-                continue
-            if not isinstance(event, RunItemStreamEvent):
+            if isinstance(event, RawResponsesStreamEvent):
+                if codegen_tracker is not None:
+                    await codegen_tracker.on_raw_event(event.data, stream, ctx, iteration)
+                # The SDK's own tool_called comes only once the whole response has arrived and is valid. The chat
+                # shows each call as soon as the model has written it.
+                written = event.data.item if isinstance(event.data, ResponseOutputItemDoneEvent) else None
+                if not isinstance(written, ResponseFunctionToolCall):
+                    continue
+                shown_call_ids.add(written.call_id)
+                event = RunItemStreamEvent(
+                    name="tool_called", item=ToolCallItem(agent=result.current_agent, raw_item=written)
+                )
+            elif not isinstance(event, RunItemStreamEvent) or (
+                event.name == "tool_called" and _get_raw_field(event.item.raw_item, "call_id") in shown_call_ids
+            ):
                 continue
 
             # Skip emission work (serialization, redaction) once the client
@@ -1011,7 +1025,7 @@ async def _declared_parameter_names(agent: Agent[Any], tool_name: str) -> tuple[
     for server in agent.mcp_servers:
         for mcp_tool in await server.list_tools():
             if mcp_tool.name == tool_name:
-                return tuple(mcp_tool.inputSchema.get("properties", {}))
+                return tuple(mcp_tool.input_schema.get("properties", {}))
     return ()
 
 

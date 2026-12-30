@@ -20,6 +20,7 @@ import structlog
 from playwright.async_api import FilePayload
 from playwright.async_api import TimeoutError as PlaywrightTimeoutError
 from pydantic import Field
+from pydantic_core import to_jsonable_python
 
 from skyvern.cli.core.action_log import enqueue_action_event
 from skyvern.cli.core.browser_ops import (
@@ -2800,6 +2801,8 @@ async def skyvern_evaluate(
                 timeout_ms=DEFAULT_ACTION_TIMEOUT_MS,
                 deadline=deadline,
             )
+            # FastMCP refuses a whole result that holds NaN or Infinity, so they become null, as in JSON.stringify.
+            result = to_jsonable_python(result, inf_nan_mode="null")
             timer.mark("sdk")
         except Exception as e:
             if cancellation_pending():

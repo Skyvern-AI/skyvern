@@ -5,7 +5,7 @@ from typing import Any
 from unittest.mock import AsyncMock, MagicMock
 
 import pytest
-from fastmcp.tools.tool import Tool as RegisteredTool
+from fastmcp.tools import Tool as RegisteredTool
 from jsonschema import Draft202012Validator
 from mcp.types import Tool as MCPTool
 
