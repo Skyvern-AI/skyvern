@@ -1741,7 +1741,7 @@ class S3Storage(BaseStorage, StreamingArtifactStorage):
         date: str | None = None,
         recording_finalized_at: datetime | None = None,
         producer_run_id: str | None = None,
-    ) -> str:
+    ) -> str | None:
         """Sync a file from local browser session to S3."""
         uri = self._build_browser_session_uri(organization_id, browser_session_id, artifact_type, remote_path, date)
         sc = await self._get_storage_class_for_org(organization_id, self.bucket)

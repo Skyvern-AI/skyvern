@@ -87,6 +87,8 @@ from skyvern.forge.sdk.ember.build_test_outcome import (
     MISSED_FIXED_IP,
     OBSERVED_BLOCK_END_URLS_UNREPORTABLE,
     OBSERVED_BLOCK_END_URLS_WITHHELD,
+    SCREENSHOT_OMITTED_NOT_KEPT,
+    SCREENSHOTS_NOT_KEPT,
     SOLVER_ATTEMPT_KEY,
     UPSTREAM_OUTPUTS_NOT_SUPPLIED_KEY,
     BuildTestEvidencePacket,
@@ -1203,12 +1205,15 @@ async def _attach_failed_block_screenshots(
     screenshots = await asyncio.gather(
         *(_fetch_failed_block_screenshot_b64(block, organization_id) for block, _ in failed),
     )
+    keeps_screenshots = app.AGENT_FUNCTION.may_record_runs(organization_id)
     for (block, block_result), b64 in zip(failed, screenshots):
         if b64 is not None:
             block_result["screenshot_b64"] = b64
         if block.final_url:
             block_result["final_url"] = block.final_url
-        if b64 is None and not block.final_url:
+        if b64 is None and not keeps_screenshots:
+            block_result["at_failure_evidence"] = SCREENSHOTS_NOT_KEPT
+        elif b64 is None and not block.final_url:
             # "not available" rather than "not persisted": a retrieval failure leaves the same empty
             # hand as a block that never captured anything, and asserting the stronger claim told the
             # model the page was unobservable when its frame was sitting in the artifact store.
@@ -9957,7 +9962,11 @@ def build_test_evidence_packet(
             screenshot_present = True
             screenshot_provenance = "data.blocks[].screenshot_b64"
     if not screenshot_present:
-        omission_notices.append("screenshot omitted: no final or failed-block screenshot was recorded.")
+        omission_notices.append(
+            SCREENSHOT_OMITTED_NOT_KEPT
+            if any(row.get("at_failure_evidence") == SCREENSHOTS_NOT_KEPT for row in block_rows)
+            else "screenshot omitted: no final or failed-block screenshot was recorded."
+        )
 
     unfinished_items = _packet_unfinished_items(
         ember_ctx,

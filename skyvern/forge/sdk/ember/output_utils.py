@@ -41,6 +41,7 @@ from skyvern.forge.sdk.ember.build_test_outcome import (
     OBSERVED_BLOCK_END_URLS_EMPTY,
     OBSERVED_BLOCK_END_URLS_UNREPORTABLE,
     OBSERVED_BLOCK_END_URLS_WITHHELD,
+    SCREENSHOT_OMITTED_NOT_KEPT,
     SOLVER_ATTEMPT_KEY,
     UPSTREAM_OUTPUTS_NOT_SUPPLIED_KEY,
     URL_SECRET_MASK,
@@ -1642,7 +1643,11 @@ def project_direct_test_handoff_packet_for_llm(packet: BuildTestEvidencePacket) 
     if not packet.downloads:
         notices.append(f"{DOWNLOADS_NOTICE_PREFIX}empty: no registered download artifact was recorded.")
     if not packet.screenshot.present:
-        notices.append("screenshot omitted: no final or failed-block screenshot was recorded.")
+        notices.append(
+            SCREENSHOT_OMITTED_NOT_KEPT
+            if SCREENSHOT_OMITTED_NOT_KEPT in packet.omission_notices
+            else "screenshot omitted: no final or failed-block screenshot was recorded."
+        )
     if not packet.unfinished_items:
         notices.append("unfinished_items empty: recorded outcome and workflow evidence identify none.")
 
