@@ -219,6 +219,7 @@ ToolErrorClass = Literal[
     "frame_not_saved",
     # `finish`: each refusal or hold its handler returns.
     "invalid_argument",
+    "missing_extracted_output",
     "submission_in_flight_hold",
     "verification_unchecked",
     "verification_hold",
@@ -1405,6 +1406,8 @@ LAYER_HELD_GUARD_TARGET = "fields behind the same covering layer"
 CLICK_DISPATCHED_DATA_KEY = "click_dispatched"
 # Set on a failed call whose effect on the page is unknown and may still be landing: the rest of its batch is skipped.
 EFFECT_UNKNOWN_DATA_KEY = "effect_unknown"
+# Set on a result that hands the model a one-time code's own characters, also when the run already knew the code.
+CODE_DELIVERED_DATA_KEY = "code_delivered"
 TARGET_ACTION_ROUND_EVENT = "taskv3 loop target action round"
 # Facetable event names — both the grant and the refusal are queryable so the gate's decision
 # precision is measurable on the canary; change only with the dashboards that read them.
@@ -2588,8 +2591,10 @@ def _budget_extended_observation(cap: str, recency: ActivityRecency | None) -> s
     )
 
 
-def _budget_exhausted_observation(cap: str, recency: ActivityRecency | None) -> str:
-    """A typed, model-facing fact (not an instruction) that this is the run's last granted turn.
+def _budget_exhausted_observation(
+    cap: str, recency: ActivityRecency | None, *, block_step_limit: int | None = None
+) -> str:
+    """A typed, model-facing fact (not an instruction) that this is the loop's last granted turn.
     Deliberately silent on what to do next -- finishing with a partial result, retrying, or reporting
     failure are all legitimate depending on what the model has."""
     payload = {
@@ -2601,6 +2606,12 @@ def _budget_exhausted_observation(cap: str, recency: ActivityRecency | None) -> 
         },
     }
     json_line = json.dumps(payload, separators=(",", ":"))
+    if block_step_limit is not None:
+        # Only this block is over. Told that the run ends, the model reports a finished step as failed.
+        return (
+            f"{json_line}\nThis block's limit of {block_step_limit} page action{'' if block_step_limit == 1 else 's'} "
+            "is used up, so no further page action can run. This is the block's final turn."
+        )
     return f"{json_line}\nThe run's budget cap has tripped; this is the final turn before the run ends."
 
 
@@ -3126,6 +3137,7 @@ def make_finish_tool(
     hold_completed_on_landed_file: bool = False,
     late_request_lines: Callable[[], RequestAnswers | None] | None = None,
     late_dialogs: Callable[[], str] | None = None,
+    extraction_requested: bool = False,
 ) -> ToolSpec:
     """`page_fingerprint` samples an opaque fingerprint of the page's rendered content (None when no
     page is available). A finish(completed) is deferred (bounded by `max_settle_deferrals`, then
@@ -3545,6 +3557,19 @@ def make_finish_tool(
             return ToolResult.error(
                 f"invalid finish status: {status!r}; call finish again with status=completed|failed|terminated",
                 error_class="invalid_argument",
+            )
+        if (
+            status == "completed"
+            and extraction_requested
+            and args.get("extracted_output") is None
+            # The granted final turn leaves no turn to resend on, and the loop fills in the output of a finish it saw
+            # once a limit had tripped.
+            and not (activity is not None and activity.final_turn_active)
+        ):
+            return ToolResult.error(
+                "finish(status=completed) was not accepted: this task asks for extracted output, and the call carried "
+                f"no value in extracted_output (arguments received: {', '.join(sorted(args)) or 'none'}).",
+                error_class="missing_extracted_output",
             )
         if status != "completed" and unseen_text is not None and unseen_text.held and can_show_unseen_facts():
             return hold_unseen_text(unseen_text, stop_batch=True)
@@ -6253,7 +6278,9 @@ async def run_agent_tool_loop(
                             tool_calls_remaining=None if activity is None else activity.tool_calls_remaining,
                             tokens_remaining=None if activity is None else activity.tokens_remaining,
                         )
-                        observation = _budget_exhausted_observation(cap_text, activity)
+                        observation = _budget_exhausted_observation(
+                            cap_text, activity, block_step_limit=st.max_action_steps if single_action_block else None
+                        )
                         if block_refusal:
                             observation += f"\n\nThe block's completion was not accepted: {block_refusal}"
                         st.messages.append({"role": "user", "content": observation})
@@ -6792,13 +6819,25 @@ async def run_agent_tool_loop(
             st.messages.append(
                 {"role": "tool", "tool_call_id": tool_call_id, "name": tool_name, "content": transcript_content}
             )
-            # The two ways a secret reaches the page: a credential placeholder typed by an entry tool, and a value a
-            # tool registered as secret (a delivered verification code) for the model to type next. `navigate`
-            # resolves placeholders in a URL too.
+            # A delivered code counts before it is typed, since it can go in digit by digit; `navigate` resolves
+            # placeholders too. Growth of the run's set alone misses a value that an earlier block registered.
             call_entered_secret = (
-                (tool_name in CREDENTIAL_ENTRY_TOOLS or tool_name == "navigate")
-                and bool(_credential_placeholders(args) - swapped_literal_tokens)
-            ) or (dispatch_ctx is not None and len(dispatch_ctx.runtime_secret_values) > runtime_secrets_before)
+                (
+                    (tool_name in CREDENTIAL_ENTRY_TOOLS or tool_name == "navigate")
+                    and bool(_credential_placeholders(args) - swapped_literal_tokens)
+                )
+                or (
+                    dispatch_ctx is not None
+                    and (
+                        len(dispatch_ctx.runtime_secret_values) > runtime_secrets_before
+                        or not dispatch_ctx.runtime_secret_values.isdisjoint(
+                            value.strip() for value in entered_values(tool_name, args)
+                        )
+                    )
+                )
+                or bool((result.data or {}).get(CODE_DELIVERED_DATA_KEY))
+                or (tool_name == "open_verification_link" and bool((result.data or {}).get("page_state_changed")))
+            )
             if call_entered_secret and (result.touched_page or not result.refused):
                 # A second round after a secret, ok or failed, could submit it again and spend a lockout attempt.
                 st.block_action_may_have_landed = True

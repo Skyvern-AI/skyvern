@@ -92,6 +92,7 @@ from skyvern.forge.sdk.ember.build_test_outcome import (
     BuildTestEvidencePacket,
     BuildTestFailedOperation,
     RecordedBuildTestOutcome,
+    SavedProfileNotLoaded,
     TerminalCause,
     observed_value_extraction_scaffold_lines,
     redacted_terminal_text,
@@ -1558,6 +1559,11 @@ def _recorded_build_test_outcome_prompt(ctx: EmberContext | None) -> str:
             else [
                 f"verdict: {_clean_authoring_repair_prompt_atom(outcome.verdict)}",
                 f"reason_code: {_clean_authoring_repair_prompt_atom(outcome.reason_code)}",
+                *(
+                    [f"saved_profile_not_loaded: {outcome.saved_profile_not_loaded.value}"]
+                    if outcome.saved_profile_not_loaded == SavedProfileNotLoaded.BLANK_BROWSER_REQUESTED
+                    else []
+                ),
             ]
         ),
         f"structural_key: {_clean_authoring_repair_prompt_atom(outcome.structural_key or '')}",

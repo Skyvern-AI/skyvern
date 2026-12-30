@@ -41,6 +41,7 @@ from skyvern.forge.sdk.schemas.tasks import Task
 from skyvern.forge.sdk.schemas.totp_codes import OTPType, RawTOTPCode, TOTPCode
 from skyvern.forge.sdk.services.credentials import wait_for_fresh_totp_window
 from skyvern.forge.taskv3.loop import (
+    CODE_DELIVERED_DATA_KEY,
     CONVERSION_VERIFICATION_STATUS,
     REQUEST_RECORD_PAGE_TEXT_HEADER,
     ToolRefusal,
@@ -1173,7 +1174,7 @@ def build_auth_tools(
             )
         placeholder = app.WORKFLOW_CONTEXT_MANAGER.code_for_model(task.workflow_run_id, code)
         if placeholder == code:
-            return ToolResult.ok(f"verification_code: {code}")
+            return ToolResult.ok(f"verification_code: {code}", data={CODE_DELIVERED_DATA_KEY: True})
         length = len(skyvern_context.strip_multi_field_totp_code_separators(code))
         answer = (
             f"verification_code: {placeholder}\n"

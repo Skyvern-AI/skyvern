@@ -319,15 +319,7 @@ MISSED_FIXED_IP = (
 def lacked_start(data: Mapping[str, Any]) -> bool:
     """Whether the step that failed could have needed something a saved run gives it and this test did not. An output
     or an open page that only a block after the failure needed does not count, unless no row says which block failed."""
-    browser_start = data.get("browser_start")
-    # A profile with nothing stored starts blank in a saved run too.
-    if saved_profile_not_loaded(browser_start) not in (None, SavedProfileNotLoaded.NOTHING_STORED):
-        return True
-    # The test was asked to run these too, and no browser is known to hold what they leave.
-    if (browser_start or {}).get("earlier_steps_not_run"):
-        return True
-    if (browser_start or {}).get("workflow_proxy_not_used") or data.get("fixed_ip") == MISSED_FIXED_IP:
-        return True
+    browser_start = data.get("browser_start") or {}
     rows = _block_dicts(data.get("blocks"))
     failed = newest_failed_block(rows)
     page_url = failed.get("final_url") if failed is not None else None
@@ -337,16 +329,33 @@ def lacked_start(data: Mapping[str, Any]) -> bool:
     if failed is not None:
         rows = rows[: next(index for index, row in enumerate(rows) if row is failed) + 1]
     ran = {row.get("label") for row in rows}
+
+    def needed_by(labels: Iterable[str] | None) -> bool:
+        """None is a result from before the steps were recorded, so any of them can have needed it."""
+        return labels is None or any(failed is None or label in ran for label in labels)
+
+    # A profile with nothing stored starts blank in a saved run too, and a test from a blank browser is asked to pass
+    # without one.
+    lacks_browser_settings = (
+        saved_profile_not_loaded(browser_start)
+        not in (None, SavedProfileNotLoaded.NOTHING_STORED, SavedProfileNotLoaded.BLANK_BROWSER_REQUESTED)
+        or browser_start.get("workflow_proxy_not_used")
+        or data.get("fixed_ip") == MISSED_FIXED_IP
+    )
+    if lacks_browser_settings and needed_by(browser_start.get("browser_used_by")):
+        return True
+    # The requested steps that did not run can leave something in the browser, on the desktop or in the run's files.
+    if browser_start.get("earlier_steps_not_run") and needed_by(browser_start.get("state_used_by")):
+        return True
     # A step that opened a page of its own did not need the one the step before it leaves.
     if (
         started_on_empty_page(browser_start)
         and not str(page_url or "").startswith("http")
-        and (failed is None or not ran.isdisjoint((browser_start or {}).get("page_expected_by") or []))
+        and needed_by(browser_start.get("page_expected_by"))
     ):
         return True
     return any(
-        failed is None or not ran.isdisjoint(item["read_by"])
-        for item in data.get(UPSTREAM_OUTPUTS_NOT_SUPPLIED_KEY) or []
+        failed is None or needed_by(item["read_by"]) for item in data.get(UPSTREAM_OUTPUTS_NOT_SUPPLIED_KEY) or []
     )
 
 

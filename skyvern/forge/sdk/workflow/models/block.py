@@ -9712,8 +9712,11 @@ async def wrapper({default_args}):
             },
         )
 
+    def _mask_secrets_in_goal(self, text: str, workflow_run_context: WorkflowRunContext) -> str:
+        return workflow_run_context.mask_secrets_in_goal(text, [parameter.key for parameter in self.parameters])
+
     def _compose_heal_goal(self, *, workflow_run_context: WorkflowRunContext) -> str:
-        return workflow_run_context.mask_secrets_in_data(self.prompt or "")
+        return self._mask_secrets_in_goal(self.prompt or "", workflow_run_context)
 
     @classmethod
     def _secret_screen_forms(cls, workflow_run_context: WorkflowRunContext) -> set[str]:
@@ -9841,7 +9844,8 @@ async def wrapper({default_args}):
         )
         index = self._matched_step_index_for_failing_line(failing_line)
         steps = self.steps or []
-        if index is None or not steps[index].description:
+        failed_description = steps[index].description if index is not None else None
+        if index is None or not failed_description:
             if not typed_values and not executed_calls:
                 return None
             return CodeProgressRecord(
@@ -9855,12 +9859,12 @@ async def wrapper({default_args}):
 
         def masked(chunk: list[CodeBlockStep]) -> tuple[str, ...]:
             return tuple(
-                workflow_run_context.mask_secrets_in_data(step.description) for step in chunk if step.description
+                self._mask_secrets_in_goal(step.description, workflow_run_context) for step in chunk if step.description
             )
 
         return CodeProgressRecord(
             before=masked(steps[:index]),
-            failed_step=workflow_run_context.mask_secrets_in_data(steps[index].description),
+            failed_step=self._mask_secrets_in_goal(failed_description, workflow_run_context),
             failed_line=failing_line,
             after=masked(steps[index + 1 :]),
             typed_values=typed_values,
@@ -10222,7 +10226,6 @@ async def wrapper({default_args}):
                 and resolve_schema_type(masked_schema.get("type"), "root") == "array"
                 and "items" in masked_schema
             )
-            safe_prompt = workflow_run_context.mask_secrets_in_data(self.prompt or "")
             extracted_information_schema: dict[str, Any] | None = None
             if declares_a_list:
                 # A block whose return is a top-level list has no root properties to name, so the
@@ -10238,7 +10241,7 @@ async def wrapper({default_args}):
                 )
                 data_extraction_goal = (
                     "Once the goal is met, return the list of items this block reads from the page, "
-                    f"using an empty list if the page shows none.{owed} {safe_prompt}"
+                    f"using an empty list if the page shows none.{owed} {navigation_goal}"
                 )
                 extracted_information_schema = _schema_without_required(masked_schema)
             elif isinstance(declared_properties, dict) and declared_properties:
@@ -10249,7 +10252,7 @@ async def wrapper({default_args}):
                 named_keys = ", ".join([*declared_properties, *nested_paths])
                 data_extraction_goal = (
                     f"Once the goal is met, return {named_keys} as shown on the page, "
-                    f"every one of them, using an empty value for any the page does not show: {safe_prompt}"
+                    f"every one of them, using an empty value for any the page does not show: {navigation_goal}"
                 )
                 # Task V3 fills a required property the model omitted with a typed default, which would
                 # reach the recorder as a fabricated value indistinguishable from one read off the page.
@@ -10260,10 +10263,11 @@ async def wrapper({default_args}):
                 # reads nothing still completes instead of being vetoed for extracting nothing.
                 data_extraction_goal = (
                     "Return the values this block's goal names as they appear on the page; "
-                    f"if the goal names nothing to read, return an empty object {{}}: {safe_prompt}"
+                    f"if the goal names nothing to read, return an empty object {{}}: {navigation_goal}"
                 )
             # Kept in sync with the direct navigate above for task-record consistency; empty except
             # on dead-navigation seats (element-rot heals must never navigate — H8 same-session invariant).
+            error_code_mapping = self._effective_error_code_mapping(workflow_run_context) or None
             escalation_task = await app.DATABASE.tasks.create_task(
                 url=escalation_url,
                 title=self.label,
@@ -10272,7 +10276,7 @@ async def wrapper({default_args}):
                 extracted_information_schema=extracted_information_schema,
                 navigation_payload=navigation_payload,
                 organization_id=organization_id,
-                error_code_mapping=self._effective_error_code_mapping(workflow_run_context) or None,
+                error_code_mapping=error_code_mapping,
                 workflow_run_id=workflow_run_id,
                 attempt_number=workflow_run_context.attempt_number,
                 order=task_order,
@@ -10347,6 +10351,23 @@ async def wrapper({default_args}):
                 if trace is not None:
                     executed_calls = code_progress.executed_calls if code_progress is not None else ()
                     trace.code_sent_requests = sum(len(call.sent) for call in executed_calls)
+                # A placeholder the recovery is given can belong to a credential this block does not declare.
+                given = str(
+                    (
+                        escalation_url,
+                        navigation_goal,
+                        data_extraction_goal,
+                        extracted_information_schema,
+                        navigation_payload,
+                        error_code_mapping,
+                        workflow_system_prompt,
+                        code_progress,
+                    )
+                )
+                for token in workflow_run_context.find_embedded_placeholder_tokens(given):
+                    parameter_key = workflow_run_context.find_credential_parameter_key_for_secret(token)
+                    if parameter_key and parameter_key not in recovery_release_parameter_keys:
+                        recovery_release_parameter_keys.append(parameter_key)
                 # On Task V3 this one call runs the whole task to a terminal status, not a single step.
                 await app.agent.execute_step(
                     organization=organization,
@@ -10431,7 +10452,9 @@ async def wrapper({default_args}):
                 # The block's value is what its own return would have been; downloads are bound by
                 # the recorder (_finalize_heal_result), the same as the inline success exit.
                 output_parameter_value = without_generated_file_stamp(
-                    workflow_run_context.mask_secrets_in_data(updated_task.extracted_information)
+                    workflow_run_context.mask_secrets_in_data(
+                        workflow_run_context.mask_placeholders(updated_task.extracted_information)
+                    )
                 )
                 if record_output_parameter:
                     await self.record_output_parameter_value(

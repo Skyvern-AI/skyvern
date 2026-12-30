@@ -966,6 +966,7 @@ async def run_task_v3_agent_loop(
         unsaved_downloads=unsaved_downloads,
         untold_downloads=untold_downloads,
         hold_completed_on_landed_file=hold_completed_on_landed_file,
+        extraction_requested=extraction_requested,
     )
     # An extraction block cannot enter input, so a yes has nothing to act on there and offering the tool cost a turn.
     context_texts = (

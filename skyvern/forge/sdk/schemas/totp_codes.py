@@ -161,3 +161,9 @@ class RawTOTPCodeAccepted(TOTPCode):
             modified_at=raw_row.created_at,
             expired_at=raw_row.expired_at,
         )
+
+
+class ForwardedEmailWithoutCode(RawTOTPCodeAccepted):
+    """An email in a forwarding inbox that no run has read a code from. It never carries the email's text."""
+
+    forwarding_address_id: str

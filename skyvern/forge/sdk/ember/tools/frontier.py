@@ -20,6 +20,8 @@ try:
     from bs4 import BeautifulSoup  # type: ignore[import-not-found]
 except ImportError:  # pragma: no cover — bs4 is a transitive dep but discovery degrades gracefully without it.
     BeautifulSoup = None  # type: ignore[assignment, misc]
+from jinja2 import TemplateError
+from jinja2 import nodes as jinja_nodes
 from jinja2.sandbox import SandboxedEnvironment
 from pydantic import JsonValue
 
@@ -68,11 +70,21 @@ from skyvern.forge.sdk.workflow.block_goal_wrapping import wrap_workflow_block_g
 from skyvern.forge.sdk.workflow.block_notes import definition_step_notes
 from skyvern.forge.sdk.workflow.code_block_steps import bind_referenced_parameters_in_yaml
 from skyvern.forge.sdk.workflow.models.block import (
+    _CODE_BLOCK_BROWSER_GLOBALS,
+    Block,
     BlockTypeVar,
+    CodeBlock,
+    ConditionalBlock,
     ForLoopBlock,
+    HttpRequestBlock,
+    WhileLoopBlock,
+    WorkflowTriggerBlock,
+    _names_a_loop,
     extract_file_url_from_block_output,
     get_all_blocks,
+    jinja_sandbox_env,
 )
+from skyvern.forge.sdk.workflow.models.integration_action_block import runnable_blocks
 from skyvern.forge.sdk.workflow.models.parameter import (
     RESERVED_PARAMETER_KEYS,
     ContextParameter,
@@ -140,6 +152,56 @@ _BLOCK_TYPES_ON_THE_PAGE = frozenset(
         BlockType.PRINT_PAGE,
         BlockType.AGENT_STEP,
     }
+)
+
+# A step of any other type counts as one that uses the browser.
+_BLOCK_TYPES_WITHOUT_BROWSER_OR_FILES = frozenset(
+    {
+        BlockType.TEXT_PROMPT,
+        BlockType.WAIT,
+        BlockType.WEB_SEARCH,
+        BlockType.GOOGLE_SHEETS_READ,
+        BlockType.GOOGLE_SHEETS_WRITE,
+        BlockType.POWERBI_QUERY,
+        BlockType.TERMINATE,
+    }
+)
+_BLOCK_TYPES_ON_FILES_ONLY = frozenset(
+    {
+        BlockType.DOWNLOAD_TO_S3,
+        BlockType.UPLOAD_TO_S3,
+        BlockType.FILE_UPLOAD,
+        BlockType.SEND_EMAIL,
+        BlockType.FILE_URL_PARSER,
+        BlockType.PDF_PARSER,
+        BlockType.PDF_FILL,
+        BlockType.SPLIT_PDF,
+        BlockType.EMAIL_INBOX,
+        BlockType.DATA_EXPORT,
+    }
+)
+# `globals`, `locals` and `vars` can reach the page without naming it.
+_CODE_NAMES_ON_RUN_STATE = _CODE_BLOCK_BROWSER_GLOBALS | {"globals", "locals", "vars"}
+_CODE_NAMES_ON_FILES_ONLY = frozenset({"read_document_text", "read_run_file", "publish_file"})
+
+# A person can open one in a human interaction step. An integration action has this type only when the block it runs
+# as is not known before the run.
+_BLOCK_TYPES_THAT_OPEN_A_PAGE = (
+    BlockType.GOTO_URL,
+    BlockType.TaskV2,
+    BlockType.AGENT_STEP,
+    BlockType.HUMAN_INTERACTION,
+    BlockType.INTEGRATION_ACTION,
+)
+
+# What code does with `page` that leaves an empty browser empty. Any other use of it could open a page.
+_PAGE_USES_THAT_OPEN_NOTHING = (_PAGE_SETUP_BEFORE_OPENING - {"context"}) | frozenset(
+    {"locator", "frame_locator", "get_by_role", "get_by_text", "get_by_label", "get_by_placeholder", "get_by_test_id"}
+    | {"get_by_title", "get_by_alt_text", "query_selector", "query_selector_all", "wait_for_selector"}
+    | {"wait_for_load_state", "click", "dblclick", "fill", "type", "press", "check", "uncheck", "select_option"}
+    | {"set_input_files", "hover", "focus", "tap", "keyboard", "mouse", "title", "url", "content", "inner_text"}
+    | {"inner_html", "text_content", "get_attribute", "input_value", "is_visible", "is_enabled", "is_checked"}
+    | {"screenshot"}
 )
 
 # Bounds the walk into nested blocks; workflows nest a few levels, not hundreds.
@@ -818,7 +880,7 @@ def first_steps_on_the_page(
     by_label = {block.label: block for block in get_all_blocks(definition.blocks)}
     steps: dict[str, bool] = {}
     after_conditional = False
-    for block in get_all_blocks([by_label[label] for label in labels if label in by_label]):
+    for block in runnable_blocks(get_all_blocks([by_label[label] for label in labels if label in by_label])):
         needs_open_page: bool | None = None
         if block.block_type == BlockType.CONDITIONAL:
             after_conditional = True
@@ -833,6 +895,87 @@ def first_steps_on_the_page(
             if not after_conditional and (block.label in labels or not loops_can_be_empty):
                 break
     return steps
+
+
+def _code_nodes(code: str) -> list[ast.AST] | None:
+    try:
+        return list(ast.walk(ast.parse(textwrap.dedent(code))))
+    except (SyntaxError, ValueError, RecursionError, MemoryError):
+        return None
+
+
+def _code_can_open_a_page(code: str) -> bool:
+    nodes = _code_nodes(code)
+    if nodes is None or re.search(r"\b(goto|set_content|evaluate\w*|location|open_page|globals|locals|vars)\b", code):
+        return True
+    harmless = {
+        id(node.value)
+        for node in nodes
+        if isinstance(node, ast.Attribute) and node.attr in _PAGE_USES_THAT_OPEN_NOTHING
+    }
+    return any(isinstance(node, ast.Name) and node.id == "page" and id(node) not in harmless for node in nodes)
+
+
+def _as_it_runs(block: Block) -> Block:
+    return next(iter(runnable_blocks([block])), block)
+
+
+def can_open_a_page(block: Block) -> bool:
+    """Whether the step could open a page in an empty browser. Unlike ``first_steps_on_the_page`` it says yes in doubt."""
+    block = _as_it_runs(block)
+    if isinstance(block, CodeBlock):
+        return _code_can_open_a_page(block.code)
+    if isinstance(block, WorkflowTriggerBlock):
+        return block.use_parent_browser_session
+    return block.block_type in _BLOCK_TYPES_THAT_OPEN_A_PAGE or (
+        block.block_type in _BLOCK_TYPES_ON_THE_PAGE and bool(getattr(block, "url", None))
+    )
+
+
+def _loop_list_is_data(listed: str, workflow: Workflow) -> bool:
+    """Whether the run reads the list as one template expression. Any other text, and another loop's output, it takes to
+    the page."""
+    expression = f"{listed.strip(' {}')} | tojson"
+    template = f"{{{{ {expression} }}}}"
+    try:
+        # Unoptimized, so that this check for unknown filters folds no constants.
+        jinja_sandbox_env.overlay(optimized=False).compile_expression(expression)
+        # The filter binds tighter than an operator, so `a or b` comes out as Python text that the run can't read.
+        match jinja_sandbox_env.parse(template).body:
+            case [jinja_nodes.Output(nodes=[jinja_nodes.Filter(name="tojson")])]:
+                return "{{" in listed and not _names_a_loop(template, workflow)
+        return False
+    except (TemplateError, SyntaxError, ValueError, RecursionError, MemoryError):
+        return False
+
+
+def run_state_used(block: Block, workflow: Workflow) -> Literal["browser", "files"] | None:
+    """What the step uses of what earlier steps leave behind. In doubt that is the browser, a desktop's included."""
+    block = _as_it_runs(block)
+    if isinstance(block, CodeBlock):
+        nodes = _code_nodes(block.code)
+        if nodes is None:
+            return "browser"
+        names = {node.id for node in nodes if isinstance(node, ast.Name)} & _CODE_NAMES_ON_RUN_STATE
+        if names - _CODE_NAMES_ON_FILES_ONLY:
+            return "browser"
+        return "files" if names else None
+    if isinstance(block, ForLoopBlock):
+        listed = block.loop_variable_reference
+        return "browser" if listed and not _loop_list_is_data(listed, workflow) else None
+    if isinstance(block, WhileLoopBlock | ConditionalBlock):
+        criteria = (
+            [block.condition]
+            if isinstance(block, WhileLoopBlock)
+            else [branch.criteria for branch in block.branch_conditions if branch.criteria is not None]
+        )
+        # A condition in plain words is read from the page.
+        return "browser" if any(item.criteria_type == "prompt" for item in criteria) else None
+    if isinstance(block, HttpRequestBlock):
+        return "files" if block.files or block.save_response_as_file else None
+    if block.block_type in _BLOCK_TYPES_ON_FILES_ONLY:
+        return "files"
+    return None if block.block_type in _BLOCK_TYPES_WITHOUT_BROWSER_OR_FILES else "browser"
 
 
 def _serialized_frontier_block_configs(frontier_labels: list[str], new_definition: object | None) -> list[str]:

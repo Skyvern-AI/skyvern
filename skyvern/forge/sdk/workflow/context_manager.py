@@ -71,6 +71,8 @@ from skyvern.forge.sdk.services.credentials import (
     OnePasswordConstants,
     fetch_onepassword_item,
     format_resolved_lookup_context,
+    is_totp_sentinel,
+    is_unresolved_totp_placeholder,
     normalize_totp_config,
 )
 from skyvern.forge.sdk.services.onepassword_token_service import resolve_onepassword_token
@@ -685,21 +687,26 @@ def _places(text: str, value: str) -> Iterator[tuple[int, int]]:
         start = following
 
 
-def _mask_text(text: str, mask: str, substrings: set[str]) -> str:
+def _mask_text(text: str, mask: Callable[[str], str], substrings: set[str]) -> str:
     # One value can be a part of another or overlap it, so each joined stretch of them gets one mask.
     present = [value for value in substrings if value in text]
+    stretches: list[tuple[int, int]] = []
+    for start, stop in heapq.merge(*(_places(text, value) for value in present)):
+        if stretches and start < stretches[-1][1]:
+            stretches[-1] = (stretches[-1][0], max(stretches[-1][1], stop))
+        else:
+            stretches.append((start, stop))
     masked: list[str] = []
     end = 0
-    for start, stop in heapq.merge(*(_places(text, value) for value in present)):
-        if start >= end:
-            masked += [text[end:start], mask]
-        end = max(end, stop)
+    for start, stop in stretches:
+        masked += [text[end:start], mask(text[start:stop])]
+        end = stop
     return "".join([*masked, text[end:]])
 
 
-def _mask_values(data: Any, mask: str, secret_values: set[str], substrings: set[str]) -> Any:
+def _mask_values(data: Any, mask: Callable[[str], str], secret_values: set[str], substrings: set[str]) -> Any:
     if isinstance(data, str):
-        return mask if data in secret_values else _mask_text(data, mask, substrings)
+        return mask(data) if data in secret_values else _mask_text(data, mask, substrings)
     # Keys are masked as well as values: authored code is free to build {code: True}, and a
     # key carrying a secret is as readable in stored output as a value carrying one. Two keys
     # that both mask to the same string collapse into one entry, which is preferred to leaking.
@@ -715,7 +722,7 @@ def _mask_values(data: Any, mask: str, secret_values: set[str], substrings: set[
         text = str(data)
         digits = text.lstrip("-").replace(".", "")
         if text in secret_values and len(digits) >= MIN_NUMERIC_SECRET_LENGTH:
-            return mask
+            return mask(text)
     return data
 
 
@@ -1859,7 +1866,41 @@ class WorkflowRunContext:
         secret_values = _secret_values_to_mask(self.secrets, excluded_secret_ids)
         if not secret_values:
             return data
-        return _mask_values(data, mask, secret_values, _maskable_substrings(secret_values))
+        return _mask_values(data, lambda _hidden: mask, secret_values, _maskable_substrings(secret_values))
+
+    def mask_secrets_in_goal(self, text: str, preferred_parameter_keys: Collection[str]) -> str:
+        """`text` for an agent that can type placeholders: with Mask Secrets off, a saved credential's field shows as
+        its placeholder. Any other secret, and every secret with Mask Secrets on, shows as a mask."""
+        if self.mask_secrets:
+            return self.mask_secrets_in_data(text)
+        placeholders: dict[str, str] = {}
+        preferred: dict[str, str] = {}
+        for secret_id, value in self.secrets.items():
+            if not isinstance(value, str) or value in self.runtime_otp_values or is_totp_sentinel(value):
+                continue
+            parameter_key = self.find_credential_parameter_key_for_secret(secret_id)
+            # The engines refuse to type the placeholder of a code or of the address that receives codes.
+            if parameter_key is None or is_unresolved_totp_placeholder(secret_id):
+                continue
+            placeholders.setdefault(value, secret_id)
+            if parameter_key in preferred_parameter_keys:
+                preferred.setdefault(value, secret_id)
+        placeholders |= preferred
+        secret_values = _secret_values_to_mask(self.secrets)
+        return _mask_values(
+            text,
+            lambda hidden: placeholders.get(hidden, "*****"),
+            secret_values,
+            _maskable_substrings(secret_values),
+        )
+
+    def mask_placeholders(self, data: Any) -> Any:
+        """`data` an agent returned, with each placeholder masked, because a later HTTP Request block would turn a
+        placeholder into the real value."""
+        if self.mask_secrets:
+            return data
+        placeholders = {secret_id for secret_id in self.secrets if secret_id.startswith(RANDOM_SECRET_ID_PREFIX)}
+        return _mask_values(data, lambda _placeholder: "*****", placeholders, placeholders)
 
     async def mask_secrets_in_data_off_loop(
         self, data: Any, *, redacted_inputs: bool = False, shortest_secret: int = SECRET_SUBSTRING_MIN_LENGTH
@@ -1872,7 +1913,7 @@ class WorkflowRunContext:
             if not values:
                 return data
             substrings = _maskable_substrings(secret_values, inputs, shortest_secret)
-            masked = await asyncio.to_thread(_mask_values, data, "*****", values, substrings)
+            masked = await asyncio.to_thread(_mask_values, data, lambda _hidden: "*****", values, substrings)
             # Another block of the run can register a secret in the meantime.
             if _secret_values_to_mask(self.secrets) == secret_values:
                 return masked
