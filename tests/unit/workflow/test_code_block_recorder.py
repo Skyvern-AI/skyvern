@@ -3214,6 +3214,8 @@ class FakeDocumentRequest:
         self.frame = frame
         self.redirected_from = redirected_from
         self.post_data = post_data
+        self.method = "GET" if post_data is None else "POST"
+        self.existing_response: SimpleNamespace | None = None
         self.headers = headers
         self.failure: str | None = None
         self._navigation = navigation
@@ -3268,8 +3270,9 @@ class DocumentEventPage(FakePage):
         for handler in list(self.listeners.get("request", [])):
             handler(request)
         if status is not None:
+            request.existing_response = SimpleNamespace(request=request, status=status)
             for handler in list(self.listeners.get("response", [])):
-                handler(SimpleNamespace(request=request, status=status))
+                handler(request.existing_response)
         if failure is not None:
             request.failure = failure
             for handler in list(self.listeners.get("requestfailed", [])):
@@ -3353,6 +3356,10 @@ async def test_a_wait_behind_a_failed_redirected_document_carries_the_driver_rec
     serialized = json.dumps(asdict(receipt))
     for leaked in ("pw-secret", "query-secret", "body-secret", "cookie-secret", "redirect-secret", "/home", "/login"):
         assert leaked not in serialized
+    page.url = "https://app.fixture.test:8443/home#kept"
+    (submit,) = recording._call_effects().values()
+    assert [(request.method, request.existing_response.status) for request in submit.sent] == [("POST", 302)]
+    assert submit.moved_to == page.url
 
 
 @pytest.mark.asyncio

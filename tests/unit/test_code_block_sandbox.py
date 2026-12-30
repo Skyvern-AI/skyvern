@@ -37,6 +37,8 @@ import skyvern.forge.sdk.workflow.document_text as document_text
 import skyvern.forge.sdk.workflow.models.block as block_module
 from skyvern.config import settings
 from skyvern.exceptions import CODE_BLOCK_BROWSER_NOT_ACQUIRED_ERROR_CODE
+from skyvern.forge.sdk.core import skyvern_context
+from skyvern.forge.sdk.core.skyvern_context import SkyvernContext
 from skyvern.forge.sdk.db.enums import WorkflowRunStatus
 from skyvern.forge.sdk.schemas.totp_codes import OTPType
 from skyvern.forge.sdk.workflow.code_block_authorized_files import (
@@ -3429,8 +3431,11 @@ class TestCodeBlockMagicLink:
         monkeypatch.setattr(block_module, "navigate_with_retry", capture_navigation)
 
         magic_link = _bind_code_block_magic_link(_CREDENTIAL_KEY, _ORG_ID, _WORKFLOW_RUN_ID)
-        await magic_link(page)
+        context = SkyvernContext()
+        with skyvern_context.scoped(context):
+            await magic_link(page)
 
+        assert context.holds_sign_in_link
         assert captured["expected_otp_type"] is OTPType.MAGIC_LINK
         assert captured["task_url"] == page.url
         assert navigations == [link]

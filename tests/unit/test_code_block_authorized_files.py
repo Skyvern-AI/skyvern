@@ -506,10 +506,13 @@ def _context_with(interceptor: object) -> SimpleNamespace:
     return SimpleNamespace(_skyvern_cdp_download_interceptor=interceptor)
 
 
-def _browser_download_log() -> tuple[BlockDownloadLog, Callable[[Any], Any]]:
+def _browser_download_log(interceptor: object | None = None) -> tuple[BlockDownloadLog, Callable[[Any], Any]]:
     """A log over a fake tab, and a hook that emits a download on it the way the browser does."""
     tab = _EventSource()
-    log = BlockDownloadLog(_EventContext(tab))
+    context = _EventContext(tab)
+    if interceptor is not None:
+        context._skyvern_cdp_download_interceptor = interceptor  # type: ignore[attr-defined]
+    log = BlockDownloadLog(context)
 
     def started(download: Any) -> Any:
         tab.emit("download", download)
@@ -1012,7 +1015,7 @@ def _registered_downloads(
     )
 
 
-def _remote_download(*, failure: str | None = None, context: object | None = None) -> Download:
+def _remote_download(*, failure: str | None = None, context: object | None = None, guid: str | None = None) -> Download:
     """A download on a remote browser: its path() cannot be read from this worker."""
     return make_claimed_download_mock(
         path=None,
@@ -1020,6 +1023,7 @@ def _remote_download(*, failure: str | None = None, context: object | None = Non
         path_error=RuntimeError("remote"),
         failure=failure,
         context=context,
+        guid=guid,
     )
 
 
@@ -1027,9 +1031,9 @@ SessionAttach = Callable[[_FakePage, str | Download, str], Awaitable[dict[str, s
 
 
 def _session_attach(
-    page: _FakePage, run_dir: Path, registered: RegisteredDownloadSource
+    page: _FakePage, run_dir: Path, registered: RegisteredDownloadSource, interceptor: object | None = None
 ) -> tuple[SessionAttach, Callable[[Download], Download]]:
-    log, started = _browser_download_log()
+    log, started = _browser_download_log(interceptor)
     attach = bind_inline_attach_authorized_file(
         page,
         {},
@@ -1110,15 +1114,16 @@ async def test_a_session_download_uploads_from_the_registered_artifact_not_the_l
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize(
-    ("failure", "outcome"),
+    ("failure", "own_save", "outcome"),
     [
-        ("canceled", "authorized_registered_artifact"),
-        (None, "authorized_registered_artifact"),
-        ("network failed", "refused_browser_reported_failure"),
+        ("canceled", False, "authorized_registered_artifact"),
+        (None, False, "authorized_registered_artifact"),
+        ("network failed", False, "refused_browser_reported_failure"),
+        ("canceled", True, "authorized"),
     ],
 )
 async def test_a_monitor_owned_download_uploads_from_its_registered_artifact_unless_it_failed(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, failure: str | None, outcome: str
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, failure: str | None, own_save: bool, outcome: str
 ) -> None:
     """The monitor denies the browser's own transfer, so Playwright calls it cancelled even when it arrived."""
     run_dir = tmp_path / "downloads" / "wr_session"
@@ -1128,13 +1133,24 @@ async def test_a_monitor_owned_download_uploads_from_its_registered_artifact_unl
     monitor.is_monitoring_browser_downloads.return_value = True
     monitor.settle_browser_downloads.side_effect = _quiet_settle
     page = _FakePage()
-    attach, _ = _session_attach(page, run_dir, _registered_downloads(monkeypatch, [_registered_row()]))
+    registered = _registered_downloads(monkeypatch, [_registered_row()])
+    attach, started = _session_attach(page, run_dir, registered, monitor if own_save else None)
+    own_bytes = b"this download's own certificate"
+    if own_save:
+        own_file = run_dir / "certificate (1).pdf"
+        own_file.write_bytes(own_bytes)
+        monitor.saved_browser_download = {"own": own_file}.get
+        started(_remote_download(context=_context_with(monitor)))
 
     with capture_logs() as logs, suppress(AuthorizedFileAccessError):
-        await attach(page, _remote_download(failure=failure, context=_context_with(monitor)), "#file")
+        download = _remote_download(failure=failure, context=_context_with(monitor), guid="own" if own_save else None)
+        await attach(page, download, "#file")
 
     assert _decisions(logs) == [outcome]
     expected = [_SESSION_BYTES] if outcome == "authorized_registered_artifact" else []
+    if own_save:
+        expected = [own_bytes]
+        assert page.attached[0][1]["name"] == "certificate.pdf"
     assert [files["buffer"] for _, files in page.attached] == expected
 
 
