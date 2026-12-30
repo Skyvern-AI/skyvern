@@ -1,0 +1,7 @@
+name: CodeQL config
+# Our copy of one Python query replaces the original. See the note at the top of the copy.
+queries:
+  - uses: ./.github/codeql/python
+query-filters:
+  - exclude:
+      query path: Security/CWE-327/WeakSensitiveDataHashing.ql
