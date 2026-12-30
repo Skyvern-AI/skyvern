@@ -132,7 +132,8 @@ def _id_selector(elem_id: str) -> str:
 
 def _css_escape_attr(s: str) -> str:
     """Escape a string for use inside a CSS attribute value."""
-    return s.replace("\\", "\\\\").replace('"', '\\"')
+    # A raw line break is not allowed inside a quoted CSS string, so write it as a hex escape.
+    return s.replace("\\", "\\\\").replace('"', '\\"').replace("\n", "\\a ").replace("\r", "\\d ")
 
 
 # ---------------------------------------------------------------------------
