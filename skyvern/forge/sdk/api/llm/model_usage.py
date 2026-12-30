@@ -87,6 +87,7 @@ class ModelUsageEvent:
     cache_stable_prefix_chars: int | None = None
     ref_tool_outputs_escaped: int | None = None
     agent_name: str | None = None
+    api_host: str | None = None
 
     def log_fields(self) -> dict[str, UsageScalar]:
         provider_name = None
@@ -124,6 +125,7 @@ class ModelUsageEvent:
             ("llm.cache.breakpoint_count", self.cache_breakpoint_count),
             ("llm.cache.stable_prefix_chars", self.cache_stable_prefix_chars),
             ("llm.ref_tool_outputs_escaped", self.ref_tool_outputs_escaped),
+            ("api_host", self.api_host),
         )
         fields.update((key, value) for key, value in optional_fields if value is not None)
         return fields
@@ -154,8 +156,10 @@ def _emit_model_usage(event: ModelUsageEvent, *, logger: UsageEventLogger) -> No
     for key, value in fields.items():
         if key in {"gen_ai.request.model", "gen_ai.response.model"} and isinstance(value, str):
             fields[key] = _model_log_value(key, value)
-        # Generated values skip secret matching, so a caller-supplied label must not get the mark.
-        elif key != PROMPT_NAME_KEY and (key != "gen_ai.agent.name" or value in _GENERATED_AGENT_NAMES):
+        # Generated values skip secret matching, so a caller-supplied label or address must not get the mark.
+        elif key not in {PROMPT_NAME_KEY, "api_host"} and (
+            key != "gen_ai.agent.name" or value in _GENERATED_AGENT_NAMES
+        ):
             fields[key] = _generated_log_value(key, value)
     logger.info("Model usage", **fields)
 

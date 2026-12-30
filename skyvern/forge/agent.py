@@ -165,7 +165,7 @@ from skyvern.forge.sdk.api.llm.schema_validator import (
     validate_and_fill_extraction_result,
 )
 from skyvern.forge.sdk.api.llm.ui_tars_llm_caller import UITarsLLMCaller
-from skyvern.forge.sdk.api.llm.us_only import require_us_only_route, run_us_only_llm_key
+from skyvern.forge.sdk.api.llm.us_only import run_us_only_llm_key
 from skyvern.forge.sdk.api.llm.utils import (
     llm_response_log_metadata,
     takes_openai_cache_marks,
@@ -2080,12 +2080,9 @@ async def _read_task_v3_llm_name_override(
 
 
 async def _resolve_task_v3_llm_key(task: Task) -> tuple[str, RunArm | None]:
-    """Resolve Task V3's LLM key and the route arm applied to it; explicit keys keep their key and no arm."""
-    if explicit_key := task.llm_key:
-        require_us_only_route(explicit_key)
-        return explicit_key, None
-    if default_key := run_us_only_llm_key():
-        return default_key, None
+    """Resolve Task V3's LLM key and the route arm applied to it; explicit keys keep their model and no arm."""
+    if chosen_key := task.llm_key or run_us_only_llm_key():
+        return LLMAPIHandlerFactory.us_only_key_for_run(chosen_key), None
     # get_task builds Task without workflow_permanent_id; the run context is the reliable source.
     context = skyvern_context.current()
     workflow_permanent_id = task.workflow_permanent_id or (context.workflow_permanent_id if context else None)
