@@ -185,6 +185,8 @@ Asana's actions are in the block library's **Apps** group:
 
 The Workspace, Project and Section fields list the connected account's choices. Every field that takes an Asana task or project also accepts a link copied from Asana; pick a section from the list or enter its ID. Custom fields are set by name, as text, a number or a single-choice option; a choice is matched by its name first, then by its option ID. Asana actions run only as blocks: the agent step can't use them.
 
+A new task can also start an agent: add an **Asana: New task** [trigger](/cloud/studio#asana-trigger) to it.
+
 ## Start a run when a row is added to a Google Sheet
 
 A short Apps Script in your sheet sends each new row to an agent's webhook trigger, and the row's values become the run's inputs. The run acts for the trigger's owner, so it can write back to Google Sheets with the owner's own connected account if they [saved the agent last](#who-a-run-acts-for).
