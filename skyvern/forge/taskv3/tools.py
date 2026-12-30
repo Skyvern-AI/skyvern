@@ -12180,6 +12180,7 @@ def _disambiguate_digest_bodies(
 
 
 OBSERVE_GROUP_TEXT_TOTAL_CAP = 4000
+OBSERVE_UNSHOWN_ERROR_MAX = 15
 # What the names declared around fields may take on one reading, repeats included. Repeats are cut to the second width
 # only when the full names don't fit, as a cut can drop the words that tell two questions apart.
 OBSERVE_AROUND_TEXT_TOTAL_CAP = 8000
@@ -12204,8 +12205,8 @@ OBSERVE_DISPLAY_WIDTHS = {
 OBSERVE_RETAIN_WIDTH_MIN = 2000
 OBSERVE_FIELD_DISPLAY_MAX = max(OBSERVE_DISPLAY_WIDTHS.values())
 # A clipped field carries its clip in-band between NULs until the line is final, and so do a hidden toggle's note that
-# follows the scroll position and the ref of what is drawn for a hidden select. repr escapes every control character, so
-# page bytes can never contain one.
+# follows the scroll position, the ref of what is drawn for a hidden select and the refs around fields in error that are
+# not shown. repr escapes every control character, so page bytes can never contain one.
 _OBSERVE_CLIP_SPAN_RE = re.compile("\x00([^\x00]*)\x00")
 # A slot name is printed bare inside near=[slot:text, ...], so only name characters survive.
 _NEAR_SLOT_STRIP_RE = re.compile(r"[^\w.-]")
@@ -12264,8 +12265,8 @@ def _observe_render_clips(line: str) -> str:
 
 
 def _observe_render_clip_spans(text: str) -> tuple[str, list[list[int]]]:
-    """`text` with each clip span rendered as its marker (a clip count or a bracketed note), and where each marker
-    landed. The markers are an annotation for the model, not page content, so the loop folds exactly these spans out."""
+    """`text` with each clip span rendered as its marker (a clip count, a bracketed note or a ref), and where each
+    marker landed. The markers annotate the page for the model, so the loop folds exactly these spans out."""
     out: list[str] = []
     spans: list[list[int]] = []
     length = 0
@@ -12274,7 +12275,7 @@ def _observe_render_clip_spans(text: str) -> tuple[str, list[list[int]]]:
         out.append(text[last : match.start()])
         length += match.start() - last
         held = match.group(1)
-        marker = held if held.startswith(" [") else f" …[+{held} chars]"
+        marker = held if held.startswith((" [", " ref=")) else f" …[+{held} chars]"
         out.append(marker)
         spans.append([length, length + len(marker)])
         length += len(marker)
@@ -15507,6 +15508,16 @@ async (__tv3TextArgs) => {
     texts.length = 0; texts.push(...kept, t); textTotal = keptTotal + t.length;
     fullText.set(t, full);
   };
+  // From the root down, through slots and shadow roots.
+  const _flatPath = _memo((n) => {
+    const up = (n.nodeType === 3 && n.assignedSlot) || _layoutParentOf(n);
+    return up ? [..._flatPath(up), n] : [n];
+  });
+  const _readsBefore = (a, b) => {
+    const x = _flatPath(a), y = _flatPath(b);
+    const i = x.findIndex((node, k) => node !== y[k]);
+    return i < 0 || (i < y.length && !(_cmpPos.call(x[i], y[i]) & _POS_PRECEDING));
+  };
   const visible = (el) => { const r = el.getBoundingClientRect(); return r.width > 0 && r.height > 0; };
   // Isolated: a hostile page's throwing accessor (fingerprinting scripts poison innerText and
   // friends) must degrade to "no digest", never take element perception down with it.
@@ -15752,15 +15763,7 @@ async (__tv3TextArgs) => {
     if (nodesLeft < 0) shortTextFull = true;
     if (allRoots.length > 1) {
       // As the page reads, not root by root: a slotted word stands inside its component's sentence.
-      const pathOf = _memo((n) => {
-        const up = (n.nodeType === 3 && n.assignedSlot) || _layoutParentOf(n);
-        return up ? [...pathOf(up), n] : [n];
-      });
-      pieces.sort((a, b) => {
-        const x = pathOf(a.n), y = pathOf(b.n);
-        const i = x.findIndex((node, k) => node !== y[k]);
-        return Node.prototype.compareDocumentPosition.call(x[i], y[i]) & 4 ? -1 : 1;
-      });
+      pieces.sort((a, b) => (_readsBefore(a.n, b.n) ? -1 : 1));
     }
     const shown = pieces.filter((p) => p.on);
     if (__OBSERVE_HIDES_VALUES__) {
@@ -15982,7 +15985,7 @@ async (__tv3TextArgs) => {
   // for exactly that reason). Adding that surface to every run to close one targeted vector is the
   // wrong trade under an anti-bot-first priority. The structural answer below it is running observe
   // in an isolated world, which is a separate change.
-  const outEls = [];
+  const outEls = [], firstNewRef = window.__tv3_ref_next;
   for (let k = 0; k < out.length; k++) {
     const rec = out[k];
     const el = rec[__OBSERVE_EL_KEY__] || null;
@@ -15998,6 +16001,119 @@ async (__tv3TextArgs) => {
     }
     rec.ref = typeof r === 'number' ? r : null;
   }
+  // Fields marked invalid, or linked to a message, in a part of the page that is not shown: they are listed nowhere, so
+  // nothing else says that one of them can hold a form up. `after` and `before` are the listed controls around each.
+  const unshownErrors = [];
+  let unshownScanFailed = 0;
+  try {
+    const question = (radio) => { const g = _choiceGroup(radio); return g.entry && (!g.multi || g.name) ? g.entry : radio; };
+    const listed = out.filter((r) => elOfRec.get(r));
+    const listedRadios = listed.map((r) => elOfRec.get(r)).filter((el) => _matches.call(el, _RADIO_SEL));
+    const unshown = (el) => _screen(el, false).why !== null;
+    // The text a message gives once its field is shown: a page can keep a message, or parts of it, ready and hidden on
+    // their own.
+    const textGiven = (msg, el) => {
+      const { visibility } = getComputedStyle(el), path = _flatPath(el);
+      const flat = (n) => { const cs = getComputedStyle(n); return cs.height === '0px' && cs.overflowY !== 'visible'; };
+      const hidden = (n) => {
+        const cs = getComputedStyle(n);
+        return cs.display === 'none' || cs.opacity === '0'
+          || (cs.maxHeight === '0px' && cs.overflowY !== 'visible') || (flat(n) && !path.some(flat));
+      };
+      for (let n = _layoutParentOf(msg); n && !path.includes(n); n = _layoutParentOf(n)) if (hidden(n)) return '';
+      const read = (n) => (_nodeTypeOf.call(n) === 3
+        ? (getComputedStyle(_parentOf.call(n)).visibility === visibility ? _contentOf.call(n) : '')
+        : _nodeTypeOf.call(n) === 1 && !hidden(n) ? [...n.childNodes].map(read).join('') : '');
+      return _normText(read(msg));
+    };
+    // The texts each field was linked to when a reading first met it: a hint is among them, a message that came or changed
+    // is not.
+    if (!(window.__tv3_linked instanceof WeakMap)) window.__tv3_linked = new WeakMap();
+    const fields = new Map(), linkedToSecret = new Set();
+    for (const root of allRoots) {
+      for (const el of root.querySelectorAll('[aria-invalid],[aria-describedby],[aria-errormessage]')) {
+        try {
+          const controls = [el];
+          const gather = (box) => _eachScope(box, (scope) => {
+            if (scope === box) controls.push(..._qsaIn(scope, _CTRL_SEL)); else gather(scope);
+            return false;
+          }, Infinity);
+          gather(el);
+          if (_openShadowOf(el)) gather(_openShadowOf(el));
+          const declared = (el.getAttribute('aria-errormessage') || '').split(/\s+/);
+          const linked = [...new Set([...declared, ..._noteIds({}, el)])].filter((id) => _idCounts(root).get(id) === 1).map((id) => root.getElementById(id));
+          if (controls.some((c) => _fieldSecret(c))) linked.forEach((m) => linkedToSecret.add(m));
+          const refs = controls.map((c) => _wmGet.call(window.__tv3_refs, c)).filter((ref) => typeof ref === 'number');
+          const listedBefore = refs.length > 0;
+          const given = new Map(linked.map((m) => [m, textGiven(m, el)]).filter(([, text]) => text));
+          // A field that an earlier reading listed without any linked text got its text since.
+          const atFirst = _wmGet.call(window.__tv3_linked, el)
+            || (Math.min(...refs) < firstNewRef ? [] : [...given.values()]);
+          _wmSet.call(window.__tv3_linked, el, atFirst);
+          if (!controls.every(unshown)) continue;
+          const group = _matches.call(el, _GROUP_ROLE_SEL);
+          if (!group && !_isFieldControl(el) && !_matches.call(el, _VALUE_ROLE_SEL + ',' + _CHOICE_SEL)) continue;
+          const mark = el.getAttribute('aria-invalid');
+          if (mark === 'false' || _matches.call(el, ':disabled')) continue;
+          if (!mark && !given.size) continue;
+          const news = [...given].filter(([m, text]) => declared.includes(m.id) || _closest.call(m, '[role~=alert]')
+            || !atFirst.includes(text));
+          // A control hidden behind a drawn stand-in is hidden alone; one in a part that is not shown is hidden with its box.
+          const box = _flatPath(el).slice(0, -1).findLast((n) => getComputedStyle(n).display !== 'contents');
+          if (!box || !(unshown(box) || _transparentContainer(box, true)) || _controlProxy(el, (proxy) => !unshown(proxy))) continue;
+          // A question is one field, wherever its group and its radios carry the marks.
+          let radio = _matches.call(el, _RADIO_SEL) ? el : group ? controls.find((c) => _matches.call(c, _RADIO_SEL)) : null;
+          if (radio && radio !== el && !_namesOnlyThisGroup(el, radio, _choiceGroup(radio))) radio = null;
+          if (radio && listedRadios.some((c) => _inGroup(c, radio, _choiceGroup(radio), _RADIO_SEL)
+            && (_rootOfNode.call(c) === _rootOfNode.call(radio) || question(c) === question(radio)))) continue;
+          const key = radio ? question(radio) : el;
+          const known = fields.get(key);
+          if (!known) { fields.set(key, { el, radio, linked, given, news, marked: !!mark, listedBefore }); continue; }
+          known.marked = known.marked || !!mark;
+          known.listedBefore = known.listedBefore || listedBefore;
+          known.linked.push(...linked);
+          known.news.push(...news);
+          for (const [m, text] of given) known.given.set(m, text);
+        } catch (e) { unshownScanFailed++; continue; }
+      }
+    }
+    if (fields.size) listed.sort((a, b) => (_readsBefore(elOfRec.get(a), elOfRec.get(b)) ? -1 : 1));
+    // A message can hold a secret field's message, or be part of one, and a label can hold either.
+    const holds = (a, b) => Node.prototype.contains.call(a, b);
+    const withheld = (m) => [...linkedToSecret].some((s) => holds(m, s) || holds(s, m));
+    const squash = (t) => t.replace(/\s+/g, '');
+    const secretTexts = [...linkedToSecret].map((m) => squash(_contentOf.call(m))).filter(Boolean);
+    const counts = new Map();
+    // A note names a few fields and clips their messages, so what the page declares as an error or what is new goes first.
+    const newsFirst = [...fields.values()].sort((a, b) => !!b.news.length - !!a.news.length);
+    for (const { el, radio, linked, given, news, marked, listedBefore } of newsFirst) {
+      if (!marked && listedBefore && !news.length) continue;
+      const messages = new Map(marked ? [...news, ...given] : news);
+      const kind = `${marked} ${listedBefore}`;
+      counts.set(kind, (counts.get(kind) || 0) + 1);
+      const field = { marked, listedBefore, name: '', message: '', after: null, before: null };
+      unshownErrors.push(field);
+      if (counts.get(kind) > """
+    + str(OBSERVE_UNSHOWN_ERROR_MAX)
+    + r""") continue;
+      try {
+        // An option's own name is an answer, not the question.
+        const label = el !== radio && el.labels && el.labels[0];
+        const hint = el.getAttribute('placeholder');
+        const names = [radio && _declaredGroupName(radio, _choiceGroup(radio)), el !== radio && _groupElName(el),
+          label && _contentOf.call(label).replace(_contentOf.call(el), ' '),
+          _fieldSecret(el) ? otpSafeInputAttribute(el, 'placeholder', hint) : hint, el !== radio && el.getAttribute('title'), el.getAttribute('name'), el.id];
+        field.name = (names.map((name) => {
+          for (const m of linked) name = _normText(name).replace(_normText(_contentOf.call(m)), ' ');
+          return _normText(name);
+        }).find((name) => name && !secretTexts.some((t) => squash(name).includes(t))) || '').slice(0, _RETAIN_WIDTH);
+        field.message = [...messages].filter(([m]) => !withheld(m)).map(([, text]) => text).join(' ').slice(0, _RETAIN_WIDTH);
+        const before = listed.filter((r) => _readsBefore(elOfRec.get(r), el)).length;
+        field.after = before ? listed[before - 1].ref : null;
+        field.before = before < listed.length ? listed[before].ref : null;
+      } catch (e) { /* the count still shows */ }
+    }
+  } catch (e) { unshownErrors.length = 0; unshownScanFailed++; }
   // Where to find what is drawn in a hidden select's place: that control, or what is listed in it for its text.
   for (const [rec, { own, starts }] of _drawnRecs) {
     try {
@@ -16044,7 +16160,7 @@ async (__tv3TextArgs) => {
   } catch (e) { /* a count the page broke is not worth the reading */ }
   let readyState = '';
   try { readyState = String(_getter(Document.prototype, 'readyState').call(document)); } catch (e) { readyState = ''; }
-  const payload = _ownStringify({ textDelta: textDelta, refsFresh: refsFresh, unnamedNotIcon: _pointerState.notIcon, flutter: __OBSERVE_FLUTTER__, url: location.href, title: document.title, text: texts, textFull: texts.map((t) => { const f = fullText.get(t); return f && f !== t ? f : null; }), shortText: shortTexts, onScreenTexts: onScreenTexts, drawnTexts: drawnTexts, shortTextTruncated: shortTextFull, textTruncated: textFull, textDropped: textDropped, iframes: iframeInfo, frameCensus: frameCensus, dropped: dropped, truncated: truncated, iconsTruncated: iconsTruncated + _pointerState.iconOverflow, truncatedInComponents: truncatedInComponents, addedCapped: addedCapped, pointerCapped: pointerCapped, pointerTruncated: pointerTruncated, pointerDropped: pointerDropped, pointerListed: pointerListed, pointerScanStopped: _pointerState.scanStopped ? 1 : 0, pointerScanFailed: _pointerState.scanFailed ? 1 : 0, unreadableRoot: sawUnreadableRoot, undiscoveredRoots: undiscoveredRoots, rootCount: allRoots.length - 1, hiddenListed: hiddenListed, hiddenDropped: hiddenDropped, hiddenDroppedOffCanvas: hiddenDroppedOffCanvas, hiddenDroppedVisibility: hiddenDroppedVisibility, hiddenDroppedZeroRect: hiddenDroppedZeroRect, hiddenDroppedOffViewport: hiddenDroppedOffViewport, offViewportUnreachableUnnamed: offViewportUnreachableUnnamed, offViewportUnnamedHostExempt: offViewportUnnamedHostExempt, phantomDropped: phantomDropped, offScreenMarkedDropped: offScreenMarkedDropped, markersMinted: markersWritten, markersReused: markersReused, pageMutated: mutated, modalOpen: modalOpen, modalListed: modalListed, modalTruncated: modalTruncated, readyState: readyState, elements: out });
+  const payload = _ownStringify({ unshownErrors: unshownErrors, unshownScanFailed: unshownScanFailed, textDelta: textDelta, refsFresh: refsFresh, unnamedNotIcon: _pointerState.notIcon, flutter: __OBSERVE_FLUTTER__, url: location.href, title: document.title, text: texts, textFull: texts.map((t) => { const f = fullText.get(t); return f && f !== t ? f : null; }), shortText: shortTexts, onScreenTexts: onScreenTexts, drawnTexts: drawnTexts, shortTextTruncated: shortTextFull, textTruncated: textFull, textDropped: textDropped, iframes: iframeInfo, frameCensus: frameCensus, dropped: dropped, truncated: truncated, iconsTruncated: iconsTruncated + _pointerState.iconOverflow, truncatedInComponents: truncatedInComponents, addedCapped: addedCapped, pointerCapped: pointerCapped, pointerTruncated: pointerTruncated, pointerDropped: pointerDropped, pointerListed: pointerListed, pointerScanStopped: _pointerState.scanStopped ? 1 : 0, pointerScanFailed: _pointerState.scanFailed ? 1 : 0, unreadableRoot: sawUnreadableRoot, undiscoveredRoots: undiscoveredRoots, rootCount: allRoots.length - 1, hiddenListed: hiddenListed, hiddenDropped: hiddenDropped, hiddenDroppedOffCanvas: hiddenDroppedOffCanvas, hiddenDroppedVisibility: hiddenDroppedVisibility, hiddenDroppedZeroRect: hiddenDroppedZeroRect, hiddenDroppedOffViewport: hiddenDroppedOffViewport, offViewportUnreachableUnnamed: offViewportUnreachableUnnamed, offViewportUnnamedHostExempt: offViewportUnnamedHostExempt, phantomDropped: phantomDropped, offScreenMarkedDropped: offScreenMarkedDropped, markersMinted: markersWritten, markersReused: markersReused, pageMutated: mutated, modalOpen: modalOpen, modalListed: modalListed, modalTruncated: modalTruncated, readyState: readyState, elements: out });
   return __OBSERVE_RETURN__;
 }
 """
@@ -17782,6 +17898,7 @@ _OBSERVE_SUMMED_KEYS = (
     "pointerListed",
     "pointerScanStopped",
     "pointerScanFailed",
+    "unshownScanFailed",
     "undiscoveredRoots",
     "rootCount",
     "hiddenListed",
@@ -19017,6 +19134,7 @@ def build_browser_tools(
         )
         # Kept apart from the total the frames add to: look marks the main frame only.
         main_data["pageRootCount"] = main_data.get("rootCount")
+        main_data["unshownErrors"] = [(None, field) for field in main_data.get("unshownErrors") or []]
         documents: dict[Any, str] = {None: main_document}
         owners: list[Any] = [None] * len(main_handles)
         frame_owners: list[Any] = [None] * len(frame_handles)
@@ -19056,6 +19174,7 @@ def build_browser_tools(
             frame_data, frame_handles_here, frame_document, nested_handles = result
             documents[frame] = frame_document
             _merge_frame_entries(main_data, frame_data)
+            main_data["unshownErrors"].extend((frame, field) for field in frame_data.get("unshownErrors") or [])
             frame_handles.extend(nested_handles)
             frame_owners.extend([frame] * len(nested_handles))
             kept = _merge_realm(main_data, frame_data)
@@ -19850,6 +19969,47 @@ def build_browser_tools(
             lines.append(_link_destination_omitted_note(to_omitted))
         if in_omitted:
             lines.append(f"(in= left off {in_omitted} more control(s): this reading's budget for it ran out.)")
+        unshown_errors = data.get("unshownErrors") or []
+        captions = {
+            e["ref"]: _field(e.get("label", ""), OBSERVE_DISPLAY_WIDTHS["label"]) for e in elements if unshown_errors
+        }
+        # A wizard can mark the steps it has not reached: in one list with a field that was shown before, those send the
+        # model back over a step it has already filled in. A field the page does not mark is only said to have a message,
+        # or a text.
+        for listed_before, marked, lead in (
+            (True, True, "the page has in error are not shown"),
+            (True, False, "that are not shown have a message"),
+            (False, True, "whose element no reading has listed yet are already in error"),
+            (False, False, "whose element no reading has listed yet are linked to a text"),
+        ):
+            fields = [
+                (realm, field)
+                for realm, field in unshown_errors
+                if field["listedBefore"] is listed_before and field["marked"] is marked
+            ]
+            if not fields:
+                continue
+            # Grouped by place, then by message, so a section of fields states its place and a shared message once.
+            by_place: dict[str, dict[str, list[str]]] = {}
+            for realm, field in fields[:OBSERVE_UNSHOWN_ERROR_MAX]:
+                where = " and ".join(
+                    f"{side}\x00 ref={ref}\x00 {captions[ref]}"
+                    for side in ("after", "before")
+                    if (ref := _public_ref_for_js.get((realm, field[side]), (None, ""))[0]) in captions
+                )
+                message = ""
+                if field["message"] and listed_before:
+                    message = f" ({_field(field['message'], OBSERVE_DISPLAY_WIDTHS['invalid'])})"
+                name = _field(field["name"], OBSERVE_DISPLAY_WIDTHS["label"]) if field["name"] else "(no name found)"
+                by_place.setdefault(where, {}).setdefault(message, []).append(name)
+            entries = []
+            for where, by_message in by_place.items():
+                # A message follows the names it belongs to, so the names without one come last.
+                groups = sorted(by_message.items(), key=lambda group: not group[0])
+                entries.append(f"{', '.join(', '.join(names) + message for message, names in groups)} {where}".rstrip())
+            if len(fields) > OBSERVE_UNSHOWN_ERROR_MAX:
+                entries.append(f"and {len(fields) - OBSERVE_UNSHOWN_ERROR_MAX} more")
+            lines.append(f"note: {len(fields)} field(s) {lead}: {'; '.join(entries)}")
         # Counts only, for the per-call log record: every perception change that alters only what
         # this function renders is otherwise invisible to production telemetry.
         frame_census = data.get("frameCensus") or {}
@@ -19867,6 +20027,8 @@ def build_browser_tools(
             "off_viewport_unnamed_host_exempt": int(data.get("offViewportUnnamedHostExempt") or 0),
             "phantom_dropped": phantom_dropped,
             "off_screen_marked_dropped": off_screen_marked,
+            "unshown_errors": len(unshown_errors),
+            "unshown_scan_failed": int(data.get("unshownScanFailed") or 0),
             "iframes_in_component_roots": iframe_info.get("inComponents") or 0,
             "undiscovered_roots": data.get("undiscoveredRoots") or 0,
             "listed_by_handle_only": sum(1 for e in elements if not e.get("selector")),

@@ -2713,6 +2713,8 @@ OBSERVE_SUMMARY_FIELDS = frozenset(
         "off_viewport_unnamed_host_exempt",
         "phantom_dropped",
         "off_screen_marked_dropped",
+        "unshown_errors",
+        "unshown_scan_failed",
         "iframes_in_component_roots",
         "undiscovered_roots",
         "listed_by_handle_only",

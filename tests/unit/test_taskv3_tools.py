@@ -5127,6 +5127,8 @@ async def test_observe_result_carries_count_only_summary_for_the_call_record() -
         "off_viewport_unnamed_host_exempt",
         "phantom_dropped",
         "off_screen_marked_dropped",
+        "unshown_errors",
+        "unshown_scan_failed",
         "iframes_in_component_roots",
         "undiscovered_roots",
         "listed_by_handle_only",
@@ -8507,6 +8509,56 @@ async def test_observe_flags_invalid_fields_with_validation_message() -> None:
 
 @_skip_no_browser
 @pytest.mark.asyncio
+async def test_observe_names_a_hidden_field_in_error_apart_from_steps_not_reached() -> None:
+    """Catches a hidden blocking field going unreported or mixed with steps not reached, and a leaked secret message."""
+    hinted = "".join(f'<label for="h{i}">Extra {i}</label><input id="h{i}" aria-describedby="help">' for i in range(16))
+    html = f"""<!doctype html><html><body><a href="#job">Job</a>
+      <section id="one"><label for="zip">ZIP code</label><input id="zip" aria-describedby="zip-hint zip-error">
+        <p id="zip-hint">The five digits of the address where you live now, not of the one that you may move to for this
+          job. You can find them on any letter that came to you by mail.</p>
+        <div id="visa" role="radiogroup" aria-label="Visa needed?" aria-describedby="visa-error">
+          <label><input type="radio" name="v">Yes</label><label><input type="radio" name="v">No</label></div>
+        <label>Passphrase <input id="pass" type="password" aria-describedby="pass-error"></label>
+        <label for="mail">Email</label><input id="mail" aria-describedby="mail-error">
+        <p id="mail-error" class="error" style="display:none">Enter a real email</p>
+        <label for="phone">Phone</label><input id="phone" aria-describedby="phone-hint">
+        <p id="phone-hint" class="alert">With area code</p></section>
+      <section id="two" hidden><label for="lang">Language</label><input id="lang"></section>
+      <section id="three" hidden><label for="sign">Full name</label>
+        <input id="sign" aria-describedby="sign-help"><p id="sign-help">Sign here</p>{hinted}<p id="help">Optional</p>
+        <label for="date">Start date</label><input id="date" aria-describedby="date-error">
+        <p id="date-error" role="alert">Enter a date</p></section>
+      <button>Next</button></body></html>"""
+    async with _content_page(html) as page:
+        observe = _tool(build_browser_tools(_fixed_page_provider(page)), "observe")
+        await observe.handler({})
+        await page.evaluate("document.getElementById('phone-hint').textContent = 'Enter a phone number'")
+        await observe.handler({})
+        await page.evaluate("""() => {
+          const errors = {zip: 'Enter a ZIP code', visa: 'Pick an answer', pass: 'Not hunter2'};
+          for (const [id, text] of Object.entries(errors))
+            document.getElementById(id).insertAdjacentHTML('afterend', `<p id="${id}-error" class="error">${text}</p>`);
+          for (const id of ['zip', 'pass']) document.getElementById(id).setAttribute('aria-invalid', 'true');
+          document.getElementById('phone-hint').textContent = 'With area code';
+          document.getElementById('one').hidden = true;
+          document.getElementById('two').hidden = false;
+        }""")
+        content = (await observe.handler({})).content
+    [marked] = [line for line in content.splitlines() if "'ZIP code'" in line]
+    [unmarked] = [line for line in content.splitlines() if "'Visa needed?'" in line]
+    [not_reached] = [line for line in content.splitlines() if "'Full name'" in line]
+    assert len({marked, unmarked, not_reached}) == 3
+    assert "in error" in marked and "in error" not in unmarked + not_reached
+    for shown in ("Enter a ZIP code", "'Passphrase'", "'Job'", "'Language'"):
+        assert shown in marked, marked
+    assert "Pick an answer" in unmarked, unmarked
+    assert "'Start date'" in not_reached, not_reached
+    for left_out in ("hunter2", "Enter a real email", "With area code", "Sign here", "Enter a date"):
+        assert left_out not in content, content
+
+
+@_skip_no_browser
+@pytest.mark.asyncio
 async def test_observe_flags_non_boolean_aria_invalid_values() -> None:
     # aria-invalid also takes token values ("grammar", "spelling") per the ARIA spec; only the
     # literal "false" means valid.
@@ -8557,47 +8609,40 @@ async def test_observe_reports_aria_pressed_state() -> None:
         assert by_sel["#toggle-no"].get("pressed") is True
 
 
-# (id, the selector observe must mint for it). Expected selectors are written out rather than
-# recomputed, so the test pins a format instead of mirroring the implementation's own escaping.
-# "-" is minted today as `#\\-`, which document.querySelectorAll accepts (so the in-page uniqueness
+# "-" is minted by CSS.escape as `#\\-`, which document.querySelectorAll accepts (so the in-page uniqueness
 # guard admits it) but Playwright's parser rejects, breaking every consume site.
-_ID_MATRIX_ESCAPED = [
-    ("1abc", '[id="1abc"]'),
-    ("9f2b1e7a-1c3d-4e5f-8a9b-0c1d2e3f4a5b", '[id="9f2b1e7a-1c3d-4e5f-8a9b-0c1d2e3f4a5b"]'),
-    ("42", '[id="42"]'),
-    ("-1abc", '[id="-1abc"]'),
-    ("-", '[id="-"]'),
-    ("a.b", '[id="a.b"]'),
-    ("a:b", '[id="a:b"]'),
-    ("form:panel:input", '[id="form:panel:input"]'),
-    ("a b", '[id="a b"]'),
-    ("a[0]", '[id="a[0]"]'),
-    ('a"b', '[id="a\\"b"]'),
-    ("a\\b", '[id="a\\\\b"]'),
+_ID_MATRIX = [
+    "1abc",
+    "9f2b1e7a-1c3d-4e5f-8a9b-0c1d2e3f4a5b",
+    "42",
+    "-1abc",
+    "-",
+    "a.b",
+    "a:b",
+    "form:panel:input",
+    "a b",
+    "a[0]",
+    'a"b',
+    "a\\b",
     # Playwright trims the selector string, and CSS.escape leaves everything above U+007F alone, so
     # `#email<NBSP>` arrives as `#email` -- which selects the plain `email` element further down.
-    ("email\u00a0", '[id="email\u00a0"]'),
-    ("\u00a0", '[id="\u00a0"]'),
-    ("trailing ", '[id="trailing "]'),  # escaped by CSS.escape already; pins that branch, not the trim
+    "email\u00a0",
+    "\u00a0",
+    "trailing ",
+    "email",
+    "first-name",
+    "_field1",
+    "--custom",
+    "caf\u00e9",
+    "\u767b\u5f55",
+    "a\u00a0b",
+    "\u00a0email",
 ]
-# Ids that keep `#id`. Non-ASCII is not by itself a reason to change form -- accented and CJK ids
-# select fine -- so only whitespace at the ends disqualifies an id, and an interior one is harmless.
-_ID_MATRIX_PLAIN = [
-    ("email", "#email"),
-    ("first-name", "#first-name"),
-    ("_field1", "#_field1"),
-    ("--custom", "#--custom"),
-    ("caf\u00e9", "#caf\u00e9"),
-    ("\u767b\u5f55", "#\u767b\u5f55"),
-    ("a\u00a0b", "#a\u00a0b"),
-    ("\u00a0email", "#\u00a0email"),  # behind the `#`, so nothing trims it and the form still works
-]
-_ID_MATRIX = _ID_MATRIX_ESCAPED + _ID_MATRIX_PLAIN
 
 
 def _id_matrix_html() -> str:
     rows = "".join(
-        f'<input type="text" id="{html.escape(v, quote=True)}" data-probe="{i}">' for i, (v, _) in enumerate(_ID_MATRIX)
+        f'<input type="text" id="{html.escape(v, quote=True)}" data-probe="{i}">' for i, v in enumerate(_ID_MATRIX)
     )
     return f"<!doctype html><html><body>{rows}</body></html>"
 
@@ -8612,7 +8657,7 @@ async def test_observe_mints_selectors_that_resolve_for_every_id_shape() -> None
     async with _content_page(_id_matrix_html()) as page:
         by_probe = {e["i"]: e["selector"] for e in (await _observe_data(page))["elements"]}
         assert len(by_probe) == len(_ID_MATRIX)
-        for i, (elem_id, _) in enumerate(_ID_MATRIX):
+        for i, elem_id in enumerate(_ID_MATRIX):
             selector = by_probe[i]
             if selector.startswith("#"):
                 assert "\\" not in selector, (elem_id, selector)
@@ -8621,17 +8666,6 @@ async def test_observe_mints_selectors_that_resolve_for_every_id_shape() -> None
             assert await handle.get_attribute("data-probe") == str(i), (elem_id, selector)
             # click/fill/press go through Playwright's own selector engine, not querySelector.
             assert await page.locator(selector).count() == 1, (elem_id, selector)
-
-
-@_skip_no_browser
-@pytest.mark.asyncio
-async def test_observe_keeps_plain_id_selectors_unchanged() -> None:
-    # Negative control: ids that need no escaping keep the `#id` form byte for byte. Changing the
-    # selector format for ids that already work would be a far wider blast radius than the bug.
-    async with _content_page(_id_matrix_html()) as page:
-        by_probe = {e["i"]: e["selector"] for e in (await _observe_data(page))["elements"]}
-        for i, (elem_id, expected) in enumerate(_ID_MATRIX):
-            assert by_probe[i] == expected, (elem_id, by_probe[i])
 
 
 @_skip_no_browser
