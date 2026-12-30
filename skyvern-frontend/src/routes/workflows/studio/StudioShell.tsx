@@ -1244,6 +1244,9 @@ function StudioStage(props: StudioWorkspaceProps) {
             </div>
           )}
           {embedded ? null : <StudioRunNotice />}
+          {embedded || overviewOpen ? null : (
+            <WorkflowRunVerificationCodeForm workflowRunId={runId} />
+          )}
           <div className="flex min-h-0 min-w-0 flex-1">
             {/* Panes keep a fixed DOM order (stable mounts for the canvas, chat and
               stream slots); the CSS order carries the layout order instead, so

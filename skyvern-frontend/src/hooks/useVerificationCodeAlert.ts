@@ -1,4 +1,5 @@
 import { useState, useEffect, useRef, createElement } from "react";
+import { useQueryClient } from "@tanstack/react-query";
 import { toast } from "@/components/ui/use-toast";
 import { VerificationToastContent } from "@/components/VerificationToast";
 
@@ -11,16 +12,34 @@ const TOAST_AUTO_DISMISS_MS = 15_000;
 /** Timer tick interval (ms) */
 const TIMER_TICK_MS = 1_000;
 
-// Module-level set to track which notification tags have already fired,
-// preventing re-notification when navigating to a workflow page that
-// remounts the hook while isWaitingForCode is still true.
-const notifiedTags = new Set<string>();
+type OpenAlert = {
+  toastShown: boolean;
+  browserNotification?: Notification;
+};
+
+// The waits that were alerted to, by notification tag. Module-level, so that a
+// second page that mounts the hook during the same wait doesn't alert again.
+const openAlerts = new Map<string, OpenAlert>();
+
+/** For a person who is about to enter the code: no more alerts to this wait. */
+function muteVerificationCodeAlert(notificationTag: string) {
+  const alert = openAlerts.get(notificationTag);
+  if (!alert) return;
+  alert.toastShown = true;
+  alert.browserNotification?.close();
+}
+
+function closeVerificationCodeAlert(notificationTag: string) {
+  muteVerificationCodeAlert(notificationTag);
+  openAlerts.delete(notificationTag);
+}
 
 type UseVerificationCodeAlertOptions = {
   isWaitingForCode: boolean;
   pollingStartedAt: string | null | undefined;
   label: string;
   notificationTag: string;
+  /** Where the toast leads. Without it there is none: the banner is on the page. */
   navigateUrl?: string;
 };
 
@@ -38,18 +57,13 @@ function useVerificationCodeAlert({
   navigateUrl,
 }: UseVerificationCodeAlertOptions): UseVerificationCodeAlertReturn {
   const [timeRemaining, setTimeRemaining] = useState<number | null>(null);
-  const toastDismissRef = useRef<(() => void) | null>(null);
+  const sawWaitRef = useRef(false);
+  const queryClient = useQueryClient();
 
   // Countdown timer — reset when waiting state changes
   useEffect(() => {
     if (!isWaitingForCode || !pollingStartedAt) {
       setTimeRemaining(null);
-      if (!isWaitingForCode) {
-        notifiedTags.delete(notificationTag);
-      }
-      // Dismiss toast immediately when no longer waiting for code
-      toastDismissRef.current?.();
-      toastDismissRef.current = null;
       return;
     }
 
@@ -77,14 +91,26 @@ function useVerificationCodeAlert({
     updateTimer();
     const interval = setInterval(updateTimer, TIMER_TICK_MS);
     return () => clearInterval(interval);
-  }, [isWaitingForCode, pollingStartedAt, notificationTag]);
+  }, [isWaitingForCode, pollingStartedAt]);
 
-  // Browser notification + in-app toast (fire once per waiting transition)
+  // OS-level browser notification (fires once per waiting transition)
   useEffect(() => {
-    if (!isWaitingForCode || notifiedTags.has(notificationTag)) return;
-    notifiedTags.add(notificationTag);
+    if (!isWaitingForCode) {
+      // A page can open with an older copy of the run, from before the wait:
+      // only one that saw the wait takes its alert back.
+      if (sawWaitRef.current) {
+        closeVerificationCodeAlert(notificationTag);
+        // Else the next page would still alert to the wait that is over.
+        queryClient.invalidateQueries({ queryKey: ["verificationRequests"] });
+      }
+      sawWaitRef.current = false;
+      return;
+    }
+    sawWaitRef.current = true;
+    if (openAlerts.has(notificationTag)) return;
 
-    // OS-level browser notification
+    const alert: OpenAlert = { toastShown: false };
+    openAlerts.set(notificationTag, alert);
     if (typeof Notification !== "undefined") {
       if (Notification.permission === "default") {
         Notification.requestPermission();
@@ -92,7 +118,7 @@ function useVerificationCodeAlert({
       if (Notification.permission === "granted") {
         try {
           const notification = new Notification("2FA Code Required", {
-            body: `${label} needs a verification code to continue.`,
+            body: `${label} is waiting for a login code.`,
             icon: "/favicon.png",
             tag: notificationTag,
             requireInteraction: true,
@@ -101,14 +127,20 @@ function useVerificationCodeAlert({
             window.focus();
             notification.close();
           };
+          alert.browserNotification = notification;
         } catch (e) {
           console.error("Failed to create notification:", e);
         }
       }
     }
+  }, [isWaitingForCode, label, notificationTag, queryClient]);
 
-    // In-app toast — uses VerificationToastContent for clean JSX rendering
-    const result = toast({
+  // In-app toast, once per wait — uses VerificationToastContent for clean JSX rendering
+  useEffect(() => {
+    const alert = openAlerts.get(notificationTag);
+    if (!isWaitingForCode || !navigateUrl || !alert || alert.toastShown) return;
+    alert.toastShown = true;
+    const { dismiss } = toast({
       variant: "default",
       className: "border-warning/50",
       duration: TOAST_AUTO_DISMISS_MS,
@@ -117,8 +149,7 @@ function useVerificationCodeAlert({
         navigateUrl,
       }),
     });
-
-    toastDismissRef.current = result.dismiss;
+    return dismiss;
   }, [isWaitingForCode, label, notificationTag, navigateUrl]);
 
   const isTimeCritical =
@@ -128,5 +159,9 @@ function useVerificationCodeAlert({
   return { timeRemaining, isTimeCritical, isTimedOut };
 }
 
-export { useVerificationCodeAlert };
+export {
+  closeVerificationCodeAlert,
+  muteVerificationCodeAlert,
+  useVerificationCodeAlert,
+};
 export type { UseVerificationCodeAlertOptions, UseVerificationCodeAlertReturn };

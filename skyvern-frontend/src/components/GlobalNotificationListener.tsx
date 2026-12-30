@@ -1,49 +1,56 @@
-import { useVerificationCodeAlert } from "@/hooks/useVerificationCodeAlert";
+import { useEffect, useState } from "react";
+import { useLocation } from "react-router-dom";
 import {
-  useNotificationStream,
+  closeVerificationCodeAlert,
+  useVerificationCodeAlert,
+} from "@/hooks/useVerificationCodeAlert";
+import {
+  useVerificationRequests,
   type VerificationRequest,
-} from "@/hooks/useNotificationStream";
-
-function notificationLabel(req: VerificationRequest): string {
-  if (req.task_id) return `Task "${req.task_id}"`;
-  if (req.workflow_run_id) return `Agent run "${req.workflow_run_id}"`;
-  return "Run";
-}
-
-function notificationNavigateUrl(req: VerificationRequest): string | undefined {
-  if (req.workflow_run_id) return `/runs/${req.workflow_run_id}/overview`;
-  if (req.task_id) return `/runs/${req.task_id}/actions`;
-  return undefined;
-}
+} from "@/hooks/useVerificationRequests";
 
 /**
- * Invisible component that fires toast / browser notification / sound
- * for a single active 2FA request. No banner UI — that lives on the
- * per-page detail components only.
+ * Invisible component that fires toast / browser notification
+ * for a single active 2FA request. The run's own pages, which have its id in
+ * their address, show the banner instead of the toast.
  */
 function VerificationCodeHandler({ req }: { req: VerificationRequest }) {
-  const key = req.task_id ?? req.workflow_run_id ?? "";
+  const { pathname, search } = useLocation();
+  const isOnRunPage = `${pathname}${search}`.includes(req.workflow_run_id);
+  const notificationTag = `2fa-required-${req.workflow_run_id}`;
   useVerificationCodeAlert({
     isWaitingForCode: true,
-    pollingStartedAt: req.polling_started_at ?? null,
-    label: notificationLabel(req),
-    notificationTag: `2fa-required-${key}`,
-    navigateUrl: notificationNavigateUrl(req),
+    pollingStartedAt: req.verification_code_polling_started_at,
+    label: `"${req.workflow_title}"`,
+    notificationTag,
+    navigateUrl: isOnRunPage
+      ? undefined
+      : `/runs/${req.workflow_run_id}/overview`,
   });
+  useEffect(
+    () => () => closeVerificationCodeAlert(notificationTag),
+    [notificationTag],
+  );
   return null;
 }
 
-function GlobalNotificationListener() {
-  const { verificationRequests } = useNotificationStream();
+/** A run that asks for a second code alerts a second time. */
+function RunRequests({ req }: { req: VerificationRequest }) {
+  const startedAt = req.verification_code_polling_started_at;
+  const [alertedAt, setAlertedAt] = useState(startedAt);
+  // The start moves back when the same wait gets shorter: that's no new request.
+  if (startedAt > alertedAt) setAlertedAt(startedAt);
+  return <VerificationCodeHandler key={alertedAt} req={req} />;
+}
 
-  if (verificationRequests.length === 0) return null;
+function GlobalNotificationListener() {
+  const verificationRequests = useVerificationRequests();
 
   return (
     <>
-      {verificationRequests.map((req) => {
-        const key = req.task_id ?? req.workflow_run_id ?? "";
-        return <VerificationCodeHandler key={key} req={req} />;
-      })}
+      {verificationRequests.map((req) => (
+        <RunRequests key={req.workflow_run_id} req={req} />
+      ))}
     </>
   );
 }
