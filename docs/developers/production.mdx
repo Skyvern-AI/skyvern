@@ -122,7 +122,7 @@ The body is the run object that `get_run` returns. Agent-run webhooks also carry
 
 Agent runs also carry `failure_category`, described in [Error handling](#error-handling). The full schema is in the [API reference](/api-reference).
 
-If a task has Skyvern 3.0 create an account and gives no password, Skyvern makes one and returns it in `output` as `new_account_password`. In an agent run, it's in the output of the block that created the account: `output.<block label>_output.extracted_information.new_account_password`.
+If a task has Skyvern 3.0 create an account and gives no password, Skyvern makes one and returns it in `output` as `new_account_password`. It does the same if the task lets it choose a new password for an existing account. You also get the password if the site refused it or the run failed, so an existing account can still have its old one. If Skyvern used more than one, `new_account_passwords` lists them all. In an agent run, it's in the output of the block that created the account or changed the password: `output.<block label>_output.extracted_information.new_account_password`.
 
 A browser block that runs on Skyvern 3.0 has limits: 30 minutes, its step budget, and caps on the AI's turns, tool calls, and tokens. When it reaches one, the AI gets one last turn to answer. If it answers that the goal is done, the block stays `completed`, and `limit_reached` in the block's output names the limit:
 

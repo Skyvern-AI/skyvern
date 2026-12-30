@@ -52,6 +52,7 @@ from skyvern.forge.taskv3.engine import (
     OPAQUE_URL_GUIDANCE,
     PAGE_FREE_SYSTEM_PROMPT,
     SYSTEM_PROMPT,
+    SYSTEM_PROMPT_WITH_PASSWORD_TOOL,
     coerce_v3_parameters,
     model_input_token_limit,
     run_task_v3_agent_loop,
@@ -2872,6 +2873,13 @@ def test_system_prompts_are_pinned() -> None:
     assert hashlib.sha256(PAGE_FREE_SYSTEM_PROMPT.encode()).hexdigest() == _PAGE_FREE_SYSTEM_PROMPT_SHA256, (
         message.format("PAGE_FREE_SYSTEM_PROMPT")
     )
+    # Pinned as an exact edit of the hashed base, since CodeQL flags any hash of a value whose name says "password".
+    expected_with_tool = SYSTEM_PROMPT.replace(
+        "or credentials and secrets,",
+        "PINs, codes, or credentials and secrets other than a password that `create_account_password` makes,",
+    )
+    assert expected_with_tool != SYSTEM_PROMPT
+    assert SYSTEM_PROMPT_WITH_PASSWORD_TOOL == expected_with_tool, message.format("SYSTEM_PROMPT_WITH_PASSWORD_TOOL")
 
 
 @pytest.mark.asyncio

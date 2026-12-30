@@ -609,7 +609,9 @@ class TestRedactSensitiveFields:
         result = redact_sensitive_fields({"payload": original})
         assert result["payload"] == original
 
-    @pytest.mark.parametrize("value", ["ordinary text", "123", "true", '"json string"'])
+    @pytest.mark.parametrize(
+        "value", ["ordinary text", "123", "true", '"json string"', pytest.param("9" * 4301, id="past-digit-limit")]
+    )
     def test_preserves_non_object_strings(self, value: str) -> None:
         assert redact_sensitive_fields({"message": value, "status": "ok"}) == {
             "message": value,
@@ -802,6 +804,26 @@ class TestSanitizeResponseBody:
                     "detail": "download failed for https://api.skyvern.com/v1/artifacts/art_err/content after 3 retries; "
                     "https://storage.invalid/c.pdf?[query:sig]"
                 },
+            ),
+            (
+                json.dumps(
+                    {
+                        "detail": json.dumps(
+                            {"n": '{"u": "/v1/artifacts/art_err/content?kid=k1&sig=sk-123", "password": "sk-123"}'}
+                        )
+                    }
+                ),
+                {"detail": json.dumps({"n": '{"u": "/v1/artifacts/art_err/content", "password": "****"}'})},
+            ),
+            (
+                json.dumps({"detail": r"no file at https:\/\/user:sk-123@storage.invalid\/c.pdf#sk-123"}),
+                {"detail": "no file at https://storage.invalid/c.pdf"},
+            ),
+            (json.dumps({"detail": '{"n": {"password": "sk-123"}, "n": 1}'}), {"detail": '{"n": 1}'}),
+            (json.dumps({"detail": '{"password": "sk-123", "n": ' + "9" * 4301 + "}"}), {"detail": REDACTED}),
+            (
+                '{"detail":[{"loc":"sk-123","msg":"Field required"}],"other_fields":"sk-123"}',
+                {"detail": [{"loc": REDACTED, "msg": "Field required"}], "other_fields": REDACTED},
             ),
             ("plain text with sk-123", REDACTED),
         ],

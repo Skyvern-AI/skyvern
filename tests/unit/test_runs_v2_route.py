@@ -936,6 +936,7 @@ async def test_retry_workflow_run_preserves_recipe_trigger_and_derives_ordinary_
     browser_session_id = None if clear_browser_resources else "pbs_123"
     browser_profile_id = None if clear_browser_resources else "bprof_123"
     browser_address = None if clear_browser_resources else "http://127.0.0.1:9222"
+    parent_workflow_run_id = "wr_parent" if clear_browser_resources else None
     original_run = SimpleNamespace(
         workflow_run_id="wr_original",
         workflow_id="wf_original",
@@ -962,6 +963,7 @@ async def test_retry_workflow_run_preserves_recipe_trigger_and_derives_ordinary_
         ignore_inherited_workflow_system_prompt=True,
         trigger_type=original_trigger_type,
         otp_request_id=None,
+        parent_workflow_run_id=parent_workflow_run_id,
     )
     # A guarded retry creates a marked run, stored as running before it starts.
     retried_status = WorkflowRunStatus.running if guarded_retry else WorkflowRunStatus.created
@@ -994,7 +996,9 @@ async def test_retry_workflow_run_preserves_recipe_trigger_and_derives_ordinary_
         ),
     )
     mock_tags = SimpleNamespace(
-        get_active_grouped_tags_for_run=AsyncMock(return_value={"env": "prod", "skyvern.platform": "example-platform"})
+        get_active_grouped_tags_for_run=AsyncMock(
+            return_value={"env": "prod", "skyvern.platform": "example-platform", "skyvern.event_inputs": "customer"}
+        )
     )
     mock_debug = SimpleNamespace(has_block_run_for_workflow_run=AsyncMock(return_value=False))
     mock_database = SimpleNamespace(workflow_runs=mock_workflow_runs, debug=mock_debug, tags=mock_tags)
@@ -1120,6 +1124,8 @@ async def test_retry_workflow_run_preserves_recipe_trigger_and_derives_ordinary_
     assert call_kwargs["workflow_request"].run_with == "code"
     assert call_kwargs["workflow_request"].ai_fallback is True
     assert call_kwargs["workflow_request"].run_metadata == {"env": "prod"}
+    # A parent run can have read an input on a page.
+    assert call_kwargs["event_inputs"] == ("every-input" if parent_workflow_run_id else "customer")
 
     assert response.run_id == "wr_retry"
     assert response.status == ("queued" if guarded_retry else "created")
@@ -1239,6 +1245,7 @@ async def test_retry_workflow_run_replays_template_runs_as_templates(monkeypatch
         debug_session_id=None,
         code_gen=None,
         ignore_inherited_workflow_system_prompt=False,
+        parent_workflow_run_id=None,
     )
     retried_run = SimpleNamespace(
         workflow_run_id="wr_template_retry",
@@ -1309,7 +1316,9 @@ async def test_retry_workflow_run_replays_template_runs_as_templates(monkeypatch
     assert run_workflow_mock.call_args.kwargs["template"] is True
     assert run_workflow_mock.call_args.kwargs["version"] == 3
     assert run_workflow_mock.call_args.kwargs["ignore_inherited_workflow_system_prompt"] is False
-    assert run_workflow_mock.call_args.kwargs["workflow_request"].run_metadata is None
+    call_kwargs = run_workflow_mock.call_args.kwargs
+    assert call_kwargs["workflow_request"].run_metadata is None
+    assert call_kwargs["event_inputs"] == "every-input"
     assert run_workflow_mock.call_args.kwargs["tag_write_context"].caller_id == "user_123"
     mock_workflow_service.get_workflow.assert_awaited_once_with(
         workflow_id="wf_template",

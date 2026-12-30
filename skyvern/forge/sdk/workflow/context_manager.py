@@ -50,7 +50,7 @@ from skyvern.forge.sdk.api.azure import AsyncAzureVaultClient
 from skyvern.forge.sdk.api.files import _sibling_filename, resolve_run_download_id
 from skyvern.forge.sdk.core import skyvern_context
 from skyvern.forge.sdk.credential_site_policy import LoginSite
-from skyvern.forge.sdk.db.enums import OrganizationAuthTokenType, WorkflowRunStatus
+from skyvern.forge.sdk.db.enums import OrganizationAuthTokenType, WorkflowRunStatus, WorkflowRunTriggerType
 from skyvern.forge.sdk.schemas.credentials import CredentialVaultType, PasswordCredential
 from skyvern.forge.sdk.schemas.files import FileInfo
 from skyvern.forge.sdk.schemas.organizations import Organization
@@ -76,6 +76,7 @@ from skyvern.forge.sdk.services.credentials import (
 from skyvern.forge.sdk.services.onepassword_token_service import resolve_onepassword_token
 from skyvern.forge.sdk.services.request_principal import scoped_api_key_id_from_actor
 from skyvern.forge.sdk.workflow.block_notes import (
+    NOTES_SECTION_HEADER,
     block_opts_out_of_workflow_prompt,
     definition_step_notes,
     format_notes_section,
@@ -111,7 +112,21 @@ from skyvern.forge.sdk.workflow.models.parameter import (
     WorkflowParameterType,
     is_secret_input_parameter,
 )
-from skyvern.forge.sdk.workflow.page_derived_templates import RootClass, classify_roots
+from skyvern.forge.sdk.workflow.models.tags import (
+    EVENT_INPUTS_RUN_TAG_KEY,
+    EVERY_INPUT,
+    event_input_names,
+    event_inputs_of_run,
+)
+from skyvern.forge.sdk.workflow.page_derived_templates import (
+    NO_RENDER_RECORD,
+    PageDerivedRender,
+    RootClass,
+    classify_roots,
+    owner_render,
+    render_page_derived,
+    strip_segments,
+)
 from skyvern.forge.sdk.workflow.response_value_caps import is_non_completed_envelope
 from skyvern.schemas.emails import EmailTransport
 from skyvern.schemas.workflows import BlockStatus, BlockType
@@ -734,6 +749,8 @@ class WorkflowRunContext:
     # The run's own outcome, set before the any-outcome block runs; the summary reports it over block statuses.
     run_status: WorkflowRunStatus | None = None
     run_failure_reason: str | None = None
+    # The names of the inputs that an event filled in this run, set before its first block.
+    event_inputs: frozenset[str] = frozenset()
 
     @classmethod
     async def init(
@@ -1009,8 +1026,14 @@ class WorkflowRunContext:
         self.page_derived_loop_labels: set[str] = set()
         # ContextParameter keys a page-derived loop wrote. Never cleared: the value outlives the loop.
         self.page_derived_context_keys: set[str] = set()
+        # ContextParameter keys that a loop wrote, and whether an event filled the list that it ran over.
+        self.event_filled_context_keys: dict[str, bool] = {}
         # Page-derived roots the effective workflow_system_prompt reads, set when it is resolved.
         self.workflow_system_prompt_page_roots: dict[str, RootClass] = {}
+        # The ``(is_page, text)`` runs of the effective workflow_system_prompt's parts, and by label of each block's
+        # notes as last rendered.
+        self._workflow_system_prompt_segments: list[tuple[tuple[bool, str], ...]] = []
+        self._block_notes_segments: dict[str, tuple[tuple[bool, str], ...]] = {}
         self._aws_client = aws_client
         self.organization_id: str | None = None
         self.browser_session_id: str | None = None
@@ -1401,11 +1424,13 @@ class WorkflowRunContext:
 
     def _render_block_notes(self, raw: str, label: str) -> str:
         """Keep page data and credentials unrendered; a note must never fail its step."""
+        # Notes that stay unrendered are their author's words only.
+        self._block_notes_segments[label] = ((False, raw),)
         if "{" not in raw:
             return raw
         try:
             template = jinja_sandbox_env.from_string(raw)
-            names = jinja2_meta.find_undeclared_variables(jinja_sandbox_env.parse(raw))
+            names = get_jinja_template_variable_roots(raw, jinja_sandbox_env)
             credential_keys = {
                 key
                 for key, parameter in self.parameters.items()
@@ -1424,7 +1449,7 @@ class WorkflowRunContext:
             template_data.update(
                 {key: value for key, value in self.get_block_metadata(label).items() if key in _LOOP_TEMPLATE_KEYS}
             )
-            if names - template_data.keys():
+            if names - template_data.keys() - jinja_sandbox_env.globals.keys():
                 return raw
             rendered = template.render(template_data)
             register_secret_derived_output(
@@ -1436,7 +1461,10 @@ class WorkflowRunContext:
                 excluded_secret_ids=self.agent_unmasked_platform_secret_ids(),
                 login_identifier_secret_ids=self.login_identifier_secret_ids,
             )
-            return rendered.strip() or raw
+            if notes := rendered.strip():
+                render = render_page_derived(raw, rendered, jinja_sandbox_env, template_data, self, label)
+                self._block_notes_segments[label] = strip_segments(render.strict_segments or ((True, rendered),))
+            return notes or raw
         except Exception:
             LOG.warning(
                 "Block notes did not render; sending them unrendered",
@@ -1479,27 +1507,36 @@ class WorkflowRunContext:
         inherited = (
             self.inherited_workflow_system_prompt if isinstance(self.inherited_workflow_system_prompt, str) else None
         )
-        inherited_resolved = self.render_workflow_level_template(inherited) if inherited else None
-        own_resolved = self.render_workflow_level_template(own_raw) if own_raw else None
+        parts: list[str] = []
         self.workflow_system_prompt_page_roots = {}
+        self._workflow_system_prompt_segments = []
         for raw in (inherited, own_raw):
             if raw:
-                self.workflow_system_prompt_page_roots.update(
-                    classify_roots(
-                        jinja2_meta.find_undeclared_variables(jinja_sandbox_env.parse(raw)),
-                        self,
-                        None,
-                        jinja_sandbox_env,
-                    )
-                )
-        parts = [p for p in (inherited_resolved, own_resolved) if p]
+                part, render = self.render_workflow_level_template(raw)
+                self.workflow_system_prompt_page_roots.update(render.root_classes)
+                if part:
+                    parts.append(part)
+                    self._workflow_system_prompt_segments.append(render.strict_segments or ((True, part),))
         resolved = "\n\n".join(parts) if parts else None
         self._effective_workflow_system_prompt_cache = resolved
         self._effective_workflow_system_prompt_resolved = True
         return resolved
 
-    def render_workflow_level_template(self, raw_template: str) -> str:
-        """Render a Jinja template against workflow-scoped variables only.
+    def system_prompt_render(self, system_prompt: str, notes_label: str | None) -> PageDerivedRender:
+        """What a page or an event wrote in a task's system prompt, which is made of the workflow's prompt and of the
+        notes of the block ``notes_label``. Any other text has no known source."""
+        rules, notes = self._workflow_system_prompt_segments, self._block_notes_segments.get(notes_label or "")
+        section = [((False, f"{NOTES_SECTION_HEADER}\n"), *notes)] if notes else []
+        for parts in (rules, section, [*rules, *section]):
+            joined = [run for part in parts for run in ((False, "\n\n"), *part)][1:]
+            # Hidden as in the task row.
+            segments = tuple(skyvern_context.redact_new_account_passwords(joined))
+            if "".join(text for _, text in segments) == system_prompt:
+                return PageDerivedRender(status="marked", segments=segments, strict_segments=segments)
+        return NO_RENDER_RECORD
+
+    def render_workflow_level_template(self, raw_template: str) -> tuple[str, PageDerivedRender]:
+        """Render a Jinja template against workflow-scoped variables only, and tell what in it a page or an event wrote.
 
         Shared by every path that resolves the workflow-level workflow_system_prompt
         (block execution, script-path ai_extract) so both produce the same string —
@@ -1507,7 +1544,7 @@ class WorkflowRunContext:
         a workflow-wide prompt has no single "current block" to bind against.
         """
         if not raw_template:
-            return raw_template
+            return raw_template, owner_render(raw_template)
 
         template_data: dict[str, Any] = self.values.copy()
         template_data.setdefault("workflow_title", self.workflow_title)
@@ -1558,7 +1595,7 @@ class WorkflowRunContext:
             excluded_secret_ids=self.agent_unmasked_platform_secret_ids(),
             login_identifier_secret_ids=self.login_identifier_secret_ids,
         )
-        return rendered
+        return rendered, render_page_derived(raw_template, rendered, jinja_sandbox_env, template_data, self, None)
 
     async def _should_include_secrets_in_templates(self) -> bool:
         """
@@ -3609,6 +3646,7 @@ class WorkflowContextManager:
         attempt_number: int = 1,
         parent_workflow_run_id: str | None = None,
         requested_by: str | None = None,
+        trigger_type: WorkflowRunTriggerType | None = None,
     ) -> WorkflowRunContext:
         powerbi_hop_tokens: Mapping[str, str] = {}
         powerbi_hop_refusals: Mapping[str, str] = {}
@@ -3669,6 +3707,21 @@ class WorkflowContextManager:
             powerbi_hop_tokens=powerbi_hop_tokens,
             powerbi_hop_refusals=powerbi_hop_refusals,
         )
+        if workflow_parameter_tuples:
+            # If the tags can't be read, every input counts as filled by an event.
+            run_tags = {EVENT_INPUTS_RUN_TAG_KEY: EVERY_INPUT}
+            try:
+                run_tags = await app.DATABASE.tags.get_active_grouped_tags_for_run(
+                    workflow_run_id=workflow_run_id, organization_id=organization.organization_id
+                )
+            except Exception:
+                LOG.warning(
+                    "Failed to read which inputs an event filled", workflow_run_id=workflow_run_id, exc_info=True
+                )
+            workflow_run_context.event_inputs = event_input_names(
+                event_inputs_of_run(run_tags, trigger_type),
+                (parameter.key for parameter, _ in workflow_parameter_tuples),
+            )
         self.workflow_run_contexts[workflow_run_id] = workflow_run_context
         # A started run can use its parent's browser, and that browser's network log is stored with the parent.
         ancestor_id = parent_workflow_run_id

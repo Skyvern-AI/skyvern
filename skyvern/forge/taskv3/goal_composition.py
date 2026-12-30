@@ -10,7 +10,7 @@ from __future__ import annotations
 import itertools
 import json
 import re
-from bisect import bisect_left
+from bisect import bisect_left, bisect_right
 from collections.abc import Collection
 from dataclasses import dataclass, field, replace
 from typing import TYPE_CHECKING, Any, Awaitable, Callable
@@ -22,6 +22,7 @@ from skyvern.forge.sdk.workflow.page_derived_templates import (
     UNVERIFIED_ROOT_CLASSES,
     PageDerivedRender,
 )
+from skyvern.forge.taskv3.customer_text import LEFT_OUT
 from skyvern.forge.taskv3.opaque_refs import is_signed_url, url_spans_in_text
 from skyvern.schemas.workflows import BlockStatus, BlockType
 from skyvern.utils.token_counter import count_tokens
@@ -101,11 +102,11 @@ def _join_crossing_signed_urls(segments: tuple[tuple[bool, str], ...]) -> tuple[
     page = [is_page for is_page, part in segments for _ in part]
     # Every boundary that touches a page span, so two adjacent page values that together spell one URL are joined too.
     ends = list(itertools.accumulate(len(part) for _, part in segments))
-    edges = {ends[i] for i in range(len(segments) - 1) if segments[i][0] or segments[i + 1][0]}
+    edges = [ends[i] for i in range(len(segments) - 1) if segments[i][0] or segments[i + 1][0]]
     crossing = [
         (start, end)
         for start, end in url_spans_in_text(text)
-        if any(start < edge < end for edge in edges) and is_signed_url(text[start:end])
+        if bisect_right(edges, start) < bisect_left(edges, end) and is_signed_url(text[start:end])
     ]
     if not crossing:
         return segments
@@ -189,6 +190,21 @@ def goal_sources(fields: dict[str, str | None], presented: dict[str, PresentedFi
         if page_parts:
             page[name] = page_parts
     return GoalSources(owner, page)
+
+
+def customer_texts(fields: dict[str, str | None], renders: dict[str, PageDerivedRender]) -> dict[str, str]:
+    """What the customer surely wrote in each field, with ``LEFT_OUT`` where a page's or an event's value stands, also
+    an empty one. It stands for all of a field without a record of its own text: its source isn't known."""
+    texts: dict[str, str] = {}
+    for name, value in fields.items():
+        if not value:
+            continue
+        segments = renders.get(name, NO_RENDER_RECORD).strict_segments or ()
+        if "".join(part for _, part in segments) != value:
+            segments = ((True, value),)
+        segments = _join_crossing_signed_urls(segments)
+        texts[name] = "".join(LEFT_OUT if is_page else part for is_page, part in segments)
+    return texts
 
 
 @dataclass(frozen=True)

@@ -121,7 +121,7 @@ Top-level blocks that never ran are listed in the timeline as greyed rows with a
 | Video of the run | **Browser** pane → **Recording** |
 | Screenshots | **Browser** pane → **Screenshots** |
 | Extracted data (JSON) | **Run** pane → **Outputs** → **Extracted information** or **Run outputs** |
-| Password that Skyvern 3.0 made for a new account | **Run** pane → **Outputs**: `new_account_password` in the output of the block that created the account |
+| Password that Skyvern 3.0 made | **Run** pane → **Outputs**: `new_account_password` in the output of the block that created the account or changed the password. It's also there if the site refused it or the run failed |
 | Files the agent downloaded | **Run** pane → **Outputs** → **Downloaded files**. Click a file to download it. |
 
 To pull artifacts from code, call `GET /v1/runs/{run_id}/artifacts`. Each artifact comes with a `signed_url` you can download from. Filter with `artifact_type`, for example `recording` or `screenshot_final`:

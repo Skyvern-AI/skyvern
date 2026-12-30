@@ -4798,8 +4798,8 @@ async def run_agent_tool_loop(
     )
     target_site_document_check = initial_target_document_check if target_site_failure_status is not None else None
     target_site_download_baseline: frozenset[str] | None = None
-    # A password that this block makes sets up an account, and a form can ask for it several times. One from an earlier
-    # block signs in, so only that one counts against CREDENTIAL_SUBMIT_BUDGET.
+    # A form can ask several times for the password of an account that this block creates. One from an earlier block, or
+    # for an account that was there before, can lock the account, so it counts against CREDENTIAL_SUBMIT_BUDGET.
     earlier_passwords = frozenset(skyvern_context.new_account_passwords())
     st = LoopState(
         max_turns=max_turns,
@@ -6543,7 +6543,7 @@ async def run_agent_tool_loop(
             # so a type that pressed Enter submits the value it just entered.
             if spec is not None:
                 if tool_name in CREDENTIAL_ENTRY_TOOLS and result.status == "ok":
-                    made_here = skyvern_context.new_account_passwords().keys() - earlier_passwords
+                    made_here = skyvern_context.sign_up_passwords() - earlier_passwords
                     exempt = set(login_budget_exempt_tokens()) if login_budget_exempt_tokens is not None else set()
                     st.credentials_entered |= (
                         _credential_placeholders(args) - swapped_literal_tokens - exempt - made_here

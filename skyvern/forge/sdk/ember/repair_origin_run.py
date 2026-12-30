@@ -45,6 +45,7 @@ from skyvern.forge.sdk.workflow.models.block import (
     get_all_blocks,
 )
 from skyvern.forge.sdk.workflow.models.parameter import WorkflowParameter
+from skyvern.forge.sdk.workflow.models.tags import EVERY_INPUT, event_input_names, event_inputs_of_run
 from skyvern.forge.sdk.workflow.models.workflow import (
     EMBER_TEST_WORKFLOW_CREATOR,
     Workflow,
@@ -375,6 +376,7 @@ class RepairTurnContext(Protocol):
     last_run_browser_workflow_run_id: str | None
     last_run_binding_unavailable_reason: str | None
     repair_origin_input_values: tuple[tuple[WorkflowParameter, WorkflowRunParameter], ...]
+    repair_origin_event_inputs: frozenset[str]
     repair_origin_is_copilot_run: bool
     repair_origin_outputs: OutputCarrier
     repair_origin_outputs_run_id: str | None
@@ -512,7 +514,7 @@ def _named_version_refusal(run_workflow: Workflow, run: WorkflowRun) -> OriginOu
 
 
 async def origin_run_can_make_password(binding: RepairOriginBinding) -> bool:
-    """Whether the inherited run, or a run that it started, could make a password for a new account. It counts as one
+    """Whether the inherited run, or a run that it started, could make a password for an account. It counts as one
     that could if it is not over yet, if another run started it, or if the blocks that it executed are not known."""
     run = binding.run
     # Until a run is over, its workflow can be saved again with other blocks. A run that another run started shares the
@@ -771,6 +773,21 @@ async def use_named_output_source(ctx: RepairTurnContext, workflow_run_id: str |
         _named_output_source.reset(token)
 
 
+async def _event_inputs_of_origin(run: WorkflowRun) -> str | None:
+    """The tag that names the inputs of the run that an event filled, for the test runs that take its inputs over."""
+    # What a parent run passed on can come from a page, and a test run has no parent to tell so.
+    if run.parent_workflow_run_id is not None:
+        return EVERY_INPUT
+    try:
+        tags = await app.DATABASE.tags.get_active_grouped_tags_for_run(
+            workflow_run_id=run.workflow_run_id, organization_id=run.organization_id
+        )
+    except Exception:
+        LOG.warning("ember_repair_origin_event_inputs_unavailable", workflow_run_id=run.workflow_run_id, exc_info=True)
+        return EVERY_INPUT
+    return event_inputs_of_run(tags, run.trigger_type)
+
+
 async def seed_repair_origin_run(ctx: RepairTurnContext, *, workflow_run_id: str | None) -> RepairOriginBinding:
     """Seed the turn's last-run identity from the run it was opened about, before it acts.
 
@@ -812,6 +829,11 @@ async def seed_repair_origin_run(ctx: RepairTurnContext, *, workflow_run_id: str
                 error_type=type(exc).__name__,
             )
     ctx.repair_origin_input_values = origin_input_values
+    ctx.repair_origin_event_inputs = frozenset()
+    if origin_input_values and binding.run is not None:
+        ctx.repair_origin_event_inputs = event_input_names(
+            await _event_inputs_of_origin(binding.run), (parameter.key for parameter, _ in origin_input_values)
+        )
     ctx.repair_origin_is_copilot_run = binding.ember_run
     # A Copilot test run or a debugger block run may itself have been seeded, so neither is ever an
     # output origin and the turn plans exactly as with no origin.

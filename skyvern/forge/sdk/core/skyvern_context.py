@@ -1087,8 +1087,10 @@ class SkyvernContext:
     # per task on the assumption blocks run sequentially; a parallel block type must single-flight
     # this like workflow_block_engine_lock or one task's refs stomp another's mid-flight.
     opaque_url_refs: dict[str, str] = field(default_factory=dict)
-    # Placeholder -> the password v3 made for a new account. Kept for the whole run: a later block may sign in with it.
+    # Placeholder -> the password v3 made for an account. Kept for the whole run: a later block may sign in with it.
     new_account_passwords: dict[str, str] = field(default_factory=dict, repr=False)
+    # Of these, the placeholders of passwords for accounts that this run creates.
+    sign_up_passwords: set[str] = field(default_factory=builtins.set, repr=False)
     # Placeholder -> the site where that password was typed first, which is the site of its account.
     new_account_password_sites: dict[str, str] = field(default_factory=dict, repr=False)
     refresh_working_page: bool = False
@@ -2274,6 +2276,11 @@ def current() -> SkyvernContext | None:
 def new_account_passwords() -> dict[str, str]:
     context = current()
     return context.new_account_passwords if context is not None else {}
+
+
+def sign_up_passwords() -> builtins.set[str]:
+    context = current()
+    return context.sign_up_passwords if context is not None else builtins.set()
 
 
 def holds_new_account_password(text: str | None) -> bool:
