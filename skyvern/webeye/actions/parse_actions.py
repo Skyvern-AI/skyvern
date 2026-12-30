@@ -516,19 +516,21 @@ async def parse_cua_actions(
                     )
 
             match action_type:
-                case "click":
-                    button = cua_action.button
-                    if button != "left" and button != "right":
-                        button = "left"
-                    reasoning = reasoning or f"Click at: ({cua_action.x}, {cua_action.y})"
+                case "click" | "double_click":
+                    double_click = action_type == "double_click"
+                    button = "right" if cua_action.type == "click" and cua_action.button == "right" else "left"
+                    label = "Double click" if double_click else "Click"
+                    description = f"{label} at: ({cua_action.x}, {cua_action.y})"
+                    reasoning = reasoning or description
                     action = ClickAction(
                         element_id="",
                         x=cua_action.x,
                         y=cua_action.y,
                         button=button,
+                        repeat=2 if double_click else 1,
                         reasoning=reasoning,
                         intention=reasoning,
-                        response=f"Click at: ({cua_action.x}, {cua_action.y})",
+                        response=description,
                     )
                 case "scroll":
                     reasoning = reasoning or f"Scroll by: ({cua_action.x}, {cua_action.y})"

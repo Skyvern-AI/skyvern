@@ -3,6 +3,7 @@ from typing import Any
 from unittest.mock import AsyncMock, MagicMock
 
 import pytest
+from openai.types.responses.response_computer_tool_call import ActionClick, ActionDoubleClick
 from pydantic import TypeAdapter, ValidationError
 from structlog.testing import capture_logs
 
@@ -115,6 +116,31 @@ def test_parse_actions_does_not_log_malformed_response_content(monkeypatch: pyte
     assert isinstance(actions[0], NullAction)
     assert sentinel not in repr(events)
     assert not any("exc_info" in event for event in events)
+
+
+@pytest.mark.asyncio
+async def test_parse_cua_actions_preserves_double_click_and_following_click(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    task = MagicMock(task_id="tsk_click", organization_id="org_click", workflow_run_id=None)
+    step = MagicMock(step_id="stp_click", order=0)
+    response = MagicMock()
+    response.output = [
+        MagicMock(type="computer_call", action=ActionDoubleClick(type="double_click", x=0, y=120)),
+        MagicMock(type="computer_call", action=ActionClick(type="click", button="right", x=80, y=90)),
+    ]
+    fallback = AsyncMock(return_value=[])
+    monkeypatch.setattr("skyvern.webeye.actions.parse_actions.generate_cua_fallback_actions", fallback)
+
+    actions = await parse_cua_actions(task, step, response)
+
+    fallback.assert_not_awaited()
+    assert len(actions) == 2
+    first, second = actions
+    assert isinstance(first, ClickAction)
+    assert (first.x, first.y, first.button, first.repeat, first.action_order) == (0, 120, "left", 2, 0)
+    assert isinstance(second, ClickAction)
+    assert (second.x, second.y, second.button, second.repeat, second.action_order) == (80, 90, "right", 1, 1)
 
 
 @pytest.mark.asyncio
