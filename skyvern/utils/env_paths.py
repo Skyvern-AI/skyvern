@@ -1,5 +1,6 @@
 import os
 from enum import Enum
+from itertools import groupby
 from pathlib import Path
 from typing import Optional
 
@@ -158,6 +159,7 @@ def load_backend_env_files(
     *,
     intent: EnvIntent | str = EnvIntent.AUTO,
     override: bool = False,
+    uses_saved_key: bool = True,
 ) -> Path:
     """Load backend env files for an intent and return the highest-priority path.
 
@@ -165,6 +167,9 @@ def load_backend_env_files(
     override global defaults, while real process env vars still win by default.
     This also records the selected intent in ``SKYVERN_ENV_INTENT`` so later
     settings imports use the same precedence.
+
+    A saved cloud key only goes to the address saved beside it. Pass
+    ``uses_saved_key=False`` when the command sends another key.
 
     This mutates process-global environment state. CLI entrypoints should call
     it once, before importing ``skyvern.config`` or modules that import it, and
@@ -176,9 +181,21 @@ def load_backend_env_files(
     os.environ[BACKEND_ENV_INTENT_ENV_VAR] = normalized_intent.value
 
     values: dict[str, str] = {}
-    for candidate in _backend_env_load_candidates(normalized_intent):
-        if candidate.exists():
-            values.update({key: value for key, value in dotenv_values(candidate).items() if value is not None})
+    address_of_key: str | None = None
+    for _, candidates in groupby(_backend_env_load_candidates(normalized_intent), key=lambda path: path.parent):
+        folder_values: dict[str, str] = {}
+        for candidate in candidates:
+            if candidate.exists():
+                folder_values.update(
+                    {key: value for key, value in dotenv_values(candidate).items() if value is not None}
+                )
+        if "SKYVERN_API_KEY" in folder_values:
+            address_of_key = folder_values.get("SKYVERN_BASE_URL")
+        values.update(folder_values)
+
+    key_is_from_file = uses_saved_key and (override or "SKYVERN_API_KEY" not in os.environ)
+    if normalized_intent is EnvIntent.CLOUD and key_is_from_file and address_of_key:
+        values["SKYVERN_BASE_URL"] = address_of_key
 
     for key, value in values.items():
         if override or key not in os.environ:

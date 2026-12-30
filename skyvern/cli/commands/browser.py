@@ -84,6 +84,7 @@ from skyvern.cli.mcp_tools._element_state import DEFAULT_ACTION_TIMEOUT_MS
 from skyvern.cli.mcp_tools.browser import skyvern_login as tool_login
 from skyvern.cli.mcp_tools.browser import skyvern_run_task as tool_run_task
 from skyvern.cli.mcp_tools.inspection import skyvern_har_start, skyvern_har_stop
+from skyvern.config import settings
 from skyvern.exceptions import SkyvernPageAnalysisTimeout
 from skyvern.schemas.runs import BrowserType
 from skyvern.utils.env_paths import EnvIntent
@@ -111,6 +112,10 @@ def browser_callback(ctx: typer.Context) -> None:
     if ctx.invoked_subcommand == "extension-broker-daemon":
         return
     prepare_cli_runtime(intent=EnvIntent.CLOUD)
+    # Importing this module has already built the settings, without the saved sign-in that the line above loads.
+    for name in ("SKYVERN_API_KEY", "SKYVERN_BASE_URL"):
+        if name in os.environ:
+            setattr(settings, name, os.environ[name])
     mark_cli_command()
 
 
