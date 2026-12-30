@@ -6562,7 +6562,7 @@ def _request_failure(failure: str | None) -> str | None:
     return None if code == "net::ERR_ABORTED" else code
 
 
-def _base64_alignments(secret: str) -> set[str]:
+def base64_alignments(secret: str) -> set[str]:
     """The base64 runs a secret produces inside a longer encoded string, whichever byte offset it starts at.
     A one-character run is skipped because it matches most selectors, so a one-byte secret is not found this way."""
     raw = secret.encode()
@@ -9717,7 +9717,7 @@ async def wrapper({default_args}):
         secrets = cls._secret_screen_forms(workflow_run_context)
         link_secrets = {secret for secret in secrets if len(secret) >= MIN_SECRET_LENGTH}
         for secret in cls._registered_secret_values(workflow_run_context):
-            secrets |= _base64_alignments(secret)
+            secrets |= base64_alignments(secret)
 
         def shows_a_secret(text: str, address: str) -> bool:
             # The text drops a URL's query and fragment, so a registered link whose token sits in the path is whole

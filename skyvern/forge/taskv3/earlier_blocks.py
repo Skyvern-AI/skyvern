@@ -6,7 +6,7 @@ from __future__ import annotations
 import re
 import unicodedata
 from collections import defaultdict
-from collections.abc import Callable, Collection, Mapping
+from collections.abc import Callable, Collection, Mapping, Sequence
 from dataclasses import replace
 from itertools import islice
 from typing import Any
@@ -14,11 +14,20 @@ from urllib.parse import unquote
 
 from skyvern.forge import app
 from skyvern.forge.sdk.core import skyvern_context
-from skyvern.forge.sdk.db.repositories.observer import BlockRow
+from skyvern.forge.sdk.db.repositories.observer import BlockRow, BlocksStartedBefore
 from skyvern.forge.sdk.schemas.tasks import Task
 from skyvern.forge.sdk.workflow.context_manager import RANDOM_SECRET_ID_PREFIX, WorkflowRunContext
-from skyvern.forge.sdk.workflow.models.block import CodeBlock, call_shape
-from skyvern.forge.taskv3.goal_composition import TYPED_TEXT, BlockRecord, LoopPass, RecordedBlock, quote_page_value
+from skyvern.forge.sdk.workflow.models.block import CodeBlock, base64_alignments, call_shape
+from skyvern.forge.taskv3.goal_composition import (
+    DETAILS_WITHHELD,
+    REPORT_WITHHELD,
+    TYPED_TEXT,
+    BlockRecord,
+    LoopPass,
+    RecordedBlock,
+    listed_in_prompt,
+    quote_page_value,
+)
 from skyvern.forge.taskv3.handoff_redaction import mask_signed_urls_in_record, sanitize_handoff_url
 from skyvern.forge.taskv3.target_label import compose_target_intention, secret_matcher
 from skyvern.schemas.workflows import BlockStatus, BlockType
@@ -99,15 +108,22 @@ async def read_block_record(task: Task) -> BlockRecord | None:
     )
     if found is None:
         return None
-    secrets, numbers, codes = _secrets_of(run)
-    cover = _cover(secrets, numbers)
-    shows_a_secret = CodeBlock.recorded_call_secret_check(run)
     # Newest first within a task.
     actions = await app.DATABASE.tasks.get_recent_actions_for_tasks(
         [task_id for tries in found.task_ids.values() for task_id in tries],
         organization_id,
         per_task_limit=MAX_ACTIONS_PER_TASK,
     )
+    return _record_of(run, found, actions) or _record_of(run, found, actions, with_details=False)
+
+
+def _record_of(
+    run: WorkflowRunContext, found: BlocksStartedBefore, actions: Sequence[Action], *, with_details: bool = True
+) -> BlockRecord | None:
+    """None when the check of the details gives up. Without them, an action is told by its kind and whether it worked."""
+    secrets, numbers, codes = _secrets_of(run)
+    cover = _cover(secrets, numbers)
+    shows_a_secret = CodeBlock.recorded_call_secret_check(run)
     typed: defaultdict[str | None, set[str]] = defaultdict(set)
     used_a_secret: set[str | None] = set()
     for action in actions:
@@ -124,7 +140,7 @@ async def read_block_record(task: Task) -> BlockRecord | None:
     for action in actions:
         if words := action_words(
             action,
-            cover=_leave_out if _may_be_on_a_key(action, secrets, codes) else cover,
+            cover=cover if with_details and not _may_be_on_a_key(action, secrets, codes) else _leave_out,
             shows_a_secret=shows_a_secret,
             typed=typed[action.task_id],
         ):
@@ -132,18 +148,21 @@ async def read_block_record(task: Task) -> BlockRecord | None:
 
     def actions_of(row: BlockRow) -> tuple[str, ...]:
         tries = found.task_ids.get(row.workflow_run_block_id, [])
-        return tuple(words for task_id in tries for words in by_task[task_id])
+        recorded = tuple(words for task_id in tries for words in by_task[task_id])
+        return recorded if with_details or not recorded else (*recorded, DETAILS_WITHHELD)
 
     def report_of(row: BlockRow) -> str | None:
         tries = found.task_ids.get(row.workflow_run_block_id, [])
+        report = (row.finish_reason or row.failure_reason or "").strip()
         # The failure text of any other block was not written for a model: an HTTP request's holds the site's answer.
-        if not tries or row.block_type == BlockType.CODE:
+        if not report or not tries or row.block_type == BlockType.CODE:
             return None
         # A report can tell a secret in words of its own, and an agent step's rows don't name each secret that it used.
-        if secrets and (row.block_type == BlockType.AGENT_STEP or used_a_secret.intersection(tries)):
-            return None
+        may_tell = bool(secrets) and (row.block_type == BlockType.AGENT_STEP or used_a_secret.intersection(tries))
+        if may_tell or not with_details:
+            return REPORT_WITHHELD
         own = {text for task_id in tries for text in typed[task_id]}
-        return _shown(row.finish_reason or row.failure_reason, cover, REPORT_MAX_CHARS, typed=own)
+        return _shown(report, cover, REPORT_MAX_CHARS, typed=own) or REPORT_WITHHELD
 
     record = BlockRecord(
         label=_label(found.own, cover),
@@ -172,7 +191,9 @@ async def read_block_record(task: Task) -> BlockRecord | None:
         older_left_out=found.older_left_out,
         own_actions=actions_of(found.own),
     )
-    return _without_parts(record, numbers)
+    # A long run has more on record than the check gets through.
+    record = listed_in_prompt(record)
+    return _without_parts(record, numbers) if with_details else record
 
 
 def _secrets_of(run: WorkflowRunContext) -> tuple[set[str], set[str], set[str]]:
@@ -218,10 +239,11 @@ def _letters_and_digits(text: str) -> list[str]:
 
 def _cover(secrets: Collection[str], numbers: Collection[str]) -> _Cover:
     """This block was not given the ``secrets``, so a text that touches one, also with other signs between its letters
-    and digits, is left out whole, whatever the run's Mask Secrets setting. In any other text, signed addresses and
-    values hidden from the model are masked."""
+    and digits or inside a longer Base64 text, is left out whole, whatever the run's Mask Secrets setting. In any other
+    text, signed addresses and values hidden from the model are masked."""
     context = skyvern_context.current()
     hides_a_secret = secret_matcher((*secrets, *_MASKS))
+    in_base64 = {run for secret in secrets for run in base64_alignments(secret)}
     plain = {"".join(_letters_and_digits(secret)) for secret in secrets}
     long = {value for value in plain if len(value) >= _NEVER_BY_CHANCE}
     short = {value for value in plain - long if len(value) > 2}
@@ -229,7 +251,12 @@ def _cover(secrets: Collection[str], numbers: Collection[str]) -> _Cover:
     def cover(text: str | None) -> str | None:
         if not text or hides_a_secret(text):
             return None
-        groups = _letters_and_digits(unquote(text))
+        text_unquoted = unquote(text)
+        # A long Base64 text can be wrapped, also within a secret, and whoever decodes it skips the white space.
+        unwrapped = "".join(text_unquoted.split())
+        if any(run in unwrapped for run in in_base64):
+            return None
+        groups = _letters_and_digits(text_unquoted)
         joined = "".join(groups)
         digits = re.sub(r"\D", "", joined)
         if any(value in joined for value in long) or any(number in digits for number in numbers):
@@ -250,17 +277,20 @@ def _leave_out(_: str | None) -> None:
     return None
 
 
-def _without_parts(record: BlockRecord, numbers: set[str]) -> BlockRecord:
+def _without_parts(record: BlockRecord, numbers: set[str]) -> BlockRecord | None:
     """A number can stand in the record in parts, such as a birth date that a block picked from three lists. No single
-    text shows it then."""
+    text shows it then. None when the check for them gives up."""
     context = skyvern_context.SkyvernContext(model_hidden_values=numbers)
-    texts = [text for block in record.earlier for text in (*block.actions, block.report or "")]
+    texts = [text for block in record.earlier for text in (*block.actions, *filter(None, [block.report]))]
     lines = [_NUMBERS_IN_TEXT_RE.split(_plain_digits(text)) for text in (*texts, *record.own_actions)]
     # Read without the words between them, because the check looks only so many words ahead and a selector can be long.
     numbers_alone = [number for line in lines for number in line[1::2]]
-    shown = map(context.hide_from_model, context.hide_parts_from_model(lines, numbers_alone))
+    checked = context.hide_parts_from_model(lines, numbers_alone)
+    if skyvern_context.MODEL_HIDDEN_UNCHECKED_PLACEHOLDER in checked:
+        return None
+    shown = map(context.hide_from_model, checked)
     earlier = [
-        replace(block, actions=tuple(islice(shown, len(block.actions))), report=next(shown) or None)
+        replace(block, actions=tuple(islice(shown, len(block.actions))), report=next(shown) if block.report else None)
         for block in record.earlier
     ]
     return replace(record, earlier=tuple(earlier), own_actions=tuple(shown))
@@ -352,7 +382,7 @@ def _name_and_kind(element: Mapping[str, Any] | None) -> tuple[str | None, Any]:
 
 
 def _address(action: GotoUrlAction, cover: _Cover, shows_a_secret: Callable[[str, str], bool]) -> str | None:
-    """The address that was opened, or None when it touches a secret, also inside a longer Base64 text."""
+    """The address that was opened, or None when it touches a secret."""
     return None if shows_a_secret(call_shape(action), action.url) else cover(action.url)
 
 

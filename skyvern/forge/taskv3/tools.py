@@ -16855,6 +16855,10 @@ class _PageText(NamedTuple):
 
 class _TextBaseline(NamedTuple):
     nonce: str
+    # All lines in the page's order, also those that `counts` leaves out, then `frame_lines`.
+    lines: list[str]
+    # The frames' lines at their last read, then those that left the page while a read missed the frames.
+    frame_lines: list[str]
     counts: Counter[str]
     # Kept apart from `counts` so a child-frame read that fails leaves the page's own lines reportable.
     # None until this document's child frames have been read once.
@@ -16871,6 +16875,25 @@ class _TextBaseline(NamedTuple):
     # On how many documents in a row, up to the one before this, the tab already showed a line. A site's menu is on
     # all of them, an error that came back on fewer.
     carried: Counter[str]
+
+
+def _frame_lines(read: _PageText, same: _TextBaseline | None) -> list[str]:
+    """The lines of the page's frames. If `read` missed them: their last ones, then those that have left the page since
+    and can have moved there."""
+    if read.frame_lines is not None or same is None:
+        return read.frame_lines or []
+    on_page = same.lines[: len(same.lines) - len(same.frame_lines)]
+    left = _risen_lines(Counter(read.lines), on_page, set()) if read.frames_failed else []
+    return same.frame_lines + [line for line, _ in left]
+
+
+def _page_states(read: _PageText, prior: _TextBaseline | None, checked: list[str] | None = None) -> list[list[str]]:
+    """The page's lines now, and those at the last report if it held a line back: a part of a hidden value can have left
+    the page since then. Without the list `checked`, if it's one."""
+    same = prior if prior is not None and prior.nonce == read.nonce else None
+    now = read.lines + _frame_lines(read, same)
+    states = [now, same.lines] if same is not None and same.deferred and same.lines != now else [now]
+    return [state for state in states if state != checked]
 
 
 def _tell_wait(wait: PageDuringWait, before: _TextBaseline, read: _PageText) -> None:
@@ -16923,18 +16946,19 @@ def _text_delta_cut(
     after_pending: bool = False,
     header: str | None = None,
     keep_repeated: bool = False,
-    page_lines: Iterable[str] = (),
+    page_states: Iterable[list[str]] = (),
 ) -> tuple[str, list[int]]:
     """The section, and the indices of the risen lines it left out. `keep_repeated` puts the first line ranked past 1
-    ahead of all others: one only, or a site's menu would take the room of the new lines. `page_lines` are all lines that
-    the page has now: an earlier result can have shown one part of a hidden value, and a risen line shows the rest."""
+    ahead of all others: one only, or a site's menu would take the room of the new lines. `page_states` are lists of all
+    lines that stood on the page at one time: an earlier result can have shown one part of a hidden value, and a risen
+    line shows the rest."""
     # `render` redacts before the cut, so a cut can split a placeholder but never a hidden value. Lines are
     # chosen for the cap by rank, so held lines go first; the chosen lines keep document order.
     # Each is quoted as a JSON string, so page text cannot close a quote or forge the separator.
     # A tab stands between two cells of a table row.
     encoded = []
-    on_page = [cell for line in page_lines for cell in re.split("(\t)", line)]
-    for line in _parts_hidden_from_model([re.split("(\t)", line) for line, _ in risen], on_page):
+    around = [[cell for line in state for cell in re.split("(\t)", line)] for state in page_states]
+    for line in _parts_hidden_from_model([re.split("(\t)", line) for line, _ in risen], *around):
         text = render(line)
         text = text if len(text) <= _TEXT_DELTA_LINE_MAX_CHARS else text[: _TEXT_DELTA_LINE_MAX_CHARS - 1] + "…"
         encoded.append(json.dumps(text, ensure_ascii=False).translate(_CURLY_QUOTE_ESCAPES))
@@ -20229,9 +20253,9 @@ def build_browser_tools(
     # The tab whose document changed since the previous browser call's result: the last call loaded it, or the page
     # did before that call ran. Kept until the next browser call.
     landed_on: list[Any] = []
-    # Held lines that can no longer rise on their document, with the call their span starts at; the next ok
-    # result reports them, so a held line is shown exactly once either way.
-    flushed: list[tuple[Counter[str], int]] = []
+    # Held lines that can no longer rise on their document, with the call their span starts at and the document's
+    # baseline; the next ok result reports them, so a held line is shown exactly once either way.
+    flushed: list[tuple[Counter[str], int, _TextBaseline]] = []
     browser_calls = [0]
     # Tabs whose main frame navigated since their last read (a new document may have no baseline yet).
     # Kept in Python from the browser's own events; `watched` is every tab with a listener.
@@ -20342,7 +20366,7 @@ def build_browser_tools(
             # now. In the second case it stays counted, like any line that leaves the page while frames go unread.
             gone = same.deferred - Counter(line for line, _ in risen)
             if gone:
-                flushed.append((gone, same.seq))
+                flushed.append((gone, same.seq, same))
                 if read.frames_failed:
                     counts += gone
         lines = read.lines + (read.frame_lines or [])
@@ -20357,8 +20381,20 @@ def build_browser_tools(
         carried = same.carried if same is not None else Counter[str]()
         if prior is not None and same is None:
             carried.update({line: prior.carried[line] + 1 for line in {*prior.counts, *(prior.frame_counts or ())}})
+        frame_lines = _frame_lines(read, same)
         text_baselines[page] = _TextBaseline(
-            read.nonce, counts, frame_counts, frame_failures, dated, frame_seq, seen, seen_chars, Counter(), carried
+            read.nonce,
+            read.lines + frame_lines,
+            frame_lines,
+            counts,
+            frame_counts,
+            frame_failures,
+            dated,
+            frame_seq,
+            seen,
+            seen_chars,
+            Counter(),
+            carried,
         )
         return risen, since
 
@@ -20366,7 +20402,7 @@ def build_browser_tools(
         """A call that does not report gives held lines no way to rise again, so they go out with it."""
         baseline = text_baselines.get(page)
         if baseline is not None and baseline.deferred:
-            flushed.append((baseline.deferred, baseline.seq))
+            flushed.append((baseline.deferred, baseline.seq, baseline))
             text_baselines[page] = baseline._replace(counts=baseline.counts + baseline.deferred, deferred=Counter())
 
     def _take_flushed(seq: int) -> tuple[str, int]:
@@ -20375,11 +20411,13 @@ def build_browser_tools(
         for stale in [known for known in {*text_baselines, *watched} if _page_is_closed(known)]:
             gone = text_baselines.pop(stale, None)
             if gone is not None and gone.deferred:
-                flushed.append((gone.deferred, gone.seq))
+                flushed.append((gone.deferred, gone.seq, gone))
             navigated.discard(stale)
             watched.discard(stale)
             unread.pop(stale, None)
             read_failures.pop(stale, None)
+        open_tabs = [line for tab in text_baselines.values() for line in (*tab.counts, *(tab.frame_counts or ()))]
+        open_tabs += [line for tab in text_baselines.values() for line in tab.deferred]
         sections = [
             "\n"
             + _text_delta_cut(
@@ -20387,11 +20425,11 @@ def build_browser_tools(
                 seq - since,
                 _render_delta_line,
                 before_this_call=True,
-                page_lines=(t for tab in text_baselines.values() for t in (*tab.counts, *(tab.frame_counts or ()))),
+                page_states=[open_tabs, was.lines],
             )[0]
-            for lines, since in flushed
+            for lines, since, was in flushed
         ]
-        count = sum(sum(lines.values()) for lines, _ in flushed)
+        count = sum(sum(lines.values()) for lines, *_ in flushed)
         flushed.clear()
         return "".join(sections), count
 
@@ -20453,7 +20491,7 @@ def build_browser_tools(
                 landed_on[:] = [page]
             risen, since = _remember(page, read, seq - 1)
             if risen and since is not None:
-                flushed.append((Counter(line for line, _ in risen), since))
+                flushed.append((Counter(line for line, _ in risen), since, text_baselines[page]))
         return True
 
     # The tool, args, tab and call ordinal of the last acting call, so a call that repeats it with nothing
@@ -20855,15 +20893,15 @@ def build_browser_tools(
                 # Lines the pending section held come back in `held` or as risen rank 0; they count once.
                 pending_held = 0
                 if pending is not None and before:
+                    prior_pending = text_baselines.get(page)
                     shown_before, cut_before = _text_delta_cut(
                         before,
                         pending.calls,
                         _render_delta_line,
                         before_this_call=True,
-                        page_lines=pending.read.lines + (pending.read.frame_lines or []),
+                        page_states=_page_states(pending.read, prior_pending),
                     )
                     before_section = "\n" + shown_before
-                    prior_pending = text_baselines.get(page)
                     _remember(page, pending.read, seq)
                     if cut_before:
                         _defer(page, [before[i][0] for i in cut_before], prior_pending, seq - pending.calls)
@@ -20924,9 +20962,16 @@ def build_browser_tools(
                                 unseen_text.stop_page_facts = page, read.nonce, list(pending_lines.elements())
                     if unseen_text is not None and hash(read.nonce) not in perceived:
                         # A finish batched behind this first observe of the document has not received it yet.
-                        first = _risen_lines(Counter(), read.lines + (read.frame_lines or []), set())
+                        first_lines = read.lines + (read.frame_lines or [])
+                        first = _risen_lines(Counter(), first_lines, set())
                         if first:
-                            shown_first, _ = _text_delta_cut(first, 1, _render_delta_line, before_this_call=True)
+                            shown_first, _ = _text_delta_cut(
+                                first,
+                                1,
+                                _render_delta_line,
+                                before_this_call=True,
+                                page_states=_page_states(read, text_baselines.get(page), first_lines),
+                            )
                             unseen_text.batch.append("\n" + shown_first)
                     if unseen_text is not None:
                         perceived.add(hash(read.nonce))
@@ -20947,7 +20992,7 @@ def build_browser_tools(
                         calls,
                         _render_delta_line,
                         after_pending=bool(before) and since == seq,
-                        page_lines=read.lines + (read.frame_lines or []),
+                        page_states=_page_states(read, prior),
                     )
                     section += "\n" + shown
                     if cut and since is not None and not landed:
@@ -20981,6 +21026,7 @@ def build_browser_tools(
 
     def _render_unreported(
         read: _PageText,
+        prior: _TextBaseline | None,
         risen: list[tuple[str, int]],
         calls: int,
         *,
@@ -20999,7 +21045,7 @@ def build_browser_tools(
             _render_delta_line,
             before_this_call=before_this_call,
             keep_repeated=keep_repeated,
-            page_lines=read.lines + (read.frame_lines or []),
+            page_states=_page_states(read, prior),
         )
         if fresh_lines is not None:
             omitted = set(cut)
@@ -21021,7 +21067,7 @@ def build_browser_tools(
         if cut and prior is not None and since is not None:
             _defer(page, [line for line, _ in cut], prior, since)
             if flush_displaced and (displaced := Counter(line for line, rank in cut if rank == 0)):
-                flushed.append((displaced, since))
+                flushed.append((displaced, since, prior))
 
     def _take_unreported(
         page: Any, read: _PageText, seq: int, *, shown_whole: bool = False, before_this_call: bool = True
@@ -21042,6 +21088,7 @@ def build_browser_tools(
             risen += _first_unreported_frame_lines(same, read)
         shown, cut = _render_unreported(
             read,
+            prior,
             risen,
             seq - since if since is not None else 0,
             before_this_call=before_this_call,
@@ -21099,7 +21146,7 @@ def build_browser_tools(
                 frame_news = _risen_lines(prior.frame_counts or Counter(), read.frame_lines or [], set())
                 risen, since = main_news + frame_news, seq - 1
             fresh_lines = {line for line, _ in main_news}
-        shown, cut = _render_unreported(read, risen, seq - since, before_this_call=True, fresh_lines=fresh_lines)
+        shown, cut = _render_unreported(read, prior, risen, seq - since, before_this_call=True, fresh_lines=fresh_lines)
         if not shown:
             return None
 
@@ -29649,7 +29696,13 @@ def build_browser_tools(
         # Said here because no read of a closed tab can be repeated, and the next observe elides the last one.
         read = await _read_page_text(tab, frames=True)
         if isinstance(read, _PageText) and (lines := read.lines + (read.frame_lines or [])):
-            shown, _ = _text_delta_cut(_risen_lines(Counter(), lines, set()), 1, _render_delta_line, header="")
+            shown, _ = _text_delta_cut(
+                _risen_lines(Counter(), lines, set()),
+                1,
+                _render_delta_line,
+                header="",
+                page_states=_page_states(read, text_baselines.get(tab), lines),
+            )
             closed += ", which showed: "
             # Reported as page text, so a finish queued in the same batch is held on it.
             quote = {"delta_at": len(closed), "delta_end": len(closed) + len(shown)}
