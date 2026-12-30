@@ -143,8 +143,9 @@ def _wrong_server_error(saved: str, wanted: str, *, in_code: bool) -> str:
 
 def _address_without_login(address: str) -> str:
     # Without http:// in front, it could be a key that was saved as the address by mistake.
-    parts = re.match(r"(https?://)(?:.*@)?([\w.:/%~\[\]-]*)", address, re.DOTALL | re.IGNORECASE)
-    return "".join(parts.groups()) if parts else ""
+    # An `@` after the first `/` can belong to the path, or to a login with a `/` in its password.
+    parts = re.match(r"(https?://)(?:[^/?#]*@)?((?!.*@)[\w.:/%~\[\]-]*)?", address, re.DOTALL | re.IGNORECASE)
+    return parts[1] + (parts[2] or "...") if parts else ""
 
 
 class Skyvern(AsyncSkyvern):

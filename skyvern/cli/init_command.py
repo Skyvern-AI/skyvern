@@ -589,7 +589,7 @@ def init_app_factory() -> typer.Typer:
     """
     app = typer.Typer(
         invoke_without_command=True,
-        help="Interactively configure Skyvern and its dependencies.",
+        help="Set up Skyvern on your own computer without starting it. It asks questions.",
     )
 
     @app.callback()
@@ -620,6 +620,11 @@ def init_app_factory() -> typer.Typer:
     @app.command(name="browser")
     def _init_browser_command() -> None:
         """Initialize only the browser configuration."""
+        if not is_interactive():
+            output_error(
+                "skyvern init browser asks questions, and nobody is here to answer them.",
+                hint="Put BROWSER_TYPE=chromium-headless into your .env file, then run: playwright install chromium",
+            )
         init_browser()
 
     return app

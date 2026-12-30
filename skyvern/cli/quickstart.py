@@ -18,10 +18,11 @@ from rich.progress import Progress, SpinnerColumn, TextColumn
 from rich.prompt import Confirm, Prompt
 from rich.text import Text
 
+from skyvern.cli.commands._tty import is_interactive
 from skyvern.cli.console import console
 from skyvern.utils.env_paths import EnvScope, parse_env_scope, resolve_frontend_env_path
 
-quickstart_app = typer.Typer(help="Quickstart command to set up and run Skyvern with one command.")
+quickstart_app = typer.Typer(help="Set up and start Skyvern on your own computer.")
 
 _SKYVERN_COMPOSE_SERVICES = {"postgres", "skyvern", "skyvern-ui"}
 
@@ -117,7 +118,7 @@ def _has_local_quickstart_extra() -> bool:
 
 
 def _is_interactive_input() -> bool:
-    return sys.stdin.isatty()
+    return is_interactive()
 
 
 def _default_quickstart_path(*, has_local_extra: bool, has_server_extra: bool) -> QuickstartPath:
@@ -949,7 +950,13 @@ def quickstart(
         return
 
     # If Docker Compose file exists, offer the choice
-    if not non_interactive and docker_compose_available and check_docker() and not server_flags_requested:
+    if (
+        not non_interactive
+        and _is_interactive_input()
+        and docker_compose_available
+        and check_docker()
+        and not server_flags_requested
+    ):
         console.print("\n[bold blue]Setup Method[/bold blue]")
         console.print("Docker Compose file detected. Choose your setup method:\n")
         console.print("  [cyan]1.[/cyan] [green]Docker Compose (Recommended)[/green] - Full containerized setup")

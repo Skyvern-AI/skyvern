@@ -56,6 +56,7 @@ from skyvern.forge.sdk.routes.sms_inbound import sms_inbound_router
 from skyvern.forge.sdk.routes.twilio_integration import twilio_integration_router
 from skyvern.forge.sdk.services import oauth_redirect_uri, org_auth_service
 from skyvern.forge.sdk.services.local_org_auth_token_service import (
+    add_address_to_saved_api_key,
     ensure_local_api_key,
     ensure_local_org,
     fingerprint_token,
@@ -418,6 +419,7 @@ async def _bootstrap_sqlite() -> None:
                 organization_id=org_id,
                 api_key_fingerprint=fingerprint_token(api_key),
             )
+            add_address_to_saved_api_key(api_key)
             return
 
         LOG.warning(
