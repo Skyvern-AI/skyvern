@@ -325,9 +325,10 @@ One credit is $0.001. Credits are charged for what the browser and the AI do:
 | Usage | Credits |
 |---|---|
 | Action, such as a click or a filled-in field | 15 ($0.015) |
-| Browser uptime: a cloud browser session, for the time it is open | 180 per hour ($0.18) |
+| Browser uptime: a cloud browser session, for the time it is open | 3 per minute ($0.003) |
 | Agent block tool call, including reads of the run's data (not counting `finish`) | 15 ($0.015) |
 | Text Prompt or PDF Fill block | 15 ($0.015) per block |
+| Code block | 15 per action, at least 15 ($0.015) |
 
 A run pays for browser uptime only when it uses a browser session: one you give it, **Reuse browser session**, a Human Interaction block, or an Agent Trigger that waits for an agent in a new browser. Ember uses one for some tests. The Studio browser is free.
 
@@ -363,6 +364,8 @@ A card whose billing postal code check fails starts no trial. Your card is saved
 | **Hobby** | $29/month | 30,000/month | 10 | 3 |
 | **Pro** | $149/month | 150,000/month | 25 | 10 |
 | **Enterprise** | Custom | Custom | Unlimited | Unlimited |
+
+Every plan includes [Code blocks](/reference/blocks#code) for your own Python.
 
 The schedule limit counts every schedule in the organization, paused ones included; a one-time schedule counts until it runs. Creating one over the limit returns `409` with `Maximum of N schedules reached for your plan`.
 
