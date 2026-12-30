@@ -2675,15 +2675,6 @@ class AgentFunction:
     async def is_mcp_oauth_token_signed_out(self, user_id: str, issued_at: float) -> bool:
         return False
 
-    def build_mcp_auth_db(self, database_string: str, *, debug_enabled: bool) -> Any:
-        """Return the DB instance used by MCP auth middleware.
-
-        OSS builds use the base ``AgentDB``. Cloud overrides this to provide
-        the encryption-aware ``CloudAgentDB`` implementation without importing
-        cloud modules from the OSS-synced ``skyvern/`` tree.
-        """
-        return AgentDB(database_string, debug_enabled=debug_enabled)
-
     def build_azure_client_factory(self, factory: AzureClientFactory) -> AzureClientFactory:
         return factory
 
