@@ -51438,17 +51438,22 @@ Object.defineProperty(window, '__skyvern_doc_nonce', { configurable: true, get()
 async def test_held_lines_are_reported_once_by_the_next_call_whatever_it_does(
     leave: str, monkeypatch: pytest.MonkeyPatch
 ) -> None:
+    """Catches the second half of a hidden value in a held line, once the tab has left the page with the first half."""
     import skyvern.utils.url_validators as urlv  # noqa: PLC0415
 
     monkeypatch.setattr(urlv, "validate_fetch_url", lambda url: url)
+    context = SkyvernContext()
+    context.register_secret_value("Alpha42Beta73", hide_from_model=True)
+    monkeypatch.setattr(skyvern_context, "current", lambda: context)
     served = {
-        "/": """<!doctype html><html><body><button id="go" type="button">Load</button>
+        "/": """<!doctype html><html><body><p>First half: Alpha42 (keep it)</p><button id="go" type="button">Load</button>
 <a id="away" href="/profile">View profile</a><a id="broken" href="/broken">Broken</a>
 <button id="swap" type="button">Open profile</button>
 <ul id="rows"></ul><script>
 document.getElementById('go').addEventListener('click', () => {
   for (let i = 0; i < 40; i++) {
-    const li = document.createElement('li'); li.textContent = 'Row ' + i; document.getElementById('rows').appendChild(li);
+    const li = document.createElement('li'); li.textContent = i < 39 ? 'Row ' + i : 'Second half: Beta73 (keep it)';
+    document.getElementById('rows').appendChild(li);
   }
 });
 document.getElementById('swap').addEventListener('click', () => {
@@ -51493,7 +51498,8 @@ Object.defineProperty(window, '__skyvern_doc_nonce', { configurable: true, get()
             left = await _tool(tools, "get_html").handler({"format": "text"})
         landed = {"get_html": "/", "past_bound": "/", "unreadable_landing": "/broken"}.get(leave, "/profile")
         assert page.url == "http://rows.test" + landed
-        held = [f"Row {i}" for i in range(len(shown), 40)]
+        held = [f"Row {i}" for i in range(len(shown), 39)]
+        held.append(f"Second half: {skyvern_context.MODEL_HIDDEN_PART_PLACEHOLDER} (keep it)")
         own = [("page newly shows", 2, ["Profile panel"], False)] if leave == "same_document" else []
         assert _delta_reports(left) == [("before this call ran, the page newly showed", 2, held, False), *own], (
             left.content
@@ -51723,17 +51729,22 @@ async def test_held_lines_go_ahead_of_the_next_calls_own_lines_when_it_overflows
         return [], 0, 0
 
     monkeypatch.setattr(taskv3_tools, "_observable_child_frames", no_frames)
+    context = SkyvernContext()
+    context.register_secret_value("Alpha42Beta73", hide_from_model=True)
+    monkeypatch.setattr(skyvern_context, "current", lambda: context)
     page = _DeltaModelPage()
-    page.lines = ["Form"]
+    page.lines = ["First half: Alpha42"]
     wait = _tool(build_browser_tools(_fixed_page_provider(page)), "wait")
     await wait.handler({"time_ms": 0})
-    page.lines += [f"A{i:02d}" + "x" * 25 for i in range(11)]
+    page.lines += [f"A{i:02d}" + "x" * 25 for i in range(11)] + ["Second half: Beta73"]
     [(_, _, shown, cut)] = _delta_reports(await wait.handler({"time_ms": 1}))
     held = [line for line in page.lines[1:] if line not in shown]
-    assert cut and held, shown
-    # The next call's own lines sit above the held ones and overflow the budget by themselves.
-    page.lines[1:1] = [f"B{i:02d}" + "x" * 25 for i in range(11)]
+    assert cut and "Second half: Beta73" in held, shown
+    # The next call's own lines sit above the held ones and overflow the budget by themselves. The line with the first
+    # half of the hidden value has left the page.
+    page.lines[:1] = [f"B{i:02d}" + "x" * 25 for i in range(11)]
     [(_, _, next_shown, _)] = _delta_reports(await wait.handler({"time_ms": 0}))
+    held[-1] = f"Second half: {skyvern_context.MODEL_HIDDEN_PART_PLACEHOLDER}"
     assert [line for line in next_shown if line in held] == held, next_shown
 
 
@@ -52462,7 +52473,11 @@ async def test_a_document_whose_read_always_times_out_costs_two_bounded_reads_th
 async def test_a_frame_read_that_fails_once_reports_nothing_old(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    frame_html = """<!doctype html><html><body><p>Frame line one</p><p>Frame line two</p><script>
+    """Catches the first digit of a hidden code on the page, when the frame with the others can't be read."""
+    context = SkyvernContext()
+    context.register_secret_value("4828", hide_from_model=True)
+    monkeypatch.setattr(skyvern_context, "current", lambda: context)
+    frame_html = """<!doctype html><html><body><p>Digit: 8</p><p>Digit: 2</p><p>Digit: 8</p><script>
 window.__failOnce = false;
 const flatMap = Array.prototype.flatMap;
 Array.prototype.flatMap = function (...args) {
@@ -52471,7 +52486,8 @@ Array.prototype.flatMap = function (...args) {
 };
 </script></body></html>"""
     served = {
-        "/": '<!doctype html><html><body><p>Main</p><button id="go" type="button">Go</button>'
+        "/": '<!doctype html><html><body><p id="top">Main</p><button id="go" type="button" '
+        "onclick=\"document.getElementById('top').textContent = 'Digit: 4'\">Go</button>"
         '<iframe src="http://frames.test/f" style="width:300px;height:120px"></iframe></body></html>',
         "/f": frame_html,
     }
@@ -52485,9 +52501,16 @@ Array.prototype.flatMap = function (...args) {
         click = _tool(tools, "click")
         await _tool(tools, "observe").handler({})
         await page.frames[1].evaluate("() => { window.__failOnce = true; }")
-        assert _delta_section(await click.handler({"selector": "#go"})) is None
+        first = await click.handler({"selector": "#go"})
+        assert _delta_lines(first) == [f"Digit: {skyvern_context.MODEL_HIDDEN_PART_PLACEHOLDER}"], first.content
         assert await page.frames[1].evaluate("() => window.__failOnce") is False
         assert _delta_section(await click.handler({"selector": "#go"})) is None
+        # Two reads in a row that miss the frame.
+        for time_ms, start in enumerate(("The first digit is", "It starts with")):
+            await page.frames[1].evaluate("() => { window.__failOnce = true; }")
+            await page.evaluate("(line) => { document.getElementById('top').textContent = line; }", f"{start} 4")
+            later = await _tool(tools, "wait").handler({"time_ms": time_ms})
+            assert _delta_lines(later) == [f"{start} {skyvern_context.MODEL_HIDDEN_PART_PLACEHOLDER}"], later.content
 
 
 @_skip_no_browser
@@ -52905,12 +52928,20 @@ async def test_an_action_on_a_working_tab_reopened_after_loss_reports_what_it_sh
 
 @_skip_no_browser
 @pytest.mark.asyncio
-@pytest.mark.parametrize("next_tool", ["wait", "get_html"])
-async def test_lines_held_on_a_working_tab_that_closes_are_reported_by_the_next_call(next_tool: str) -> None:
-    html_page = """<!doctype html><html><body><button id="go" type="button">Load</button><ul id="rows"></ul>
+@pytest.mark.parametrize("next_tool", ["wait", "get_html", "close_tab"])
+async def test_lines_held_on_a_working_tab_that_closes_are_reported_by_the_next_call(
+    next_tool: str, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Catches the second half of a short hidden value in a held line, once its tab has closed."""
+    context = SkyvernContext()
+    context.register_secret_value("AbXy", hide_from_model=True)
+    monkeypatch.setattr(skyvern_context, "current", lambda: context)
+    html_page = """<!doctype html><html><body><p>First half: Ab (keep it)</p>
+<button id="go" type="button">Load</button><ul id="rows"></ul>
 <script>document.getElementById('go').addEventListener('click', () => {
   for (let i = 0; i < 40; i++) {
-    const li = document.createElement('li'); li.textContent = 'Row ' + i; document.getElementById('rows').appendChild(li);
+    const li = document.createElement('li'); li.textContent = i < 39 ? 'Row ' + i : 'Second half: Xy (keep it)';
+    document.getElementById('rows').appendChild(li);
   }
 });</script></body></html>"""
     async with _live_page(html_page) as page:
@@ -52927,11 +52958,19 @@ async def test_lines_held_on_a_working_tab_that_closes_are_reported_by_the_next_
         await _tool(tools, "observe").handler({})
         shown = _delta_lines(await _tool(tools, "click").handler({"selector": "#go"}))
         assert 0 < len(shown) < 40, shown
-        await page.close()
-        args = {"time_ms": 1} if next_tool == "wait" else {"format": "text"}
+        if next_tool == "close_tab":
+            # It also prints the tab's last text, which has only the second half by then.
+            await page.context.new_page()
+            await page.evaluate("() => document.querySelectorAll('p, li:not(:last-child)').forEach((x) => x.remove())")
+        else:
+            await page.close()
+        args = {"wait": {"time_ms": 1}, "get_html": {"format": "text"}, "close_tab": {}}[next_tool]
         after = await _tool(tools, next_tool).handler(args)
-        held = [f"Row {i}" for i in range(len(shown), 40)]
+        masked = f"Second half: {skyvern_context.MODEL_HIDDEN_PART_PLACEHOLDER} (keep it)"
+        held = [*(f"Row {i}" for i in range(len(shown), 39)), masked]
         assert _delta_reports(after) == [("before this call ran, the page newly showed", 2, held, False)], after.content
+        assert after.content.count(masked) == 1 + (next_tool == "close_tab"), after.content
+        assert "half: Xy" not in after.content, after.content
 
 
 @_skip_no_browser
