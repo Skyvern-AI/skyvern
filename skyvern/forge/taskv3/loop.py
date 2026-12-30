@@ -196,6 +196,7 @@ ToolErrorClass = Literal[
     "no_suggestion_matched",
     "enter_not_pressed",
     "enter_navigated",
+    "typing_navigated",
     "enter_results_unseen",
     "enter_committed_other",
     "click_failed",
@@ -7045,6 +7046,37 @@ async def run_agent_tool_loop(
                     "the page navigated while a file was being attached — observe it before re-queuing these",
                 )
                 break
+
+            if (
+                result.status == "ok"
+                and tool_name in FILL_TOOLS
+                and result_data.get("address_changed")
+                and not _is_enter_submit(tool_name, args)
+                and tool_calls[idx + 1 :]
+            ):
+                probe_after = (
+                    await _sample_probe(page_probe, deadline_at=deadline_at) if page_probe is not None else None
+                )
+                # A site can put a picked value in the address of the same document, so only the nonce counts.
+                nonces = [probe.rpartition("|")[2] if probe else None for probe in (probe_before, probe_after)]
+                unread = None in nonces
+                if unread or nonces[0] != nonces[1]:
+                    LOG.info(
+                        "taskv3 batch calls skipped",
+                        reason="probe_unread" if unread else "probe_changed",
+                        skipped=len(tool_calls[idx + 1 :]),
+                        after_tool=tool_name,
+                        tool_call_seq=st.total_tool_calls,
+                    )
+                    _append_skipped_tool_results(
+                        st.messages,
+                        tool_calls[idx + 1 :],
+                        "whether another page opened while a field was being filled could not be read — observe first "
+                        "before re-queuing these"
+                        if unread
+                        else "another page opened while a field was being filled — observe it before re-queuing these",
+                    )
+                    break
 
             # A toggle can auto-advance a wizard, leaving the batch's failed field on the step behind it.
             # Read off the click's own before/after URL comparison, so the check costs nothing extra.

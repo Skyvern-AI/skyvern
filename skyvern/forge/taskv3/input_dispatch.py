@@ -543,10 +543,13 @@ async def select_option(
     *,
     label: str | list[str] | None = None,
     value: str | list[str] | None = None,
+    index: list[int] | None = None,
     timeout: float | None = None,
     force: bool | None = None,
 ) -> None:
-    if label is not None:
+    if index is not None:
+        await realm.select_option(selector, index=index, **_opts(timeout=timeout, force=force))
+    elif label is not None:
         await realm.select_option(selector, label=label, **_opts(timeout=timeout, force=force))
     else:
         await realm.select_option(selector, value=value, **_opts(timeout=timeout, force=force))
