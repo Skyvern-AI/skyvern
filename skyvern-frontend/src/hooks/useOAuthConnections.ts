@@ -16,17 +16,19 @@ import {
 export type OAuthConnection = {
   id: string;
   provider: string;
-  kind: "sign_in" | "key";
+  kind: "sign_in" | "key" | "none";
   credential_name: string;
   email_address: string | null;
   display_name: string | null;
   state: "active" | "error" | string;
+  asks_for_sign_in?: boolean;
   scopes_granted: string[];
   shared_with_organization: boolean;
   connected_by_you: boolean;
   can_manage: boolean;
   created_at: string;
   modified_at: string;
+  note?: string | null;
 };
 
 // A field of an app's key form; the server never returns a saved value.
@@ -41,7 +43,7 @@ export const OAUTH_CONNECTIONS_QUERY_KEY = ["oauthConnections"] as const;
 // The directory's per-app status query key, kept here so both pickers invalidate the same query.
 export const INTEGRATION_ACCOUNTS_QUERY_KEY = ["integrationAccounts"] as const;
 
-function invalidateConnectionQueries(queryClient: QueryClient) {
+export function invalidateConnectionQueries(queryClient: QueryClient) {
   return Promise.all([
     queryClient.invalidateQueries({ queryKey: OAUTH_CONNECTIONS_QUERY_KEY }),
     queryClient.invalidateQueries({ queryKey: INTEGRATION_ACCOUNTS_QUERY_KEY }),
@@ -70,6 +72,13 @@ export function oauthConnectionLabel(connection: OAuthConnection): string {
     : connection.credential_name;
 }
 
+export function oauthConnectionSharingLabel(
+  connection: OAuthConnection,
+): string {
+  if (connection.shared_with_organization) return "Shared with organization";
+  return connection.connected_by_you ? "Personal" : "Personal to its connector";
+}
+
 function path(provider: string, rest = ""): string {
   return `/integrations/oauth/${encodeURIComponent(provider)}${rest}`;
 }
@@ -90,6 +99,16 @@ export async function startOAuthConnectionAuthorize(
   return response.data;
 }
 
+export function oauthConnectionsQueryKey(
+  provider: string | undefined,
+  activeOrgId: string | undefined,
+) {
+  return getOrgScopedQueryKey(
+    [...OAUTH_CONNECTIONS_QUERY_KEY, provider ?? ""],
+    getActiveOrgQueryKeyScope(activeOrgId),
+  );
+}
+
 export function useOAuthConnections(
   provider: string | undefined,
   enabled = true,
@@ -97,12 +116,8 @@ export function useOAuthConnections(
   const credentialGetter = useCredentialGetter();
   const activeOrgId = useActiveOrgId();
   const queryClient = useQueryClient();
-  const queryKey = getOrgScopedQueryKey(
-    [...OAUTH_CONNECTIONS_QUERY_KEY, provider ?? ""],
-    getActiveOrgQueryKeyScope(activeOrgId),
-  );
   const query = useQuery({
-    queryKey,
+    queryKey: oauthConnectionsQueryKey(provider, activeOrgId),
     enabled: enabled && Boolean(provider),
     queryFn: async () => {
       const client = await getClient(credentialGetter);
