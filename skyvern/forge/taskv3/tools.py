@@ -811,6 +811,48 @@ _FIELD_SECRET_TEST_JS = (
     " || /(^|\\s)current-password(\\s|$)/i.test(el.getAttribute('autocomplete') || '')"
 )
 _FIELD_VALUE_IS_SECRET_JS = "(el) => {" + OTP_INPUT_PRIVACY_JS + "return (" + _FIELD_SECRET_TEST_JS + ")(el);}"
+# The browser fires `invalid` at every field it refuses to send, but a page's own checkValidity() fires it too, at any
+# time and for any form. So it counts only at a field of a form whose submit button was clicked in the same task, once
+# the click's handlers are through (eventPhase 0) and none of them canceled it.
+_HEAR_REFUSALS_JS = r"""((root) => {
+  try {
+    const kept = window.__tv3_refused || (window.__tv3_refused = {
+      fields: new Set(),
+      presses: [],
+      heard: false,
+      times: 0,
+      hear: (e) => {
+        const ownFields = (form) => Array.from(form ? form.elements : []);
+        if (e.type === 'invalid') {
+          const refused = ({ click, button }) => !click.eventPhase && !click.defaultPrevented && ownFields(button.form).includes(e.target);
+          if (!kept.presses.some(refused)) return;
+          kept.fields.add(e.target);
+          kept.heard = true;
+        } else if (e.type === 'submit') {
+          for (const el of ownFields(e.target)) kept.fields.delete(el);
+          kept.heard = kept.heard && kept.fields.size > 0;
+          kept.presses = kept.presses.filter(({ button }) => button.form !== e.target);
+        } else {
+          const button = e.composedPath().find((node) => /^(submit|image)$/.test(node.type) && node.form);
+          if (!button) return;
+          kept.fields.clear();
+          kept.heard = false;
+          kept.presses.push({ click: e, button });
+          setTimeout(() => { kept.presses = []; });
+        }
+      },
+    });
+    // `invalid` and `submit` don't leave their shadow root. On `window` the listener is ahead of the page's own.
+    for (const type of ['click', 'invalid', 'submit']) (root === document ? window : root).addEventListener(type, kept.hear, true);
+  } catch (e) { /* the page replaced one of these */ }
+})"""
+# Why the browser refuses a field, or ''. Its own words can quote the value, so this needs `_fieldSecret` in scope.
+_REFUSAL_JS = r"""((el) => {
+  try {
+    if (!window.__tv3_refused.fields.has(el) || !el.matches(':invalid')) return '';
+    return (!_fieldSecret(el) && el.validationMessage) || 'The value is missing or not valid.';
+  } catch (e) { return ''; }
+})"""
 # One element's facts for a positional-selector note: tag, accessible name, current value or selection, and
 # whether it is one of `picks`. Returned uncut so Python masks hidden values before the display cut; a
 # password's or a one-time-code box's value is never read, as in observe and get_html.
@@ -12829,6 +12871,9 @@ async (__tv3TextArgs) => {
   const _fieldSecret = """
     + _FIELD_SECRET_TEST_JS
     + r""";
+  const _refusal = """
+    + _REFUSAL_JS
+    + r""";
   const _textReader = """
     + _TEXT_READER_JS
     + r""";
@@ -14891,7 +14936,9 @@ async (__tv3TextArgs) => {
     // Read .validity, never checkValidity(): that dispatches an 'invalid' event and perception must
     // not mutate the page. Checkbox/radio .value is the static attribute ("on"), so they are excluded.
     const ai = el.getAttribute('aria-invalid');
-    if (ai && ai !== 'false') rec.invalid = true;
+    const refusal = _refusal(el);
+    if (refusal) rec.invalid = refusal.slice(0, _RETAIN_WIDTH);
+    else if (ai && ai !== 'false') rec.invalid = true;
     // willValidate excludes readonly/disabled fields the agent cannot fix; password is excluded so
     // validationMessage (which can echo the typed value) never leaks it.
     else if (!isChoice && !secretValue && el.value && el.willValidate && !(el.form && el.form.noValidate) && el.validity && !el.validity.valid) {
@@ -16010,7 +16057,7 @@ def _observe_js_returning(expression: str, retain_width: int, may_mark: bool = T
     # name did not exist then. Same principle as the act token.
     key = f'"__tv3el_{secrets.token_hex(8)}"'
     roles = _BASE_ROLES + _ADDED_ROLES
-    return (
+    script = (
         _OBSERVE_JS_TEMPLATE.replace("__OBSERVE_RETAIN_WIDTH__", str(int(retain_width)), 1)
         .replace("__OBSERVE_WIDGET_ROLES__", json.dumps(roles), 1)
         .replace("__OBSERVE_MAY_MARK__", json.dumps(may_mark), 1)
@@ -16022,6 +16069,9 @@ def _observe_js_returning(expression: str, retain_width: int, may_mark: bool = T
         .replace("__OBSERVE_TEXT_DELTA__", _OBSERVE_TEXT_DELTA_JS, 1)
         .replace("__OBSERVE_FLUTTER__", FLUTTER_STATE_JS, 1)
     )
+    # The page keeps the listener and the scope it was made in, so it is made here, outside observe's own scope.
+    hear = f"for (const root of ({_SHADOW_ROOTS_JS})(document)) {_HEAR_REFUSALS_JS}(root);"
+    return f"(args) => {{ {hear} return ({script})(args); }}"
 
 
 def observe_js(retain_width: int = OBSERVE_RETAIN_WIDTH_MIN) -> str:
@@ -16343,8 +16393,9 @@ class _UploadActivityProbe:
         return self._count > 0
 
 
-# Rendered text across the document and every open shadow root, through _TEXT_READER_JS with `opts.mark`. `opts.full`
-# reads plain innerText instead, every option of a closed dropdown included.
+# Rendered text across the document and every open shadow root, through _TEXT_READER_JS with `opts.mark`, after the
+# lines on the fields the browser refuses to send. `opts.full` reads plain innerText instead, every option of a closed
+# dropdown included, without those lines.
 _PAGE_TEXT_JS = (
     r"""(start, sep, limit, opts) => {
   const _shadowRoots = """
@@ -16352,6 +16403,15 @@ _PAGE_TEXT_JS = (
     + r""";
   const _readText = """
     + _TEXT_READER_JS
+    + r""";
+  const _hearRefusals = """
+    + _HEAR_REFUSALS_JS
+    + r""";
+  const _fieldSecret = """
+    + _FIELD_VALUE_IS_SECRET_JS
+    + r""";
+  const _refusal = """
+    + _REFUSAL_JS
     + r""";
   const full = !!(opts && opts.full);
   const mark = (opts && opts.mark) || null;
@@ -16369,7 +16429,28 @@ _PAGE_TEXT_JS = (
   if (bounded && from === document && document.body && document.body.textContent.length > 4 * limit) return null;
   let out = '';
   let readerFailed = false;
-  for (const root of starts.flatMap((start) => _shadowRoots(start, bounded))) {
+  const roots = starts.flatMap((start) => _shadowRoots(start, bounded));
+  if (!full && from === document) try {
+    for (const root of roots) _hearRefusals(root);
+    const kept = window.__tv3_refused;
+    const refused = [];
+    for (const el of kept.fields) {
+      const why = el.isConnected && _refusal(el);
+      // For good: a page can empty the field again once it has sent the form.
+      if (!why) { kept.fields.delete(el); continue; }
+      const radio = el.type === 'radio';
+      const label = radio ? el.closest('fieldset')?.querySelector('legend') : (el.labels || [])[0] || (el.ariaLabelledByElements || [])[0];
+      const name = (!radio && el.getAttribute('aria-label')) || (label && _readText(label, null, el)) || (!_fieldSecret(el) && el.placeholder) || el.getAttribute('name') || el.localName;
+      const line = `'${name.trim()}': ${why}`.replace(/\s+/g, ' ');
+      // The browser refuses every radio button of a group. One line with the question is enough, never an option's name.
+      if (!radio || !refused.includes(line)) refused.push(line);
+    }
+    // The text delta reports a line whose count rose, so a compared read holds the first line once per refused send.
+    kept.times = kept.heard ? kept.times + 1 : refused.length && kept.times;
+    kept.heard = false;
+    if (kept.times) out = [...Array(bounded ? kept.times : 1).fill('The browser refuses to send the form.'), ...refused, ''].join('\n');
+  } catch (e) { /* the page replaced one of these */ }
+  for (const root of roots) {
     try {
       // Rendered text only: textContent would count hidden nodes, <script> and <style>. A shadow
       // root has no innerText itself, so read each element child — but only rendered ones, since
