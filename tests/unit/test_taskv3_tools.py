@@ -2856,6 +2856,79 @@ _SECOND_PLACEHOLDER = "placeholder_Ot34_note"
             id="redirect-host-of-its-site",
         ),
         pytest.param(
+            "real-secret-value",
+            f"Acct - {_PASSWORD_PLACEHOLDER}, 2",
+            "https://portal-example.com/login",
+            False,
+            "Acct - real-secret-value, 2",
+            False,
+            id="single-in-a-longer-text",
+        ),
+        pytest.param(
+            "real-secret-value",
+            f"Ref{_PASSWORD_PLACEHOLDER}",
+            "https://portal-example.com/login",
+            False,
+            "Refreal-secret-value",
+            False,
+            id="single-right-after-a-letter",
+        ),
+        pytest.param(
+            "real-secret-value",
+            f"Acct - {_PASSWORD_PLACEHOLDER}, 2",
+            "https://phisher-signin.net/login",
+            False,
+            None,
+            False,
+            id="single-in-a-longer-text-off-site",
+        ),
+        # The site check would miss so short a value inside a longer text, so it stays a placeholder there.
+        pytest.param(
+            "pin7",
+            f"Acct - {_PASSWORD_PLACEHOLDER}",
+            "https://phisher-signin.net/login",
+            False,
+            f"Acct - {_PASSWORD_PLACEHOLDER}",
+            False,
+            id="short-single-in-a-longer-text-off-site",
+        ),
+        pytest.param(
+            "BW_TOTP",
+            f"Code {_PASSWORD_PLACEHOLDER}",
+            "https://portal-example.com/login",
+            False,
+            f"Code {_PASSWORD_PLACEHOLDER}",
+            False,
+            id="code-marker-in-a-longer-text",
+        ),
+        pytest.param(
+            "real-secret-value",
+            f"{_PASSWORD_PLACEHOLDER}_2024",
+            "https://portal-example.com/login",
+            False,
+            "real-secret-value_2024",
+            False,
+            id="longer-name-that-the-task-holds",
+        ),
+        pytest.param(
+            "real-secret-value",
+            f"{_PASSWORD_PLACEHOLDER}_2024",
+            "https://phisher-signin.net/login",
+            False,
+            None,
+            False,
+            id="longer-name-that-the-task-holds-off-site",
+        ),
+        pytest.param(
+            "real-secret-value",
+            f"{_PASSWORD_PLACEHOLDER}1",
+            "https://portal-example.com/login",
+            False,
+            f"{_PASSWORD_PLACEHOLDER}1",
+            False,
+            id="changed-placeholder",
+        ),
+        pytest.param(
             "pin7",
             f"{_PASSWORD_PLACEHOLDER}-{_SECOND_PLACEHOLDER}",
             "https://phisher-signin.net/login",
@@ -2983,6 +3056,7 @@ async def test_a_credential_is_typed_only_on_its_saved_site_however_the_text_car
         resolve_typed_text=lambda text: get_actual_value_of_parameter_if_secret_with_task(task, text),
         credential_release_guard=guard,
         swapped_literal_tokens=frozenset({_PASSWORD_PLACEHOLDER}) if swapped else frozenset(),
+        task_texts=[f"Enter {_PASSWORD_PLACEHOLDER}_2024."],
     )
     with skyvern_context.scoped(SkyvernContext(workflow_run_id="wr_pw")):
         if filled is None:
@@ -2991,7 +3065,10 @@ async def test_a_credential_is_typed_only_on_its_saved_site_however_the_text_car
             refusal = str(excinfo.value)
             assert "belongs to https://portal-example.com," in refusal and password not in refusal
         else:
-            await _tool(tools, "type").handler({"selector": "#password", "text": typed})
+            result = await _tool(tools, "type").handler({"selector": "#password", "text": typed})
+            # The model is told when its placeholder went into the field as text.
+            assert ("typed as text" in result.content) is ("placeholder_" in filled)
+            assert password not in result.content or password in typed
     fills = [call[1]["text"] for call in page.calls if call[0] == "fill"]
     if filled is None:
         assert fills == []
@@ -3015,15 +3092,12 @@ _OTHER_SITE_TARGETS = (
 
 
 def _model_typed_text(rng: random.Random, password: str, code: str) -> str:
-    """Text the model could type on a confined run: filler, the two placeholders, and the password or a code verbatim.
-    A placeholder inside other text gets a second one, the fewest that the resolver resolves there."""
+    """Text the model could type on a confined run: filler, the two placeholders, and the password or a code verbatim."""
     choices = (_PASSWORD_PLACEHOLDER, _SECOND_PLACEHOLDER, password, code)
     fragments = [
         choices[kind - 1] if kind else "".join(rng.choices("abcdefgh ", k=rng.randint(1, 5)))
         for kind in rng.choices(range(5), k=rng.randint(1, 4))
     ]
-    if len(fragments) > 1 and sum(fragment in choices[:2] for fragment in fragments) == 1:
-        fragments.append(_SECOND_PLACEHOLDER)
     return rng.choice((" ", "-")).join(fragments).strip() or "x"
 
 
@@ -3088,7 +3162,7 @@ async def test_a_confined_run_writes_a_held_secret_only_to_its_saved_site(
         )
         case = (typed, page_url)
         with skyvern_context.scoped(SkyvernContext(workflow_run_id="wr_pw")):
-            final = get_actual_value_of_parameter_if_secret_with_task(task, typed)
+            final = typed.replace(_PASSWORD_PLACEHOLDER, password).replace(_SECOND_PLACEHOLDER, "other")
             carries = password in final or (live and code in final)
             if carries and page_url in _OTHER_SITE_TARGETS:
                 with pytest.raises(CodeBlockCredentialReleaseError) as excinfo:
@@ -5257,11 +5331,12 @@ async def test_observe_terminates_when_a_form_clobbers_parent_element() -> None:
     # form.parentElement that input -- form -> input -> form is a 2-cycle. An off-canvas control
     # triggers the horizontally-scrolled-ancestor walk, which must climb via the safe prototype
     # getter; a direct .parentElement read loops forever and hangs the whole observe call (a hang the
-    # per-element try/catch cannot catch).
+    # per-element try/catch cannot catch). So does the climb that reads which label a code box is in.
     html = (
         "<!doctype html><html><body>"
-        '<form id="f">'
+        '<form id="f" name="host">'
         '<input name="parentElement">'
+        '<label><input maxlength="1"></label><label><input maxlength="1"></label>'
         '<button aria-label="CLOBBERMARK" style="position:absolute;left:-9999px">Go</button>'
         "</form></body></html>"
     )
@@ -16519,6 +16594,7 @@ async def test_css_icon_detection_respects_clip_edges_and_hidden_scroll_reachabi
       #scroll-content, #unreachable-content { position:relative; width:220px; height:24px }
       #scroll-icon { left:90px }
       #unreachable-icon { left:-30px }
+      #escaped-icon { position:absolute; left:200px; top:230px; cursor:pointer; width:24px; height:24px; background:#333 }
     </style></head><body>
       <button id="pay">Pay</button>
       <div id="clipper"><div id="icon"></div><svg id="svg-icon" viewBox="0 0 24 24"><path fill="#333" d="M0 0h24v24H0z"/></svg></div>
@@ -16527,6 +16603,7 @@ async def test_css_icon_detection_respects_clip_edges_and_hidden_scroll_reachabi
       <div id="overflow-margin"><div id="margin-icon"></div></div>
       <div id="overflow-scrollable"><div id="scroll-content"><div id="scroll-icon"></div></div></div>
       <div id="overflow-unreachable"><div id="unreachable-content"><div id="unreachable-icon"></div></div></div>
+      <div style="overflow:hidden;width:20px;height:20px"><div id="escaped-icon"></div></div>
     </body></html>"""
     async with _live_page(html) as page:
         facts = await page.evaluate(
@@ -16560,6 +16637,16 @@ async def test_css_icon_detection_respects_clip_edges_and_hidden_scroll_reachabi
     assert any("id='hidden-icon'" in line for line in lines), result.content
     assert any("id='margin-icon'" in line for line in lines), result.content
     assert any("id='scroll-icon'" in line for line in lines), result.content
+    assert any("id='escaped-icon'" in line for line in lines), result.content
+
+    # The body's own overflow clips only when html sets one too; otherwise the viewport takes it.
+    for html_overflow, listed in (("hidden", False), ("visible", True)):
+        html = f"""<!doctype html><html style="overflow-x:{html_overflow}">
+          <body style="overflow-x:hidden;width:600px;margin:0 auto"><button>Pay</button>
+          <div style="margin-left:-60px;cursor:pointer;width:24px;height:24px;background:#333"></div></body></html>"""
+        async with _live_page(html) as page:
+            result = await _tool(build_browser_tools(_fixed_page_provider(page)), "observe").handler({})
+        assert ("div ''" in result.content) is listed, result.content
 
 
 @_skip_no_browser
@@ -17025,6 +17112,17 @@ async def test_observe_pointer_roots_skip_inherited_and_unnamed_boxes_and_list_a
         '<div style="overflow:hidden;height:0"><div style="cursor:pointer;width:200px">Collapsed item'
         '<span style="display:inline-block">Collapsed part</span></div>'
         '<div style="position:fixed;bottom:10px;left:10px;width:200px;cursor:pointer">View cart (2)</div></div>'
+        # So does an absolute box held by a box further out, but not one that the clip box holds itself.
+        '<div style="position:relative;height:60px"><div style="overflow:hidden">'
+        '<div style="position:absolute;top:20px;width:200px;cursor:pointer">Next step</div></div>'
+        '<div style="position:relative;overflow:hidden">'
+        '<div style="position:absolute;top:20px;width:200px;cursor:pointer">Collapsed panel</div></div>'
+        '<div style="overflow-x:clip;height:0"><div style="width:200px;cursor:pointer">Tall item</div></div></div>'
+        # Nor one drawn through a clip path, or held by an SVG, inside the clip box.
+        '<div style="overflow:hidden;height:0"><div style="clip-path:inset(-99px)">'
+        '<div style="position:absolute;top:20px;width:200px;cursor:pointer">Collapsed path</div></div>'
+        '<svg width="200" height="60"><foreignObject width="200" height="60">'
+        '<div style="position:absolute;top:20px;width:200px;cursor:pointer">Collapsed drawing</div></foreignObject></svg></div>'
         "</body></html>"
     )
     async with _live_page(html) as page:
@@ -17042,13 +17140,14 @@ async def test_observe_pointer_roots_skip_inherited_and_unnamed_boxes_and_list_a
         assert any("input/checkbox 'Accept'" in line for line in ref_lines), ref_lines
         assert not any("span 'Accept'" in line for line in ref_lines), ref_lines
         assert any("span 'terms of use'" in line for line in ref_lines), ref_lines
-        for name in ("Account menu", "Add to cart", "Order #1002", "Shown child", "View cart (2)"):
+        shown = ("Account menu", "Add to cart", "Order #1002", "Shown child", "View cart (2)", "Next step", "Tall item")
+        for name in shown:
             assert any(f"div '{name}'" in line for line in ref_lines), (name, ref_lines)
         assert len([line for line in ref_lines if "Shown in hidden button" in line]) == 1, ref_lines
         assert not any("Collapsed" in line for line in ref_lines), ref_lines
         yes = [line for line in ref_lines if "'Yes'" in line]
         assert len(yes) == 1 and "input/radio 'Yes'" in yes[0], ref_lines
-        assert len(ref_lines) == 14, ref_lines
+        assert len(ref_lines) == 16, ref_lines
 
     # A pointer control the reading drops does not stand in for its visible child.
     html = (
@@ -17719,6 +17818,29 @@ async def test_observe_lists_hidden_native_select_with_visible_label() -> None:
         # #ghost, #nolabel and #visible-text carry no readable name: the header count (not a
         # selector substring, since none is printed anymore) is what proves they were dropped.
         assert re.search(r"\((\d+) interactive elements\)", r.content).group(1) == "3"
+
+    select = '<select id="s" style="position:absolute;top:30px;width:120px;height:30px"><option>Red</select>'
+    # A box that does not hold the absolute select leaves it in sight, and one that holds what its slot sits in clips it.
+    for box, clipped in (
+        (f'<div style="overflow:hidden">{select}</div>', False),
+        (f'<div id="host" style="overflow:hidden;height:0">{select}</div>', True),
+    ):
+        html = f"""<div style="position:relative;height:200px"><label for="s">Color</label>{box}
+          <p style="margin-top:80px">Other words</p></div>
+          <script>const host = document.getElementById('host');
+          if (host) host.attachShadow({{mode: 'open'}}).innerHTML = '<div style="position:relative"><slot></slot></div>';
+          </script>"""
+        async with _content_page(html) as page:
+            r = await _tool(build_browser_tools(_fixed_page_provider(page)), "observe").handler({})
+            assert ("text near it: 'Other words'" in r.content) is clipped, r.content
+
+    # A label that the page hides in the same box as its select leaves the component's heading out of it.
+    html = """<div id="host"><label for="s">Color</label><select id="s"><option>Red</select></div>
+      <script>document.getElementById('host').attachShadow({mode: 'open'}).innerHTML =
+        '<h3>Shipping options</h3><div style="overflow:hidden;height:0"><slot></slot></div>';</script>"""
+    async with _content_page(html) as page:
+        r = await _tool(build_browser_tools(_fixed_page_provider(page)), "observe").handler({})
+        assert "select/select-one 'Color'" in r.content and "near it: 'Shipping" not in r.content, r.content
 
 
 @_skip_no_browser
@@ -20017,6 +20139,13 @@ def _split_field_html(maxlengths: list[int], *, input_type: str = "tel", role: s
     return f"<div>{parts}</div>"
 
 
+_PAIRS_OF_QUANTITY_FIELDS_HTML = (
+    "<section>" + _split_field_html([1, 1], input_type="number") + "<div>"
+    '<input type="number" maxlength="1" aria-label="Part 2"><input type="number" maxlength="1" aria-label="Part 3">'
+    "</div></section>"
+)
+
+
 @_skip_no_browser
 @pytest.mark.asyncio
 @pytest.mark.parametrize(
@@ -20026,8 +20155,10 @@ def _split_field_html(maxlengths: list[int], *, input_type: str = "tel", role: s
         (_split_field_html([2, 2, 4], input_type="text"), "09182026", "ok"),
         (_split_field_html([2, 2, 4], input_type="text", role="spinbutton"), "09182026", "ok"),
         (_split_field_html([4, 4, 4, 4], input_type="text"), "4111111111111111", "ok"),
+        (_split_field_html([6, 1, 1, 1, 1, 1], input_type="text"), "482913", "ok"),
         (_split_field_html([1], input_type="text"), "QZ", "error"),
         (_split_field_html([1, 1], input_type="text"), "JR", "error"),
+        (_PAIRS_OF_QUANTITY_FIELDS_HTML, "12", "ok"),
         (_TWO_SECTIONS_OF_BOXES_HTML, "AB12", "error"),
         (_unrelated_one_character_fields_html(4, label="beside"), "AY3B", "error"),
         (_unrelated_one_character_fields_html(5, label="wrapping"), "AY3BN", "error"),
@@ -20039,8 +20170,10 @@ def _split_field_html(maxlengths: list[int], *, input_type: str = "tel", role: s
         "split-date",
         "split-date-spinbuttons",
         "split-card",
+        "first-box-takes-the-whole-code",
         "lone-one-character-box",
         "initial-and-suffix-boxes",
+        "pairs-of-quantity-fields",
         "boxes-in-separate-sections",
         "four-labelled-fields-in-a-form",
         "five-label-wrapped-fields-in-a-form",
@@ -20053,6 +20186,9 @@ async def test_type_into_a_split_field_that_is_not_a_one_character_code_group_is
 ) -> None:
     async with _content_page(html) as page:
         tools = build_browser_tools(_fixed_page_provider(page))
+        observed = (await _tool(tools, "observe").handler({})).content
+        # A wider row than `type` spreads over is still numbered: the number is only reported.
+        assert ("box=" in observed) == (html == _PAIRS_OF_QUANTITY_FIELDS_HTML), observed
         r = await _tool(tools, "type").handler({"selector": "#part0", "text": text})
         # A multi-character part takes a plain fill of the target; a one-character box cannot hold the text, so
         # that type is an error. Either way every other field keeps its (empty) value.
@@ -20188,7 +20324,13 @@ async def test_type_a_code_from_a_middle_box_says_which_boxes_it_wrote_and_that_
     run = SkyvernContext(workflow_run_id=CARD_SECRET_RUN_ID, runtime_secret_values={"4829"} if delivered else set())
     async with _content_page(f"<div>{_plain_boxes(6)}</div>") as page:
         tools = build_browser_tools(_fixed_page_provider(page))
+        observed = (await _tool(tools, "observe").handler({})).content
+        assert re.findall(r"box=(\d+ of \d+)", observed) == [f"{i} of 6" for i in range(1, 7)], observed
         with skyvern_context.scoped(run):
+            refused = await _tool(tools, "type").handler(
+                {"selector": '[aria-label="Code character 2"]', "text": "482913"}
+            )
+            assert refused.status == "error" and "box 2 of 6" in refused.content, refused.content
             r = await _tool(tools, "type").handler({"selector": '[aria-label="Code character 3"]', "text": "4829"})
         assert r.status == "ok", r.content
         assert "boxes 3..6 of the 6-box" in r.content and "not written" in r.content, r.content
@@ -20197,6 +20339,11 @@ async def test_type_a_code_from_a_middle_box_says_which_boxes_it_wrote_and_that_
             ".box", "els => els.map((e) => e.getAttribute('data-skyvern-secret-mask') === 'true')"
         )
         assert masked == [False, False] + [delivered] * 4
+        await page.eval_on_selector_all(
+            ".box", "els => els.forEach((e, i) => { if (!i) e.style.visibility = 'hidden' })"
+        )
+        r = await _tool(tools, "type").handler({"selector": '[aria-label="Code character 2"]', "text": "48291"})
+        assert r.status == "ok" and "the 1 box(es) before it were not written" in r.content, r.content
 
 
 @_skip_no_browser
@@ -29049,6 +29196,22 @@ async def test_type_under_a_consent_wall_names_the_layer_and_its_controls() -> N
         assert '"Close" shows' not in r.content, r.content
         assert await page.eval_on_selector("#city", "el => el.value") == ""
 
+    # A button below the fold of a layer that scrolls inside a box that does not is still one a person can get to.
+    rows = "<p style='height:40px'>Term</p>" * 20 + '<button id="agree">Agree</button>'
+    layer = "position:fixed;left:0;top:0;width:400px;height:300px;background:#eee"
+    scroller = '<div style="height:300px;overflow-y:auto">'
+    for overflow in ("hidden", "clip"):
+        boxed = f'<div style="overflow:{overflow};height:300px">{scroller}'
+        slotted = f"""<div id="d" role="dialog" aria-label="Terms" style="{layer}">{rows}</div>
+          <script>d.attachShadow({{mode: 'open'}}).innerHTML = `{boxed}<slot></slot></div></div>`</script>"""
+        light = f'<div role="dialog" aria-label="Terms" style="{layer}">{boxed}{rows}</div></div></div>'
+        for wall in (light, slotted):
+            async with _content_page(f'<input id="city">{wall}') as page:
+                r = await _tool(build_browser_tools(_fixed_page_provider(page)), "type").handler(
+                    {"selector": "#city", "text": "Iowa City"}
+                )
+                assert r.status == "error" and '#agree "Agree"' in r.content, r.content
+
 
 @pytest.mark.usefixtures("expected_action_timeout")
 @_skip_no_browser
@@ -29773,7 +29936,6 @@ async def test_click_covered_by_a_layer_holding_a_challenge_frame_names_it_and_d
         assert '"Please check the box below to continue." (#wall)' in r.content, r.content
         assert f"contains a challenge frame ({_CHALLENGE_FRAME_HOST})" in r.content, r.content
         assert '#close "Close"' in r.content, r.content
-        assert "closes or dismisses" not in r.content, r.content
         assert "solve_captcha" not in r.content, r.content
 
 
@@ -29787,7 +29949,6 @@ async def test_type_into_a_field_covered_by_a_challenge_layer_names_the_frame() 
         assert r.status == "error", r.content
         assert r.error_class == "covered", r.error_class
         assert f"contains a challenge frame ({_CHALLENGE_FRAME_HOST})" in r.content, r.content
-        assert "closes or dismisses" not in r.content, r.content
         assert await page.eval_on_selector("#email", "el => el.value") == ""
 
 
@@ -29807,7 +29968,7 @@ async def test_a_challenge_frame_beside_the_covering_layer_is_not_reported_as_in
         r = await _tool(tools, tool_name).handler(args)
         assert r.status == "error", r.content
         assert "challenge frame" not in r.content, r.content
-        assert "Pick whichever one actually closes or dismisses the layer" in r.content, r.content
+        assert "Its controls: " in r.content, r.content
 
 
 # A wall that paints nothing and carries no control reads as a leftover backdrop -- except when it
@@ -29837,7 +29998,6 @@ async def test_an_invisible_wall_holding_a_challenge_frame_is_never_called_a_lef
         assert "INVISIBLE" not in r.content, r.content
         assert "leftover backdrop" not in r.content, r.content
         assert "press Escape" not in r.content, r.content
-        assert "closes or dismisses" not in r.content, r.content
 
 
 @pytest.mark.usefixtures("expected_action_timeout")
@@ -29864,7 +30024,7 @@ async def test_a_challenge_frame_the_layer_does_not_render_is_not_reported_as_pr
         r = await _tool(tools, "click").handler({"selector": "#go"})
         assert r.status == "error", r.content
         assert "challenge frame" not in r.content, r.content
-        assert "Pick whichever one actually closes or dismisses the layer" in r.content, r.content
+        assert "Its controls: " in r.content, r.content
 
 
 @pytest.mark.usefixtures("expected_action_timeout")
@@ -29897,7 +30057,6 @@ async def test_a_nested_challenge_frame_is_reported_only_when_every_embedding_fr
         r = await _tool(tools, "click").handler({"selector": "#go"})
         assert r.status == "error", r.content
         assert (f"contains a challenge frame ({_CHALLENGE_FRAME_HOST})" in r.content) is reported, r.content
-        assert ("closes or dismisses" in r.content) is not reported, r.content
 
 
 @_skip_no_browser
@@ -29912,7 +30071,6 @@ async def test_a_challenge_layer_inside_a_child_frame_realm_is_still_named() -> 
         r = await _tool(tools, "type").handler({"selector": "#email", "text": "a@b.co"})
         assert r.status == "error", r.content
         assert f"contains a challenge frame ({_CHALLENGE_FRAME_HOST})" in r.content, r.content
-        assert "closes or dismisses" not in r.content, r.content
 
 
 # The sibling-label radio shape, but the label itself carries a widget role -- the boundary node must
@@ -31289,14 +31447,9 @@ _WIZARD_WITH_OFFSCREEN_CAROUSEL_SLIDE_HTML = """
 """
 
 
-# `hidden` only, deliberately: `clipsAway` has two readers and this is the visibility one, which
-# does NOT count `clip`. It feeds control enumeration and the paint scan, and its rect test cannot
-# see that an overflow ancestor does not clip a positioned descendant whose containing block is
-# above it -- so counting `clip` there loses a painted dialog button off geometry alone. The
-# diagnosis counts `clip` because a wrong answer there is caught by its hit-stack check.
 @_skip_no_browser
 @pytest.mark.asyncio
-@pytest.mark.parametrize("overflow", ["hidden"])
+@pytest.mark.parametrize("overflow", ["hidden", "clip"])
 async def test_occluder_controls_exclude_a_carousel_slide_clipped_outside_its_container(overflow: str) -> None:
     async with _content_page(_WIZARD_WITH_OFFSCREEN_CAROUSEL_SLIDE_HTML.format(overflow=overflow)) as page:
         tools = build_browser_tools(_fixed_page_provider(page))
@@ -31570,7 +31723,7 @@ async def test_a_pointer_styled_onclick_close_cut_by_truncation_is_still_listed_
             {"text": ["We use cookies."], "textCut": False},
             "would show in get_html of #bar.",
         ),
-        ({}, "close the layer, then retry #name."),
+        ({}, "would show in get_html of #bar."),
         ({"frame": True}, "does not read inside frames."),
         (
             {"layerKind": "hit_fallback"},
@@ -31658,14 +31811,13 @@ async def test_a_cover_inside_the_fields_own_container_names_the_stamped_catcher
     assert r.error_class == "covered", r.content
     assert 'Click [data-tv3-catcher="1"] to activate the field, then retry #name.' in r.content, r.content
     assert "Do not try to dismiss it" in r.content, r.content
-    assert "closes or dismisses" not in r.content, r.content
     assert not any(call[0] in ("fill", "type") for call in page.calls), page.calls
     recorded = taskv3_loop._COVERED_LAYER.get() or {}
     assert recorded == {"branch": "own_container", "controls": 0, "layer_kind": "qualified"}, recorded
 
 
 @pytest.mark.asyncio
-async def test_a_cover_without_the_own_container_flag_keeps_the_dismissal_message() -> None:
+async def test_a_cover_without_the_own_container_flag_is_named_with_its_controls() -> None:
     occluder = {**_OWN_CONTAINER_OCCLUDER, "selector": "#banner", "name": "Accept cookies"}
     del occluder["ownContainer"]
     page = _CoveredProbeFakePage(occluder)
@@ -31675,8 +31827,7 @@ async def test_a_cover_without_the_own_container_flag_keeps_the_dismissal_messag
     )
     assert r.content == (
         '#name is covered by "Accept cookies" (#banner), so it cannot be typed into — a person could not '
-        'click it either. Its controls: #tab-people "People". Pick whichever one actually closes or '
-        "dismisses the layer, then retry #name."
+        'click it either. Its controls: #tab-people "People".'
     ), r.content
     recorded = taskv3_loop._COVERED_LAYER.get() or {}
     assert recorded == {"branch": "named", "controls": 1, "layer_kind": "qualified"}, recorded
@@ -31728,7 +31879,6 @@ async def test_the_real_probe_names_a_non_interactive_catcher_but_not_a_submit_b
             # Closing the header would take the field with it.
             if markup != _SIBLING_BANNER_HTML:
                 assert "#go (button) takes the pointer" in r.content, r.content
-                assert "closes or dismisses" not in r.content, r.content
 
 
 # A cover that qualifies as NOTHING: not pinned, no layer role, no aria-modal, not view-sized, and
@@ -31800,7 +31950,7 @@ async def test_the_covered_record_separates_a_qualifying_layer_from_the_named_hi
             assert '#city is covered by "Loading" (#wizard8)' in r.content, r.content
             assert "no named controls" in r.content and "get_html of #wizard8" in r.content, r.content
             recorded = taskv3_loop._COVERED_LAYER.get() or {}
-            assert recorded == {"branch": "named", "controls": 0, "layer_kind": "qualified"}, recorded
+            assert recorded == {"branch": "quoted", "controls": 0, "layer_kind": "qualified"}, recorded
 
 
 # A closed <details> skips painting its content but still lays it out, so the field keeps a box and the hit test
@@ -31867,7 +32017,6 @@ async def test_covered_result_preserves_real_dialog_recovery() -> None:
         assert covered.error_class == "covered", covered.content
         assert '"Cookie notice" (#notice)' in covered.content, covered.content
         assert '#notice-close "Close"' in covered.content, covered.content
-        assert "Pick whichever one actually closes or dismisses the layer" in covered.content, covered.content
 
         sibling = await _tool(tools, "type").handler({"selector": "#state", "text": "Iowa"})
         assert sibling.error_class == "covered", sibling.content
@@ -32185,7 +32334,7 @@ async def test_only_a_qualified_layer_refusal_names_a_layer() -> None:
 
 
 def _text_named_layer_html(body: str) -> str:
-    # A modal with no accessible name and no heading, so the probe names it by the start of its own text.
+    # A modal with no accessible name, so the probe names it by its heading or by the start of its own text.
     return f"""
 <input id="email" style="position:absolute;left:20px;top:40px;width:200px;height:30px">
 <dialog id="notice" style="width:440px">{body}<button id="go" type="button">Continue</button></dialog>
@@ -32234,14 +32383,39 @@ async def test_a_layer_named_by_its_own_text_is_quoted_by_what_it_shows_masked_b
         assert 'It reads, cut short (get_html of #notice with format "text" reads all of it)' in cut.content, cut
         assert len(quoted) == taskv3_tools._LAYER_TEXT_MAX, cut.content
 
-        # A heading names the layer, so its name is not a cut of its text and the message stays as it was.
-        titled = _text_named_layer_html("<h2>Before you go</h2><p>Members only past this point.</p>")
-        async with _content_page(titled) as page:
-            named = await _tool(build_browser_tools(_fixed_page_provider(page)), "type").handler(
+        # A title names the layer and leaves out what the page says under it, however the title is given.
+        for heading in (
+            "<h2>Request received</h2>",
+            '<h2 style="pointer-events:none">Request received</h2>',
+            '<div style="overflow:hidden;height:0"><h2 style="position:absolute;top:200px">Request received</h2></div>',
+            '<div id="title">Request received</div><script>notice.setAttribute("aria-labelledby", "title")</script>',
+        ):
+            body = f"{heading} <p>Your code is {secret[:12]}</p><p>{secret[12:]}. Do not send it again.</p>"
+            async with _content_page(_text_named_layer_html(body)) as page:
+                named = await _tool(build_browser_tools(_fixed_page_provider(page)), "type").handler(
+                    {"selector": "#email", "text": "x"}
+                )
+            assert '"Request received"' in named.content, named.content
+            said = f"Your code is {skyvern_context.MODEL_HIDDEN_PLACEHOLDER}. Do not send it again."
+            assert f'It reads: "Request received {said}"' in named.content, named.content
+            assert "then retry" not in named.content and '#go "Continue"' in named.content, named.content
+
+        split = _text_named_layer_html(f"<h2>Code {secret[:12]}</h2><p>{secret[12:]} is yours</p>")
+        async with _content_page(split) as page:
+            parted = await _tool(build_browser_tools(_fixed_page_provider(page)), "type").handler(
                 {"selector": "#email", "text": "x"}
             )
-        assert '"Before you go"' in named.content and "It reads" not in named.content, named.content
-        assert "Pick whichever one actually closes or dismisses the layer" in named.content, named.content
+        assert "is yours" in parted.content and secret[12:] not in parted.content, parted.content
+
+        # A title that is all the dialog says is not quoted again, and gets no advice to close it and retry either.
+        async with _content_page(_text_named_layer_html("<h2>Received. Do not send it again.</h2>")) as page:
+            titled = await _tool(build_browser_tools(_fixed_page_provider(page)), "type").handler(
+                {"selector": "#email", "text": "x"}
+            )
+        assert titled.content.endswith('Its controls: #go "Continue".'), titled.content
+        assert '"Received. Do not send it again."' in titled.content and "It reads" not in titled.content, (
+            titled.content
+        )
     finally:
         skyvern_context.reset()
 
@@ -32573,9 +32747,8 @@ async def test_a_slotted_control_finds_the_clipper_inside_its_own_shadow_tree() 
 
 # An overflow ancestor does not clip a positioned descendant whose CONTAINING BLOCK is above it:
 # #cb is the card's containing block, so #falseclip touches nothing and the veil really does cover
-# the button. Rect arithmetic alone cannot see that, so the clip walk asks the browser whether the
-# control is still at the click point before it will name a clipper. Naming one here would replace
-# a true "something is on top of it" with a false "there is nothing to dismiss".
+# the button. Naming a clipper here would replace a true "something is on top of it" with a false
+# "there is nothing to dismiss".
 _CLIP_ESCAPED_BY_ITS_CONTAINING_BLOCK_HTML = """
 <style>#card::before{content:"";position:absolute;inset:0;background:rgba(255,255,255,.7)}</style>
 <div id="shell" style="background:#fff;height:100vh">
@@ -32602,12 +32775,9 @@ async def test_an_overflow_ancestor_a_positioned_control_escaped_is_not_named_as
         assert not (probe.get("occluder") or {}).get("clipped"), probe
 
 
-# The visibility walk does NOT count `overflow: clip`, and this is why. The banner's own Accept
-# button is `position:absolute` with its containing block (#banner) ABOVE the clipping strip, so
-# the strip does not clip it -- it is painted, in the hit stack, and a real page.click reaches it.
-# `clipsAway` compares rectangles and cannot see that, so counting `clip` in the walk that feeds
-# control enumeration costs the layer the one control that dismisses it. The diagnosis can afford
-# `clip` because a wrong answer there is caught by its hit-stack check; this walk has no such check.
+# The banner's own Accept button is `position:absolute` with its containing block (#banner) ABOVE the
+# clipping strip, so the strip does not clip it: it is painted, in the hit stack, and a real page.click
+# reaches it. Losing it costs the layer the one control that dismisses it.
 _BANNER_WHOSE_DISMISSER_ESCAPES_A_CLIPPING_STRIP_HTML = """
 <input id="city" type="text" style="width:200px;height:30px">
 <div id="banner" style="position:fixed;inset:0;background:#eee">
@@ -32620,8 +32790,15 @@ _BANNER_WHOSE_DISMISSER_ESCAPES_A_CLIPPING_STRIP_HTML = """
 
 @_skip_no_browser
 @pytest.mark.asyncio
-async def test_a_layers_dismisser_escaping_a_clipping_strip_is_still_offered() -> None:
-    async with _content_page(_BANNER_WHOSE_DISMISSER_ESCAPES_A_CLIPPING_STRIP_HTML) as page:
+@pytest.mark.parametrize(
+    ("overflow", "wrapper"),
+    # A transform or containment does nothing on an inline box, so such a wrapper does not hold the button.
+    [("clip", ""), ("hidden", ""), ("clip", "will-change:transform"), ("clip", "contain:paint")],
+)
+async def test_a_layers_dismisser_escaping_a_clipping_strip_is_still_offered(overflow: str, wrapper: str) -> None:
+    html = _BANNER_WHOSE_DISMISSER_ESCAPES_A_CLIPPING_STRIP_HTML.replace("overflow:clip", f"overflow:{overflow}")
+    html = html.replace("<button", f'<span style="{wrapper}"><button').replace("</button>", "</button></span>")
+    async with _content_page(html) as page:
         reachable = await page.evaluate(
             """() => {
               const el = document.getElementById('accept');
@@ -37042,16 +37219,25 @@ def _remounting_list_html(*, target: int, scroll_top: int, sticky_header: bool, 
 @_skip_no_browser
 @pytest.mark.asyncio
 @pytest.mark.parametrize(
-    ("target", "scroll_top", "sticky_header", "fade_mask"),
-    [(6, 0, False, False), (6, 0, False, True), (2, 82, True, False)],
-    ids=["bottom_clip", "bottom_fade_mask", "sticky_header_over_top_clip"],
+    ("target", "scroll_top", "sticky_header", "fade_mask", "escapes_a_box"),
+    [
+        (6, 0, False, False, False),
+        (6, 0, False, True, False),
+        (2, 82, True, False, False),
+        (6, 0, False, False, True),
+    ],
+    ids=["bottom_clip", "bottom_fade_mask", "sticky_header_over_top_clip", "in_a_box_that_does_not_clip_it"],
 )
 async def test_select_combobox_clicks_a_part_clipped_row_without_scrolling_a_remounting_list(
-    target: int, scroll_top: int, sticky_header: bool, fade_mask: bool
+    target: int, scroll_top: int, sticky_header: bool, fade_mask: bool, escapes_a_box: bool
 ) -> None:
     # The matched row is part-hidden by its scroll box (and partly covered by a mask or a sticky header). Scrolling
     # it whole first re-mounts every row, so the commit must click the row where it already shows.
     html = _remounting_list_html(target=target, scroll_top=scroll_top, sticky_header=sticky_header, fade_mask=fade_mask)
+    if escapes_a_box:
+        box = '<div style="overflow:hidden;height:0"><div id="wrap" style="position:absolute;'
+        html = html.replace('<div id="wrap" style="position:relative;', box)
+        html = html.replace('</div><input id="phone"', '</div></div><input id="phone"')
     async with _content_page(html) as page:
         tools = build_browser_tools(_fixed_page_provider(page))
         r = await _tool(tools, "select_combobox").handler({"selector": "#cc", "value": "Canada"})
@@ -45968,8 +46154,9 @@ async def test_observe_splits_a_mixed_blind_page_by_gate_and_the_pooled_count_is
     )
     # Beside a marked, clipped pane holding 40 labels: a marked but visible button, a pointer card, choice controls drawn
     # by their labels with the real ones clipped away beside a spam trap and an inert one, a marked list a scroll
-    # container inside the clip can bring into view, a fixed button and an open popover inside the pane that escape the
-    # clip, and a second clipped pane that scrolls its own content.
+    # container inside the clip can bring into view (a form with a field named like the size the scan reads), a fixed
+    # button and an open popover inside the pane that escape the clip, and a second clipped pane that scrolls its own
+    # content.
     parked = 'aria-hidden="true" style="position:absolute;left:300px"'
     beside = (
         '<html><body><button aria-hidden="true">Marked</button>'
@@ -45980,8 +46167,8 @@ async def test_observe_splits_a_mixed_blind_page_by_gate_and_the_pooled_count_is
         f'<label for="f">Resume</label><input type="file" id="f" {parked}>'
         f'<label for="s">State</label><select id="s" {parked}></select><input aria-label="Trap" {parked}>'
         f'<input type="checkbox" aria-label="Frozen" inert {parked}></div>'
-        '<div aria-hidden="true" style="height:60px;overflow:hidden"><div style="height:100%;overflow:auto">'
-        '<div style="height:400px"></div><button>Low</button></div></div>'
+        '<div aria-hidden="true" style="height:60px;overflow:hidden"><form style="height:100%;overflow:auto">'
+        '<input type="hidden" name="scrollHeight"><div style="height:400px"></div><button>Low</button></form></div>'
         '<div style="width:100px;overflow:hidden;position:relative"><div style="display:flex;width:300px">'
         '<div style="width:100px"></div>'
         '<div aria-hidden="true" style="width:100px"><button>Pay</button><input aria-label="Card"><p>Card pane</p>'

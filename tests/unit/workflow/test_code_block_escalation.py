@@ -3830,30 +3830,64 @@ async def test_escalation_runs_its_own_task(
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("mask_secrets", "shown_username", "shown_address", "release_keys"),
+    [
+        (False, "placeholder_login_username", "placeholder_card_address", ["login", "card", "site", "desk"]),
+        (True, "*****", "*****", ["site", "desk"]),
+    ],
+)
 async def test_secret_value_never_leaks_into_goal_or_task(
-    monkeypatch: pytest.MonkeyPatch, ai_fallback_flag: Callable[[str | None], None]
+    monkeypatch: pytest.MonkeyPatch,
+    ai_fallback_flag: Callable[[str | None], None],
+    mask_secrets: bool,
+    shown_username: str,
+    shown_address: str,
+    release_keys: list[str],
 ) -> None:
     ai_fallback_flag("o_test")
     state = _install_db_fakes(monkeypatch, final_status=TaskStatus.completed)
     monkeypatch.setattr(CodeBlock, "record_output_parameter_value", AsyncMock(return_value=None))
+    address = "12 Elm Street"
     block = _make_code_block(
         steps=[CodeBlockStep(description=f"submit token {SECRET_VALUE}", line_start=1, line_end=1)],
-        prompt=f"Sign in with {SECRET_VALUE} and download",
+        prompt=f"Sign in with {SECRET_VALUE} as jdoe.smith, enter {address}, get the code at +15550100 and download "
+        "with placeholder_site_pin",
         data_schema={"type": "object", "properties": {f"receipt_{SECRET_VALUE}": {"type": "string"}}},
+        error_code_mapping={"LOCKED": "account placeholder_desk_username is locked"},
     )
     exc = RuntimeError("rotted selector")
+    context = _make_context(with_secret=True)
+    for key, field, value in (
+        ("card", "address", address),
+        ("login", "username", "jdoe.smith"),
+        ("login", "totp_identifier", "+15550100"),
+        ("site", "pin", "8d-pin-41"),
+        ("desk", "username", "elm.desk"),
+    ):
+        context.secrets[f"placeholder_{key}_{field}"] = value
+        context.values.setdefault(key, {})[field] = f"placeholder_{key}_{field}"
+        context.parameters[key] = WorkflowParameter.model_construct(
+            key=key, workflow_parameter_type=WorkflowParameterType.CREDENTIAL_ID
+        )
+    context.mask_secrets = mask_secrets
 
-    result = await _heal(block, _make_context(with_secret=True), exc, _recording_page(exc))
+    result = await _heal(block, context, exc, _recording_page(exc))
 
     assert result is not None
     goal = state["create_task_kwargs"]["navigation_goal"]
-    assert SECRET_VALUE not in goal
-    assert "*****" in goal
+    assert goal == (
+        f"Sign in with ***** as {shown_username}, enter {shown_address}, get the code at ***** and download "
+        "with placeholder_site_pin"
+    )
+    # The block declares none of these credentials, so the goal's placeholders are what bring their saved-site checks along.
+    assert sorted(state["execute_step_kwargs"]["recovery_release_parameter_keys"]) == sorted(release_keys)
     assert state["execute_step_kwargs"]["recovery_code_progress"].failed_step == "submit token *****"
     assert _string_values(state["create_task_kwargs"]["extracted_information_schema"])
     assert "receipt_*****" in state["create_task_kwargs"]["data_extraction_goal"]
     for value in state["create_task_kwargs"].values():
         assert SECRET_VALUE not in str(value)
+        assert address not in str(value)
 
 
 @pytest.mark.asyncio
@@ -3866,15 +3900,20 @@ async def test_completed_heal_masks_secret_in_recorded_output(
     _install_db_fakes(
         monkeypatch,
         final_status=TaskStatus.completed,
-        extracted_information={"token": SECRET_VALUE},
+        extracted_information={"token": SECRET_VALUE, "card": "CVV placeholder_card_cvv"},
     )
     block = _make_code_block(steps=[CodeBlockStep(description="read the token", line_start=1, line_end=1)])
     exc = RuntimeError("rotted selector")
+    context = _make_context(with_secret=True)
+    context.secrets["placeholder_card_cvv"] = "123"
+    context.mask_secrets = False
 
-    result = await _heal(block, _make_context(with_secret=True), exc, _recording_page(exc))
+    result = await _heal(block, context, exc, _recording_page(exc))
 
     assert result is not None
     recorded = record.await_args.args[2]
+    # A placeholder left in the output would be turned into the card's code by a later HTTP Request block.
+    assert recorded == {"token": "*****", "card": "CVV *****"}
     assert SECRET_VALUE not in str(recorded)
     assert SECRET_VALUE not in str(result.output_parameter_value)
 
