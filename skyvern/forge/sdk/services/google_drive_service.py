@@ -1712,11 +1712,10 @@ async def mcp_move_file(google: GoogleMCPClient, inputs: Mapping[str, Any]) -> d
     _check_move(source.get("id") or item_id, destination["id"], [parent] if parent else [])
     moved = source
     if parent != destination["id"]:
-        arguments = {"fileId": source.get("id") or item_id, "parentId": destination["id"]}
-        if etag := source.get("etag"):
-            # Google then refuses the move when somebody changed the item since it was read.
-            arguments["etag"] = etag
-        moved = await google.write("drive", "update_file", arguments)
+        # No etag: it changes with every edit, and the owner's approval holds only for the same arguments.
+        moved = await google.write(
+            "drive", "update_file", {"fileId": source.get("id") or item_id, "parentId": destination["id"]}
+        )
     new_parent = moved.get("parentId") or destination["id"]
     return {
         "id": source.get("id") or item_id,

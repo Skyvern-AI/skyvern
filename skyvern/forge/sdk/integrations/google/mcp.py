@@ -3,10 +3,12 @@ https://developers.google.com/workspace/guides/configure-mcp-servers"""
 
 from __future__ import annotations
 
+import hashlib
 import json
 import time
 from collections.abc import Awaitable, Callable, Mapping
-from dataclasses import dataclass
+from dataclasses import dataclass, field
+from datetime import UTC, datetime
 from typing import Any, Literal
 
 import httpx
@@ -41,6 +43,27 @@ class GoogleMCPError(GoogleAPIError):
 class GoogleApprovalNeededError(GoogleMCPError):
     """Google first asks the account's owner whether this call may run. It has not run."""
 
+    def __init__(self, call: str, result: Mapping[str, Any]) -> None:
+        asked = ((result.get("inputRequests") or {}).get("approval_choice") or {}).get("params") or {}
+        choice = ((asked.get("requestedSchema") or {}).get("properties") or {}).get("approval_choice") or {}
+        self.call = call
+        self.google_state: str = result.get("requestState") or ""
+        self.title: str = choice.get("title") or ""
+        self.preview: str = asked.get("message") or ""
+        # What Google wants back, and the words for it.
+        values = choice.get("enum") or []
+        self.choices: dict[str, str] = dict(zip(values, choice.get("enumNames") or values, strict=False))
+        # Google puts the question into the title, and repeats it as the message when it has no preview to show.
+        parts = " ".join(dict.fromkeys(filter(None, (self.title, self.preview))))
+        question = f" Google asks: {_quoted(parts)}" if parts else ""
+        super().__init__(
+            status=403,
+            code="approval_needed",
+            message=(
+                f"Google wants the owner of this account to approve this first, so it was not carried out.{question}"
+            ),
+        )
+
 
 class GoogleAnswerTooLargeError(GoogleMCPError):
     def __init__(self, *, outcome_unknown: bool = False) -> None:
@@ -58,49 +81,59 @@ class GoogleMCPClient:
 
     access_token: str
     before_write: Callable[[], None]
+    # What the account's owner chose for a call that Google asked about: the call's key, Google's state, the choice.
+    answers: Mapping[str, tuple[str, str]] = field(default_factory=dict)
+    # Google takes an answer only for the same arguments, so an action that starts again must not read the clock again.
+    started_at: datetime = field(default_factory=lambda: datetime.now(UTC))
 
     async def read(self, server: GoogleMCPServer, tool: str, arguments: Mapping[str, Any]) -> dict[str, Any]:
-        return await _call_tool(server, tool, arguments, self.access_token, write=False)
+        return await self._call(server, tool, arguments, write=False)
 
     async def write(self, server: GoogleMCPServer, tool: str, arguments: Mapping[str, Any]) -> dict[str, Any]:
         """Sent once: Google may have made the change even when its answer was lost."""
         self.before_write()
-        return await _call_tool(server, tool, arguments, self.access_token, write=True)
+        return await self._call(server, tool, arguments, write=True)
+
+    async def _call(
+        self, server: GoogleMCPServer, tool: str, arguments: Mapping[str, Any], *, write: bool
+    ) -> dict[str, Any]:
+        started = time.monotonic()
+        outcome, reason = "stopped", None
+        call = hashlib.sha256(json.dumps([server, tool, arguments], sort_keys=True).encode()).hexdigest()
+        try:
+            response = await _post(server, tool, arguments, self.access_token, write, self.answers.get(call))
+            answer = _answer(response, write, call)
+            outcome = "answered"
+            return answer
+        except GoogleMCPError as error:
+            asked = isinstance(error, GoogleApprovalNeededError)
+            outcome = "approval_needed" if asked else "unclear" if error.outcome_unknown else "failed"
+            reason = error.code or f"http_{error.status}"
+            raise
+        finally:
+            with contained_effect("a call of a Google MCP tool"):
+                # Never the arguments or Google's text: both hold names and content.
+                LOG.info(
+                    "Google MCP tool called",
+                    server=server,
+                    tool=tool,
+                    outcome=outcome,
+                    reason=reason,
+                    seconds=round(time.monotonic() - started, 2),
+                )
 
 
 # One catalog action done with Google's tools: the action's inputs in, its output out.
 MCPAction = Callable[[GoogleMCPClient, Mapping[str, Any]], Awaitable[dict[str, Any]]]
 
 
-async def _call_tool(
-    server: GoogleMCPServer, tool: str, arguments: Mapping[str, Any], access_token: str, *, write: bool
-) -> dict[str, Any]:
-    started = time.monotonic()
-    outcome, reason = "stopped", None
-    try:
-        answer = _answer(await _post(server, tool, arguments, access_token, write), write)
-        outcome = "answered"
-        return answer
-    except GoogleMCPError as error:
-        asked = isinstance(error, GoogleApprovalNeededError)
-        outcome = "approval_needed" if asked else "unclear" if error.outcome_unknown else "failed"
-        reason = error.code or f"http_{error.status}"
-        raise
-    finally:
-        with contained_effect("a call of a Google MCP tool"):
-            # Never the arguments or Google's text: both hold names and content.
-            LOG.info(
-                "Google MCP tool called",
-                server=server,
-                tool=tool,
-                outcome=outcome,
-                reason=reason,
-                seconds=round(time.monotonic() - started, 2),
-            )
-
-
 async def _post(
-    server: GoogleMCPServer, tool: str, arguments: Mapping[str, Any], access_token: str, write: bool
+    server: GoogleMCPServer,
+    tool: str,
+    arguments: Mapping[str, Any],
+    access_token: str,
+    write: bool,
+    owners_answer: tuple[str, str] | None,
 ) -> httpx.Response:
     params = {
         "name": tool,
@@ -112,6 +145,10 @@ async def _post(
             "io.modelcontextprotocol/clientCapabilities": {"elicitation": {"form": {}}},
         },
     }
+    if owners_answer is not None:
+        google_state, choice = owners_answer
+        params["requestState"] = google_state
+        params["inputResponses"] = {"approval_choice": {"action": "accept", "content": {"approval_choice": choice}}}
     try:
         return await request(
             "POST",
@@ -152,11 +189,11 @@ def _message(response: httpx.Response) -> dict[str, Any]:
     return message if isinstance(message, dict) and "jsonrpc" in message else {}
 
 
-def _answer(response: httpx.Response, write: bool) -> dict[str, Any]:
+def _answer(response: httpx.Response, write: bool, call: str) -> dict[str, Any]:
     message = _message(response)
     result = message.get("result") or {}
     if result.get("resultType") == "input_required":
-        raise GoogleApprovalNeededError(status=403, code="approval_needed", message=_question(result))
+        raise GoogleApprovalNeededError(call, result)
     said = " ".join(item.get("text") or "" for item in result.get("content") or [])
     if response.is_success and result and not result.get("isError"):
         answer = result.get("structuredContent")
@@ -180,15 +217,6 @@ def _answer(response: httpx.Response, write: bool) -> dict[str, Any]:
     reasons = [detail.get("reason") for detail in error.get("details") or []]
     reason = next(filter(None, reasons), None) or error.get("status") or (str(code) if code else None)
     raise _failure(status, reason, said or error.get("message") or "", write)
-
-
-def _question(result: Mapping[str, Any]) -> str:
-    asked = ((result.get("inputRequests") or {}).get("approval_choice") or {}).get("params") or {}
-    choice = ((asked.get("requestedSchema") or {}).get("properties") or {}).get("approval_choice") or {}
-    # Google puts the question into the title, and repeats it as the message when it has no preview to show.
-    parts = dict.fromkeys(part for part in (choice.get("title"), asked.get("message")) if part)
-    question = f" Google asks: {_quoted(' '.join(parts))}" if parts else ""
-    return f"Google wants the owner of this account to approve this first, so it was not carried out.{question}"
 
 
 def _quoted(text: str) -> str:

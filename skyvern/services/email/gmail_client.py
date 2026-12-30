@@ -34,10 +34,10 @@ def _as_utc(value: datetime) -> datetime:
     return value.replace(tzinfo=timezone.utc) if value.tzinfo is None else value.astimezone(timezone.utc)
 
 
-def _newer_than_query(created_after: datetime | None) -> str:
+def _newer_than_query(created_after: datetime | None, now: datetime | None = None) -> str:
     if not created_after:
         return "newer_than:1d"
-    seconds = max(1, (datetime.now(timezone.utc) - _as_utc(created_after)).total_seconds())
+    seconds = max(1, ((now or datetime.now(timezone.utc)) - _as_utc(created_after)).total_seconds())
     days = max(1, ceil(seconds / 86_400))
     return f"newer_than:{days}d"
 
