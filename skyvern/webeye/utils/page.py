@@ -90,6 +90,7 @@ def mask_otp_values_in_html(source: str) -> str:
         def __init__(self) -> None:
             super().__init__(convert_charrefs=False)
             self.minimum = 0
+            self.part_sizes: set[str] = set()
             self.nodes: list[dict[str, Any]] = []
             self.stack: list[int] = []
 
@@ -100,7 +101,8 @@ def mask_otp_values_in_html(source: str) -> str:
                     self.minimum = int(attributes.get("data-skyvern-otp-filled") or "0")
                 except ValueError:
                     self.minimum = 0
-            eligible = False
+                self.part_sizes = set((attributes.get("data-skyvern-otp-parts") or "").split())
+            size = 0
             if tag == "input":
                 raw_maxlength = attributes.get("maxlength")
                 try:
@@ -115,17 +117,20 @@ def mask_otp_values_in_html(source: str) -> str:
                     or "[0-9]" in pattern
                     or bool(re.fullmatch(r"[0-9]+", pattern))
                 )
-                eligible = (attributes.get("type") or "text").lower() in {"text", "number", "tel", "password"} and (
+                if (attributes.get("type") or "text").lower() in {"text", "number", "tel", "password"} and (
                     maxlength == 1 or maxlength is None and digit_constraint
-                )
+                ):
+                    size = 1
+                elif maxlength is not None and str(maxlength) in self.part_sizes:
+                    size = maxlength
             line, column = self.getpos()
             self.nodes.append(
                 {
                     "tag": tag,
                     "attrs": attrs,
                     "parent": self.stack[-1] if self.stack else None,
-                    "eligible": eligible,
-                    "count": int(eligible),
+                    "eligible": size > 0,
+                    "count": size,
                     "start": offsets[line - 1] + column,
                     "raw": self.get_starttag_text() or "",
                     "group": False,
@@ -205,19 +210,22 @@ _SECRET_VISUAL_MASK_BODY = f"""
     }}
     style.textContent = {json.dumps(SECRET_VISUAL_MASK_CSS_RULE)};
 
-    element.setAttribute({json.dumps(SECRET_VISUAL_MASK_ATTRIBUTE)}, "true");
+    const box = 'input[maxlength="1"]';
+    for (const field of everyBox && element.matches(box) ? root.querySelectorAll(box) : [element]) {{
+        field.setAttribute({json.dumps(SECRET_VISUAL_MASK_ATTRIBUTE)}, "true");
 
-    const elementTagName = element.tagName ? element.tagName.toLowerCase() : "";
-    if (elementTagName !== "input" && elementTagName !== "textarea") {{
-        element.style.filter = {json.dumps(SECRET_VISUAL_MASK_BLUR_FILTER)};
-    }} else {{
-        // Also set through the CSSOM, which a CSP that refuses the injected <style> does not block.
-        element.style.setProperty("-webkit-text-security", "disc", "important");
+        const fieldTagName = field.tagName ? field.tagName.toLowerCase() : "";
+        if (fieldTagName !== "input" && fieldTagName !== "textarea") {{
+            field.style.filter = {json.dumps(SECRET_VISUAL_MASK_BLUR_FILTER)};
+        }} else {{
+            // Also set through the CSSOM, which a CSP that refuses the injected <style> does not block.
+            field.style.setProperty("-webkit-text-security", "disc", "important");
+        }}
     }}
 """
 
 SECRET_VISUAL_MASK_SCRIPT = f"""
-    (element) => {{
+    (element, everyBox = false) => {{
         // Text aimed at a label, or at something inside one, lands in the control the label names.
         if (!element.isContentEditable && !["INPUT", "TEXTAREA", "SELECT"].includes(element.tagName)) {{
             const label = element.closest ? element.closest("label") : null;
@@ -228,6 +236,9 @@ SECRET_VISUAL_MASK_SCRIPT = f"""
         {_SECRET_VISUAL_MASK_BODY}
     }}
 """
+
+# For a whole code that goes into the first box: a page with a box for each character spreads it over all of them.
+SECRET_VISUAL_MASK_EVERY_BOX_SCRIPT = f"(element) => ({SECRET_VISUAL_MASK_SCRIPT})(element, true)"
 
 # A focused element inside an open shadow root leaves only its host active in the document.
 _FOCUSED_ELEMENT_JS = """
@@ -240,7 +251,7 @@ _FOCUSED_ELEMENT_JS = """
 _FOCUSED_ELEMENT_SCRIPT = f"() => {{ {_FOCUSED_ELEMENT_JS} return element; }}"
 
 _SECRET_VISUAL_MASK_ACTIVE_ELEMENT_SCRIPT = f"""
-    (skipPasswordInput = true) => {{
+    ([skipPasswordInput, everyBox] = [true, false]) => {{
         {_FOCUSED_ELEMENT_JS}
         if (!element) {{
             return false;
@@ -266,7 +277,9 @@ _SECRET_VISUAL_MASK_ACTIVE_ELEMENT_SCRIPT = f"""
 """
 
 
-async def apply_secret_visual_mask_to_active_element(page: Page, *, skip_password_input: bool = True) -> None:
+async def apply_secret_visual_mask_to_active_element(
+    page: Page, *, skip_password_input: bool = True, every_box: bool = False
+) -> None:
     try:
         # A focused field inside a frame leaves only the frame element active in the parent document, so follow
         # focus down to the document that holds the field. Each step enters a child frame, so the walk ends.
@@ -280,7 +293,7 @@ async def apply_secret_visual_mask_to_active_element(page: Page, *, skip_passwor
                 break
             frame = child
         if not await SkyvernFrame.evaluate(
-            frame=frame, expression=_SECRET_VISUAL_MASK_ACTIVE_ELEMENT_SCRIPT, arg=skip_password_input
+            frame=frame, expression=_SECRET_VISUAL_MASK_ACTIVE_ELEMENT_SCRIPT, arg=[skip_password_input, every_box]
         ):
             LOG.info("Secret visual mask found no focused field to mask")
     except Exception:
@@ -302,7 +315,7 @@ _IS_PASSWORD_INPUT_SCRIPT = """(el) => {
 
 
 async def apply_secret_visual_mask_to_locator(
-    locator: Locator, *, timeout: float, skip_password_input: bool = False
+    locator: Locator, *, timeout: float | None, skip_password_input: bool = False, every_box: bool = False
 ) -> None:
     # Waits for the field as long as the write that follows would, so a late render cannot outlast the mask and
     # take the value unmasked; a field that never comes raises here, as the write would have.
@@ -314,9 +327,10 @@ async def apply_secret_visual_mask_to_locator(
                 return
     # A field that detaches or re-renders mid-evaluation fails the first attempt; the retry re-resolves the
     # locator to the element the write will also reach. Each attempt is capped, since the field has attached.
+    script = SECRET_VISUAL_MASK_EVERY_BOX_SCRIPT if every_box else SECRET_VISUAL_MASK_SCRIPT
     for attempt in range(2):
         try:
-            await locator.evaluate(SECRET_VISUAL_MASK_SCRIPT, timeout=_SECRET_VISUAL_MASK_TIMEOUT_MS)
+            await locator.evaluate(script, timeout=_SECRET_VISUAL_MASK_TIMEOUT_MS)
             return
         except Exception:
             if attempt:

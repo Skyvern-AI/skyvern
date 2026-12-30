@@ -206,6 +206,7 @@ from skyvern.forge.sdk.core.skyvern_context import (
     MultiFieldTotpRejection,
     RunArm,
     SkyvernContext,
+    TypedCodeInParts,
     UnconsumedOTPCode,
     action_for_multi_field_totp_persistence,
     canonical_url,
@@ -355,6 +356,7 @@ from skyvern.services.action_service import get_action_history
 from skyvern.services.error_detection_service import detect_user_defined_errors_for_task
 from skyvern.services.otp_service import (
     OTPValue,
+    app_asks_person,
     describe_sources_checked,
     describe_webhook_contract_failure,
     extract_totp_from_navigation_inputs,
@@ -445,6 +447,7 @@ from skyvern.webeye.actions.multi_field_totp import (
     _multi_field_totp_box_group,
     _refresh_multi_field_totp_group_binding,
     clear_multi_field_totp_boxes,
+    code_part_sizes,
     multi_field_totp_candidate_input_count,
     multi_field_totp_group_identity,
     one_time_code_dispatch_kind,
@@ -1097,6 +1100,27 @@ def _generate_multi_field_totp_hint(expected_digits: int) -> str:
     return "".join(secrets.choice(string.digits) for _ in range(expected_digits))
 
 
+def _code_for_prompt(task: Task, code: str, scraped_page: ScrapedPage | None) -> str:
+    """What the model gets for ``code``: the code itself, unless a person typed it in the app."""
+    placeholder = app.WORKFLOW_CONTEXT_MANAGER.code_for_model(task.workflow_run_id, code)
+    characters = skyvern_context.strip_multi_field_totp_code_separators(code)
+    if placeholder == code or scraped_page is None or not re.fullmatch(r"[0-9A-Za-z]{2,10}", characters):
+        return placeholder
+    part_sizes = code_part_sizes(scraped_page, len(characters))
+    if not part_sizes:
+        return placeholder
+    # The same code gets the same invented one in the whole run, so that the model sees that it has typed it already.
+    invented = random.Random(placeholder)
+    stand_in = characters
+    while stand_in == characters:
+        digits, letters = invented.sample(string.digits, 10), invented.sample(string.ascii_uppercase, 26)
+        stand_in = "".join(digits.pop() if character.isdigit() else letters.pop() for character in characters)
+    context = skyvern_context.ensure_context()
+    context.register_secret_value(stand_in)
+    context.typed_codes_in_parts[task.task_id] = TypedCodeInParts(characters, stand_in, part_sizes)
+    return stand_in
+
+
 def _multi_field_totp_credential_entries(payload: Any) -> Iterator[dict[str, Any]]:
     if isinstance(payload, dict):
         if "totp" in payload:
@@ -1332,6 +1356,7 @@ async def _fetch_reissued_external_otp(
             created_after=requested_at,
             expected_otp_type=OTPType.TOTP,
             max_wait_seconds=settings.BROWSER_LOADING_TIMEOUT_MS / 1000,
+            person_max_wait_seconds=settings.VERIFICATION_CODE_POLLING_TIMEOUT_MINS * 60,
             rejected_code_hash=use.current_code_hash,
             multi_field_expected_digits=use.expected_digits,
             page_url=page_url,
@@ -1710,11 +1735,17 @@ def _release_planned_otp_code(context: SkyvernContext, task_id: str, actions: Se
         context.pop_totp_code(task_id)
         return
     canonical = skyvern_context.strip_multi_field_totp_code_separators(held.value)
+    run_context = app.WORKFLOW_CONTEXT_MANAGER.workflow_run_contexts.get(context.workflow_run_id or "")
+    placeholder = run_context.typed_code_placeholders.get(held.value) if run_context is not None else None
+    in_parts = context.typed_codes_in_parts.get(task_id)
     for action in actions:
         if not isinstance(action, InputTextAction):
             continue
-        if held.value in action.text or canonical in skyvern_context.strip_multi_field_totp_code_separators(
-            action.text
+        if (
+            held.value in action.text
+            or (placeholder is not None and placeholder in action.text)
+            or (in_parts is not None and in_parts.stand_in in action.text)
+            or canonical in skyvern_context.strip_multi_field_totp_code_separators(action.text)
         ):
             context.pop_totp_code(task_id)
             return
@@ -3630,11 +3661,6 @@ class ForgeAgent:
                 parameters, swapped_literal_tokens = _represent_literals_as_new_placeholders(
                     workflow_run_context, parameters
                 )
-        # A secret input is an identifier the block may enter many times, not a sign-in to ration. It still counts
-        # as a secret entered everywhere else, so the block's completion stays with the running agent.
-        login_budget_exempt_tokens = (
-            secret_input_placeholders(workflow_run_context) if workflow_run_context is not None else frozenset()
-        )
         context = skyvern_context.current()
         if starting_page is not None and starting_page.error is not None:
             # No tool saw this load fail, so its driver code is kept here the way navigate keeps a failed load's.
@@ -3847,6 +3873,15 @@ class ForgeAgent:
 
         def _login_identifier_tokens() -> Collection[str]:
             return app.WORKFLOW_CONTEXT_MANAGER.login_identifier_secret_ids_for_run(task.workflow_run_id)
+
+        def _login_budget_exempt_tokens() -> Collection[str]:
+            # A secret input is an identifier the block may enter many times, not a sign-in to ration, and a person
+            # can type a code again. Both still count as secrets entered everywhere else, so the block's completion
+            # stays with the running agent.
+            if workflow_run_context is None:
+                return frozenset()
+            typed_codes = {token for token in workflow_run_context.typed_code_placeholders.values() if token}
+            return secret_input_placeholders(workflow_run_context) | typed_codes
 
         async def _should_cancel() -> bool:
             return await self._task_run_stopped(task)
@@ -4819,12 +4854,17 @@ class ForgeAgent:
                 task=task,
                 totp_min_remaining_seconds=settings.TOTP_MULTI_FIELD_MIN_REMAINING_SECONDS,
             )
+            asks_person = await app_asks_person(
+                task.workflow_run_id, task.totp_identifier, task.totp_verification_url, task.otp_request_id
+            )
             auth_tools, auth_guidance = build_auth_tools(
                 task,
                 None if page_free_validation else _page_provider,
                 state=verification_state,
                 allowed_credential_parameter_keys=allowed_credential_keys,
                 bind_credential_codes=confined,
+                deadline_at=loop_deadline_at,
+                asks_person=asks_person,
             )
             # Offered on any page-aware run (a captcha can appear mid-run, so there is no build-time
             # source to gate on); solving routes through the AGENT_FUNCTION seam (OSS no-op, cloud solves).
@@ -4939,6 +4979,7 @@ class ForgeAgent:
                 )
                 if resolve_typed_text is not None and not page_free_validation and block_type != BlockType.EXTRACTION
                 else (),
+                asks_person=asks_person,
                 page_free=page_free_validation,
                 page_fingerprint=_page_fingerprint,
                 settle_fingerprint=_settle_fingerprint,
@@ -5049,7 +5090,7 @@ class ForgeAgent:
                 starting_page=starting_page,
                 login_identifier_tokens=_login_identifier_tokens,
                 swapped_literal_tokens=swapped_literal_tokens,
-                login_budget_exempt_tokens=login_budget_exempt_tokens,
+                login_budget_exempt_tokens=_login_budget_exempt_tokens,
                 single_action_block=single_action_block,
                 target_action_reserve=target_action_reserve,
                 block_completion_judge=block_completion_judge,
@@ -11273,7 +11314,10 @@ class ForgeAgent:
             if task.task_id in current_context.totp_codes:
                 current_context.totp_codes[task.task_id] = attempt.hint_code
 
+        current_context.typed_codes_in_parts.pop(task.task_id, None)
         if verification_code:
+            if attempt is None:
+                verification_code = _code_for_prompt(task, verification_code, scraped_page)
             if isinstance(final_navigation_payload, dict) and (
                 attempt is not None or SPECIAL_FIELD_VERIFICATION_CODE not in final_navigation_payload
             ):

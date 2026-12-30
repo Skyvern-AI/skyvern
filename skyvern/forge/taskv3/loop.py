@@ -4738,8 +4738,9 @@ async def run_agent_tool_loop(
     login_identifier_tokens: Callable[[], Collection[str]] | None = None,
     # On a Mask-off run, placeholders standing for payload literals; they are not counted as credentials.
     swapped_literal_tokens: frozenset[str] = frozenset(),
-    # Placeholders for secret inputs: entered as secrets, but never counted against CREDENTIAL_SUBMIT_BUDGET.
-    login_budget_exempt_tokens: frozenset[str] = frozenset(),
+    # Placeholders for secret inputs and for codes that a person typed: entered as secrets, but never counted
+    # against CREDENTIAL_SUBMIT_BUDGET. Read per entry.
+    login_budget_exempt_tokens: Callable[[], Collection[str]] | None = None,
     page_probe: Callable[[], Awaitable[str | None]] | None = None,
     # Request answers no result reported, appended to the batch's last result before the next turn.
     late_request_lines: Callable[[], RequestAnswers | None] | None = None,
@@ -6541,8 +6542,9 @@ async def run_agent_tool_loop(
             if spec is not None:
                 if tool_name in CREDENTIAL_ENTRY_TOOLS and result.status == "ok":
                     made_here = skyvern_context.new_account_passwords().keys() - earlier_passwords
+                    exempt = set(login_budget_exempt_tokens()) if login_budget_exempt_tokens is not None else set()
                     st.credentials_entered |= (
-                        _credential_placeholders(args) - swapped_literal_tokens - login_budget_exempt_tokens - made_here
+                        _credential_placeholders(args) - swapped_literal_tokens - exempt - made_here
                     )
                 if _may_submit(tool_name, args):
                     # Cleared, so a second click on an untouched form is not a second submission of

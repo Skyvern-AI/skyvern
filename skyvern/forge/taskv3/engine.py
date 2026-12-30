@@ -425,6 +425,7 @@ async def run_task_v3_agent_loop(
     resolve_totp_placeholder: TotpPlaceholderResolver | None = None,
     credential_totp_usable: bool = False,
     secret_placeholders: Collection[str] = (),
+    asks_person: bool = False,
     page_free: bool = False,
     page_fingerprint: Callable[[], Awaitable[str | None]] | None = None,
     settle_fingerprint: Callable[[], Awaitable[str | None]] | None = None,
@@ -451,7 +452,7 @@ async def run_task_v3_agent_loop(
     starting_page: StartingPage | None = None,
     login_identifier_tokens: Callable[[], Collection[str]] | None = None,
     swapped_literal_tokens: frozenset[str] = frozenset(),
-    login_budget_exempt_tokens: frozenset[str] = frozenset(),
+    login_budget_exempt_tokens: Callable[[], Collection[str]] | None = None,
     page_probe: Callable[[], Awaitable[str | None]] | None = None,
     document_identity: Callable[[], Awaitable[str | None]] | None = None,
     reload_page: Callable[[], Awaitable[None]] | None = None,
@@ -672,6 +673,7 @@ async def run_task_v3_agent_loop(
             url_display=display,
             open_tabs=open_tabs,
             file_pickers=file_pickers,
+            asks_person=asks_person,
         )
     )
     last_submission_evidence: str | None = None

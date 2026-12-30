@@ -129,6 +129,32 @@ class UnconsumedOTPCode:
     obtained_at: float
 
 
+@dataclass(frozen=True)
+class TypedCodeInParts:
+    """A code that a person typed in the app, on a page that takes it in parts, such as a box for each digit.
+
+    The model gets ``stand_in``, invented characters that all differ. So each part of it that the model types names one
+    part of ``code``, and the run types that. ``part_sizes`` says how many characters each of the page's inputs takes.
+    """
+
+    code: str = field(repr=False)
+    stand_in: str
+    part_sizes: dict[str, int]
+
+    def real_part(self, text: str | None, element_id: str | None) -> str | None:
+        part = strip_multi_field_totp_code_separators(text or "")
+        start = self.stand_in.find(part) if part else -1
+        if start < 0:
+            return None
+        end = start + len(part)
+        if part != self.stand_in:
+            # Only whole parts count: "1" in an input for three characters is a country code, not a piece of the code.
+            size = self.part_sizes.get(element_id or "")
+            if size is None or start % size or end % size:
+                return None
+        return self.code[start:end]
+
+
 @dataclass
 class MultiFieldTotpRejection:
     rejected_code_hash: str = field(repr=False)
@@ -462,7 +488,9 @@ def redact_multi_field_totp_element_data(element_data: dict[str, Any]) -> dict[s
 def action_for_multi_field_totp_persistence(action: Action, one_time_codes: Collection[str] = ()) -> Action:
     """Return the persisted copy of an action; the live action must stay unmarked for execution and policy."""
     text = action.text.strip() if action.action_type == ActionType.INPUT_TEXT and action.text else ""
-    if text and text in one_time_codes:
+    context = current()
+    in_parts = context.typed_codes_in_parts.get(action.task_id or "") if context is not None else None
+    if text and (text in one_time_codes or (in_parts and in_parts.real_part(text, action.element_id))):
         action = action.model_copy(update={"totp_code_required": True})
     timing_info = action.totp_timing_info
     if not timing_info or not timing_info.get("is_totp_sequence"):
@@ -995,6 +1023,8 @@ class SkyvernContext:
     # Polled codes placed in totp_codes that no plan has typed yet. Only the single-field polling
     # path records one, so every other producer keeps the historical discard-after-planning behavior.
     unconsumed_otp_codes: dict[str, UnconsumedOTPCode] = field(default_factory=dict, repr=False)
+    # Each task's typed code while the plan that got invented characters for it runs.
+    typed_codes_in_parts: dict[str, TypedCodeInParts] = field(default_factory=dict, repr=False)
     seed_generated_totp_values: dict[str, set[str]] = field(default_factory=dict, repr=False)
     multi_field_totp: dict[str, MultiFieldTotpAttempt] = field(default_factory=dict)
     multi_field_totp_rejections: dict[str, MultiFieldTotpRejection] = field(default_factory=dict)

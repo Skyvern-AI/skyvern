@@ -19,10 +19,12 @@ import pydantic
 import structlog
 from playwright.async_api import BrowserContext, ElementHandle, Frame, Locator, Page, Request, Response
 
-from skyvern.forge.sdk.core.skyvern_context import canonical_url
+from skyvern.config import settings
+from skyvern.forge import app
+from skyvern.forge.sdk.core.skyvern_context import canonical_url, current
 from skyvern.forge.sdk.db.datetime_utils import naive_utc_now
 from skyvern.forge.sdk.db.id import generate_action_id
-from skyvern.forge.sdk.workflow.models.credential_release import CredentialReleaseGuard
+from skyvern.forge.sdk.workflow.models.credential_release import CredentialReleaseGuard, written_value
 from skyvern.schemas.steps import PageStillLoading
 from skyvern.utils.url_validators import redacted_url_origin
 from skyvern.webeye.actions.action_types import ActionType
@@ -31,6 +33,11 @@ from skyvern.webeye.actions.handler_utils import strategy_aware_input
 from skyvern.webeye.browser_driver_errors import is_driver_error, is_driver_timeout_error
 from skyvern.webeye.navigation import driver_nav_error_code, reported_nav_error_code
 from skyvern.webeye.playwright_input import PlaywrightInputDefaults
+from skyvern.webeye.utils.page import (
+    SECRET_VISUAL_MASK_EVERY_BOX_SCRIPT,
+    apply_secret_visual_mask_to_active_element,
+    apply_secret_visual_mask_to_locator,
+)
 
 LOG = structlog.get_logger()
 
@@ -873,6 +880,29 @@ def recorded_action_from_payload(raw: dict[str, Any]) -> Action:
     )
 
 
+async def _cover_typed_code(target: Any, name: str, args: tuple[Any, ...], kwargs: dict[str, Any]) -> None:
+    """Keep a one-time code that a person typed in the app out of the step's pictures and its recording."""
+    value = written_value(name, args, kwargs)
+    context = current()
+    if (
+        not settings.ENABLE_SECRET_VISUAL_MASKING
+        or not isinstance(value, str)
+        or context is None
+        or not app.WORKFLOW_CONTEXT_MANAGER.is_typed_code(context.workflow_run_id, value)
+    ):
+        return
+    if name.startswith("keyboard."):
+        await apply_secret_visual_mask_to_active_element(target, every_box=True)
+    elif is_element_handle(target):
+        try:
+            await target.evaluate(SECRET_VISUAL_MASK_EVERY_BOX_SCRIPT)
+        except Exception:
+            LOG.warning("Failed to apply secret visual mask", exc_info=True)
+    else:
+        field = target.locator(kwargs.get("selector", _arg(args, 0))).first if name.startswith("page.") else target
+        await apply_secret_visual_mask_to_locator(field, timeout=kwargs.get("timeout"), every_box=True)
+
+
 class _Recorder:
     def __init__(
         self,
@@ -961,7 +991,7 @@ class _Recorder:
         finally:
             pending_handle.cancel()
 
-    async def enforce_credential_release(
+    async def before_call(
         self,
         target: Any,
         name: str,
@@ -970,6 +1000,7 @@ class _Recorder:
     ) -> None:
         if self.credential_release_guard is not None:
             await self.credential_release_guard.enforce(target, name, args, kwargs)
+        await _cover_typed_code(target, name, args, kwargs)
 
     def begin_failure_operation(self) -> int:
         self.failed_locator_exception = None
@@ -1523,7 +1554,7 @@ class RecordingLocator:
             async def call() -> Any:
                 if self.__recorder.strategy_aware_typing and name in ("fill", "type"):
                     inspect.signature(attr).bind(*args, **kwargs)
-                await self.__recorder.enforce_credential_release(self.__locator, f"locator.{name}", args, kwargs)
+                await self.__recorder.before_call(self.__locator, f"locator.{name}", args, kwargs)
                 if (
                     self.__recorder.strategy_aware_typing
                     and name in ("fill", "type")
@@ -1598,7 +1629,7 @@ class RecordingKeyboard:
                 generation = self.__recorder.begin_failure_operation()
 
                 async def call() -> Any:
-                    await self.__recorder.enforce_credential_release(self.__page, f"keyboard.{name}", args, kwargs)
+                    await self.__recorder.before_call(self.__page, f"keyboard.{name}", args, kwargs)
                     return await attr(*args, **kwargs)
 
                 return await _bind_document_failure_on_raise(
@@ -2197,7 +2228,7 @@ class RecordingPage:
             async def call() -> Any:
                 if self.__recorder.strategy_aware_typing and name in ("fill", "type"):
                     inspect.signature(attr).bind(*args, **kwargs)
-                await self.__recorder.enforce_credential_release(self.__page, f"page.{name}", args, kwargs)
+                await self.__recorder.before_call(self.__page, f"page.{name}", args, kwargs)
                 if (
                     self.__recorder.strategy_aware_typing
                     and name in ("fill", "type")

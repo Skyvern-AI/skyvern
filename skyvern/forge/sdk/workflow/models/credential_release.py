@@ -57,6 +57,13 @@ def _arg(args: tuple[Any, ...], index: int) -> Any:
     return args[index] if len(args) > index else None
 
 
+def written_value(name: str, args: tuple[Any, ...], kwargs: dict[str, Any]) -> Any:
+    """What the call `name` types into the page, or None for a call that types nothing."""
+    if name not in _VALUE_RELEASE_NAMES:
+        return None
+    return kwargs.get("value", kwargs.get("text", _arg(args, 1 if name.startswith("page.") else 0)))
+
+
 class _ReleaseTarget(NamedTuple):
     url: str | None
     # Whether the receiving document itself was read; False when ``url`` is only the page it was looked for on.
@@ -394,9 +401,7 @@ class CredentialReleaseGuard:
         the receiving locator for locator.* names and the page for page.* / keyboard.* names."""
         if name not in _VALUE_RELEASE_NAMES:
             return
-        value_index = 1 if name.startswith("page.") else 0
-        raw_value = kwargs.get("value", kwargs.get("text", _arg(args, value_index)))
-        candidates = self.matches(raw_value)
+        candidates = self.matches(written_value(name, args, kwargs))
         if not candidates:
             return
         if name.startswith("keyboard."):

@@ -151,6 +151,7 @@ from skyvern.forge.sdk.core.skyvern_context import (
     MultiFieldTotpAttempt,
     PendingFileChooserListener,
     SkyvernContext,
+    TypedCodeInParts,
     ensure_context,
 )
 from skyvern.forge.sdk.db.datetime_utils import naive_utc_now
@@ -697,6 +698,28 @@ async def _apply_secret_visual_mask_if_needed(
         return
     if is_secret_value or is_totp_value or is_totp_sequence or is_card_secret:
         await skyvern_element.apply_secret_visual_mask()
+
+
+async def _hide_typed_code_parts(
+    dom: DomUtil,
+    page: Page,
+    target: SkyvernElement,
+    typed_code: TypedCodeInParts,
+    part: str,
+    workflow_run_id: str | None,
+) -> None:
+    """Keep the boxes of a code that a person typed in the app out of later page reads and pictures. A page may spread a
+    whole code that is typed into one box over all of them."""
+    boxes = [target]
+    if part == typed_code.code:
+        for element_id in typed_code.part_sizes.keys() - {target.get_id()}:
+            with contextlib.suppress(Exception):
+                boxes.append(await dom.get_skyvern_element_by_id(element_id))
+    for box in boxes:
+        await box.mark_totp_box(page, len(typed_code.code))
+        await _apply_secret_visual_mask_if_needed(
+            box, workflow_run_id=workflow_run_id, is_secret_value=True, is_totp_value=False, is_card_secret=True
+        )
 
 
 async def _apply_active_element_secret_visual_mask_if_needed(
@@ -7454,6 +7477,10 @@ async def _refresh_stale_web_action_before_dispatch(
     # output and passed to post_action_execution -- the original object never lingers as stale/pending.
     # The owner loop's duplicate-id chain and ordering were already computed from the planned ids
     # before dispatch, so this does not alter action-list ordering or failure policy.
+    context = skyvern_context.current()
+    in_parts = context.typed_codes_in_parts.get(action.task_id or "") if context else None
+    if in_parts is not None and action.element_id in in_parts.part_sizes:
+        in_parts.part_sizes[fresh_element_id] = in_parts.part_sizes.pop(action.element_id)
     action.element_id = fresh_element_id
     # Armed inputs retain the planning cache identity; fresh hashes could expose autofilled digits.
     totp_armed = bool(action.totp_timing_info and action.totp_timing_info.get("is_totp_sequence"))
@@ -9509,6 +9536,7 @@ async def _fill_multi_field_totp_group(
                     is_secret_value=True,
                     is_totp_value=False,
                     is_totp_sequence=True,
+                    is_card_secret=app.WORKFLOW_CONTEXT_MANAGER.is_card_secret_text(task.workflow_run_id, code),
                 ),
                 timeout=_MULTI_FIELD_TOTP_OPERATION_TIMEOUT_SECONDS,
             )
@@ -10314,6 +10342,10 @@ async def _handle_input_text_action(
         ):
             return [_external_otp_reentry_refused()]
         resolved_hint = code
+    in_parts = context.typed_codes_in_parts.get(task.task_id) if context else None
+    typed_code_part = in_parts.real_part(action.text, action.element_id) if in_parts else None
+    if typed_code_part is not None:
+        resolved_hint = typed_code_part
     if not action.element_id:
         # This is a CUA type action
         text_result = (
@@ -10391,7 +10423,9 @@ async def _handle_input_text_action(
             text = text_result
         current_text_target = text_result
         is_secret_value = is_totp_candidate or resolved_hint is not None or is_totp_value or text != action.text
-        is_card_secret = _is_card_secret_parameter(task, action.text, resolved_to_a_secret=is_secret_value)
+        is_card_secret = typed_code_part is not None or _is_card_secret_parameter(
+            task, action.text, resolved_to_a_secret=is_secret_value
+        )
 
     if is_multi_field_totp:
         action.set_has_mini_agent()
@@ -10410,6 +10444,8 @@ async def _handle_input_text_action(
     dom = DomUtil(scraped_page, page)
     action_phase.mark_action_phase(ActionPhase.RESOLVE_ELEMENT)
     skyvern_element = await dom.get_skyvern_element_by_id(action.element_id)
+    if in_parts is not None and typed_code_part is not None:
+        await _hide_typed_code_parts(dom, page, skyvern_element, in_parts, typed_code_part, task.workflow_run_id)
 
     # Normalize a wrapper target -- a visible <div>/<iframe> whose real editable <input> is nested one
     # frame deeper (e.g. cross-origin card-entry widgets) -- to that input so the pipeline below runs
@@ -10427,6 +10463,9 @@ async def _handle_input_text_action(
             if retargeted_element is not None:
                 skyvern_element = retargeted_element
                 can_input_text = True
+    if typed_code_part is None and app.WORKFLOW_CONTEXT_MANAGER.is_typed_code(task.workflow_run_id, text):
+        # Later page reads and saved actions then hold no value for this field.
+        await skyvern_element.mark_totp_box(page, len(text))
 
     try:
         # Raised further down, a refusal would be taken for an error after the typing and reported as a success.

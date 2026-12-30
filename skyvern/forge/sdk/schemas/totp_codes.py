@@ -119,6 +119,14 @@ class RawTOTPCode(BaseModel):
     expired_at: datetime | None
 
 
+class VerificationCodeRequest(BaseModel):
+    """A run that waits for a code that a person has to type."""
+
+    workflow_run_id: str
+    workflow_title: str
+    verification_code_polling_started_at: datetime
+
+
 async def totp_code_from_row(row: TOTPCodeModel) -> TOTPCode:
     totp_code = TOTPCode.model_validate(row)
     if row.fields_encrypted:

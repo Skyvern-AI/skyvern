@@ -19516,6 +19516,8 @@ class WorkflowService:
                     )
             except Exception:
                 LOG.warning("Queued run reason unreadable", workflow_run_id=workflow_run_id, exc_info=True)
+        # A run that was cancelled mid-wait can end before its worker takes the notice back.
+        waits_for_code = workflow_run.waiting_for_verification_code and not workflow_run.status.is_final()
         response = WorkflowRunResponseBase(
             workflow_id=workflow.workflow_permanent_id,
             workflow_run_id=workflow_run_id,
@@ -19550,6 +19552,11 @@ class WorkflowService:
             webhook_failure_reason=workflow_run.webhook_failure_reason,
             totp_verification_url=workflow_run.totp_verification_url,
             totp_identifier=workflow_run.totp_identifier,
+            waiting_for_verification_code=waits_for_code,
+            verification_code_identifier=workflow_run.verification_code_identifier if waits_for_code else None,
+            verification_code_polling_started_at=(
+                workflow_run.verification_code_polling_started_at if waits_for_code else None
+            ),
             extra_http_headers=workflow_run.extra_http_headers,
             cdp_connect_headers=workflow_run.cdp_connect_headers,
             queued_at=workflow_run.queued_at,

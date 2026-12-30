@@ -255,13 +255,15 @@ class SkyvernPage(Page):
 
     async def _mask_secret_field(self, locator: Locator, original_value: str, value: str, timeout: float) -> None:
         await before_typing(self._working_frame or self.page, locator, value)
-        # A vault card number or CVV is masked whatever the run's Mask Secrets setting: the mask is CSS-only.
-        if (
-            settings.ENABLE_SECRET_VISUAL_MASKING
-            and value != original_value
-            and self._is_card_secret_reference(original_value)
+        # A vault card number or CVV, or a one-time code that a person typed in the app, is masked whatever the run's
+        # Mask Secrets setting: the mask is CSS-only.
+        if settings.ENABLE_SECRET_VISUAL_MASKING and (
+            (value != original_value and self._is_card_secret_reference(original_value))
+            or self._is_card_secret_reference(value)
         ):
-            await apply_secret_visual_mask_to_locator(locator, timeout=timeout)
+            await apply_secret_visual_mask_to_locator(
+                locator, timeout=timeout, every_box=self._is_card_secret_reference(value)
+            )
         # The step engine's Mask Secrets rule: a field that receives a value the resolver produced (a secret, a TOTP
         # code, a polled one-time code) or a code digit is masked.
         elif (

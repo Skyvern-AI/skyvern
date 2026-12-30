@@ -159,7 +159,13 @@ from skyvern.forge.sdk.schemas.organizations import (
     OrganizationAuthTokenMetadata,
     TestConnectionResponse,
 )
-from skyvern.forge.sdk.schemas.totp_codes import OTPType, RawTOTPCodeAccepted, TOTPCode, TOTPCodeCreate
+from skyvern.forge.sdk.schemas.totp_codes import (
+    OTPType,
+    RawTOTPCodeAccepted,
+    TOTPCode,
+    TOTPCodeCreate,
+    VerificationCodeRequest,
+)
 from skyvern.forge.sdk.services import org_auth_service
 from skyvern.forge.sdk.services.bitwarden import BitwardenService
 from skyvern.forge.sdk.services.credential import credential_creation_service
@@ -200,6 +206,7 @@ from skyvern.forge.sdk.services.onepassword_token_service import resolve_onepass
 from skyvern.forge.sdk.services.request_principal import (
     RequestPrincipal,
     get_request_principal,
+    human_user_id,
     interactive_human_user_id,
     synthetic_user_id,
 )
@@ -229,6 +236,7 @@ from skyvern.schemas.workflows import (
 )
 from skyvern.services.otp_email import find_lost_mailbox, mailbox_connections
 from skyvern.services.otp_service import (
+    APP_COUNTDOWN,
     OTPValue,
     parse_otp_login,
     read_code_wait_inbox_facts,
@@ -800,6 +808,25 @@ async def send_totp_code(
     if data.workflow_id:
         created.workflow_id = data.workflow_id
     return created
+
+
+@base_router.get(
+    "/credentials/totp/requests",
+    response_model=list[VerificationCodeRequest],
+    include_in_schema=False,
+)
+async def get_verification_code_requests(
+    curr_org: Organization = Depends(org_auth_service.get_current_org_for_credential_routes),
+) -> list[VerificationCodeRequest]:
+    """The runs that wait right now for a code that a person has to type in the app.
+
+    A run that another member started is left out.
+    """
+    return await app.DATABASE.workflow_runs.get_verification_code_requests(
+        curr_org.organization_id,
+        started_after=naive_utc_now() - APP_COUNTDOWN,
+        user_id=human_user_id(get_request_principal(), curr_org.organization_id),
+    )
 
 
 def _otp_code_references(code: TOTPCode) -> set[tuple[str, str]]:

@@ -432,7 +432,11 @@ class RealSkyvernPageAi(SkyvernPageAi):
                 data = _get_context_data(data)
                 data = data or {}
                 if value and isinstance(data, dict) and "value" not in data:
-                    data["value"] = value
+                    data["value"] = (
+                        app.WORKFLOW_CONTEXT_MANAGER.code_for_model(workflow_run_id, value)
+                        if isinstance(value, str)
+                        else value
+                    )
 
                 otp_value = None
                 if (totp_identifier or totp_url) and context and organization_id and task_id:
@@ -452,7 +456,7 @@ class RealSkyvernPageAi(SkyvernPageAi):
                         otp_caller="script_ai_input",
                     )
                 if otp_value and otp_value.get_otp_type() == OTPType.TOTP:
-                    verification_code = otp_value.value
+                    verification_code = app.WORKFLOW_CONTEXT_MANAGER.code_for_model(workflow_run_id, otp_value.value)
                     if isinstance(data, dict) and SPECIAL_FIELD_VERIFICATION_CODE not in data:
                         data[SPECIAL_FIELD_VERIFICATION_CODE] = verification_code
                     elif isinstance(data, str) and SPECIAL_FIELD_VERIFICATION_CODE not in data:

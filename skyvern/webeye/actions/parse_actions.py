@@ -1176,6 +1176,8 @@ async def generate_cua_fallback_actions(
                 allowed_credential_parameter_keys=allowed_credential_parameter_keys,
                 page_url=page_url,
                 otp_caller="cua",
+                # The model of this engine reads the code itself, so nobody is asked to type one.
+                ask_person=False,
             )
         except MailboxNeedsReconnect as exc:
             return [mailbox_reconnect_action(task, step, exc.provider)]

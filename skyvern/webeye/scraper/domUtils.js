@@ -2239,6 +2239,18 @@ function isOtpDigitBox(element) {
   );
 }
 
+// How many characters of a code the input takes: 1 for a digit box, its maxlength if a part of a code was typed into
+// an input of that size, else 0.
+function otpBoxSize(element) {
+  if (isOtpDigitBox(element)) return 1;
+  if (element.tagName?.toLowerCase() !== "input") return 0;
+  const sizes = element.ownerDocument.documentElement.getAttribute(
+    "data-skyvern-otp-parts",
+  );
+  const size = String(Number(element.getAttribute("maxlength")));
+  return (sizes || "").split(" ").includes(size) ? Number(size) : 0;
+}
+
 function otpComposedParent(element) {
   return element.parentElement ?? element.getRootNode().host ?? null;
 }
@@ -2258,15 +2270,12 @@ function otpContainerHasBoxes(container, minimum) {
     } else {
       const count = children.reduce(
         (total, child) => total + otpContainerCounts.get(child),
-        Number(isOtpDigitBox(node)),
+        otpBoxSize(node),
       );
       otpContainerCounts.set(node, count);
     }
   }
-  return (
-    otpContainerCounts.get(container) - Number(isOtpDigitBox(container)) >=
-    minimum
-  );
+  return otpContainerCounts.get(container) - otpBoxSize(container) >= minimum;
 }
 
 function isOtpInputValueSecret(element) {
@@ -2278,7 +2287,7 @@ function isOtpInputValueSecret(element) {
       "data-skyvern-otp-filled",
     ),
   );
-  if (!Number.isInteger(minimum) || minimum < 2 || !isOtpDigitBox(element))
+  if (!Number.isInteger(minimum) || minimum < 2 || !otpBoxSize(element))
     return false;
   for (
     let container = otpComposedParent(element);

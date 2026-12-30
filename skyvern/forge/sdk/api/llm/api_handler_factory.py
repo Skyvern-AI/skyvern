@@ -525,10 +525,10 @@ def _current_secret_values_for_redaction() -> set[str] | None:
 
     try:
         context = skyvern_context.current()
+        workflow_run_id = context.workflow_run_id if context else None
         secret_values = app.WORKFLOW_CONTEXT_MANAGER.get_secret_values_for_run(
-            context.workflow_run_id if context else None,
-            exclude_runtime_otp=True,
-        )
+            workflow_run_id, exclude_runtime_otp=True
+        ) | app.WORKFLOW_CONTEXT_MANAGER.typed_codes_hidden_from_model(workflow_run_id)
     except Exception:
         LOG.warning(
             "Secret lookup failed; not storing this LLM call's artifacts",
