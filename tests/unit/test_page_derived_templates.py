@@ -19,13 +19,15 @@ from skyvern.forge.sdk.workflow.models.parameter import (
     WorkflowParameter,
     WorkflowParameterType,
 )
+from skyvern.forge.sdk.workflow.models.tags import event_input_names
+from skyvern.forge.sdk.workflow.models.workflow import WorkflowDefinition
 from skyvern.forge.sdk.workflow.page_derived_templates import (
     CLOSE,
     OPEN,
     PageDerivedRender,
     loop_source_is_page_derived,
 )
-from skyvern.forge.taskv3.goal_composition import goal_sources, present_page_derived
+from skyvern.forge.taskv3.goal_composition import customer_texts, goal_sources, present_page_derived
 from skyvern.schemas.runs import RunEngine
 from skyvern.schemas.workflows import BlockStatus, BlockType
 from skyvern.services import script_service
@@ -114,6 +116,8 @@ def test_a_page_value_compared_to_a_literal_renders_unwrapped() -> None:
 
     assert primary == "Empty: False"
     assert render is not None and render.status == "marked" and render.segments == ((False, primary),)
+    # The owner didn't write it either, so it isn't among what they surely wrote.
+    assert customer_texts({"goal": primary}, {"goal": render}) == {"goal": "Empty: […]"}
 
 
 def test_a_goal_that_is_wholly_page_data_is_sole_and_customer_only_goals_carry_no_render() -> None:
@@ -131,28 +135,76 @@ def test_an_unknown_root_is_classed_page_derived() -> None:
     assert render is not None and render.root_classes == {"mystery_value": "unknown"}
 
 
-@pytest.mark.parametrize("parent_workflow_run_id", [None, "wr_parent"])
-def test_a_triggered_run_s_workflow_parameters_are_of_unverified_origin(parent_workflow_run_id: str | None) -> None:
+# A run's value wins over the function that Jinja knows as `range`, so its source counts there too.
+@pytest.mark.parametrize("key", ["applicant", "range"])
+@pytest.mark.parametrize(
+    ("parent_workflow_run_id", "event_inputs", "root_class"),
+    [
+        (None, None, None),
+        # An event started the run, but it filled no input, or another one.
+        (None, "no-input", None),
+        (None, "jobs", None),
+        ("wr_parent", "{key}", "parent_run_parameter"),
+        (None, "jobs {key}", "event_parameter"),
+        (None, "every-input", "event_parameter"),
+    ],
+)
+def test_a_triggered_run_s_workflow_parameters_are_of_unverified_origin(
+    parent_workflow_run_id: str | None, event_inputs: str | None, root_class: str | None, key: str
+) -> None:
     ctx = _ctx()
+    ctx.parameters[key], ctx.values[key] = _workflow_parameter(key), "Ada"
     ctx.parent_workflow_run_id = parent_workflow_run_id
+    ctx.event_inputs = event_input_names(event_inputs and event_inputs.format(key=key), ctx.parameters)
+    ctx.inherited_workflow_system_prompt = f"Apply as {{{{ {key} }}}}. Choose the password."
 
     # An unsigned URL may cross the span: only a signed one, masked whole, needs the field kept whole.
-    primary, render = _render(
-        "Open https://jobs.example.test/{{ applicant }}. If sponsorship is not given, answer No.", ctx
-    )
+    template = f"Open https://jobs.example.test/{{{{ {key} }}}}. If sponsorship is not given, answer No."
+    primary, render = _render(template, ctx)
+    in_a_block_note = page_derived_templates.classify_roots({key}, ctx, None, jinja_sandbox_env)
     shown = present_page_derived("navigation_goal", primary, render)
+    assert bool(in_a_block_note) == (parent_workflow_run_id is not None)
+    # The system prompt and a block's notes show what an event filled, and the words around it stay the owner's.
+    rules = ctx.resolve_effective_workflow_system_prompt() or ""
+    assert customer_texts({"rules": rules}, {"rules": ctx.system_prompt_render(rules, None)}) == {
+        "rules": f"Apply as {'[…]' if root_class else 'Ada'}. Choose the password."
+    }
+    ctx._step_notes_by_label = {"apply": f"\n Apply as {{{{ {key} }}}}. Choose the password."}
+    notes = ctx.resolve_block_notes_section("apply") or ""
+    assert customer_texts({"notes": notes}, {"notes": ctx.system_prompt_render(notes, "apply")}) == {
+        "notes": notes.replace("Ada", "[…]") if root_class == "event_parameter" else notes
+    }
 
-    if parent_workflow_run_id is None:
+    if root_class is None:
         assert render is not None and render.status == "none" and shown is None
     else:
-        assert render is not None and render.root_classes == {"applicant": "parent_run_parameter"}
-        # Only the parent run's value is quoted: the owner's direction around it stays theirs for the agent and audit.
+        assert render is not None and render.root_classes == {key: root_class}
+        # Only that value is quoted: the owner's direction around it stays theirs for the agent and audit.
         assert shown is not None and shown.presentation == "quoted"
         assert shown.text == 'Open https://jobs.example.test/⟦"Ada"⟧. If sponsorship is not given, answer No.'
         sources = goal_sources({"navigation_goal": primary}, {"navigation_goal": shown})
         owner = ["Open https://jobs.example.test/", ". If sponsorship is not given, answer No."]
         assert sources.owner == {"navigation_goal": owner}
         assert sources.page == {"navigation_goal": ["Ada"]}
+        assert customer_texts({"goal": primary}, {"goal": render}) == {"goal": "[…]".join(owner)}
+
+    # So is what reads the input: an alias, a loop over it, and a block's address.
+    ctx.parameters["alias"] = ContextParameter(key="alias", source=ctx.parameters[key])
+    for read, source in (
+        ("alias", {"loop_over": ctx.parameters["alias"]}),
+        (key, {"loop_variable_reference": f"{{{{ {key}.items }}}}"}),
+    ):
+        url = f"{{{{ {read} }}}}"
+        block = TaskBlock(label="apply", url=url, output_parameter=_output_parameter("apply_output"))
+        loop = ForLoopBlock(
+            label="each", loop_blocks=[block], output_parameter=_output_parameter("each_output"), **source
+        )
+        ctx.workflow = SimpleNamespace(workflow_definition=SimpleNamespace(blocks=[loop]))
+        ctx.update_block_metadata("apply", {"current_index": 0, "current_value": "Ada", "current_item": "Ada"})
+        for name in ("alias", "current_value"):
+            classed = page_derived_templates.classify_goal_roots({name}, ctx, "apply", jinja_sandbox_env)
+            assert bool(classed) == (root_class is not None)
+        assert block.customer_gave_address(ctx) == (root_class is None)
 
 
 def test_a_block_output_that_overwrote_a_same_named_parameter_is_page_derived() -> None:
@@ -168,19 +220,20 @@ def test_a_block_output_that_overwrote_a_same_named_parameter_is_page_derived() 
 
 
 @pytest.mark.parametrize(
-    "template",
+    ("template", "surely_the_owners"),
     [
-        "{% macro m() %}x{% endmacro %}{{ m() }} {{ ext_output.note }}",
-        "{% set x = ext_output.note %}Do {{ x }}",
-        "{% for item in ext_output['items'] %}{{ item.note }}{% endfor %}",
-        "{% with n = ext_output.note %}{{ n }}{% endwith %}",
+        ("{% macro m() %}x{% endmacro %}{{ m() }} {{ ext_output.note }}", "[…]"),
+        ("{% set x = ext_output.note %}Do {{ x }}", "Do […]"),
+        ("{% for item in ext_output['items'] %}Do {{ item.note }} {% endfor %}now", "Do […] now"),
+        ("{% with n = ext_output.note %}{{ n }}{% endwith %}", "[…]"),
     ],
 )
-def test_a_construct_that_rebinds_a_page_value_fails_closed(template: str) -> None:
+def test_a_construct_that_rebinds_a_page_value_fails_closed(template: str, surely_the_owners: str) -> None:
     primary, render = _render(template, _ctx())
 
     assert render is not None and render.status == "unmarked" and render.reason == "unsupported_construct"
     assert OPEN not in primary
+    assert customer_texts({"goal": primary}, {"goal": render}) == {"goal": surely_the_owners}
 
 
 def test_a_loop_over_customer_data_whose_body_outputs_a_page_value_is_marked() -> None:
@@ -343,13 +396,18 @@ def test_a_loop_child_current_value_is_page_derived_only_under_a_page_loop(page_
         # A ContextParameter whose source is the customer's parameter still holds the iterated page item.
         ("jobs", "ext_output.items", "{{ note }}", "sole"),
         ("jobs", None, "{{ note }}", "none"),
+        # So does one that got the item of a list that an event filled, and only that one.
+        ("jobs", "applicant.items", "{{ note }}", "sole"),
+        ("applicant", None, "{{ note }}", "sole"),
+        ("applicant", "jobs", "{{ note }}", "none"),
     ],
 )
 async def test_a_loop_child_render_is_classed_by_what_the_loop_iterates(
     monkeypatch: pytest.MonkeyPatch, loop_over_key: str, reference: str | None, template: str, status: str
 ) -> None:
     ctx = _ctx()
-    note = ContextParameter(key="note", source=ctx.parameters["jobs"])
+    ctx.event_inputs = frozenset({"applicant"})
+    note = ContextParameter(key="note", source=ctx.parameters[loop_over_key])
     ctx.parameters["note"] = note
     child = TaskBlock(
         label="apply",
@@ -365,7 +423,8 @@ async def test_a_loop_child_render_is_classed_by_what_the_loop_iterates(
         loop_over=ctx.parameters[loop_over_key],
         loop_variable_reference=reference,
     )
-    page = loop_over_key == "ext_output" or reference is not None
+    ctx.workflow = SimpleNamespace(workflow_definition=WorkflowDefinition(parameters=[], blocks=[loop]))
+    page = status == "sole"
     renders: list[tuple[str | None, PageDerivedRender | None]] = []
 
     async def run_child(self: Block, workflow_run_id: str, **kwargs: Any) -> Any:
@@ -399,6 +458,10 @@ async def test_a_loop_child_render_is_classed_by_what_the_loop_iterates(
         # The loop's value stays in the run context, so a block after the loop reads the same page item.
         _after, after_render = _render("{{ note }}", ctx, label="after")
         assert after_render is not None and after_render.status == status
+        # An alias of it can have got its value before the loop, from what an event filled.
+        ctx.parameters["copy"] = ContextParameter(key="copy", source=note)
+        copied = page_derived_templates.classify_goal_roots({"copy"}, ctx, "after", jinja_sandbox_env)
+        assert bool(copied) == (page or loop_over_key == "applicant")
 
 
 def test_the_resolved_workflow_system_prompt_records_the_page_roots_of_both_parts() -> None:
@@ -409,3 +472,6 @@ def test_the_resolved_workflow_system_prompt_records_the_page_roots_of_both_part
 
     assert resolved == f"Parent rule for Ada. Also: {PLANTED}"
     assert ctx.workflow_system_prompt_page_roots == {"ext_output": "output_key"}
+    assert customer_texts({"rules": resolved}, {"rules": ctx.system_prompt_render(resolved, None)}) == {
+        "rules": "Parent rule for Ada. Also: […]"
+    }

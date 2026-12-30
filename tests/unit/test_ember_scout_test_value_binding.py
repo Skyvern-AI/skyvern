@@ -244,13 +244,15 @@ async def test_reused_origin_value_is_dispatched_but_only_its_key_reaches_the_mo
     ctx.staged_workflow = harness["workflow"]
     ctx.frontier_resume_session_id = "pbs_run"
     ctx.repair_origin_input_values = (origin_run_input("resume", _ORIGIN_FILE),)
+    ctx.repair_origin_event_inputs = frozenset({"resume", "an_input_that_is_gone"})
 
     result = await _run_blocks_and_collect_debug({"block_labels": ["extract_heading"], "parameters": {}}, ctx)
     finalize_build_test_result(ctx, source_tool="run_blocks_and_collect_debug", result=result)
     model_visible = json.dumps(sanitize_tool_result_for_llm("run_blocks_and_collect_debug", result))
 
-    dispatched = workflow_service_module.prepare_workflow.call_args.kwargs["workflow_request"].data
-    assert dispatched["resume"] == _ORIGIN_FILE
+    dispatched = workflow_service_module.prepare_workflow.call_args.kwargs
+    assert dispatched["workflow_request"].data["resume"] == _ORIGIN_FILE
+    assert dispatched["event_inputs"] == "resume"
     assert ctx.unbound_required_parameter_keys == []
     assert '"reused_origin_input_keys": ["resume"]' in model_visible
     assert _ORIGIN_FILE not in model_visible
