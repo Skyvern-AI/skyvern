@@ -340,7 +340,7 @@ async def test_recovery_rows_built_from_recorded_calls_carry_no_call_argument() 
     await page.evaluate(f"document.title = '{value}'")
     await page.locator("#e").fill(value)
 
-    shapes = [block_module._call_shape(action) for action in page.recorded_actions()]
+    shapes = [block_module.call_shape(action) for action in page.recorded_actions()]
 
     assert shapes == [
         "page.goto https://example.com/p",
