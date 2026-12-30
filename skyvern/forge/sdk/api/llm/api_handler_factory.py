@@ -9,6 +9,7 @@ import time
 import warnings
 from asyncio import CancelledError
 from collections.abc import Awaitable, Callable, Collection
+from contextlib import asynccontextmanager
 from contextvars import ContextVar, Token
 from json import JSONDecodeError
 from types import MappingProxyType
@@ -20,6 +21,7 @@ from anthropic import NOT_GIVEN
 from anthropic import APIConnectionError as AnthropicAPIConnectionError
 from anthropic import APIStatusError as AnthropicAPIStatusError
 from anthropic.types.beta.beta_message import BetaMessage as AnthropicMessage
+from litellm.constants import COMPLETION_HTTP_FALLBACK_SECONDS
 from litellm.litellm_core_utils.core_helpers import map_finish_reason
 from litellm.llms.custom_httpx.http_handler import AsyncHTTPHandler
 from litellm.types.router import AllowedFailsPolicy
@@ -41,6 +43,7 @@ from skyvern.forge.sdk.api.llm.api_handler import LLMAPIHandler, dummy_llm_api_h
 from skyvern.forge.sdk.api.llm.config_registry import LLMConfigRegistry
 from skyvern.forge.sdk.api.llm.custom_llm_registry import (
     CUSTOM_LLM_KEY_PREFIX,
+    CUSTOM_LLM_LITELLM_PREFIXES,
     custom_llm_passthrough_parameters,
     is_custom_llm_blocked,
     is_custom_llm_key,
@@ -62,7 +65,7 @@ from skyvern.forge.sdk.api.llm.exceptions import (
     withhold_provider_text,
 )
 from skyvern.forge.sdk.api.llm.litellm_pricing import long_prompt_cost_multiplier
-from skyvern.forge.sdk.api.llm.litellm_prompt_cache import carry_openai_prompt_cache_fields
+from skyvern.forge.sdk.api.llm.litellm_prompt_cache import carry_openai_prompt_cache_fields, responses_http_client
 from skyvern.forge.sdk.api.llm.litellm_transport import configure_litellm_transport
 from skyvern.forge.sdk.api.llm.litellm_usage import use_anthropic_reported_thinking_tokens
 from skyvern.forge.sdk.api.llm.model_usage import (
@@ -257,19 +260,58 @@ class _NoRedirectAsyncHTTPHandler(AsyncHTTPHandler):
         return client
 
 
-def _build_custom_llm_http_client(llm_key: str, llm_config: LLMConfig) -> AsyncOpenAI | AsyncHTTPHandler | None:
-    if not is_custom_llm_key(llm_key):
-        return None
+def _custom_llm_client_timeout(timeout: Any) -> float:
+    """The time limit in seconds for a client of ours. A saved model can hold any JSON value as its `timeout`."""
+    try:
+        seconds = float(timeout)
+    except (TypeError, ValueError):
+        seconds = 0
+    # Without a usable value, the default of litellm's own clients. litellm itself refuses text that is not a number.
+    return seconds if seconds > 0 else COMPLETION_HTTP_FALLBACK_SECONDS
+
+
+@asynccontextmanager
+async def _custom_llm_http_client(
+    llm_key: str, llm_config: LLMConfig | LLMRouterConfig, timeout: Any
+) -> AsyncIterator[AsyncOpenAI | AsyncHTTPHandler | None]:
+    """The client for one litellm call to a custom LLM, closed after the call. None lets litellm pick its own."""
+    if not is_custom_llm_key(llm_key) or not isinstance(llm_config, LLMConfig):
+        yield None
+        return
 
     litellm_params = llm_config.litellm_params or {}
-    if llm_config.model_name.startswith("openai/"):
-        return AsyncOpenAI(
-            api_key=litellm_params.get("api_key"),
-            base_url=litellm_params.get("api_base"),
-            http_client=ForgeAsyncHttpxClientWrapper(follow_redirects=False),
-        )
+    needs_openai_client = llm_config.model_name.startswith("openai/")
+    # An SDK user's own LLMConfig has a custom key too. Unlike a saved model, it can name another provider (azure/...),
+    # or leave api_base or api_key to litellm's own settings.
+    if not llm_config.model_name.startswith(CUSTOM_LLM_LITELLM_PREFIXES) or (
+        needs_openai_client and not (litellm_params.get("api_base") and litellm_params.get("api_key"))
+    ):
+        yield None
+        return
 
-    return _NoRedirectAsyncHTTPHandler()
+    # litellm applies ssl_verify, and for Gemini the timeout too, only to a client of its own. Where a model needs a
+    # public address, it needs a valid certificate too.
+    allows_local_servers = SettingsManager.get_settings().ALLOW_CUSTOM_LLM_LOCAL_API_BASES
+    http_handler = _NoRedirectAsyncHTTPHandler(
+        timeout=_custom_llm_client_timeout(timeout),
+        ssl_verify=litellm_params.get("ssl_verify") if allows_local_servers else None,
+    )
+    responses_token = responses_http_client.set(http_handler)
+    try:
+        if needs_openai_client:
+            yield AsyncOpenAI(
+                api_key=litellm_params.get("api_key"),
+                base_url=litellm_params.get("api_base"),
+                http_client=http_handler.client,
+            )
+        else:
+            yield http_handler
+    finally:
+        responses_http_client.reset(responses_token)
+        try:
+            await http_handler.close()
+        except Exception:
+            LOG.warning("Failed to close custom LLM HTTP client", llm_key=llm_key, exc_info=True)
 
 
 # Deduped once per process on purpose: the reasons are a fixed, low-cardinality set, and an
@@ -3231,7 +3273,6 @@ class LLMAPIHandlerFactory:
             _bundle_response: bytes | None = None
             _bundle_parsed: bytes | None = None
             _bundle_rendered: bytes | None = None
-            custom_http_client: AsyncOpenAI | AsyncHTTPHandler | None = None
             try:
                 if context and context.hashed_href_map and should_persist_llm_artifacts:
                     if _should_bundle:
@@ -3424,21 +3465,23 @@ class LLMAPIHandlerFactory:
                 llm_duration_seconds = 0.0
                 try:
                     await _validate_custom_llm_api_base(llm_key, llm_config)
-                    custom_http_client = _build_custom_llm_http_client(llm_key, llm_config)
-                    if custom_http_client is not None:
-                        active_parameters["client"] = custom_http_client
                     # TODO (kerem): add a retry mechanism to this call (acompletion_with_retries)
                     # TODO (kerem): use litellm fallbacks? https://litellm.vercel.app/docs/tutorials/fallbacks#how-does-completion_with_fallbacks-work
                     # num_retries>0 lets litellm back off + retry transient errors (429/timeout) instead of failing the run.
                     # Only set when configured, so the default direct call stays kwarg-identical to the router variant.
                     if settings.LLM_DIRECT_NUM_RETRIES > 0:
                         active_parameters.setdefault("num_retries", settings.LLM_DIRECT_NUM_RETRIES)
-                    response = await litellm.acompletion(
-                        model=model_name,
-                        messages=active_messages,
-                        drop_params=True,  # Drop unsupported parameters gracefully
-                        **active_parameters,
-                    )
+                    async with _custom_llm_http_client(
+                        llm_key, llm_config, active_parameters["timeout"]
+                    ) as custom_http_client:
+                        if custom_http_client is not None:
+                            active_parameters["client"] = custom_http_client
+                        response = await litellm.acompletion(
+                            model=model_name,
+                            messages=active_messages,
+                            drop_params=True,  # Drop unsupported parameters gracefully
+                            **active_parameters,
+                        )
                     llm_duration_seconds = time.perf_counter() - t_llm_request
                     _emit_ember_model_usage_for_response(
                         response,
@@ -3758,11 +3801,6 @@ class LLMAPIHandlerFactory:
 
                 return parsed_response
             finally:
-                if custom_http_client is not None:
-                    try:
-                        await custom_http_client.close()
-                    except Exception:
-                        LOG.warning("Failed to close custom LLM HTTP client", llm_key=llm_key, exc_info=True)
                 # Post-response artifact persistence cluster. bulk_create_artifacts
                 # does the S3 uploads + DB rows for every LLM artifact queued during
                 # this request; the bundled-path archive accumulate is fast in-memory.
@@ -5006,14 +5044,17 @@ class LLMCaller:
         if "ANTHROPIC_API_KEY" in self.llm_config.required_env_vars:
             # LiteLLM finds this key only in the process environment; settings also read it from a .env file.
             active_parameters.setdefault("api_key", settings.ANTHROPIC_API_KEY)
-        return await litellm.acompletion(
-            model=self.llm_config.model_name,
-            messages=messages,
-            tools=tools,
-            timeout=timeout,
-            drop_params=True,  # Drop unsupported parameters gracefully
-            **active_parameters,
-        )
+        async with _custom_llm_http_client(self.original_llm_key, self.llm_config, timeout) as custom_http_client:
+            if custom_http_client is not None:
+                active_parameters["client"] = custom_http_client
+            return await litellm.acompletion(
+                model=self.llm_config.model_name,
+                messages=messages,
+                tools=tools,
+                timeout=timeout,
+                drop_params=True,  # Drop unsupported parameters gracefully
+                **active_parameters,
+            )
 
     async def _call_anthropic(
         self,

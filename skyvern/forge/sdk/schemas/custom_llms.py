@@ -43,10 +43,20 @@ RESERVED_EXTRA_PARAMETER_KEYS = frozenset(
     }
 )
 
-# litellm kwargs that send the call, with its api_key, somewhere other than api_base. Rejected when a
+# litellm kwargs that send the call, with its api_key, or a copy of it somewhere other than api_base. Rejected when a
 # config is saved; a stored config holding one stays listable but is not registered for dispatch.
 LITELLM_ROUTING_EXTRA_PARAMETER_KEYS = frozenset(
-    {"base_url", "fallbacks", "context_window_fallback_dict", "model_list", "deployment_id", "azure"}
+    {
+        "base_url",
+        "fallbacks",
+        "context_window_fallback_dict",
+        "model_list",
+        "deployment_id",
+        "azure",
+        "callbacks",
+        "success_callback",
+        "failure_callback",
+    }
 )
 
 
