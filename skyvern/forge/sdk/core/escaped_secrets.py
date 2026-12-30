@@ -16,6 +16,8 @@ ESCAPE_MARKERS = ("&", "%", "\\", "+", "\u00a0")
 # A decoded secret shorter than this is not searched for alone, like SECRET_SUBSTRING_MIN_LENGTH: it would match
 # unrelated text.
 _DECODED_MIN_LENGTH = 5
+# How many characters of a secret `EscapedSecret.beginning` has.
+BEGINNING_LENGTH = 16
 _DECODING_ROUNDS = 4
 
 _NAMED_REFERENCES: dict[str, list[str]] = {}
@@ -26,7 +28,8 @@ for _name, _value in html5.items():
 _CHARACTER_REFERENCE = re.compile(r"&(?:#[0-9]+|#[xX][0-9A-Fa-f]+|[A-Za-z][A-Za-z0-9]*);")
 _PERCENT_RUN = re.compile(r"(?:%[0-9A-Fa-f]{2})+")
 _UNDECODED_BYTE = re.compile("[\udc80-\udcff]")
-_BACKSLASH_ESCAPE = re.compile(r"\\(?:u\{([0-9A-Fa-f]{1,6})\}|u([0-9A-Fa-f]{4})|x([0-9A-Fa-f]{2})|([^0-9A-Za-z]))")
+# Not before a \0: `hide_parts_from_model` ends each of the texts that it joins with one.
+_BACKSLASH_ESCAPE = re.compile(r"\\(?:u\{([0-9A-Fa-f]{1,6})\}|u([0-9A-Fa-f]{4})|x([0-9A-Fa-f]{2})|([^0-9A-Za-z\0]))")
 _SURROGATE = re.compile("[\ud800-\udfff]")
 
 
@@ -112,6 +115,8 @@ def _fully_decoded(text: str) -> str:
 class EscapedSecret:
     # Matches the secret with each character as it is or written with one escape (any mix).
     pattern: re.Pattern[str]
+    # Matches its first BEGINNING_LENGTH characters in the same way.
+    beginning: re.Pattern[str]
     # The secret with its own escape-like characters undone, when that differs, for the backstop: a decoding step
     # that undoes an outer escape also undoes such characters, in the text and here alike.
     decoded: str | None
@@ -122,8 +127,10 @@ def escaped_secret(secret: str) -> EscapedSecret:
     hex), a percent escape of its UTF-8 bytes ('+' or a no-break space for a space), or a backslash escape (\\u, a
     \\u surrogate pair, \\u{}, \\x, or before a symbol)."""
     decoded = _fully_decoded(secret)
+    forms = [_character_forms(char) for char in secret]
     return EscapedSecret(
-        pattern=re.compile("".join(_character_forms(char) for char in secret)),
+        pattern=re.compile("".join(forms)),
+        beginning=re.compile("".join(forms[:BEGINNING_LENGTH])),
         decoded=decoded if decoded != secret and len(decoded) >= _DECODED_MIN_LENGTH else None,
     )
 

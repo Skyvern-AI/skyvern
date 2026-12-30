@@ -12,7 +12,7 @@ import json
 import re
 from bisect import bisect_left
 from collections.abc import Collection
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from typing import TYPE_CHECKING, Any, Awaitable, Callable
 
 from skyvern.forge.sdk.schemas.tasks import TaskType
@@ -353,6 +353,10 @@ class BlockRecord:
 EARLIER_BLOCKS_TOKEN_BUDGET = 1_500
 # What a block's closing report shows for a text that the block typed.
 TYPED_TEXT = "[typed text]"
+# Stands for a closing report that could tell a secret.
+REPORT_WITHHELD = "[report withheld for secret screening]"
+# Follows actions that are told by their kind alone, because the check of what they name gave up.
+DETAILS_WITHHELD = "[details withheld for secret screening]"
 EARLIER_BLOCKS_HEADER = (
     "What the earlier blocks of this workflow run recorded, oldest first: their page actions, and how each ended. An "
     "action listed here has already run, and the page may show no sign of it. In a report, "
@@ -372,24 +376,37 @@ def _how_it_ended(block: RecordedBlock) -> str:
     return f'It ended "{block.status}"{report}.'
 
 
-def _row_that_fits(start: str, actions: tuple[str, ...], end: str, budget: int) -> str | None:
-    """The row with as many of its newest actions as fit; None when it does not fit without them either."""
+def _row_that_fits(start: str, actions: tuple[str, ...], end: str, budget: int) -> tuple[str, tuple[str, ...]] | None:
+    """The row with as many of its newest actions as fit, and what it lists; None when it does not fit without them
+    either."""
+
+    def listed(left_out: int) -> tuple[str, ...]:
+        return ("earlier actions not listed",) * bool(left_out) + actions[left_out:]
 
     def row(left_out: int) -> str:
-        return f"{start}{'; '.join(['earlier actions not listed'] * bool(left_out) + list(actions[left_out:]))}.{end}"
+        return f"{start}{'; '.join(listed(left_out))}.{end}"
 
     def fits(left_out: int) -> bool:
         return count_tokens(f"\n{row(left_out)}") <= budget
 
     # The whole row comes first: it can be shorter than one that says that it leaves an action out.
     if fits(0):
-        return row(0)
+        return row(0), listed(0)
     left_out = 1 + bisect_left(range(1, len(actions) + 1), True, key=fits)
-    return row(left_out) if left_out <= len(actions) else None
+    return (row(left_out), listed(left_out)) if left_out <= len(actions) else None
 
 
 def earlier_block_rows(record: BlockRecord, token_budget: int = EARLIER_BLOCKS_TOKEN_BUDGET) -> list[str]:
     """The newest blocks, oldest first, as many as fit `token_budget` together with the header."""
+    return _rows_and_what_they_list(record, token_budget)[0]
+
+
+def listed_in_prompt(record: BlockRecord) -> BlockRecord:
+    """The record with only what its rows in the prompt list, which stay the same."""
+    return _rows_and_what_they_list(record, EARLIER_BLOCKS_TOKEN_BUDGET)[1]
+
+
+def _rows_and_what_they_list(record: BlockRecord, token_budget: int) -> tuple[list[str], BlockRecord]:
     newest_first: list[tuple[str, tuple[str, ...], str]] = []
     if record.own_actions:
         newest_first.append(("- This block, before this attempt: ", record.own_actions, ""))
@@ -403,15 +420,22 @@ def earlier_block_rows(record: BlockRecord, token_budget: int = EARLIER_BLOCKS_T
     older = "- Earlier blocks not listed"
     budget = token_budget - count_tokens(f"{EARLIER_BLOCKS_HEADER}\n{older}")
     rows: list[str] = []
+    listed: list[tuple[str, ...]] = []
     for start, actions, end in newest_first:
-        row = _row_that_fits(start, actions, end, budget)
-        if row is None:
+        fitting = _row_that_fits(start, actions, end, budget)
+        if fitting is None:
             break
-        budget -= count_tokens(f"\n{row}")
-        rows.append(row)
-    if record.older_left_out or len(rows) < len(newest_first):
+        budget -= count_tokens(f"\n{fitting[0]}")
+        rows.append(fitting[0])
+        listed.append(fitting[1])
+    older_left_out = record.older_left_out or len(rows) < len(newest_first)
+    if older_left_out:
         rows.append(older)
-    return rows[::-1]
+    own_actions = listed.pop(0) if record.own_actions and listed else ()
+    earlier = [replace(block, actions=actions) for block, actions in zip(reversed(record.earlier), listed)]
+    return rows[::-1], replace(
+        record, earlier=tuple(earlier[::-1]), older_left_out=older_left_out, own_actions=own_actions
+    )
 
 
 # Each customer description is cut here; `finish`'s enum always carries every code.
@@ -522,7 +546,8 @@ def _place_in_run(record: BlockRecord | None, task_block: BaseTaskBlock) -> str:
     if record.is_first:
         return "This task is the first block of a workflow run."
     at = f", on {_in_loop(record.passes)}" if record.passes else ""
-    left = " The browser is where the earlier blocks left it." if record.earlier and not task_block.url else ""
+    ran_before = record.earlier or record.older_left_out
+    left = " The browser is where the earlier blocks left it." if ran_before and not task_block.url else ""
     return f"This task is block {quote_page_value(record.label)} of a workflow run{at}.{left}"
 
 
