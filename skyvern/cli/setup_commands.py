@@ -13,22 +13,35 @@ from dataclasses import dataclass
 from datetime import datetime
 from enum import Enum
 from pathlib import Path
-from typing import Any, Callable, cast
+from typing import Any, Callable, Mapping, cast
 from urllib.parse import urlparse
 
 import json5
 import typer
 import yaml
+from dotenv import load_dotenv
 from rich.panel import Panel
 from rich.prompt import Prompt
 from rich.syntax import Syntax
 from rich.table import Table
 
+from skyvern._cli_bootstrap import environment_at_start
 from skyvern.cli.auth_command import run_signup
+from skyvern.cli.commands._output import output_error
+from skyvern.cli.commands._tty import is_interactive, own_env_values, questions_off
 from skyvern.cli.console import console
 from skyvern.cli.skill_commands import get_skill_dirs
 from skyvern.utils import detect_os, get_windows_appdata_roaming
-from skyvern.utils.env_paths import EnvIntent, load_backend_env_files
+from skyvern.utils.env_paths import (
+    BACKEND_ENV_BASENAMES,
+    BACKEND_ENV_FILE_ENV_VAR,
+    BACKEND_ENV_INTENT_ENV_VAR,
+    EnvIntent,
+    EnvScope,
+    load_backend_env_files,
+    read_backend_env_value,
+    resolve_backend_env_path,
+)
 
 # NOTE: These helpers back both `skyvern setup ...` commands and the
 # interactive MCP step used by `skyvern init` / `skyvern quickstart`, plus
@@ -66,6 +79,9 @@ class MCPToolScope(str, Enum):  # Keep in sync with scopes.MCPScope; ratchet tes
 
 def _get_env_credentials(uses_saved_key: bool = True) -> tuple[str, str]:
     """Read cloud SKYVERN_API_KEY and SKYVERN_BASE_URL from environment or scoped env files."""
+    if questions_off():
+        return _get_own_credentials(uses_saved_key)
+
     load_backend_env_files(intent=EnvIntent.CLOUD, uses_saved_key=uses_saved_key)
 
     api_key = os.environ.get("SKYVERN_API_KEY", "")
@@ -73,13 +89,49 @@ def _get_env_credentials(uses_saved_key: bool = True) -> tuple[str, str]:
     return api_key, base_url
 
 
-def _get_local_env_credentials() -> tuple[str, str]:
-    """Read local SKYVERN_API_KEY and SKYVERN_BASE_URL from legacy server env."""
-    load_backend_env_files(intent=EnvIntent.SERVER)
+def _get_own_credentials(uses_saved_key: bool) -> tuple[str, str]:
+    """Read key and address from the environment or the files of ~/.skyvern, not from the current folder."""
+    os.environ[BACKEND_ENV_INTENT_ENV_VAR] = EnvIntent.CLOUD.value
+    env_paths = [resolve_backend_env_path(name, scope=EnvScope.GLOBAL) for name in BACKEND_ENV_BASENAMES]
+    if BACKEND_ENV_FILE_ENV_VAR in own_env_values():
+        # The files beside the chosen one can be files of the current folder.
+        env_paths = env_paths[:1]
+    own = own_env_values(*env_paths)
+    # The files can hold more settings, for example SKYVERN_TELEMETRY.
+    for env_path in reversed(env_paths):
+        load_dotenv(env_path)
+    api_key = own.get("SKYVERN_API_KEY") or ""
+    if uses_saved_key and not api_key and read_backend_env_value("SKYVERN_API_KEY", intent=EnvIntent.CLOUD):
+        console.print("The .env files of this folder hold an API key. It isn't used while questions are turned off.")
+    return api_key, own.get("SKYVERN_BASE_URL") or "https://api.skyvern.com"
 
-    api_key = os.environ.get("SKYVERN_API_KEY", "")
-    base_url = os.environ.get("SKYVERN_BASE_URL", "")
-    return api_key, base_url
+
+def _local_env(uses_saved_key: bool = True) -> Mapping[str, str]:
+    """Return the settings of the local server from environment or legacy server env."""
+    if not questions_off():
+        load_backend_env_files(intent=EnvIntent.SERVER)
+        return os.environ
+
+    os.environ[BACKEND_ENV_INTENT_ENV_VAR] = EnvIntent.SERVER.value
+    env_paths = [resolve_backend_env_path(name, intent=EnvIntent.SERVER) for name in BACKEND_ENV_BASENAMES]
+    server = own_env_values(*env_paths)
+    own = own_env_values()
+    if BACKEND_ENV_FILE_ENV_VAR in own:
+        own = own_env_values(env_paths[0])
+    has_own_key = not uses_saved_key or server.get("SKYVERN_API_KEY", "") == own.get("SKYVERN_API_KEY")
+    if has_own_key and "SKYVERN_BASE_URL" in server and server["SKYVERN_BASE_URL"] != own.get("SKYVERN_BASE_URL"):
+        del server["SKYVERN_BASE_URL"]
+        console.print(
+            "The .env files of this folder hold a server address. It isn't used for your own API key "
+            "while questions are turned off. To use it, set SKYVERN_BASE_URL in the environment."
+        )
+    return server
+
+
+def _get_local_env_credentials(uses_saved_key: bool = True) -> tuple[str, str]:
+    """Read local SKYVERN_API_KEY and SKYVERN_BASE_URL from legacy server env."""
+    local_env = _local_env(uses_saved_key)
+    return local_env.get("SKYVERN_API_KEY", ""), local_env.get("SKYVERN_BASE_URL", "")
 
 
 def capture_setup_event(
@@ -202,7 +254,7 @@ def _prompt_mcp_scope_for_wizard(
     dry_run: bool = False,
 ) -> MCPToolScope:
     _validate_scope_for_transport(local=local, scope=scope)
-    if not local or yes or dry_run or _scope_value(scope) != MCPToolScope.all.value or not sys.stdin.isatty():
+    if not local or yes or dry_run or _scope_value(scope) != MCPToolScope.all.value or not is_interactive():
         return scope if isinstance(scope, MCPToolScope) else MCPToolScope(scope)
 
     return MCPToolScope(
@@ -483,11 +535,11 @@ def _find_server_key(servers: dict[object, object], preferred: str = "skyvern") 
 
 def _skyvern_user_config_dir() -> Path:
     if platform.system() == "Windows":
-        appdata = os.environ.get("APPDATA")
+        appdata = environment_at_start().get("APPDATA")
         if appdata:
             return Path(appdata) / "skyvern"
 
-    xdg_config_home = os.environ.get("XDG_CONFIG_HOME")
+    xdg_config_home = environment_at_start().get("XDG_CONFIG_HOME")
     if xdg_config_home:
         return Path(xdg_config_home) / "skyvern"
 
@@ -611,6 +663,18 @@ def _write_openclaw_config(config_path: Path, config: dict) -> Path | None:
     return _write_mcp_config(config_path, config, create_backup=True)
 
 
+def _confirm_changes(yes: bool) -> None:
+    if yes:
+        return
+    if questions_off():
+        output_error(
+            "No file was changed, because questions are turned off.",
+            hint="To make the change above, run the command again with --yes",
+        )
+    if not typer.confirm("\nApply changes?"):
+        raise typer.Abort()
+
+
 def _upsert_mcp_config(
     config_path: Path,
     tool_name: str,
@@ -632,10 +696,7 @@ def _upsert_mcp_config(
         console.print(f"\n[yellow]Dry run -- no changes written to {config_path}[/yellow]")
         return
 
-    if not yes:
-        if not typer.confirm("\nApply changes?"):
-            raise typer.Abort()
-
+    _confirm_changes(yes)
     servers[resolved_server_key] = skyvern_entry
     backup_path = _write_mcp_config(config_path, existing, create_backup=True)
     console.print(f"[green]Configured {tool_name} at {config_path}[/green]")
@@ -792,7 +853,7 @@ def _acquire_api_key(api_key_flag: str | None, yes: bool) -> str:
     if env_key:
         return env_key
 
-    if yes:
+    if yes or questions_off():
         console.print(
             "[red bold]Error:[/red bold] No API key found. Use --api-key to provide one, or run `skyvern login` first."
         )
@@ -810,7 +871,7 @@ def _acquire_api_key(api_key_flag: str | None, yes: bool) -> str:
 def _resolve_setup_credentials(*, api_key_flag: str | None, yes: bool, local: bool) -> tuple[str, str]:
     """Resolve credentials/base URL for local or remote MCP setup."""
     if local:
-        env_key, env_url = _get_local_env_credentials()
+        env_key, env_url = _get_local_env_credentials(uses_saved_key=not api_key_flag)
         resolved_key = api_key_flag or env_key
         if not env_url or not resolved_key:
             console.print(
@@ -941,7 +1002,8 @@ def _claude_code_config_target(
 
     if project:
         return working_dir / ".mcp.json", True
-    if global_config:
+    # A project's .mcp.json is often in git, and nobody is there to see that the key goes into it.
+    if global_config or questions_off():
         return _claude_code_global_config_path(), in_project
     if in_project:
         return working_dir / ".mcp.json", True
@@ -1150,7 +1212,7 @@ def setup_guided(
     tool_names = ", ".join(t.name for t in detected)
     console.print(f"[bold]Step 3: Configuring {len(detected)} tool(s)...[/bold]")
 
-    if not yes and not dry_run:
+    if not yes and not dry_run and not questions_off():
         if not typer.confirm(f"Configure Skyvern MCP for: {tool_names}?", default=True):
             console.print("[yellow]Setup cancelled.[/yellow]")
             raise typer.Abort()
@@ -1158,6 +1220,7 @@ def setup_guided(
     configured: list[str] = []
     failed: list[str] = []
     bundle_recommended: list[str] = []
+    local_env = _local_env(uses_saved_key=not api_key) if local else {}
 
     for tool in detected:
         try:
@@ -1170,8 +1233,8 @@ def setup_guided(
                 )
                 continue
             # Pass browser config from env for local mode
-            env_browser_type = os.environ.get("BROWSER_TYPE") if local else None
-            env_browser_url = os.environ.get("BROWSER_REMOTE_DEBUGGING_URL") if local else None
+            env_browser_type = local_env.get("BROWSER_TYPE")
+            env_browser_url = local_env.get("BROWSER_REMOTE_DEBUGGING_URL")
             if tool.name == "OpenCode":
                 if local:
                     entry = _build_opencode_local_mcp_entry(
@@ -1331,7 +1394,7 @@ def setup_claude_code(
     """Register Skyvern MCP with Claude Code and install skills (remote by default)."""
     config_path, install_skills = _claude_code_config_target(project=project, global_config=global_config)
     if not project and not global_config:
-        target_label = ".mcp.json in the current project" if install_skills else "~/.claude.json"
+        target_label = ".mcp.json in the current project" if config_path.name == ".mcp.json" else "~/.claude.json"
         console.print(f"[dim]Claude Code target: {target_label}[/dim]")
     _run_setup(
         "Claude Code",
@@ -1482,9 +1545,7 @@ def setup_openclaw(
         console.print(f"\n[yellow]Dry run -- no changes written to {config_path}[/yellow]")
         return
 
-    if not yes and not typer.confirm("\nApply changes?"):
-        raise typer.Abort()
-
+    _confirm_changes(yes)
     servers[server_key] = next_entry
     backup_path = _write_openclaw_config(config_path, config)
     console.print(f"[green]Configured OpenClaw at {config_path}[/green]")
@@ -1525,9 +1586,7 @@ def _upsert_opencode_config(
         console.print(f"\n[yellow]Dry run -- no changes written to {config_path}[/yellow]")
         return
 
-    if not yes and not typer.confirm("\nApply changes?"):
-        raise typer.Abort()
-
+    _confirm_changes(yes)
     servers[server_key] = skyvern_entry
     backup_path = _write_mcp_config(config_path, config)
     console.print(f"[green]Configured {tool_name} at {config_path}[/green]")
@@ -1597,7 +1656,7 @@ def setup_hermes(
     _validate_scope_for_transport(local=local, scope=scope)
     if local:
         # Local stdio mode: Hermes spawns `skyvern run mcp` as a child process
-        local_key, local_base_url = _get_local_env_credentials()
+        local_key, local_base_url = _get_local_env_credentials(uses_saved_key=not api_key)
         resolved_local_key = api_key or local_key or ""
         resolved_base_url = local_base_url or ""
         if not resolved_base_url:
@@ -1622,7 +1681,7 @@ def setup_hermes(
         resolved_key = resolved_local_key
     else:
         # Remote HTTP mode: Hermes connects to hosted MCP server
-        env_key, _ = _get_env_credentials()
+        env_key, _ = _get_env_credentials(uses_saved_key=not api_key)
         resolved_key = api_key or env_key
         if not resolved_key:
             console.print(
@@ -1676,8 +1735,7 @@ def setup_hermes(
     if not yes:
         paths_str = "\n".join(f"  - {cp}" for cp in config_paths)
         console.print(f"[bold]Will add Skyvern MCP to {len(config_paths)} Hermes config(s):[/bold]\n{paths_str}")
-        if not typer.confirm("Apply changes?"):
-            raise typer.Abort()
+        _confirm_changes(yes)
 
     updated: list[str] = []
     backups: list[Path] = []

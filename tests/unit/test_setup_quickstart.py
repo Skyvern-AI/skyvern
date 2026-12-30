@@ -136,6 +136,7 @@ def test_claude_code_local_auto_uses_project_config_and_installs_skills(
     monkeypatch.chdir(project_dir)
     monkeypatch.setenv("SKYVERN_API_KEY", "local-key")
     monkeypatch.setenv("SKYVERN_BASE_URL", "http://localhost:8000")
+    monkeypatch.setattr("skyvern.cli.setup_commands.questions_off", lambda: False)
     monkeypatch.setattr("skyvern.cli.setup_commands.get_skill_dirs", lambda: [bundled_skill])
 
     result = CliRunner().invoke(setup_app, ["claude-code", "--local", "--yes"])

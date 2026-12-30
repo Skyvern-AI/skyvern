@@ -389,10 +389,12 @@ def reset_cli_runtime_entry() -> Iterator[None]:
     against the default production URL in any later test that builds a cloud client. The env
     load also records SKYVERN_ENV_INTENT unconditionally, which config reads for env precedence.
     `skyvern browser` also copies the key and the address into the shared settings.
+    `skyvern quickstart --non-interactive` sets SKYVERN_NON_INTERACTIVE.
     """
     entered = cli_bootstrap._CLI_RUNTIME_PREPARED
     command_running = cli_bootstrap._CLI_COMMAND_RUNNING
-    loaded = {name: os.environ.get(name) for name in ("SKYVERN_API_KEY", "SKYVERN_BASE_URL", "SKYVERN_ENV_INTENT")}
+    names = ("SKYVERN_API_KEY", "SKYVERN_BASE_URL", "SKYVERN_ENV_INTENT", "SKYVERN_NON_INTERACTIVE")
+    loaded = {name: os.environ.get(name) for name in names}
     sign_in = settings.SKYVERN_API_KEY, settings.SKYVERN_BASE_URL
     configured = settings.model_fields_set & {"SKYVERN_API_KEY", "SKYVERN_BASE_URL"}
     yield
