@@ -60,6 +60,9 @@ describe("extraParamsToRows / buildExtraParameters", () => {
     "model_list",
     "deployment_id",
     "azure",
+    "callbacks",
+    "success_callback",
+    "failure_callback",
   ])("rejects reserved key %j advertised for passthrough", (key) => {
     const { error } = buildExtraParameters([{ key, value: "[]" }]);
     expect(error).toContain("reserved");
