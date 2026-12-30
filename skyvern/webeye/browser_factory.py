@@ -99,6 +99,7 @@ from skyvern.webeye.cdp_download_interceptor import (
     browser_saved_download_name,
     monitor_saved_download_name,
 )
+from skyvern.webeye.cdp_retry import connect_over_checked_cdp_address
 from skyvern.webeye.dialog_handler import set_dialog_handler
 from skyvern.webeye.display_recorder import (
     DisplayRecorderAcquisition,
@@ -1946,13 +1947,21 @@ async def _connect_to_cdp_browser(
         per_row_headers=cdp_connect_headers,
         managed_host_header=build_cdp_connect_headers(settings.BROWSER_REMOTE_DEBUGGING_HOST_HEADER) or {},
     )
-    browser = await _connect_over_cdp_with_diagnostics(
-        playwright,
-        remote_browser_url,
-        headers=cdp_headers or None,
-        timeout_ms=settings.BROWSER_CDP_CONNECT_TIMEOUT_MS,
-        validate_browser_address=validate_browser_address,
-    )
+    if validate_browser_address and settings.ENABLE_URL_VALIDATION:
+        browser = await connect_over_checked_cdp_address(
+            playwright,
+            remote_browser_url,
+            headers=cdp_headers or None,
+            timeout_ms=settings.BROWSER_CDP_CONNECT_TIMEOUT_MS,
+        )
+    else:
+        browser = await _connect_over_cdp_with_diagnostics(
+            playwright,
+            remote_browser_url,
+            headers=cdp_headers or None,
+            timeout_ms=settings.BROWSER_CDP_CONNECT_TIMEOUT_MS,
+            validate_browser_address=validate_browser_address,
+        )
 
     if apply_download_behaviour and DownloadBinding.is_session_owned(download_binding):
         # Provider-owned remote binding: preserve the provider-selected destination. Re-sending a
