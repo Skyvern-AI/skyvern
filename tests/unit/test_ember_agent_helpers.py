@@ -7042,6 +7042,8 @@ async def test_a_foreign_holder_stops_the_dispatch_before_any_workflow_run_is_pr
         run_execution_module.app, "WORKFLOW_SERVICE", TestRunBlocksCredentialApproval._workflow_service()
     )
     monkeypatch.setattr(workflow_service_module, "prepare_workflow", never_prepare)
+    # This stand-in workflow's blocks are plain dicts.
+    monkeypatch.setattr(run_execution_module, "first_steps_on_the_page", MagicMock(return_value={}))
 
     ctx = _ctx(browser_session_id="pbs_chat")
     ctx.workflow_copilot_chat_id = "wcc_mine"

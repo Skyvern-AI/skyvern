@@ -100,6 +100,7 @@ def create_forge_stub_app() -> ForgeApp:
     fake_app_module.PERSISTENT_SESSIONS_MANAGER = _LazyNamespace()
     # A synchronous capability check; auto-mocked, its un-awaited coroutine leaks into later tests.
     fake_app_module.PERSISTENT_SESSIONS_MANAGER.supports_evict_and_reconnect = MagicMock(return_value=False)
+    fake_app_module.PERSISTENT_SESSIONS_MANAGER.seconds_until_fixed_deadline = AsyncMock(return_value=None)
     fake_app_module.ARTIFACT_MANAGER = _LazyNamespace()
     fake_app_module.AGENT_FUNCTION = _LazyNamespace()
     fake_app_module.AGENT_FUNCTION.get_workflow_run_retry_refusal = AsyncMock(return_value=None)
