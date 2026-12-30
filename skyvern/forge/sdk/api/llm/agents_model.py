@@ -1087,6 +1087,7 @@ class SkyvernLitellmModel(LitellmModel):
             "parallel_tool_calls": parallel_tool_calls,
             "reasoning": reasoning,
             "stream": stream,
+            "store": False,
             "extra_headers": self._merge_headers(model_settings),
             "api_key": self.api_key,
             "base_url": self.base_url,
