@@ -24,7 +24,12 @@ from skyvern.forge.taskv3.loop import ActivityRecency, ToolResult, ToolSpec, mak
 from skyvern.forge.taskv3.tools import RequestRecord, apply_request_record, reading_passively
 from skyvern.webeye.utils import captcha_solver as captcha_solver_module
 from skyvern.webeye.utils.captcha_solver import ChallengeOutcome, ChallengeStatus
-from skyvern.webeye.utils.challenge_signature import LandedPage, SolverExtensionCheck
+from skyvern.webeye.utils.challenge_signature import (
+    LandedPage,
+    SolverExtensionCheck,
+    TurnstileState,
+    turnstiles_sentence,
+)
 from tests.unit.conftest import (
     OcrRecordingAgentFunction,
     ScopeRecordingAgentFunction,
@@ -86,6 +91,23 @@ async def test_solve_captcha_page_unavailable_is_error(monkeypatch: pytest.Monke
     [
         pytest.param(_SOLVED, True, id="checkbox-click"),
         pytest.param(ChallengeOutcome(ChallengeStatus.SOLVED, arm="token"), False, id="token-written-not-rechecked"),
+        pytest.param(
+            ChallengeOutcome(
+                ChallengeStatus.SOLVED,
+                arm="extension",
+                turnstiles=(
+                    TurnstileState("cf-chl-widget-0", passed=True),
+                    TurnstileState("cf-chl-widget-1", hidden=True),
+                ),
+            ),
+            True,
+            id="another-widget-still-pending",
+        ),
+        pytest.param(
+            ChallengeOutcome(ChallengeStatus.SOLVED, arm="extension", other_captchas=("a reCAPTCHA",)),
+            True,
+            id="another-captcha-named",
+        ),
     ],
 )
 @pytest.mark.asyncio
@@ -99,6 +121,8 @@ async def test_solve_captcha_solved_returns_ok(
     assert (result.status, result.ok_class) == ("ok", "solved")
     assert ("captcha solved" in result.content) is claims_solved
     assert ("unconfirmed" in result.content) is not claims_solved
+    assert turnstiles_sentence(outcome.turnstiles) in result.content
+    assert outcome.other_captchas_sentence() in result.content
     assert captcha_tools._RECAPTCHA_RESPONSE_LIFETIME not in result.content
 
 
@@ -630,8 +654,8 @@ async def test_capped_solve_never_enters_lifecycle_scope(
     unread = "a check for a checkbox or widget a solver acts on ran out of time or failed"
     for check, second_look, marker_leaves, facts in (
         (_CHECK_UNREAD, None, False, ("nothing was clicked", unread)),
-        (_CHECK_REMAINS, _CHECK_GONE, True, ("No checkbox was clicked", "it is still there")),
-        (_CHECK_UNREAD, _CHECK_REMAINS, True, ("No checkbox was clicked", "it is still there", unread)),
+        (_CHECK_REMAINS, _CHECK_GONE, True, ("No checkbox was clicked", "it is still there", "still there: 1, ")),
+        (_CHECK_UNREAD, _CHECK_REMAINS, True, ("No checkbox was clicked", "still there: 2, ", unread)),
         (_CHECK_UNREAD, _CHECK_UNREAD, True, ("nothing was clicked", "the page's document could not be read")),
     ):
         page.markers = 1
@@ -642,7 +666,26 @@ async def test_capped_solve_never_enters_lifecycle_scope(
         assert [fact for fact in facts if fact not in result.content] == []
         assert ("often passes on its own" in result.content) is not marker_leaves
         assert "found none" not in result.content
-    page.markers = 1
+    # A Turnstile that passed without a click does not speak for a captcha frame that could not be measured.
+    unmeasured = SimpleNamespace(url="https://client-api.arkoselabs.com/fc/gc/", parent_frame=page.main_frame)
+    page.markers, page.frames = 1, [unmeasured]
+    agent_function.check = SolverExtensionCheck(
+        found=True,
+        solved=True,
+        label="Cloudflare",
+        passed_by_itself=True,
+        turnstiles=(TurnstileState("cf-chl-widget-0", passed=True),),
+    )
+    result = await handler({})
+    assert result.status == "error"
+    for fact in (
+        "has passed without a click",
+        "cf-chl-widget-0 passed",
+        "possibly a captcha frame that could not be measured",
+        "1 frame whose address names a captcha vendor",
+    ):
+        assert fact in result.content
+    page.frames = []
     agent_function.second_look, agent_function.challenge_leaves = _CHECK_GONE, False
     # A check with nothing on screen is no act, at most twice per task; after that it is a failed solve that spends
     # the cap.
@@ -668,23 +711,31 @@ async def test_capped_solve_never_enters_lifecycle_scope(
         if call == no_target_reports:
             # A challenge that has left is no solve and no failed try, so the count of failures goes on from here. The
             # page behind it can have a captcha of its own.
-            for landed_on, did in (
-                (None, "clicked nothing"),
-                (LandedPage("https://app.example/denied", 403, after_click=True, same_page=True), "clicked a checkbox"),
+            for landed_on, did, seen in (
+                (None, "clicked nothing", "HTTP status 403"),
+                (
+                    LandedPage("https://app.example/denied", None, after_click=True, unread=True),
+                    "clicked a checkbox",
+                    "could not check the new page",
+                ),
+                (
+                    LandedPage("https://app.example/denied", 403, after_click=True, same_page=True),
+                    "clicked a checkbox",
+                    "the page did not change: it is still https://app.example/denied, HTTP status 403",
+                ),
             ):
                 page.markers = 1
                 agent_function.challenge_leaves = landed_on is not None
                 agent_function.check = replace(_CHECK_UNREAD, landed_on=landed_on)
                 result = await handler({})
                 assert (result.status, result.ok_class) == ("ok", "check_incomplete")
-                for fact in (did, "https://app.example/denied", "HTTP status 403"):
+                for fact in (did, "https://app.example/denied", seen):
                     assert fact in result.content
-                assert ("the page did not change" in result.content) is (landed_on is not None)
                 assert "the challenge is gone" not in result.content
                 assert "often passes on its own" not in result.content
             assert "'captcha' 304x78 px" in result.content
             page.markers, page.frames = 1, []
-    assert agent_function.events == ["enter", "exit"] * (3 * captcha_tools._MAX_SOLVE_ATTEMPTS + 4 + no_target_reports)
+    assert agent_function.events == ["enter", "exit"] * (3 * captcha_tools._MAX_SOLVE_ATTEMPTS + 6 + no_target_reports)
 
     events_at_cap = list(agent_function.events)
     result = await handler({})

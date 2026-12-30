@@ -629,6 +629,8 @@ class SolverReceipt(BaseModel):
     http_status: str | None = None
     landed_after_click: str | None = None
     landed_same_page: str | None = None
+    landed_unread: str | None = None
+    turnstiles: str | None = None
 
 
 def solver_receipt(value: object) -> SolverReceipt | None:
@@ -764,10 +766,15 @@ def challenge_notices(challenge: ChallengeEffects | None, levers: list[Lever]) -
                 seen = f"The challenge was gone {when}"
             else:
                 seen = f"The solver clicked {'a checkbox' if clicked else 'nothing'}"
-            notice += (
-                f" {seen}; the page then had HTTP status "
-                f"`{receipt.http_status or 'unknown'}` and the address `{receipt.landed_on}`."
-            )
+            if receipt.landed_unread == "true":
+                page_then = f"moved on to the address `{receipt.landed_on}`, which the solver could not check"
+            else:
+                page_then = (
+                    f"had HTTP status `{receipt.http_status or 'unknown'}` and the address `{receipt.landed_on}`"
+                )
+            notice += f" {seen}; the page then {page_then}."
+        if receipt.turnstiles:
+            notice += f" Cloudflare Turnstile widgets at the solver's last look: `{receipt.turnstiles}`."
         if receipt.attempts:
             notice += f" Arms it started, as `arm:result` (a bare arm was cut off): `{receipt.attempts}`."
         notices.append(notice)

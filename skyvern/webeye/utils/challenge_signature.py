@@ -6,7 +6,7 @@ from __future__ import annotations
 import asyncio
 import math
 import re
-from collections.abc import Callable
+from collections.abc import Callable, Sequence
 from dataclasses import dataclass
 from enum import StrEnum
 from urllib.parse import urlsplit
@@ -143,9 +143,16 @@ class LandedPage:
     same_page: bool | None = None
     # None when the frames on the page were not read.
     captcha_frame: bool | None = None
+    # The page moved on there after the last look, so nothing on it was read.
+    unread: bool = False
 
     def facts(self) -> str:
         did = "clicked a checkbox" if self.after_click else "clicked nothing"
+        if self.unread:
+            return (
+                f"The solver {did}. After its last look the page moved on to {self.address}. The solver could not "
+                "check the new page."
+            )
         if self.same_page is None:
             now = "the page is now"
         elif self.same_page:
@@ -159,6 +166,47 @@ class LandedPage:
                 ", and a captcha frame is on it" if self.captcha_frame else ", and no captcha frame is visible on it"
             )
         return f"The solver {did}, and {now} {self.address}, HTTP status {status}{frame}."
+
+
+@dataclass(frozen=True)
+class ChallengeRefusal:
+    """The HTTP error that a request of a Cloudflare challenge was answered with, and the error number in the answer."""
+
+    http_status: int
+    error: str
+
+
+@dataclass(frozen=True)
+class TurnstileState:
+    """A Cloudflare Turnstile widget as the solver last read it: pending, unless it has passed, was refused, or could
+    not be read."""
+
+    id: str | None
+    passed: bool = False
+    hidden: bool = False
+    refusal: ChallengeRefusal | None = None
+    unread: bool = False
+
+    def phrase(self) -> str:
+        if self.unread:
+            return f"{self.id or 'a frame that'} could not be read"
+        if self.passed:
+            state = "passed"
+        elif self.refusal is not None:
+            state = f"refused (HTTP status {self.refusal.http_status}, error {self.refusal.error})"
+        else:
+            state = "pending"
+        return f"{self.id} (hidden) {state}" if self.hidden else f"{self.id} {state}"
+
+
+def turnstile_phrases(turnstiles: Sequence[TurnstileState]) -> str:
+    return "; ".join(turnstile.phrase() for turnstile in turnstiles)
+
+
+def turnstiles_sentence(turnstiles: Sequence[TurnstileState]) -> str:
+    if not turnstiles:
+        return ""
+    return f"Cloudflare Turnstile widgets at the solver's last look: {turnstile_phrases(turnstiles)}."
 
 
 # A check that its caller stops counts as a failed try, so it ends this long before that.
@@ -191,14 +239,18 @@ class SolverExtensionCheck:
     when it found nothing; ``unfinished`` means one of its looks did not finish and no other found a challenge, and with
     ``found`` that the challenge stayed without anything to act on. ``target_on_screen`` is whether its detectors saw
     the challenge's widget or page on screen or found a point to click on one; None when the deployment does not record
-    it. ``landed_on`` is the page that is there now, when nothing confirms that a full-page challenge is passed."""
+    it. ``passed_by_itself`` marks a ``solved`` challenge that nobody clicked, which says nothing about another captcha.
+    ``landed_on`` is the page that is there now, when nothing confirms that a full-page challenge is passed.
+    ``turnstiles`` has the state of each Cloudflare Turnstile widget, also of one that a solve left open."""
 
     found: bool
     solved: bool
     label: str | None = None
     unfinished: bool = False
     target_on_screen: bool | None = None
+    passed_by_itself: bool = False
     landed_on: LandedPage | None = None
+    turnstiles: tuple[TurnstileState, ...] = ()
 
 
 @dataclass(frozen=True)

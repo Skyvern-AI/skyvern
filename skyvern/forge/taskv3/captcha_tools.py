@@ -24,6 +24,7 @@ import contextlib
 import functools
 import json
 import re
+import time
 from collections.abc import Callable, Iterable
 from contextlib import AbstractContextManager
 from typing import Any
@@ -58,7 +59,11 @@ from skyvern.webeye.utils.captcha_solver import (
     resolve_captcha_image,
     solve_challenge,
 )
-from skyvern.webeye.utils.challenge_signature import CHALLENGE_VENDOR_FRAME_URL, is_passive_recaptcha_badge
+from skyvern.webeye.utils.challenge_signature import (
+    CHALLENGE_VENDOR_FRAME_URL,
+    is_passive_recaptcha_badge,
+    turnstiles_sentence,
+)
 from skyvern.webeye.utils.challenge_solve_record import ChallengeSolveRecord
 
 LOG = structlog.get_logger()
@@ -208,6 +213,8 @@ def build_captcha_tools(
     mid-run on any page, so there is no build-time source to gate on (unlike verification codes)."""
     failed_attempts = 0
     no_target_reports = 0
+    # Seconds of each call that ended with a full-page check still there; waiting alone spends no cap.
+    check_waits: list[float] = []
     # Image reads keep their own failure streak: nothing that stops an image read (a switched-off or down solver, a
     # timeout, an unreadable image) may spend the widget ladder's cap, and widget failures must not block image reads.
     image_failures = 0
@@ -549,6 +556,7 @@ def build_captcha_tools(
                 tool_call_seq=current_tool_call_seq(),
             )
 
+        started_at = time.monotonic()
         try:
             with app.AGENT_FUNCTION.challenge_solve_recording(
                 "v3", page=page, task=task, organization_id=organization_id
@@ -596,7 +604,14 @@ def build_captcha_tools(
             check_remains = "extension:challenge_remains" in outcome.attempts
             page_unread = "document" in outcome.unread
             no_target_reports += no_target
-            unsolved = outcome.facts("solve_captcha") + recorded
+            unsolved = outcome.facts("solve_captcha")
+            if check_remains:
+                check_waits.append(time.monotonic() - started_at)
+                unsolved += (
+                    " solve_captcha calls in this task that ended with a full-page check still there: "
+                    f"{len(check_waits)}, {sum(check_waits):.0f} seconds in all."
+                )
+            unsolved += recorded
             # Not after a solver acted on a vendor's frame, clicked a checkbox in the page or ran a vendor handler: a
             # visible challenge that failed is not passed by submitting. Not after a challenge found with nothing on
             # screen, a full-page check that is still there or a page that could not be read: the page may need
@@ -630,14 +645,16 @@ def build_captcha_tools(
             # A real solve is progress; clear the failure streak so a later genuine captcha isn't disabled.
             failed_attempts = 0
             lifetime = _RECAPTCHA_RESPONSE_LIFETIME if response_present else ""
+            read = (turnstiles_sentence(outcome.turnstiles), outcome.other_captchas_sentence())
+            widgets = "".join(f" {sentence}" for sentence in read if sentence)
             if outcome.arm == "token" and outcome.page_state == "not_rechecked":
                 # Writing a token is a change on our side only, so the result must not claim the site accepted it.
                 return ToolResult.ok(
-                    _TOKEN_WRITTEN_UNCONFIRMED + lifetime + recorded,
+                    _TOKEN_WRITTEN_UNCONFIRMED + widgets + lifetime + recorded,
                     ok_class="solved",
                 )
             return ToolResult.ok(
-                "captcha solved; re-observe the page and continue (e.g. retry submit)." + lifetime + recorded,
+                "captcha solved; re-observe the page and continue (e.g. retry submit)." + widgets + lifetime + recorded,
                 ok_class="solved",
             )
         image_hint = (

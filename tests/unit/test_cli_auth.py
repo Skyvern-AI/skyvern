@@ -75,7 +75,7 @@ def test_run_signup_defaults_to_cloud_write_path(tmp_path, monkeypatch) -> None:
         saved.append((key, value, Path(env_path)))
 
     monkeypatch.setattr(auth_command, "_find_free_port", lambda: FakeSocket())
-    monkeypatch.setattr(auth_command.http.server, "HTTPServer", FakeServer)
+    monkeypatch.setattr(auth_command.http.server, "ThreadingHTTPServer", FakeServer)
     monkeypatch.setattr(auth_command.threading, "Event", FakeEvent)
     monkeypatch.setattr(auth_command.threading, "Thread", FakeThread)
     monkeypatch.setattr(auth_command.webbrowser, "open", lambda _url: True)

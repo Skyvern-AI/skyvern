@@ -2,6 +2,7 @@
   "$schema": "https://mintlify.com/docs.json",
   "theme": "palm",
   "name": "Skyvern",
+  "description": "Skyvern is an open-source AI browser automation platform. You describe the job in plain words, and an AI agent opens a real browser, signs in, fills in forms, downloads files, and pulls out data. To start, a person signs in at https://app.skyvern.com and adds a card. That starts a 14-day free trial with 30,000 credits. Then connect the MCP server at https://api.skyvern.com/mcp/, or copy an API key from https://app.skyvern.com/settings/api-keys. Prices: https://www.skyvern.com/pricing.md",
   "integrations": {
     "cookies": {
       "key": "skyvern_docs_telemetry",
@@ -204,6 +205,34 @@
     }
   },
   "redirects": [
+    {
+      "source": "/quickstart",
+      "destination": "/developers/getting-started/quickstart"
+    },
+    {
+      "source": "/authentication",
+      "destination": "/cloud/account#api-keys"
+    },
+    {
+      "source": "/cloud/billing",
+      "destination": "/cloud/account#billing-and-credits"
+    },
+    {
+      "source": "/configuration/llm-providers",
+      "destination": "/reference/configuration"
+    },
+    {
+      "source": "/self-hosting",
+      "destination": "/developers/self-hosted/overview"
+    },
+    {
+      "source": "/workflows",
+      "destination": "/cloud/studio"
+    },
+    {
+      "source": "/developers/self-hosted/proxy",
+      "destination": "/developers/production#proxies-and-geo-targeting"
+    },
     {
       "source": "/api-reference/runs/extract-a-job-application-posting",
       "destination": "/api-reference/recipes/extract-a-job-application-posting"

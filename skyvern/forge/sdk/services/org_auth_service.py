@@ -57,6 +57,15 @@ CACHE_SIZE = 128
 ALGORITHM = "HS256"
 SKYVERN_UI_USER_AGENT = "skyvern-ui"
 POSTHOG_ATTRIBUTION_HEADER = "X-PostHog-Attribution"
+# Older CLIs recognize these errors by their prefixes.
+_MISSING_API_KEY_DETAIL = (
+    "Invalid credentials. No API key was sent. Send it in the header x-api-key. "
+    "On Skyvern Cloud, you get one at https://app.skyvern.com/settings/api-keys"
+)
+_INVALID_API_KEY_DETAIL = (
+    "Could not validate credentials. This API key isn't valid. "
+    "On Skyvern Cloud, copy it again from https://app.skyvern.com/settings/api-keys"
+)
 _API_KEY_VALIDATION_RETRY_EXHAUSTED_MESSAGE = "API key validation temporarily unavailable"
 _API_KEY_VALIDATION_MAX_RETRIES = 2
 _API_KEY_VALIDATION_RETRY_DELAY_SECONDS = 0.25
@@ -244,7 +253,7 @@ async def get_current_org(
     if not x_api_key and not authorization:
         raise HTTPException(
             status_code=status.HTTP_403_FORBIDDEN,
-            detail="Invalid credentials",
+            detail=_MISSING_API_KEY_DETAIL,
         )
     organization = None
     if x_api_key:
@@ -312,7 +321,7 @@ async def get_current_org_with_api_key(
     if not x_api_key:
         raise HTTPException(
             status_code=status.HTTP_403_FORBIDDEN,
-            detail="Invalid credentials",
+            detail=_MISSING_API_KEY_DETAIL,
         )
     return await get_current_org_cached(
         x_api_key,
@@ -393,7 +402,7 @@ async def _get_current_org_for_token_types(
     if not x_api_key:
         raise HTTPException(
             status_code=status.HTTP_403_FORBIDDEN,
-            detail="Invalid credentials",
+            detail=_MISSING_API_KEY_DETAIL,
         )
     validation = await resolve_org_from_api_key(
         x_api_key,
@@ -878,7 +887,7 @@ async def resolve_org_from_api_key(
             )
         raise HTTPException(
             status_code=status.HTTP_403_FORBIDDEN,
-            detail="Could not validate credentials",
+            detail=_INVALID_API_KEY_DETAIL,
         )
     generation: ApiKeyGeneration | None = None
     if payload.get("token_type") != OrganizationAuthTokenType.ui_session.value:
@@ -1228,5 +1237,5 @@ async def get_current_caller_context(
 
     raise HTTPException(
         status_code=status.HTTP_403_FORBIDDEN,
-        detail="Invalid credentials",
+        detail="Invalid credentials" if authorization else _MISSING_API_KEY_DETAIL,
     )

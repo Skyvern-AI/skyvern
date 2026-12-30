@@ -128,14 +128,17 @@ LEGACY_TOOL_MANIFEST_DIGESTS = {
     "skyvern_wait": "7f9b8d8d39762eaa2c2962ab3b1e4b997454d9a1039ee2fee1b5aaa07019786a",
     "skyvern_wait_for_either_state": "b4b127498f91a7d9e1536d11a8993cb9d1cbf7b1557f9bec832afaa127ea1613",
     "skyvern_workflow_cancel": "0ee1a599421c3a116bf09906613574807b7f0a4e7f72b6a79adf6cfb84edb3d1",
-    "skyvern_workflow_create": "4c50218485845f791ba363b7c991b9e78604b05103a590ade6a653ec8db2ebb6",
+    # Re-frozen: the description no longer says that a later run replays a cached script. Description text only.
+    "skyvern_workflow_create": "12de53fd47f7a337cc0a19c147f66b1b7922d26b11398d7a2d06e9790fdc75c0",
     "skyvern_workflow_delete": "4b8b6574f78122c5d6bf8ee12f5b3cedeb83832d08462445889259cfd0c8b861",
     "skyvern_workflow_get": "c2cfb1b0f365f85ce19ad68142811c98f50c824a54e7b4f5dbb7b746d6ffa785",
     "skyvern_workflow_list": "3b651992b2f20e020305fe308e0b1cde38d330e4dc3ee243887efaa212a2516a",
     "skyvern_workflow_retry": "da8782d457ba3bcc8b87fffb90ce9dbc287943f28260816d699233a7427b6978",
     # Re-frozen for SKY-17978: adds the optional `max_steps_override` and `ai_fallback` params the SDK accepts.
     # Re-frozen for SKY-22851: adds the optional `browser_profile_id` param the SDK accepts.
-    "skyvern_workflow_run": "ae06646d8c39f577d0487b3be61dc61392b512967a79877a9bc87f8ceaf68ff3",
+    # Re-frozen: the `run_with` and `ai_fallback` descriptions say which server can still replay a saved script.
+    # Description text only.
+    "skyvern_workflow_run": "e37e6ef0556f2199cd6c23ff69d0ec9ff1bf412388b29377e6625b88a921419d",
     # Re-frozen for SKY-15975: the `search_key` description now names webhook callback URLs and the
     # exact-match browser profile, browser session and credential IDs. Description text only.
     # Re-frozen for SKY-22851: adds the optional `tags` filter the API accepts.

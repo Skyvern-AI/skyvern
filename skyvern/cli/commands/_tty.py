@@ -22,7 +22,7 @@ def is_interactive() -> bool:
         return False
     if os.environ.get("SKYVERN_NON_INTERACTIVE", "").lower() in _TRUTHY_VALUES:
         return False
-    return sys.stdin.isatty()
+    return sys.stdin is not None and sys.stdin.isatty()
 
 
 def require_interactive_or_flag(

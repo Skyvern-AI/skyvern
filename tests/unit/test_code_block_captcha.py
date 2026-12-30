@@ -1,6 +1,8 @@
 from __future__ import annotations
 
 import asyncio
+import contextlib
+import dataclasses
 from collections.abc import Mapping
 from datetime import datetime, timezone
 from types import SimpleNamespace
@@ -476,14 +478,17 @@ async def test_real_sandbox_solve_captcha_rejects_prechecked_anchor_without_fres
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("passed_by_itself", [False, True])
 async def test_real_sandbox_solve_captcha_falls_through_when_anchor_stays_unchecked(
-    monkeypatch: pytest.MonkeyPatch,
+    monkeypatch: pytest.MonkeyPatch, passed_by_itself: bool
 ) -> None:
+    """A hidden widget that had passed by itself would make a reCAPTCHA count as solved that stayed unsolved."""
+    check = dataclasses.replace(_EXTENSION_SOLVED, passed_by_itself=passed_by_itself)
     agent_function = type(
         "AgentFunctionStub",
         (AgentFunction,),
         {
-            "solver_extension_check": AsyncMock(return_value=_EXTENSION_SOLVED),
+            "solver_extension_check": AsyncMock(return_value=check),
             "solve_recaptcha_token": AsyncMock(return_value=False),
         },
     )()
@@ -496,11 +501,11 @@ async def test_real_sandbox_solve_captcha_falls_through_when_anchor_stays_unchec
     )
     block = CodeBlock.model_construct(code="await solve_captcha(page)", label="captcha_anchor_unchecked")
 
-    await block.generate_async_user_function(block.code, page)()
+    with pytest.raises(CodeBlockCaptchaError) if passed_by_itself else contextlib.nullcontext():
+        await block.generate_async_user_function(block.code, page)()
 
     anchor.click.assert_awaited_once_with()
     agent_function.solver_extension_check.assert_awaited_once_with(page, time_limit=ANY)
-    agent_function.solve_recaptcha_token.assert_not_awaited()
 
 
 @pytest.mark.asyncio
