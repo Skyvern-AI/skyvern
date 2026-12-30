@@ -618,6 +618,7 @@ async def edit_block_and_run_tool(
     block_labels: list[str] | None = None,
     parameters: dict[str, Any] | None = None,
     reuse_outputs_from_run_id: str | None = None,
+    use_chat_browser_page: bool = False,
     run_every_loop_iteration: bool = False,
 ) -> str:
     """Apply one exact code edit and immediately test the affected frontier.
@@ -640,9 +641,20 @@ async def edit_block_and_run_tool(
     `reuse_outputs_from_run_id` names a finished run of this workflow, including an earlier Ember test run.
     For this call only, its recorded block outputs are the first source for the outputs of blocks this
     test does not run, under the same checks as any reused output: unchanged upstream blocks, equal
-    inputs and execution settings. The result's `reused_block_outputs` lists each output used and its
+    inputs and workflow settings. The result's `reused_block_outputs` lists each output used and its
     source run; `origin_output_not_reused` names a producer the other sources could not supply and why, and
     `named_output_not_reused` the first output the named run could not supply and why.
+
+    A test that starts at a later step continues in an earlier test's browser when every step before it passed
+    there with the same input values. Otherwise it runs in this chat's browser on the page open there, or gets a new
+    browser on an empty page. When the step to test would then, or with `use_chat_browser_page`, lack the page or the
+    sign-in that an earlier requested step leaves, every requested step runs, also ones that passed before, unless
+    that whole test could not start. Unless it continues an earlier test, it asks for the workflow's saved profile,
+    proxy and fixed IP when the workflow has them.
+    `use_chat_browser_page` makes it run in this chat's browser, on the page open there. It does not change the
+    browser when the test starts at the first step, when the user picked a browser, or on a desktop machine.
+    `run.browser_start` says which browser was used. Its `earlier_steps_not_run` says which requested steps did not
+    run because the whole test could not start, and why.
 
     By default the test stops when a loop iteration ends on a failed block and returns that failure.
     Set `run_every_loop_iteration` true to run every iteration, as a saved run would.
@@ -662,6 +674,7 @@ async def edit_block_and_run_tool(
         "has_code_edit": True,
         "edit_source": "executed_source_reference" if reference_route else "anchored_replacement",
         "reuse_outputs_from_run_id": reuse_outputs_from_run_id,
+        "use_chat_browser_page": use_chat_browser_page,
         "run_every_loop_iteration": run_every_loop_iteration,
     }
 
@@ -808,6 +821,7 @@ async def edit_block_and_run_tool(
         parameters=runtime_parameters,
         handler_start=handler_start,
         reuse_outputs_from_run_id=reuse_outputs_from_run_id,
+        use_chat_browser_page=use_chat_browser_page,
         run_every_loop_iteration=run_every_loop_iteration,
     )
 
@@ -1675,6 +1689,7 @@ async def run_blocks_tool(
     parameters: dict[str, Any] | None = None,
     new_exit: bool = False,
     reuse_outputs_from_run_id: str | None = None,
+    use_chat_browser_page: bool = False,
     run_every_loop_iteration: bool = False,
     desktop_machine: str | None = None,
 ) -> Any:
@@ -1705,9 +1720,20 @@ async def run_blocks_tool(
     `reuse_outputs_from_run_id` names a finished run of this workflow, including an earlier Ember test run.
     For this call only, its recorded block outputs are the first source for the outputs of blocks this
     test does not run, under the same checks as any reused output: unchanged upstream blocks, equal
-    inputs and execution settings. The result's `reused_block_outputs` lists each output used and its
+    inputs and workflow settings. The result's `reused_block_outputs` lists each output used and its
     source run; `origin_output_not_reused` names a producer the other sources could not supply and why, and
     `named_output_not_reused` the first output the named run could not supply and why.
+
+    A test that starts at a later step continues in an earlier test's browser when every step before it passed
+    there with the same input values. Otherwise it runs in this chat's browser on the page open there, or gets a new
+    browser on an empty page. When the step to test would then, or with `use_chat_browser_page`, lack the page or the
+    sign-in that an earlier requested step leaves, every requested step runs, also ones that passed before, unless
+    that whole test could not start. Unless it continues an earlier test, it asks for the workflow's saved profile,
+    proxy and fixed IP when the workflow has them.
+    `use_chat_browser_page` makes it run in this chat's browser, on the page open there. It does not change the
+    browser when the test starts at the first step, when the user picked a browser, or on a desktop machine.
+    `run.browser_start` says which browser was used. Its `earlier_steps_not_run` says which requested steps did not
+    run because the whole test could not start, and why.
 
     By default the test stops when a loop iteration ends on a failed block and returns that failure.
     Set `run_every_loop_iteration` true to run every iteration, as a saved run would.
@@ -1726,6 +1752,7 @@ async def run_blocks_tool(
         "parameters": parameters or {},
         "new_exit": new_exit,
         "reuse_outputs_from_run_id": reuse_outputs_from_run_id,
+        "use_chat_browser_page": use_chat_browser_page,
         "run_every_loop_iteration": run_every_loop_iteration,
         **({"desktop_machine": desktop_machine} if desktop_machine else {}),
     }
@@ -1736,7 +1763,10 @@ async def run_blocks_tool(
     async with use_named_output_source(ember_ctx, reuse_outputs_from_run_id):
         prior_definition = await _get_prior_workflow_definition(ember_ctx)
         frontier_request = FrontierRequest(
-            list(block_labels), prior_definition, prior_definition, await _frontier_runtime_page_url(ember_ctx)
+            list(block_labels),
+            prior_definition,
+            prior_definition,
+            await _frontier_runtime_page_url(ember_ctx, use_chat_browser_page=use_chat_browser_page),
         )
         labels_to_execute, block_outputs_to_seed, frontier_start_label, start_provenance = frontier_request.plan(
             ember_ctx
@@ -1760,6 +1790,7 @@ async def run_blocks_tool(
                     block_outputs_to_seed=block_outputs_to_seed,
                     frontier_start_label=frontier_start_label,
                     new_exit=new_exit,
+                    use_chat_browser_page=use_chat_browser_page,
                     frontier_request=frontier_request,
                 )
             recorded_outcome = await _verify_and_record_run_blocks_result(ember_ctx, result, handler_start)
@@ -2005,6 +2036,7 @@ async def update_and_run_blocks_tool(
     parameters: dict[str, Any] | None = None,
     executed_source_references: dict[str, str] | None = None,
     reuse_outputs_from_run_id: str | None = None,
+    use_chat_browser_page: bool = False,
     run_every_loop_iteration: bool = False,
 ) -> Any:
     """Update the workflow and immediately run the specified blocks in one step.
@@ -2054,9 +2086,20 @@ async def update_and_run_blocks_tool(
     `reuse_outputs_from_run_id` names a finished run of this workflow, including an earlier Ember test run.
     For this call only, its recorded block outputs are the first source for the outputs of blocks this
     test does not run, under the same checks as any reused output: unchanged upstream blocks, equal
-    inputs and execution settings. The result's `reused_block_outputs` lists each output used and its
+    inputs and workflow settings. The result's `reused_block_outputs` lists each output used and its
     source run; `origin_output_not_reused` names a producer the other sources could not supply and why, and
     `named_output_not_reused` the first output the named run could not supply and why.
+
+    A test that starts at a later step continues in an earlier test's browser when every step before it passed
+    there with the same input values. Otherwise it runs in this chat's browser on the page open there, or gets a new
+    browser on an empty page. When the step to test would then, or with `use_chat_browser_page`, lack the page or the
+    sign-in that an earlier requested step leaves, every requested step runs, also ones that passed before, unless
+    that whole test could not start. Unless it continues an earlier test, it asks for the workflow's saved profile,
+    proxy and fixed IP when the workflow has them.
+    `use_chat_browser_page` makes it run in this chat's browser, on the page open there. It does not change the
+    browser when the test starts at the first step, when the user picked a browser, or on a desktop machine.
+    `run.browser_start` says which browser was used. Its `earlier_steps_not_run` says which requested steps did not
+    run because the whole test could not start, and why.
 
     By default the test stops when a loop iteration ends on a failed block and returns that failure.
     Set `run_every_loop_iteration` true to run every iteration, as a saved run would.
@@ -2077,6 +2120,7 @@ async def update_and_run_blocks_tool(
         "parameters": parameters or {},
         "executed_source_labels": sorted(executed_source_references or {}),
         "reuse_outputs_from_run_id": reuse_outputs_from_run_id,
+        "use_chat_browser_page": use_chat_browser_page,
         "run_every_loop_iteration": run_every_loop_iteration,
     }
     authority_error = _authority_tool_error(ember_ctx, "update_and_run_blocks")
@@ -2135,6 +2179,7 @@ async def update_and_run_blocks_tool(
         parameters=parameters or {},
         handler_start=handler_start,
         reuse_outputs_from_run_id=reuse_outputs_from_run_id,
+        use_chat_browser_page=use_chat_browser_page,
         run_every_loop_iteration=run_every_loop_iteration,
     )
 
@@ -2150,6 +2195,7 @@ async def _run_updated_workflow_blocks(
     parameters: dict[str, Any],
     handler_start: float,
     reuse_outputs_from_run_id: str | None = None,
+    use_chat_browser_page: bool = False,
     run_every_loop_iteration: bool = False,
 ) -> str:
     """Run a just-persisted definition through the shared frontier and debug-evidence seam."""
@@ -2157,7 +2203,10 @@ async def _run_updated_workflow_blocks(
         new_definition = ember_ctx.last_workflow.workflow_definition if ember_ctx.last_workflow is not None else None
 
         frontier_request = FrontierRequest(
-            list(block_labels), prior_definition, new_definition, await _frontier_runtime_page_url(ember_ctx)
+            list(block_labels),
+            prior_definition,
+            new_definition,
+            await _frontier_runtime_page_url(ember_ctx, use_chat_browser_page=use_chat_browser_page),
         )
         labels_to_execute, block_outputs_to_seed, frontier_start_label, start_provenance = frontier_request.plan(
             ember_ctx
@@ -2184,6 +2233,7 @@ async def _run_updated_workflow_blocks(
                     labels_to_execute=labels_to_execute,
                     block_outputs_to_seed=block_outputs_to_seed,
                     frontier_start_label=frontier_start_label,
+                    use_chat_browser_page=use_chat_browser_page,
                     frontier_request=frontier_request,
                 )
             recorded_outcome = await _verify_and_record_run_blocks_result(ember_ctx, run_result, handler_start)

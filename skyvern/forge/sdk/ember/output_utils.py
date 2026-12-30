@@ -42,6 +42,7 @@ from skyvern.forge.sdk.ember.build_test_outcome import (
     OBSERVED_BLOCK_END_URLS_UNREPORTABLE,
     OBSERVED_BLOCK_END_URLS_WITHHELD,
     SOLVER_ATTEMPT_KEY,
+    UPSTREAM_OUTPUTS_NOT_SUPPLIED_KEY,
     URL_SECRET_MASK,
     BuildTestEvidencePacket,
     BuildTestFailedOperation,
@@ -1981,6 +1982,15 @@ def sanitize_tool_result_for_llm(
             data.pop("observed_block_end_urls", None)
             data.pop("per_block_action_observations", None)
             data.pop("block_fact_omission_notices", None)
+            data.pop(UPSTREAM_OUTPUTS_NOT_SUPPLIED_KEY, None)
+            repair_context = data.pop("authoring_repair_context", None)
+            if isinstance(repair_context, dict):
+                hidden = {"test_lacked_start"}
+                if repair_context.get("test_lacked_start"):
+                    hidden |= {"reason_code", "repair_instruction"}
+                data["authoring_repair_context"] = {
+                    key: value for key, value in repair_context.items() if key not in hidden
+                }
             blocks = data.get("blocks")
             if isinstance(blocks, list):
                 data["blocks"] = [

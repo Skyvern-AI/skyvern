@@ -84,9 +84,11 @@ from skyvern.forge.sdk.ember.build_test_outcome import (
     FAILURE_OMITTED_AGENT_STEP_CHILD,
     FAILURE_OMITTED_NONE_RECORDED,
     INFRASTRUCTURE_RUNNER_ERROR_CODES,
+    MISSED_FIXED_IP,
     OBSERVED_BLOCK_END_URLS_UNREPORTABLE,
     OBSERVED_BLOCK_END_URLS_WITHHELD,
     SOLVER_ATTEMPT_KEY,
+    UPSTREAM_OUTPUTS_NOT_SUPPLIED_KEY,
     BuildTestEvidencePacket,
     BuildTestPacketAiFallbackBlock,
     BuildTestPacketDownload,
@@ -106,8 +108,10 @@ from skyvern.forge.sdk.ember.build_test_outcome import (
     LoopInputsUnavailable,
     LoopSelectedInput,
     RecordedBuildTestOutcome,
+    SavedProfileNotLoaded,
     SolverAttempt,
     SolverFacts,
+    UpstreamOutputNotSupplied,
     append_omission_notice,
     authored_block_parameter_keys_from_workflow,
     authored_structure_signature_from_workflow,
@@ -118,12 +122,14 @@ from skyvern.forge.sdk.ember.build_test_outcome import (
     connect_failure_from_run_blocks_result,
     failed_operation_from_run_blocks_result,
     governing_solver_receipt,
+    lacked_start,
     newest_failed_block,
     post_run_page_capture_from_result,
     prior_attempt_change_identity,
     record_build_test_outcome,
     recorded_outcome_from_run_blocks_result,
     recovered_agent_step_child_ids,
+    saved_profile_not_loaded,
     solver_receipt,
 )
 from skyvern.forge.sdk.ember.build_test_outside_cancel import (
@@ -207,7 +213,6 @@ from skyvern.forge.sdk.ember.output_utils import (
 )
 from skyvern.forge.sdk.ember.repair_origin_run import (
     OriginExecutionSettings,
-    OriginOutputRefusal,
     OriginOutputRefusalDetail,
     RunOutputCarrier,
     SelectedOutputSource,
@@ -240,6 +245,7 @@ from skyvern.forge.sdk.ember.runtime import (
     close_browser_session_quietly,
     discard_build_test_prestart,
     end_minted_browser_renewal,
+    ending_browser_seconds_left,
     ensure_build_test_browser_session,
     hand_off_browser_to_studio,
     record_attached_browser_driver,
@@ -311,6 +317,8 @@ from skyvern.forge.sdk.schemas.ember_turn_outcome import DeliveredOutputFile
 from skyvern.forge.sdk.schemas.persistent_browser_sessions import (
     FreshExitOutcome,
     FreshExitReceipt,
+    NoAlternateReason,
+    is_final_status,
 )
 from skyvern.forge.sdk.schemas.workflow_runs import WorkflowRunBlock
 from skyvern.forge.sdk.services.request_principal import get_request_principal, requesting_user_id
@@ -361,6 +369,7 @@ from skyvern.forge.sdk.workflow.runtime_secret_bridge import consume_ember_runti
 from skyvern.forge.sdk.workflow.service import WorkflowService
 from skyvern.schemas.browser_session_close import BrowserSessionCloseReason
 from skyvern.schemas.proxy_location import ProxyLocationInput, runtime_proxy_location
+from skyvern.schemas.proxy_pinning import isp_geo_target_as_location
 from skyvern.schemas.self_heal import HealEpisodeDetail, HealStatus
 from skyvern.schemas.workflows import BlockStatus, BlockType
 from skyvern.services.otp_service import read_code_wait_inbox_facts
@@ -412,13 +421,19 @@ from .credentials import (
 )
 from .frontier import (
     FrontierRequest,
-    _anchored_plan,
+    RejectedOutputSources,
+    SuffixOutputs,
+    _blank_runtime_page_url,
     _workflow_with_runtime_block_goal_context,
     _workflow_with_runtime_frontier_anchor,
     _workflow_with_runtime_frontier_starter_url_seed,
-    logged_origin_refusal,
-    replan_without_named_source,
-    selected_output_run_refusal,
+    first_steps_on_the_page,
+    plan_restored_request,
+    recheck_suffix_outputs,
+    refused_verified_source,
+    resumes_with_other_inputs,
+    upstream_outputs_not_supplied,
+    whole_request_outputs,
 )
 from .guardrails import (
     _authority_tool_error,
@@ -2501,6 +2516,14 @@ class _RunExecution:
     origin_workflow_run_id: str | None = None
     origin_output_not_reused: OriginOutputRefusalDetail | None = None
     named_output_not_reused: OriginOutputRefusalDetail | None = None
+    output_refusals: dict[str, OriginOutputRefusalDetail] = dataclass_field(default_factory=dict)
+    outputs_not_supplied: list[UpstreamOutputNotSupplied] = dataclass_field(default_factory=list)
+    holds_saved_profile: bool = False
+    # The steps that expect an open page, when the test started on an empty one.
+    empty_page_steps: list[str] = dataclass_field(default_factory=list)
+    saved_profile_not_loaded: SavedProfileNotLoaded | None = None
+    workflow_proxy_not_used: SavedProfileNotLoaded | None = None
+    earlier_steps_not_run: str | None = None
     proposal_owner_turn_id: str | None = None
     proposal_revision: int | None = None
     outcome: RecordedRunOutcome | None = None
@@ -2512,6 +2535,7 @@ class _RunExecution:
     dispatched_to_worker: bool = False
     dispatched_input_values: dict[str, Any] = dataclass_field(default_factory=dict, repr=False)
     recorded_settings: OriginExecutionSettings | None = dataclass_field(default=None, repr=False)
+    browser_settings: OriginExecutionSettings | None = dataclass_field(default=None, repr=False)
     loop_definitions: LoopInputs | LoopInputsUnavailable | None = None
 
     def __post_init__(self) -> None:
@@ -2524,8 +2548,9 @@ class _RunExecution:
         return ctx.staged_workflow == self.source_at_start
 
 
-_MISSED_FIXED_IP = (
-    "This test's browser had another IP address than the saved login's fixed one. A normal run uses the fixed one."
+_TEST_START_NOT_RECORDED = (
+    "the run's record does not say whether a test started without the saved profile, its page or earlier outputs. Only "
+    "the result of the test call does."
 )
 _UNCONFIRMED_FIXED_IP = "Could not confirm whether this test's browser used the saved login's fixed IP address."
 
@@ -2540,7 +2565,7 @@ class _ExecutionResult(dict[str, Any]):
             provenance=execution.snapshot.provenance,
         )
         if execution.missed_fixed_ip:
-            data["fixed_ip"] = _MISSED_FIXED_IP
+            data["fixed_ip"] = MISSED_FIXED_IP
         elif execution.missed_fixed_ip is None:
             data["fixed_ip"] = _UNCONFIRMED_FIXED_IP
         if execution.browser_seed_source is not None:
@@ -2555,6 +2580,39 @@ class _ExecutionResult(dict[str, Any]):
                 "kind": "separate_blank_context",
                 "restored_saved_profile": False,
                 "inherited_browser_state": False,
+            }
+        if execution.holds_saved_profile or execution.saved_profile_not_loaded is not None:
+            data["browser_start"] = {
+                **data.get("browser_start", {}),
+                "restored_saved_profile": (
+                    None
+                    if execution.saved_profile_not_loaded == SavedProfileNotLoaded.NOT_CONFIRMED
+                    else execution.holds_saved_profile
+                ),
+            }
+        if execution.saved_profile_not_loaded is not None:
+            data["browser_start"]["saved_profile_not_loaded"] = execution.saved_profile_not_loaded.value
+            # A timed-out run has its kind already; every other run gets it later, in _attach_run_session_facts.
+            if (
+                execution.saved_profile_not_loaded == SavedProfileNotLoaded.NOT_CONFIRMED
+                and data["browser_start"].get("kind") == "separate_blank_context"
+            ):
+                data["browser_start"]["kind"] = "separate_context"
+        if execution.empty_page_steps:
+            data["browser_start"] = {
+                **data.get("browser_start", {}),
+                "started_on_empty_page": True,
+                "page_expected_by": execution.empty_page_steps,
+            }
+        if execution.workflow_proxy_not_used is not None:
+            data["browser_start"] = {
+                **data.get("browser_start", {}),
+                "workflow_proxy_not_used": execution.workflow_proxy_not_used.value,
+            }
+        if execution.earlier_steps_not_run is not None:
+            data["browser_start"] = {
+                **data.get("browser_start", {}),
+                "earlier_steps_not_run": execution.earlier_steps_not_run,
             }
 
 
@@ -2588,6 +2646,7 @@ def _record_completed_run_outputs(
         seeded_only_labels=seeded_only_labels,
         input_values=execution.dispatched_input_values,
         settings=execution.recorded_settings,
+        browser_settings=execution.browser_settings,
     )
 
 
@@ -2854,7 +2913,11 @@ def _attach_run_session_facts(
     if on_desktop_machine:
         browser_start_kind = "desktop_machine"
     elif used_fresh_run_session:
-        browser_start_kind = "separate_blank_context"
+        browser_start_kind = (
+            "separate_context"
+            if saved_profile_not_loaded(data.get("browser_start")) == SavedProfileNotLoaded.NOT_CONFIRMED
+            else "separate_blank_context"
+        )
     elif run_detached_from_chat:
         browser_start_kind = "separate_context_continued_from_earlier_test"
     elif chat_browser_opened_for_run:
@@ -2863,16 +2926,12 @@ def _attach_run_session_facts(
         browser_start_kind = "chat_browser_context_continued_from_earlier_test"
     else:
         browser_start_kind = "chat_browser_context"
-    data.setdefault(
-        "browser_start",
-        {
-            "kind": browser_start_kind,
-            "restored_saved_profile": False,
-            "inherited_browser_state": not (
-                on_desktop_machine or used_fresh_run_session or chat_browser_opened_for_run
-            ),
-        },
-    )
+    data["browser_start"] = {
+        "kind": browser_start_kind,
+        "restored_saved_profile": False,
+        "inherited_browser_state": not (on_desktop_machine or used_fresh_run_session or chat_browser_opened_for_run),
+        **data.get("browser_start", {}),
+    }
     if not isinstance(page_evidence, Mapping):
         return
     data["challenge_stalled_fresh_session"] = (
@@ -4227,13 +4286,24 @@ async def browser_execution_settings(
     return await browser_session_settings(workflow, ctx.organization_id, session_id, fixed_ip=fixed_ip)
 
 
-async def _seed_profile_applied(organization_id: str, session_id: str, browser_profile_id: str) -> bool:
+async def _holds_profile(organization_id: str, session_id: str, browser_profile_id: str) -> bool | None:
     try:
         session = await app.PERSISTENT_SESSIONS_MANAGER.get_session(session_id, organization_id)
     except Exception:
         LOG.warning("Could not confirm the build-test browser loaded its saved profile", exc_info=True)
-        return False
-    return session is not None and session.browser_profile_id == browser_profile_id and session.browser_profile_loaded
+        return None
+    if session is None:
+        return None
+    return session.browser_profile_id == browser_profile_id and session.browser_profile_loaded
+
+
+@dataclass(frozen=True)
+class _WholeRequestRefusal:
+    """Why a later-step test's whole request could not start. The text can name accounts, so only the code is logged."""
+
+    code: str
+    text: str
+    browser_lacks: SavedProfileNotLoaded | None = None
 
 
 async def _missed_fixed_ip(organization_id: str, session_id: str, proxy_session_id: str) -> bool | None:
@@ -4245,6 +4315,197 @@ async def _missed_fixed_ip(organization_id: str, session_id: str, proxy_session_
     if session is None:
         return None
     return session.proxy_session_id != proxy_session_id
+
+
+@dataclass(frozen=True)
+class _SavedProfile:
+    """The profile a saved run of this workflow would load, and why this test may not load it."""
+
+    profile_id: str | None = None
+    source: BrowserSeedSource | None = None
+    not_loaded: SavedProfileNotLoaded | None = None
+    approval_error: str | None = None
+
+    @property
+    def loadable_id(self) -> str | None:
+        return self.profile_id if self.not_loaded is None else None
+
+
+async def _saved_profile_for_test(
+    ctx: EmberContext, workflow: Workflow, data: dict[str, Any], *, to_load: bool
+) -> _SavedProfile:
+    """Without ``to_load`` the profile is only looked up to report on, so no saved login counts as chosen."""
+    # Previewed on the authored workflow, before the copy that turns off saving, so the profile is the
+    # one a normal run of this workflow would load.
+    try:
+        preview = await app.WORKFLOW_SERVICE.preview_run_seed(
+            workflow=workflow,
+            workflow_run=build_test_preview_run(workflow, ctx.organization_id),
+            parameter_values=data,
+            explicit_request_browser_profile_id=None,
+            engine_enabled=await app.AGENT_FUNCTION.is_browser_memory_engine_enabled_for_org(ctx.organization_id),
+        )
+        if preview is None:
+            return _SavedProfile()
+        profile_id, source = preview
+        # A profile row with nothing stored boots blank in a normal run too.
+        if not await app.STORAGE.browser_profile_exists(ctx.organization_id, profile_id):
+            return _SavedProfile(profile_id, source, SavedProfileNotLoaded.NOTHING_STORED)
+        if not to_load:
+            return _SavedProfile(profile_id, source)
+        owner_ids = (
+            [
+                owner.credential_id
+                for owner in await app.DATABASE.credentials.get_credentials_by_browser_profile_id(
+                    browser_profile_id=profile_id, organization_id=ctx.organization_id
+                )
+            ]
+            if source == BrowserSeedSource.credential
+            else []
+        )
+    except Exception:
+        LOG.warning("Could not resolve the build test's saved browser profile", exc_info=True)
+        return _SavedProfile(not_loaded=SavedProfileNotLoaded.LOOKUP_FAILED)
+    if source == BrowserSeedSource.credential:
+        # A credential's saved sign-in carries the credential's authority, so it needs the same run approval.
+        if not owner_ids:
+            return _SavedProfile(profile_id, source, SavedProfileNotLoaded.LOOKUP_FAILED)
+        await choose_saved_credentials(ctx, owner_ids)
+        approval_error = _credential_run_approval_error(owner_ids, ctx.request_policy)
+        if approval_error is not None:
+            return _SavedProfile(profile_id, source, SavedProfileNotLoaded.NEEDS_RUN_APPROVAL, approval_error)
+    if source == BrowserSeedSource.picked:
+        # A draft can name any profile in the org; only the saved workflow's pick at turn start, or the
+        # profile the user's own sign-in saved on this turn's card, is settled.
+        policy = ctx.request_policy
+        settled_picks = (
+            {policy.persisted_workflow_browser_profile_id, policy.credential_pause_signed_in_profile_id}
+            if policy
+            else set()
+        )
+        if profile_id not in settled_picks:
+            return _SavedProfile(profile_id, source, SavedProfileNotLoaded.UNSAVED_PROFILE_PICK)
+    return _SavedProfile(profile_id, source)
+
+
+async def _saved_profile_for_later_step(ctx: EmberContext, workflow: Workflow, data: dict[str, Any]) -> _SavedProfile:
+    try:
+        return await _saved_profile_for_test(ctx, workflow, data, to_load=True)
+    except Exception:
+        LOG.warning("Could not approve the build test's saved browser profile", exc_info=True)
+        return _SavedProfile(not_loaded=SavedProfileNotLoaded.LOOKUP_FAILED)
+
+
+async def _has_workflow_proxy(
+    ctx: EmberContext, workflow: Workflow, session_id: str, actual: ProxyLocationInput
+) -> bool | None:
+    """None when the lookup fails, which must not stop the test."""
+    actual = isp_geo_target_as_location(actual)
+    wanted = isp_geo_target_as_location(OriginExecutionSettings.of(workflow).proxy_location)
+    if actual == wanted:
+        return True
+    try:
+        session = await app.PERSISTENT_SESSIONS_MANAGER.get_session(session_id, ctx.organization_id)
+        if session is None:
+            return None
+        # The platform can store a more exact location than the workflow names. None: it cannot tell which one.
+        stored = await app.PERSISTENT_SESSIONS_MANAGER.resolve_session_proxy_location(
+            session, wanted, workflow_permanent_id=ctx.workflow_permanent_id
+        )
+    except Exception:
+        LOG.warning("Could not compare a test browser's proxy with the workflow's", exc_info=True)
+        return None
+    return stored is None or actual == isp_geo_target_as_location(stored)
+
+
+async def _chat_browser_is_gone(ctx: EmberContext) -> bool:
+    """Whether this chat has no browser that a test could still start in."""
+    session_id = ctx.browser_session_id
+    if session_id is None or await ending_browser_seconds_left(ctx) is not None:
+        return True
+    try:
+        session = await app.PERSISTENT_SESSIONS_MANAGER.get_session(session_id, ctx.organization_id)
+    except Exception:
+        LOG.warning("Could not read the chat browser's status", exc_info=True)
+        return False
+    return session is not None and is_final_status(session.status)
+
+
+async def _chat_page_is_empty(ctx: EmberContext) -> bool:
+    if await _chat_browser_is_gone(ctx):
+        return True
+    url, _ = await _fallback_page_info(ctx, session_id_override=ctx.browser_session_id, read_title=False)
+    # No URL at all means the page could not be read.
+    return bool(url) and _blank_runtime_page_url(url)
+
+
+async def _chat_browser_matches(
+    ctx: EmberContext, workflow: Workflow, profile_id: str | None, fixed_ip: str | None
+) -> bool:
+    session_id = ctx.browser_session_id
+    if session_id is None or await _chat_browser_is_gone(ctx):
+        return False
+    actual = await browser_execution_settings(workflow, ctx, session_id, fixed_ip)
+    return (
+        actual is not None
+        and (profile_id is None or actual.browser_profile_id == profile_id)
+        and (
+            workflow.proxy_location is None
+            or await _has_workflow_proxy(ctx, workflow, session_id, actual.proxy_location) is True
+        )
+        and (fixed_ip is None or await _missed_fixed_ip(ctx.organization_id, session_id, fixed_ip) is False)
+    )
+
+
+async def _mint_build_test_browser(
+    ctx: EmberContext, seed: BuildTestBrowserSeed | None, proxy_location: ProxyLocationInput
+) -> tuple[str | None, dict[str, Any] | None]:
+    if seed is not None:
+        discard_build_test_prestart(ctx, "seeded")
+    elif (prestarted := await claim_build_test_prestart(ctx, proxy_location)) is not None:
+        return prestarted, None
+    acquisition_ctx = replace(
+        ctx, browser_session_id=None, running_browser_pin=None, running_browser_lease_generation=None
+    )
+    error = await acquire_build_test_browser_session(
+        acquisition_ctx, fresh=True, seed=seed, proxy_location=proxy_location
+    )
+    return (acquisition_ctx.browser_session_id, None) if error is None else (None, error)
+
+
+async def _try_later_step_browser(
+    ctx: EmberContext, profile_id: str | None, fixed_ip: str | None, proxy_location: ProxyLocationInput
+) -> tuple[str | None, SavedProfileNotLoaded | None]:
+    """A new browser not known to lack what was asked of it, or why there is none. One that lacks it is closed here."""
+    seed = BuildTestBrowserSeed(profile_id, fixed_ip) if profile_id is not None or fixed_ip is not None else None
+    try:
+        session_id, error = await _mint_build_test_browser(ctx, seed, proxy_location)
+    except Exception:
+        LOG.warning("Could not start a later-step test's browser", exc_info=True)
+        return None, SavedProfileNotLoaded.BROWSER_NOT_STARTED
+    if session_id is None:
+        failure = ((error or {}).get("data") or {}).get("build_test_connect_failure") or {}
+        fixed_ip_refused = failure.get("state") == "fixed_ip_incompatible"
+        return None, (
+            SavedProfileNotLoaded.FIXED_IP_INCOMPATIBLE
+            if fixed_ip_refused
+            else SavedProfileNotLoaded.BROWSER_NOT_STARTED
+        )
+    lacks: SavedProfileNotLoaded | None = None
+    if profile_id is not None and await _holds_profile(ctx.organization_id, session_id, profile_id) is False:
+        lacks = SavedProfileNotLoaded.NOT_LOADED
+    elif fixed_ip is not None and await _missed_fixed_ip(ctx.organization_id, session_id, fixed_ip):
+        lacks = SavedProfileNotLoaded.FIXED_IP_INCOMPATIBLE
+    if lacks is None:
+        return session_id, None
+    LOG.info(
+        "Closing a later-step test's new browser that lacks what was asked of it",
+        reason=lacks.value,
+        browser_session_id=session_id,
+        organization_id=ctx.organization_id,
+    )
+    await close_browser_session_quietly(ctx.organization_id, session_id)
+    return None, lacks
 
 
 def _saved_profile_start_failure(
@@ -4575,7 +4836,9 @@ async def _halt_turn_if_superseded(
 
 def _attach_reused_origin_outputs(data: dict[str, Any], execution: _RunExecution) -> None:
     if execution.selected_output_sources:
-        data["reused_block_outputs"] = [source.as_payload() for source in execution.selected_output_sources.values()]
+        data["reused_block_outputs"] = [
+            source.as_payload(execution.browser_settings) for source in execution.selected_output_sources.values()
+        ]
     if execution.reused_origin_output_labels:
         data["reused_origin_output_labels"] = list(execution.reused_origin_output_labels)
         data["origin_workflow_run_id"] = execution.origin_workflow_run_id
@@ -4586,6 +4849,30 @@ def _attach_reused_origin_outputs(data: dict[str, Any], execution: _RunExecution
         and execution.named_output_not_reused != execution.origin_output_not_reused
     ):
         data["named_output_not_reused"] = execution.named_output_not_reused.as_payload()
+    if execution.outputs_not_supplied:
+        data[UPSTREAM_OUTPUTS_NOT_SUPPLIED_KEY] = [
+            item.model_dump(mode="json", exclude_none=True) for item in execution.outputs_not_supplied
+        ]
+
+
+def _take_rechecked_outputs(
+    ctx: EmberContext,
+    execution: _RunExecution,
+    seed: dict[str, Any],
+    rechecked: SuffixOutputs,
+    rejected: RejectedOutputSources,
+) -> dict[str, Any]:
+    execution.selected_output_sources = rechecked.selected
+    execution.reused_origin_output_labels = rechecked.origin_labels
+    execution.origin_workflow_run_id = ctx.repair_origin_outputs_run_id if rechecked.origin_labels else None
+    if ctx.repair_origin_outputs is not None:
+        execution.origin_output_not_reused = rechecked.origin_refusal or execution.origin_output_not_reused
+    execution.named_output_not_reused = rechecked.named_refusal or execution.named_output_not_reused
+    rejected_labels = {label for label, _ in rejected}
+    # The planner's reasons stay for every label that this recheck did not refuse itself.
+    kept_refusals = {label: item for label, item in execution.output_refusals.items() if label not in rejected_labels}
+    execution.output_refusals = {**rechecked.refusal_by_label, **kept_refusals}
+    return {**{label: value for label, value in seed.items() if label not in rejected_labels}, **rechecked.seed}
 
 
 def _claim_minted_browser(ctx: EmberContext, session_id: str | None, claim: set[str]) -> None:
@@ -4633,9 +4920,13 @@ async def _run_blocks_and_collect_debug(
     chat_browser_opened_before_retry: bool = False,
     frontier_request: FrontierRequest | None = None,
     approved_by_test_click: bool = False,
+    use_chat_browser_page: bool = False,
+    rejected_output_sources: RejectedOutputSources | None = None,
+    opened_browser: list[str] | None = None,
 ) -> dict[str, Any]:
     """With ``new_exit``, run in a browser whose network exit is verified to differ from the most recent build
-    test's; the model cannot choose or verify an exit, so the platform supplies it or says why it cannot."""
+    test's; the model cannot choose or verify an exit, so the platform supplies it or says why it cannot.
+    A re-entry that must start gives ``opened_browser``: the browser started for it, if any, which the run takes out."""
     # The browser this call resumes holds a None ledger entry until its run takes the entry over, so a sibling
     # call's superseded close skips it; every exit before that hands the earlier run id back.
     minted_browser_claim: set[str] = set()
@@ -4659,6 +4950,9 @@ async def _run_blocks_and_collect_debug(
             chat_browser_opened_before_retry=chat_browser_opened_before_retry,
             frontier_request=frontier_request,
             approved_by_test_click=approved_by_test_click,
+            use_chat_browser_page=use_chat_browser_page,
+            rejected_output_sources=dict(rejected_output_sources or {}),
+            opened_browser=opened_browser,
         )
     finally:
         _release_minted_browser_claim(ctx, minted_browser_claim)
@@ -4692,7 +4986,16 @@ async def _run_blocks_with_minted_browser_claim(
     chat_browser_opened_before_retry: bool,
     frontier_request: FrontierRequest | None,
     approved_by_test_click: bool,
+    use_chat_browser_page: bool,
+    rejected_output_sources: RejectedOutputSources,
+    opened_browser: list[str] | None,
 ) -> dict[str, Any]:
+    if new_exit and use_chat_browser_page:
+        return {
+            "ok": False,
+            "error": "new_exit runs in a new browser and use_chat_browser_page runs in this chat's; pass only one.",
+            "data": {"run_dispatched": False, "new_exit": None},
+        }
     new_exit_prior_session_id = ctx.last_run_blocks_browser_session_id
     if new_exit and new_exit_prior_session_id is None:
         return {
@@ -4701,6 +5004,60 @@ async def _run_blocks_with_minted_browser_claim(
             "data": {"run_dispatched": False, "new_exit": None},
         }
     source_at_start = ctx.staged_workflow.model_copy(deep=True) if ctx.staged_workflow is not None else None
+
+    async def run_restored_request(
+        outputs: SuffixOutputs,
+        run_snapshot: EmberExecutionSnapshot,
+        new_exit_browser: FreshExitReceipt | None,
+        chat_browser_opened: bool,
+        *,
+        browser_refused: bool,
+        browser: list[str] | None = None,
+    ) -> dict[str, Any]:
+        definition = run_snapshot.workflow.workflow_definition
+        runtime_page_url = frontier_request.runtime_page_url if frontier_request is not None else None
+        if browser_refused:
+            outputs = whole_request_outputs(ctx, outputs, definition, list(block_labels), rejected_output_sources)
+            # Without its page the planner cannot name the refused run's browser again.
+            runtime_page_url = None
+        ctx.frontier_named_output_refusal = execution.named_output_not_reused
+        restored_labels, restored_seed, restored_start, _ = plan_restored_request(
+            ctx, outputs, definition, runtime_page_url
+        )
+        if planner_needs_whole_request and ctx.frontier_resume_session_id is None:
+            ctx.frontier_requires_own_browser = True
+        _release_minted_browser_claim(ctx, minted_browser_claim)
+        LOG.info(
+            "A later-step test runs its whole request",
+            added_labels=[label for label in restored_labels if label not in (labels_to_execute or [])],
+            labels_to_execute=restored_labels,
+            organization_id=ctx.organization_id,
+            workflow_permanent_id=ctx.workflow_permanent_id,
+        )
+        try:
+            return await _run_blocks_and_collect_debug(
+                params,
+                ctx,
+                labels_to_execute=restored_labels,
+                block_outputs_to_seed=restored_seed,
+                frontier_start_label=restored_start,
+                force_fresh_session=force_fresh_session,
+                execution_snapshot=run_snapshot,
+                explicit_blank=explicit_blank,
+                seed_like_normal_run=seed_like_normal_run,
+                use_ephemeral_inputs=use_ephemeral_inputs,
+                new_exit=new_exit,
+                verified_new_exit=new_exit_browser,
+                chat_browser_opened_before_retry=chat_browser_opened,
+                frontier_request=frontier_request,
+                approved_by_test_click=approved_by_test_click,
+                use_chat_browser_page=use_chat_browser_page,
+                rejected_output_sources=rejected_output_sources,
+                opened_browser=browser,
+            )
+        finally:
+            for session_id in browser or []:
+                await close_browser_session_quietly(ctx.organization_id, session_id)
 
     # Older drafts predate server-owned block associations. Associate their current raw snapshot
     # once before outcome collection without adding anything to model-controlled YAML.
@@ -4714,19 +5071,23 @@ async def _run_blocks_with_minted_browser_claim(
     resume_session_id = None if explicit_blank else ctx.frontier_resume_session_id
     _claim_minted_browser(ctx, resume_session_id, minted_browser_claim)
     planner_requires_own_browser = not explicit_blank and ctx.frontier_requires_own_browser
+    planner_needs_whole_request = not explicit_blank and ctx.frontier_needs_whole_request
     start_provenance: FrontierStartProvenance = (
         "initial" if explicit_blank else ctx.frontier_start_provenance or "unanchored"
     )
     origin_output_refusal = None if explicit_blank else ctx.frontier_origin_output_refusal
     named_output_refusal = None if explicit_blank else ctx.frontier_named_output_refusal
     selected_output_sources = {} if explicit_blank else dict(ctx.frontier_selected_output_sources)
+    output_refusals = {} if explicit_blank else dict(ctx.frontier_output_refusals)
     reused_origin_output_labels = [] if explicit_blank else list(ctx.frontier_origin_reused_labels)
     if not explicit_blank:
         ctx.frontier_resume_session_id = None
         ctx.frontier_requires_own_browser = False
+        ctx.frontier_needs_whole_request = False
         ctx.frontier_start_provenance = None
         ctx.frontier_origin_output_refusal = None
         ctx.frontier_named_output_refusal = None
+        ctx.frontier_output_refusals = {}
         ctx.frontier_origin_reused_labels = []
         ctx.frontier_selected_output_sources = {}
 
@@ -4784,6 +5145,9 @@ async def _run_blocks_with_minted_browser_claim(
         selected_output_sources=selected_output_sources,
         reused_origin_output_labels=reused_origin_output_labels,
         origin_workflow_run_id=ctx.repair_origin_outputs_run_id if reused_origin_output_labels else None,
+        origin_output_not_reused=origin_output_refusal,
+        named_output_not_reused=named_output_refusal,
+        output_refusals=output_refusals,
     )
     # Same check as an edit's, synchronous with the token capture above: the labels and parameters were chosen
     # against the draft an unseen adoption replaced.
@@ -4815,11 +5179,15 @@ async def _run_blocks_with_minted_browser_claim(
     # Resolved once: the origin-input check must compare exactly what gets dispatched.
     origin_checked_resolution: tuple[dict[str, Any], list[str], list[str], list[EmberTestInput]] | None = None
     origin_checked_parameter_keys: set[str] = set()
-    if selected_output_sources:
+    # What the planner left out of the request has to run too, if the whole request can start.
+    shortened = not set(block_labels) <= set(labels_to_execute)
+    refused_resume_outputs: SuffixOutputs | None = None
+    if block_outputs_to_seed or resume_session_id is not None:
+        given_inputs = params.get("parameters") or {}
         origin_checked_parameter_keys = {parameter.key for parameter in snapshot.workflow_parameters}
         origin_checked_resolution = _resolve_run_data_and_unbound_keys(
             snapshot.workflow_parameters,
-            params.get("parameters") or {},
+            given_inputs,
             ephemeral_input_values=(
                 _ephemeral_input_values_by_parameter_key(execution.metadata, ctx.scout_trajectory)
                 if use_ephemeral_inputs
@@ -4828,60 +5196,46 @@ async def _run_blocks_with_minted_browser_claim(
             origin_parameters=ctx.repair_origin_input_values,
             origin_is_copilot_run=ctx.repair_origin_is_copilot_run,
         )
-        origin_output_refusal = selected_output_run_refusal(
+        rechecked = recheck_suffix_outputs(
             ctx,
+            block_outputs_to_seed,
             selected_output_sources,
             workflow,
             origin_checked_resolution[0],
-            labels_to_execute[0],
+            labels_to_execute,
+            list(block_labels),
+            rejected_output_sources,
             execution_settings=None,
             check_settings=False,
         )
-        if (
-            origin_output_refusal is not None
-            and (
-                replanned := replan_without_named_source(
-                    ctx, frontier_request, origin_output_refusal, selected_output_sources
-                )
-            )
-            is not None
-        ):
-            _release_minted_browser_claim(ctx, minted_browser_claim)
-            return await _run_blocks_and_collect_debug(
-                params,
+        browser_refused = resume_session_id is not None and (
+            refused_verified_source(ctx, rejected_output_sources)
+            or resumes_with_other_inputs(
                 ctx,
-                labels_to_execute=replanned[0],
-                block_outputs_to_seed=replanned[1],
-                frontier_start_label=replanned[2],
-                force_fresh_session=force_fresh_session,
-                execution_snapshot=snapshot,
-                explicit_blank=explicit_blank,
-                use_ephemeral_inputs=use_ephemeral_inputs,
-                new_exit=new_exit,
-                verified_new_exit=verified_new_exit,
-                chat_browser_opened_before_retry=chat_browser_opened_before_retry,
-                frontier_request=frontier_request,
-                approved_by_test_click=approved_by_test_click,
+                labels_to_execute[0],
+                workflow,
+                given_inputs,
+                origin_checked_resolution[0],
+                selected_output_sources,
             )
-    if origin_output_refusal is not None and selected_output_sources:
-        execution.selected_output_sources = {}
-        execution.reused_origin_output_labels = []
-        execution.origin_workflow_run_id = None
-        ctx.frontier_resume_session_id = None
-        ctx.frontier_requires_own_browser = False
-        labels_to_execute, block_outputs_to_seed, frontier_start_label, start_provenance = _anchored_plan(
-            ctx, (list(block_labels), {}, block_labels[0]), workflow.workflow_definition, None, list(block_labels)
         )
-        resume_session_id = ctx.frontier_resume_session_id
-        _release_minted_browser_claim(ctx, minted_browser_claim)
-        _claim_minted_browser(ctx, resume_session_id, minted_browser_claim)
-        planner_requires_own_browser = ctx.frontier_requires_own_browser
-        ctx.frontier_resume_session_id = None
-        ctx.frontier_requires_own_browser = False
-        ctx.last_executed_block_labels = list(labels_to_execute)
-        ctx.last_frontier_start_label = frontier_start_label
-    execution.origin_output_not_reused = origin_output_refusal
-    execution.named_output_not_reused = named_output_refusal
+        if (browser_refused and not shortened) or (rechecked is not None and rechecked.labels != labels_to_execute):
+            return await run_restored_request(
+                rechecked or SuffixOutputs(labels_to_execute),
+                snapshot,
+                verified_new_exit,
+                chat_browser_opened_before_retry,
+                browser_refused=browser_refused,
+            )
+        if browser_refused:
+            refused_resume_outputs = rechecked or SuffixOutputs(labels_to_execute)
+            _release_minted_browser_claim(ctx, minted_browser_claim)
+            resume_session_id, planner_requires_own_browser = None, True
+            start_provenance = "unanchored"
+        if rechecked is not None:
+            block_outputs_to_seed = _take_rechecked_outputs(
+                ctx, execution, block_outputs_to_seed, rechecked, rejected_output_sources
+            )
 
     workflow_definition = workflow.workflow_definition
     finally_block_label = (
@@ -5009,6 +5363,18 @@ async def _run_blocks_with_minted_browser_claim(
         # The run acts on the machine's own desktop and browser, never on a browser this chat holds.
         resume_session_id = None
 
+    runs_on_chat_page = (
+        use_chat_browser_page
+        and not starts_at_workflow_head
+        and machine is None
+        and not explicit_blank
+        and ctx.running_browser_pin is None
+    )
+    # The page open there is no proof of what the steps before this one leave.
+    starts_on_unproven_chat_page = runs_on_chat_page and resume_session_id is None
+    if starts_on_unproven_chat_page:
+        start_provenance = "unanchored"
+
     runtime_workflow = _workflow_with_runtime_block_goal_context(workflow, ctx)
     # The page the verified prefix ended on exists only in the browser the planner named for this
     # run; a run without one starts from wherever its own browser is, not from that page.
@@ -5020,7 +5386,6 @@ async def _run_blocks_with_minted_browser_claim(
             labels_to_execute=labels_to_execute,
             frontier_start_label=frontier_start_label,
             block_outputs_to_seed=block_outputs_to_seed,
-            include_recorded_failed_prefix=not bool(execution.selected_output_sources),
         )
     runtime_frontier_starter_url_seeded = False
 
@@ -5078,12 +5443,16 @@ async def _run_blocks_with_minted_browser_claim(
         None,
         ctx.browser_session_id,
     )
-    use_fresh_session = machine is None and (
-        new_exit
-        or runs_beside_selected_browser
-        or (
-            resume_session_id is None
-            and (force_fresh_session or planner_requires_own_browser or starts_at_workflow_head)
+    use_fresh_session = (
+        machine is None
+        and not runs_on_chat_page
+        and (
+            new_exit
+            or runs_beside_selected_browser
+            or (
+                resume_session_id is None
+                and (force_fresh_session or planner_requires_own_browser or starts_at_workflow_head)
+            )
         )
     )
     if use_fresh_session and starts_at_workflow_head:
@@ -5105,68 +5474,222 @@ async def _run_blocks_with_minted_browser_claim(
             origin_is_copilot_run=ctx.repair_origin_is_copilot_run,
         )
     )
-    seed_profile_id: str | None = None
-    browser_seed_source: BrowserSeedSource | None = None
-    if (
-        use_fresh_session
-        and starts_at_workflow_head
-        and (not explicit_blank or seed_like_normal_run)
-        and ctx.turn_origin != TurnOrigin.code_block_ai_fallback
-    ):
-        # Previewed on the authored workflow, before the copy that turns off saving, so the profile is the
-        # one a normal run of this workflow would load.
-        try:
-            engine_enabled = await app.AGENT_FUNCTION.is_browser_memory_engine_enabled_for_org(ctx.organization_id)
-            preview_run = build_test_preview_run(snapshot.workflow, ctx.organization_id)
-            preview = await app.WORKFLOW_SERVICE.preview_run_seed(
-                workflow=snapshot.workflow,
-                workflow_run=preview_run,
-                parameter_values=data,
-                explicit_request_browser_profile_id=None,
-                engine_enabled=engine_enabled,
-            )
-            # A profile row with nothing stored boots blank in a normal run too.
-            if preview is not None and not await app.STORAGE.browser_profile_exists(ctx.organization_id, preview[0]):
-                preview = None
-            seed_owner_ids: list[str] = []
-            if preview is not None and preview[1] == BrowserSeedSource.credential:
-                seed_owner_ids = [
-                    owner.credential_id
-                    for owner in await app.DATABASE.credentials.get_credentials_by_browser_profile_id(
-                        browser_profile_id=preview[0], organization_id=ctx.organization_id
-                    )
-                ]
-        except Exception:
-            LOG.warning("Could not resolve the build test's saved browser profile", exc_info=True)
+    reports_saved_profile = machine is None and ctx.turn_origin != TurnOrigin.code_block_ai_fallback
+    # The browser the later steps start in is a guess either way, so nothing about it may stop the test.
+    picks_later_step_browser = reports_saved_profile and (
+        (opened_browser is not None and starts_at_workflow_head)
+        or (
+            not starts_at_workflow_head
+            and not explicit_blank
+            and not runs_on_chat_page
+            and (use_fresh_session or resume_session_id is None)
+        )
+    )
+    loads_saved_profile = reports_saved_profile and (
+        picks_later_step_browser
+        or (use_fresh_session and starts_at_workflow_head and (not explicit_blank or seed_like_normal_run))
+    )
+    saved_profile = _SavedProfile()
+    if picks_later_step_browser:
+        saved_profile = await _saved_profile_for_later_step(ctx, snapshot.workflow, data)
+    elif reports_saved_profile:
+        saved_profile = await _saved_profile_for_test(ctx, snapshot.workflow, data, to_load=loads_saved_profile)
+    if loads_saved_profile and not picks_later_step_browser:
+        if saved_profile.not_loaded == SavedProfileNotLoaded.LOOKUP_FAILED:
             return _saved_profile_start_failure("saved_profile_unresolved", requested_block_labels=block_labels)
-        if preview is not None and preview[1] == BrowserSeedSource.credential:
-            # A credential's saved sign-in carries the credential's authority, so it needs the same run approval.
-            if not seed_owner_ids:
-                return _saved_profile_start_failure("saved_profile_unresolved", requested_block_labels=block_labels)
-            await choose_saved_credentials(ctx, seed_owner_ids)
-            seed_approval_error = _credential_run_approval_error(seed_owner_ids, ctx.request_policy)
-            if seed_approval_error is not None:
-                return _refused_before_dispatch(ctx, seed_approval_error, user_reason=_UNCONFIRMED_LOGIN_REASON)
-        if preview is not None and preview[1] == BrowserSeedSource.picked:
-            # A draft can name any profile in the org; only the saved workflow's pick at turn start, or the
-            # profile the user's own sign-in saved on this turn's card, is settled.
-            policy = ctx.request_policy
-            settled_picks = (
-                {policy.persisted_workflow_browser_profile_id, policy.credential_pause_signed_in_profile_id} - {None}
-                if policy
-                else set()
-            )
-            if preview[0] not in settled_picks:
-                return _saved_profile_start_failure("unsaved_browser_profile_pick", requested_block_labels=block_labels)
-        if preview is not None:
-            seed_profile_id, browser_seed_source = preview
+        if saved_profile.approval_error is not None:
+            return _refused_before_dispatch(ctx, saved_profile.approval_error, user_reason=_UNCONFIRMED_LOGIN_REASON)
+        if saved_profile.not_loaded == SavedProfileNotLoaded.UNSAVED_PROFILE_PICK:
+            return _saved_profile_start_failure("unsaved_browser_profile_pick", requested_block_labels=block_labels)
+    seed_profile_id = saved_profile.loadable_id if loads_saved_profile else None
     fixed_ip = None
-    if machine is None and ctx.turn_origin != TurnOrigin.code_block_ai_fallback:
+    if reports_saved_profile:
         fixed_ip = await app.WORKFLOW_SERVICE.preview_run_proxy_pin(
             workflow=snapshot.workflow,
             workflow_run=build_test_preview_run(snapshot.workflow, ctx.organization_id),
             parameter_values=data,
         )
+    profile_not_loaded = saved_profile.not_loaded
+    run_proxy_location: ProxyLocationInput = snapshot.workflow.proxy_location
+    if run_proxy_location is None and settings.RUNTIME_PROXY_DEFAULT_NONE_ENABLED:
+        run_proxy_location = runtime_proxy_location(None)
+    asks_for_browser_settings = (
+        seed_profile_id is not None or fixed_ip is not None or snapshot.workflow.proxy_location is not None
+    )
+    leaves_chat_browser = picks_later_step_browser and (
+        use_fresh_session
+        or (
+            asks_for_browser_settings
+            and not await _chat_browser_matches(ctx, snapshot.workflow, seed_profile_id, fixed_ip)
+        )
+    )
+    page_expected: bool | None = None
+    page_steps: dict[str, bool] = {}
+    if not starts_at_workflow_head:
+        finally_page_step = first_steps_on_the_page(
+            [finally_block_label] if isinstance(finally_block_label, str) else [], workflow_definition
+        )
+        if usual_first := first_steps_on_the_page(labels_to_execute, workflow_definition) or finally_page_step:
+            page_expected = any(usual_first.values())
+        page_steps = first_steps_on_the_page(labels_to_execute, workflow_definition, loops_can_be_empty=True)
+        if page_steps.keys().isdisjoint(labels_to_execute[:1]):
+            # A step that fails before the first one on the page leaves the finally block as the first.
+            page_steps = {**page_steps, **finally_page_step}
+    chat_page_is_empty = (
+        any(page_steps.values())
+        and reports_saved_profile
+        and not explicit_blank
+        and not use_fresh_session
+        and not leaves_chat_browser
+        and resume_session_id is None
+        and await _chat_page_is_empty(ctx)
+    )
+    # A new browser without a saved profile also lacks a sign-in that a left-out step did in the chat's browser.
+    loses_sign_in = page_expected is False and not use_fresh_session and seed_profile_id is None
+    # The planner shortens a request to its later steps for a browser that holds their page. Without that page the
+    # steps it left out have to run too.
+    needs_whole_request = refused_resume_outputs is not None or (
+        shortened
+        and resume_session_id is None
+        and (
+            planner_needs_whole_request
+            or (page_expected is True and (starts_on_unproven_chat_page or chat_page_is_empty or leaves_chat_browser))
+            or (leaves_chat_browser and loses_sign_in)
+        )
+    )
+
+    async def start_whole_request() -> list[str] | _WholeRequestRefusal:
+        """The browser the whole request runs in, empty when that run picks its own."""
+        whole_labels = list(block_labels)
+        if isinstance(finally_block_label, str) and finally_block_label not in whole_labels:
+            whole_labels.append(finally_block_label)
+        # A refusal of steps this test can do without must not stop the turn.
+        gate_ctx = replace(
+            ctx,
+            request_policy=copy.deepcopy(ctx.request_policy),
+            tool_blocker_signals=list(ctx.tool_blocker_signals),
+        )
+        gate = await run_credential_gate(
+            gate_ctx,
+            workflow_definition,
+            labels=whole_labels,
+            run_parameters=params.get("parameters"),
+            narrow_agent_step_accounts=True,
+        )
+        login_error = gate.error or await _credential_ids_validation_error(
+            list(gate.definition_credential_ids), gate_ctx
+        )
+        if login_error is not None:
+            return _WholeRequestRefusal("login", login_error)
+        unsafe_code = _runtime_code_security_failure_for_selected_labels(
+            workflow,
+            block_labels=list(block_labels),
+            labels_to_execute=whole_labels,
+            frontier_start_label=block_labels[0],
+        )
+        if unsafe_code is not None:
+            return _WholeRequestRefusal("code_security", unsafe_code["error"])
+        if (
+            _selected_blocks_require_sandbox(top_level_blocks, selected_labels=set(whole_labels))
+            and not dispatch_to_worker
+            and not allow_inline_code_execution
+        ):
+            return _WholeRequestRefusal("sandbox", EMBER_SANDBOX_UNAVAILABLE_ERROR)
+        whole_blocks = [block for block in get_all_blocks(top_level_blocks) if block.label in whole_labels]
+        if any(isinstance(block, ComputerUseBlock) for block in get_all_blocks(whole_blocks)):
+            picked = await app.AGENT_FUNCTION.ember_test_machine(
+                organization_id=ctx.organization_id,
+                workflow=workflow,
+                requested=params.get("desktop_machine"),
+                preferred=ctx.preferred_desktop_machine_id,
+                labels=set(whole_labels),
+            )
+            if isinstance(picked, str):
+                return _WholeRequestRefusal("desktop_machine", picked)
+            if new_exit:
+                return _WholeRequestRefusal("new_exit", "new_exit can't be used with a step on a desktop machine.")
+            return []
+        if not _run_starts_at_workflow_head(
+            block_labels[0], _executable_workflow_block_labels(workflow.workflow_definition)
+        ):
+            return []
+        # A test from the first step does not start without the workflow's profile and fixed IP.
+        profile = saved_profile
+        if reports_saved_profile and not loads_saved_profile:
+            profile = await _saved_profile_for_later_step(ctx, execution.snapshot.workflow, data)
+        if profile.not_loaded not in (None, SavedProfileNotLoaded.NOTHING_STORED):
+            text = profile.approval_error or f"the workflow's saved profile was not loaded ({profile.not_loaded})"
+            return _WholeRequestRefusal(str(profile.not_loaded), text)
+        if new_exit:
+            # A new exit keeps the earlier browser's profile and never has the fixed IP.
+            holds_it = profile.loadable_id is None or (
+                new_exit_prior_session_id is not None
+                and await _holds_profile(ctx.organization_id, new_exit_prior_session_id, profile.loadable_id)
+            )
+            if holds_it and fixed_ip is None:
+                return []
+            return _WholeRequestRefusal("new_exit", "a new exit lacks the workflow's saved profile or fixed IP.")
+        await _send_test_browser_starting_update(ctx)
+        session_id, lacks = await _try_later_step_browser(ctx, profile.loadable_id, fixed_ip, run_proxy_location)
+        if session_id is not None:
+            return [session_id]
+        return _WholeRequestRefusal(str(lacks), f"no browser with the workflow's settings ({lacks})", lacks)
+
+    proxy_browser_failure: SavedProfileNotLoaded | None = None
+    tries_proxy_browser = fixed_ip is not None or snapshot.workflow.proxy_location is not None
+    if needs_whole_request:
+        whole = await start_whole_request()
+        if isinstance(whole, list):
+            return await run_restored_request(
+                refused_resume_outputs or SuffixOutputs(labels_to_execute),
+                snapshot,
+                verified_new_exit,
+                chat_browser_opened_before_retry,
+                browser_refused=True,
+                browser=whole,
+            )
+        left_out = ", ".join(label for label in block_labels if label not in labels_to_execute)
+        reason = whole.text.rstrip(".")
+        execution.earlier_steps_not_run = f"The whole request could not start: {reason}. Steps left out: {left_out}"
+        # What passes without the steps before it proves nothing about the whole workflow.
+        start_provenance = "unanchored"
+        lacks = whole.browser_lacks
+        if lacks is not None and seed_profile_id is not None:
+            profile_not_loaded, seed_profile_id = lacks, None
+        elif lacks is not None:
+            tries_proxy_browser = False
+            if snapshot.workflow.proxy_location is not None:
+                proxy_browser_failure = lacks
+        LOG.info(
+            "A later-step test keeps its shortened request, because the whole one could not start",
+            reason=whole.code,
+            labels_to_execute=labels_to_execute,
+            requested_block_labels=block_labels,
+            organization_id=ctx.organization_id,
+            workflow_permanent_id=ctx.workflow_permanent_id,
+        )
+    later_step_session_id = opened_browser[0] if opened_browser else None
+    if later_step_session_id is None and leaves_chat_browser and asks_for_browser_settings and not new_exit:
+        requested_profile_ids: list[str | None] = [seed_profile_id] if seed_profile_id is not None else []
+        # A test that gets its own browser anyway starts one with the proxy and fixed IP below.
+        if not use_fresh_session and tries_proxy_browser:
+            requested_profile_ids.append(None)
+        if requested_profile_ids:
+            await _send_test_browser_starting_update(ctx)
+        for requested_profile_id in requested_profile_ids:
+            later_step_session_id, lacks = await _try_later_step_browser(
+                ctx, requested_profile_id, fixed_ip, run_proxy_location
+            )
+            if later_step_session_id is not None:
+                use_fresh_session = True
+                break
+            if requested_profile_id is not None:
+                profile_not_loaded, seed_profile_id = lacks, None
+            elif snapshot.workflow.proxy_location is not None:
+                proxy_browser_failure = lacks
+    if leaves_chat_browser and not use_fresh_session:
+        # No new browser started, so the test runs in the chat's after all.
+        chat_page_is_empty = any(page_steps.values()) and await _chat_page_is_empty(ctx)
     browser_seed = None
     if use_fresh_session and (seed_profile_id is not None or fixed_ip is not None):
         browser_seed = BuildTestBrowserSeed(browser_profile_id=seed_profile_id, proxy_session_id=fixed_ip)
@@ -5188,13 +5711,12 @@ async def _run_blocks_with_minted_browser_claim(
     debug_session_id: str | None = None
     run_session_id: str | None
     new_exit_receipt: FreshExitReceipt | None = None
-    run_proxy_location: ProxyLocationInput = None
+    asked_for_profile = False
+    holds_profile: bool | None = None
     if not use_fresh_session:
         discard_build_test_prestart(ctx, "resume" if resumes_a_build_test_browser else "chat_browser")
     elif new_exit:
         discard_build_test_prestart(ctx, "new_exit")
-    elif browser_seed is not None:
-        discard_build_test_prestart(ctx, "seeded")
 
     # Without a session, the workflow service launches the browser in-process,
     # which only works in worker pods (the API image does not ship the browser runs use).
@@ -5207,11 +5729,14 @@ async def _run_blocks_with_minted_browser_claim(
             desktop_machine_id=machine.machine_id,
         )
     elif use_fresh_session:
-        await _send_test_browser_starting_update(ctx)
+        if later_step_session_id is None:
+            await _send_test_browser_starting_update(ctx)
         # The chat's browser holds whatever page scouting left open, so a run from the head is
         # given its own; the chat keeps its session and the minted id is threaded in explicitly.
         debug_session_id = ctx.browser_session_id
-        if new_exit and verified_new_exit is not None:
+        if later_step_session_id is not None:
+            run_session_id = later_step_session_id
+        elif new_exit and verified_new_exit is not None:
             new_exit_receipt = verified_new_exit
             run_session_id = verified_new_exit.new_browser_session_id
         elif new_exit and new_exit_prior_session_id is not None:
@@ -5219,8 +5744,22 @@ async def _run_blocks_with_minted_browser_claim(
                 ctx,
                 prior_browser_session_id=new_exit_prior_session_id,
                 proxy_location=runtime_proxy_location(snapshot.workflow.proxy_location),
-                browser_profile_id=browser_seed.browser_profile_id if browser_seed is not None else None,
+                browser_profile_id=seed_profile_id,
             )
+            if (
+                picks_later_step_browser
+                and seed_profile_id is not None
+                and isinstance(acquired, FreshExitReceipt)
+                and acquired.reason == NoAlternateReason.scope_mismatch
+            ):
+                # A new exit keeps the earlier browser's profile, so this succeeds only when that browser had none.
+                profile_not_loaded, seed_profile_id = SavedProfileNotLoaded.EARLIER_TEST_HAD_NO_PROFILE, None
+                acquired = await acquire_fresh_exit_browser_session(
+                    ctx,
+                    prior_browser_session_id=new_exit_prior_session_id,
+                    proxy_location=runtime_proxy_location(snapshot.workflow.proxy_location),
+                    browser_profile_id=None,
+                )
             if not isinstance(acquired, FreshExitReceipt):
                 acquired.setdefault("data", {}).update({"run_dispatched": False, "new_exit": None})
                 return _with_build_test_acquisition_context(acquired, requested_block_labels=block_labels)
@@ -5236,31 +5775,32 @@ async def _run_blocks_with_minted_browser_claim(
                 }
             run_session_id = new_exit_receipt.new_browser_session_id
         else:
-            run_proxy_location = snapshot.workflow.proxy_location
-            if run_proxy_location is None and settings.RUNTIME_PROXY_DEFAULT_NONE_ENABLED:
-                run_proxy_location = runtime_proxy_location(None)
-            run_session_id = None if browser_seed else await claim_build_test_prestart(ctx, run_proxy_location)
-            if run_session_id is None:
-                acquisition_ctx = replace(
-                    ctx, browser_session_id=None, running_browser_pin=None, running_browser_lease_generation=None
-                )
-                session_err = await acquire_build_test_browser_session(
-                    acquisition_ctx,
-                    fresh=True,
-                    seed=browser_seed,
-                    proxy_location=run_proxy_location,
-                )
-                if session_err is not None:
-                    return _with_build_test_acquisition_context(session_err, requested_block_labels=block_labels)
-                run_session_id = acquisition_ctx.browser_session_id
+            run_session_id, session_err = await _mint_build_test_browser(ctx, browser_seed, run_proxy_location)
+            if session_err is not None and picks_later_step_browser and browser_seed is not None:
+                run_session_id, session_err = await _mint_build_test_browser(ctx, None, run_proxy_location)
+            if session_err is not None:
+                return _with_build_test_acquisition_context(session_err, requested_block_labels=block_labels)
         if seed_profile_id is not None:
-            if not run_session_id or not await _seed_profile_applied(
-                ctx.organization_id, run_session_id, seed_profile_id
-            ):
+            asked_for_profile = True
+            holds_profile = (
+                await _holds_profile(ctx.organization_id, run_session_id, seed_profile_id) if run_session_id else False
+            )
+            if holds_profile:
+                execution.browser_seed_source = saved_profile.source
+            elif picks_later_step_browser:
+                profile_not_loaded = (
+                    SavedProfileNotLoaded.NOT_CONFIRMED
+                    if holds_profile is None
+                    # Planned again on a new exit, which keeps the earlier browser's profile.
+                    else SavedProfileNotLoaded.EARLIER_TEST_HAD_NO_PROFILE
+                    if verified_new_exit is not None
+                    else SavedProfileNotLoaded.NOT_LOADED
+                )
+                seed_profile_id = None
+            else:
                 if run_session_id:
                     await close_browser_session_quietly(ctx.organization_id, run_session_id)
                 return _saved_profile_start_failure("saved_profile_not_applied", requested_block_labels=block_labels)
-            execution.browser_seed_source = browser_seed_source
         if explicit_blank and (
             not isinstance(run_session_id, str) or not run_session_id or run_session_id == debug_session_id
         ):
@@ -5313,6 +5853,23 @@ async def _run_blocks_with_minted_browser_claim(
             chat_browser_opened_before_retry or run_session_id != chat_session_id_before_acquisition
         )
 
+    if saved_profile.profile_id is not None and run_session_id:
+        if not asked_for_profile:
+            holds_profile = await _holds_profile(ctx.organization_id, run_session_id, saved_profile.profile_id)
+        execution.holds_saved_profile = holds_profile is True
+        if holds_profile is not True:
+            execution.saved_profile_not_loaded = profile_not_loaded or (
+                SavedProfileNotLoaded.BLANK_BROWSER_REQUESTED
+                if explicit_blank
+                else SavedProfileNotLoaded.NOT_CONFIRMED
+                if holds_profile is None
+                else SavedProfileNotLoaded.EARLIER_TEST_BROWSER_USED
+                if resumes_a_build_test_browser
+                else SavedProfileNotLoaded.CHAT_BROWSER_USED
+            )
+    else:
+        execution.saved_profile_not_loaded = profile_not_loaded
+
     dispatch_draft_workflow_id: str | None = None
     # run_task is the in-process inline execution task, only ever set on the dev-only inline path.
     # For dispatched runs it stays None: the worker owns execution and the watchdog observes purely
@@ -5326,6 +5883,8 @@ async def _run_blocks_with_minted_browser_claim(
     run_submission_attempted = False
     # Set before a re-entry of this call, which owns the minted browser from then on.
     keep_run_session = False
+    if opened_browser and run_session_id in opened_browser:
+        opened_browser.remove(run_session_id)
     # Put back if setup raises before submission: no result is recorded then, so `last_run` still names
     # the earlier run, and its page must be scrubbed with that run's values.
     prior_origin_registry = ctx.origin_run_redaction_registry
@@ -5335,10 +5894,18 @@ async def _run_blocks_with_minted_browser_claim(
     try:
         if fixed_ip is not None and run_session_id is not None:
             execution.missed_fixed_ip = await _missed_fixed_ip(ctx.organization_id, run_session_id, fixed_ip)
-            # A browser this call minted must carry the fixed IP. Any other browser runs and reports the miss.
-            if execution.missed_fixed_ip and used_fresh_run_session:
+            # A browser minted for a run from the first step must carry the fixed IP. Any other runs and reports it.
+            if execution.missed_fixed_ip and used_fresh_run_session and not picks_later_step_browser:
                 return _saved_profile_start_failure("fixed_ip_incompatible", requested_block_labels=block_labels)
-        execution.recorded_settings = await browser_execution_settings(workflow, ctx, run_session_id, fixed_ip)
+        execution.browser_settings = await browser_execution_settings(workflow, ctx, run_session_id, fixed_ip)
+        if (
+            proxy_browser_failure is not None
+            and run_session_id is not None
+            and execution.browser_settings is not None
+            and await _has_workflow_proxy(ctx, workflow, run_session_id, execution.browser_settings.proxy_location)
+            is False
+        ):
+            execution.workflow_proxy_not_used = proxy_browser_failure
 
         seeded_runtime_workflow = await _workflow_with_runtime_frontier_starter_url_seed(
             runtime_workflow,
@@ -5349,6 +5916,10 @@ async def _run_blocks_with_minted_browser_claim(
         )
         runtime_frontier_starter_url_seeded = seeded_runtime_workflow is not runtime_workflow
         runtime_workflow = seeded_runtime_workflow
+        if (
+            used_fresh_run_session or chat_browser_opened_for_run or chat_page_is_empty
+        ) and not runtime_frontier_starter_url_seeded:
+            execution.empty_page_steps = [label for label, needs_open_page in page_steps.items() if needs_open_page]
 
         # Snapshot version persisted for a worker-dispatched run or an inline run of a definition that
         # was never persisted. The run is created against its exact workflow_id so prepare_workflow
@@ -5416,16 +5987,7 @@ async def _run_blocks_with_minted_browser_claim(
         # Read before execution: a natural-language loop reference is rewritten on the block while it runs.
         execution.loop_definitions = _loop_definitions_or_unavailable(snapshot.workflow)
 
-        if execution.recorded_settings is not None:
-            # Persistence owns model/header/profile-key settings; the attached browser owns
-            # the proxy and loaded profile already observed above. None stays unproven.
-            execution.recorded_settings = copy.deepcopy(
-                replace(
-                    OriginExecutionSettings.of(snapshot.workflow),
-                    proxy_location=execution.recorded_settings.proxy_location,
-                    browser_profile_id=execution.recorded_settings.browser_profile_id,
-                )
-            )
+        execution.recorded_settings = copy.deepcopy(OriginExecutionSettings.of(snapshot.workflow))
 
         execution.dispatched_output_parameter_ids = {
             block.label: block.output_parameter.output_parameter_id
@@ -5440,42 +6002,29 @@ async def _run_blocks_with_minted_browser_claim(
             if origin_checked_resolution is not None
             else []
         )
-        refusal = (
-            selected_output_run_refusal(
+        rechecked = (
+            recheck_suffix_outputs(
                 ctx,
+                block_outputs_to_seed,
                 execution.selected_output_sources,
                 workflow,
                 data,
-                labels_to_execute[0],
+                labels_to_execute,
+                labels_to_execute if execution.earlier_steps_not_run else list(block_labels),
+                rejected_output_sources,
                 execution_settings=execution.recorded_settings,
+                browser_settings=execution.browser_settings,
+                saved_profile_id=saved_profile.profile_id,
+                unproven_input_key=next(iter(unchecked_parameter_keys), None),
             )
-            if execution.selected_output_sources
+            if block_outputs_to_seed
             else None
         )
-        if unchecked_parameter_keys and (execution.selected_output_sources or execution.reused_origin_output_labels):
-            refusal = logged_origin_refusal(
-                OriginOutputRefusalDetail(
-                    reason=OriginOutputRefusal.CHANGED_INPUT,
-                    block_label=next(iter(execution.selected_output_sources), None)
-                    or execution.reused_origin_output_labels[0],
-                    origin_workflow_run_id=(
-                        next(iter(execution.selected_output_sources.values())).workflow_run_id
-                        if execution.selected_output_sources
-                        else execution.origin_workflow_run_id
-                    ),
-                    parameter_key=unchecked_parameter_keys[0],
-                ),
-                source=(
-                    next(iter(execution.selected_output_sources.values())).source
-                    if execution.selected_output_sources
-                    else None
-                ),
-            )
-        if refusal is not None:
+        browser_refused = resume_session_id is not None and refused_verified_source(ctx, rejected_output_sources)
+        if rechecked is not None and (browser_refused or rechecked.labels != labels_to_execute):
             # Persistence follows the browser-derived starter URL. Nothing has executed yet:
             # retire that preparation and send the original request through security, input
-            # resolution and browser selection again. With no selected sources this refusal
-            # cannot trigger another re-entry, even if persistence changes parameter keys again.
+            # resolution and browser selection again.
             if dispatch_draft_workflow_id is not None:
                 await _delete_dispatch_draft(dispatch_draft_workflow_id, ctx.organization_id)
                 dispatch_draft_workflow_id = None
@@ -5483,41 +6032,20 @@ async def _run_blocks_with_minted_browser_claim(
             if used_fresh_run_session and run_session_id and new_exit_receipt is None:
                 await close_browser_session_quietly(ctx.organization_id, run_session_id)
             keep_run_session = True
-            ctx.frontier_selected_output_sources = {}
-            ctx.frontier_origin_reused_labels = []
-            ctx.frontier_resume_session_id = None
-            ctx.frontier_requires_own_browser = False
-            replanned = replan_without_named_source(ctx, frontier_request, refusal, execution.selected_output_sources)
-            if replanned is None:
-                replanned = _anchored_plan(
-                    ctx,
-                    (list(block_labels), {}, block_labels[0]),
-                    workflow.workflow_definition,
-                    None,
-                    list(block_labels),
-                )
-                ctx.frontier_start_provenance = replanned[3]
-                ctx.frontier_origin_output_refusal = refusal
-                ctx.frontier_named_output_refusal = execution.named_output_not_reused
-            requested_labels, requested_seed, requested_start, _ = replanned
-            _release_minted_browser_claim(ctx, minted_browser_claim)
-            return await _run_blocks_and_collect_debug(
-                params,
-                ctx,
-                labels_to_execute=requested_labels,
-                block_outputs_to_seed=requested_seed,
-                frontier_start_label=requested_start,
-                force_fresh_session=force_fresh_session,
-                execution_snapshot=execution.snapshot,
-                explicit_blank=explicit_blank,
-                seed_like_normal_run=seed_like_normal_run,
-                use_ephemeral_inputs=use_ephemeral_inputs,
-                new_exit=new_exit,
-                verified_new_exit=new_exit_receipt,
-                chat_browser_opened_before_retry=chat_browser_opened_for_run,
-                frontier_request=frontier_request,
-                approved_by_test_click=approved_by_test_click,
+            return await run_restored_request(
+                rechecked,
+                execution.snapshot,
+                new_exit_receipt,
+                chat_browser_opened_for_run,
+                browser_refused=browser_refused,
             )
+        if rechecked is not None:
+            block_outputs_to_seed = _take_rechecked_outputs(
+                ctx, execution, block_outputs_to_seed, rechecked, rejected_output_sources
+            )
+        execution.outputs_not_supplied = upstream_outputs_not_supplied(
+            labels_to_execute, block_outputs_to_seed, workflow.workflow_definition, execution.output_refusals
+        )
 
         execution.dispatched_input_values = copy.deepcopy(data)
         ctx.unbound_required_parameter_keys = unbound_required_parameter_keys
@@ -5615,33 +6143,35 @@ async def _run_blocks_with_minted_browser_claim(
                 "ok": False,
                 "error": "The prepared run did not retain the requested separate browser; execution was not started.",
             }
-        if seed_profile_id is not None:
+        if execution.browser_seed_source is not None:
             # A session-bound run skips the engine's own seed stamp; its mid-run login handling reads this one.
             try:
                 await app.DATABASE.workflow_runs.update_workflow_run(
                     workflow_run_id=workflow_run.workflow_run_id,
                     browser_profile_id=seed_profile_id,
-                    browser_seed_source=browser_seed_source,
+                    browser_seed_source=saved_profile.source,
                     browser_sink_profile_id=None,
                 )
             except Exception:
                 LOG.warning("Failed to record the build test's browser seed", exc_info=True)
-                await app.WORKFLOW_SERVICE.mark_workflow_run_as_failed_if_not_final(
+                if not picks_later_step_browser:
+                    await app.WORKFLOW_SERVICE.mark_workflow_run_as_failed_if_not_final(
+                        workflow_run_id=workflow_run.workflow_run_id,
+                        failure_reason="The test run's saved browser profile could not be recorded.",
+                    )
+                    if dispatch_draft_workflow_id is not None:
+                        await _delete_dispatch_draft(dispatch_draft_workflow_id, ctx.organization_id)
+                        dispatch_draft_workflow_id = None
+                    return {
+                        "ok": False,
+                        "error": "The test run's saved browser profile could not be recorded; execution was not started.",
+                    }
+            else:
+                LOG.info(
+                    "ember_build_test_browser_seed_recorded",
                     workflow_run_id=workflow_run.workflow_run_id,
-                    failure_reason="The test run's saved browser profile could not be recorded.",
+                    browser_seed_source=saved_profile.source,
                 )
-                if dispatch_draft_workflow_id is not None:
-                    await _delete_dispatch_draft(dispatch_draft_workflow_id, ctx.organization_id)
-                    dispatch_draft_workflow_id = None
-                return {
-                    "ok": False,
-                    "error": "The test run's saved browser profile could not be recorded; execution was not started.",
-                }
-            LOG.info(
-                "ember_build_test_browser_seed_recorded",
-                workflow_run_id=workflow_run.workflow_run_id,
-                browser_seed_source=browser_seed_source,
-            )
 
         agent_step_accounts: list[dict[str, Any]] | None = None
         if credential_gate.agent_step_connection_ids is not None:
@@ -5784,6 +6314,12 @@ async def _run_blocks_with_minted_browser_claim(
                 }
         ctx.record_dispatched_run(workflow_run.workflow_run_id)
         ctx.pending_test_inputs[workflow_run.workflow_run_id] = test_input_sources
+        if execution.outputs_not_supplied:
+            LOG.info(
+                "ember_test_upstream_outputs_not_supplied",
+                workflow_run_id=workflow_run.workflow_run_id,
+                block_labels=[item.block_label for item in execution.outputs_not_supplied],
+            )
         # A seeded producer's value belongs to the run that produced it, never to this one.
         seeded_only_labels = frozenset(block_outputs_to_seed) - frozenset(labels_that_may_execute)
         if seeded_only_labels:
@@ -6551,7 +7087,9 @@ async def _run_blocks_with_minted_browser_claim(
             # Credit belongs to a browser, not to the workflow. A run given its own browser proves
             # only what it ran there; blocks proven in the browser this one replaced never touched
             # it, and keeping them would let a later continuation resume here expecting their state.
-            existing_prefix = [] if used_fresh_run_session else list(ctx.verified_prefix_labels or [])
+            existing_prefix = (
+                [] if used_fresh_run_session or starts_on_unproven_chat_page else list(ctx.verified_prefix_labels or [])
+            )
             settled = {
                 label: conditional_label
                 for label, conditional_label in ctx.untaken_branch_labels.items()
@@ -7000,6 +7538,7 @@ async def _get_run_results(
         "failing_code_line": _failing_code_line(newest_failed.get("action_trace")) if newest_failed else None,
         "action_trace_summary": action_trace_summary,
         "action_observations": action_observations,
+        "test_start_omission": _TEST_START_NOT_RECORDED,
     }
     run_status = WorkflowRunStatus(run.status)
     at_failure_screenshot_b64 = _resolve_run_screenshot_b64(
@@ -8335,6 +8874,21 @@ def _build_recorded_build_test_outcome(
     ai_fallback_blocks = _packet_ai_fallback_blocks(raw_blocks if isinstance(raw_blocks, list) else [])
     if outcome is not None and ai_fallback_blocks:
         outcome = outcome.model_copy(update={"ai_fallback_blocks": ai_fallback_blocks})
+    if outcome is not None and execution is not None:
+        outcome = outcome.model_copy(
+            update={
+                "upstream_outputs_not_supplied": execution.outputs_not_supplied,
+                "saved_profile_not_loaded": execution.saved_profile_not_loaded,
+                "started_on_empty_page": bool(execution.empty_page_steps),
+                "workflow_proxy_not_used": execution.workflow_proxy_not_used,
+                "earlier_steps_not_run": execution.earlier_steps_not_run,
+                "missed_fixed_ip": execution.missed_fixed_ip is True,
+                "failed_after_lacking_start": outcome.verdict == "repairable_failure"
+                and not result.get("ok")
+                and _same_run_runtime_failure_class(ember_ctx, outcome.workflow_run_id) is None
+                and lacked_start(result_data),
+            }
+        )
     return outcome
 
 
@@ -9206,6 +9760,10 @@ def build_test_evidence_packet(
         omission_notices.append("run.workflow_run_id omitted: no workflow run was recorded for this result.")
     if run_status is None:
         omission_notices.append("run.status omitted: no recorded run status exists for this result.")
+    if run_id is not None and data.get("browser_start") is None:
+        omission_notices.append(
+            f"run.browser_start, run.fixed_ip and run.upstream_outputs_not_supplied omitted: {_TEST_START_NOT_RECORDED}"
+        )
     if not attempted_labels:
         omission_notices.append("attempted_block_labels omitted: no block run attempt was recorded.")
     if not executed_labels:
@@ -9388,6 +9946,7 @@ def build_test_evidence_packet(
             status=run_status,
             browser=_packet_run_browser(data),
             credits_used=data.get("credits_used"),
+            upstream_outputs_not_supplied=data.get(UPSTREAM_OUTPUTS_NOT_SUPPLIED_KEY),
         ),
         action_observations=action_observations,
         observed_block_end_urls=observed_block_end_urls,

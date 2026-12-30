@@ -1182,8 +1182,8 @@ async def _attach_current_browser_generation(ctx: AgentContext) -> None:
             return
 
 
-async def _drop_browser_session_id_at_its_fixed_deadline(ctx: AgentContext) -> None:
-    """Drop a held id whose infrastructure is about to end it, so a replacement is created instead.
+async def ending_browser_seconds_left(ctx: AgentContext) -> float | None:
+    """The seconds the held browser has left when the next acquisition replaces it, or None when it is used.
 
     The attach in mcp_browser_context stays the oracle for a session that is already gone. This
     answers what the attach structurally cannot: a session in its final minute attaches fine and
@@ -1195,10 +1195,9 @@ async def _drop_browser_session_id_at_its_fixed_deadline(ctx: AgentContext) -> N
     """
     session_id = ctx.browser_session_id
     if not session_id:
-        return
+        return None
     if session_id in _REFUSED_BROWSER_SESSIONS:
-        await retire_browser_session_id(ctx, session_id)
-        return
+        return 0
     try:
         remaining_seconds = await app.PERSISTENT_SESSIONS_MANAGER.seconds_until_fixed_deadline(
             session_id, ctx.organization_id
@@ -1214,15 +1213,25 @@ async def _drop_browser_session_id_at_its_fixed_deadline(ctx: AgentContext) -> N
             organization_id=ctx.organization_id,
             exc_info=True,
         )
-        return
+        return None
     if remaining_seconds is None or remaining_seconds >= _FIXED_DEADLINE_REPLACEMENT_MARGIN_SECONDS:
+        return None
+    return remaining_seconds
+
+
+async def _drop_browser_session_id_at_its_fixed_deadline(ctx: AgentContext) -> None:
+    """Drop a held id whose infrastructure is about to end it, so a replacement is created instead."""
+    session_id = ctx.browser_session_id
+    remaining_seconds = await ending_browser_seconds_left(ctx)
+    if remaining_seconds is None:
         return
-    LOG.info(
-        "Held browser session is at the deadline its infrastructure fixes; replacing it before use",
-        session_id=session_id,
-        organization_id=ctx.organization_id,
-        remaining_seconds=remaining_seconds,
-    )
+    if session_id not in _REFUSED_BROWSER_SESSIONS:
+        LOG.info(
+            "Held browser session is at the deadline its infrastructure fixes; replacing it before use",
+            session_id=session_id,
+            organization_id=ctx.organization_id,
+            remaining_seconds=remaining_seconds,
+        )
     # Stop using it, do not close it: the studio browser pane streams this same session, and it is
     # going to be torn down on its own deadline within the minute either way.
     await retire_browser_session_id(ctx, session_id)

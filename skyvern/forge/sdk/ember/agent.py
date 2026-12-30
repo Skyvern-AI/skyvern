@@ -88,6 +88,7 @@ from skyvern.forge.sdk.ember.build_test_outcome import (
     _TEXT_MAX,
     _VALUE_EXCERPT_MAX,
     BLOCK_FACT_URL_MAX_CHARS,
+    MISSED_FIXED_IP,
     BuildTestEvidencePacket,
     BuildTestFailedOperation,
     RecordedBuildTestOutcome,
@@ -1210,7 +1211,7 @@ _STORED_CODE_ANCHOR_RULE = (
 _RERUN_WITH_UPDATE_AND_RUN_BLOCKS = f"Then rerun via {UPDATE_AND_RUN_BLOCKS_TOOL_NAME}."
 
 
-def _stored_block_code_prompt_lines(ctx: EmberContext, label: str) -> list[str]:
+def _stored_block_code_prompt_lines(ctx: EmberContext, label: str, *, with_edit_rule: bool = True) -> list[str]:
     """Render the named block's code as it is stored right now.
 
     A repair cycle re-authors the block between the model's edits — through imposition inside a
@@ -1226,7 +1227,7 @@ def _stored_block_code_prompt_lines(ctx: EmberContext, label: str) -> list[str]:
     truncated = len(redacted) > _REPAIR_CONTEXT_BLOCK_CODE_CHAR_BUDGET
     shown = redacted[:_REPAIR_CONTEXT_BLOCK_CODE_CHAR_BUDGET] if truncated else redacted
     lines = ["stored_block_code: the source stored for block_label right now."]
-    if advertises(ctx, EDIT_BLOCK_TOOL_NAME):
+    if with_edit_rule and advertises(ctx, EDIT_BLOCK_TOOL_NAME):
         lines.append(_STORED_CODE_ANCHOR_RULE)
     lines += [
         "```python",
@@ -1236,7 +1237,7 @@ def _stored_block_code_prompt_lines(ctx: EmberContext, label: str) -> list[str]:
     if truncated:
         lines.append(
             f"stored_block_code_truncated: showing the first {len(shown)} of {len(redacted)} stored "
-            "characters; anchor only inside the text above."
+            f"characters{'; anchor only inside the text above' if with_edit_rule else ''}."
         )
     return lines
 
@@ -1247,25 +1248,29 @@ def _code_authoring_repair_context_prompt(ctx: EmberContext | None) -> str:
     repair_context = ctx.last_code_authoring_repair_context
     if not isinstance(repair_context, CodeAuthoringRepairContext):
         return ""
+    # The step is not known to be at fault, so the model gets the facts without the diagnosis, the advice and the rule
+    # for writing an edit. That rule alone makes it edit the step instead of supplying what the test lacked.
+    lacked_start = repair_context.test_lacked_start
     LOG.info(
         "ember code authoring repair context rendered",
         reason_code=repair_context.reason_code,
         block_label=repair_context.block_label,
         unresolved_names=repair_context.unresolved_names,
+        test_lacked_start=lacked_start,
     )
     available_parameter_keys = repair_context.available_parameter_keys
     binding_candidates = repair_context.binding_candidates or repair_context.unresolved_names
 
     lines = [
-        "CODE AUTHORING REPAIR CONTEXT:",
+        "FAILED BLOCK CONTEXT:" if lacked_start else "CODE AUTHORING REPAIR CONTEXT:",
         f"block_label: {_clean_authoring_repair_prompt_atom(repair_context.block_label)}",
-        f"reason_code: {_clean_authoring_repair_prompt_atom(repair_context.reason_code)}",
+        "" if lacked_start else f"reason_code: {_clean_authoring_repair_prompt_atom(repair_context.reason_code)}",
         f"unresolved_names: {_render_authoring_repair_prompt_list(repair_context.unresolved_names)}",
         f"declared_parameter_keys: {_render_authoring_repair_prompt_list(repair_context.parameter_keys)}",
         f"available_parameter_keys: {_render_authoring_repair_prompt_list(available_parameter_keys)}",
         f"binding_candidates: {_render_authoring_repair_prompt_list(binding_candidates)}",
     ]
-    lines.extend(_stored_block_code_prompt_lines(ctx, repair_context.block_label))
+    lines.extend(_stored_block_code_prompt_lines(ctx, repair_context.block_label, with_edit_rule=not lacked_start))
     if repair_context.reason_code == "runtime_missing_output_dependency":
         lines.extend(
             [
@@ -1374,9 +1379,12 @@ def _code_authoring_repair_context_prompt(ctx: EmberContext | None) -> str:
             )
     if repair_context.reason_code == "metadata_reject" and advertises(ctx, UPDATE_AND_RUN_BLOCKS_TOOL_NAME):
         lines.append(_RERUN_WITH_UPDATE_AND_RUN_BLOCKS)
-    lines.append(
-        _clean_authoring_repair_prompt_atom(repair_context.repair_instruction, max_chars=REPAIR_INSTRUCTION_MAX_CHARS)
-    )
+    if not lacked_start:
+        lines.append(
+            _clean_authoring_repair_prompt_atom(
+                repair_context.repair_instruction, max_chars=REPAIR_INSTRUCTION_MAX_CHARS
+            )
+        )
     return "\n\n" + "\n".join(line for line in lines if line)
 
 
@@ -1477,18 +1485,66 @@ _OBSERVE_BEFORE_ACTING_FROM_BROWSER_CODE = (
 )
 
 
+_EARLIER_STEPS_NOT_RUN_MAX_CHARS = 600
+
+
+def _lacked_start_prompt_lines(outcome: RecordedBuildTestOutcome) -> list[str]:
+    lines = ["test_status: failed"]
+    if outcome.saved_profile_not_loaded is not None:
+        lines.append(f"saved_profile_not_loaded: {outcome.saved_profile_not_loaded.value}")
+    if outcome.started_on_empty_page:
+        lines.append("started_on_empty_page: true")
+    if outcome.workflow_proxy_not_used is not None:
+        lines.append(f"workflow_proxy_not_used: {outcome.workflow_proxy_not_used.value}")
+    if outcome.earlier_steps_not_run is not None:
+        # Our own refusal text, which can name the tool that gets the login approved.
+        reason = " ".join(escape_code_fences(redact_raw_secrets_for_prompt(outcome.earlier_steps_not_run)).split())
+        lines.append(f"earlier_steps_not_run: {reason[:_EARLIER_STEPS_NOT_RUN_MAX_CHARS]}")
+    if outcome.missed_fixed_ip:
+        lines.append(f"fixed_ip: {MISSED_FIXED_IP}")
+    if outcome.upstream_outputs_not_supplied:
+        lines.append("upstream_outputs_not_supplied:")
+        for item in outcome.upstream_outputs_not_supplied:
+            fields = {
+                "block_label": item.block_label,
+                "output_key": item.output_key,
+                "read_by": ", ".join(item.read_by),
+                "referenced_as": ", ".join(item.referenced_as),
+                "reason": item.reason,
+                "parameter_key": item.parameter_key,
+                "changed_label": item.changed_label,
+                "changed_settings": ", ".join(item.changed_settings or []),
+            }
+            lines.append(
+                "- "
+                + "; ".join(
+                    f"{key}={_clean_authoring_repair_prompt_atom(value)}" for key, value in fields.items() if value
+                )
+            )
+    return lines
+
+
 def _recorded_build_test_outcome_prompt(ctx: EmberContext | None) -> str:
     if ctx is None:
         return ""
     outcome = ctx.latest_recorded_build_test_outcome
     if not isinstance(outcome, RecordedBuildTestOutcome):
         return ""
+    lacked_start = outcome.failed_after_lacking_start
     LOG.info(
         "ember recorded build-test outcome rendered",
         phase=outcome.phase,
         reason_code=outcome.reason_code,
         structural_key=outcome.structural_key,
         workflow_run_id=outcome.workflow_run_id,
+        failed_block_labels=outcome.failed_block_labels,
+        failed_after_lacking_start=lacked_start,
+        saved_profile_not_loaded=outcome.saved_profile_not_loaded,
+        started_on_empty_page=outcome.started_on_empty_page,
+        workflow_proxy_not_used=outcome.workflow_proxy_not_used,
+        earlier_steps_not_run=outcome.earlier_steps_not_run is not None,
+        missed_fixed_ip=outcome.missed_fixed_ip,
+        outputs_not_supplied=[item.block_label for item in outcome.upstream_outputs_not_supplied],
     )
     lines = [
         "RECORDED BUILD-TEST OUTCOME:",
@@ -1496,8 +1552,14 @@ def _recorded_build_test_outcome_prompt(ctx: EmberContext | None) -> str:
         f"attempted_tool: {_clean_authoring_repair_prompt_atom(outcome.attempted_tool)}",
         f"attempted_target: {_clean_authoring_repair_prompt_atom(outcome.attempted_target)}",
         f"attempted_block_label: {_clean_authoring_repair_prompt_atom(outcome.attempted_block_label)}",
-        f"verdict: {_clean_authoring_repair_prompt_atom(outcome.verdict)}",
-        f"reason_code: {_clean_authoring_repair_prompt_atom(outcome.reason_code)}",
+        *(
+            _lacked_start_prompt_lines(outcome)
+            if lacked_start
+            else [
+                f"verdict: {_clean_authoring_repair_prompt_atom(outcome.verdict)}",
+                f"reason_code: {_clean_authoring_repair_prompt_atom(outcome.reason_code)}",
+            ]
+        ),
         f"structural_key: {_clean_authoring_repair_prompt_atom(outcome.structural_key or '')}",
         f"block_labels: {_render_authoring_repair_prompt_list(outcome.block_labels)}",
         *_source_binding_prompt_lines(outcome, ctx),
@@ -1513,10 +1575,11 @@ def _recorded_build_test_outcome_prompt(ctx: EmberContext | None) -> str:
         lines.append(f"page_capture: {capture_fields}")
     if outcome.missing_requested_output_facts:
         lines.append("missing_requested_output_facts:")
-        lines.append(
-            "Use the exact output_path values in goal_value_paths and returned output; "
-            "output_root is diagnostic grouping only."
-        )
+        if not lacked_start:
+            lines.append(
+                "Use the exact output_path values in goal_value_paths and returned output; "
+                "output_root is diagnostic grouping only."
+            )
         for fact in outcome.missing_requested_output_facts[:8]:
             if not isinstance(fact, dict):
                 continue
@@ -1527,7 +1590,7 @@ def _recorded_build_test_outcome_prompt(ctx: EmberContext | None) -> str:
             # verbatim and a clipped path names nothing that exists.
             for key in ("output_root", "output_path", "block_label", "value_status", "reason_code"):
                 value = fact.get(key)
-                if isinstance(value, str) and value.strip():
+                if isinstance(value, str) and value.strip() and not (lacked_start and key == "reason_code"):
                     fields.append(f"{key}={_clean_authoring_repair_prompt_atom(value, max_chars=_TEXT_MAX)}")
             if fields:
                 lines.append(f"- {'; '.join(fields)}")
@@ -1599,7 +1662,7 @@ def _recorded_build_test_outcome_prompt(ctx: EmberContext | None) -> str:
     # Facts render for every outcome; the two post-run page-path directives bind the model's next
     # action, so they keep the authority check and stay on turns that may author code, the only ones
     # they were built and measured for.
-    directs_next_action = outcome.is_authoritative and ctx.authoring_capability.code_blocks
+    directs_next_action = outcome.is_authoritative and ctx.authoring_capability.code_blocks and not lacked_start
     page_path_failure = outcome.page_path_failure
     if directs_next_action and page_path_failure is not None and page_path_failure.is_page_path:
         lines.extend(
@@ -1635,9 +1698,10 @@ def _recorded_build_test_outcome_prompt(ctx: EmberContext | None) -> str:
         rendered_values = _clean_authoring_repair_prompt_atom(
             outcome.observed_page_value_excerpt, max_chars=_VALUE_EXCERPT_MAX
         )
+        # Without paths the values render alone, with no code to write around them.
         output_paths = [
             _clean_authoring_repair_prompt_atom(str(fact.get("output_path")))
-            for fact in outcome.missing_requested_output_facts
+            for fact in ([] if lacked_start else outcome.missing_requested_output_facts)
             if isinstance(fact, dict) and isinstance(fact.get("output_path"), str) and fact.get("output_path")
         ]
         if not output_paths and outcome.reason_code == "run_completed_unevaluated":

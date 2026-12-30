@@ -658,6 +658,7 @@ class CodeAuthoringRepairContext(BaseModel):
     page_obstructions: list[PageObstruction] = Field(default_factory=list)
     page_obstruction_omission_notices: list[str] = Field(default_factory=list)
     repair_instruction: str = ""
+    test_lacked_start: bool = False
 
 
 class StructuredContext(BaseModel):
