@@ -623,7 +623,8 @@ def init_app_factory() -> typer.Typer:
         if not is_interactive():
             output_error(
                 "skyvern init browser asks questions, and nobody is here to answer them.",
-                hint="Put BROWSER_TYPE=chromium-headless into your .env file, then run: playwright install chromium",
+                hint="Put BROWSER_TYPE=chromium-headless and BROWSER_STREAMING_MODE=cdp into your .env file, "
+                "then run: playwright install chromium",
             )
         init_browser()
 
