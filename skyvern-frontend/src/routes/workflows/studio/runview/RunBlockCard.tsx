@@ -25,6 +25,7 @@ import {
 } from "react";
 import { Link } from "react-router-dom";
 
+import { Status } from "@/api/types";
 import { Button } from "@/components/ui/button";
 import {
   Tooltip,
@@ -32,6 +33,7 @@ import {
   TooltipProvider,
   TooltipTrigger,
 } from "@/components/ui/tooltip";
+import { statusIsAFailureType } from "@/routes/tasks/types";
 import { splitJinjaReferences } from "@/routes/workflows/editor/doc/docTextUtils";
 import { workflowBlockTitle } from "@/routes/workflows/editor/nodes/types";
 import { WorkflowBlockIcon } from "@/routes/workflows/editor/nodes/WorkflowBlockIcon";
@@ -620,6 +622,22 @@ function RunBlockCard({
   }, [panelBlockId, openPanel, onClosedBlockIdChange]);
   if (!selection) return null;
   const { block, action } = selection;
+  // These did their job, too: a Terminate block that ended the run, a check that said no, and a question to a
+  // person, whose "Reject" cancels the run.
+  const didItsJob =
+    block.status === Status.Terminated
+      ? block.block_type === "terminate" || block.block_type === "validation"
+      : block.status === Status.Canceled &&
+        block.block_type === "human_interaction";
+  const summary =
+    !didItsJob &&
+    (block.status === Status.Canceled ||
+      (block.status !== null && statusIsAFailureType({ status: block.status })))
+      ? block.description?.replace(
+          /^(?:Will|Planning to|Going to)\s+/,
+          "Tried to ",
+        )
+      : block.description;
   const limitNote = getLimitNote(block);
   const blockTypeTitle = workflowBlockTitle[block.block_type];
   const diagnosticsTaskId = action?.task_id ?? block.task_id;
@@ -633,7 +651,7 @@ function RunBlockCard({
   const requestBody = resolveRequestBody(block, definitionBlocks);
   const code = resolveCode(block, definitionBlocks);
   const panels: Array<{ id: CardPanel; label: string; icon: ReactNode }> = [];
-  if (block.description) {
+  if (summary) {
     panels.push({
       id: "summary",
       label: "Summary",
@@ -780,11 +798,9 @@ function RunBlockCard({
             <div ref={setViewerActionsSlot} className="ml-auto" />
           </div>
         ) : null}
-        {shownPanel === "summary" && block.description ? (
+        {shownPanel === "summary" && summary ? (
           <div id={panelId} className="mt-2.5">
-            <ClampedText resetKey={block.description}>
-              {block.description}
-            </ClampedText>
+            <ClampedText resetKey={summary}>{summary}</ClampedText>
           </div>
         ) : null}
         {shownPanel === "outputs" && view ? (

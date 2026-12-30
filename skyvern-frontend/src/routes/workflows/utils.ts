@@ -4,6 +4,7 @@ import { ProxyLocation } from "@/api/types";
 import { getClient } from "@/api/AxiosClient";
 import { useCredentialGetter } from "@/hooks/useCredentialGetter";
 import type { Parameter, WorkflowParameter } from "./types/workflowTypes";
+import { SCRUBBED_VALUE } from "./workflowRun/secretMarkers";
 
 type Location = ReturnType<typeof useLocation>;
 
@@ -254,6 +255,10 @@ function normalizeWorkflowParameterFormValue(
   if (parameter.sensitivity === "secret") {
     return getDefaultFormValueForParameter(parameter);
   }
+  // Retention removed this input, so the form starts as it does for a new run.
+  if (value === SCRUBBED_VALUE) {
+    return getNewRunFormValueForParameter(parameter);
+  }
   if (parameter.workflow_parameter_type === "json") {
     return normalizeJsonParameterFormValue(value);
   }
@@ -282,18 +287,22 @@ const getDefaultFormValueForParameter = (
   return parameter.default_value;
 };
 
+const getNewRunFormValueForParameter = (
+  parameter: WorkflowParameter,
+): unknown => {
+  const defaultValue = getDefaultFormValueForParameter(parameter);
+  if (defaultValue !== undefined) {
+    return defaultValue;
+  }
+  return parameter.workflow_parameter_type === "string" ? "" : null;
+};
+
 const getDefaultsFromWorkflowParameters = (
   workflowParameters: WorkflowParameter[],
 ): Record<string, unknown> => {
   return workflowParameters.reduce(
     (acc, parameter) => {
-      const defaultValue = getDefaultFormValueForParameter(parameter);
-      acc[parameter.key] =
-        defaultValue !== undefined
-          ? defaultValue
-          : parameter.workflow_parameter_type === "string"
-            ? ""
-            : null;
+      acc[parameter.key] = getNewRunFormValueForParameter(parameter);
       return acc;
     },
     {} as Record<string, unknown>,
@@ -317,7 +326,10 @@ export const getInitialValues = (
         );
       }
     }
-    return raw;
+    // The server refuses "[removed]" for a login that is no longer an input of the agent.
+    return Object.fromEntries(
+      Object.entries(raw).filter(([, value]) => value !== SCRUBBED_VALUE),
+    );
   }
 
   const defaults = getDefaultsFromWorkflowParameters(workflowParameters);

@@ -140,6 +140,12 @@ export function counted(count: number, word: string): string {
   return count === 0 ? `No ${words}` : `${numbers.format(count)} ${words}`;
 }
 
+// A currency's code counts only beside decimals: "USD 12.50" is an amount, and "INV 1001" is not.
+export const AMOUNT =
+  /^[-+(]*(?:(?:[A-Z]{0,3}\p{Sc})?\s?\d[\d.,]*\s?[%\p{Sc}]?|[A-Z]{3}\s?\d[\d.,]*[.,]\d\d|\d[\d.,]*[.,]\d\d\s?[A-Z]{3})\)?$/u;
+export const DATE =
+  /^(?:\d{1,4}[-/.]\d{1,2}[-/.]\d{1,4}|(?:[a-z]+ \d{1,2},?|\d{1,2} [a-z]+) \d{4})(?:(?:T|,? )\d[\d:.+Z-]*(?: ?[ap]m)?)?$/i;
+
 export function textOf(value: unknown): string | null {
   return typeof value === "string" && value.trim() ? value : null;
 }
