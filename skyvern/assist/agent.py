@@ -359,6 +359,7 @@ class Control:
         self.on_mic: Callable[[], None] | None = None
         self.session: Session | None = None
         self.interactive = True
+        self.questions = True
         # Seconds spent waiting on the person (pauses and confirms), kept out of the overhead figure.
         self.waited = 0.0
         self.timing: Timing | None = None
@@ -544,7 +545,7 @@ class Control:
 
     async def ask(self, question: str) -> str | None:
         """A line typed in the terminal, or None if the run stopped or the terminal has no input."""
-        if self.stdin_closed or not self.interactive:
+        if self.stdin_closed or not self.interactive or not self.questions:
             self.out(f"{question} (no terminal input, so no)")
             return None
         self.out(question)
@@ -1197,6 +1198,8 @@ class Options:
     # Whether a person can answer in this terminal. None means stdin is a TTY. Without one (e.g. launched from the
     # menu bar app) the terminal is never asked: confirms need the panel and the run is not saved unless asked to.
     interactive: bool | None = None
+    # False answers each question in the terminal with no. Typing stop or Enter still works.
+    questions: bool = True
     # Answer every confirm_action with allowed, without asking the panel or the terminal.
     auto_approve: bool = False
     # Read and operate apps through the accessibility tree with agent-desktop when it is installed and allowed.
@@ -1686,6 +1689,7 @@ async def assist(
         options.on_control(control)
     stream = stdin if stdin is not None else sys.stdin
     control.interactive = options.interactive if options.interactive is not None else stream.isatty()
+    control.questions = options.questions
     control.auto_approve = options.auto_approve
     if not control.interactive:
         control.quiet_until = 0.0

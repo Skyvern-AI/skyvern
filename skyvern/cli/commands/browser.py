@@ -40,6 +40,7 @@ from skyvern.cli.commands._output import (
 )
 from skyvern.cli.commands._star_line import print_star_line_once
 from skyvern.cli.commands._state import CLIState, clear_state, load_state, save_state
+from skyvern.cli.commands._tty import questions_off
 from skyvern.cli.core.artifacts import save_artifact
 from skyvern.cli.core.browser_ops import (
     do_act,
@@ -488,6 +489,13 @@ def extension_status() -> None:
         console.print(f"bridge listening on {port}")
 
 
+def _confirm_cancel_pending(cancel_pending: bool) -> None:
+    if not cancel_pending or questions_off():
+        return
+    if not typer.confirm("Cancel the pending broker pairing flow and start a new one?"):
+        raise typer.Exit(code=1)
+
+
 def _extension_pair(cancel_pending: bool) -> None:
     try:
         port = BrowserExtensionRuntime.configured_port()
@@ -495,8 +503,7 @@ def _extension_pair(cancel_pending: bool) -> None:
         console.print("Start your MCP server first: skyvern run mcp --browser-extension")
         raise typer.Exit(code=1) from None
     if broker_mode_enabled():
-        if cancel_pending and not typer.confirm("Cancel the pending broker pairing flow and start a new one?"):
-            raise typer.Exit(code=1)
+        _confirm_cancel_pending(cancel_pending)
         try:
             _begin_broker_pairing(port, cancel_pending=cancel_pending)
         except (BrowserExtensionError, OSError) as exc:
@@ -544,8 +551,7 @@ def extension_broker_pair(
     cancel_pending: bool = typer.Option(False, "--cancel-pending", help="Cancel an existing pairing flow."),
 ) -> None:
     """Start an explicit pairing flow through authenticated broker control."""
-    if cancel_pending and not typer.confirm("Cancel the pending broker pairing flow and start a new one?"):
-        raise typer.Exit(code=1)
+    _confirm_cancel_pending(cancel_pending)
     try:
         _begin_broker_pairing(BrowserExtensionRuntime.configured_port(), cancel_pending=cancel_pending)
     except (BrowserExtensionError, OSError) as exc:
@@ -2309,6 +2315,8 @@ async def _maybe_start_ngrok_tunnel(
 
     # Ask unless --tunnel was passed
     if not auto:
+        if questions_off():
+            return None
         want = Confirm.ask(
             "\nWould you like to set up an [bold yellow]ngrok tunnel[/bold yellow]?",
             default=False,
