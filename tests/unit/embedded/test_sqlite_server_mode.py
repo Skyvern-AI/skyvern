@@ -48,8 +48,12 @@ async def sqlite_bootstrap_db(monkeypatch: pytest.MonkeyPatch):  # type: ignore[
 
 
 @pytest.fixture
-def patched_env_writes():  # type: ignore[no-untyped-def]  # pytest fixture
+def patched_env_writes(monkeypatch: pytest.MonkeyPatch):  # type: ignore[no-untyped-def]  # pytest fixture
     """Mock env-file writes so bootstrap tests do not touch the repo .env."""
+    from skyvern.config import settings
+
+    # The bootstrap changes this setting, and monkeypatch puts it back after the test.
+    monkeypatch.setattr(settings, "SKYVERN_BASE_URL", settings.SKYVERN_BASE_URL)
     with patch("skyvern.forge.sdk.services.local_org_auth_token_service._write_env") as write_env:
         yield write_env
 
