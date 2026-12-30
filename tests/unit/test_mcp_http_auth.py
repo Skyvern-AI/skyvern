@@ -37,7 +37,6 @@ def _reset_auth_context() -> Iterator[None]:
     session_manager._organization_sessions.clear()
     session_manager._current_organization_id.set(None)
     session_manager.set_stateless_http_mode(False)
-    mcp_http_auth._auth_db = None
     mcp_http_auth._api_key_validation_cache.clear()
     mcp_http_auth._API_KEY_CACHE_TTL_SECONDS = 30.0
     mcp_http_auth._API_KEY_CACHE_MAX_SIZE = 1024
@@ -1484,26 +1483,12 @@ async def test_resolve_oauth_subject_to_org_does_not_choose_first_user_membershi
     fake_db.get_valid_org_auth_token.assert_not_awaited()
 
 
-def test_get_auth_db_uses_agent_function_builder(monkeypatch: pytest.MonkeyPatch) -> None:
-    built_db = object()
-    builder = Mock(return_value=built_db)
+def test_mcp_sign_in_uses_the_api_database_pool(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Catches MCP sign-in opening a second pool, which doubles each server's idle connections and fills the pooler."""
+    database = object()
+    monkeypatch.setattr(mcp_http_auth, "app", SimpleNamespace(DATABASE=database))
 
-    monkeypatch.setattr(
-        mcp_http_auth,
-        "app",
-        SimpleNamespace(
-            AGENT_FUNCTION=SimpleNamespace(build_mcp_auth_db=builder),
-        ),
-    )
-    monkeypatch.setattr(mcp_http_auth, "_auth_db", None)
-
-    db = mcp_http_auth.get_auth_db()
-
-    assert db is built_db
-    builder.assert_called_once_with(
-        mcp_http_auth.settings.DATABASE_STRING,
-        debug_enabled=mcp_http_auth.settings.DEBUG_MODE,
-    )
+    assert mcp_http_auth.get_auth_db() is database
 
 
 @pytest.mark.asyncio
@@ -1548,19 +1533,6 @@ async def test_validate_mcp_api_key_returns_503_after_retry_exhaustion(monkeypat
 
     assert exc_info.value.status_code == 503
     assert calls == 3  # initial + 2 retries
-
-
-@pytest.mark.asyncio
-async def test_close_auth_db_disposes_engine() -> None:
-    dispose = AsyncMock()
-    mcp_http_auth._auth_db = SimpleNamespace(engine=SimpleNamespace(dispose=dispose))
-    mcp_http_auth._api_key_validation_cache["k"] = ("org", 123.0)
-
-    await mcp_http_auth.close_auth_db()
-
-    dispose.assert_awaited_once()
-    assert mcp_http_auth._auth_db is None
-    assert mcp_http_auth._api_key_validation_cache == {}
 
 
 @pytest.mark.asyncio
