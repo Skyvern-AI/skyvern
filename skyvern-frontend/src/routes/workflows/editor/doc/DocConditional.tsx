@@ -32,7 +32,7 @@ import type { DocScopeRef } from "./docGraphEdits";
 import { DocStepName } from "./DocStepName";
 import { DocText } from "./DocText";
 import { DocDeleteConfirm, DocEditableLine } from "./DocEditing";
-import { docBranchSelection, selectedStepIds } from "./docBranchSelection";
+import { docBranchSelection } from "./docBranchSelection";
 
 const MAX_VISIBLE_CONDITIONS = 3;
 const kindLabel = { if: "If", elseIf: "Else if", otherwise: "Otherwise" };
@@ -199,18 +199,17 @@ export function DocConditional({
     conditionIndex >= 0 && conditionIndex < conditions.length - 1;
   const canRemove = conditions.length > 1;
   const hasBranchActions = canMoveEarlier || canMoveLater || canRemove;
-  // Steps outside the branch that use outputs of steps inside it.
-  const outsideUsers = () => {
-    const inside = new Set(selectedStepIds(selected.children));
-    const users = [...inside].flatMap((id) => actions.outputUsers(id));
-    return users.filter(
-      (u, i) =>
-        !inside.has(u.id) && users.findIndex((x) => x.id === u.id) === i,
+  const usersOfSelected = () =>
+    (branchEdits?.usersOfBranch(node.id, selected.branchId) ?? []).map(
+      (user) => ({
+        id: user.id,
+        label: user.data.label,
+        text: docStepTitle(user),
+      }),
     );
-  };
   const removeSelected = () => {
     if (!branchEdits) return;
-    if (outsideUsers().length) setConfirmingRemove(true);
+    if (usersOfSelected().length) setConfirmingRemove(true);
     else branchEdits.removeBranch(node.id, selected.branchId);
   };
   const muted = emphasizedId !== node.id;
@@ -343,7 +342,7 @@ export function DocConditional({
                     onClose={() => setConfirmingRemove(false)}
                     title="Remove this branch?"
                     confirmLabel="Remove"
-                    users={confirmingRemove ? outsideUsers() : []}
+                    users={confirmingRemove ? usersOfSelected() : []}
                     remove={() =>
                       branchEdits.removeBranch(node.id, selected.branchId)
                     }

@@ -24,7 +24,9 @@ import {
 } from "../sortable/scope";
 import {
   createNode,
+  defaultEdge,
   descendants,
+  edgeWithAddButton,
   getOutputParameterKey,
   getLabelOutputParameterKeyCollision,
   removeJinjaReferenceFromNodes,
@@ -187,6 +189,42 @@ function scopeHidden(nodes: AppNode[], scope: DocScopeRef): boolean {
     parent.type === "conditional" &&
     scope.conditionalBranchId !== null &&
     parent.data.activeBranchId !== scope.conditionalBranchId
+  );
+}
+
+/** Puts a step with everything inside it into another scope. Its lines are up to the caller. */
+function withStepIn(
+  nodes: AppNode[],
+  step: AppNode,
+  scope: DocScopeRef,
+): AppNode[] {
+  const branch = branchContext(nodes, scope);
+  const moved: AppNode = {
+    ...step,
+    data: {
+      ...step.data,
+      conditionalNodeId: branch?.conditionalNodeId ?? null,
+      conditionalBranchId: branch?.branchId ?? null,
+      conditionalLabel: branch?.conditionalLabel ?? null,
+    },
+  } as AppNode;
+  if (scope.parentId) moved.parentId = scope.parentId;
+  else delete moved.parentId;
+  const subtree = new Set([
+    step.id,
+    ...descendants(nodes, step.id).map((n) => n.id),
+  ]);
+  // React Flow needs a parent before its children in the array.
+  const next = [
+    ...nodes.filter((n) => !subtree.has(n.id)),
+    ...nodes
+      .filter((n) => subtree.has(n.id))
+      .map((n) => (n.id === step.id ? moved : n)),
+  ];
+  return updateNodeAndDescendantsVisibility(
+    next,
+    step.id,
+    scopeHidden(next, scope),
   );
 }
 
@@ -389,31 +427,7 @@ export function moveBlock(
 
   let nodes = graph.nodes;
   if (!sameScope(source, dest)) {
-    const branch = branchContext(nodes, dest);
-    const moved: AppNode = {
-      ...node,
-      data: {
-        ...node.data,
-        conditionalNodeId: branch?.conditionalNodeId ?? null,
-        conditionalBranchId: branch?.branchId ?? null,
-        conditionalLabel: branch?.conditionalLabel ?? null,
-      },
-    } as AppNode;
-    if (dest.parentId) moved.parentId = dest.parentId;
-    else delete moved.parentId;
-    // React Flow needs a parent before its children in the array.
-    const subtree = new Set([id, ...descendants(nodes, id).map((n) => n.id)]);
-    nodes = [
-      ...nodes.filter((n) => !subtree.has(n.id)),
-      ...nodes
-        .filter((n) => subtree.has(n.id))
-        .map((n) => (n.id === id ? moved : n)),
-    ];
-    nodes = updateNodeAndDescendantsVisibility(
-      nodes,
-      id,
-      scopeHidden(nodes, dest),
-    );
+    nodes = withStepIn(nodes, node, dest);
   }
   const next = { nodes, edges };
   const movedIds = [id, ...descendants(graph.nodes, id).map((n) => n.id)];
@@ -489,14 +503,19 @@ function subtreeOutputKeys(nodes: AppNode[], id: string): string[] {
   );
 }
 
-/** Blocks outside the step whose text, settings or notes use the output of the step or of a step inside it. */
-export function findOutputUsers(nodes: AppNode[], id: string): AppNode[] {
-  const keys = subtreeOutputKeys(nodes, id);
+/** Blocks that stay and whose text, settings or notes use the output of a removed step. */
+export function usersOfRemoved(
+  nodes: AppNode[],
+  removed: AppNode[],
+): AppNode[] {
+  const gone = new Set(removed.map(({ id }) => id));
+  const keys = removed
+    .filter(isWorkflowBlockNode)
+    .map(({ data }) => outputKey(data.label));
   return nodes.filter(
     (n) =>
       isWorkflowBlockNode(n) &&
-      n.id !== id &&
-      !isInside(nodes, n.id, id) &&
+      !gone.has(n.id) &&
       keys.some(
         (key) =>
           namesOutputPlainly(n.data, key) ||
@@ -504,6 +523,13 @@ export function findOutputUsers(nodes: AppNode[], id: string): AppNode[] {
       ),
   );
 }
+
+/** Blocks outside the step whose text, settings or notes use the output of the step or of a step inside it. */
+export const findOutputUsers = (nodes: AppNode[], id: string): AppNode[] =>
+  usersOfRemoved(
+    nodes,
+    nodes.filter((n) => isInside(nodes, n.id, id)),
+  );
 
 /** Context inputs whose value comes from the output of the step or of a step inside it. */
 export function contextInputsFedBy(
@@ -697,8 +723,8 @@ export function moveBranch(
   };
 }
 
-/** The blocks a branch removal deletes, outermost first. */
-export function branchMembers(
+/** The steps that the canvas shows in a branch, without the ones inside them. */
+function branchMembers(
   nodes: AppNode[],
   conditionalId: string,
   branchId: string,
@@ -723,47 +749,167 @@ function removeOutputReferences(nodes: AppNode[], labels: string[]): AppNode[] {
   }, nodes);
 }
 
+const scopeOfLine = ({ data }: Edge): DocScopeRef => {
+  const owner = data as
+    | { conditionalNodeId?: string; conditionalBranchId?: string }
+    | undefined;
+  return {
+    parentId: owner?.conditionalNodeId ?? null,
+    conditionalBranchId: owner?.conditionalBranchId ?? null,
+  };
+};
+
+/** The link that a line to a "+" was loaded with. */
+function loadedEnd(nodes: AppNode[], line: Edge) {
+  const branchId = scopeOfLine(line).conditionalBranchId;
+  const typeOf = (id: string) => nodes.find((n) => n.id === id)?.type;
+  if (typeOf(line.target) !== "nodeAdder") return undefined;
+  const [from, drawn] =
+    typeOf(line.source) === "start"
+      ? [branchId, null]
+      : [line.source, branchId];
+  return nodes
+    .filter(isWorkflowBlockNode)
+    .flatMap(({ data }) => data.loadedLinks ?? [])
+    .find((link) => link.from === from && link.drawn === drawn);
+}
+
+/** The way on from a step in the branch or the list that it moves to. */
+function wayOn(
+  { nodes, edges }: DocGraph,
+  step: WorkflowBlockNode,
+  { parentId, conditionalBranchId }: DocScopeRef,
+  gone: Set<string>,
+): Edge[] {
+  const line = edges.find(
+    (e) => e.source === step.id && edgeInScope(e, scopeOfNode(step)),
+  );
+  const next =
+    nodes.find((n) => n.id === line?.target && isBlock(n)) ??
+    nodes.find((n) => n.id === (line && loadedEnd(nodes, line)?.stored));
+  const data = conditionalBranchId
+    ? { conditionalNodeId: parentId, conditionalBranchId }
+    : undefined;
+  if (next && (!data || gone.has(next.id)))
+    return [{ ...edgeWithAddButton(step.id, next.id), data }];
+  return nodes
+    .filter((n) => n.type === "nodeAdder" && (n.parentId ?? null) === parentId)
+    .map((end) => ({ ...defaultEdge(step.id, end.id), data }));
+}
+
+/** Removes a branch with its steps. A step that another branch runs, too, moves there. */
 export function removeBranch(
   graph: DocGraph,
   conditionalId: string,
   branchId: string,
-): DocGraph | null {
+): (DocGraph & { removed: WorkflowBlockNode[] }) | null {
   const conditional = conditionalOf(graph, conditionalId);
   if (!conditional) return null;
   const branch = conditional.data.branches.find((b) => b.id === branchId);
   const conditions = conditional.data.branches.filter((b) => !b.is_default);
   if (!branch || branch.is_default || conditions.length <= 1) return null;
-  const gone = new Set<string>();
-  for (const member of branchMembers(graph.nodes, conditionalId, branchId)) {
-    gone.add(member.id);
-    for (const inner of descendants(graph.nodes, member.id)) gone.add(inner.id);
-  }
   const branches = conditional.data.branches.filter((b) => b.id !== branchId);
   const active =
     conditional.data.activeBranchId === branchId
       ? (branches[0]?.id ?? null)
       : conditional.data.activeBranchId;
-  const remaining = {
-    nodes: graph.nodes.filter((n) => !gone.has(n.id)),
-    edges: graph.edges,
-  };
-  const nodes = withBranches(remaining, conditionalId, branches, {
+  let nodes = withBranches(graph, conditionalId, branches, {
     activeBranchId: active,
   });
+  const withInside = (id: string) => [
+    id,
+    ...descendants(nodes, id).map((n) => n.id),
+  ];
+  const gone = new Set(
+    branchMembers(nodes, conditionalId, branchId).flatMap(({ id }) =>
+      withInside(id),
+    ),
+  );
+  const lines = graph.edges.filter(
+    (e) => scopeOfLine(e).conditionalBranchId !== branchId,
+  );
+  const isLeft = (e: Edge) =>
+    !gone.has(e.source) && !gone.has(scopeOfLine(e).parentId ?? "");
+  const moved = new Set<string>();
+  const stepOf = (id?: string) =>
+    nodes.filter(isWorkflowBlockNode).find((n) => n.id === id);
+  // A step can have a line in more than one branch. Only the one that the save writes counts.
+  const isFollowed = (e: Edge) => {
+    const step = stepOf(e.source);
+    const own = lines.filter(({ source }) => source === e.source);
+    const written =
+      step && own.find((line) => edgeInScope(line, scopeOfNode(step)));
+    return !step || moved.has(step.id) || e === (written ?? own[0]);
+  };
+  // As on load, the last branch that leads to a step shows it.
+  const last = (ways: Edge[]) =>
+    ways.filter((e) => scopeOfLine(e).conditionalBranchId).pop() ?? ways[0];
+  // In a loop, a line to the "+" can hide a way to a step that another branch shows.
+  const hiddenWay = () => {
+    const nextOf = (e: Edge) => loadedEnd(nodes, e)?.runs ?? "";
+    const end = last(
+      lines.filter(
+        (e) =>
+          isLeft(e) &&
+          isFollowed(e) &&
+          gone.has(nextOf(e)) &&
+          // The next step of an if/else itself is no way: its branches lead on.
+          stepOf(e.source)?.type !== "conditional",
+      ),
+    );
+    if (!end) return undefined;
+    const way = {
+      ...edgeWithAddButton(end.source, nextOf(end)),
+      data: end.data,
+    };
+    lines.splice(lines.indexOf(end), 1, way);
+    return way;
+  };
+  // Each round takes a step out of `gone`, so it ends.
+  for (;;) {
+    const line =
+      last(
+        lines.filter((e) => isLeft(e) && gone.has(e.target) && isFollowed(e)),
+      ) ?? hiddenWay();
+    const step = stepOf(line?.target);
+    if (!line || !step) break;
+    for (const id of withInside(step.id)) {
+      gone.delete(id);
+      moved.add(id);
+    }
+    const scope = scopeOfLine(line);
+    if (!scope.conditionalBranchId) {
+      const loopId = nodes.find(({ id }) => id === line.source)?.parentId;
+      scope.parentId = loopId ?? null;
+    }
+    if (!lines.some((e) => e.source === step.id && edgeInScope(e, scope)))
+      lines.push(...wayOn(graph, step, scope, gone));
+    nodes = withStepIn(nodes, step, scope);
+  }
+  const removed = nodes
+    .filter(isWorkflowBlockNode)
+    .filter(({ id }) => gone.has(id));
+  nodes = nodes.filter((n) => !gone.has(n.id));
+  const hidden = new Set(nodes.filter((n) => n.hidden).map(({ id }) => id));
   return {
+    removed,
     nodes: removeOutputReferences(
       nodes,
-      graph.nodes.flatMap((n) =>
-        gone.has(n.id) && isWorkflowBlockNode(n) ? [n.data.label] : [],
+      removed.map(({ data }) => data.label),
+    ),
+    edges: lines
+      .filter((e) => isLeft(e) && !gone.has(e.target))
+      .map((e) =>
+        moved.has(e.source) || moved.has(e.target)
+          ? {
+              ...e,
+              hidden:
+                hidden.has(e.source) ||
+                hidden.has(e.target) ||
+                scopeHidden(nodes, scopeOfLine(e)),
+            }
+          : e,
       ),
-    ),
-    edges: graph.edges.filter(
-      (e) =>
-        !gone.has(e.source) &&
-        !gone.has(e.target) &&
-        (e.data as { conditionalBranchId?: string } | undefined)
-          ?.conditionalBranchId !== branchId,
-    ),
   };
 }
 
