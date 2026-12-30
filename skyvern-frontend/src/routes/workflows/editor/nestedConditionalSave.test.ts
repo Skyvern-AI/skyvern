@@ -1237,13 +1237,13 @@ describe("conditional without a merge label", () => {
     (canvas: Canvas): Canvas =>
       removeBlock(canvas, getNodeByLabel(canvas.nodes, label).id)!;
 
-  const removesFirstBranch =
-    (label: string) =>
+  const removesBranch =
+    (label: string, index: number) =>
     (canvas: Canvas): Canvas => {
       const step = canvas.nodes
         .filter(isConditionalNode)
         .find((node) => node.data.label === label)!;
-      return removeBranch(canvas, step.id, step.data.branches[0]!.id)!;
+      return removeBranch(canvas, step.id, step.data.branches[index]!.id)!;
     };
 
   const branchEndsRound = [
@@ -1335,6 +1335,43 @@ describe("conditional without a merge label", () => {
     ]),
     code("finish", null),
   ];
+  const twoBranchesShareWork = [
+    conditional("check", "report", [
+      { id: "b1", next: "inner" },
+      { id: "b2", next: "work" },
+      { id: "b3", next: "report", isDefault: true },
+    ]),
+    code("report", "finish"),
+    conditional("inner", "finish", [
+      { id: "i1", next: "work" },
+      { id: "i2", next: null, isDefault: true },
+    ]),
+    code("finish", null),
+    code("work", null),
+  ];
+  const twoBranchesLeadToOneStep = [
+    conditional("check", null, [
+      { id: "b1", next: "report" },
+      { id: "b2", next: "report" },
+      { id: "b3", next: "finish", isDefault: true },
+    ]),
+    code("report", null),
+    code("finish", null),
+  ];
+  const loopGoesOnInsideABranch = [
+    forLoop("each", [
+      conditional("check", "save", [
+        { id: "b1", next: null },
+        { id: "b2", next: "review" },
+        { id: "b3", next: "save", isDefault: true },
+      ]),
+      conditional("review", null, [
+        { id: "r1", next: "save" },
+        { id: "r2", next: null, isDefault: true },
+      ]),
+      code("save", null),
+    ]),
+  ];
 
   // Catches a save that leads a branch to another step, that the server refuses, or that makes runs go in a circle.
   test.each<
@@ -1425,12 +1462,40 @@ describe("conditional without a merge label", () => {
     [
       "removing the only branch that leads to a step",
       firstBranchLeadsOn,
-      removesFirstBranch("check"),
+      removesBranch("check", 0),
       {
         check: ["again", "finish", "finish"],
         again: [null, null, null],
         finish: [null],
       },
+    ],
+    [
+      "removing one of two branches that share a step",
+      twoBranchesShareWork,
+      removesBranch("check", 1),
+      {
+        check: ["report", "inner", "report"],
+        inner: ["finish", "work", null],
+        work: ["report"],
+        report: ["finish"],
+        finish: [null],
+      },
+    ],
+    [
+      "removing the branch that shows a step, when another branch leads to it, too",
+      twoBranchesLeadToOneStep,
+      removesBranch("check", 1),
+      {
+        check: [null, "report", "finish"],
+        report: [null],
+        finish: [null],
+      },
+    ],
+    [
+      "removing the branch that shows a step, when the loop goes on with it",
+      loopGoesOnInsideABranch,
+      removesBranch("check", 1),
+      { check: ["save", null, "save"], save: [null] },
     ],
   ])(
     "%s, after a first save on the same page",

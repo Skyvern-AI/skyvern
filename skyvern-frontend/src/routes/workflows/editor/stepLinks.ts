@@ -261,8 +261,8 @@ function linksFor(list: StepList, picture: Picture): Links | null {
   );
   const unedited = new Set(loaded.map(({ from }) => from));
   // A removed branch has no line any more, only the link that it was loaded with.
-  const isUntouched =
-    unedited.size === lines.size && loaded.length === before.length;
+  const isBranchGone = before.some(({ from }) => !lines.has(from));
+  const isUntouched = unedited.size === lines.size && !isBranchGone;
   const isHidden = ({ runs }: LoadedLink) => runs !== undefined;
   const stepIds = new Set(list.steps.map(({ id }) => id));
   const openEnds = [...lines.keys()].filter(
@@ -320,6 +320,27 @@ function linksFor(list: StepList, picture: Picture): Links | null {
       links,
       // The server can miss the way from an empty branch to the step after the if/else.
       new Map([...links, ...[...wanted].filter(([, to]) => to)]),
+      // Once a branch is gone, an open end can miss a way that the canvas can't show.
+      ...(isBranchGone
+        ? [
+            new Map([
+              ...links,
+              ...hidden
+                .filter((link) => hiddenWays.includes(link))
+                .map(({ from, runs }) => {
+                  // A way over the next step of an if/else leads to the one that it has now.
+                  const via = before.find(
+                    (link) =>
+                      conditionals.has(link.from) && link.stored === runs,
+                  );
+                  return [
+                    from,
+                    (via ? links.get(via.from) : runs) ?? null,
+                  ] as const;
+                }),
+            ]),
+          ]
+        : []),
       // A written end of a branch can close a circle that the runtime leaves open.
       open(newEnds),
       open(openSteps),

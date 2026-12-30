@@ -446,20 +446,20 @@ export function inputDeleteTarget(input: DeletedInput): ReferenceTarget {
 }
 
 /**
- * Keys a block delete removes for the block and its descendants: each `<label>_output` and raw
- * label, except in {{ }} text where an input or a surviving block has that name.
+ * Keys a block delete removes for the block and its descendants, or for exactly the given ids: each
+ * `<label>_output` and raw label, except in {{ }} text where an input or a surviving block has that name.
  */
 export function blockDeleteTarget<T extends Node>(
   nodes: Array<T>,
-  id: string,
+  deleted: string | Set<string>,
   inputKeys: ReadonlySet<string>,
 ): ReferenceTarget & { deletedIds: Set<string> } {
-  const deleted = nodes
-    .filter((node) => node.id === id)
-    .concat(descendants(nodes, id));
-  const deletedIds = new Set(deleted.map((node) => node.id));
-  const labels = deleted
-    .filter(isReferenceBlock)
+  const deletedIds =
+    typeof deleted === "string"
+      ? new Set([deleted, ...descendants(nodes, deleted).map(({ id }) => id)])
+      : deleted;
+  const labels = nodes
+    .filter((node) => deletedIds.has(node.id) && isReferenceBlock(node))
     .map((node) => node.data.label as string);
   const outputKeys = labels.map((label) => `${label}_output`);
   const survivingNames = new Set(

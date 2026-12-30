@@ -40,7 +40,6 @@ import {
   moveBlock,
   moveBranch,
   newStepLabel,
-  branchMembers,
   contextInputsFedBy,
   docImagesOf,
   DOC_IMAGES_CAP_MESSAGE,
@@ -60,6 +59,7 @@ import {
   setStepField,
   withDocImages,
   turnInto,
+  usersOfRemoved,
   type DocGraph,
   type DocNoteRef,
   type DocScopeRef,
@@ -178,10 +178,10 @@ export function createDocEditApi({
     if (reason) toast({ title: reason, variant: "destructive" });
   };
   // The save rejects a context input whose source step is gone, so deleting that step waits for the input.
-  const refuseIfFeedsInputs = (ids: string[]): boolean => {
+  const refuseIfFeedsInputs = (ids: string[], among = nodes): boolean => {
     const { parameters } = useWorkflowParametersStore.getState();
     const fed = Array.from(
-      new Set(ids.flatMap((id) => contextInputsFedBy(nodes, parameters, id))),
+      new Set(ids.flatMap((id) => contextInputsFedBy(among, parameters, id))),
     );
     if (!fed.length) return false;
     refuse(
@@ -903,11 +903,18 @@ export function createDocEditApi({
       const next = moveBranch(graph, conditionalId, branchId, delta);
       if (next) edits.apply(next);
     },
+    /** Steps that stay after the branch is removed and use an output that goes with it. */
+    usersOfBranch: (conditionalId: string, branchId: string) =>
+      usersOfRemoved(
+        nodes,
+        removeBranch(graph, conditionalId, branchId)?.removed ?? [],
+      ),
     removeBranch: (conditionalId: string, branchId: string) => {
-      const members = branchMembers(nodes, conditionalId, branchId);
-      if (refuseIfFeedsInputs(members.map((member) => member.id))) return;
       const next = removeBranch(graph, conditionalId, branchId);
       if (next) {
+        const { removed } = next;
+        const ids = removed.map(({ id }) => id);
+        if (refuseIfFeedsInputs(ids, removed)) return;
         edits.apply(next);
         if (selectedBranch(conditionalId) === branchId) {
           const conditional = next.nodes.find(
