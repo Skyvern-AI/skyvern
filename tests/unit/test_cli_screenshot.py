@@ -91,3 +91,32 @@ def test_screenshot_rejects_unreadable_baseline(capture: bytes, baseline: str) -
     error = _screenshot("--baseline", baseline, "--output", "out.png", success=False)
     assert "--baseline" in error["message"]
     assert not Path("out.png").exists()
+
+
+def test_screenshot_diff_preserves_alpha_and_mask_size(capture: bytes) -> None:
+    with Image.open(BytesIO(capture)) as image:
+        before = image.convert("RGBA")
+    before.putpixel((4, 8), (0, 0, 0, 128))
+    before.save("alpha.png")
+    data = _screenshot("--baseline", "alpha.png", "--diff-output", "mask.png")
+    assert data["changed_pixels"] == 1
+    assert data["diff_bbox"] == [4, 8, 5, 9]
+    with Image.open(data["diff_image"]) as mask:
+        assert mask.size == (100, 100)
+        assert mask.getbbox() == (4, 8, 5, 9)
+
+
+def test_screenshot_diff_identical_images_write_an_empty_mask(capture: bytes) -> None:
+    Path("matching.png").write_bytes(capture)
+    data = _screenshot("--baseline", "matching.png", "--diff-output", "mask.png")
+    with Image.open(data["diff_image"]) as mask:
+        assert mask.size == (100, 100)
+        assert mask.getbbox() is None
+
+
+def test_screenshot_diff_respects_rgb_transparency(capture: bytes) -> None:
+    with Image.open(BytesIO(capture)) as image:
+        image.save("transparent.png", transparency=(0, 0, 1))
+    data = _screenshot("--baseline", "transparent.png")
+    assert data["changed_pixels"] == 100
+    assert data["diff_bbox"] == [12, 20, 22, 30]

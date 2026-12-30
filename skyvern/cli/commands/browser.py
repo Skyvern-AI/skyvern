@@ -1230,20 +1230,36 @@ def _screenshot_diff(data: bytes, baseline: Path, diff_output: Path | None) -> d
                     f"Baseline is {before.width}x{before.height}, screenshot is {after.width}x{after.height}.",
                     "Capture both images with the same viewport and selector.",
                 )
-            delta = ImageChops.difference(before.convert("RGBA"), after.convert("RGBA"))
+            if before.mode == after.mode == "RGBA" or (
+                before.mode == after.mode == "RGB"
+                and not before.has_transparency_data
+                and not after.has_transparency_data
+            ):
+                delta = ImageChops.difference(before, after)
+            else:
+                delta = ImageChops.difference(before.convert("RGBA"), after.convert("RGBA"))
     except OSError as exc:
         raise GuardError(f"Cannot read --baseline: {exc}", "Use a saved screenshot.") from exc
 
-    mask = reduce(ImageChops.lighter, delta.split()).point([0] + [255] * 255)
-    changed = mask.histogram()[255]
+    bbox = delta.getbbox(alpha_only=False)
+    mask = None
+    if bbox is not None:
+        region = delta if bbox == (0, 0, *delta.size) else delta.crop(bbox)
+        mask = reduce(ImageChops.lighter, region.split()).point([0] + [255] * 255)
+    changed = mask.histogram()[255] if mask is not None else 0
     result: dict[str, Any] = {
         "changed": changed > 0,
         "changed_pixels": changed,
-        "diff_percentage": 100 * changed / (mask.width * mask.height),
-        "diff_bbox": mask.getbbox(),
+        "diff_percentage": 100 * changed / (delta.width * delta.height),
+        "diff_bbox": bbox,
     }
     if diff_output is not None:
         diff_output.parent.mkdir(parents=True, exist_ok=True)
+        if mask is None or mask.size != delta.size:
+            canvas = Image.new("L", delta.size)
+            if mask is not None:
+                canvas.paste(mask, bbox)
+            mask = canvas
         mask.save(diff_output, format="PNG")
         result["diff_image"] = str(diff_output)
     return result
