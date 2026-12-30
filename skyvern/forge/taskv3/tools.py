@@ -1054,10 +1054,65 @@ def _selected_answers(readback: dict[str, Any], asked: str, by_label: bool) -> b
     return asked_label in labels or (not by_label and asked in values)
 
 
-def _selection_report(options: list[str]) -> str:
+class _SelectOption(NamedTuple):
+    value: str
+    text: str
+    label: str
+
+
+class _SelectMatch(NamedTuple):
+    # Positions in the list. Several when what was asked reads the same for options that differ.
+    fits: list[int]
+    by_driver: bool = False
+    exact: bool = False
+
+
+def _select_options_read(raw: object) -> list[_SelectOption] | None:
+    if not isinstance(raw, list):
+        return None
+    if not all(isinstance(row, list) and len(row) == 3 and all(isinstance(x, str) for x in row) for row in raw):
+        return None
+    return [_SelectOption(*row) for row in raw]
+
+
+def _match_select_option(
+    options: list[_SelectOption], asked: str, words: str, *, by_label: bool, mask: Callable[[str], str]
+) -> _SelectMatch:
+    """Match the resolved text `asked` to an option's value, then its label, then the form observe prints. A cut or
+    masked form is matched by the model's own `words`."""
+
+    def driver_label(text: str) -> str:
+        return " ".join(re.sub("[\u200b\u00ad]", "", text).replace("\ufeff", " ").split())
+
+    label = driver_label(asked)
+    labelled = [i for i, option in enumerate(options) if driver_label(option.label) == label]
+    valued = [] if by_label else [i for i, option in enumerate(options) if option.value == asked]
+    if valued or labelled:
+        fit = (valued or labelled)[0]
+        # The driver takes the first option that fits either way, so an earlier label can hide the value asked for.
+        return _SelectMatch([fit], by_driver=fit == min(valued + labelled), exact=True)
+    pairs: dict[tuple[str, str], int] = {}
+    for i, option in enumerate(options):
+        pairs.setdefault((option.value, option.text), i)
+    flat = " ".join(asked.split())
+    fits = [i for (value, text), i in pairs.items() if " ".join(f"{value}|{text}".split()) == flat]
+    if fits:
+        return _SelectMatch(fits, exact=True)
+    flat = " ".join(words.split())
+    for (value, text), i in pairs.items():
+        printed = _model_text(mask(f"{value}|{text}"), OBSERVE_DISPLAY_WIDTHS["value"])
+        forms = [printed]
+        if len(printed) > SELECTION_REPORT_OPTION_WIDTH:
+            forms.append(printed[:SELECTION_REPORT_OPTION_WIDTH] + "…")
+        if flat in [" ".join(form.split()) for form in forms]:
+            fits.append(i)
+    return _SelectMatch(fits)
+
+
+def _selection_report(options: list[str], limit: int = SELECTION_REPORT_MAX_OPTIONS) -> str:
     shown = [
         m[:SELECTION_REPORT_OPTION_WIDTH] + "…" if len(m) > SELECTION_REPORT_OPTION_WIDTH else m
-        for m in (_model_text(o, SELECTION_REPORT_OPTION_WIDTH + 1) for o in options[:SELECTION_REPORT_MAX_OPTIONS])
+        for m in (_model_text(o, SELECTION_REPORT_OPTION_WIDTH + 1) for o in options[:limit])
     ]
     if len(shown) < len(options):
         return f"{shown!r} (showing {len(shown)} of {len(options)})"
@@ -1163,6 +1218,7 @@ class _RowSearch:
     # The box opened this call holding text that an earlier miss left there.
     left_before: bool = False
     document: object = None
+    address: str = ""
 
     def saw(self, labels: Iterable[object], value: str) -> None:
         want = _exact_tier_key(value)
@@ -7137,6 +7193,8 @@ _LAYER_CHECK_TIMEOUT_SECONDS = 2.0
 
 # How long a click/focus/hover/fill/type/select waits for Playwright actionability before it raises.
 _ACTION_TIMEOUT_MS = 15000
+# How long a filled dropdown's options must stay the same before an option it lacks is reported missing.
+_SELECT_SETTLED_SECONDS = 3.0
 # The browser identity reads a URL's display depends on. A stalled read falls back without waiting out a capture.
 _DISPLAY_IDENTITY_SECONDS = 1.0
 # How long a page whose provenance listening failed to start waits before the next attempt.
@@ -10481,6 +10539,8 @@ _SELECT_READBACK_JS = (
 }"""
 )
 
+_SELECT_OPTIONS_JS = "(el) => Array.from(el.options, (o) => [o.value, o.text, o.label])"
+
 # The native radio/checkbox a click on `el` actually toggles: itself, its <label>'s control, or the
 # sole native input a thin host wraps. An ARIA-only or ARIA-toggle-role host resolves to null on
 # purpose -- aria-checked is app-set on its own schedule, not a readback bearer.
@@ -10762,6 +10822,31 @@ _CLICK_PRECHECK_JS = (
 _CLICK_SAME_DOC_PLANT_JS = "() => { window.__tv3_click_same = 1; }"
 _CLICK_SAME_DOC_CHECK_JS = "() => window.__tv3_click_same === 1"
 _NAVIGATION_WAIT_LOG_LINE = "- waiting for scheduled navigations to finish"
+
+
+def _click_sent_before_timeout(exc: BaseException) -> bool:
+    # The call log quotes page text, so only the driver's own line counts, split on "\n" alone: page text can carry
+    # other line breaks.
+    waited = _NAVIGATION_WAIT_LOG_LINE in (line.strip() for line in str(exc).split("\n"))
+    return waited and is_post_dispatch_click_timeout(exc)
+
+
+def _timed_out_while_pressing(exc: BaseException) -> bool:
+    # From inside a frame, a press that sends the whole tab away gets no answer, so the driver never logs its end.
+    return is_driver_timeout_error(exc) and str(exc).rstrip().split("\n")[-1].strip() == "- performing click action"
+
+
+async def _document_gone(handle: Any, until: float) -> bool:
+    """Wait until ``until`` for the handle's document to be replaced: the handle raises from then on."""
+    while (left := until - time.monotonic()) > 0:
+        try:
+            await asyncio.wait_for(cancellable_driver_call(lambda: handle.evaluate("() => 0")), left)
+        except TimeoutError:
+            return False
+        except Exception:
+            return True
+        await asyncio.sleep(0.1)
+    return False
 
 
 async def _note_click_dispatch() -> None:
@@ -17192,7 +17277,16 @@ async def _click_stamped_row(page: Any, stamp: str, want: str, timeout: int) -> 
         position = None
         if isinstance(offset, dict) and all(isinstance(offset.get(k), (int, float)) for k in ("x", "y")):
             position = {"x": float(offset["x"]), "y": float(offset["y"])}
-        await input_dispatch.click_handle(page, handle, timeout=timeout, position=position)
+        try:
+            await input_dispatch.click_handle(page, handle, timeout=timeout, position=position)
+        except Exception as exc:
+            sent = _click_sent_before_timeout(exc)
+            if not sent and not _timed_out_while_pressing(exc):
+                raise
+            # The page the click opens is still loading, and what the caller reads next must not be the page being left.
+            replaced = await _document_gone(handle, time.monotonic() + (_ACTION_TIMEOUT_MS - timeout) / 1000)
+            if not sent and not replaced:
+                raise
     finally:
         try:
             await handle.dispose()
@@ -18380,6 +18474,9 @@ def build_browser_tools(
     _call_page: list[Any] = []
     _call_tabs: list[Any] = []
     _told_tabs: list[Any] = []
+    # The tab the current call first resolved and its address then, for comparison only: it can hold a secret. A call
+    # that said nothing of the address, such as one that raised, leaves it to the next call.
+    _call_start: list[tuple[Any, str]] = []
     # The refused certificates and addresses a result has named to the model.
     _told_refusals: list[certificate_retry.Refusal | RefusedNavigation] = []
     # Original selector -> the one a handler actually acts on, recorded only where a handler rewrites
@@ -18416,6 +18513,8 @@ def build_browser_tools(
         _acted_page[:] = [page]
         if not _PASSIVE_READ.get():
             pickers.listen(page)
+        if not _call_start and not _PASSIVE_READ.get():
+            _call_start[:] = [(page, await _url(page))]
         if not _call_tabs:
             _call_page[:] = [page]
             _call_tabs[:] = await _open_tabs(page)
@@ -20193,13 +20292,44 @@ def build_browser_tools(
 
             spec.handler = wrapped
 
+    async def _new_address() -> str | None:
+        """The address of the tab this call started on, if it is not the one from the start."""
+        if not _call_start:
+            return None
+        tab, before = _call_start[0]
+        after = await _url(tab)
+        return after if before and after != before and not _page_is_closed(tab) else None
+
+    async def _with_changed_address(result: ToolResult, when: str) -> ToolResult:
+        after = await _new_address()
+        if not after:
+            return result
+        data = {**(result.data or {}), "address_changed": True}
+        if data.get(REPORTED_URL_KEY_DATA_KEY) == _url_key(after):
+            return dataclasses.replace(result, data=data)
+        return dataclasses.replace(
+            result,
+            content=f"{result.content}\nDuring {when} call the tab's address became {await _tab_url(_call_start[0][0])}.",
+            data={"screenshot_at": len(result.content), **data},
+        )
+
     def _apply_opened_tab(specs: list[ToolSpec]) -> None:
-        """Wrap every tool so its result says when calls now run on a tab no result has named."""
+        """Wrap every tool so its result says when its tab's address changed, and when calls now run on a tab no result
+        has named."""
         for spec in specs:
 
             async def wrapped(args: dict[str, Any], _handler: ToolHandler = spec.handler) -> ToolResult:
                 _call_tabs.clear()
+                passive = _PASSIVE_READ.get()
+                waiting = unseen_text is not None and unseen_text.during_wait is not None
+                if not passive and not await _new_address():
+                    _call_start.clear()
+                when = "an earlier" if _call_start and not waiting else "this"
                 result = await _handler(args)
+                # A long wait compares its results whole, and goes on when only the address changes.
+                if not passive and not (waiting and result == ToolResult.ok(WAITED)):
+                    result = await _with_changed_address(result, when)
+                    _call_start.clear()
                 # A call that resolved no page has no list of the tabs from before it.
                 if not _call_tabs:
                     return result
@@ -20229,7 +20359,7 @@ def build_browser_tools(
                 return dataclasses.replace(
                     result,
                     content=f"{result.content}\n{line}",
-                    data={"screenshot_at": len(result.content), **(result.data or {})},
+                    data={"screenshot_at": len(result.content), **(result.data or {}), "address_changed": True},
                 )
 
             spec.handler = wrapped
@@ -22313,15 +22443,8 @@ def build_browser_tools(
                             active_capture.seal_navigation_target()
                 except Exception as wait_exc:
                     # A press whose navigation (a slow form POST) outlasts the driver's wait landed if the document
-                    # was replaced, as v1's click chain reports it. The call log quotes page text, so only the
-                    # driver's own line counts, split on "\n" alone: page text can carry other line breaks.
-                    waited = _NAVIGATION_WAIT_LOG_LINE in (line.strip() for line in str(wait_exc).split("\n"))
-                    if not (
-                        marker_armed
-                        and waited
-                        and is_post_dispatch_click_timeout(wait_exc)
-                        and await _document_replaced(page)
-                    ):
+                    # was replaced, as v1's click chain reports it.
+                    if not (marker_armed and _click_sent_before_timeout(wait_exc) and await _document_replaced(page)):
                         raise
                     click_path = "navigated"
                     document_replaced = True
@@ -23798,6 +23921,9 @@ def build_browser_tools(
             best_txt,
             pre_surface_hit,
         )
+        tier = choice.tier if isinstance(choice, Pick) else None
+        if await _another_page_opened(page):
+            return _TypeaheadPick(None, best_txt, False, None, clicked=True, declared=declared_rows, tier=tier)
         shared_surface: str | None = None
         if not committed:
             # The exact-match verifier found nothing, but a widget that renders only a short form of
@@ -23821,7 +23947,7 @@ def build_browser_tools(
             pre_surface_hit=pre_surface_hit,
             shared_surface=shared_surface,
             observed_row=observed_row,
-            tier=choice.tier if isinstance(choice, Pick) else None,
+            tier=tier,
         )
 
     async def _is_native_date_input(page: Any, selector: str) -> bool:
@@ -23940,13 +24066,20 @@ def build_browser_tools(
         restored = sum(1 for (_, was), now in zip(moved, after, strict=False) if isinstance(now, str) and now == was)
         LOG.info("taskv3 type collateral restored", fields=restored, attempted=len(moved))
 
+    async def _another_page_opened(page: Any) -> bool:
+        # A form that reloads at its own address still shows whether a pick was kept; a page at another says nothing.
+        search = _row_search[0]
+        if search.document is None or await _url(_current_page()) == search.address:
+            return False
+        return await _document_id(page) != search.document
+
     async def _restore_pre_type_value(page: Any, selector: str, pre_value: str | None, typed: list[str]) -> None:
         # A refusal must hand the field back the way it found it. Leaving our query behind overwrites
         # whatever the page had already put there -- a cascade-filled code, a prefilled dial code -- with
         # text the widget never accepted, and a later read of the form cannot tell the two apart. Only
         # OUR text may be taken back: if the field now holds something else, the widget wrote it in
         # reaction and that value is the page's, not ours to discard.
-        if pre_value is None:
+        if pre_value is None or await _another_page_opened(page):
             return
         current = await _read_field_value(page, selector)
         if current is None or current == pre_value:
@@ -23974,7 +24107,7 @@ def build_browser_tools(
             await page.eval_on_selector(selector, _NOTE_LEFT_TEXT_JS, held)
 
     async def _start_row_search(page: Any, selector: str) -> None:
-        search = _row_search[0] = _RowSearch(document=await _document_id(page))
+        search = _row_search[0] = _RowSearch(document=await _document_id(page), address=await _url(_current_page()))
         with contextlib.suppress(Exception):
             left = await page.eval_on_selector(selector, "el => el.__tv3_left")
             search.left_before = isinstance(left, str) and left == await _read_field_value(page, selector)
@@ -24015,6 +24148,8 @@ def build_browser_tools(
         return bool(want) and any(isinstance(t, str) and _exact_tier_key(t) == want for t in labels)
 
     async def _note_unconfirmed_click(page: Any, selector: str, asked: str, row: str) -> None:
+        if await _another_page_opened(page):
+            return
         # Kept on the field itself, so it goes when the page or the field does. A saved secret never enters the page.
         note = [row if asked in _typed_saved_secrets else asked, row]
         with contextlib.suppress(Exception):
@@ -24539,7 +24674,11 @@ def build_browser_tools(
                     ToolResult.error(
                         f"pressing Enter in {selector} navigated the page to {shown}{_withheld_note(landed, shown)} — "
                         "the field is NOT filled; re-observe before continuing",
-                        data={"navigated": True, "page_state_changed": True},
+                        data={
+                            "navigated": True,
+                            "page_state_changed": True,
+                            REPORTED_URL_KEY_DATA_KEY: _url_key(landed),
+                        },
                         error_class="enter_navigated",
                     )
                 )
@@ -24700,7 +24839,8 @@ def build_browser_tools(
 
     async def _typeahead_commit_verdict(
         page: Any, selector: str, committed: str | None, readable: bool
-    ) -> tuple[CommitStatus, int]:
+    ) -> tuple[CommitStatus, str | None]:
+        """The verdict, and a clause saying why the field that was acted on can no longer be read, if so."""
         # Route the typeahead's own commit truth through the unified classifier so the site gains INV-1
         # (a commit read off n≠1 → unverified) and INV-2 (unreadable → unverified) for free. `committed` (the
         # token-overlap result of _VERIFY_COMMIT_JS) is the value dimension the classifier cannot compute
@@ -24710,7 +24850,10 @@ def build_browser_tools(
         # read back empty is readable ("" has state) and did-not-commit; only an unreadable field (read
         # returned null → readable False) is INV-2 unverified. `committed or ""` keeps that split clean.
         post = {"value": committed or ""} if readable else None
-        return _classify_commit(None, matches, post, committed_value=bool(committed)), matches
+        gone = None if matches == 1 else f"it re-resolved to {matches} elements"
+        if await _another_page_opened(page):
+            return CommitStatus.UNVERIFIED, gone or "the page it was on was replaced"
+        return _classify_commit(None, matches, post, committed_value=bool(committed)), gone
 
     # Input kinds that are never typeaheads — skip the suggestion probe (and its latency) for these.
     # `textarea` is included: free-text boxes never render a typeahead and would just pay the probe tax.
@@ -25980,10 +26123,10 @@ def build_browser_tools(
             # single-select in disguise, so route it to the same open→enumerate→pick path select_combobox
             # uses instead of letting fill() throw on it. A non-typeable anchor with no list semantics is
             # some other unhandled widget; leave it on today's path rather than guess.
+            await _start_row_search(page, selector)
             if not await _anchor_typeable(page, selector) and await _anchor_has_list_semantics(page, selector):
                 return await _open_observe_pick(page, selector, text)
             opened_by_typing = await _list_opened_on_an_empty_field(page, selector)
-            await _start_row_search(page, selector)
             result = await _type_typeahead_commit(
                 page,
                 selector,
@@ -26912,7 +27055,7 @@ def build_browser_tools(
                     "— nothing was selected",
                     error_class="click_failed",
                 )
-            verdict, matches = await _typeahead_commit_verdict(page, selector, pick.committed, pick.readable)
+            verdict, gone = await _typeahead_commit_verdict(page, selector, pick.committed, pick.readable)
             _log_committed_pick(
                 pick.suggestion, text, verdict, "type", pick.tier, bool(pick.observed_row and not pick.committed)
             )
@@ -26945,13 +27088,12 @@ def build_browser_tools(
                     "so the commit could not be verified — re-observe to confirm the value before "
                     "relying on it"
                 )
-            if verdict is CommitStatus.UNVERIFIED and matches != 1:
+            if verdict is CommitStatus.UNVERIFIED and gone:
                 # INV-1: the field re-resolved to n≠1 after the click (remounted or now ambiguous), so
                 # there is no stable element to read the commit off — soft, not a false did-not-commit.
                 return unconfirmed_ok(
-                    f"clicked suggestion {suggestion!r} for {selector}, but it re-resolved to {matches} "
-                    "elements so the commit could not be verified — re-observe to confirm the value "
-                    "before relying on it"
+                    f"clicked suggestion {suggestion!r} for {selector}, but {gone} so the commit could not be "
+                    "verified — re-observe to confirm the value before relying on it"
                 )
             if verdict is CommitStatus.UNVERIFIED:
                 # INV-2 (unreadable). The verifier pierces open roots and also reads the element the
@@ -28038,7 +28180,7 @@ def build_browser_tools(
             matched,
             pre_surface_hit,
         )
-        verdict, matches = await _typeahead_commit_verdict(page, selector, committed or None, readable)
+        verdict, gone = await _typeahead_commit_verdict(page, selector, committed or None, readable)
         # The matcher's own decision where it made one; a walk or filter pick is graded under the same switch.
         tier = (
             first.tier
@@ -28049,7 +28191,8 @@ def build_browser_tools(
                 _choice_tiers(typeahead=False),
             )
         )
-        row = None if committed else await _observed_row(page, selector, matched, pre_held)
+        elsewhere = await _another_page_opened(page)
+        row = None if committed or elsewhere else await _observed_row(page, selector, matched, pre_held)
         _log_committed_pick(matched, value, verdict, "open_pick", tier, row is not None)
         if verdict is CommitStatus.OK:
             return with_tier_note(
@@ -28060,10 +28203,10 @@ def build_browser_tools(
         await _note_unconfirmed_click(page, selector, value, matched)
         if row:
             return _observed_row_result(f"selected {_model_text(matched, 60)!r} for {selector}", row, matched)
-        if verdict is CommitStatus.UNVERIFIED and matches != 1:
+        if verdict is CommitStatus.UNVERIFIED and gone:
             return unconfirmed_ok(
-                f"selected {matched!r} for {selector}, but it re-resolved to {matches} elements so the "
-                "commit could not be verified — re-observe to confirm the value before relying on it"
+                f"selected {matched!r} for {selector}, but {gone} so the commit could not be verified — "
+                "re-observe to confirm the value before relying on it"
             )
         if verdict is CommitStatus.UNVERIFIED:
             why = await _unverifiable_because(page, selector)
@@ -28205,7 +28348,7 @@ def build_browser_tools(
                     "land — nothing was selected",
                     error_class="click_failed",
                 )
-            verdict, matches = await _typeahead_commit_verdict(page, selector, committed, readable)
+            verdict, gone = await _typeahead_commit_verdict(page, selector, committed, readable)
             _log_committed_pick(opt_txt, value, verdict, "typeahead", tier, bool(observed_row and not committed))
             clicked_row, opt_txt = opt_txt, _model_text(opt_txt, 60)
             if verdict is CommitStatus.OK:
@@ -28229,11 +28372,11 @@ def build_browser_tools(
                     "cannot be tied to this pick alone, so the commit could not be verified — re-observe "
                     "to confirm the value before relying on it"
                 )
-            if verdict is CommitStatus.UNVERIFIED and matches != 1:
+            if verdict is CommitStatus.UNVERIFIED and gone:
                 # INV-1: re-resolved to n≠1 after the click — no stable element to read the commit off.
                 return unconfirmed_ok(
-                    f"selected {opt_txt!r} for {selector}, but it re-resolved to {matches} elements so the "
-                    "commit could not be verified — re-observe to confirm the value before relying on it"
+                    f"selected {opt_txt!r} for {selector}, but {gone} so the commit could not be verified — "
+                    "re-observe to confirm the value before relying on it"
                 )
             if verdict is CommitStatus.UNVERIFIED:
                 # INV-2 (unreadable): keep the reach-based softening — a portalled/closed-root field is
@@ -28299,6 +28442,16 @@ def build_browser_tools(
         # other than the text it renders.
         ladder_rung: str | None = None
         ladder_click_landed = False
+
+        async def _typing_opened_a_page() -> ToolResult | None:
+            if not await _another_page_opened(page):
+                return None
+            return ToolResult.error(
+                f"typing into {selector} opened another page before an option was picked — nothing was selected; "
+                "re-observe before continuing",
+                error_class="typing_navigated",
+            )
+
         # What the field's list offered when it opened, and the rows typed text (`ladder_rung`) then brought up that the
         # finder does not count: it never enters the shadow root an option component draws its own row in.
         on_open: tuple[list[str], int] | None = None
@@ -28310,6 +28463,8 @@ def build_browser_tools(
             # the field's own vocabulary, which is what a caller needs to name the right label.
             nonlocal ladder_rung, ladder_click_landed, brought_up
             for rung in _reduced_queries():
+                if (opened_page := await _typing_opened_a_page()) is not None:
+                    return opened_page
                 typed_queries.append(rung)
                 if selector in _live_row_offers:
                     _live_row_offers[selector].typed.extend(["", rung])
@@ -28399,6 +28554,8 @@ def build_browser_tools(
             # question there is, and a closed-vocabulary widget answers it with its whole list. Re-run
             # the focus pass so those rows are recorded as offered, exactly as if the field had opened
             # showing them — _FOCUS_OFFERED_LABELS_JS then reads them under the same own-list attribution.
+            if await _another_page_opened(page):
+                return [], 0
             try:
                 await input_dispatch.clear(page, selector, timeout=_ACTION_TIMEOUT_MS)
             except Exception:
@@ -28449,6 +28606,8 @@ def build_browser_tools(
                     await _restore_pre_type_value(page, selector, pre_value, typed_queries)
                 return pick.verdict
             if pick.suggestion is None:
+                if (opened_page := await _typing_opened_a_page()) is not None:
+                    return opened_page
                 pick = pick._replace(candidates=await _without_disabled(page, selector, pick.candidates or []))
                 # More than one row reacted and none was a unique precision match -- refuse and
                 # report what actually reacted (list order, ≤15) instead of guessing which one was meant.
@@ -28739,6 +28898,34 @@ def build_browser_tools(
             page, selector, value, search=search, pre_checked=True, earlier_note=earlier_note
         )
 
+    def _select_miss(
+        selector: str, options: list[_SelectOption], ask_text: list[str], found: list[_SelectMatch], *, steady: bool
+    ) -> ToolResult:
+        missing = [words for words, match in zip(ask_text, found) if not match.fits]
+        if missing:
+            listed = _selection_report([_mask_refs(f"{option.value}|{option.text}") for option in options], limit=60)
+            age = f"unchanged for {_SELECT_SETTLED_SECONDS:.0f} seconds" if steady else "still changing"
+            return ToolResult.error(
+                f"select on {selector} did NOT happen: it has no option {_selection_report(missing)}. "
+                f"Its options, {age}, are {listed}",
+                error_class="no_matching_row",
+            )
+        shared = [(words, match.fits) for words, match in zip(ask_text, found) if len(match.fits) > 1]
+        fits = sorted({i for _, positions in shared for i in positions})
+        # Wider than _selection_report: options that share a cut form can share its shorter cut as well.
+        texts = [
+            _observe_render_clips(
+                _observe_quoted_field(_mask_refs(options[i].text), OBSERVE_DISPLAY_WIDTHS["text"], cut_before=False)
+            )
+            for i in fits[:SELECTION_REPORT_MAX_OPTIONS]
+        ]
+        part = f" (showing {len(texts)} of {len(fits)})" if len(texts) < len(fits) else ""
+        return ToolResult.error(
+            f"select on {selector} did NOT happen: {_selection_report([words for words, _ in shared])} fits more than "
+            f"one of its options. The texts of those that fit are [{', '.join(texts)}]{part}",
+            error_class="ambiguous_rows",
+        )
+
     async def select_option(args: dict[str, Any]) -> ToolResult:
         page, error = await _resolve_page()
         if error is not None:
@@ -28809,21 +28996,64 @@ def build_browser_tools(
 
         if label_list is not None:
             by_label, ask_text = True, label_list
-            asked = await _resolved(label_list)
-            await input_dispatch.select_option(page, selector, label=asked, timeout=_ACTION_TIMEOUT_MS, force=force)
         elif value_list is not None:
             by_label, ask_text = False, value_list
-            asked = await _resolved(value_list)
-            await input_dispatch.select_option(page, selector, value=asked, timeout=_ACTION_TIMEOUT_MS, force=force)
         elif label is not None:
             by_label, ask_text = True, [label]
-            asked = await _resolved(ask_text)
-            await input_dispatch.select_option(page, selector, label=asked[0], timeout=_ACTION_TIMEOUT_MS, force=force)
         else:
             by_label, ask_text = False, ([str(value)] if value is not None else [])
-            asked = await _resolved(ask_text)
+        asked = await _resolved(ask_text)
+        picked: dict[int, tuple[str, str]] = {}
+        started = steady_since = time.monotonic()
+        seen: list[_SelectOption] | None = None
+        while asked and all(isinstance(option, str) for option in asked):
+            try:
+                options = _select_options_read(await page.eval_on_selector(selector, _SELECT_OPTIONS_JS))
+            except Exception:
+                if seen is not None and time.monotonic() - started >= _ACTION_TIMEOUT_MS / 1000:
+                    raise
+                # A page can take the select away while it loads the list, and then put it back.
+                options = None if seen is None else []
+            if options is None:
+                break
+            now = time.monotonic()
+            if options != seen:
+                seen, steady_since = options, now
+                found = [
+                    _match_select_option(options, text, words, by_label=by_label, mask=_mask_refs)
+                    for text, words in zip(asked, ask_text)
+                ]
+                # A single select takes the first option any of the requests names, as the driver does.
+                by_driver = [match.by_driver for match in found]
+                if all(by_driver) or (any(by_driver) and not is_multi and not all(match.fits for match in found)):
+                    break
+            # One option is a list still loading, so only a longer one that stopped changing is taken as complete.
+            steady = now - steady_since >= _SELECT_SETTLED_SECONDS
+            settled = now - started >= _ACTION_TIMEOUT_MS / 1000 or (len(options) > 1 and steady)
+            # A cut or masked form can fit the wrong option until the right one has loaded.
+            if all(len(match.fits) == 1 for match in found) and (settled or all(match.exact for match in found)):
+                positions = sorted({match.fits[0] for match in found})
+                if drawn_before.get("multiple") is False:
+                    positions = positions[:1]
+                picked = {i: (options[i].value, options[i].label) for i in positions}
+                break
+            if settled:
+                return _select_miss(selector, options, ask_text, found, steady=steady)
+            await asyncio.sleep(0.25)
+        if picked:
             await input_dispatch.select_option(
-                page, selector, value=asked[0] if asked else value, timeout=_ACTION_TIMEOUT_MS, force=force
+                page, selector, index=list(picked), timeout=_ACTION_TIMEOUT_MS, force=force
+            )
+        else:
+            one = label_list is None and value_list is None
+            wanted = (asked[0] if asked else value) if one else asked
+            await input_dispatch.select_option(
+                page,
+                selector,
+                label=wanted if by_label else None,
+                value=None if by_label else wanted,
+                timeout=_ACTION_TIMEOUT_MS,
+                force=force,
             )
         # Every select is read back: a page handler can refuse or reset a choice, and a set-valued control's call
         # that discarded every prior selection otherwise reports the same bare success as one that added to them.
@@ -28843,7 +29073,7 @@ def build_browser_tools(
                 # Compare the SET, never `selectedLabel`/`el.value`: both name only the first selected
                 # option, so they read a nine-option selection and a one-option one identically.
                 expected = asked
-                key = "selectedLabels" if by_label else "selectedValues"
+                key = "selectedLabels" if by_label or picked else "selectedValues"
                 held = [x for x in (readback.get(key) or []) if isinstance(x, str)]
                 post = {"value": value_read, "selected": held}
                 # Multiplicity on the HELD side, deduped on the asked side: a page handler that also
@@ -28856,6 +29086,11 @@ def build_browser_tools(
             else:
                 post = {"value": value_read}
                 committed_value = bool(asked) and _selected_answers(readback, asked[0], by_label)
+            if picked:
+                pairs = zip(readback.get("selectedValues") or [], readback.get("selectedLabels") or [])
+                # Two requests can name one option, which leaves the set shorter than the one asked for.
+                one_each = not is_multi or len(picked) == len(set(asked))
+                committed_value = one_each and sorted(pairs) == sorted(picked.values())
         matches = await _post_match_count(page, selector)
         verdict = _classify_commit(None, matches, post, committed_value=committed_value)
         if verdict is CommitStatus.DID_NOT_COMMIT:

@@ -9351,19 +9351,112 @@ async def test_select_option_reports_a_page_added_duplicate_as_uncommitted() -> 
 
 @_skip_no_browser
 @pytest.mark.asyncio
-async def test_select_option_verifies_against_the_key_it_selected_by() -> None:
-    # The action chain is labels -> values -> label -> value. Deriving the verification separately let
-    # `values` plus a stray scalar `label` select by value and check by label, so a call that did
-    # exactly what was asked reported `asked for ['Gamma'], it now holds ['Alpha']`.
-    markup = (
-        '<select multiple id="s" size="4"><option value="x">Alpha</option><option value="y">Gamma</option></select>'
-    )
+@pytest.mark.parametrize(
+    ("markup", "args", "outcome", "held", "reply"),
+    [
+        pytest.param(
+            '<select multiple id="s"><option value="x">Alpha</option><option value="y">Gamma</option></select>',
+            {"values": ["x"], "label": "Gamma"},
+            "ok",
+            ["x"],
+            "holds 1 option(s): ['x']",
+            id="values_beat_a_stray_label",
+        ),
+        pytest.param(
+            '<select multiple id="s"><option value="x">Alpha</option><option value="x">Beta</option></select>',
+            {"labels": ["x|Alpha", "x|Beta"]},
+            "ok",
+            ["x", "x"],
+            "holds 2 option(s): ['Alpha', 'Beta']",
+            id="as_observe_lists_them",
+        ),
+        pytest.param(
+            '<select id="s"><option value="A">B</option><option value="x">A|B</option></select>',
+            {"label": "A|B"},
+            "ok",
+            ["x"],
+            "read back selected option: ['A|B']",
+            id="own_text_beats_a_listed_pair",
+        ),
+        pytest.param(
+            '<select multiple id="s"><option value="x">Alpha</option><option value="y">Gamma</option></select>',
+            {"label": "Ohio"},
+            "no_matching_row",
+            [],
+            "['x|Alpha', 'y|Gamma']",
+            id="option_the_list_lacks",
+        ),
+        pytest.param(
+            '<select id="s"><option value="5">Nevada</option><option value="6">New York</option></select>',
+            {"labels": ["6|New York", "5|Nevada"]},
+            "ok",
+            ["5"],
+            "read back selected option: ['Nevada']",
+            id="several_listed_pairs_on_a_single_select",
+        ),
+        pytest.param(
+            '<select multiple id="s"><option value="x">Alpha</option><option value="Alpha">Beta</option>'
+            '<option value="z">Gamma</option></select>',
+            {"values": ["Alpha", "z|Gamma"]},
+            "ok",
+            ["Alpha", "z"],
+            "['Beta', 'Gamma']",
+            id="a_value_that_is_also_another_options_text",
+        ),
+        pytest.param(
+            '<select multiple id="s"><option value="2">3</option><option value="3">4+</option></select>',
+            {"values": ["3", "4+"]},
+            "did_not_commit",
+            ["3"],
+            "asked for ['3', '4+'], it now holds ['4+']",
+            id="two_requests_that_name_one_option",
+        ),
+        pytest.param(
+            '<select id="s"><option value="4">5</option><option value="5">6</option></select>',
+            {"value": "5"},
+            "ok",
+            ["5"],
+            "read back selected option: ['6']",
+            id="a_value_after_an_option_with_that_text",
+        ),
+        pytest.param(
+            '<select id="s"><option value="5">Nevada</option><option value="6">New York</option></select>',
+            {"label": "6"},
+            "no_matching_row",
+            ["5"],
+            "['5|Nevada', '6|New York']",
+            id="another_options_value_passed_as_a_label",
+        ),
+        pytest.param(
+            '<select id="s" onchange="s.selectedIndex = 0"><option value="x">Alpha</option>'
+            '<option value="x">Beta</option></select>',
+            {"label": "x|Beta"},
+            "did_not_commit",
+            ["x"],
+            "not the option asked for",
+            id="a_page_that_resets_to_an_option_with_the_same_value",
+        ),
+        pytest.param(
+            f'<select id="s"><option value="1">{"L" * 110} one</option><option value="2">Other</option></select>'
+            "<script>setTimeout(() => s.add(new Option('L'.repeat(110) + ' two', '1')), 1500)</script>",
+            {"label": "1|" + "L" * 98},
+            "ambiguous_rows",
+            ["1"],
+            " two",
+            id="a_cut_form_while_the_list_loads",
+        ),
+    ],
+)
+async def test_select_option_verifies_against_the_key_it_selected_by(
+    markup: str, args: dict[str, Any], outcome: str, held: list[str], reply: str
+) -> None:
+    """A pick that lands on another option, or whose reply does not match the page, sends a wrong answer on the form."""
     async with _content_page(f"<!doctype html><html><body>{markup}</body></html>") as page:
         handler = _tool(build_browser_tools(_fixed_page_provider(page)), "select_option").handler
-        r = await handler({"selector": "#s", "values": ["x"], "label": "Gamma"})
-        held = await page.evaluate("() => Array.from(document.getElementById('s').selectedOptions).map((o) => o.value)")
-        assert (r.status, held) == ("ok", ["x"]), r.content
-        assert "holds 1 option(s): ['x']" in r.content, r.content
+        r = await handler({"selector": "#s", **args})
+        now = await page.evaluate("() => Array.from(document.getElementById('s').selectedOptions).map((o) => o.value)")
+        assert (r.error_class or r.status, now) == (outcome, held), r.content
+        assert reply in r.content, r.content
 
 
 @_skip_no_browser
@@ -12744,6 +12837,7 @@ class _ClickFakePage:
         same_doc_reads: list[bool | Exception] | None = None,
     ) -> None:
         self.url = "https://example.test/results"
+        self.context = None
         # consumed in order by the click's same-document token reads; an Exception entry is raised
         self._same_doc_reads = list(same_doc_reads or [])
         # whether the document received the press; None => the page cannot be asked
@@ -43965,17 +44059,39 @@ _UNLANDED_TOOL_ARGS = {
 @pytest.mark.usefixtures("short_suggestion_row_click")
 @_skip_no_browser
 @pytest.mark.asyncio
-@pytest.mark.parametrize("shield", ["on", "off"])
-@pytest.mark.parametrize("rows", list(_UNLANDED_ROWS))
+@pytest.mark.parametrize(
+    ("rows", "shield"),
+    [*itertools.product(_UNLANDED_ROWS, ["on", "off"]), ("role-option", "opens_page")],
+)
 @pytest.mark.parametrize("tool", list(_UNLANDED_TOOL_ARGS))
 async def test_a_suggestion_click_that_never_lands_is_not_reported_as_selected(
     tool: str, rows: str, shield: str
 ) -> None:
-    async with _live_page(_unlanded_click_html(rows, shield=shield)) as page:
+    opens_page = shield == "opens_page"
+    args = _UNLANDED_TOOL_ARGS[tool]
+    html = _unlanded_click_html(rows, shield="off" if opens_page else shield)
+    if opens_page:
+        html = html.replace("commit(d); });", "location.href = 'https://forms.test/results'; });")
+        if tool == "select_combobox":
+            args = {**args, "search": "Alpha Ridge"}
+
+    async def slow_results(route: Any) -> None:
+        # Longer than the row click's own limit, so the driver gives up while the page is still loading.
+        await asyncio.sleep(3)
+        await route.fulfill(content_type="text/html", body='<h1>Results</h1><input id="q" value="Alpha Ridge">')
+
+    async with _live_page(html) as page:
+        await page.route("https://forms.test/results", slow_results)
         tools = build_browser_tools(_fixed_page_provider(page))
-        r = await _tool(tools, tool).handler(_UNLANDED_TOOL_ARGS[tool])
+        r = await _tool(tools, tool).handler(args)
         committed = await page.eval_on_selector("#q", "el => el.getAttribute('data-committed')")
+        value = await page.input_value("#q")
     content = _without_delta(r)
+    if opens_page:
+        assert r.status == "ok" and re.search(r"https://forms\.test/results\b", content), content
+        assert "nothing was selected" not in content, content
+        assert value == "Alpha Ridge", content
+        return
     if shield == "off":
         assert (r.status, committed) == ("ok", _UNLANDED_TARGET), content
         return
