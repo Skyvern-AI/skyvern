@@ -8,7 +8,7 @@ import time
 from collections import deque
 from collections.abc import Awaitable, Callable, Coroutine, Sequence
 from contextlib import AbstractAsyncContextManager, suppress
-from dataclasses import dataclass, replace
+from dataclasses import dataclass, field, replace
 from functools import partial
 from os import PathLike, fspath
 from types import FrameType
@@ -717,6 +717,32 @@ def _factory_selector(name: str, args: tuple[Any, ...]) -> str:
     return f"{name}({arg})" if arg is not None else name
 
 
+_SENDING_METHODS = frozenset({"POST", "PUT", "PATCH", "DELETE"})
+
+
+@dataclass(frozen=True)
+class CallEffect:
+    """What a call's page did before its next call, or until now: the requests it sent that can change something on a
+    site, and the address it went to."""
+
+    sent: tuple[Request, ...] = ()
+    moved_to: str | None = None
+
+
+@dataclass
+class _CallStart:
+    action_id: str
+    page: Page
+    address: str
+    sent: list[Request] = field(default_factory=list)
+
+
+def _page_address(page: Page) -> str:
+    with suppress(Exception):
+        return page.url
+    return ""
+
+
 def is_element_handle(value: Any) -> bool:
     return type(value).__name__ == "ElementHandle"
 
@@ -944,6 +970,8 @@ class _Recorder:
         self.last_call_returned_at = 0.0
         self.page_still_loading: PageStillLoading | None = None
         self._next_action_order = 0
+        self._call_starts: list[_CallStart] = []
+        self._newest_calls: dict[int, _CallStart] = {}
         self._on_action = on_action
         self._on_pending_action = on_pending_action
         self.credential_release_guard = credential_release_guard
@@ -1023,8 +1051,10 @@ class _Recorder:
         return value
 
     def observe_documents(self, page: Page) -> None:
-        """Watch ``page``'s main-frame document requests; read-only, removed by detach_document_observers."""
+        """Watch ``page``'s main-frame document requests and what it sends; read-only, removed by
+        detach_document_observers."""
         handlers: list[tuple[str, Callable[..., None]]] = [
+            ("request", lambda request: self._on_sending_request(page, request)),
             ("request", lambda request: self._on_document_request(page, request)),
             ("response", lambda response: self._on_document_response(page, response)),
             ("requestfailed", lambda request: self._on_document_request_failed(page, request)),
@@ -1051,6 +1081,14 @@ class _Recorder:
         for page, event, handler in listeners:
             with suppress(Exception):
                 page.remove_listener(event, handler)
+
+    def _on_sending_request(self, page: Page, request: Request) -> None:
+        with suppress(Exception):
+            if request.method not in _SENDING_METHODS:
+                return
+            call = self._newest_calls.get(id(page))
+            if call is not None:
+                call.sent.append(request)
 
     def _on_document_request(self, page: Page, request: Request) -> None:
         with suppress(Exception):
@@ -1229,6 +1267,18 @@ class _Recorder:
         self.document_failure_generation = generation
         _stamp_document_failure(exc, receipt)
 
+    def call_effects(self) -> dict[str, CallEffect]:
+        """By action id, for every recorded call that ran on a page."""
+        effects: dict[str, CallEffect] = {}
+        next_address: dict[int, str] = {}
+        for call in reversed(self._call_starts):
+            page_id = id(call.page)
+            after = next_address[page_id] if page_id in next_address else _page_address(call.page)
+            moved = after.partition("#")[0] != call.address.partition("#")[0]
+            effects[call.action_id] = CallEffect(tuple(call.sent), after if moved else None)
+            next_address[page_id] = call.address
+        return effects
+
     def _reserve_action_order(self) -> int:
         action_order = self._next_action_order
         self._next_action_order += 1
@@ -1259,11 +1309,17 @@ class _Recorder:
         started_wall = naive_utc_now()
         code_line = _frame_user_line()
         action_order = self._reserve_action_order()
+        action_id = generate_action_id()
+        call_page = failure_page if failure_page is not None else document_page
+        if call_page is not None:
+            call_start = _CallStart(action_id, call_page, _page_address(call_page))
+            self._call_starts.append(call_start)
+            self._newest_calls[id(call_page)] = call_start
         # Input values may be credentials (incl. derived TOTP codes); never describe them.
         describe_args = () if action_type == ActionType.INPUT_TEXT else args
         common_fields = dict(
             # Stable id assigned once so the streamed write and the end-of-block batch upsert the same row.
-            action_id=generate_action_id(),
+            action_id=action_id,
             action_type=action_type,
             status=ActionStatus.completed,
             action_order=action_order,
@@ -1316,15 +1372,14 @@ class _Recorder:
                     captured = ""
                 action.response = captured or type(exc).__name__
             self.last_exception = exc
-            failing_page = failure_page if failure_page is not None else document_page
-            _stamp_failure_page(exc, failure_locator, failing_page)
+            _stamp_failure_page(exc, failure_locator, call_page)
             if name == "locator.fill" and failure_locator is not None:
                 # The activity already includes this call's own end, which is counted below.
                 _stamp_timed_out_call(
                     exc,
                     _FillTimeout,
                     self,
-                    failing_page,
+                    call_page,
                     partial(_locator_match_set, failure_locator),
                     self.activity + 1,
                 )
@@ -2052,6 +2107,9 @@ class RecordingPage:
         if recorder.document_failure_generation == recorder.failure_operation_generation:
             return replace(receipt, relation="context")
         return None
+
+    def _call_effects(self) -> dict[str, CallEffect]:
+        return self.__recorder.call_effects()
 
     def _main_frame_commits(self) -> int | None:
         return self.__recorder.main_frame_commits.get(id(self.__page))

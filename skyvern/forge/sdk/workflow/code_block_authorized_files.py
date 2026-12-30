@@ -32,6 +32,8 @@ from skyvern.webeye.browser_factory import resolve_artifact_path
 from skyvern.webeye.browser_object_predicates import DownloadLike, is_download_like
 from skyvern.webeye.cdp_download_interceptor import (
     DownloadTally,
+    _interceptor_for_context,
+    browser_download_monitor_for_context,
     browser_saved_download_name,
     download_tally_for_context,
     is_monitoring_browser_downloads_for_context,
@@ -367,6 +369,15 @@ def _download_name_spellings(download: DownloadLike) -> tuple[str, ...]:
     return (literal,) if decoded in {"", literal} else (literal, decoded)
 
 
+def _browser_download_id(download: DownloadLike) -> str | None:
+    # Raw CDP exposes the GUID directly. Playwright uses it as the artifact's filename.
+    guid = getattr(download, "_guid", None)
+    if isinstance(guid, str):
+        return guid
+    path = getattr(getattr(getattr(download, "_impl_obj", None), "_artifact", None), "absolute_path", None)
+    return PurePath(path).name if isinstance(path, str) and path else None
+
+
 class BlockDownloadLog:
     """Every download a block's pages start, in start order, and which of them have finished.
 
@@ -385,6 +396,7 @@ class BlockDownloadLog:
         self._completions: list[asyncio.Future[Any]] = []
         self._closed = False
         self._original_paths: dict[int, Callable[[], Awaitable[Any]]] = {}
+        self._browser_ids: dict[int, str | None] = {}
 
         # Closures, not bound methods: Playwright tags each handler with an attribute, which a bound
         # method refuses, and removal needs the same object that was registered.
@@ -395,6 +407,8 @@ class BlockDownloadLog:
                     self._overlapped.update((id(earlier), id(download)))
             # Taken as the browser emits the object, before authored code can reach it and rebind path().
             self._original_paths[id(download)] = download.path
+            with suppress(Exception):
+                self._browser_ids[id(download)] = _browser_download_id(download)
             self._downloads.append(download)
             with suppress(Exception):
                 completion = asyncio.get_running_loop().create_task(self._until_finished(download))
@@ -421,6 +435,36 @@ class BlockDownloadLog:
     def path_of(self, download: DownloadLike) -> Callable[[], Awaitable[Any]]:
         """The path() the browser's object had when it was emitted, not whatever it holds now."""
         return self._original_paths.get(id(download), download.path)
+
+    def saved_file(self, download: DownloadLike) -> Path | None:
+        """The file the download monitor saved for this download, while it is still there."""
+        download_id = self._browser_ids.get(id(download))
+        if download_id is None:
+            return None
+        monitor = browser_download_monitor_for_context(self._context)
+        saved = monitor.saved_browser_download(download_id) if monitor is not None else None
+        return saved if saved is not None and saved.is_file() else None
+
+    def names_in_run(self, download: DownloadLike, request_token: int | None) -> frozenset[str]:
+        """What the claim's file can be called in the run. Without a record, each file of its name that the claim
+        brought counts."""
+        saved = self.saved_file(download)
+        if saved is not None:
+            return frozenset({saved.name})
+        interceptor = _interceptor_for_context(self._context)
+        if interceptor is None or request_token is None:
+            return frozenset()
+        patterns = [_registered_row_pattern(name) for name in _download_name_spellings(download)]
+        return frozenset(
+            name
+            for name in interceptor.requested_download_names(request_token)
+            if any(pattern.fullmatch(name) for pattern in patterns)
+        )
+
+    @property
+    def numbered_names(self) -> frozenset[str]:
+        interceptor = _interceptor_for_context(self._context)
+        return interceptor.numbered_download_names if interceptor is not None else frozenset()
 
     async def _until_finished(self, download: DownloadLike) -> None:
         # failure() alone is not proof: the raw-CDP engine's gives up after a fixed wait and reports no
@@ -624,6 +668,7 @@ async def _materialize_registered_download(
     deadline: float,
     decision: dict[str, str | bool | int | None],
     decide: Callable[[str], None],
+    numbered_names: frozenset[str] = frozenset(),
 ) -> Path:
     """Copy the one DOWNLOAD artifact this claim registered into the run directory, verified against its checksum."""
 
@@ -675,6 +720,9 @@ async def _materialize_registered_download(
     if len(matches) != 1:
         raise refuse("refused_no_registered_download" if not matches else "refused_ambiguous_registered_download")
     row = matches[0]
+    # No record ties this claim to a file, so a numbered one can belong to another download.
+    if row.filename in numbered_names:
+        raise refuse("refused_numbered_download")
     if row.artifact_id is None:
         raise refuse("refused_registered_download_without_artifact")
     if not row.checksum:
@@ -737,6 +785,24 @@ async def capture_claimed_download(
         decision["settle_error_type"] = type(error).__name__
         decide("refused_settle_failed")
         raise AuthorizedFileAccessError(AUTHORIZED_FILE_UNAVAILABLE_ERROR) from None
+    saved = download_log.saved_file(download) if download_log is not None else None
+    if saved is not None:
+        decision["located_directory"] = str(saved.parent)
+        try:
+            materialized = await asyncio.to_thread(
+                capture_authorized_file,
+                saved,
+                download_root=download_root,
+                workflow_run_id=download_run_id,
+                organization_id=organization_id,
+                max_bytes=max_bytes,
+                filename=normalize_download_filename(download.suggested_filename or "") or saved.name,
+            )
+        except AuthorizedFileAccessError:
+            decide("refused_capture")
+            raise
+        decide("authorized")
+        return materialized
     # The on-disk name is a GUID, or a collision-suffixed copy of the suggested one.
     filename = normalize_download_filename(download.suggested_filename or "")
     monitoring = is_monitoring_browser_downloads_for_context(context)
@@ -815,6 +881,7 @@ async def capture_claimed_download(
                 deadline=deadline,
                 decision=decision,
                 decide=decide,
+                numbered_names=download_log.numbered_names,
             )
     decision["located_directory"] = str(settled.parent)
     # A refused claim discards the copy this capture wrote: the private directory is unreachable once the

@@ -394,6 +394,7 @@ from skyvern.forge.sdk.workflow.models.code_block_recorder import (
     CODE_BLOCK_FILENAME,
     CODE_LINE_OFFSET,
     RECORDED_FAILURE_RESPONSE_MAX_CHARS,
+    CallEffect,
     DocumentFailureReceipt,
     RecordingPage,
     fill_timeout_superseded,
@@ -463,10 +464,12 @@ from skyvern.forge.sdk.workflow.unsaved_downloads import save_landed_downloads, 
 from skyvern.forge.taskv3.goal_composition import (
     CodeExecutedCall,
     CodeProgressRecord,
+    CodeSentRequest,
     CodeTypedValue,
     StartingPage,
     StartUrlDownload,
 )
+from skyvern.forge.taskv3.handoff_redaction import address_words, same_address
 from skyvern.forge.taskv3.new_account_password import with_password_record
 from skyvern.forge.taskv3.recovery_capture_tools import frame_has_no_content, mask_secret_fields
 from skyvern.schemas.browser_session_close import BrowserSessionCloseReason
@@ -6370,6 +6373,7 @@ class _HealAttemptTrace:
     escalation_task_id: str | None = None
     credential_parameter_key: str | None = None
     recovery_failure_reason: str | None = None
+    code_sent_requests: int | None = None
 
 
 CODE_BLOCK_GENERIC_FAILURE_REASON = "Failed to execute code block."
@@ -6510,6 +6514,7 @@ _AUTHORING_RUN_LINEAGE_MAX_DEPTH = 10
 _EXECUTED_CALL_DESCRIPTION_MAX_CHARS = 160
 _WITHHELD_CALL_DESCRIPTION = "(description withheld)"
 _WITHHELD_KEY = "(key withheld)"
+_WITHHELD_ADDRESS = "(address withheld)"
 _DRIVE_CREDENTIAL_UNAVAILABLE_REASON = "Google Drive credential is not connected or is missing required scopes."
 
 
@@ -6548,6 +6553,13 @@ def call_shape(action: Action) -> str:
     if isinstance(action, WebAction) and action.element_id:
         return f"{method} {action.element_id}"
     return method
+
+
+def _request_failure(failure: str | None) -> str | None:
+    """The browser's error code for a request that got no answer. An aborted one has none: the browser reports it also
+    when the page left first or the answer is a file, so the site may have the request."""
+    code = driver_nav_error_code(failure or "")
+    return None if code == "net::ERR_ABORTED" else code
 
 
 def _base64_alignments(secret: str) -> set[str]:
@@ -7326,6 +7338,8 @@ async def _resolve_code_block_magic_link(
         task_url=task_url,
         totp_verification_url=totp_verification_url,
     )
+    if (context := skyvern_context.current()) is not None:
+        context.holds_sign_in_link = True
     return polled.value
 
 
@@ -9697,23 +9711,22 @@ async def wrapper({default_args}):
         return tuple(typed_values)
 
     @classmethod
-    def recorded_call_secret_check(cls, workflow_run_context: WorkflowRunContext) -> Callable[[Action], bool]:
-        """Whether a recorded call shows a secret of the run in any form, also an encoded one."""
+    def recorded_call_secret_check(cls, workflow_run_context: WorkflowRunContext) -> Callable[[str, str], bool]:
+        """Whether a text about a recorded call, or the whole address that the text was made from, shows a secret of
+        the run in any form, also an encoded one."""
         secrets = cls._secret_screen_forms(workflow_run_context)
         link_secrets = {secret for secret in secrets if len(secret) >= MIN_SECRET_LENGTH}
         for secret in cls._registered_secret_values(workflow_run_context):
             secrets |= _base64_alignments(secret)
 
-        def shows_a_secret(action: Action) -> bool:
-            shape = call_shape(action)
-            # The shape drops a URL's query and fragment, so a registered link whose token sits in the path is whole
+        def shows_a_secret(text: str, address: str) -> bool:
+            # The text drops a URL's query and fragment, so a registered link whose token sits in the path is whole
             # only in the original URL.
-            original = (
-                (action.url, unquote(action.url), unquote_plus(action.url)) if isinstance(action, GotoUrlAction) else ()
-            )
             return any(
-                secret in form for form in (shape, unquote(shape), unquote_plus(shape)) for secret in secrets
-            ) or any(secret in form for form in original for secret in link_secrets)
+                secret in form for form in (text, unquote(text), unquote_plus(text)) for secret in secrets
+            ) or any(
+                secret in form for form in (address, unquote(address), unquote_plus(address)) for secret in link_secrets
+            )
 
         return shows_a_secret
 
@@ -9722,26 +9735,49 @@ async def wrapper({default_args}):
         *,
         workflow_run_context: WorkflowRunContext,
         recorded_actions: Iterable[Action],
+        call_effects: dict[str, CallEffect],
         redaction_parameters: dict[str, Any],
     ) -> tuple[CodeExecutedCall, ...]:
         shows_a_secret = self.recorded_call_secret_check(workflow_run_context)
+
+        def screened(text: str, url: str) -> str | None:
+            if shows_a_secret(text, url):
+                return None
+            redacted = redact_recorded_action_payload(
+                {"description": text}, workflow_run_context, redaction_parameters
+            ).get("description")
+            return redacted[:_EXECUTED_CALL_DESCRIPTION_MAX_CHARS] if isinstance(redacted, str) and redacted else None
+
+        context = skyvern_context.current()
+        # A page can echo any piece of an opened sign-in link in an address, which no screen recognises.
+        holds_sign_in_link = context is not None and context.holds_sign_in_link
+
+        def address(url: str) -> str:
+            words = None if holds_sign_in_link else address_words(url)
+            return (screened(words, url) if words else None) or _WITHHELD_ADDRESS
+
         calls: list[CodeExecutedCall] = []
         for action in recorded_actions:
-            if shows_a_secret(action):
-                description: object = _WITHHELD_CALL_DESCRIPTION
-            else:
-                redacted = redact_recorded_action_payload(
-                    {"description": call_shape(action)}, workflow_run_context, redaction_parameters
+            target = action.url if isinstance(action, GotoUrlAction) else ""
+            effect = call_effects.get(action.action_id or "", CallEffect())
+            moved_to = _http_url_with_host(effect.moved_to)
+            sent = [
+                CodeSentRequest(
+                    method=request.method,
+                    address=address(request.url),
+                    status=response.status if (response := request.existing_response) is not None else None,
+                    failure=_request_failure(request.failure),
                 )
-                description = redacted.get("description")
-            if not isinstance(description, str) or not description:
-                description = _WITHHELD_CALL_DESCRIPTION
+                for request in effect.sent
+            ]
             line = action.output.get("code_line") if isinstance(action.output, dict) else None
             calls.append(
                 CodeExecutedCall(
                     line=line if type(line) is int else None,
-                    description=description[:_EXECUTED_CALL_DESCRIPTION_MAX_CHARS],
+                    description=screened(call_shape(action), target) or _WITHHELD_CALL_DESCRIPTION,
                     failed=action.status != ActionStatus.completed,
+                    sent=tuple(dict.fromkeys(sent)),
+                    moved_to=address(moved_to) if moved_to and not same_address(moved_to, target) else None,
                 )
             )
         return tuple(calls)
@@ -9753,11 +9789,13 @@ async def wrapper({default_args}):
         failing_line: int | None,
         authored_code: str | None,
         recorded_actions: Iterable[Action],
+        call_effects: dict[str, CallEffect],
         redaction_parameters: dict[str, Any],
     ) -> CodeProgressRecord | None:
         executed_calls = self._secret_free_executed_calls(
             workflow_run_context=workflow_run_context,
             recorded_actions=recorded_actions,
+            call_effects=call_effects,
             redaction_parameters=redaction_parameters,
         )
         if failing_line is None:
@@ -10122,6 +10160,8 @@ async def wrapper({default_args}):
             )
             escalation_nav_error: Exception | None = None
             escalation_navigated = False
+            # Read before the recovery's own navigation, which would else count as the last call's.
+            call_effects = recording_page._call_effects()
             if escalation_url and browser_state is not None and page is not None:
                 # BROWSER_MANAGER can early-return a cached browser state without ever reading
                 # task.url, so escalation_task.url alone is not reliable navigation recourse.
@@ -10264,6 +10304,17 @@ async def wrapper({default_args}):
             previous_task_id = current_context.task_id
             current_context.task_id = escalation_task.task_id
             try:
+                code_progress = self._code_progress_record(
+                    workflow_run_context=workflow_run_context,
+                    failing_line=failing_line,
+                    authored_code=authored_code,
+                    recorded_actions=recording_page.recorded_actions(),
+                    call_effects=call_effects,
+                    redaction_parameters=resolved_redaction_parameters,
+                )
+                if trace is not None:
+                    executed_calls = code_progress.executed_calls if code_progress is not None else ()
+                    trace.code_sent_requests = sum(len(call.sent) for call in executed_calls)
                 # On Task V3 this one call runs the whole task to a terminal status, not a single step.
                 await app.agent.execute_step(
                     organization=organization,
@@ -10278,13 +10329,7 @@ async def wrapper({default_args}):
                     recovery_credential_parameter_keys=login_credential_parameter_keys,
                     recovery_release_parameter_keys=recovery_release_parameter_keys,
                     recovery_enforce_vault_sites=recovery_enforce_vault_sites,
-                    recovery_code_progress=self._code_progress_record(
-                        workflow_run_context=workflow_run_context,
-                        failing_line=failing_line,
-                        authored_code=authored_code,
-                        recorded_actions=recording_page.recorded_actions(),
-                        redaction_parameters=resolved_redaction_parameters,
-                    ),
+                    recovery_code_progress=code_progress,
                     recovery_capture_publisher=capture_publisher,
                     dialogs_since=dialogs_since,
                 )
@@ -10508,6 +10553,7 @@ async def wrapper({default_args}):
         output_obligation: OutputObligation,
         escalation_task_id: str | None = None,
         credential_parameter_key: str | None = None,
+        code_sent_requests: int | None = None,
     ) -> None:
         LOG.info(
             "codeblock.ai_fallback_outcome",
@@ -10523,6 +10569,7 @@ async def wrapper({default_args}):
             task_id=escalation_task_id,
             action_count=action_count,
             credential_parameter_key=credential_parameter_key,
+            code_sent_requests=code_sent_requests,
             origin=TurnOrigin.code_block_ai_fallback.value,
         )
         try:
@@ -11414,6 +11461,7 @@ async def wrapper({default_args}):
                 output_obligation=self._output_obligation_for_heal_result(recovery_result),
                 escalation_task_id=trace.escalation_task_id,
                 credential_parameter_key=trace.credential_parameter_key,
+                code_sent_requests=trace.code_sent_requests,
             )
             return recovery_result
 

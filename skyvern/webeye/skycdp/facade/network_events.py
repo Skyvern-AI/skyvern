@@ -99,6 +99,11 @@ class NetworkRequest:
         """A method, not a property -- Playwright's is a method."""
         return self._response
 
+    @property
+    def existing_response(self) -> NetworkResponse | None:
+        """A property, not a method -- Playwright's is a property."""
+        return self._response
+
     def is_navigation_request(self) -> bool:
         return self.resource_type == "document"
 
