@@ -60,6 +60,7 @@
               "cloud/studio",
               "cloud/runs",
               "cloud/integrations",
+              "cloud/recipes",
               "cloud/account"
             ]
           },
