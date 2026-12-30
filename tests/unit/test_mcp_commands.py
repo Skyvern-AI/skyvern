@@ -46,6 +46,7 @@ def test_save_profile_command_sanitizes_prompted_api_key_and_warns(
 ) -> None:
     monkeypatch.setattr("skyvern.cli.mcp_commands._profile_store_dir", lambda: tmp_path)
     monkeypatch.setattr("skyvern.cli.mcp_commands._get_env_credentials", lambda **_: ("", ""))
+    monkeypatch.setattr("skyvern.cli.mcp_commands.questions_off", lambda: False)
     monkeypatch.setattr("skyvern.cli.mcp_commands.Prompt.ask", lambda *args, **kwargs: "\x1b[Cprompt-key-1234567890")
 
     result = CliRunner().invoke(mcp_app, ["profile", "save", "Work Prod"])
@@ -533,6 +534,7 @@ def test_switch_uses_env_candidate_without_saved_profile(
     )
     monkeypatch.setattr("skyvern.cli.mcp_commands._profile_store_dir", lambda: tmp_path / "profiles")
 
+    monkeypatch.setattr("skyvern.cli.mcp_commands.questions_off", lambda: False)
     result = CliRunner().invoke(mcp_app, ["switch"], input="1\ny\n")
 
     assert result.exit_code == 0
@@ -595,6 +597,7 @@ def test_switch_manual_entry_does_not_prompt_for_profile_name_and_normalizes_rem
         return next(prompt_values)
 
     monkeypatch.setattr("skyvern.cli.mcp_commands._prompt_text", fake_prompt)
+    monkeypatch.setattr("skyvern.cli.mcp_commands.questions_off", lambda: False)
     monkeypatch.setattr("skyvern.cli.mcp_commands.Confirm.ask", lambda *args, **kwargs: True)
 
     result = CliRunner().invoke(mcp_app, ["switch"])

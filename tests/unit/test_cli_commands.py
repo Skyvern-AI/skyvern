@@ -252,6 +252,7 @@ class TestBrowserCommands:
         from skyvern.cli.commands import browser as browser_cmd
         from skyvern.cli.core import browser_launcher, ports, unified_server
 
+        monkeypatch.setattr(browser_cmd, "questions_off", lambda: False)
         monkeypatch.delenv("SKYVERN_BROWSER_SERVE_API_KEY", raising=False)
         monkeypatch.delenv("SKYVERN_API_KEY", raising=False)
         tunnel_starts: list[dict[str, object]] = []
