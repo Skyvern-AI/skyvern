@@ -12,9 +12,12 @@ import stat
 import subprocess
 import sys
 from dataclasses import asdict, dataclass
-from datetime import datetime, timezone
+from datetime import UTC, datetime
+from functools import reduce
+from io import BytesIO
+from itertools import combinations
 from pathlib import Path
-from typing import TYPE_CHECKING, Any, Literal, cast
+from typing import TYPE_CHECKING, Annotated, Any, Literal, cast
 
 if TYPE_CHECKING:
     from skyvern.cli.core.browser_launcher import LocalBrowserInfo
@@ -40,7 +43,7 @@ from skyvern.cli.commands._output import (
 )
 from skyvern.cli.commands._star_line import print_star_line_once
 from skyvern.cli.commands._state import CLIState, clear_state, load_state, save_state
-from skyvern.cli.core.artifacts import save_artifact
+from skyvern.cli.core.artifacts import get_artifact_dir
 from skyvern.cli.core.browser_ops import (
     do_act,
     do_extract,
@@ -1217,6 +1220,35 @@ def navigate(
         )
 
 
+def _screenshot_diff(data: bytes, baseline: Path, diff_output: Path | None) -> dict[str, Any]:
+    from PIL import Image, ImageChops
+
+    try:
+        with Image.open(baseline) as before, Image.open(BytesIO(data)) as after:
+            if before.size != after.size:
+                raise GuardError(
+                    f"Baseline is {before.width}x{before.height}, screenshot is {after.width}x{after.height}.",
+                    "Capture both images with the same viewport and selector.",
+                )
+            delta = ImageChops.difference(before.convert("RGBA"), after.convert("RGBA"))
+    except OSError as exc:
+        raise GuardError(f"Cannot read --baseline: {exc}", "Use a saved screenshot.") from exc
+
+    mask = reduce(ImageChops.lighter, delta.split()).point([0] + [255] * 255)
+    changed = mask.histogram()[255]
+    result: dict[str, Any] = {
+        "changed": changed > 0,
+        "changed_pixels": changed,
+        "diff_percentage": 100 * changed / (mask.width * mask.height),
+        "diff_bbox": mask.getbbox(),
+    }
+    if diff_output is not None:
+        diff_output.parent.mkdir(parents=True, exist_ok=True)
+        mask.save(diff_output, format="PNG")
+        result["diff_image"] = str(diff_output)
+    return result
+
+
 @browser_app.command("screenshot")
 def screenshot(
     session: str | None = typer.Option(None, help="Browser session ID."),
@@ -1224,32 +1256,35 @@ def screenshot(
     full_page: bool = typer.Option(False, "--full-page", help="Capture the full scrollable page."),
     selector: str | None = typer.Option(None, help="CSS selector to screenshot."),
     output_path: str | None = typer.Option(None, "--output", help="Custom output file path."),
+    baseline: Annotated[Path | None, typer.Option(help="Compare with a saved screenshot of the same size.")] = None,
+    diff_output: Annotated[Path | None, typer.Option(help="Save a PNG mask of changes. Requires --baseline.")] = None,
     json_output: bool = typer.Option(False, "--json", help="Output as JSON."),
 ) -> None:
     """Take a screenshot of the current page."""
 
     async def _run() -> dict:
+        if diff_output is not None and baseline is None:
+            raise GuardError("--diff-output requires --baseline.")
         connection = _resolve_connection(session, cdp)
+        if output_path:
+            path = Path(output_path)
+        else:
+            timestamp = datetime.now(UTC).strftime("%Y%m%d_%H%M%S_%f" if baseline else "%Y%m%d_%H%M%S")
+            path = get_artifact_dir(connection.session_id) / f"screenshot_{timestamp}.png"
+        if baseline is not None:
+            paths = [path, baseline] + ([diff_output] if diff_output is not None else [])
+            for a, b in combinations(paths, 2):
+                if a.resolve() == b.resolve() or (a.exists() and b.exists() and a.samefile(b)):
+                    raise GuardError("Use separate files for --baseline, --output and --diff-output.")
+
         browser = await _connect_browser(connection)
         page = await browser.get_working_page()
         await _apply_cli_frame_state(page)
         result = await do_screenshot(page, full_page=full_page, selector=selector)
-
-        if output_path:
-            path = Path(output_path)
-            path.parent.mkdir(parents=True, exist_ok=True)
-            path.write_bytes(result.data)
-            return {"path": str(path), "bytes": len(result.data), "full_page": result.full_page}
-
-        timestamp = datetime.now(timezone.utc).strftime("%Y%m%d_%H%M%S")
-        artifact = save_artifact(
-            content=result.data,
-            kind="screenshot",
-            filename=f"screenshot_{timestamp}.png",
-            mime="image/png",
-            session_id=connection.session_id,
-        )
-        return {"path": artifact.path, "bytes": artifact.bytes, "full_page": result.full_page}
+        diff = await asyncio.to_thread(_screenshot_diff, result.data, baseline, diff_output) if baseline else {}
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_bytes(result.data)
+        return {"path": str(path), "bytes": len(result.data), "full_page": result.full_page, **diff}
 
     try:
         data = asyncio.run(_run())
