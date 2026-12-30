@@ -649,14 +649,13 @@ def build_captcha_tools(
             widgets = "".join(f" {sentence}" for sentence in read if sentence)
             if outcome.arm == "token" and outcome.page_state == "not_rechecked":
                 # Writing a token is a change on our side only, so the result must not claim the site accepted it.
-                return ToolResult.ok(
-                    _TOKEN_WRITTEN_UNCONFIRMED + widgets + lifetime + recorded,
-                    ok_class="solved",
-                )
-            return ToolResult.ok(
-                "captcha solved; re-observe the page and continue (e.g. retry submit)." + widgets + lifetime + recorded,
-                ok_class="solved",
-            )
+                solved = _TOKEN_WRITTEN_UNCONFIRMED
+            elif outcome.other_captchas or not all(turnstile.passed for turnstile in outcome.turnstiles):
+                # Another captcha can still be open, so the model decides from the readings whether to submit.
+                solved = f"The {outcome.extension_label or 'challenge'} widget has passed."
+            else:
+                solved = "captcha solved; re-observe the page and continue (e.g. retry submit)."
+            return ToolResult.ok(solved + widgets + lifetime + recorded, ok_class="solved")
         image_hint = (
             " This detects widget captchas only: an image of distorted characters is not detected here -- "
             "pass image_selector='img' to list the page's images and read the captcha one."

@@ -631,6 +631,7 @@ class SolverReceipt(BaseModel):
     landed_same_page: str | None = None
     landed_unread: str | None = None
     turnstiles: str | None = None
+    other_captchas: str | None = None
 
 
 def solver_receipt(value: object) -> SolverReceipt | None:
@@ -775,6 +776,8 @@ def challenge_notices(challenge: ChallengeEffects | None, levers: list[Lever]) -
             notice += f" {seen}; the page then {page_then}."
         if receipt.turnstiles:
             notice += f" Cloudflare Turnstile widgets at the solver's last look: `{receipt.turnstiles}`."
+        if receipt.other_captchas:
+            notice += f" Other captchas on that page: `{receipt.other_captchas}`."
         if receipt.attempts:
             notice += f" Arms it started, as `arm:result` (a bare arm was cut off): `{receipt.attempts}`."
         notices.append(notice)

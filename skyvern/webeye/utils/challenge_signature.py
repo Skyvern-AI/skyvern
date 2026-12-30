@@ -239,7 +239,8 @@ class SolverExtensionCheck:
     when it found nothing; ``unfinished`` means one of its looks did not finish and no other found a challenge, and with
     ``found`` that the challenge stayed without anything to act on. ``target_on_screen`` is whether its detectors saw
     the challenge's widget or page on screen or found a point to click on one; None when the deployment does not record
-    it. ``passed_by_itself`` marks a ``solved`` challenge that nobody clicked, which says nothing about another captcha.
+    it. ``passed_by_itself`` is whether a Cloudflare widget passed without a click, and None when none has passed; its
+    pass says nothing about another captcha.
     ``landed_on`` is the page that is there now, when nothing confirms that a full-page challenge is passed.
     ``turnstiles`` has the state of each Cloudflare Turnstile widget, also of one that a solve left open."""
 
@@ -248,7 +249,7 @@ class SolverExtensionCheck:
     label: str | None = None
     unfinished: bool = False
     target_on_screen: bool | None = None
-    passed_by_itself: bool = False
+    passed_by_itself: bool | None = None
     landed_on: LandedPage | None = None
     turnstiles: tuple[TurnstileState, ...] = ()
 
