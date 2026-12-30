@@ -295,7 +295,7 @@ from skyvern.forge.sdk.workflow.page_derived_templates import (
     owner_render,
 )
 from skyvern.forge.taskv3 import input_dispatch
-from skyvern.forge.taskv3.earlier_blocks import read_block_record
+from skyvern.forge.taskv3.earlier_blocks import read_block_record, true_condition_of
 from skyvern.forge.taskv3.goal_check import (
     BLOCK_COMPLETION_CHECK_PROMPT_NAME,
     GOAL_CHECK_PROMPT_NAME,
@@ -3776,7 +3776,7 @@ class ForgeAgent:
         # A condition check and a page-free validation judge what they are given, and act on no page.
         if task_block is not None and not page_free_validation and not task_block.is_internal_evaluation:
             try:
-                block_record = await read_block_record(task)
+                block_record = await read_block_record(task, true_condition_of(task, task_block, start_page))
             except Exception as exc:
                 # No exc_info: the frames below hold the run's secrets.
                 LOG.warning(
@@ -3817,6 +3817,7 @@ class ForgeAgent:
             framing=framing,
             earlier_blocks=block_record,
             code_progress=recovery_code_progress,
+            branch_check=task_block is not None and task_block.is_branch_check,
         )
         goal = compose_goal(goal_fields["navigation_goal"] or "", directives)
         # The codes say how the run may end, never what to answer, and nothing records whether a description's template
@@ -4884,6 +4885,9 @@ class ForgeAgent:
                 deadline_at=loop_deadline_at,
                 asks_person=asks_person,
             )
+            if directives.branch_check:
+                # Signing in is a block's work. A check can't type a code, and a link takes it to another page.
+                auth_tools, auth_guidance = [], ""
             # Offered on any page-aware run (a captcha can appear mid-run, so there is no build-time
             # source to gate on); solving routes through the AGENT_FUNCTION seam (OSS no-op, cloud solves).
             # Withheld in page-free mode: like browser_tools, a page-operating tool must not be offered
@@ -5011,6 +5015,7 @@ class ForgeAgent:
                 has_navigation_goal=bool(task.navigation_goal),
                 error_code_mapping=task.error_code_mapping,
                 extraction_requested=extraction_requested,
+                branch_check=directives.branch_check,
                 # Only the customer's own instructions can define what counts as done. Auth and captcha
                 # guidance are how-to, and the judge is told an outcome its instructions allow is no
                 # contradiction.

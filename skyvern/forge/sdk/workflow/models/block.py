@@ -348,6 +348,7 @@ from skyvern.forge.sdk.workflow.constants import OUTPUT_PARAMETER_MAX_VALUE_BYTE
 from skyvern.forge.sdk.workflow.context_manager import (
     NON_SECRET_CREDENTIAL_FIELDS,
     BlockMetadata,
+    TrueCondition,
     WorkflowRunContext,
     register_secret_derived_output,
 )
@@ -1523,6 +1524,7 @@ class Block(BaseModel, abc.ABC):
     _output_recorded_this_execution: bool = PrivateAttr(default=False)
     # Passwords that Task V3 made and typed within a single execute_safe call, over all its tries.
     _typed_new_account_passwords: list[str] = PrivateAttr(default_factory=list)
+    _true_condition: TrueCondition | None = PrivateAttr(default=None)
     # Fields a model wrote at run time; rendering them as Jinja would let model text read the run's values.
     _prerendered_fields: frozenset[str] = PrivateAttr(default=frozenset())
     # An inline block a cached step's script starts (ai_validate, ai_prompt) reads that step's notes.
@@ -2499,10 +2501,16 @@ class Block(BaseModel, abc.ABC):
                 **kwargs,
             )
         finally:
+            self._true_condition = None
             if context is not None:
                 context.typing_block = previous_typing_block
         self.record_result_outcome(workflow_run_id, result)
         return result
+
+    @property
+    def true_condition(self) -> TrueCondition | None:
+        """The condition whose answer led straight to this execution of the block."""
+        return self._true_condition
 
     def record_result_outcome(self, workflow_run_id: str, result: BlockResult) -> None:
         if result.status is None:
@@ -2602,7 +2610,12 @@ class Block(BaseModel, abc.ABC):
             # A prior failed code block may still own an exact-page capture. Settle it after this
             # block has a row, so a settlement failure uses the normal scrubbed failure path, but
             # before this successor can read from or mutate the browser.
-            await self.get_workflow_run_context(workflow_run_id).cancel_failure_evidence_capture()
+            workflow_run_context = self.get_workflow_run_context(workflow_run_id)
+            await workflow_run_context.cancel_failure_evidence_capture()
+            # Every block takes it, whichever it is for, so it never outlives the block after the check.
+            condition, workflow_run_context.true_condition = workflow_run_context.true_condition, None
+            if condition is not None and condition.block_label == self.label:
+                self._true_condition = condition
 
             current_context = skyvern_context.current()
             # Script-mode descriptions are cosmetic; loop iterations reuse the first description.
@@ -3080,9 +3093,15 @@ class BaseTaskBlock(Block):
     # engine's own code under their own prompt, so block-kind framing written for an author's block must
     # not reach them.
     _is_internal_evaluation: bool = PrivateAttr(default=False)
+    _is_branch_check: bool = PrivateAttr(default=False)
 
-    def mark_internal_evaluation(self) -> None:
+    def mark_internal_evaluation(self, *, branch_check: bool = False) -> None:
         self._is_internal_evaluation = True
+        self._is_branch_check = branch_check
+
+    @property
+    def is_branch_check(self) -> bool:
+        return self._is_branch_check
 
     @property
     def is_internal_evaluation(self) -> bool:
@@ -5733,6 +5752,7 @@ class WhileLoopBlock(Block):
         workflow_run_block_id: str,
         organization_id: str | None,
         browser_session_id: str | None,
+        first_label: str | None = None,
     ) -> bool:
         """Evaluate the loop condition. Raises on rendering errors so the caller can convert
         the failure into a block result with a clear message.
@@ -5760,7 +5780,7 @@ class WhileLoopBlock(Block):
                 next_block_label=None,
                 is_default=False,
             )
-            results, _, _, _ = await _evaluate_prompt_branch_conditions_batch(
+            results, rendered, _, _ = await _evaluate_prompt_branch_conditions_batch(
                 log_label=self.label,
                 branches=[synthetic_branch],
                 evaluation_context=evaluation_context,
@@ -5772,6 +5792,10 @@ class WhileLoopBlock(Block):
                 extraction_description_suffix="while_loop condition",
                 notes_section=workflow_run_context.resolve_block_notes_section(self.label),
             )
+            if results[0] and first_label:
+                await _keep_true_condition(
+                    workflow_run_context, self.label, self.condition.expression, rendered[0], first_label
+                )
             return results[0]
 
         return await self.condition.evaluate(evaluation_context)
@@ -5827,6 +5851,7 @@ class WhileLoopBlock(Block):
                     workflow_run_block_id=workflow_run_block_id,
                     organization_id=organization_id,
                     browser_session_id=browser_session_id,
+                    first_label=start_label,
                 )
             except (FailedToFormatJinjaStyleParameter, MissingJinjaVariables, ValueError):
                 LOG.error(
@@ -23631,7 +23656,7 @@ async def _evaluate_prompt_branch_conditions_batch(
         # resolved arm covers branch evaluation too.
         extraction_block._allow_blank_start = True
         extraction_block.mark_data_extraction_goal_prerendered()
-        extraction_block.mark_internal_evaluation()
+        extraction_block.mark_internal_evaluation(branch_check=True)
 
         LOG.info(
             "Conditional branch ExtractionBlock created (batched)",
@@ -23721,6 +23746,24 @@ async def _evaluate_prompt_branch_conditions_batch(
     raise ConditionalBranchEvaluationError(f"Conditional branch evaluation failed: {last_malformed}")
 
 
+async def _keep_true_condition(
+    workflow_run_context: WorkflowRunContext, checked_by: str, template: str, text: str, next_label: str
+) -> None:
+    """Keep a condition that was just found true for the block it leads to."""
+    try:
+        roots = get_jinja_template_variable_roots(template, jinja_sandbox_env)
+        if classify_goal_roots(roots, workflow_run_context, checked_by, jinja_sandbox_env):
+            # Text from a page or an event would read as the customer's own words.
+            return
+        browser_state = app.BROWSER_MANAGER.get_for_workflow_run(workflow_run_context.workflow_run_id)
+        page = await browser_state.get_working_page(prune_excess_pages=False) if browser_state else None
+    except Exception:
+        LOG.warning("Could not keep a true condition for the next block", block_label=checked_by, exc_info=True)
+        return
+    if page is not None:
+        workflow_run_context.true_condition = TrueCondition(checked_by, next_label, text, page, page.url)
+
+
 class ConditionalBlock(Block):
     """Branching block that selects the next block label based on list-ordered conditions."""
 
@@ -23747,6 +23790,17 @@ class ConditionalBlock(Block):
     ) -> list[PARAMETER_TYPE]:
         # BranchCriteria subclasses will surface their parameter dependencies once implemented.
         return []
+
+    def _label_only_this_leads_to(self, matched: BranchCondition) -> str | None:
+        """The matched branch's next block, unless another outcome leads straight to it too: it would run either way."""
+        others = {
+            branch.next_block_label or self.next_block_label
+            for branch in self.branch_conditions
+            if branch is not matched
+        }
+        if self.get_default_branch() is None:
+            others.add(self.next_block_label)
+        return None if matched.next_block_label in others else matched.next_block_label
 
     async def _evaluate_prompt_branches(
         self,
@@ -24012,6 +24066,16 @@ class ConditionalBlock(Block):
                 # Regular condition branch - it matched
                 executed_branch_expression = matched_branch.criteria.expression
                 executed_branch_result = True
+                rendered_condition = prompt_rendered_by_id.get(matched_branch.id)
+                next_label = self._label_only_this_leads_to(matched_branch)
+                if workflow_run_context and rendered_condition and next_label:
+                    await _keep_true_condition(
+                        workflow_run_context,
+                        self.label,
+                        matched_branch.criteria.expression,
+                        rendered_condition,
+                        next_label,
+                    )
 
         branch_metadata: BlockMetadata = {
             "branch_taken": next_block_label,

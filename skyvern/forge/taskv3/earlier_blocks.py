@@ -12,12 +12,14 @@ from itertools import islice
 from typing import Any
 from urllib.parse import unquote
 
+from playwright.async_api import Page
+
 from skyvern.forge import app
 from skyvern.forge.sdk.core import skyvern_context
 from skyvern.forge.sdk.db.repositories.observer import BlockRow, BlocksStartedBefore
-from skyvern.forge.sdk.schemas.tasks import Task
-from skyvern.forge.sdk.workflow.context_manager import RANDOM_SECRET_ID_PREFIX, WorkflowRunContext
-from skyvern.forge.sdk.workflow.models.block import CodeBlock, base64_alignments, call_shape
+from skyvern.forge.sdk.schemas.tasks import Task, TaskType
+from skyvern.forge.sdk.workflow.context_manager import RANDOM_SECRET_ID_PREFIX, TrueCondition, WorkflowRunContext
+from skyvern.forge.sdk.workflow.models.block import BaseTaskBlock, CodeBlock, base64_alignments, call_shape
 from skyvern.forge.taskv3.goal_composition import (
     DETAILS_WITHHELD,
     REPORT_WITHHELD,
@@ -32,6 +34,7 @@ from skyvern.forge.taskv3.handoff_redaction import mask_signed_urls_in_record, s
 from skyvern.forge.taskv3.target_label import compose_target_intention, secret_matcher
 from skyvern.schemas.workflows import BlockStatus, BlockType
 from skyvern.utils.secret_redaction import REDACTED_SECRET_PLACEHOLDER, collect_secret_values_at_any_length
+from skyvern.utils.token_counter import count_tokens
 from skyvern.webeye.actions.action_types import ActionType
 from skyvern.webeye.actions.actions import (
     Action,
@@ -47,6 +50,9 @@ MAX_EARLIER_BLOCKS = 100
 MAX_ACTIONS_PER_TASK = 500
 QUOTED_MAX_CHARS = 100
 REPORT_MAX_CHARS = 400
+# A third of the section's token budget, so that the earlier blocks still fit. A longer condition is left out: cut short
+# it is no longer the one that was checked.
+CONDITION_MAX_TOKENS = 500
 
 _NO_PAGE_ACTION = frozenset(
     {
@@ -98,7 +104,19 @@ _MASKS = (REDACTED_SECRET_PLACEHOLDER, skyvern_context.NEW_ACCOUNT_PASSWORD_NOTE
 _Cover = Callable[[str | None], str | None]
 
 
-async def read_block_record(task: Task) -> BlockRecord | None:
+def true_condition_of(task: Task, task_block: BaseTaskBlock, start_page: Page | None) -> TrueCondition | None:
+    """The condition that led to this block, where it is still true to say that it was checked with this page open."""
+    condition = task_block.true_condition
+    # A retry follows the block's own first try, and an address of its own opens the page anew. A validation judges for
+    # itself, so it is not told how another check judged.
+    if condition is None or task.retry or task_block.url or task.task_type == TaskType.validation:
+        return None
+    if start_page is None or start_page is not condition.page or start_page.url != condition.url:
+        return None
+    return condition if count_tokens(condition.text) <= CONDITION_MAX_TOKENS else None
+
+
+async def read_block_record(task: Task, condition: TrueCondition | None = None) -> BlockRecord | None:
     """None when the task's block has no row. Raises when the run isn't live here, because then nothing tells what its
     secrets are."""
     run = app.WORKFLOW_CONTEXT_MANAGER.get_workflow_run_context(task.workflow_run_id or "")
@@ -114,11 +132,16 @@ async def read_block_record(task: Task) -> BlockRecord | None:
         organization_id,
         per_task_limit=MAX_ACTIONS_PER_TASK,
     )
-    return _record_of(run, found, actions) or _record_of(run, found, actions, with_details=False)
+    return _record_of(run, found, actions, condition) or _record_of(run, found, actions, condition, with_details=False)
 
 
 def _record_of(
-    run: WorkflowRunContext, found: BlocksStartedBefore, actions: Sequence[Action], *, with_details: bool = True
+    run: WorkflowRunContext,
+    found: BlocksStartedBefore,
+    actions: Sequence[Action],
+    condition: TrueCondition | None,
+    *,
+    with_details: bool = True,
 ) -> BlockRecord | None:
     """None when the check of the details gives up. Without them, an action is told by its kind and whether it worked."""
     secrets, numbers, codes = _secrets_of(run)
@@ -190,6 +213,8 @@ def _record_of(
         ),
         older_left_out=found.older_left_out,
         own_actions=actions_of(found.own),
+        true_condition=cover(condition.text) if condition and with_details else None,
+        checked_by=(cover(condition.checked_by) if condition else None) or "condition",
     )
     # A long run has more on record than the check gets through.
     record = listed_in_prompt(record)
@@ -282,6 +307,7 @@ def _without_parts(record: BlockRecord, numbers: set[str]) -> BlockRecord | None
     text shows it then. None when the check for them gives up."""
     context = skyvern_context.SkyvernContext(model_hidden_values=numbers)
     texts = [text for block in record.earlier for text in (*block.actions, *filter(None, [block.report]))]
+    texts.extend(filter(None, [record.true_condition]))
     lines = [_NUMBERS_IN_TEXT_RE.split(_plain_digits(text)) for text in (*texts, *record.own_actions)]
     # Read without the words between them, because the check looks only so many words ahead and a selector can be long.
     numbers_alone = [number for line in lines for number in line[1::2]]
@@ -293,7 +319,8 @@ def _without_parts(record: BlockRecord, numbers: set[str]) -> BlockRecord | None
         replace(block, actions=tuple(islice(shown, len(block.actions))), report=next(shown) if block.report else None)
         for block in record.earlier
     ]
-    return replace(record, earlier=tuple(earlier), own_actions=tuple(shown))
+    condition = next(shown) if record.true_condition else None
+    return replace(record, earlier=tuple(earlier), true_condition=condition, own_actions=tuple(shown))
 
 
 def _shown(text: str | None, cover: _Cover, limit: int, *, typed: Collection[str] = ()) -> str | None:
