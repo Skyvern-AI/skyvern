@@ -74,11 +74,14 @@ Other things you can do in the Ember pane:
 - **Answer questions.** When Ember asks one, pick an answer or type your own. **Skip** sends no choice or text, and approves no saved login or connected account. Ember is told which choice it had marked recommended, so it can go on with that choice instead of asking again.
 - **Give it a login.** When a site needs an account, the **Ember needs to sign in** card lets you pick from **Select saved credential** or add one with **Add credential**. When you add a login from that card, its window has a **Folder** row, set to **No folder**, so you can file the login under a folder now instead of moving it later on the **Credentials** page. A login that uses **Passkey** for 2FA can't go in a folder, and the window says so. If you picked a folder, the window reads **Login saved** with the folder's name once the login is saved, and **Continue** goes back to the chat. The picker puts Ember's suggestion under **Suggested**, marked **Used by N of your agents** when your other agents sign in with it, and lists the rest under **All credentials**. A message you type while the card waits can still go out with **Send now**, which closes the card with **Closed: you sent a message** and reaches Ember in the same turn. You can also describe the login in that message instead of picking it on the card; its exact name isn't needed. Ember uses the saved login it decides you meant, as long as it's one you can access. See [Credentials and 2FA](/credentials). When that login keeps the same IP address and Ember's browser has a different one, Ember restarts the browser with the login's address before it signs in and says **I restarted the browser with this login's IP address.** It reopens the page you were on, so anything typed there is gone. Sites you signed in to by hand are signed out too. If you are in control of that browser, yours stays open and Ember opens a second one. If a demonstration is recording, Ember asks first and offers **Restart the browser** or **Keep this browser**; a recording keeps the steps it already has. A restart that fails leaves the open browser, and Ember says the website may block the sign-in. A browser running on your own computer is never restarted.
 - **Give a login its own Skyvern email address for codes.** Ask for one and the card reads "Skyvern can receive this login's verification codes at an email address made for it. Codes never go through chat." **Set up Skyvern address** opens that login's editor on the email option, where you create the address; **Use this login** answers the card afterwards. The button reads **View address** once the login already has one, and **Use another code method** when no Skyvern address is available for that login, with the reason on the card. Ember is told whether the address is set up, never the address itself or a code. See [Forward email to Skyvern](/credentials#forward-email-to-skyvern).
+- **Enter one verification code.** When a saved login has no 2FA method and the site is asking for a code, the card that offers **Add 2FA method** also takes one code, in a box that reads "Have a code? Enter it here". Type the code and click **Enter code**: Skyvern types it into that field in the browser and submits it, and Ember reads the page that followed. The code is used once, is not saved to the login, and never goes through the chat. **Sign in myself (this test only)** stays offered in case it doesn't work.
 - **Ask for a copy of the agent.** Ember answers with a **Make a copy of** card that names the agent and the saved version it would copy. **Make a copy** creates a separate agent from that version and opens it with its own Ember chat, and the chat keeps an **Open the copy** link. The original does not change, and **Don't copy** declines. Changes you have not saved are left out of the copy, and the card says so.
 - **Use a browser you already have open.** Ask Ember to use your other running browser, with or without its session ID, and it switches to that browser with its open tabs, page and sign-ins. It can use your Studio browser for this agent and sessions you started yourself, on [Browsers](/browsers) or through the API with a key bound to you rather than the organization API key, as long as no run or agent owns them. Ember tells you when a browser is not available to you, is in use by something else, or is no longer running. The **Browser** pane then reads **Your browser**, and later messages in the chat keep using that browser until you ask Ember to switch back to Studio. Ember never closes a browser you started.
 - **Start over or go back.** **New chat** starts a fresh conversation. **History** reopens earlier chats on this agent.
 
 If a run fails, the Run pane offers **Fix with Ember**, which sends the failure to Ember to diagnose and propose a fix.
+
+Once a run Ember started has finished, the Run pane's **Overview** tab offers **Download evidence**. It saves one ZIP with the run's record, its full timeline, the files you can open and a `manifest.json` that lists everything in it. The manifest also lists each file it left out and why, such as a file over 100 MB, every file past the first 1,000, or whatever doesn't fit in 200 MB. Files you can't open are left out and not listed anywhere in the ZIP.
 
 <img src="/images/cloud/cloud-ember-proposal.png" alt="Ember reply with the extracted posts and a Proposed changes card marked Tested, with Accept, its Always accept option, Review and Reject" />
 
@@ -270,6 +273,7 @@ Click **+ Trigger** (or **Add trigger** on the Start node) to add one:
 | **Stripe: Stripe event** | Starts a run for each Stripe event you choose. Listed when Stripe is on your **Integrations** page. Admins only. See [Triggers signed by the sender](/developers/event-triggers#triggers-signed-by-the-sender). |
 | **Standard Webhooks** | Starts a run for each event from a service that signs its webhooks the Standard Webhooks way. Admins only. See [Triggers signed by the sender](/developers/event-triggers#triggers-signed-by-the-sender). |
 | **SFTP: New file** | Starts a run for each new file in a folder on your SFTP server. Admins only. See [SFTP trigger](#sftp-trigger). |
+| **Asana: New task** | Starts a run for each task created in an Asana project you choose. Listed when Asana is on your **Integrations** page. Admins only. See [Asana trigger](#asana-trigger). |
 | Under **Set up with our team** | Starts the agent when a fax arrives or a new row appears in a Snowflake table. **Request** emails Skyvern support. Admins only. |
 
 Click a trigger, as a chip in the **Doc** view or a row on the **Start** node, to see which inputs it fills and when it last received an event, and to **Turn on** or **Turn off** the trigger. **Edit** (or **View**) opens its details:
@@ -359,6 +363,27 @@ Skyvern signs in and lists the folder when you click **Create trigger**, and tel
 - The trigger checks the folder every minute. Files that are in the folder when you create it or turn it on start nothing.
 - A run gets the file's path, name, size and time of change, not the file. To read the file, add a [File Download](/reference/blocks#file-download) block with **SFTP Source Path** set to the input you filled with the path.
 - A file that changes later starts one more run.
+
+### Asana trigger
+
+Only organization admins can add an Asana trigger, and the option is listed when [Asana](/cloud/integrations#asana) is on your **Integrations** page.
+
+| Field | What it does |
+|---|---|
+| **Name** | Optional |
+| **Connected account** | The connected Asana account that can see the project |
+| **Workspace** | Optional. It only narrows the choice of project. |
+| **Project** | The project to watch. Open it in Asana and paste its link, or give its ID. |
+| **Section** | Optional. Only new tasks that are in this section when Skyvern checks, about a minute after they are created, start a run. Left blank, the whole project is watched. |
+
+Skyvern reads the project with that account when you click **Create trigger**, and tells you if it can't.
+
+On the **Mapping** tab, fill the agent's inputs from the task: `/gid`, `/name`, `/notes`, `/permalink_url`, `/due_on`, `/created_at`, `/assignee/gid` and `/assignee/name`, `/project/gid` and `/project/name`, `/section/gid` and `/section/name`, and `/custom_fields`. Long notes and long text custom fields are shortened to fit, and `/notes_truncated` is then `true`. A field a task can leave empty, such as `/due_on`, arrives as `null`, so give the input it fills a default value; without one, that task starts no run.
+
+- The trigger checks the project every minute, and a new task starts its run within about two minutes.
+- Only tasks created after you turned the trigger on start a run. Changing or moving an older task starts nothing.
+- If more than 2,000 tasks in the project change between two checks, some new ones can be missed.
+- After you reconnect an account that lost its access, checking goes on from where it stopped.
 
 ## Save and versions
 
