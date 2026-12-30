@@ -604,6 +604,22 @@ SECONDARY_LLM_KEY=ANTHROPIC_CLAUDE4.6_SONNET
 - **Gemini 3.0 Flash** (`GEMINI_3.0_FLASH`) - Faster Gemini 3
 </Tip>
 
+### Ember safety-model override
+
+Ember screens messages for pasted secrets before acting on them. By default, the check uses `EMBER_LLM_KEY`, which itself falls back to `LLM_KEY`. You can optionally choose a separate safety model:
+
+```bash .env
+EMBER_LITE_LLM_KEY=GEMINI_3_PRO
+```
+
+Use a model from an enabled provider that supports the safety prompt's JSON response; use a vision-capable model when attaching videos. The legacy `WORKFLOW_COPILOT_LITE_LLM_KEY` name remains supported.
+
+Run `skyvern init llm` to select an override, or choose `inherit` to keep the main-model fallback. Setup preserves an existing selection, including legacy settings, as the prompt's default. Run `skyvern doctor` to see the local override or inherited model; provider configuration is checked separately.
+
+A PostHog `workflow-copilot-raw-secret-safety` entry in `LLM_CONFIG_BY_PROMPT_TYPE` takes precedence over the local model. Doctor does not query that override. Safety-screen failures still withhold the message.
+
+After editing the backend environment, restart the backend. With Docker Compose, run `docker compose up -d --force-recreate skyvern` to reload the container environment.
+
 ### Task-specific models
 
 For fine-grained control, you can override models for specific operations:

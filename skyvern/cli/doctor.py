@@ -531,6 +531,53 @@ def _check_llm_config() -> CheckResult:
     )
 
 
+def _check_ember_safety_config() -> CheckResult:
+    """Describe the local safety override or main-model fallback without a cloud lookup."""
+    from dotenv import dotenv_values
+
+    from skyvern.utils.env_paths import resolve_backend_env_path
+
+    env_values = dotenv_values(resolve_backend_env_path())
+    primary_declared = False
+    for aliases in (
+        ("EMBER_LITE_LLM_KEY", "WORKFLOW_COPILOT_LITE_LLM_KEY"),
+        ("EMBER_LLM_KEY", "WORKFLOW_COPILOT_LLM_KEY"),
+        ("LLM_KEY",),
+    ):
+        configured = next(
+            (
+                (model_key, values[model_key])
+                for values in (os.environ, env_values)
+                for model_key in aliases
+                if model_key in values
+            ),
+            None,
+        )
+        if aliases == ("LLM_KEY",):
+            primary_declared = configured is not None
+        if configured is not None and configured[1]:
+            model_key, model = configured
+            detail = f"{model_key}={model}"
+            if aliases[0] != "EMBER_LITE_LLM_KEY":
+                detail += " (inherited)"
+            return CheckResult(name="Ember Safety Model", status="ok", detail=detail)
+    if not primary_declared:
+        return CheckResult(
+            name="Ember Safety Model",
+            status="ok",
+            detail="No safety override; inherits the server's default main model",
+        )
+    return CheckResult(
+        name="Ember Safety Model",
+        status="warn",
+        detail="No local model configured for safety screening; a PostHog override may supply one",
+        hint=(
+            "Run `skyvern init llm` or configure LLM_KEY in the backend .env, then restart "
+            "the backend. EMBER_LITE_LLM_KEY is optional and overrides the main-model fallback."
+        ),
+    )
+
+
 def _read_credential_file(path: Path) -> str:
     if not path.exists():
         return ""
@@ -1217,6 +1264,7 @@ _CHECKS = [
     _check_database,
     _check_docker,
     _check_llm_config,
+    _check_ember_safety_config,
     _check_api_key_consistency,
     _check_legacy_streamlit_secrets,
     _check_local_streaming_mode,

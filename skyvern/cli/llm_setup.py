@@ -2,7 +2,7 @@ import os
 from pathlib import Path
 from typing import Any
 
-from dotenv import load_dotenv, set_key
+from dotenv import dotenv_values, load_dotenv, set_key
 from rich.panel import Panel
 from rich.prompt import Confirm, Prompt
 
@@ -83,6 +83,44 @@ def update_or_add_env_var(
     load_dotenv(resolved_env_path)
     set_key(resolved_env_path, key, value)
     os.environ[key] = value
+
+
+def _configure_ember_safety_model(
+    model_options: list[str],
+    chosen_model: str,
+    *,
+    env_path: Path | str | None = None,
+) -> None:
+    """Offer an optional safety override while preserving saved and legacy selections."""
+    console.print("\n[bold blue]--- Ember Safety Model (optional) ---[/bold blue]")
+    console.print(
+        "Use 'inherit' to keep Ember's main-model fallback. "
+        f"You can also explicitly select your primary model ({chosen_model})."
+    )
+    if env_path is None:
+        backend_env_path = resolve_backend_env_path(for_write=True)
+    else:
+        backend_env_path = Path(env_path).expanduser()
+    existing_model = next(
+        (
+            values[model_key]
+            for values in (dotenv_values(backend_env_path), os.environ)
+            for model_key in ("EMBER_LITE_LLM_KEY", "WORKFLOW_COPILOT_LITE_LLM_KEY")
+            if model_key in values
+        ),
+        None,
+    )
+    safety_model_default = existing_model or "inherit"
+    safety_model = Prompt.ask(
+        "Choose an Ember safety model by model key, or inherit",
+        choices=list(dict.fromkeys(["inherit", *model_options, safety_model_default])),
+        default=safety_model_default,
+    )
+    update_or_add_env_var(
+        "EMBER_LITE_LLM_KEY",
+        "" if safety_model == "inherit" else safety_model,
+        env_path=backend_env_path,
+    )
 
 
 def setup_llm_providers(env_path: Path | str | None = None) -> None:
@@ -267,6 +305,7 @@ def setup_llm_providers(env_path: Path | str | None = None) -> None:
         chosen_model = model_options[int(chosen_model_idx) - 1]
         console.print(f"🎉 [bold green]Chosen LLM Model: {chosen_model}[/bold green]")
         set_env_var("LLM_KEY", chosen_model)
+        _configure_ember_safety_model(model_options, chosen_model, env_path=env_path)
         capture_setup_event(
             "llm-complete",
             success=True,
