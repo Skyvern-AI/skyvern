@@ -102,6 +102,7 @@ def test_temp_path_tenant_allowlist() -> None:
         "skyvern/forge/sdk/artifact/storage/s3.py",
         "skyvern/forge/sdk/artifact/storage/gcs.py",
         "skyvern/forge/sdk/artifact/storage/azure.py",
+        "cloud/clients/s3storage.py",
         # Pre-creates the org frame dir at activity start.
         "workers/temporal_v2_worker/activities.py",
         # X-display singleton state file (single-run pods only).

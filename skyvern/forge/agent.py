@@ -4676,7 +4676,7 @@ class ForgeAgent:
             if pre_submit_ring is None:
                 return
 
-            async def _write(kind: str, data: bytes) -> str:
+            async def _write(kind: str, data: bytes) -> str | None:
                 artifact_type = ArtifactType.HTML_PRE_SUBMIT if kind == "html" else ArtifactType.SCREENSHOT_PRE_SUBMIT
                 return await app.ARTIFACT_MANAGER.create_artifact(step=step, artifact_type=artifact_type, data=data)
 
@@ -12364,6 +12364,8 @@ class ForgeAgent:
             browser_session_id,
             task.organization_id,
         )
+        if browser_state and not app.AGENT_FUNCTION.may_record_runs(task.organization_id):
+            return HarEvidence.unavailable(HarEvidenceAvailability.not_collected)
         if browser_state:
             # Only remux via ffmpeg when the browser was actually closed — otherwise
             # the recording file is still open (persistent/remote sessions) and the

@@ -113,13 +113,13 @@ async def _record(browser_context: BrowserContext, artifacts: BrowserArtifacts, 
         )
 
 
-async def record_run_in_open_browser(browser_state: BrowserState, run_id: str) -> None:
+async def record_run_in_open_browser(browser_state: BrowserState, run_id: str, organization_id: str | None) -> None:
     """Record this run by itself: no context closes at its end, so nothing else would write its file."""
     browser_context, artifacts = browser_state.browser_context, browser_state.browser_artifacts
     running = artifacts._run_network_recordings.get(run_id)
     if browser_context is None or (running is not None and not running.run_over):
         return
-    if BrowserContextFactory.records_har():
+    if BrowserContextFactory.records_har(organization_id):
         await _record(browser_context, artifacts, run_id)
 
 

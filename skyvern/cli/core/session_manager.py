@@ -503,6 +503,11 @@ def request_session_scope(organization_id: str) -> Iterator[None]:
         _current_organization_id.reset(organization_token)
 
 
+def session_organization_id() -> str | None:
+    owner = _current_organization_id.get()
+    return owner.partition("/")[0] if owner else None  # A scoped API key's owner is "<organization>/<key>".
+
+
 @asynccontextmanager
 async def scoped_session(state: SessionState) -> AsyncIterator[None]:
     """Temporarily push a SessionState into ContextVar scope.

@@ -142,6 +142,7 @@ def create_forge_stub_app() -> ForgeApp:
     fake_app_module.AGENT_FUNCTION.note_page_action = base_agent_function.note_page_action
     fake_app_module.AGENT_FUNCTION.should_retire_debug_prewarm = base_agent_function.should_retire_debug_prewarm
     fake_app_module.AGENT_FUNCTION.page_submission_evidence = base_agent_function.page_submission_evidence
+    fake_app_module.AGENT_FUNCTION.may_record_runs = base_agent_function.may_record_runs
     fake_app_module.AGENT_FUNCTION.settle_page_reload_signal = base_agent_function.settle_page_reload_signal
     fake_app_module.AGENT_FUNCTION.agent_skills = base_agent_function.agent_skills
     fake_app_module.AGENT_FUNCTION.queued_workflow_run_reason = base_agent_function.queued_workflow_run_reason

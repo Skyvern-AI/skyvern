@@ -528,7 +528,7 @@ async def skyvern_open_tabs(
                 mime="image/png",
                 session_id=ctx.session_id,
             )
-            shot_path = artifact.path
+            shot_path = artifact.path if artifact else None
         except Exception as e:
             LOG.warning("skyvern_open_tabs_screenshot_failed", error=str(e), exc_info=True)
 

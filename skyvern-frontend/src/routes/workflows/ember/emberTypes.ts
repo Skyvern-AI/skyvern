@@ -507,7 +507,7 @@ export interface EmberApplyProposedWorkflowRequest {
 export interface EmberAudioUploadResponse {
   workflow_copilot_chat_id: string;
   ember_chat_id?: string;
-  audio_artifact_id: string;
+  audio_artifact_id: string | null;
 }
 
 export type EmberStreamMessageType =

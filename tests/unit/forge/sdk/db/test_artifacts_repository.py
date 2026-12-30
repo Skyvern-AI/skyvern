@@ -12,6 +12,7 @@ import pytest_asyncio
 from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncEngine
 
+from skyvern.forge.agent_functions import AgentFunction
 from skyvern.forge.sdk.artifact import manager as artifact_manager_module
 from skyvern.forge.sdk.artifact.manager import ArtifactBatchData, ArtifactManager, BulkArtifactCreationRequest
 from skyvern.forge.sdk.artifact.models import Artifact, ArtifactType
@@ -148,7 +149,11 @@ async def test_manager_bulk_create_persists_and_uploads_every_row_without_readin
     manager = ArtifactManager()
 
     with (
-        patch.object(artifact_manager_module, "app", SimpleNamespace(DATABASE=db, STORAGE=storage)),
+        patch.object(
+            artifact_manager_module,
+            "app",
+            SimpleNamespace(AGENT_FUNCTION=AgentFunction(), DATABASE=db, STORAGE=storage),
+        ),
         recorded_statements(engine) as statements,
     ):
         returned_ids = await manager.bulk_create_artifacts([request])

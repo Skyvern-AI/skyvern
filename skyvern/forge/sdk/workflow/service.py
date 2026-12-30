@@ -21105,6 +21105,8 @@ class WorkflowService:
         workflow_run: WorkflowRun,
         close_browser_on_completion: bool = True,
     ) -> None:
+        if not app.AGENT_FUNCTION.may_record_runs(workflow_run.organization_id):
+            return
         # Only remux via ffmpeg when the browser was actually closed — otherwise
         # the recording file is still open (persistent sessions, shared browser,
         # remote address) and the remux would fail on the partial container.
@@ -21234,6 +21236,8 @@ class WorkflowService:
         browser_session_id: str | None = None,
         attempt_number: int | None = None,
     ) -> HarEvidence:
+        if not app.AGENT_FUNCTION.may_record_runs(workflow_run.organization_id):
+            return HarEvidence.unavailable(HarEvidenceAvailability.not_collected)
         last_step = await self._get_step_for_run_files(last_task.task_id, last_task.organization_id)
         if not last_step:
             return HarEvidence.unavailable(HarEvidenceAvailability.not_collected)

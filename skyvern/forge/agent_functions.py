@@ -2188,6 +2188,11 @@ class AgentFunction:
         OSS default keeps the historical always-publish behavior."""
         return True
 
+    def may_record_runs(self, organization_id: str | None) -> bool:
+        """Whether this organization's runs may make and store recordings: videos, pictures, page copies, model
+        text, console logs and network logs. Script files, PDFs and downloads are always stored."""
+        return True
+
     async def resolve_recording_video_size(
         self,
         current_size: dict[str, int] | None,

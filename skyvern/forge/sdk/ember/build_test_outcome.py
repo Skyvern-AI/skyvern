@@ -843,6 +843,8 @@ BLOCK_FACT_URL_MAX_CHARS = 2000
 # A notice describing the map must not outgrow the map: nothing downstream bounds omission_notices.
 BLOCK_FACT_SCREEN_NOTICE_MAX_CHARS = 1000
 
+SCREENSHOTS_NOT_KEPT = "Skyvern keeps no screenshots of this organization's runs."
+SCREENSHOT_OMITTED_NOT_KEPT = f"screenshot omitted: {SCREENSHOTS_NOT_KEPT}"
 FAILURE_OMITTED_NONE_RECORDED = "failure omitted: no failed run or failed block was recorded."
 FAILURE_OMITTED_AGENT_STEP_CHILD = (
     "failure omitted: no run failure was recorded; the failed block rows are children of a completed agent_step block."

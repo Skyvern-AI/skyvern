@@ -1255,7 +1255,11 @@ def screenshot(
             mime="image/png",
             session_id=connection.session_id,
         )
-        return {"path": artifact.path, "bytes": artifact.bytes, "full_page": result.full_page}
+        return {
+            "path": artifact.path if artifact else None,
+            "bytes": len(result.data),
+            "full_page": result.full_page,
+        }
 
     try:
         data = asyncio.run(_run())

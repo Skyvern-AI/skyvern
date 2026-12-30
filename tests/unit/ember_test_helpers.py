@@ -442,6 +442,7 @@ def install_get_run_results_harness(
 
         class AGENT_FUNCTION:
             should_dispatch_ember_block_run_to_worker = AsyncMock(return_value=dispatch_to_worker)
+            may_record_runs = staticmethod(lambda _organization_id: True)
             get_organization_usage_quota = (
                 AsyncMock(side_effect=organization_usage)
                 if isinstance(organization_usage, Exception)
