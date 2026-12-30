@@ -35,6 +35,7 @@ from skyvern.forge.antibot_evidence import run_prompt_evidence_str
 from skyvern.forge.failure_classifier import (
     HAR_ANTI_BOT_DIAGNOSTIC_REASON_CODE,
     bounded_failure_categories,
+    failure_category_for_exception_name,
     with_root_user_errors,
 )
 from skyvern.forge.prompts import prompt_engine
@@ -146,6 +147,7 @@ from skyvern.utils.prompt_engine import load_prompt_with_elements
 from skyvern.utils.strings import generate_random_string
 from skyvern.utils.url_validators import validate_fetch_url
 from skyvern.webeye.actions.actions import ActionType
+from skyvern.webeye.browser_errors import BrowserUnresponsiveError
 from skyvern.webeye.browser_state import BrowserState, get_browser_connection_loss
 from skyvern.webeye.scraper.scraped_page import ScrapedPage
 from skyvern.webeye.utils.page import SkyvernFrame, build_open_tabs_context, capture_open_tab_screenshots
@@ -821,11 +823,13 @@ async def run_task_v2(
         except Exception as e:
             LOG.error("Failed to run task v2", exc_info=True)
             failure_reason = f"Failed to run task 2.0: {str(e)}"
+            unresponsive = isinstance(e, BrowserUnresponsiveError)
             task_v2 = await mark_task_v2_as_failed(
                 task_v2_id,
                 workflow_run_id=task_v2.workflow_run_id,
                 failure_reason=failure_reason,
                 organization_id=organization_id,
+                failure_category=failure_category_for_exception_name(type(e).__name__) if unresponsive else None,
             )
         finally:
             try:

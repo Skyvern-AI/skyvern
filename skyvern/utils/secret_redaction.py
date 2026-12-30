@@ -411,7 +411,9 @@ def _secret_text_redactor(
     match_inside_words: bool = False,
     digits_match_anywhere: bool = False,
     placeholder_ids: Collection[str] = (),
+    other_values: Collection[str] = (),
 ) -> Callable[[str], str] | None:
+    """One of ``other_values`` is only replaced where one of ``secret_values`` cuts it."""
     variants = {
         variant for secret_value in secret_values for variant in expand_secret_encodings(secret_value) if variant
     }
@@ -420,19 +422,30 @@ def _secret_text_redactor(
     pattern = _compiled_secret_pattern(
         frozenset(variants), boundary_all_lengths, match_inside_words, digits_match_anywhere
     )
+    values = frozenset(filter(None, (*secret_values, *other_values)))
+
+    def replace(text: str) -> str:
+        first = pattern.search(text)
+        if first is None:
+            return text
+        spans = _packed_spans(match.span() for match in every_match(pattern, text, first.start()))
+        # A page can write a value in a way that `variants` lacks, such as a number in groups. Where it then begins
+        # with another value or overlaps one, only that other one would be found.
+        return _replace_packed_spans(text, _with_saved_values_they_cut(text, spans, values, ()))
+
     exempt_ids = frozenset(token for token in placeholder_ids if token)
     if match_inside_words or not exempt_ids:
-        return lambda text: pattern.sub(REDACTED_SECRET_PLACEHOLDER, text)
+        return replace
     exempt_pattern = _compiled_placeholder_id_pattern(exempt_ids)
 
     def redact(text: str) -> str:
         segments: list[str] = []
         scanned = 0
         for match in exempt_pattern.finditer(text):
-            segments.append(pattern.sub(REDACTED_SECRET_PLACEHOLDER, text[scanned : match.start()]))
+            segments.append(replace(text[scanned : match.start()]))
             segments.append(match.group())
             scanned = match.end()
-        segments.append(pattern.sub(REDACTED_SECRET_PLACEHOLDER, text[scanned:]))
+        segments.append(replace(text[scanned:]))
         return "".join(segments)
 
     return redact
@@ -476,7 +489,9 @@ class _SavedValueScrub:
                     part = encode(b"\0" * offset + raw).decode()[-(-offset * 8 // 6) : (offset + len(raw)) * 8 // 6]
                     if len(part) >= _MIN_EMBEDDED_BASE64_CHARS:
                         embedded.add(part)
-        self._redact_words = _secret_text_redactor(words, placeholder_ids=placeholder_ids) or (lambda text: text)
+        self._redact_words = _secret_text_redactor(words, placeholder_ids=placeholder_ids, other_values=numbers) or (
+            lambda text: text
+        )
         self._long_number = re.compile(_any_of([text for text in numbers if len(text) >= MIN_UNANCHORED_SECRET_LENGTH]))
         self._embedded = re.compile(_any_of(embedded))
         self._value_or_punctuation = re.compile(rf"({_any_of(whole)})|[\W_]")
@@ -518,7 +533,8 @@ class _SavedValueScrub:
         return found and position == len(text)
 
     def _replace(self, text: str) -> str:
-        return self._long_number.sub(REDACTED_SECRET_PLACEHOLDER, self._redact_words(text))
+        text = self._redact_words(text)
+        return replace_spans(text, (match.span() for match in every_match(self._long_number, text)))
 
 
 # Where a saved value stands alone in text: no letter, digit or `_` touches it, and no `-` or `.` joins it to one. Thai,
@@ -527,11 +543,14 @@ _LETTER = r"(?=\w)[\0-\u0dff\u1e00-\u1fff]"
 # An escape before the value ends in a letter or a digit that is no part of the text, unless it stands for one itself.
 _ESCAPED_LETTER = r"(?:3\d|[46][1-9A-Fa-f]|[57][\dAa]|5[Ff])"
 _ESCAPED_OTHER = rf"(?!{_ESCAPED_LETTER})[0-9A-Fa-f]{{2}}"
-_ALONE_START = (
+_UNTOUCHED_START = (
     rf"(?:(?<!{_LETTER})|(?<=\\[nrt])|(?<=\\x{_ESCAPED_OTHER})|(?<=\\u00{_ESCAPED_OTHER})"
-    rf"|(?<=\\u(?!00)[0-9A-Fa-f]{{4}})|(?<=%{_ESCAPED_OTHER})|(?<=%25{_ESCAPED_OTHER}))(?<!{_LETTER}[-.])"
+    rf"|(?<=\\u(?!00)[0-9A-Fa-f]{{4}})|(?<=%{_ESCAPED_OTHER})|(?<=%25{_ESCAPED_OTHER}))"
 )
-_ALONE_END = rf"(?!{_LETTER}|[-.]{_LETTER}|(?:%(?:25)?|\\x|\\u00){_ESCAPED_LETTER})"
+_UNTOUCHED_END = rf"(?!{_LETTER}|(?:%(?:25)?|\\x|\\u00){_ESCAPED_LETTER})"
+_UNTOUCHED_START_RE, _UNTOUCHED_END_RE = re.compile(_UNTOUCHED_START), re.compile(_UNTOUCHED_END)
+_ALONE_START = rf"{_UNTOUCHED_START}(?<!{_LETTER}[-.])"
+_ALONE_END = rf"{_UNTOUCHED_END}(?![-.]{_LETTER})"
 # A number in an amount, a date or a time, or next to a currency sign on its line, is another number.
 _CURRENCY = "[$¢-¥฿₠-⃀＄￠￡￥￦円元圓원]"
 _NUMBER_START = _ALONE_START + rf"(?<!\d[,/:])(?<!{_CURRENCY})(?<!{_CURRENCY}[^\S\n])(?<!{_CURRENCY}&nbsp;)"
@@ -557,9 +576,19 @@ def _url_branches(text: str) -> list[tuple[str, str]]:
     return [(first, end + rest) for first, end in _url_spellings(text[0])]
 
 
+@dataclasses.dataclass(frozen=True)
+class _SavedValuePatterns:
+    """Every spelling of the values. Words and numbers have their own, because both can begin at the same place."""
+
+    # Fast, so it finds the places. It tries the words before the numbers.
+    anywhere: re.Pattern[str]
+    number: re.Pattern[str]
+    word_alone: re.Pattern[str]
+    number_alone: re.Pattern[str]
+
+
 @functools.lru_cache(maxsize=64)
-def _saved_value_patterns(values: frozenset[str]) -> tuple[re.Pattern[str], re.Pattern[str]]:
-    """Every spelling of the values, and the same where it stands alone. The first is fast, the second decides."""
+def _saved_value_patterns(values: frozenset[str]) -> _SavedValuePatterns:
     # Not `1-2`: the number 12 stands on many pages.
     numbers = {number for text in values if (number := _DIGIT_GROUPING_RE.sub("", text)).isdigit() and len(number) > 2}
     # Only these two: a secret can be a whole JSON file, and the mixed form of each sign costs time.
@@ -575,27 +604,46 @@ def _saved_value_patterns(values: frozenset[str]) -> tuple[re.Pattern[str], re.P
         for text in sorted(numbers, key=len, reverse=True)
     ]
     word, number = _by_first_character(word_branches), _by_first_character(number_branches)
-    return (
-        re.compile(_by_first_character([*word_branches, *number_branches])),
-        re.compile(f"{_ALONE_START}(?:{word}){_ALONE_END}|{_NUMBER_START}(?:{number}){_NUMBER_END}"),
+    return _SavedValuePatterns(
+        anywhere=re.compile(_by_first_character([*word_branches, *number_branches])),
+        number=re.compile(number),
+        word_alone=re.compile(f"{_ALONE_START}(?:{word}){_ALONE_END}"),
+        number_alone=re.compile(f"{_NUMBER_START}(?:{number}){_NUMBER_END}"),
     )
 
 
 def saved_value_redactor(values: Collection[str]) -> Callable[[str], str]:
     """Replaces a saved credential value of any length where it stands alone in text, so a longer word or number that
     holds the same characters stays as it is."""
-    anywhere, alone = _saved_value_patterns(frozenset(values))
+    patterns = _saved_value_patterns(frozenset(values))
 
     def redact(text: str) -> str:
-        if anywhere.search(text) is None:
+        if patterns.anywhere.search(text) is None:
             return text
-        return _replace_spans(text, _saved_value_spans(text, anywhere, alone))
+        return replace_spans(text, _saved_value_spans(text, patterns))
 
     return redact
 
 
-def _saved_value_spans(text: str, anywhere: re.Pattern[str], alone: re.Pattern[str]) -> Iterator[tuple[int, int]]:
-    return (match.span() for start, _ in _every_match(anywhere, text) if (match := alone.match(text, start)))
+def _saved_value_spans(
+    text: str, patterns: _SavedValuePatterns, *, inside_words: bool = False
+) -> Iterator[tuple[int, int]]:
+    """Where a value stands alone. With ``inside_words`` also where a long one is part of a longer word, and where a `-`
+    or `.` joins a short one to a word."""
+    for found in every_match(patterns.anywhere, text):
+        start = found.start()
+        # Both kinds are tried, because a value such as `6431 5278` can also be the start of a longer number.
+        alone = (patterns.word_alone.match(text, start), patterns.number_alone.match(text, start))
+        ends = [match.end() for match in alone if match]
+        if inside_words:
+            inside = (found, patterns.number.match(text, start))
+            end = max(match.end() for match in inside if match)
+            if end - start >= MIN_UNANCHORED_SECRET_LENGTH or (
+                _UNTOUCHED_START_RE.match(text, start) and _UNTOUCHED_END_RE.match(text, end)
+            ):
+                ends.append(end)
+        if ends:
+            yield start, max(ends)
 
 
 def redact_multi_field_totp_artifact_bytes(data: bytes, placeholder_ids: Collection[str] = ()) -> bytes:
@@ -696,7 +744,7 @@ def redact_saved_values_from_json_bytes(data: bytes, values: Collection[str]) ->
     }
     if not _json_text_could_hold_secret(text, {*values, *words}) and redact(text) == text:
         return data
-    anywhere, _ = _saved_value_patterns(frozenset(values))
+    anywhere = _saved_value_patterns(frozenset(values)).anywhere
     redact_json = saved_value_redactor({*values} - _JSON_WORDS)
     scrub = _JsonScrub(redact, redact_json, _secret_documents(values, redact), anywhere)
     return _redact_json_document(data, text, scrub)
@@ -879,6 +927,14 @@ def _load_json_for_redaction(
     return parsed, numbers_replaced
 
 
+def unused_json_key(key: str, used: Collection[str]) -> str:
+    """Values that are keys of one object all get the same placeholder; a number keeps every entry."""
+    if key not in used:
+        return key
+    numbered = (f"{key}#{number}" for number in itertools.count(2))
+    return next(name for name in numbered if name not in used)
+
+
 def _redact_json_value(value: Any, scrub: _JsonScrub, depth: int) -> Any:
     if isinstance(value, str):
         return _redact_json_string(value, scrub, depth)
@@ -887,11 +943,7 @@ def _redact_json_value(value: Any, scrub: _JsonScrub, depth: int) -> Any:
     if isinstance(value, dict):
         walked: dict[str, Any] = {}
         for key, item in value.items():
-            redacted_key = _redact_json_string(key, scrub, depth)
-            if redacted_key in walked:
-                # Values that are keys of one object all get the same placeholder; a number keeps every entry.
-                numbered = (f"{redacted_key}#{number}" for number in itertools.count(2))
-                redacted_key = next(name for name in numbered if name not in walked)
+            redacted_key = unused_json_key(_redact_json_string(key, scrub, depth), walked)
             walked[redacted_key] = _redact_json_value(item, scrub, depth)
         return walked
     if isinstance(value, list):
@@ -1603,34 +1655,41 @@ def _span_end(span: int) -> int:
     return span & _SPAN_END_MASK
 
 
-def _replace_spans(text: str, spans: Iterable[tuple[int, int]]) -> str:
-    return _replace_packed_spans(text, _sorted_ints(_packed_spans(spans)))
+def replace_spans(text: str, spans: Iterable[tuple[int, int]], saved_values: Collection[str] = ()) -> str:
+    """Spans that overlap get one placeholder, and a saved value that a span cuts goes with it."""
+    replaced = _sorted_ints(_packed_spans(spans))
+    if replaced and saved_values:
+        replaced = _with_saved_values_they_cut(text, replaced, saved_values, ())
+    return _replace_packed_spans(text, replaced)
 
 
-def _every_match(pattern: re.Pattern[str], text: str) -> Iterator[tuple[int, int]]:
+def every_match(pattern: re.Pattern[str], text: str, start: int = 0) -> Iterator[re.Match[str]]:
     """Like `finditer`, with the matches that start inside another match."""
-    match = pattern.search(text)
+    match = pattern.search(text, start)
     while match is not None:
-        yield match.span()
+        yield match
         match = pattern.search(text, match.start() + 1)
 
 
 def redact_every_match(
     text: str,
     secret_values: Collection[str],
-    other_patterns: Iterable[re.Pattern[str]],
+    other_spans: Iterable[tuple[int, int]],
     placeholder_ids: Collection[str] | None,
     address_spans: Callable[[str], Iterable[tuple[int, int]]] | None,
 ) -> str:
     """For values that do not know each other, so one can stand inside or across another. All are looked up in the text
     as it came: what is left of a value after another one was replaced would no longer be found. For the same reason the
-    credential shapes go with them, unless ``placeholder_ids`` is None, and what ``address_spans`` finds."""
+    credential shapes go with them, unless ``placeholder_ids`` is None, and what ``address_spans`` finds.
+    ``other_spans`` are where the values stand that are not in ``secret_values``."""
     # The matcher tries every form at every position, so it gets only the forms that the text holds.
     forms = {form for value in secret_values for form in expand_secret_encodings(value) if form and form in text}
-    patterns = [*([_compiled_secret_pattern(frozenset(forms))] if forms else []), *other_patterns]
-    matches = _packed_spans(span for pattern in patterns for span in _every_match(pattern, text))
+    matches = _packed_spans(other_spans)
+    if forms:
+        found_forms = every_match(_compiled_secret_pattern(frozenset(forms)), text)
+        matches += _packed_spans(match.span() for match in found_forms)
     # These also match a value that a URL holds only partly encoded, or after an escape such as `%20`.
-    alone = _packed_spans(_saved_value_spans(text, *_saved_value_patterns(frozenset(secret_values))))
+    alone = _packed_spans(_saved_value_spans(text, _saved_value_patterns(frozenset(secret_values))))
     replaced = _sorted_ints(matches if address_spans is None else matches + alone)
     found = matches + alone
     # An address and a credential seem to end at a space or a quote, which a value inside them can hold, so both are
@@ -1759,6 +1818,23 @@ def _credential_shape_spans(text: str, placeholder_ids: Collection[str]) -> arra
     return _spans_outside_placeholders(text, spans, placeholder_ids) if spans else spans
 
 
+def _credential_spans_around(text: str, values: array, placeholder_ids: Collection[str]) -> array:
+    """The sorted spans of the credentials in the text, also of those that hold one of the values at the sorted spans
+    ``values``: like `redact_every_match`, it also looks at the text with placeholders in their place."""
+    found = _credential_shape_spans(text, placeholder_ids)
+    seen = _replace_packed_spans(text, values)
+    if values:
+        if _is_json_text(text):
+            # On one line, as the indentation of the JSON text says nothing about the lines that a string of it holds.
+            seen = seen.replace("\n", " ").replace("\r", " ")
+        found += _spans_before(_credential_shape_spans(seen, placeholder_ids), values)
+    if REDACTED_SECRET_PLACEHOLDER in seen:
+        seen = seen.replace(REDACTED_SECRET_PLACEHOLDER, _WORD_LIKE_PLACEHOLDER)
+        found += _spans_before(_credential_shape_spans(seen, placeholder_ids), values)
+    # The looks mostly find the same, so each span is kept once.
+    return _sorted_ints(found, unique=True)
+
+
 # Strings and numbers; a number a span covers (`{"pin": 839201}`) is written back as the placeholder string.
 _JSON_KEY_FOLLOWS_RE = re.compile(r"\s*:")
 _JSON_VALUE_TOKEN_RE = re.compile(r'"[^"\\]*(?:\\.[^"\\]*)*+"|-?\d+(?:\.\d+)?(?:[eE][+-]?\d+)?')
@@ -1788,19 +1864,27 @@ def _decoded_offsets(text: str, token_start: int, token_end: int, offsets: Itera
 
 
 def redact_credential_shapes_from_bytes(
-    data: bytes, *, json_document: bool, placeholder_ids: Collection[str] = (), saved_values: Collection[str] = ()
+    data: bytes,
+    *,
+    json_document: bool,
+    placeholder_ids: Collection[str] = (),
+    saved_values: Collection[str] = (),
+    input_spans: Callable[[str], Iterable[tuple[int, int]]] | None = None,
 ) -> bytes:
     """Replace credentials the run never registered (JWTs, auth-scheme and keyword-assigned values, prefixed API keys,
     private keys) with the placeholder. A JSON document is scrubbed string by string, so it stays valid JSON. One of
-    ``saved_values`` that such a credential cuts goes with it, so their own scrub can come later. Raises
-    ScanBudgetExceeded when the scan runs past the budget for the data's size."""
+    ``saved_values``, or of the run's inputs that ``input_spans`` finds in a text, goes with such a credential that cuts
+    it, so their own scrubs can come later. Raises ScanBudgetExceeded when the scan runs past the budget for the data's
+    size."""
     if saved_values:
         # Compiled before the budget starts: for a saved key file this takes longer than the scan.
         _saved_value_patterns(frozenset(saved_values))
         if json_document:
             data = _redact_saved_documents(data, saved_values)
-    with scan_budget(len(data)):
-        return _redact_credential_shapes(data, json_document, placeholder_ids, saved_values)
+    # The search for the inputs and each of the looks for credentials count.
+    looks = 4 if input_spans else 2 if REDACTED_SECRET_PLACEHOLDER.encode() in data else 1
+    with scan_budget(len(data) * looks):
+        return _redact_credential_shapes(data, json_document, placeholder_ids, saved_values, input_spans)
 
 
 def _redact_saved_documents(data: bytes, values: Collection[str]) -> bytes:
@@ -1815,25 +1899,38 @@ def _redact_saved_documents(data: bytes, values: Collection[str]) -> bytes:
     return _redact_json_document(data, text, _JsonScrub(str, str, _secret_documents(documents, str))) or data
 
 
-def _every_saved_value(text: str, patterns: tuple[re.Pattern[str], re.Pattern[str]], json_levels: int) -> array:
-    """The spans of the saved values in the text, in order. JSON text is read string by string, down to
-    ``json_levels``."""
+def _spans_by_token(
+    text: str, find: Callable[[str], Iterable[tuple[int, int]]], json_levels: int, *, only_tokens: bool = False
+) -> array:
+    """What ``find`` finds in the strings and numbers of JSON text, in order."""
     found = array("q")
-    if json_levels and _looks_like_json(text) and _parses_as_json(text.lstrip(_JSON_TEXT_LEADING_CHARS)):
-        for token in _JSON_VALUE_TOKEN_RE.finditer(text):
-            if text[token.start()] == '"':
-                value = _scan_json_string(text, token.start() + 1)[0]
-                found += _encoded_spans(text, *token.span(), _every_saved_value(value, patterns, json_levels - 1))
-        return found
-    anywhere, alone = patterns
-    for start, end in _every_match(anywhere, text):
-        ends = [match.end()] if (match := alone.match(text, start)) else []
-        # A long value also goes inside a longer word.
-        if end - start >= MIN_UNANCHORED_SECRET_LENGTH:
-            ends.append(end)
-        if ends:
-            found.append(start << 32 | max(ends))
+    for token in _JSON_VALUE_TOKEN_RE.finditer(text):
+        token_start, token_end = token.span()
+        if text[token_start] == '"':
+            value = _scan_json_string(text, token_start + 1)[0]
+            spans = _spans_in_text(value, find, json_levels, only_tokens=only_tokens)
+            found += _encoded_spans(text, token_start, token_end, spans)
+        else:
+            found += _packed_spans((token_start + start, token_start + end) for start, end in find(token[0]))
     return found
+
+
+def _spans_in_text(
+    text: str,
+    find: Callable[[str], Iterable[tuple[int, int]]] | None,
+    json_levels: int,
+    *,
+    only_tokens: bool = False,
+) -> array:
+    """What ``find`` finds in the text and, down to ``json_levels``, in the strings and numbers of JSON text, in order.
+    With ``only_tokens`` JSON text is not searched as it stands, where a match can reach over the end of a string."""
+    if find is None:
+        return array("q")
+    is_json = json_levels > 0 and _is_json_text(text)
+    found = array("q") if is_json and only_tokens else _packed_spans(find(text))
+    if is_json:
+        found += _spans_by_token(text, find, json_levels - 1, only_tokens=only_tokens)
+    return _sorted_ints(found, unique=True)
 
 
 def _encoded_spans(text: str, token_start: int, token_end: int, spans: array) -> array:
@@ -1853,10 +1950,22 @@ def _encoded_spans(text: str, token_start: int, token_end: int, spans: array) ->
 
 
 def _with_saved_values_they_cut(
-    text: str, spans: array, saved_values: Collection[str], placeholder_ids: Collection[str], *, json_levels: int = 0
+    text: str,
+    spans: array,
+    saved_values: Collection[str],
+    placeholder_ids: Collection[str],
+    *,
+    inputs: array | None = None,
+    json_levels: int = 0,
 ) -> array:
-    """The sorted spans, and each saved value that one of them cuts: what is left of it would no longer be found."""
-    found = _every_saved_value(text, _saved_value_patterns(frozenset(saved_values)), json_levels)
+    """The sorted spans, and each saved value and each of ``inputs`` that one of them cuts: what is left of it would no
+    longer be found."""
+    found = array("q", inputs or ())
+    if saved_values:
+        patterns = _saved_value_patterns(frozenset(saved_values))
+        find = functools.partial(_saved_value_spans, patterns=patterns, inside_words=True)
+        found += _spans_in_text(text, find, json_levels, only_tokens=True)
+    found = _sorted_ints(found)
     union, cut = _span_union(spans), array("q")
     # Values that overlap each other go together.
     for value in _span_union(found):
@@ -1869,22 +1978,29 @@ def _with_saved_values_they_cut(
 
 
 def _redact_credential_shapes(
-    data: bytes, json_document: bool, placeholder_ids: Collection[str], saved_values: Collection[str]
+    data: bytes,
+    json_document: bool,
+    placeholder_ids: Collection[str],
+    saved_values: Collection[str],
+    input_spans: Callable[[str], Iterable[tuple[int, int]]] | None,
 ) -> bytes:
     text = data.decode("utf-8", errors="replace")
-    spans = _credential_shape_spans(text, placeholder_ids)
+    if input_spans and json_document and _parses_as_json(text):
+        inputs = _spans_by_token(text, input_spans, _MAX_NESTED_JSON_TEXT_DEPTH)
+    else:
+        inputs = _spans_in_text(text, input_spans, 0)
+    spans = _credential_spans_around(text, inputs, placeholder_ids)
     if not spans:
         return data
-    spans = _sorted_ints(spans, unique=True)
     if json_document and _parses_as_json(text):
         within = _sorted_ints(array("q", _spans_within_one_value(text, spans)), unique=True)
         touched = _span_union(spans)
-        del spans
-        builder = _json_with_strings_scrubbed(text, touched, within, placeholder_ids, saved_values)
+        del spans, inputs
+        builder = _json_with_strings_scrubbed(text, touched, within, placeholder_ids, saved_values, input_spans)
         del touched, within
         return _encode_json_text(text if builder is None else builder.build())
-    if saved_values:
-        spans = _with_saved_values_they_cut(text, spans, saved_values, placeholder_ids)
+    if saved_values or inputs:
+        spans = _with_saved_values_they_cut(text, spans, saved_values, placeholder_ids, inputs=inputs)
     return _replace_packed_spans(text, spans).encode()
 
 
@@ -1894,6 +2010,10 @@ def _parses_as_json(text: str) -> bool:
     except (ValueError, RecursionError):
         return False
     return True
+
+
+def _is_json_text(text: str) -> bool:
+    return _looks_like_json(text) and _parses_as_json(text.lstrip(_JSON_TEXT_LEADING_CHARS))
 
 
 def _spans_within_one_value(text: str, spans: array) -> Iterator[int]:
@@ -1922,7 +2042,12 @@ def _spans_within_one_value(text: str, spans: array) -> Iterator[int]:
 
 
 def _json_with_strings_scrubbed(
-    text: str, touched: array, spans: array, placeholder_ids: Collection[str], saved_values: Collection[str]
+    text: str,
+    touched: array,
+    spans: array,
+    placeholder_ids: Collection[str],
+    saved_values: Collection[str],
+    input_spans: Callable[[str], Iterable[tuple[int, int]]] | None,
 ) -> TextBuilder | None:
     """The text with its scrubbed strings, still in pieces so the caller can free the spans before joining them; None
     when no string changes. ``touched`` is the union of the spans found in the whole text; ``spans`` are those that
@@ -1963,7 +2088,8 @@ def _json_with_strings_scrubbed(
                 covering.extend(_span_union(spans))
             return json.dumps(REDACTED_SECRET_PLACEHOLDER) if _overlaps(covering, token_start, token_end) else None
         value = _scan_json_string(text, token_start + 1)[0]
-        value_spans = _credential_shape_spans(value, placeholder_ids)
+        inputs = _spans_in_text(value, input_spans, _MAX_NESTED_JSON_TEXT_DEPTH)
+        value_spans = _credential_spans_around(value, inputs, placeholder_ids)
         first = bisect.bisect_right(spans, token_start, key=_span_start)
         inside = range(first, bisect.bisect_left(spans, token_end - 1, key=_span_start))
         inside_ends = array("q", (end for index in inside if (end := spans[index] & _SPAN_END_MASK) < token_end))
@@ -1979,11 +2105,16 @@ def _json_with_strings_scrubbed(
                     _decoded_offsets(text, token_start, token_end, _sorted_ints(inside_ends)),
                 )
             )
-            merged = heapq.merge(_sorted_ints(value_spans), mapped)
-            if not saved_values:
+            merged = heapq.merge(value_spans, mapped)
+            if not saved_values and not inputs:
                 return value, merged
             return value, _with_saved_values_they_cut(
-                value, array("q", merged), saved_values, placeholder_ids, json_levels=_MAX_NESTED_JSON_TEXT_DEPTH
+                value,
+                array("q", merged),
+                saved_values,
+                placeholder_ids,
+                inputs=inputs,
+                json_levels=_MAX_NESTED_JSON_TEXT_DEPTH,
             )
         # A span wholly inside the string whose keyword sits outside it, as in `"password": "..."`, takes the whole value.
         if inside_ends or crossed(token_start, token_end):

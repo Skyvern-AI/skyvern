@@ -548,6 +548,7 @@ from skyvern.webeye.actions.key_names import NON_TYPING_KEYS, split_key_chord
 from skyvern.webeye.browser_artifacts import DownloadBinding
 from skyvern.webeye.browser_driver_errors import is_driver_error, is_post_dispatch_click_timeout
 from skyvern.webeye.browser_engine import is_any_engine_error
+from skyvern.webeye.browser_errors import BrowserUnresponsiveError
 from skyvern.webeye.browser_factory import rebind_download_dir
 from skyvern.webeye.browser_object_predicates import is_page_like
 from skyvern.webeye.browser_state import (
@@ -2821,7 +2822,7 @@ class Block(BaseModel, abc.ABC):
             if browser_lost:
                 error_codes = [*error_codes, BROWSER_CONNECTION_LOST_ERROR_CODE]
 
-            return await self.build_block_result(
+            result = await self.build_block_result(
                 success=False,
                 failure_reason=failure_reason,
                 status=BlockStatus.failed,
@@ -2830,6 +2831,10 @@ class Block(BaseModel, abc.ABC):
                 error_codes=error_codes or None,
                 can_continue_after_failure=False if browser_lost else can_continue_after_failure,
             )
+            if isinstance(e, BrowserUnresponsiveError):
+                # Typed, because the text model reads this fixed reason as an error of the model or the website.
+                return replace(result, failure_category=failure_category_for_exception_name(type(e).__name__))
+            return result
         finally:
             if download_timeout_context is not None:
                 download_timeout_context.download_timeout = prev_download_timeout
@@ -13113,6 +13118,13 @@ async def wrapper({default_args}):
                     CODE_BLOCK_BROWSER_CAPTURE_FAILED_ERROR_CODE,
                 )
                 # Typed, because the text model reads this fixed reason as a website error.
+                failure_category = failure_category_for_exception_name(type(exc).__name__)
+            elif isinstance(exc, BrowserUnresponsiveError):
+                consequence = "stopped before its first page navigation" if code_started else "did not run"
+                browser_failure = (
+                    f"{exc.message}, so the code block {consequence}.",
+                    CODE_BLOCK_BROWSER_NOT_ACQUIRED_ERROR_CODE,
+                )
                 failure_category = failure_category_for_exception_name(type(exc).__name__)
         if not browser_state:
             failure_reason, error_code = browser_failure
