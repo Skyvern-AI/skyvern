@@ -115,7 +115,8 @@ REFUSALS = {
     "no_frame": "There is no current screenshot, so nothing was sent. Take a screenshot.",
     "input_expired": "The action took too long to reach the machine, so nothing was sent. Take a new screenshot.",
     "not_ready": "The machine was not ready, so nothing was sent. Wait, then take a new screenshot.",
-    "invalid_action": "The machine refused this action as invalid, so nothing was sent.",
+    "invalid_action": "This machine cannot press one of those keys, or cannot type one of those characters into this "
+    "window, so nothing was sent. Take a new screenshot.",
     "invalid_frame": "The machine sent a screenshot that could not be read. Take a new screenshot.",
     "frame_too_large": "The machine's screenshot was too large to send. Take a new screenshot.",
     "held_keys_unsupported": "This machine cannot hold keys during a click, so nothing was sent.",
