@@ -835,7 +835,7 @@ function ReadyMadeAgentIntro({
         </div>
         <TemplateInputsCard
           original
-          onRun={(values, pressedOn) => copyAndRun(workflow, values, pressedOn)}
+          onRun={(...pressed) => copyAndRun(workflow, ...pressed)}
         />
       </div>
     </div>

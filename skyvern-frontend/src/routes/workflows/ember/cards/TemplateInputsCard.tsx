@@ -23,10 +23,12 @@ import {
 import { cn, isRecord } from "@/util/utils";
 
 import { CredentialsModal } from "@/routes/credentials/CredentialsModal";
+import { redactedExample } from "@/routes/discover/templateCatalog";
 import { useWorkflowPermanentId } from "@/routes/workflows/WorkflowPermanentIdContext";
 
 import { useSaveWorkflow } from "../../editor/hooks/useSaveWorkflow";
 import {
+  type Marks,
   placeInHistory,
   useRunReadyMadeAgent,
 } from "../../hooks/useRunReadyMadeAgent";
@@ -160,7 +162,8 @@ type Edits = Record<string, string | undefined>;
 function toField(
   parameter: ParametersState[number],
   edits: Edits,
-  original: boolean,
+  // Set for our original: the app has the examples of its hidden inputs.
+  originalId: string | undefined,
 ) {
   const login =
     parameter.parameterType === "credential" &&
@@ -176,18 +179,26 @@ function toField(
     : login
       ? parameter.credentialId
       : undefined;
-  const stored = hidden ? undefined : defaultValue;
-  const storedText = toText(stored);
   const dataType = "dataType" in parameter ? parameter.dataType : undefined;
+  const stored = hidden
+    ? redactedExample(originalId, parameter.key, dataType)
+    : defaultValue;
+  const storedText = toText(stored);
   const edit = Object.prototype.hasOwnProperty.call(edits, editKey)
     ? edits[editKey]
     : undefined;
   const typed = edit === storedText ? undefined : edit;
   const value = typed ?? storedText;
+  // Nothing says what an empty hidden JSON input holds, so it takes both: a list, one on each line, or JSON.
+  const isList = hidden
+    ? dataType === WorkflowParameterValueType.JSON &&
+      isTextList(defaultValue || []) &&
+      !/^\s*[[{]/.test(value)
+    : isTextList(stored);
   const byType: FieldKind = login
     ? "login"
     : isInput
-      ? isTextList(stored)
+      ? isList
         ? "list"
         : (KINDS[parameter.dataType] ?? "elsewhere")
       : "elsewhere";
@@ -205,10 +216,11 @@ function toField(
     value,
     storedText,
     hidden,
+    mark: isInput ? parameter.sensitivity : undefined,
     edited: typed !== undefined,
     hasStoredValue:
       isVaultLoginSetUp(parameter) ||
-      (hidden && !original && defaultValue != null && defaultValue !== ""),
+      (hidden && !originalId && defaultValue != null && defaultValue !== ""),
     // What the run gets: the stored value as it is, unless something was typed. Without a login it gets null:
     // the server runs an agent without one only if its default is null, not an empty text.
     sent: login
@@ -233,7 +245,7 @@ function toField(
 function toFields(
   parameters: ParametersState,
   edits: Edits,
-  original: boolean,
+  originalId: string | undefined,
 ) {
   const inputs = parameters
     .filter(
@@ -241,7 +253,7 @@ function toFields(
         parameter.parameterType === "workflow" ||
         parameter.parameterType === "credential",
     )
-    .map((parameter) => toField(parameter, edits, original));
+    .map((parameter) => toField(parameter, edits, originalId));
   const needsNoLogin = onSamplePage(
     inputs.filter((field) => !field.hidden).map((field) => field.value),
   );
@@ -369,6 +381,7 @@ type Props = {
   onRun: (
     values: Record<string, unknown>,
     pressedOn: string,
+    marks: Marks,
   ) => Promise<unknown>;
   // Our original can't be saved: the copy that onRun makes takes the values.
   original?: boolean;
@@ -401,7 +414,8 @@ function TemplateInputsCard({ onRun, original = false }: Props) {
   const cardRef = useRef<HTMLDivElement>(null);
   const cardId = useId();
 
-  const fields = toFields(parameters, edits, original);
+  const originalId = original ? workflowPermanentId : undefined;
+  const fields = toFields(parameters, edits, originalId);
   const edited = fields.some((field) => field.edited);
   const savable = fields.filter((field) => field.edited && !field.hidden);
   const hasInvalidEdit = fields.some((field) => field.error !== null);
@@ -518,7 +532,7 @@ function TemplateInputsCard({ onRun, original = false }: Props) {
           return;
         }
         // The YAML that was saved along may have changed what an input is, or whether it's hidden.
-        current = toFields(inputs.parameters, hiddenEdits, original);
+        current = toFields(inputs.parameters, hiddenEdits, originalId);
         if (current.some((field) => isMissing(field) || field.error !== null)) {
           return;
         }
@@ -526,6 +540,7 @@ function TemplateInputsCard({ onRun, original = false }: Props) {
       await onRun(
         Object.fromEntries(current.map((field) => [field.key, field.sent])),
         pressedOn,
+        Object.fromEntries(current.map((field) => [field.key, field.mark])),
       );
     } catch {
       // Said already, by the copy or by the run.
@@ -652,6 +667,14 @@ function TemplateInputsCard({ onRun, original = false }: Props) {
                     {...inputProps}
                     type="password"
                     autoComplete="new-password"
+                    // Our example is readable, and gone with the first letter: a rest of it between the dots
+                    // would go unnoticed.
+                    {...(!(field.editKey in edits) &&
+                      field.value !== "" && {
+                        value: "",
+                        placeholder: field.value,
+                        className: "placeholder:text-foreground",
+                      })}
                     onChange={(event) =>
                       setEdit(field.editKey, event.target.value)
                     }
