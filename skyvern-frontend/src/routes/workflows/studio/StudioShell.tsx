@@ -36,7 +36,6 @@ import { usePageSlots } from "@/store/PageSlots";
 import { useTriggerFocusStore } from "@/store/TriggerFocusStore";
 import { cn } from "@/util/utils";
 
-import { workflowBlockTitle } from "../editor/nodes/types";
 import { WorkflowBlockIcon } from "../editor/nodes/WorkflowBlockIcon";
 import { deriveDropIndicator } from "../editor/sortable/dropIndicator";
 import { EmberMarkdown } from "../ember/EmberMarkdown";
@@ -58,6 +57,7 @@ import { BrowserTab } from "./BrowserTab";
 import { EditorTab, type StudioWorkspaceProps } from "./EditorTab";
 import { RunTab } from "./RunTab";
 import { RunPaneViewToggles } from "./runview/RunPaneHeader";
+import { nameOf } from "./runview/useBlockView";
 import { StudioBrowserStream } from "./StudioBrowserStream";
 import {
   PANE_HEADER_ICON_BUTTON_CLASS,
@@ -484,10 +484,7 @@ function BrowserStudioPane(
                   className="size-3.5 text-muted-foreground"
                 />
               ),
-              label:
-                iteration?.title ??
-                block.label ??
-                workflowBlockTitle[block.block_type],
+              label: iteration?.title ?? nameOf(block, visuals.timeline),
             }
           : null
       }

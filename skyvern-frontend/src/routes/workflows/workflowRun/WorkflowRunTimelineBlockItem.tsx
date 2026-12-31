@@ -29,13 +29,12 @@ import { cn } from "@/util/utils";
 import { workflowBlockTitle } from "../editor/nodes/types";
 import { WorkflowBlockIcon } from "../editor/nodes/WorkflowBlockIcon";
 import { ToolCallIcon } from "../editor/nodes/AgentStepNode/ToolCallIcon";
+import { callName, callSummary } from "../studio/runview/agentCallWords";
 import { blockTag, loopIterationTitle } from "../studio/runview/blockViews";
 import {
   type AgentStepTrailEntry,
   agentStepCallActions,
   agentStepTrail,
-  toolCallSummary,
-  toolCallTitle,
 } from "../studio/agentStepTrail";
 import {
   useAgentStepOwnsSelectedCall,
@@ -482,8 +481,8 @@ function AgentStepCallRow({
   const isSelected =
     selectedCall?.workflowRunBlockId === agentStep.workflow_run_block_id &&
     selectedCall.index === entry.call.index;
-  const title = toolCallTitle(entry.call);
-  const summary = toolCallSummary(entry.call);
+  const title = callName(entry.call);
+  const summary = callSummary(entry.call);
   const callActions = useMemo(
     () => agentStepCallActions(agentStep, entry.call).reverse(),
     [agentStep, entry.call],
@@ -562,7 +561,7 @@ function AgentStepBlockCall({
       subItems={child.children}
       hideActionIndex
       agentStepCall={{
-        title: toolCallTitle(entry.call),
+        title: callName(entry.call),
         select: () => selectCall(agentStep, entry),
       }}
     />

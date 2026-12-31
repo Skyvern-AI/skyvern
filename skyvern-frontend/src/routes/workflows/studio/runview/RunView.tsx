@@ -126,7 +126,7 @@ import {
 } from "./RunFailurePresentation";
 import { resolveEditorSelectionPin } from "./editorSelectionPin";
 import { frameOf } from "./blockViews";
-import { useBlockView } from "./useBlockView";
+import { definitionOf, useBlockView } from "./useBlockView";
 import { resolveTimelineBlockJumpNodeId } from "./timelineBlockJump";
 
 const RECOVERY_GUIDANCE_TREATMENT_SURFACE_FLAG =
@@ -758,6 +758,7 @@ export function RunView({
     resolveCardSelection(activeItem, cardTimeline)?.block ?? null;
   const cardBlockId = cardBlock?.workflow_run_block_id ?? null;
   const cardView = useBlockView(cardBlock, cardTimeline, workflowRun);
+  const cardDefinition = definitionOf(cardBlock, workflowRun, cardTimeline);
   const {
     blockResult,
     setView: setBrowserView,
@@ -1370,7 +1371,11 @@ export function RunView({
               activeItem={activeItem}
               timeline={cardTimeline}
               runFinalized={finalized}
-              definitionBlocks={workflow?.workflow_definition?.blocks}
+              definitionBlocks={
+                cardDefinition
+                  ? [cardDefinition]
+                  : workflow?.workflow_definition?.blocks
+              }
               runParameters={runInputs.parameters}
               view={cardView}
               inPane={inPane}

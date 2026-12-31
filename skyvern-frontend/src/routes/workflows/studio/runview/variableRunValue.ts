@@ -144,6 +144,7 @@ function valueAtPath(value: unknown, path: Array<PathSegment>): unknown {
 }
 
 const URL_PATTERN = /^(?:https?|s3|file):\/\//i;
+const UPLOADED_FILE_ID = /^file_\d{1,20}$/;
 
 function fileName(url: string): string {
   try {
@@ -556,11 +557,11 @@ function fileInValue(value: unknown): RunFile | null {
   }
   if (Array.isArray(value)) return fileInValue(value[0]);
   if (!isRecord(value)) return null;
+  // The server reads a downloaded file before any other address in the value.
   return (
+    fileInValue(value.downloaded_files) ??
     fileInRecord(value) ??
-    fileInValue(
-      value.downloaded_files ?? value.downloaded_file_urls ?? value.value,
-    )
+    fileInValue(value.downloaded_file_urls ?? value.value)
   );
 }
 
@@ -626,7 +627,7 @@ function resolveRunFile(setting: string, scope: RunValueScope): RunFile | null {
       case "loop_item":
         return valueAtPath(loopItem(scope), path);
       default:
-        return null;
+        return UPLOADED_FILE_ID.test(text) ? text : null;
     }
   };
   const found = fileInValue(readValue());
@@ -758,6 +759,7 @@ export {
   CONFIGURED_CREDENTIALS_HEADING,
   CONFIGURED_CREDENTIALS_NOTE,
   CREDENTIAL_HEADING,
+  nameInAddress,
   referenceRoot,
   RunValueSourcesContext,
   resolvePillTarget,

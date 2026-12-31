@@ -259,6 +259,25 @@ function SavedFile({
   return content;
 }
 
+/** A PDF that the step only read. Once it is open, the pane draws it as in every other run. */
+function ClosedPdf({
+  name,
+  blockId,
+}: {
+  name: string | null;
+  blockId: string;
+}) {
+  const openFile = useRunViewStore((s) => s.openFile);
+  return (
+    <ClosedFile
+      file={{ name: name ?? "PDF", size: null, note: null, href: null }}
+      blockId={blockId}
+      multiple={false}
+      onOpen={() => openFile(fileKey(blockId, 0))}
+    />
+  );
+}
+
 export function SavedFiles({ result }: { result: BlockInPane }) {
   const { block, view } = result;
   if (!view) return null;
@@ -266,6 +285,7 @@ export function SavedFiles({ result }: { result: BlockInPane }) {
     part.kind === "files" ? part.files : [],
   );
   const multiple = files.length > 1;
+  const pdf = files.length === 0 ? view.pages[0] : undefined;
   return (
     <div className="flex size-full min-w-0 flex-col gap-5 overflow-auto p-6 text-foreground">
       {view.failed ? (
@@ -274,9 +294,12 @@ export function SavedFiles({ result }: { result: BlockInPane }) {
           reason={view.sentence}
           detail={view.detail}
         />
-      ) : !files.length ? (
+      ) : !files.length && !pdf ? (
         <p className="m-auto text-sm text-muted-foreground">{view.sentence}</p>
       ) : null}
+      {pdf && (
+        <ClosedPdf name={pdf.name} blockId={block.workflow_run_block_id} />
+      )}
       {files.length > 0 && (
         <div
           className={cn(

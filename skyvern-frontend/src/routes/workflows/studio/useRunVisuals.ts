@@ -21,7 +21,7 @@ import {
   isWorkflowRunBlock,
   WorkflowRunTimelineItem,
 } from "@/routes/workflows/types/workflowRunTypes";
-import { useRunViewStore } from "@/store/RunViewStore";
+import { fileKey, useRunViewStore } from "@/store/RunViewStore";
 
 import { useWorkflowRunTimelineQuery } from "../hooks/useWorkflowRunTimelineQuery";
 import { useWorkflowRunWithWorkflowQuery } from "../hooks/useWorkflowRunWithWorkflowQuery";
@@ -206,8 +206,10 @@ export function useRunVisuals(
   const picturedItem =
     iteration?.block &&
     !frameOf(iteration.block) &&
-    paneOf(iteration.block, definitionOf(iteration.block, workflowRun)) ===
-      "result"
+    paneOf(
+      iteration.block,
+      definitionOf(iteration.block, workflowRun, timeline),
+    ) === "result"
       ? pinnedItem
       : activeItem;
 
@@ -278,11 +280,15 @@ export function useRunVisuals(
       activeItem.action_type !== ActionTypes.NullAction
     )
       return null;
-    return block && paneOf(block, definitionOf(block, workflowRun)) === "result"
+    return block &&
+      paneOf(block, definitionOf(block, workflowRun, timeline)) === "result"
       ? block
       : null;
   }, [activeItem, timeline, withBlockResult, workflowRun, iteration]);
-  const definition = definitionOf(selectedBlock, workflowRun);
+  const definition = useMemo(
+    () => definitionOf(selectedBlock, workflowRun, timeline),
+    [selectedBlock, workflowRun, timeline],
+  );
   const pane = selectedBlock && paneOf(selectedBlock, definition);
   const frame = selectedBlock
     ? (frameOf(selectedBlock) ?? (iteration ? ROUND_FRAME : undefined))
@@ -312,11 +318,14 @@ export function useRunVisuals(
     isMarkedAbove(workflowRun) || hasInputMarked(workflowRun, ["redacted"]);
   const hidesFiles = filesStayClosed(workflowRun);
   const firstPage = blockView?.pages[0]?.path ?? null;
-  // A file that the step made opens only after a click, and is not loaded before it.
-  const closed =
-    hidesFiles &&
-    firstPage !== null &&
-    Boolean(blockView?.made.some(({ kind }) => kind === "files"));
+  const madeFiles = blockView?.made.some(({ kind }) => kind === "files");
+  const opened = useRunViewStore(
+    (s) =>
+      selectedBlock !== null &&
+      s.openedFiles.includes(fileKey(selectedBlock.workflow_run_block_id, 0)),
+  );
+  // A file opens only after a click, and is not loaded before it. The step's own files stay in their cards after it.
+  const closed = hidesFiles && firstPage !== null && (madeFiles || !opened);
   const firstFile = closed ? null : firstPage;
   const { data: filePages, isPending: filePagesPending } =
     useFilePages(firstFile);
