@@ -4,7 +4,6 @@ from copy import deepcopy
 from typing import Any
 
 import structlog
-import yaml
 from pydantic import ValidationError
 
 from skyvern.forge.sdk.workflow.models.parameter import ParameterType, WorkflowParameterSensitivity
@@ -12,6 +11,7 @@ from skyvern.forge.sdk.workflow.models.workflow import Workflow
 from skyvern.forge.sdk.workflow.private_settings import strip_private_workflow_settings
 from skyvern.forge.sdk.workflow.secret_encryption import mask_workflow_definition_secrets
 from skyvern.schemas.workflows import BlockType, WorkflowCreateYAMLRequest
+from skyvern.utils.yaml_loader import dump_escaped_yaml
 
 LOG = structlog.get_logger()
 
@@ -129,4 +129,4 @@ def workflow_to_authoring_yaml(workflow: Workflow) -> str:
             exc_info=True,
         )
         yaml_data = request_data
-    return yaml.safe_dump(yaml_data, sort_keys=False)
+    return dump_escaped_yaml(yaml_data)

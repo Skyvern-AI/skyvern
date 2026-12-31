@@ -75,7 +75,14 @@ from skyvern.schemas.workflows import (
 )
 from skyvern.utils.secret_headers import SECRET_HEADER_MASK, merge_masked_headers
 from skyvern.utils.secret_scrub import MIN_PERSISTED_REDACTION_LENGTH
-from skyvern.utils.yaml_loader import _YAML_NO_FOLD_WIDTH, NoDatesSafeLoader, dump_workflow_yaml, safe_load_no_dates
+from skyvern.utils.yaml_loader import (
+    _YAML_NO_FOLD_WIDTH,
+    compose_no_dates,
+    dump_escaped_yaml,
+    dump_workflow_yaml,
+    safe_load_no_dates,
+    scan_tokens,
+)
 
 LOG = structlog.get_logger()
 
@@ -666,7 +673,7 @@ def _yaml_bool_setting(workflow_yaml: str | None, setting_name: str) -> bool | N
     if not workflow_yaml:
         return None
     try:
-        parsed = yaml.safe_load(workflow_yaml)
+        parsed = safe_load_no_dates(workflow_yaml)
     except yaml.YAMLError:
         return None
     if not isinstance(parsed, dict):
@@ -749,7 +756,7 @@ def workflow_yaml_title(workflow_yaml: str | None) -> str | None:
     if not workflow_yaml:
         return None
     try:
-        parsed = yaml.safe_load(workflow_yaml)
+        parsed = safe_load_no_dates(workflow_yaml)
     except yaml.YAMLError:
         return None
     if not isinstance(parsed, dict):
@@ -825,7 +832,7 @@ def _secret_field_counts(
 def _text_outside_scalars(text: str) -> str:
     # A scalar's spelling changes with its quoting, so a re-quoted value the bases hold must not count here.
     pieces, end = [], 0
-    for token in yaml.scan(text, Loader=yaml.BaseLoader):
+    for token in scan_tokens(text):
         if isinstance(token, yaml.ScalarToken):
             start_mark, end_mark = token.start_mark, token.end_mark
             # The stubs type a token's marks as optional, but the scanner sets both on every token it yields.
@@ -852,34 +859,53 @@ def new_secret_field_locations(
     # A folded or plain multi-line scalar composes a value's line breaks to spaces.
     forms = {value: {value, " ".join(value.splitlines())} for value in values}
     try:
-        candidate = _secret_field_counts(yaml.compose(candidate_yaml, Loader=yaml.BaseLoader), forms)
+        candidate = _secret_field_counts(compose_no_dates(candidate_yaml), forms)
     except yaml.YAMLError:
         return []
-    bases: list[tuple[str, Counter[tuple[SecretFieldLocation, str]]]] = []
+    bases: dict[str, Counter[tuple[SecretFieldLocation, str]]] = {}
     for base_yaml in base_yamls:
         if not base_yaml:
             LOG.info("ember secret-field check counts a missing base workflow as empty")
             continue
+        if base_yaml in bases:
+            continue
         try:
-            bases.append((base_yaml, _secret_field_counts(yaml.compose(base_yaml, Loader=yaml.BaseLoader), forms)))
+            bases[base_yaml] = _secret_field_counts(compose_no_dates(base_yaml), forms)
         except yaml.YAMLError:
             LOG.warning("ember secret-field check counts an unparseable base workflow as empty")
     locations = sorted(
         {
             location
             for (location, value), occurrences in candidate.items()
-            if occurrences > max((base[(location, value)] for _, base in bases), default=0)
+            if occurrences > max((base[(location, value)] for base in bases.values()), default=0)
         }
     )
-    if not locations:
+    if locations:
+        return locations
+    # The text outside the scalars is pieces of the raw text joined by newlines, so only these values can occur there.
+    possible = {value for value in values if all(line in candidate_yaml for line in value.split("\n"))}
+    if not possible:
+        return []
+    try:
         candidate_outside = _text_outside_scalars(candidate_yaml)
-        base_outsides = [_text_outside_scalars(base_yaml) for base_yaml, _ in bases]
-        if any(
-            candidate_outside.count(value) > max((outside.count(value) for outside in base_outsides), default=0)
-            for value in values
-        ):
-            return [UNPARSED_TEXT_LOCATION]
-    return locations
+    except yaml.YAMLError:
+        # libyaml can compose text that PyYAML cannot scan.
+        return [UNPARSED_TEXT_LOCATION]
+    outside = {value: occurrences for value in possible if (occurrences := candidate_outside.count(value))}
+    if not outside:
+        return []
+    base_outsides = []
+    for base_yaml in bases:
+        try:
+            base_outsides.append(_text_outside_scalars(base_yaml))
+        except yaml.YAMLError:
+            LOG.warning("ember secret-field check counts an unparseable base workflow as empty")
+    if any(
+        occurrences > max((base_outside.count(value) for base_outside in base_outsides), default=0)
+        for value, occurrences in outside.items()
+    ):
+        return [UNPARSED_TEXT_LOCATION]
+    return []
 
 
 def _ember_yaml_request(workflow_yaml: str, *, bind_parameters: bool = True) -> WorkflowCreateYAMLRequest:
@@ -924,7 +950,8 @@ def ember_round_trip_definition(definition: WorkflowDefinition, *, workflow_id: 
     # Legacy rows can carry version 1 beside stitched next_block_label routing, which validation rejects;
     # letting validation derive the version again round-trips them.
     workflow_definition.pop("version", None)
-    workflow_yaml = yaml.safe_dump({"title": "", "workflow_definition": workflow_definition}, sort_keys=False)
+    # Not dump_workflow_yaml: its unescaped U+0085 reloads as a space, so two different blocks could compare equal.
+    workflow_yaml = dump_escaped_yaml({"title": "", "workflow_definition": workflow_definition})
     return _ember_definition_from_yaml(workflow_yaml, workflow_id, previous_definition=definition)[1]
 
 
@@ -1143,14 +1170,6 @@ def _mapping_node_value(node: Node | None, key: str) -> tuple[ScalarNode, Node] 
     return None
 
 
-def _compose_workflow_yaml(stored_yaml: str) -> Node | None:
-    loader = NoDatesSafeLoader(stored_yaml)
-    try:
-        return loader.get_single_node()
-    finally:
-        loader.dispose()  # type: ignore[no-untyped-call]
-
-
 def _node_location_by_label(root: Node | None, label: str) -> WorkflowBlockNodeLocation:
     locations = workflow_block_node_locations(root)
     matches = [location for location in locations if _node_label(location.block) == label]
@@ -1172,7 +1191,7 @@ def _node_label(block: MappingNode) -> str | None:
 
 def _code_scalar_source(stored_yaml: str, label: str) -> tuple[Node, ScalarNode, int]:
     """Locate one existing block's code using PyYAML's parser-owned source marks."""
-    root = _compose_workflow_yaml(stored_yaml)
+    root = compose_no_dates(stored_yaml)
     if root is None or not workflow_block_node_locations(root):
         raise BlockEditError("The stored workflow has no workflow_definition.blocks to edit.")
     location = _node_location_by_label(root, label)
@@ -1355,7 +1374,7 @@ def _render_node_replacement(stored_yaml: str, value_node: Node, value: Any, min
 
 
 def _replace_block_fields_source(stored_yaml: str, label: str, fields: dict[str, Any]) -> str:
-    root = _compose_workflow_yaml(stored_yaml)
+    root = compose_no_dates(stored_yaml)
     if root is None:
         raise BlockEditError("The stored workflow has no workflow_definition.blocks to edit.")
     location = _node_location_by_label(root, label)
@@ -1740,7 +1759,7 @@ def add_block_to_workflow(
 
     if parameters:
         _merge_new_workflow_parameters(parsed, parameters)
-    return yaml.safe_dump(parsed, sort_keys=False)
+    return dump_escaped_yaml(parsed)
 
 
 def _node_parameter_key(node: Node) -> str | None:
@@ -1810,7 +1829,7 @@ def delete_block_from_workflow(stored_yaml: str, label: str, *, remove_parameter
                 f"The workflow declares: {', '.join(sorted(declared)) or 'none'}."
             )
 
-    root = _compose_workflow_yaml(stored_yaml)
+    root = compose_no_dates(stored_yaml)
     if root is None:
         raise BlockEditError("The stored workflow has no workflow_definition.blocks to edit.")
     target = _node_location_by_label(root, label)

@@ -4,17 +4,22 @@ from __future__ import annotations
 
 import ast
 import json
+import pickle
 import re
 import textwrap
 from collections import Counter
 from collections.abc import Iterable, Iterator, Mapping
 from copy import deepcopy
 from dataclasses import asdict, dataclass, field, fields, replace
+from hashlib import sha256
 from pathlib import PurePosixPath
+from threading import Lock
 from typing import Any, Literal, Protocol, runtime_checkable
 from urllib.parse import urlparse
+from uuid import uuid4
 
 import structlog
+from cachetools import LRUCache, cached
 
 try:
     from bs4 import BeautifulSoup  # type: ignore[import-not-found]
@@ -1555,14 +1560,52 @@ def _producer_shape(config: dict[str, JsonValue]) -> JsonValue:
     return _without_per_version_parameter_ids({key: value for key, value in config.items() if key not in ignored})
 
 
+# Ember's save path mints a new id for every branch, so a conditional always counts as changed between two conversions.
+# Remembered shapes repeat their ids and would make it look unchanged.
+def _with_new_branch_ids(shape: JsonValue) -> JsonValue:
+    if not isinstance(shape, dict):
+        return shape
+    renewed = dict(shape)
+    branches = shape.get("branch_conditions")
+    if shape.get("block_type") == "conditional" and isinstance(branches, list):
+        renewed["branch_conditions"] = [
+            {**branch, "id": str(uuid4())} if isinstance(branch, dict) else branch for branch in branches
+        ]
+    loop_blocks = shape.get("loop_blocks")
+    if isinstance(loop_blocks, list):
+        renewed["loop_blocks"] = [_with_new_branch_ids(block) for block in loop_blocks]
+    return renewed
+
+
 def _cross_version_block_shapes(definition: WorkflowDefinition, workflow_id: str) -> dict[str, JsonValue] | None:
-    # Both versions go through Copilot's own save path first, so a version authored elsewhere (the API,
-    # say) is compared by what Copilot would persist rather than by how its author serialized it.
     try:
-        normalized = ember_round_trip_definition(definition, workflow_id=workflow_id)
+        return {
+            label: _with_new_branch_ids(shape)
+            for label, shape in pickle.loads(_pickled_block_shapes(definition, workflow_id)).items()
+        }
     except Exception as exc:
         LOG.info("ember_frontier_origin_producer_shape_unavailable", error_type=type(exc).__name__)
         return None
+
+
+# Block shapes of recent definitions, because normalizing a definition writes and parses it as YAML. Keyed by content,
+# so one edited in place is normalized again, and through repr because model_dump_json rejects a lone surrogate.
+@cached(
+    LRUCache(maxsize=32 * 1024 * 1024, getsizeof=len),
+    key=lambda definition, workflow_id: (
+        workflow_id,
+        sha256(repr(definition.model_dump(mode="json")).encode()).digest(),
+    ),
+    lock=Lock(),
+)
+def _pickled_block_shapes(definition: WorkflowDefinition, workflow_id: str) -> bytes:
+    return pickle.dumps(_normalized_block_shapes(definition, workflow_id))
+
+
+def _normalized_block_shapes(definition: WorkflowDefinition, workflow_id: str) -> dict[str, JsonValue]:
+    # Both versions go through Copilot's own save path first, so a version authored elsewhere (the API,
+    # say) is compared by what Copilot would persist rather than by how its author serialized it.
+    normalized = ember_round_trip_definition(definition, workflow_id=workflow_id)
     return {
         label: _producer_shape(_canonical_block_config(block)) for label, block in _blocks_by_label(normalized).items()
     }
