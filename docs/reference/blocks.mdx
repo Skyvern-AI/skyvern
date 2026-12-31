@@ -548,6 +548,17 @@ tell that the size can be put back, it refuses the capture and leaves the page a
 it was. When the page can't be confirmed back at its own size after the capture,
 Skyvern closes the tab and the block fails, even if the code caught the error.
 
+A Code block on Skyvern Cloud can also resize the page it runs on:
+`await page.set_viewport_size({"width": 390, "height": 844})`. Each side is a whole
+number of CSS pixels from 1 to 4096. Only the viewport size changes: no touch,
+mobile or user-agent emulation. The size stays through navigations, and Skyvern
+puts the page's own size back when the block ends. When Skyvern can't tell that
+the size can be put back, it refuses the resize and leaves the page as it was.
+After `page.set_viewport_size`, use a plain `page.screenshot()`: it already
+captures the chosen size, and a sized `page.screenshot` is refused. When the page
+can't be confirmed back at its own size, Skyvern closes the tab and the block
+fails, even if the code caught the error.
+
 Use inputs as variables in the code. A `{{ }}` reference in the code can fill in a
 plain value only, such as text or a number. The block fails before it runs when the
 reference adds code.
