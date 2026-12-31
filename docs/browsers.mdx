@@ -131,6 +131,8 @@ Use a session when you need a browser right now. Use a profile when you want to 
 
     A close can return `504` while the session's cleanup, or the revocation of access to its browser, is still finishing. The session is still closing: send the close again until it returns `200`.
 
+    A close returns `503` when the session's cleanup did not finish. The session isn't closed yet, and its browser stops when the session reaches its time limit.
+
     `create_browser_session` takes:
 
     | Parameter | Values |
