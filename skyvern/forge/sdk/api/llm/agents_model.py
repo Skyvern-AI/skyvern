@@ -48,7 +48,7 @@ from openai.types.responses.response_function_call_output_item_list_param import
     ResponseFunctionCallOutputItemListParam,
 )
 
-from skyvern.forge.sdk.api.llm.litellm_pricing import long_prompt_cost_multiplier
+from skyvern.forge.sdk.api.llm.litellm_pricing import long_prompt_cost_multiplier, regional_pricing
 from skyvern.forge.sdk.api.llm.model_input_capture import (
     FinishValue,
     ModelCallObserver,
@@ -134,6 +134,7 @@ class ModelCallTelemetry:
     response_model: str | None = None
     served_provider: str | None = None
     served_model: str | None = None
+    api_base: str | None = None
     cache_mode: Literal["implicit", "explicit"] = "implicit"
     cache_breakpoint_count: int = 0
     cache_stable_prefix_chars: int | None = None
@@ -253,6 +254,7 @@ def _model_call_cost(telemetry: ModelCallTelemetry, model: str) -> float | None:
         if pricing_model.startswith("claude-"):
             return None
         pricing_provider["custom_llm_provider"] = "bedrock"
+    pricing_provider.update(regional_pricing(provider, telemetry.api_base))
     tier = telemetry.service_tier
     if provider in {"openai", "azure.ai.openai", "gcp.vertex_ai", "gcp.gemini"} and tier not in {
         "default",
@@ -336,6 +338,7 @@ def _log_model_call_usage(
             cache_stable_prefix_chars=telemetry.cache_stable_prefix_chars,
             ref_tool_outputs_escaped=telemetry.ref_tool_outputs_escaped or None,
             agent_name=agent_name,
+            api_host=urlparse(telemetry.api_base or "").hostname,
         ),
         logger=LOG,
     )
@@ -960,6 +963,13 @@ class SkyvernLitellmModel(LitellmModel):
                     telemetry.cache_mode = "explicit"
                     telemetry.cache_breakpoint_count = breakpoint_count
                     telemetry.cache_stable_prefix_chars = len(anthropic_system_blocks[0]["text"])
+            telemetry = current_model_call_telemetry()
+            if telemetry is not None:
+                # LiteLLM walks this chain itself and does not say which hop answered, so only a shared host is known.
+                fallbacks = (model_settings.extra_args or {}).get("fallbacks") or ()
+                addresses = [self.base_url, *(hop.get("base_url") for hop in fallbacks if isinstance(hop, dict))]
+                if len({urlparse(address or "").hostname for address in addresses}) == 1:
+                    telemetry.api_base = self.base_url
             self._snapshot_request(
                 "chat", sent_instructions, input, model_settings, tools, output_schema, handoffs, stream
             )
@@ -1159,6 +1169,7 @@ class SkyvernLitellmModel(LitellmModel):
         if telemetry is not None:
             telemetry.served_provider = served_provider
             telemetry.served_model = served_model
+            telemetry.api_base = hop_kwargs.get("api_base")
 
         if stream:
             raw_stream = _typed_stream_errors(cast(AsyncIterator[Any], raw_response), served_model, served_provider)

@@ -10,6 +10,7 @@ from fastapi import HTTPException
 from skyvern.config import settings
 from skyvern.forge.prompts import prompt_engine
 from skyvern.forge.sdk.api.llm.api_handler_factory import LLMAPIHandlerFactory
+from skyvern.forge.sdk.api.llm.us_only import us_only_default_llm_key
 from skyvern.forge.sdk.api.llm.utils import llm_response_log_metadata
 from skyvern.forge.sdk.schemas.organizations import Organization
 from skyvern.forge.sdk.utils.pdf_parser import extract_pdf_file
@@ -236,7 +237,11 @@ class PDFImportService:
         )
 
         # Use the LLM to convert SOP to workflow
-        llm_key = settings.LLM_KEY or "gpt-4o-mini"
+        llm_key = (
+            us_only_default_llm_key(organization.default_llm_key, organization.default_secondary_llm_key)
+            or settings.LLM_KEY
+            or "gpt-4o-mini"
+        )
         LOG.info(
             "Calling LLM to convert SOP to workflow",
             llm_key=llm_key,

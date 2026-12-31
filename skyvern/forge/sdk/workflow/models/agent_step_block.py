@@ -6,8 +6,11 @@ import structlog
 from pydantic import Field, field_validator
 
 from skyvern.forge import app
+from skyvern.forge.sdk.api.llm.api_handler_factory import LLMAPIHandlerFactory
 from skyvern.forge.sdk.api.llm.config_registry import LLMConfigRegistry
 from skyvern.forge.sdk.api.llm.custom_llm_registry import is_custom_llm_key
+from skyvern.forge.sdk.api.llm.exceptions import USOnlyModelRequiredError
+from skyvern.forge.sdk.api.llm.us_only import run_us_only_llm_key, us_only_twin
 from skyvern.forge.sdk.workflow.block_inputs import store_block_inputs
 from skyvern.forge.sdk.workflow.models.block import Block, render_failure_reason
 from skyvern.forge.sdk.workflow.models.parameter import PARAMETER_TYPE
@@ -93,17 +96,21 @@ class AgentStepBlock(Block):
         try:
             # The flag is read first because it gates access; the block's model only overrides which usable key runs.
             llm_key = await read_flag_llm_key(workflow_run_id, organization_id, run_context.workflow_permanent_id)
+            chosen_model = "The US-only model of the agent block"
+            if default_key := run_us_only_llm_key():
+                llm_key = LLMAPIHandlerFactory.us_only_key_for_run(us_only_twin(llm_key) or default_key)
             model_name = (self.model or {}).get("model_name")
             if isinstance(model_name, str) and (
                 block_llm_key := self.override_llm_key_for_organization(organization_id)
             ):
-                if not usable_agent_llm_key(block_llm_key):
-                    raise ValueError(
-                        f"Agent block model {model_name!r} resolves to llm_key {block_llm_key!r}, which is not a "
-                        "registered platform key that pins a reasoning effort."
-                    )
-                llm_key = block_llm_key
-        except ValueError as e:
+                chosen_model = f"Agent block model {model_name!r}"
+                llm_key = LLMAPIHandlerFactory.us_only_key_for_run(block_llm_key)
+            if not usable_agent_llm_key(llm_key):
+                raise ValueError(
+                    f"{chosen_model} resolves to llm_key {llm_key!r}, which is not a registered platform key "
+                    "that pins a reasoning effort."
+                )
+        except (ValueError, USOnlyModelRequiredError) as e:
             return await self.build_block_result(
                 success=False,
                 failure_reason=str(e),
@@ -126,7 +133,10 @@ class AgentStepBlock(Block):
             self._apply_workflow_system_prompt(run_context)
             prompt = run_context.mask_platform_smtp_for_agent(prompt)
             if self.workflow_system_prompt is not None:
-                self.workflow_system_prompt = run_context.mask_platform_smtp_for_agent(self.workflow_system_prompt)
+                # The mypy hook reads only the changed files, so without block.py it needs the field's type here.
+                self.workflow_system_prompt: str | None = run_context.mask_platform_smtp_for_agent(
+                    self.workflow_system_prompt
+                )
                 run_context.record_block_workflow_system_prompt(self.label, self.workflow_system_prompt)
             workflow_definition = run_context.workflow.workflow_definition if run_context.workflow else None
             error_code_mapping = self._render_error_code_mapping(

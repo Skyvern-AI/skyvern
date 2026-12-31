@@ -25,7 +25,7 @@ from skyvern.forge.sdk.api.llm.api_handler_factory import LLMCaller
 from skyvern.services.script_reviewer_v3.agent_loop import run_agent_loop
 from skyvern.services.script_reviewer_v3.budget import Budget
 from skyvern.services.script_reviewer_v3.decision import Decision
-from skyvern.services.script_reviewer_v3.llm_adapter import V3_REVIEWER_MODEL
+from skyvern.services.script_reviewer_v3.llm_adapter import v3_reviewer_llm_key
 from skyvern.services.script_reviewer_v3.prompts import (
     MINT_AUDIT_SYSTEM_PROMPT,
     build_mint_audit_user_prompt,
@@ -90,7 +90,7 @@ async def v3_review_at_mint(
     )
 
     registry = build_registry()
-    llm_caller = LLMCaller(llm_key=V3_REVIEWER_MODEL)
+    llm_caller = LLMCaller(llm_key=v3_reviewer_llm_key())
 
     user_prompt_for_llm = build_mint_audit_user_prompt(
         findings=findings,
