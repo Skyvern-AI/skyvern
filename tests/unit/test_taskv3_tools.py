@@ -12197,6 +12197,161 @@ async def test_download_signal_surfaces_file_created_between_calls(tmp_path: Pat
     assert "A frame received a document and did not show it: /bill (application/pdf, 891 B)." in r4.content
 
 
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("before_block", "calls", "told"),
+    [
+        pytest.param([], [["blob"], ["blob"], ["blob"], []], ["", "now", "now", ""], id="each-repeat-once"),
+        pytest.param([], [["blob", "blob"], []], ["", ""], id="first-save-and-repeat-in-one-result"),
+        pytest.param(["blob"], [["blob"], []], ["now", ""], id="an-earlier-blocks-file"),
+        pytest.param(["blob"], [["blob", "vendor_copy"], []], ["", ""], id="this-blocks-own-copy-of-one"),
+        pytest.param([], [["blob", "other_copy"], []], ["", ""], id="a-copy-with-other-content"),
+        pytest.param([], [["other_copy", "second_copy"], []], ["", ""], id="a-copy-of-a-numbered-file"),
+        pytest.param([], [["seen_twice"], []], ["", ""], id="one-click-seen-twice"),
+        pytest.param([], [["response"], ["blob"], []], ["", "now", ""], id="a-repeat-of-one-seen-as-a-response"),
+        pytest.param([], [["blob"], ["late_blob"], [], []], ["", "", "before", ""], id="a-repeat-between-two-calls"),
+        pytest.param(
+            [], [["blob"], ["late_blob"], ["shown_again"]], ["", "", "before"], id="a-repeat-and-then-a-page-load"
+        ),
+        pytest.param(["blob", "renamed"], [["blob"], []], ["", ""], id="an-earlier-blocks-name-used-again"),
+        pytest.param(
+            [], [["seen_twice"], ["shown_again"], []], ["", "shown", ""], id="a-document-the-page-showed-again"
+        ),
+        pytest.param([], [["blob"], ["late_begin"], ["end"], []], ["", "", "before", ""], id="a-repeat-in-flight"),
+        pytest.param(
+            ["other"], [["blob"], ["unmatched"], []], ["", "unmatched", ""], id="a-repeat-of-one-of-several-files"
+        ),
+        pytest.param(["other"], [["blob"], ["open"], []], ["", "open", ""], id="one-that-can-still-be-missing"),
+        pytest.param(["other"], [["blob", "unmatched"], []], ["", ""], id="one-of-several-files-beside-a-new-one"),
+        pytest.param(["blob"], [["refused"], []], ["refused", ""], id="only-a-copy-that-cannot-be-read"),
+        pytest.param([], [["blob", "refused"], []], ["refused", ""], id="a-copy-that-cannot-be-read-beside-a-new-file"),
+    ],
+)
+async def test_a_repeated_download_is_told_only_for_a_file_this_block_already_reported(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, before_block: list[str], calls: list[list[str]], told: list[str]
+) -> None:
+    """Bug: a repeat is told as "no file", or a first download or another action's repeat is told as this one's."""
+    body = b"%PDF-1.4 quarterly report"
+    interceptor = CDPDownloadInterceptor(
+        output_dir=str(tmp_path), network_egress_monitor=MagicMock(), redirect_hop_authorizer=AsyncMock()
+    )
+    interceptor._accepting_browser_downloads = True
+    readable = asyncio.Event()
+    readable.set()
+
+    unreadable: set[str] = set()
+
+    async def read_blob(*, blob_url: str, **_kwargs: Any) -> tuple[bytes, str] | None:
+        await readable.wait()
+        return None if blob_url in unreadable else (body, "application/pdf")
+
+    interceptor._browser_context = SimpleNamespace(pages=[object()])  # type: ignore[assignment]
+    monkeypatch.setattr(
+        cdp_download_interceptor.SkyvernFrame,
+        "read_blob_url_bytes_and_content_type",
+        read_blob,
+    )
+    monkeypatch.setattr(taskv3_tools, "_REPEAT_SETTLE_SECONDS", 0.0)
+    addresses = itertools.count()
+
+    async def download(kind: str) -> None:
+        if kind == "other":
+            (tmp_path / "other.pdf").touch()
+            return
+        if kind == "renamed":
+            (tmp_path / "report.pdf").rename(tmp_path / "statement.pdf")
+            return
+        if kind == "second_copy":
+            (tmp_path / "report (1) (1).pdf").write_bytes(body)
+            return
+        if kind in ("vendor_copy", "other_copy"):
+            (tmp_path / "report (1).pdf").write_bytes(body if kind == "vendor_copy" else body + b" built anew")
+            return
+        url = f"blob:https://portal.example.test/{next(addresses)}"
+        if kind == "shown_again":
+            attempt = interceptor._new_download_attempt(response_url=url)
+            assert attempt is not None
+            interceptor._discard_duplicate_download(attempt, tmp_path / "report.pdf")
+            return
+        if kind == "late_begin":
+            readable.clear()
+        elif kind in ("unmatched", "open", "refused"):
+            unreadable.add(url)
+        elif kind == "end":
+            readable.set()
+        if kind in ("seen_twice", "response"):
+            attempt = interceptor._new_download_attempt(response_url=url)
+            assert attempt is not None
+            (tmp_path / "report.pdf").write_bytes(body)
+            interceptor._downloaded_urls.add(url)
+            interceptor._record_download_saved(attempt, tmp_path / "report.pdf")
+        if kind not in ("end", "response"):
+            interceptor._schedule_browser_download_handler({"url": url, "suggestedFilename": "report.pdf"})
+        if kind != "late_begin":
+            async with interceptor.settle_browser_downloads():
+                pass
+        if kind in ("unmatched", "open", "refused"):
+            interceptor.record_unmatched_repeat(
+                interceptor.browser_download_event_count,
+                () if kind == "refused" else ("other.pdf", "report.pdf"),
+                settled=kind == "unmatched",
+                unread=kind == "refused",
+            )
+
+    for kind in before_block:
+        await download(kind)
+    page = _DownloadFakePage(tmp_path)
+    pending: list[str] = []
+
+    async def click(_selector: str, timeout: int | None = None) -> None:
+        while pending and not pending[0].startswith("late_"):
+            await download(pending.pop(0))
+
+    monkeypatch.setattr(page, "click", click)
+    arrived_answers: list[bool] = []
+
+    async def download_until(arrived: Callable[[], Awaitable[bool]]) -> None:
+        arrived_answers.append(await arrived())
+
+    tools = build_browser_tools(
+        _fixed_page_provider(page),
+        downloads_dir=str(tmp_path),
+        download_wait=AsyncMock(),
+        download_until=download_until,
+        download_tally=interceptor.download_tally,
+        download_baseline=[str(path) for path in tmp_path.iterdir()],
+    )
+    results = []
+    for kinds in calls:
+        pending.extend(kinds)
+        results.append(await _tool(tools, "download").handler({"selector": "#dl"}))
+        while pending:
+            await download(pending.pop(0))
+
+    again = {
+        "now": "Downloaded again: report.pdf",
+        "before": "Downloaded again before this action: report.pdf",
+        "shown": "Loaded again by the page: report.pdf",
+        "unmatched": "Downloaded again: one of other.pdf; report.pdf",
+        "open": "could not be matched to a file. The browser's provider lists copies",
+        "refused": "could not be matched to a file. The browser's provider lists a copy with its name that could not be",
+    }
+    told_now = [when in ("now", "unmatched", "open", "refused") for when in told]
+    first = [before_block != ["blob"] or "vendor_copy" in calls[0], *[False] * (len(calls) - 1)]
+    assert [[when for when in again for _ in range(result.content.count(again[when]))] for result in results] == [
+        [when] if when else [] for when in told
+    ]
+    assert ["Downloaded: report" in result.content for result in results] == first
+    assert ["differs from" in result.content for result in results] == ["other_copy" in kinds for kinds in calls]
+    assert [DOWNLOAD_NO_FILE_THIS_ACTION in result.content for result in results] == [
+        not (saved or again_now) for saved, again_now in zip(first, told_now)
+    ]
+    assert [(result.data or {}).get("download_new", False) for result in results] == first
+    assert not any((result.data or {}).get("download_notice") for result, saved in zip(results, first) if not saved)
+    # This call's own repeat ends the download wait, as a new file does, but only when the browser began it.
+    assert arrived_answers == [saved or again_now for saved, again_now in zip(first, told_now)]
+
+
 class _LateDownloadPage(_DownloadFakePage):
     """A download control whose click starts its file from a timer, after the click call has returned."""
 

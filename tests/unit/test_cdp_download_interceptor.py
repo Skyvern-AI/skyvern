@@ -9,6 +9,7 @@ import json
 import threading
 import weakref
 import zipfile
+from collections import Counter
 from pathlib import Path
 from typing import Any
 from unittest.mock import ANY, AsyncMock, MagicMock, call, patch
@@ -3036,57 +3037,99 @@ class TestBlobDownloadCapture:
         assert (tmp_path / "report.pdf").read_bytes() == payload
 
     @pytest.mark.asyncio
-    async def test_blob_download_no_context_is_noop(self, tmp_path: Path) -> None:
+    @pytest.mark.parametrize(
+        ("steps", "files", "repeats"),
+        [
+            pytest.param(["response", "event"], ["report.pdf"], {}, id="one-click-seen-twice"),
+            pytest.param(["response", "event"] * 3, ["report.pdf"] * 3, {"report.pdf": 2}, id="third-click"),
+            pytest.param(["failed_response", "event"], [None], {}, id="skipped-after-a-failed-capture"),
+            pytest.param(
+                ["response", "event", "failed_response", "event"], ["report.pdf", None], {}, id="later-capture-failed"
+            ),
+            pytest.param(["response", "event", "event"], ["report.pdf", None], {}, id="one-capture-is-one-download"),
+            pytest.param(["response", "blob"], ["report.pdf"], {}, id="one-click-seen-at-two-addresses"),
+            pytest.param(
+                ["response", "blob"] * 2, ["report.pdf"] * 2, {"report.pdf": 1}, id="second-click-at-two-addresses"
+            ),
+            pytest.param(["blob", "blob"], ["report.pdf"] * 2, {"report.pdf": 1}, id="same-blob"),
+            pytest.param(["blob", "blob_renamed"], ["report.pdf", None], {}, id="same-blob-under-another-name"),
+            pytest.param(["blob", "fresh_blob"], ["report.pdf"] * 2, {"report.pdf": 1}, id="fresh-blob-of-same-bytes"),
+            pytest.param(["data", "data"], ["report.pdf"] * 2, {"report.pdf": 1}, id="same-data-url"),
+            pytest.param(["blob", "removed", "blob"], ["report.pdf", None], {}, id="saved-file-is-gone"),
+            pytest.param(["blob", "removed", "fresh_blob"], ["report.pdf"] * 2, {}, id="new-file-under-a-freed-name"),
+            pytest.param(
+                ["blob", "renamed", "other_blob", "blob"],
+                ["report.pdf", "report.pdf", None],
+                {},
+                id="saved-files-name-taken-by-another",
+            ),
+        ],
+    )
+    async def test_each_browser_download_names_the_file_that_holds_its_bytes(
+        self, tmp_path: Path, steps: list[str], files: list[str | None], repeats: dict[str, int]
+    ) -> None:
+        """Bug: a lost download counts as saved, or one click counts as a repeat, so a file is lost or misreported."""
         interceptor = _make_interceptor(output_dir=str(tmp_path))
-        with patch(self._READ_BLOB, new=AsyncMock()) as read:
-            await interceptor._handle_browser_download(
-                {"url": "blob:https://example.com/none", "suggestedFilename": "x.pdf"}
-            )
-        read.assert_not_awaited()
-        assert list(tmp_path.iterdir()) == []
-
-    @pytest.mark.asyncio
-    async def test_blob_download_already_captured_via_fetch_is_skipped(self, tmp_path: Path) -> None:
-        interceptor = _make_interceptor(output_dir=str(tmp_path))
-        url = "blob:https://example.com/dup"
-        interceptor._downloaded_urls.add(url)
         interceptor._browser_context = self._context()
+        interceptor._accepting_browser_downloads = True
+        payload = b"%PDF-1.4 quarterly report"
+        address = "https://example.com/report.pdf"
+        headers = _raw_headers(content_type="application/pdf", content_disposition='attachment; filename="report.pdf"')
+        urls = {
+            "event": address,
+            "blob": "blob:https://example.com/one",
+            "blob_renamed": "blob:https://example.com/one",
+            "fresh_blob": "blob:https://example.com/two",
+            "other_blob": "blob:https://example.com/three",
+            "data": "data:application/pdf;base64," + base64.b64encode(payload).decode(),
+        }
 
-        with patch(self._READ_BLOB, new=AsyncMock()) as read:
-            await interceptor._handle_browser_download({"url": url, "suggestedFilename": "x.pdf"})
+        async def read_blob(*, blob_url: str, **_kwargs: Any) -> Any:
+            body = payload + b" revised" if blob_url == urls["other_blob"] else payload
+            return self._blob_result(body, "application/pdf")
 
-        read.assert_not_awaited()
-        assert list(tmp_path.iterdir()) == []
+        with patch(self._READ_BLOB, new=read_blob):
+            for step in steps:
+                if step == "removed":
+                    (tmp_path / "report.pdf").unlink()
+                elif step == "renamed":
+                    (tmp_path / "report.pdf").rename(tmp_path / "delivered.pdf")
+                elif step in urls:
+                    name = "copy.pdf" if step == "blob_renamed" else "report.pdf"
+                    interceptor._schedule_browser_download_handler({"url": urls[step], "suggestedFilename": name})
+                    async with interceptor.settle_browser_downloads():
+                        pass
+                else:
+                    error = RuntimeError("stream refused") if step == "failed_response" else None
+                    await _drive_download(
+                        interceptor, _StreamCDP(chunks=[payload], take_error=error), headers, url=address
+                    )
+
+        downloads = interceptor.browser_downloads_since(0)
+        assert [download.file for download in downloads] == files
+        told = [repeat for repeat in interceptor.download_tally().repeats if repeat.pair_began is None]
+        assert Counter(file for repeat in told for file in repeat.files) == repeats and all(
+            repeat.by_browser for repeat in told
+        )
 
     @pytest.mark.asyncio
     async def test_empty_blob_does_not_clobber_captured_artifact(self, tmp_path: Path) -> None:
         # Fulfilling a large response with an empty body can make the page re-emit a 0-byte blob under
         # the same name. Never save it, or an empty file would appear beside the real download.
+        # An empty blob of any other name is not a file either.
         interceptor = _make_interceptor(output_dir=str(tmp_path))
         interceptor._browser_context = self._context()
         real_bytes = b"%PDF-1.4 real captured document bytes"
         (tmp_path / "report.pdf").write_bytes(real_bytes)
 
         with patch(self._READ_BLOB, new=AsyncMock(return_value=self._blob_result(b""))):
-            await interceptor._handle_browser_download(
-                {"url": "blob:https://example.com/empty", "suggestedFilename": "report.pdf"}
-            )
+            for name in ("report.pdf", "other.pdf"):
+                await interceptor._handle_browser_download(
+                    {"url": f"blob:https://example.com/{name}", "suggestedFilename": name}
+                )
 
         assert (tmp_path / "report.pdf").read_bytes() == real_bytes
         assert [p.name for p in tmp_path.iterdir()] == ["report.pdf"]
-
-    @pytest.mark.asyncio
-    async def test_empty_blob_writes_no_artifact(self, tmp_path: Path) -> None:
-        # A genuinely empty blob is not a useful download and is skipped (no 0-byte file created).
-        interceptor = _make_interceptor(output_dir=str(tmp_path))
-        interceptor._browser_context = self._context()
-
-        with patch(self._READ_BLOB, new=AsyncMock(return_value=self._blob_result(b""))):
-            await interceptor._handle_browser_download(
-                {"url": "blob:https://example.com/empty2", "suggestedFilename": "x.pdf"}
-            )
-
-        assert list(tmp_path.iterdir()) == []
 
 
 class TestDataUrlDownloadCapture:
