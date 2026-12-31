@@ -146,6 +146,8 @@ const FOLDER_STRIP = cn(
   PHONE_SCROLL_ROW,
 );
 
+const NO_WORKFLOWS: Array<WorkflowApiResponse> = [];
+
 function WorkflowsFlat() {
   const { agentStartsBadge: AgentStartsBadge } = usePageSlots();
   const credentialGetter = useCredentialGetter();
@@ -320,9 +322,11 @@ function WorkflowsFlat() {
   };
 
   const {
-    data: workflows = [],
+    data: listData,
     isFetching,
     isPlaceholderData,
+    isFetched,
+    refetch,
   } = useQuery<Array<WorkflowApiResponse>>({
     queryKey: [
       "workflows",
@@ -350,6 +354,14 @@ function WorkflowsFlat() {
     placeholderData: (previousData) =>
       holdForTaggingFlag ? undefined : previousData,
   });
+
+  // A retry clears isError and brings placeholder rows back, and an offline
+  // retry never starts fetching, so isError alone misses a list that never loaded.
+  const listLoadFailed =
+    !holdForTaggingFlag &&
+    (listData === undefined || isPlaceholderData) &&
+    (isFetched || !isFetching);
+  const workflows = listLoadFailed ? NO_WORKFLOWS : (listData ?? NO_WORKFLOWS);
 
   const { data: nextPageWorkflows } = useQuery<Array<WorkflowApiResponse>>({
     queryKey: [
@@ -1173,9 +1185,20 @@ function WorkflowsFlat() {
         <div>
           {isPhone ? (
             (isFetching || holdForTaggingFlag) &&
-            !isPlaceholderData &&
+            (!isPlaceholderData || listLoadFailed) &&
             displayWorkflows.length === 0 ? (
               <PhoneListSkeleton />
+            ) : listLoadFailed ? (
+              <PhoneListMessage>
+                <p>Failed to load agents.</p>
+                <Button
+                  className="mt-3 h-11"
+                  variant="secondary"
+                  onClick={() => refetch()}
+                >
+                  Retry
+                </Button>
+              </PhoneListMessage>
             ) : displayWorkflows?.length === 0 ? (
               <PhoneListMessage>No agents found</PhoneListMessage>
             ) : (
@@ -1238,7 +1261,7 @@ function WorkflowsFlat() {
               </TableHeader>
               <TableBody>
                 {(isFetching || holdForTaggingFlag) &&
-                !isPlaceholderData &&
+                (!isPlaceholderData || listLoadFailed) &&
                 displayWorkflows.length === 0 ? (
                   // Show skeleton rows only on initial load (not during search refinement)
                   Array.from({ length: 10 }).map((_, index) => (
@@ -1270,6 +1293,19 @@ function WorkflowsFlat() {
                       </TableCell>
                     </TableRow>
                   ))
+                ) : listLoadFailed ? (
+                  <TableMessageRow colSpan={columnCount}>
+                    <div className="flex items-center justify-center gap-3">
+                      <span>Failed to load agents.</span>
+                      <Button
+                        variant="secondary"
+                        size="sm"
+                        onClick={() => refetch()}
+                      >
+                        Retry
+                      </Button>
+                    </div>
+                  </TableMessageRow>
                 ) : displayWorkflows?.length === 0 ? (
                   <TableMessageRow colSpan={columnCount}>
                     No agents found
