@@ -6,6 +6,8 @@ import { RadioGroup, RadioGroupItem } from "@/components/ui/radio-group";
 import { Textarea } from "@/components/ui/textarea";
 import { cn } from "@/util/utils";
 
+import { FeedbackRefusedError } from "./FeedbackRefusedError";
+
 export type FeedbackRating = "up" | "down";
 
 export interface FeedbackRateOptions {
@@ -18,7 +20,8 @@ interface FeedbackThumbsProps {
   rating: FeedbackRating | null;
   // A reason already saved with a thumbs down; prefills the box if the user rates down again.
   reason?: string | null;
-  // Called with null to clear a rating. A rejected promise keeps the previous state and shows a retry hint.
+  // Called with null to clear a rating. A rejected promise keeps the previous state and shows a retry hint,
+  // or the reason if it's a FeedbackRefusedError.
   onRate: (
     rating: FeedbackRating | null,
     reason?: string,
@@ -77,6 +80,7 @@ export function FeedbackThumbs({
 }: FeedbackThumbsProps) {
   const [pending, setPending] = useState(false);
   const [failed, setFailed] = useState(false);
+  const [refusal, setRefusal] = useState<string | null>(null);
   const [reasonOpen, setReasonOpen] = useState(false);
   const [reason, setReason] = useState(savedReason ?? "");
   const [flash, setFlash] = useState<string | null>(null);
@@ -101,6 +105,7 @@ export function FeedbackThumbs({
   const submit = async (next: FeedbackRating | null, text?: string) => {
     setPending(true);
     setFailed(false);
+    setRefusal(null);
     try {
       if (supportOption && text !== undefined) {
         await onRate(next, text, { needsSupport });
@@ -121,8 +126,12 @@ export function FeedbackThumbs({
         setReasonOpen(false);
         setFlash(text ? "Thanks, that helps." : "Thanks, noted.");
       }
-    } catch {
-      setFailed(true);
+    } catch (error) {
+      if (error instanceof FeedbackRefusedError) {
+        setRefusal(error.message);
+      } else {
+        setFailed(true);
+      }
     } finally {
       setPending(false);
     }
@@ -130,7 +139,8 @@ export function FeedbackThumbs({
 
   const status = failed
     ? "Couldn't save. Try again."
-    : (flash ??
+    : (refusal ??
+      flash ??
       (reasonOpen && rating === "down"
         ? variant === "report"
           ? "Reported."
