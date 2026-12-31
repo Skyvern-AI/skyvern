@@ -91,7 +91,7 @@ import { useBrowserPaneView } from "../useBrowserPaneView";
 import { useScrollEdges } from "../useScrollEdges";
 import { useStudioPanes } from "../useStudioPanes";
 import { formatFailureReason } from "../../workflowRun/failureReasonFormat";
-import { matchFailureTips } from "./failureTips";
+import { codeFailureAdvice, matchFailureTips } from "./failureTips";
 import { RunApiWebhooksView } from "./RunApiWebhooksView";
 import { RunInputsSection, type RunInputMeta } from "./RunInputsSection";
 import {
@@ -1118,7 +1118,9 @@ export function RunView({
   const failureDetail = failureReason.detail;
   const adviceInPane = inPane === "result" && cardBlockId === failureBlockId;
   const failureTips = [
-    ...(codeFailure && !adviceInPane ? [codeFailure.guidance] : []),
+    ...(codeFailure && !adviceInPane
+      ? [codeFailureAdvice(codeFailure, workflowRun)]
+      : []),
     ...matchFailureTips(workflowRun),
   ];
   // Editing code cannot reach a sandbox that was never available, or an inbox that

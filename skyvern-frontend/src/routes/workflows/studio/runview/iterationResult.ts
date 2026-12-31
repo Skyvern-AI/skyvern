@@ -30,6 +30,7 @@ function hasResult(block: WorkflowRunBlock) {
     runFileUrls: [],
     parameters: [],
     mailboxNeedsReconnect: false,
+    network: null,
   });
   return (
     view &&

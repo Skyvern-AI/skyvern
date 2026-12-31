@@ -358,6 +358,13 @@ _SAVED_SECRET_ID_RE = re.compile(
 )
 # A CVV is three digits.
 _MIN_SAVED_CREDENTIAL_VALUE_LENGTH = 3
+_VALUE_TYPE_BY_SAVED_FIELD = {
+    "username": "login_username",
+    "password": "login_password",
+    "totp": "login_code",
+    "totp_identifier": "login_code_address",
+    "secret_value": "saved_secret",
+}
 
 # Credential fields whose plaintext must never be legible in a stored screenshot or recording, so
 # they are visually masked regardless of the workflow's Mask Secrets opt-in. Expiry, cardholder
@@ -2262,6 +2269,26 @@ class WorkflowRunContext:
             secret_id = fields.get("totp_identifier") if isinstance(fields, dict) else None
             if secret_id in self.secrets and self.secrets[secret_id] in usernames:
                 self.username_secret_ids.add(secret_id)
+
+    def types_by_secret_value(self, codes: Collection[str]) -> dict[str, set[str]]:
+        """What each of `codes` and of this run's secret values is, in words that a log line can carry."""
+        type_by_id = dict.fromkeys(secret_input_placeholders(self), "secret_input")
+        type_by_id |= dict.fromkeys(self.card_secret_ids.difference(self.typed_code_placeholders.values()), "card")
+        for parameter_key, fields in self.values.items():
+            if not isinstance(fields, dict) or not self.is_registered_credential_parameter_key(parameter_key):
+                continue
+            for field, secret_id in fields.items():
+                # The id under `totp` holds a marker; the authenticator key has an id of its own.
+                value_id = self.totp_secret_value_key(secret_id) if field == "totp" else secret_id
+                type_by_id.setdefault(value_id, _VALUE_TYPE_BY_SAVED_FIELD.get(field.lower(), "other_saved_field"))
+        types = {code: {"login_code"} for code in codes}
+        for secret_id, value_type in type_by_id.items():
+            if isinstance(value := self.secrets.get(secret_id), str):
+                types.setdefault(value, set()).add(value_type)
+        for value in self.secrets.values():
+            if isinstance(value, str):
+                types.setdefault(value, {"other"})
+        return types
 
     def snapshot_for_render(self) -> Self:
         """A context a worker thread can render against while the run goes on: it owns every registry a render

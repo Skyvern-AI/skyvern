@@ -266,6 +266,7 @@ from skyvern.forge.sdk.workflow.service import (
     cap_action_payloads,
     capped_task_v1_response,
     capped_task_v2,
+    log_if_mask_changes_step_address,
     mask_redacted_inputs_in_actions,
     mask_redacted_inputs_in_step,
     mask_redacted_inputs_in_timeline,
@@ -8424,6 +8425,8 @@ async def _flatten_workflow_run_timeline(
         ]
         final_workflow_run_block_timeline.extend(thought_timeline)
     final_workflow_run_block_timeline.sort(key=lambda x: as_utc(x.created_at), reverse=True)
-    return mask_redacted_inputs_in_timeline(
-        final_workflow_run_block_timeline, await redacted_input_values_for_stored_run(workflow_run_id)
+    marked_values = await redacted_input_values_for_stored_run(workflow_run_id)
+    await log_if_mask_changes_step_address(
+        final_workflow_run_block_timeline, marked_values, organization_id, workflow_run_id
     )
+    return mask_redacted_inputs_in_timeline(final_workflow_run_block_timeline, marked_values)

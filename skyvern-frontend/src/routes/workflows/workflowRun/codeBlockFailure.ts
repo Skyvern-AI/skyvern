@@ -33,6 +33,8 @@ export type CodeBlockFailure = {
   message: string | null;
   exceptionClass: string | null;
   sourceLine: string | null;
+  // The proxy gave the browser no connection to the website.
+  tunnelFailed: boolean;
 };
 
 export type RunCodeBlockFailure = CodeBlockFailure & {
@@ -41,7 +43,7 @@ export type RunCodeBlockFailure = CodeBlockFailure & {
 
 type CodeBlockFailureTemplate = Omit<
   CodeBlockFailure,
-  "code" | "line" | "message" | "exceptionClass" | "sourceLine"
+  "code" | "line" | "message" | "exceptionClass" | "sourceLine" | "tunnelFailed"
 >;
 
 const INFRASTRUCTURE: CodeBlockFailureTemplate = {
@@ -412,9 +414,12 @@ function templateFor(
   // second slot preserves older secure-runner rows, where the runner enum is
   // first and an accepted workflow code is appended without that discriminator.
   const [runnerCode, appendedDeclaredCode] = errorCodes;
+  // The runner appends the browser's own net::ERR_ code in the same slot.
   const declaredCode =
     typedDeclaredCode ??
-    (runnerCode && runnerCode in FAILURE_TEMPLATES
+    (runnerCode &&
+    runnerCode in FAILURE_TEMPLATES &&
+    !appendedDeclaredCode?.startsWith("net::ERR_")
       ? appendedDeclaredCode
       : undefined);
   if (declaredCode) {
@@ -607,6 +612,7 @@ export function describeCodeBlockFailure(
       facts.exceptionClass ??
       (template.kind === "user-code" ? exceptionName(reason) : null),
     sourceLine: facts.sourceLine,
+    tunnelFailed: errorCodes.includes("net::ERR_TUNNEL_CONNECTION_FAILED"),
   };
 }
 
