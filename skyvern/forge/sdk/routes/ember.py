@@ -200,6 +200,7 @@ from skyvern.forge.sdk.ember.tools.workflow_update import (
     proposal_is_displayable,
     proposal_workflow_fingerprint,
     resolve_revision_title,
+    shown_proposal_yaml,
     strip_ember_yaml_headers,
 )
 from skyvern.forge.sdk.ember.turn_outcome import (
@@ -2783,7 +2784,7 @@ def _account_pick_test_promotion(
     if chat_request.workflow_yaml and not (
         ember_workflow_yaml_matches(
             chat_request.workflow_yaml,
-            title_exempt_source=proposal_yaml,
+            title_exempt_source=shown_proposal_yaml(proposed_workflow, proposal_yaml),
             inherited_proxy_location=canonical.proxy_location,
             inherited_code_version=canonical.code_version,
         )

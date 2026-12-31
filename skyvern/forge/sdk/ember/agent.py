@@ -368,6 +368,7 @@ from skyvern.forge.sdk.ember.video_attachment import (
 from skyvern.forge.sdk.ember.work_plan import hydrate_work_plan, work_plan_prompt
 from skyvern.forge.sdk.ember.workflow_credential_utils import parse_workflow_yaml, workflow_blocks
 from skyvern.forge.sdk.ember.workflow_yaml import (
+    fill_input_sensitivities_in_yaml,
     mark_page_waits_in_yaml,
     new_secret_field_locations,
     runner_code_block_associations,
@@ -4184,6 +4185,7 @@ async def _translate_to_agent_result(
             workflow_yaml = mark_page_waits_in_yaml(
                 workflow_yaml, ctx.last_workflow_yaml or ctx.workflow_yaml, ctx.persisted_workflow_yaml
             )
+            workflow_yaml, _ = fill_input_sensitivities_in_yaml(workflow_yaml, ctx.input_sensitivities)
             # Copilot never writes images, and writes notes only with the Doc editor; saved values are carried.
             workflow_yaml = drop_submitted_note_fields(workflow_yaml, keep_notes=ember_sees_notes(ctx))
             workflow_yaml, kept_note_labels, dropped_note_labels = carry_block_notes_from_versions(

@@ -943,7 +943,10 @@ class WorkflowParameterYAML(ParameterYAML):
             self.sensitivity == WorkflowParameterSensitivity.SECRET
             and self.workflow_parameter_type != WorkflowParameterType.STRING
         ):
-            raise ValueError(f"Input '{self.key}' must be a string input to be marked 'secret'.")
+            raise ValueError(
+                f"Input '{self.key}' is marked secret, which only applies to string inputs. "
+                "Set its sensitivity to 'permissive' or 'redacted' when changing its type."
+            )
         return self
 
 
