@@ -2432,6 +2432,11 @@ class Block(BaseModel, abc.ABC):
             output_parameter_data = prompt_block_data.get("output_parameter")
             if isinstance(output_parameter_data, dict):
                 prompt_block_data["output_parameter"] = output_parameter_data.get("key")
+            if isinstance(self, HttpRequestBlock):
+                # Its url, headers, body, files and parameters can hold a credential, typed in or filled in for the
+                # request, and this prompt goes to an LLM and into its logs.
+                method = self.method.upper() if self.method.upper() in _STANDARD_HTTP_METHODS else None
+                prompt_block_data = {"block_type": self.block_type.value, "method": method}
             description_generation_prompt = prompt_engine.load_prompt(
                 "generate_workflow_run_block_description",
                 block=prompt_block_data,
@@ -21103,6 +21108,7 @@ def _is_remote_file_url(value: object) -> bool:
 HTTP_RETRY_MAX_WAIT_SECONDS = 300
 # RFC 9110 9.2.2: sending one of these again has the same effect on the server as sending it once.
 _IDEMPOTENT_HTTP_METHODS = frozenset({"GET", "HEAD", "OPTIONS", "PUT", "DELETE"})
+_STANDARD_HTTP_METHODS = _IDEMPOTENT_HTTP_METHODS | {"POST", "PATCH"}
 
 
 def _is_idempotent_http_method(method: str) -> bool:
