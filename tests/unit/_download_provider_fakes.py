@@ -3,11 +3,14 @@
 from __future__ import annotations
 
 import asyncio
+import tempfile
 import time
 from collections.abc import Callable
 from pathlib import Path
 
 from pydantic import BaseModel, ValidationError
+
+from skyvern.webeye.cdp_download_interceptor import BrowserDownload, DownloadTally
 
 
 class _FakeActionDownloadObservation:
@@ -21,14 +24,28 @@ class _FakeActionDownloadObservation:
         self.poll_deadlines: list[float] = []
         self.poll_started_at: list[float] = []
 
-    async def poll_and_materialize(self, *, destination_dir: Path, deadline: float, **_options: object) -> None:
+    async def poll_and_materialize(
+        self,
+        *,
+        destination_dir: Path,
+        deadline: float,
+        already_saved: Callable[[str, Path], bool] | None = None,
+        on_saved: Callable[[str, Path], None] | None = None,
+        **_options: object,
+    ) -> None:
         self.poll_deadlines.append(deadline)
         self.poll_started_at.append(time.monotonic())
         if len(self.poll_deadlines) <= self._empty_polls:
             return
         destination_dir.mkdir(parents=True, exist_ok=True)
         for name, data in self._pending:
+            with tempfile.NamedTemporaryFile() as staged:
+                Path(staged.name).write_bytes(data)
+                if already_saved is not None and already_saved(name, Path(staged.name)):
+                    continue
             (destination_dir / name).write_bytes(data)
+            if on_saved is not None:
+                on_saved(name, destination_dir / name)
         self._pending = []
 
 
@@ -110,6 +127,8 @@ class _FakeBrowserDownloadMonitor:
 
     def __init__(self, *, pending_checks: int = 0, on_settle: object = None) -> None:
         self.browser_download_event_count = 0
+        # The file this monitor saved for every download; None while it saved nothing.
+        self.saved_file: str | None = None
         self._pending_checks = pending_checks
         self._on_settle = on_settle
         self.pending_calls = 0
@@ -122,6 +141,25 @@ class _FakeBrowserDownloadMonitor:
             settle, self._on_settle = self._on_settle, None
             settle()  # type: ignore[operator]
         return False
+
+    def browser_downloads_since(self, event: int) -> tuple[BrowserDownload, ...]:
+        events = range(event + 1, self.browser_download_event_count + 1)
+        return tuple(BrowserDownload(n, "", self.saved_file, 0.0) for n in events)
+
+    @property
+    def numbered_download_names(self) -> frozenset[str]:
+        return frozenset()
+
+    def download_tally(self) -> DownloadTally:
+        return DownloadTally("fake", 0, {}, pending=False)
+
+    def record_browser_download_file(self, event: int, file: str, *, new: bool) -> None:
+        raise AssertionError("the fake provider names no file for a download")
+
+    def record_unmatched_repeat(
+        self, event: int, files: tuple[str, ...], *, settled: bool, unread: bool = False
+    ) -> None:
+        raise AssertionError("the fake provider lists no repeat")
 
 
 class _GatedCleanupObservation:

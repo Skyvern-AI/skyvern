@@ -107,6 +107,7 @@ from skyvern.forge.taskv3.goal_composition import (
     CodeProgressRecord,
     CodeTypedValue,
     StartingPage,
+    StartUrlDownload,
 )
 from skyvern.forge.taskv3.loop import (
     ACTION_BLOCK_TARGET_ACTION_RESERVE,
@@ -3311,6 +3312,7 @@ async def _run_execute_task_v3_download(
     download_timeout: float | None = None,
     cancel_after_checks: int | None = None,
     data_extraction_goal: str | None = None,
+    start_url_download: StartUrlDownload | None = None,
 ) -> dict[str, Any]:
     """Drive _execute_task_v3 for a complete_on_download block with a fake loop that optionally drops a file and
     awaits the download settle once. ``loop_fn`` replaces that body for a custom settle sequence."""
@@ -3436,6 +3438,7 @@ async def _run_execute_task_v3_download(
             browser_session_id=None,
             task_block=block,
             dialogs_since=time.monotonic(),
+            start_url_download=start_url_download,
         )
     finally:
         skyvern_context.reset()
@@ -9069,6 +9072,8 @@ def _click_then_probe(
             monitor.browser_download_event_count += 1
         if local_file is not None:
             (tmp_path / local_file).write_bytes(b"local-bytes")
+            if monitor is not None:
+                monitor.saved_file = local_file
         probe = kwargs["download_settle"]
         captured["probe_started_at"] = time.monotonic()
         captured["probe_reason"] = await probe(frozenset())
@@ -9199,9 +9204,11 @@ async def test_v3_download_waits_for_the_monitor_replay_before_polling_the_provi
 ) -> None:
     # A replay that is still in flight and then lands must win; polling the provider first would
     # publish a second copy of the same download.
-    monitor = _FakeBrowserDownloadMonitor(
-        pending_checks=2, on_settle=lambda: (tmp_path / "report.pdf").write_bytes(b"replayed")
-    )
+    def replay_lands() -> None:
+        (tmp_path / "report.pdf").write_bytes(b"replayed")
+        monitor.saved_file = "report.pdf"
+
+    monitor = _FakeBrowserDownloadMonitor(pending_checks=2, on_settle=replay_lands)
     observation = _StallingActionDownloadObservation()
     source = _ActionDownloadSource(observation)
 
