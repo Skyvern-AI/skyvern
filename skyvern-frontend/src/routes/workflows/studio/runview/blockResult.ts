@@ -120,6 +120,8 @@ export type BlockSource = {
   mailboxNeedsReconnect: boolean;
   // How the run went online. Null for a block that is shown without its run.
   network: RunNetwork | null;
+  // Dots stand in place of what was written into the block's file, as long as that file is closed.
+  hidesValues: boolean;
 };
 
 export type BlockReading = Partial<BlockView>;

@@ -21,7 +21,6 @@ import {
   isWorkflowRunBlock,
   WorkflowRunTimelineItem,
 } from "@/routes/workflows/types/workflowRunTypes";
-import type { WorkflowParameterSensitivity } from "@/routes/workflows/types/workflowTypes";
 import { useRunViewStore } from "@/store/RunViewStore";
 
 import { useWorkflowRunTimelineQuery } from "../hooks/useWorkflowRunTimelineQuery";
@@ -40,6 +39,11 @@ import type { BlockInPane } from "./runview/BlockResultViews";
 import { frameOf, paneOf, ROUND_FRAME } from "./runview/blockViews";
 import { type HeroSelection } from "./runview/HeroScreenshot";
 import { iterationResult } from "./runview/iterationResult";
+import {
+  filesStayClosed,
+  hasInputMarked,
+  isMarkedAbove,
+} from "./runview/markedInputs";
 import { stepsAround } from "./runview/stepsAround";
 import { definitionOf, useBlockView } from "./runview/useBlockView";
 import { useFilePages } from "./runview/useFilePages";
@@ -78,23 +82,6 @@ function hasActionScreenshot(selection: HeroSelection | null): boolean {
     Boolean(
       selection.artifactId ||
       (selection.stepId && selection.actionOrder != null),
-    )
-  );
-}
-
-/** Whether the run's agent has an input with one of these marks. Until the run is loaded, it may have one. */
-function hasInputMarked(
-  run: WorkflowRunStatusApiResponseWithWorkflow | undefined,
-  marks: Array<WorkflowParameterSensitivity>,
-): boolean {
-  const inputs = run?.workflow?.workflow_definition?.parameters;
-  return (
-    !inputs ||
-    inputs.some(
-      (input) =>
-        input.parameter_type === "workflow" &&
-        input.sensitivity !== undefined &&
-        marks.includes(input.sensitivity),
     )
   );
 }
@@ -321,13 +308,9 @@ export function useRunVisuals(
   );
 
   const blockView = useBlockView(selectedBlock, timeline, workflowRun);
-  // The server says whether an agent above this run has a marked input.
-  const markedAbove = ![undefined, false].includes(
-    workflowRun?.marked_input_above,
-  );
-  const hidesAddress = markedAbove || hasInputMarked(workflowRun, ["redacted"]);
-  const hidesFiles =
-    markedAbove || hasInputMarked(workflowRun, ["redacted", "secret"]);
+  const hidesAddress =
+    isMarkedAbove(workflowRun) || hasInputMarked(workflowRun, ["redacted"]);
+  const hidesFiles = filesStayClosed(workflowRun);
   const firstPage = blockView?.pages[0]?.path ?? null;
   // A file that the step made opens only after a click, and is not loaded before it.
   const closed =

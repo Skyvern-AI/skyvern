@@ -12,6 +12,7 @@ import { useCredentialGetter } from "@/hooks/useCredentialGetter";
 import { integrationCatalogQueryOptions } from "@/hooks/useIntegrationCatalogQuery";
 import { statusIsFinalized } from "@/routes/tasks/types";
 import { useActiveOrgId } from "@/store/ActiveOrgContext";
+import { fileKey, useRunViewStore } from "@/store/RunViewStore";
 import { apiPathPrefix } from "@/util/env";
 import { lostMailbox } from "@/util/failureCategoryDisplay";
 import { isRecord } from "@/util/utils";
@@ -35,6 +36,7 @@ import {
 import { findTimelineBlockItem } from "../../workflowRun/workflowTimelineUtils";
 import type { BlockSource, BlockView } from "./blockResult";
 import { resolveBlockView, storesInputs } from "./blockViews";
+import { filesStayClosed } from "./markedInputs";
 import { resolveRunFile } from "./variableRunValue";
 
 type WorkflowRun = WorkflowRunStatusApiResponseWithWorkflow | undefined;
@@ -159,6 +161,12 @@ export function useBlockView(
   const definition = useMemo(() => definitionOf(block, run), [block, run]);
   const inputs = useBlockInputs(block);
   const action = useActionNames(definition);
+  const firstFileOpened = useRunViewStore(
+    (s) =>
+      block !== null &&
+      s.openedFiles.includes(fileKey(block.workflow_run_block_id, 0)),
+  );
+  const hidesValues = filesStayClosed(run) && !firstFileOpened;
   return useMemo(() => {
     if (!block) return null;
     const item = findTimelineBlockItem(
@@ -176,6 +184,7 @@ export function useBlockView(
       parameters: run?.workflow.workflow_definition.parameters ?? [],
       mailboxNeedsReconnect: lostMailbox(run?.failure_category) !== null,
       network: run ?? null,
+      hidesValues,
     });
-  }, [action, block, definition, inputs, run, timeline]);
+  }, [action, block, definition, hidesValues, inputs, run, timeline]);
 }

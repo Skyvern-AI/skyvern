@@ -43,7 +43,7 @@ function sheetLocation(sheetName: unknown, range: unknown): string | null {
   return cells?.includes("!") ? cells : joinPresent([sheetName, cells], "!");
 }
 
-const MASK = "••••";
+export const MASK = "••••";
 const TEMPLATE_TOKEN = /\uE000\d+\uE000/;
 
 function maskLiterals(value: string): string {

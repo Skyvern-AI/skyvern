@@ -1,6 +1,7 @@
 import { useQuery } from "@tanstack/react-query";
 import { artifactIdFromContentUrl, freshArtifactUrl } from "@/api/artifactUrls";
 import { useCredentialGetter } from "@/hooks/useCredentialGetter";
+import { urlKey } from "../../workflowRun/blockDownloadedFiles";
 import { delimitedSheet } from "./delimitedSheet";
 
 export const MAX_SHEET_BYTES = 5 * 1024 * 1024;
@@ -36,10 +37,9 @@ export function useSavedSheet(
   const credentialGetter = useCredentialGetter();
   const id = artifactIdFromContentUrl(href);
   return useQuery({
-    queryKey: ["savedSheet", blockId, id ?? href, tsv],
+    queryKey: ["savedSheet", blockId, id ?? urlKey(href), tsv],
     enabled: visible,
     retry: false,
-    staleTime: Infinity,
     queryFn: async ({ signal }) => {
       // An expired signature can surface as a network error across origins.
       let response = await fetch(href, { signal }).catch(() => null);
@@ -60,5 +60,7 @@ export function useSavedSheet(
       }
       return delimitedSheet(text, tsv);
     },
+    // A load that failed may be tried again.
+    staleTime: ({ state }) => (state.data === null ? 0 : Infinity),
   });
 }

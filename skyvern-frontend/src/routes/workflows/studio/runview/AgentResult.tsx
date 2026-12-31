@@ -125,6 +125,7 @@ function CallRow({
       parameters: [],
       mailboxNeedsReconnect: false,
       network: null,
+      hidesValues: true,
     });
   const failed = statusIsAFailureType({ status }) || view?.failed;
   const told =

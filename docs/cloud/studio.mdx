@@ -218,6 +218,7 @@ Some inputs carry personal data the AI model has to read, such as a name, a phon
 - A page that shows the value as soon as it loads can appear uncovered for a frame or two of the recording before the bar lands. Screenshots are not affected.
 - A PDF that the workflow prints from a page is not covered.
 - The run's own inputs and its block outputs are not changed, in the app, the API or webhooks. Anyone who can open the run can read the value there.
+- In a run's **Overview**, a **PDF Fill** block shows `••••` for every filled field until you open the PDF with **Show file**.
 - It works whether **Mask Secrets** is on or off.
 
 Passwords and API keys belong in a [credential input](#credential-inputs), not a redacted one.
@@ -232,7 +233,7 @@ Some text inputs hold a value the model should never read, such as a patient or 
 - Code and HTTP Request blocks that list the input as a parameter get the real value.
 - An **Agent Trigger** block passes the real value to the agent it starts. Mark that agent's input **Secret** too, or its run shows the value.
 - The run page and the run API show `[REDACTED_SECRET]` for the input.
-- Logs and stored run text such as page HTML and prompts are scrubbed of the value at any length, whether **Mask Secrets** is on or off. Block outputs are scrubbed the way credentials are, so a value under 8 characters can stay in them unless **Mask Secrets** is on.
+- Logs and stored run text such as page HTML and prompts are scrubbed of the value at any length, whether **Mask Secrets** is on or off. Block outputs are scrubbed the way credentials are, so a value under 8 characters can stay in them unless **Mask Secrets** is on. A value that a Code block changed first, such as only its last four digits, isn't recognized and stays readable.
 - The value you passed is stored with the run, unencrypted like other run inputs, so the run can execute and be retried. The app and API never show it, and run search does not match it. For a password or API key, use a [credential input](#credential-inputs), which is kept in a vault.
 - Task V2 blocks get the real value when they type it.
 - A cache key, browser profile key or sequential key can't use a secret input, because Skyvern stores those keys.

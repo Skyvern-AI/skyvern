@@ -38,6 +38,7 @@ import {
   isEmptyRunValue,
   runValueText,
 } from "../runProjections";
+import { MASK } from "./blockCardPrompt";
 import {
   AMOUNT,
   type BlockView,
@@ -56,7 +57,7 @@ import { useDrawnRows } from "./useDrawnRows";
 import { FailedScript } from "./ScriptView";
 import { OverviewCodeBlock } from "./OverviewCodeBlock";
 import { marksOn } from "./pageMarks";
-import { RunDataEntry, RunDataHeading } from "./RunDataTable";
+import { RunDataEntry, RunDataHeading, RunDataRow } from "./RunDataTable";
 import { type FilePage, useFilePages } from "./useFilePages";
 import { StepFailure } from "./StepFailure";
 
@@ -337,13 +338,13 @@ export function Files({
                   ? buttonVariants({
                       variant: "secondary",
                       size: "sm",
-                      className: "shrink-0 gap-1.5",
+                      className: "shrink-0 gap-1.5 max-md:size-11 max-md:px-0",
                     })
                   : "shrink-0 rounded p-1 text-muted-foreground transition-colors hover:bg-slate-elevation4 hover:text-foreground max-md:p-3"
               }
             >
               <DownloadIcon className="size-4" />
-              {large ? "Download" : null}
+              {large ? <span className="max-md:hidden">Download</span> : null}
             </ArtifactDownloadLink>
           ) : null}
         </li>
@@ -565,9 +566,15 @@ function PartBody({
       return (
         <>
           <div className="divide-y divide-border">
-            {part.values.map(([key, value]) => (
-              <RunDataEntry key={key} stacked label={key} value={value} />
-            ))}
+            {part.values.map(([key, value]) =>
+              value === MASK ? (
+                <RunDataRow key={key} stacked label={key}>
+                  {MASK}
+                </RunDataRow>
+              ) : (
+                <RunDataEntry key={key} stacked label={key} value={value} />
+              ),
+            )}
           </div>
           <CutNote shown={part.values.length} total={part.total} />
         </>
