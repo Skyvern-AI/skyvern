@@ -88,6 +88,7 @@ class _Ctx:
     last_run_browser_workflow_run_id: str | None = None
     last_run_binding_unavailable_reason: str | None = None
     repair_origin_input_values: tuple[tuple[WorkflowParameter, WorkflowRunParameter], ...] = field(default=())
+    repair_origin_event_inputs: frozenset[str] = frozenset()
     repair_origin_is_copilot_run: bool = False
     repair_origin_outputs: RunOutputCarrier | OriginOutputSnapshot | OriginOutputRefusal | None = None
     repair_origin_outputs_run_id: str | None = None
@@ -101,6 +102,7 @@ def _install_run(
     monkeypatch: pytest.MonkeyPatch,
     run: object | Exception,
     parameters: list[tuple[WorkflowParameter, WorkflowRunParameter]] | Exception = ORIGIN_VALUES,
+    tags: dict[str, str] | Exception | None = None,
 ) -> list[str]:
     loaded_run_ids: list[str] = []
 
@@ -120,6 +122,8 @@ def _install_run(
     monkeypatch.setattr(app, "WORKFLOW_SERVICE", SimpleNamespace(get_workflow_run=get_workflow_run), raising=False)
     monkeypatch.setattr(app.DATABASE.workflow_runs, "get_workflow_run_parameters", get_workflow_run_parameters)
     monkeypatch.setattr(app.DATABASE.workflows, "get_workflow", AsyncMock(return_value=None))
+    read_tags = AsyncMock(side_effect=[tags if tags is not None else {}])
+    monkeypatch.setattr(app.DATABASE.tags, "get_active_grouped_tags_for_run", read_tags)
     return loaded_run_ids
 
 
@@ -204,18 +208,37 @@ async def test_origin_input_values_load_only_after_the_ownership_checks(
     assert ctx.repair_origin_input_values == (tuple(ORIGIN_VALUES) if loads_values else ())
 
 
+@pytest.mark.parametrize(
+    ("origin", "tags", "event_inputs"),
+    [
+        ({}, {}, set()),
+        ({}, {"skyvern.event_inputs": "resume"}, {"resume"}),
+        # An event started the run before runs recorded what it filled, a parent run started it, or nobody can tell.
+        ({"trigger_type": WorkflowRunTriggerType.event}, {}, {"resume"}),
+        ({"parent_workflow_run_id": "wr_parent"}, {}, {"resume"}),
+        ({}, RuntimeError("the tags are unreachable"), {"resume"}),
+    ],
+    ids=["customer", "event", "event_unrecorded", "parent", "unreadable"],
+)
 @pytest.mark.parametrize("browser_session_id", [RUN_BROWSER, None], ids=["usable", "no_recorded_browser"])
 @pytest.mark.parametrize("copilot_session_id", ["wcc_1", None], ids=["copilot_test_run", "user_run"])
 @pytest.mark.asyncio
 async def test_the_seed_records_whether_the_origin_is_a_ember_test_run(
-    monkeypatch: pytest.MonkeyPatch, browser_session_id: str | None, copilot_session_id: str | None
+    monkeypatch: pytest.MonkeyPatch,
+    browser_session_id: str | None,
+    copilot_session_id: str | None,
+    origin: dict[str, object],
+    tags: dict[str, str] | Exception,
+    event_inputs: set[str],
 ) -> None:
-    _install_run(monkeypatch, _run(browser_session_id=browser_session_id, copilot_session_id=copilot_session_id))
-    ctx = _Ctx(repair_origin_is_copilot_run=copilot_session_id is None)
+    run = _run(browser_session_id=browser_session_id, copilot_session_id=copilot_session_id, **origin)
+    _install_run(monkeypatch, run, tags=tags)
+    ctx = _Ctx(repair_origin_is_copilot_run=copilot_session_id is None, repair_origin_event_inputs=frozenset({"stale"}))
 
     await seed_repair_origin_run(ctx, workflow_run_id=RUN)
 
     assert ctx.repair_origin_input_values == tuple(ORIGIN_VALUES)
+    assert ctx.repair_origin_event_inputs == event_inputs
     assert ctx.repair_origin_is_copilot_run is (copilot_session_id is not None)
 
 

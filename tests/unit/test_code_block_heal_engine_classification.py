@@ -81,6 +81,7 @@ async def test_live_legacy_path_uses_run_pinned_engine_as_authority(monkeypatch:
         workflow=None,
         get_value=MagicMock(),
         mask_secrets_in_data=lambda value: value,
+        mask_secrets_in_output=lambda value: value,
     )
 
     class _Recorder:

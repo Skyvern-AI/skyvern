@@ -33,7 +33,7 @@ from skyvern.services.script_reviewer_v3.budget import (
 )
 from skyvern.services.script_reviewer_v3.cohort import resolve_v3_budget_payload
 from skyvern.services.script_reviewer_v3.decision import Decision
-from skyvern.services.script_reviewer_v3.llm_adapter import V3_REVIEWER_MODEL
+from skyvern.services.script_reviewer_v3.llm_adapter import v3_reviewer_llm_key
 from skyvern.services.script_reviewer_v3.prompts import (
     POSTRUN_SYSTEM_PROMPT,
     build_postrun_user_prompt,
@@ -281,7 +281,7 @@ async def v3_review_post_run(
         return outcomes
 
     registry = build_registry()
-    llm_caller = LLMCaller(llm_key=V3_REVIEWER_MODEL)
+    llm_caller = LLMCaller(llm_key=v3_reviewer_llm_key())
 
     user_prompt = build_postrun_user_prompt(prc_summary=_summarize_post_run_context(prc))
 

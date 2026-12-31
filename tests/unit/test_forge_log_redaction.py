@@ -247,6 +247,7 @@ def test_passes_through_when_no_token(event: dict) -> None:
         ("current_url", "https://h.invalid/p#account=42", "https://h.invalid/p"),
         ("webhook_callback_url", "https://user:pw@h.invalid/hook", "https://h.invalid/hook"),
         ("href", "/form?ssn=123-45-6789&ssn=1&flag", "/form?[query:ssn]"),
+        ("url", "https://user:pw&a=1@h.invalid/p&sig=s1", "https://h.invalid/p?[query:sig]"),
         (
             "url",
             "https://h.invalid/p?" + "&".join(f"k{i}=v" for i in range(25)),
@@ -1350,8 +1351,9 @@ def test_masks_deeply_nested_credentials() -> None:
 
 
 def test_passes_through_non_sensitive_kwargs() -> None:
-    event = {"event": "ok", "count": 3, "task_id": "tsk_1", "status": "failed"}
-    out = redact_sensitive_event_fields(None, "info", event)  # type: ignore[arg-type]
+    flags = {name: json.dumps([{"model": name}]) for name in ("first", "second", "third", "fourth")}
+    event = {"event": "ok", "count": 3, "task_id": "tsk_1", "status": "failed", "feature_resolutions": flags}
+    out = redact_sensitive_event_fields(None, "info", dict(event))  # type: ignore[arg-type]
     assert out == event
 
 
@@ -1359,7 +1361,7 @@ def test_leaves_plain_string_values_untouched() -> None:
     # Plain string kwargs are handled by the bearer / registered-secret redactors,
     # not this one; it must not rewrite them (e.g. strip artifact-URL queries).
     event = {"event": "GET /v1/artifacts/a1/content?sig=xyz", "note": "Bearer abc123DEF"}
-    out = redact_sensitive_event_fields(None, "info", event)  # type: ignore[arg-type]
+    out = redact_sensitive_event_fields(None, "info", dict(event))  # type: ignore[arg-type]
     assert out == event
 
 

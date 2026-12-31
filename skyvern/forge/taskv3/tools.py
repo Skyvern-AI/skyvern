@@ -17,6 +17,7 @@ import calendar
 import codecs
 import contextlib
 import dataclasses
+import filecmp
 import functools
 import hashlib
 import hmac
@@ -71,6 +72,7 @@ from skyvern.forge.sdk.services.credentials import (
     is_totp_sentinel,
     is_unresolved_totp_placeholder,
 )
+from skyvern.forge.sdk.workflow.context_manager import RANDOM_SECRET_ID_PREFIX, SECRET_SUBSTRING_MIN_LENGTH
 from skyvern.forge.sdk.workflow.models.credential_release import (
     CodeBlockCredentialReleaseError,
     CredentialReleaseGuard,
@@ -206,6 +208,7 @@ from skyvern.webeye.browser_driver_errors import is_driver_error, is_driver_time
 from skyvern.webeye.browser_state import BLANK_PAGE_URLS, is_selectable_page_url
 from skyvern.webeye.cdp_download_interceptor import (
     DOWNLOAD_CAPTURE_UNAVAILABLE_REASON,
+    DownloadRepeat,
     DownloadTally,
     begin_replay_candidate_hold,
     download_capture_unavailable,
@@ -214,6 +217,7 @@ from skyvern.webeye.cdp_download_interceptor import (
     replay_candidates_for_context,
     resolve_replay_candidates_for_context,
     set_replay_candidate_mode_for_context,
+    unnumbered_download_name,
 )
 from skyvern.webeye.dialog_handler import DialogHistoryEntry
 from skyvern.webeye.frame_documents import (
@@ -1936,7 +1940,7 @@ _UNQUALIFIED_HIT = (
 
 
 def _layer_text_clause(occluder: dict[str, Any] | None, layer_selector: str | None) -> str:
-    """The sentence quoting what a layer named only by its own text says, or "" when the probe read none."""
+    """The sentence quoting the text a layer shows, or "" when the probe read none."""
     nodes = (occluder or {}).get("text")
     if not isinstance(nodes, list) or not all(isinstance(node, str) for node in nodes):
         return ""
@@ -2321,6 +2325,73 @@ _OFF_CANVAS_JS = r"""(el, r) => {
   }
   return true;
 }"""
+
+# What makes a box the containing block of a fixed descendant, from its computed style.
+_FIXED_BLOCK_JS = r"""(cs) => {
+  const any = (...values) => values.some((v) => v && v !== 'none');
+  const will = cs.willChange || '';
+  if (any(cs.filter, cs.backdropFilter) || /filter/.test(will)) return true;
+  // The rest has no effect on an inline box, nor has containment on a table row or a row group.
+  if (cs.display === 'inline') return false;
+  if (any(cs.transform, cs.translate, cs.rotate, cs.scale, cs.perspective, cs.offsetPath) || cs.transformStyle === 'preserve-3d'
+    || /transform|translate|rotate|scale|perspective|offset-path/.test(will)) return true;
+  return !/-row$|-group$/.test(cs.display) && (/paint|layout|strict|content/.test(cs.contain || '')
+    || cs.contentVisibility === 'auto' || /(^|, ?)contain(,|$)/.test(will));
+}"""
+
+# Whether an ancestor's `overflow` applies to `el`, by the browser's own rule: only a box on the containing-block chain
+# clips, so a fixed box escapes all up to one that contains fixed boxes, an absolute one all up to a positioned one.
+# The returned function takes every ancestor of `el` in flat-tree order, nearest first, with its computed style.
+_OVERFLOW_APPLIES_JS = (
+    r"""((boxes) => {
+  const containsFixed = """
+    + _FIXED_BLOCK_JS
+    + r""";
+  const topLayer = (n) => Element.prototype.matches.call(n, ':modal,:popover-open');
+  // Kept by style object, so what was read lasts only as long as the caller holds on to that style.
+  const boxOf = (cs) => {
+    let box = boxes.get(cs);
+    if (!box) boxes.set(cs, box = { position: cs.position, display: cs.display, holds: null, toViewport: null });
+    return box;
+  };
+  const holdsOf = (a, cs) => {
+    const fixed = a instanceof SVGForeignObjectElement || containsFixed(cs);
+    return { fixed, absolute: fixed || cs.position !== 'static' || /(^|, ?)position(,|$)/.test(cs.willChange || ''),
+      // A clip path or a mask draws all that is inside through the clips above its box, also what the box does not hold.
+      drawn: cs.clipPath !== 'none' || !/^none(, none)*$/.test(cs.maskImage || 'none') };
+  };
+  // The viewport takes the overflow of html, and that of body when html sets none and neither has containment.
+  const contained = (cs) => cs.contain !== 'none' || cs.contentVisibility !== 'visible' || cs.containerType !== 'normal';
+  const viewportTakes = (a, cs, box) => {
+    if (!(a instanceof HTMLBodyElement)) return a instanceof HTMLHtmlElement;
+    if (box.toViewport === null) {
+      const html = getComputedStyle(a.ownerDocument.documentElement);
+      box.toViewport = html.overflow === 'visible' && !contained(html) && !contained(cs);
+    }
+    return box.toViewport;
+  };
+  return (el) => {
+    let position = getComputedStyle(el).position, escaped = topLayer(el);
+    return (a, cs) => {
+      const box = boxOf(cs);
+      // A box with `display: contents` is not there.
+      if (escaped || box.display === 'contents' || viewportTakes(a, cs, box)) return false;
+      // The browser places everything in the top layer as fixed or absolute.
+      escaped = (box.position === 'fixed' || box.position === 'absolute') && topLayer(a);
+      if (position === 'fixed' || (position === 'absolute' && box.position === 'static')) {
+        const holds = box.holds || (box.holds = holdsOf(a, cs));
+        if (!holds[position]) {
+          if (holds.drawn) position = box.position;
+          return false;
+        }
+      }
+      position = box.position;
+      // Overflow has no effect on an inline box, a table row or a row group; an <svg> is inline and does clip.
+      return !/^inline$|-row$|-group$/.test(box.display) || a instanceof SVGSVGElement;
+    };
+  };
+})(new WeakMap())"""
+)
 
 # Emits `root`'s semantic matches merged in document order with its "pointer roots" (named elements `q` does not
 # match, styled cursor:pointer, the only trace a delegated click listener leaves; v1 lists them via
@@ -2938,6 +3009,7 @@ _WITH_POINTER_ROOTS_JS = (
       const own = getComputedStyle(el);
       if (!clipContainsPoint(el, own, x, y) || clipHides(el, own)) return true;
     }
+    const applies = overflowApplies(el);
     // Ancestor clip paths constrain descendant ink at the same centre point the click targets.
     for (let ancestor = flatParent(el), i = 0; ancestor && i < 64; ancestor = flatParent(ancestor), i++) {
       if (nodeTypeOf.call(ancestor) === 1) {
@@ -2945,7 +3017,7 @@ _WITH_POINTER_ROOTS_JS = (
         if (!clipContainsPoint(ancestor, ancestorStyle, x, y) || clipHides(ancestor, ancestorStyle)) return true;
         const clipX = ancestorStyle.overflowX === 'hidden' || ancestorStyle.overflowX === 'clip';
         const clipY = ancestorStyle.overflowY === 'hidden' || ancestorStyle.overflowY === 'clip';
-        if (clipX || clipY) {
+        if (applies(ancestor, ancestorStyle) && (clipX || clipY)) {
           const bounds = bcr.call(ancestor), width = (v) => parseFloat(v) || 0;
           const clipAxisX = ancestorStyle.overflowX === 'clip';
           const clipAxisY = ancestorStyle.overflowY === 'clip';
@@ -3146,23 +3218,23 @@ _WITH_POINTER_ROOTS_JS = (
     }
     return false;
   };
+  const overflowApplies = """
+    + _OVERFLOW_APPLIES_JS
+    + r""";
   // Painted and not inside a collapsed overflow container (a closed mega-menu): such items must not
-  // spend the cap ahead of a visible target. Only a zero-size clip box is trusted, since a sized one
-  // may scroll or be escaped by a positioned descendant. Nothing is hit-tested, as for semantic
-  // controls: one under a transient overlay is still listed, and a click on it reports what covers it.
+  // spend the cap ahead of a visible target. Only a box with no size on an axis it clips is trusted, since a
+  // sized one may scroll. Nothing is hit-tested, as for semantic controls: one under a transient overlay is
+  // still listed, and a click on it reports what covers it.
   const painted = (el, r) => {
     if (el.checkVisibility && !el.checkVisibility({ opacityProperty: true, visibilityProperty: true })) return false;
-    // No ancestor above a fixed box clips it, and html/body overflow applies to the viewport.
-    if (getComputedStyle(el).position === 'fixed') return true;
-    for (let a = parentOf.call(el), i = 0; a && i < 64; a = parentOf.call(a), i++) {
-      const tag = localNameOf.call(a);
-      if (tag === 'body' || tag === 'html') break;
+    const applies = overflowApplies(el);
+    for (let a = flatParent(el), i = 0; a && i < 64; a = flatParent(a), i++) {
       const cs = getComputedStyle(a);
-      if (/hidden|clip/.test(cs.overflowX + cs.overflowY)) {
-        const b = bcr.call(a);
-        if (b.width === 0 || b.height === 0) return false;
-      }
-      if (cs.position === 'fixed') break;
+      if (!applies(a, cs) || !/hidden|clip/.test(cs.overflowX + cs.overflowY)) continue;
+      const b = bcr.call(a);
+      const shut = (size, overflow) => size === 0 && overflow !== 'visible'
+        && !(overflow === 'clip' && /[1-9]/.test(cs.overflowClipMargin));
+      if (shut(b.width, cs.overflowX) || shut(b.height, cs.overflowY)) return false;
     }
     return true;
   };
@@ -6258,25 +6330,27 @@ _SCROLL_SETTLE_JS = """async () => {
   }
 }"""
 
-# What makes a box the containing block of a fixed descendant, from its computed style.
-_FIXED_BLOCK_JS = r"""(cs) => [cs.transform, cs.translate, cs.rotate, cs.scale, cs.perspective, cs.filter, cs.backdropFilter].some((v) => v && v !== 'none')
-  || /paint|layout|strict|content/.test(cs.contain || '') || cs.contentVisibility === 'auto'
-  || /transform|translate|rotate|scale|perspective|filter/.test(cs.willChange || '')"""
-
-_CLIPS_AWAY_JS = r"""  // Whether `ancestor` clips `box` away, per axis: scroll/auto do not count, since a click's own
+_CLIPS_AWAY_JS = r"""  // Taken off the prototype, so neither a property set on an element nor a form field named `scrollWidth` is read.
+  const getter = (proto, name) => {
+    const d = Object.getOwnPropertyDescriptor(proto, name);
+    return d && d.get ? d.get : function () { return this[name]; };
+  };
+  const boxOf = Element.prototype.getBoundingClientRect;
+  const [scrollWidthOf, clientWidthOf, scrollHeightOf, clientHeightOf] =
+    ['scrollWidth', 'clientWidth', 'scrollHeight', 'clientHeight'].map((name) => getter(Element.prototype, name));
+  // Whether `ancestor` clips `box` away, per axis: scroll/auto do not count, since a click's own
   // auto-scroll reaches them. The rect is read only after the overflow test, because this runs per ancestor.
-  const clipsAway = (cs, ancestor, box, countClip) => {
-    // A caller whose box may be a positioned descendant passes countClip=false, so `clip` cannot drop it.
-    const axisClips = (v) => v === 'hidden' || (countClip && v === 'clip');
+  const clipsAway = (cs, ancestor, box) => {
+    const axisClips = (v) => v === 'hidden' || v === 'clip';
     const clipX = axisClips(cs.overflowX);
     const clipY = axisClips(cs.overflowY);
     if (!clipX && !clipY) return false;
-    const ar = ancestor.getBoundingClientRect();
+    const ar = boxOf.call(ancestor);
     const bw = (v) => parseFloat(v) || 0;
     // The clip edge is the padding box, not the border box getBoundingClientRect returns. `overflow-clip-margin`
     // moves that edge only on an axis that is `clip`, since it has no effect under `hidden`.
-    const clipAxisX = !!countClip && cs.overflowX === 'clip';
-    const clipAxisY = !!countClip && cs.overflowY === 'clip';
+    const clipAxisX = cs.overflowX === 'clip';
+    const clipAxisY = cs.overflowY === 'clip';
     const ocm = clipAxisX || clipAxisY ? cs.overflowClipMargin || '' : '';
     const toBorderBox = ocm.indexOf('border-box') !== -1;
     const toContentBox = ocm.indexOf('content-box') !== -1;
@@ -6298,6 +6372,17 @@ _CLIPS_AWAY_JS = r"""  // Whether `ancestor` clips `box` away, per axis: scroll/
       (clipY && (box.bottom <= edgeT || box.top >= edgeB))
     );
   };
+  // A scroll container can bring a box anywhere in its own box on an axis it scrolls, so an outer clip on that axis is
+  // tested against the container instead. These are its edges on the axes it scrolls, to put over the box's own.
+  const scrollEdges = (cs, a) => {
+    const scrolling = /auto|scroll|overlay/;
+    const more = (content, shown) => shown > 0 && content > shown;
+    const x = scrolling.test(cs.overflowX) && more(scrollWidthOf.call(a), clientWidthOf.call(a));
+    const y = scrolling.test(cs.overflowY) && more(scrollHeightOf.call(a), clientHeightOf.call(a));
+    if (!x && !y) return null;
+    const { left, right, top, bottom } = boxOf.call(a);
+    return { ...(x && { left, right }), ...(y && { top, bottom }) };
+  };
 """
 
 # Every page reader's "not on screen" test, which never throws: aria-hidden="true" (ignored on a `skinned` control
@@ -6309,16 +6394,11 @@ _OFFSCREEN_MARKED_JS = (
 """
     + _CLIPS_AWAY_JS
     + r"""
-  const getter = (proto, name) => {
-    const d = Object.getOwnPropertyDescriptor(proto, name);
-    return d && d.get ? d.get : function () { return this[name]; };
-  };
   const slotOf = getter(Element.prototype, 'assignedSlot');
   const parentOf = getter(Node.prototype, 'parentNode');
   const typeOf = getter(Node.prototype, 'nodeType');
   const hostOf = getter(ShadowRoot.prototype, 'host');
   const rectsOf = Element.prototype.getClientRects;
-  const boxOf = Element.prototype.getBoundingClientRect;
   const matches = Element.prototype.matches;
   const shows = Element.prototype.checkVisibility;
   // A styled checkbox clips away its native input and marks it aria-hidden, yet a person still uses it through the
@@ -6346,13 +6426,9 @@ _OFFSCREEN_MARKED_JS = (
     for (const n of path) marks.set(n, hit);
     return hit;
   };
-  const scrollWidthOf = getter(Element.prototype, 'scrollWidth');
-  const clientWidthOf = getter(Element.prototype, 'clientWidth');
-  const scrollHeightOf = getter(Element.prototype, 'scrollHeight');
-  const clientHeightOf = getter(Element.prototype, 'clientHeight');
   const shadowOf = getter(Element.prototype, 'shadowRoot');
-  const fixedBlockOf = """
-    + _FIXED_BLOCK_JS
+  const overflowApplies = """
+    + _OVERFLOW_APPLIES_JS
     + r""";
   const clipping = (v) => v === 'hidden' || v === 'clip';
   const scrolling = (v) => v === 'auto' || v === 'scroll' || v === 'overlay';
@@ -6362,14 +6438,10 @@ _OFFSCREEN_MARKED_JS = (
     if (s && s.cs) return s;
     const cs = getComputedStyle(n);
     const ox = cs.overflowX, oy = cs.overflowY;
-    s = { cs, position: cs.position, contents: cs.display === 'contents', clips: clipping(ox) || clipping(oy),
-      scrollX: scrolling(ox), scrollY: scrolling(oy), fixedBlock: null };
+    s = { cs, contents: cs.display === 'contents', clips: clipping(ox) || clipping(oy),
+      scrollX: scrolling(ox), scrollY: scrolling(oy) };
     styles.set(n, s);
     return s;
-  };
-  const fixedBlock = (s) => {
-    if (s.fixedBlock === null) s.fixedBlock = !!fixedBlockOf(s.cs);
-    return s.fixedBlock;
   };
   // Every clip box with content and neither width nor height, filled by `scanPage`.
   const empty = new Set();
@@ -6407,31 +6479,15 @@ _OFFSCREEN_MARKED_JS = (
       if (!out && (boxed || bySize)) {
         const r = boxOf.call(el);
         const box = { left: r.left, right: r.right, top: r.top, bottom: r.bottom };
-        // Only ancestors on the containing-block chain clip a box: a fixed box escapes all up to one that contains
-        // fixed boxes, an absolute one all up to a positioned one.
-        let flow = styleOf(el).position;
+        const applies = overflowApplies(el);
         for (let a = up(el), steps = 0; a && a !== document.body && a !== document.documentElement && steps < 40; a = up(a), steps++) {
           if (typeOf.call(a) !== 1) continue;
           const s = styleOf(a);
-          if (s.contents) continue;
-          if (flow === 'fixed' && !fixedBlock(s)) continue;
-          if (flow === 'absolute' && s.position === 'static' && !fixedBlock(s)) continue;
+          if (!applies(a, s.cs)) continue;
           if (bySize && empty.has(a)) { out = true; break; }
-          if (byMark && boxed && s.clips && clipsAway(s.cs, a, box, true)) { out = true; break; }
-          // A scroll container can bring the box anywhere in its own box on an axis it scrolls, so an outer clip
-          // on that axis is tested against the container instead.
-          if (s.scrollX || s.scrollY) {
-            if (s.rect === undefined) {
-              const sx = s.scrollX && scrollWidthOf.call(a) > clientWidthOf.call(a);
-              const sy = s.scrollY && scrollHeightOf.call(a) > clientHeightOf.call(a);
-              s.rect = sx || sy ? boxOf.call(a) : null;
-              s.sx = sx;
-              s.sy = sy;
-            }
-            if (s.rect && s.sx) { box.left = s.rect.left; box.right = s.rect.right; }
-            if (s.rect && s.sy) { box.top = s.rect.top; box.bottom = s.rect.bottom; }
-          }
-          flow = s.position;
+          if (byMark && boxed && s.clips && clipsAway(s.cs, a, box)) { out = true; break; }
+          if (s.edges === undefined) s.edges = scrollEdges(s.cs, a);
+          Object.assign(box, s.edges);
         }
       }
       verdicts[kind].set(el, out);
@@ -7050,21 +7106,27 @@ _DRAWN_FOR_SELECT_JS = (
   const OPENS = `${DRAWN_LIST},[aria-haspopup],[aria-expanded]`;
   // Left out as <input type=submit> is: it is the form's.
   const isSubmit = (n) => _tag(n) === 'BUTTON' && n.type === 'submit' && !!n.form && !n.matches(OPENS);
+  const overflowApplies = """
+    + _OVERFLOW_APPLIES_JS
+    + r""";
   // Opacity 0 is a list faded out, `clip` text kept for screen readers.
   const unseen = (cs) => parseFloat(cs.opacity) === 0 || (cs.clip !== 'auto' && /absolute|fixed/.test(cs.position));
   return (el) => {
+    const up = (n) => { const p = n.assignedSlot || _parentOf(n); return p && p.nodeType === 11 ? p.host || null : p; };
     // Some libraries hide a wrapper and leave the select its size.
     let hider = el;
     if (getComputedStyle(el).visibility === 'visible' && seen(el.getBoundingClientRect())) {
+      const applies = overflowApplies(el);
       const hides = (n) => {
-        const cs = getComputedStyle(n);
-        return unseen(cs) || (cs.overflow !== 'visible' && !seen(n.getBoundingClientRect()));
+        const cs = getComputedStyle(n), clips = n !== el && applies(n, cs) && cs.overflow !== 'visible';
+        return unseen(cs) || (clips && !seen(n.getBoundingClientRect()));
       };
-      while (hider && hider.nodeType === 1 && !hides(hider)) hider = _parentOf(hider);
+      while (hider && hider.nodeType === 1 && !hides(hider)) hider = up(hider);
       if (!hider || hider.nodeType !== 1) return null;
     }
     const label = _nativeProxy(el);
-    if (!label || hider.contains(label)) return null;
+    if (!label) return null;
+    for (let n = label; n; n = up(n)) if (n === hider) return null;
     const labels = new Set([label, ...nativeLabelsOf(el)].filter((l) => !l.contains(el)));
     let budget = 3000;
     const read = (kids, clip, shown, found) => {
@@ -8154,7 +8216,10 @@ _PAINT_VISIBLE_JS = (
     + r"""
 """
     + _CLIPS_AWAY_JS
-    + r"""  // forPaint asks "would a person SEE this", not "could a person interact with it": a scrim with
+    + r"""  const overflowApplies = """
+    + _OVERFLOW_APPLIES_JS
+    + r""";
+  // forPaint asks "would a person SEE this", not "could a person interact with it": a scrim with
   // pointer-events:none is still seen even though clicks pass through it, so the paint scan
   // (layerShowsPaint) passes forPaint=true to keep such a child in view. Every other caller omits it
   // and keeps the interaction-strict default.
@@ -8170,11 +8235,13 @@ _PAINT_VISIBLE_JS = (
     let ownCs;
     try { ownCs = getComputedStyle(n); } catch (e) { return false; }
     if ((!forPaint && ownCs.pointerEvents === 'none') || ownCs.visibility === 'hidden') return false;
+    const applies = overflowApplies(n);
+    let box = r;
     let steps = 0;
     for (
       let a = n;
       a && a !== document.body && a !== document.documentElement && steps < 40;
-      a = a.parentNode || a.host || null, steps++
+      a = a.assignedSlot || a.parentNode || a.host || null, steps++
     ) {
       // A ShadowRoot reached mid-walk (nodeType 11, not 1) carries no style of its own -- skip
       // straight to its host via the update expression's `.host` fallback rather than stopping
@@ -8189,7 +8256,10 @@ _PAINT_VISIBLE_JS = (
       if (parseFloat(cs.opacity) === 0) return false;
       // A carousel/wizard routinely keeps an inactive slide's markup in the DOM, translated out of
       // its own overflow:hidden container -- present, sized, but never painted.
-      if (a !== n && clipsAway(cs, a, r, false)) return false;
+      if (a === n || !applies(a, cs)) continue;
+      if (clipsAway(cs, a, box)) return false;
+      // What a person can scroll to can be used, but it is not seen yet.
+      if (!forPaint) box = { left: box.left, right: box.right, top: box.top, bottom: box.bottom, ...scrollEdges(cs, a) };
     }
     return true;
   };
@@ -8770,7 +8840,7 @@ _TYPE_TARGET_PROBE_JS = (
     // Visibility-filtered like the controls loop below: an invisible heading or dialog inside the
     // layer (a hidden template, a not-yet-shown step) is not what a person actually sees naming it.
     const headingNameOf = (n) => {
-      const h = deepAll(n, 'h1,h2,h3,h4,h5,h6', visible)[0];
+      const h = deepAll(n, 'h1,h2,h3,h4,h5,h6', (h) => visible(h, true))[0];
       return h ? boundedClean(h.textContent, 80) : '';
     };
     // Does an element draw a surface a person can see -- a non-transparent background, an image, a
@@ -8899,13 +8969,8 @@ _TYPE_TARGET_PROBE_JS = (
           const cy = r.top + r.height / 2;
           const at = { left: cx, right: cx, top: cy, bottom: cy };
           // Ask the browser whether the control is STILL AT the click point before believing any
-          // clip found by rect arithmetic. `clipsAway` compares two rectangles and so cannot see
-          // that an overflow ancestor does not clip a positioned descendant whose containing block
-          // is above it -- a `height:0` wrapper around a `position:absolute` card reads as clipping
-          // a card it does not touch. That was harmless while the rule only ever made visible()
-          // answer NO; asserting a named clipper to the model off the same arithmetic is not. If el
-          // is in the hit stack here it is present and merely covered, which is the no-reading
-          // message's case, so leave the reading alone.
+          // clip found by rect arithmetic. If el is in the hit stack here it is present and merely
+          // covered, which is the no-reading message's case, so leave the reading alone.
           let hitStack = null;
           try {
             const root2 = el.getRootNode();
@@ -8915,10 +8980,9 @@ _TYPE_TARGET_PROBE_JS = (
           const stillAtThePoint = !!hitStack && Array.prototype.indexOf.call(hitStack, el) !== -1;
           // COMPOSED ancestry, the same walk `related` made to decide this bail is the field's own
           // container: a slotted control renders inside its component's shadow tree, so the wrapper
-          // that clips it is reached through assignedSlot and not through parentNode. The visibility
-          // walk deliberately stays light-DOM (`domRelated` marks that distinction); this one cannot,
-          // or the shape that enters the branch is the shape it declines to explain.
+          // that clips it is reached through assignedSlot and not through parentNode.
           if (!stillAtThePoint) {
+            const applies = overflowApplies(el);
             for (
               let n = el.assignedSlot || el.parentNode || el.host || null, hops = 0;
               n && n !== document.body && n !== document.documentElement && hops < 40;
@@ -8927,7 +8991,7 @@ _TYPE_TARGET_PROBE_JS = (
               if (n.nodeType !== 1) continue;
               let cs;
               try { cs = getComputedStyle(n); } catch (e) { break; }
-              if (!clipsAway(cs, n, at, true)) continue;
+              if (!applies(n, cs) || !clipsAway(cs, n, at)) continue;
               // `hidden` is programmatically SCROLLABLE, and the driver's actionability scroll uses
               // that: measured, a row parked below the fold of a nonzero hidden container is scrolled
               // to and clicked successfully. Calling it a collapsed panel refuses a control that
@@ -9004,35 +9068,36 @@ _TYPE_TARGET_PROBE_JS = (
       if (dialog) layerName = ownName(dialog) || headingNameOf(dialog);
     }
     if (!layerName) layerName = headingNameOf(layer);
-    // A layer named only by the start of its own text may be the page's reply to the last action, and that start
-    // can stop before the part that matters. Its raw visible text outside its controls, fields, templates, scripts and
-    // invisible boxes rides beside the name, uncleaned and unjoined so the mask in Python sees what the page holds.
+    // A layer may be the page's reply to the last action, and its name can leave out the part that matters. Its raw
+    // visible text outside its controls, fields, templates, scripts and invisible boxes rides beside the name, uncleaned
+    // and unjoined so the mask in Python sees what the page holds.
     const layerText = [];
     let layerTextCut = false;
-    if (!layerName) {
-      layerName = boundedClean(layer.textContent, 60);
-      if (layerName && layerKind === 'qualified') {
-        const shownBy = new Map();
-        let read = 0;
-        let nodes = 0;
-        const walker = document.createTreeWalker(layer, NodeFilter.SHOW_TEXT);
-        for (let t = walker.nextNode(); t; t = walker.nextNode()) {
-          if (++nodes > 5000) { layerTextCut = true; break; }
-          const p = t.parentElement;
-          const v = t.nodeValue;
-          if (!p || !v) continue;
-          if (p.closest('script,style,template,noscript,textarea,select,option,datalist,'
-            + '[contenteditable]:not([contenteditable="false"]),button,a[href],[role="button"],[role="link"],'
-            + '[role="checkbox"],[role="radio"],[role="option"],[role="menuitem"],[role="menuitemcheckbox"],'
-            + '[role="menuitemradio"],[role="switch"],[role="tab"]')) continue;
-          let seen = shownBy.get(p);
-          if (seen === undefined) { seen = visible(p, true); shownBy.set(p, seen); }
-          if (!seen) continue;
-          if (read + v.length > 2000) { layerText.push(v.slice(0, 2000 - read)); layerTextCut = true; break; }
-          layerText.push(v);
-          read += v.length;
-        }
+    const given = layerName;
+    if (!layerName) layerName = boundedClean(layer.textContent, 60);
+    if (layerName && layerKind === 'qualified') {
+      const shownBy = new Map();
+      let read = 0;
+      let nodes = 0;
+      const walker = document.createTreeWalker(layer, NodeFilter.SHOW_TEXT);
+      for (let t = walker.nextNode(); t; t = walker.nextNode()) {
+        if (++nodes > 5000) { layerTextCut = true; break; }
+        const p = t.parentElement;
+        const v = t.nodeValue;
+        if (!p || !v) continue;
+        if (p.closest('script,style,template,noscript,textarea,select,option,datalist,'
+          + '[contenteditable]:not([contenteditable="false"]),button,a[href],[role="button"],[role="link"],'
+          + '[role="checkbox"],[role="radio"],[role="option"],[role="menuitem"],[role="menuitemcheckbox"],'
+          + '[role="menuitemradio"],[role="switch"],[role="tab"]')) continue;
+        let seen = shownBy.get(p);
+        if (seen === undefined) { seen = visible(p, true); shownBy.set(p, seen); }
+        if (!seen) continue;
+        if (read + v.length > 2000) { layerText.push(v.slice(0, 2000 - read)); layerTextCut = true; break; }
+        layerText.push(v);
+        read += v.length;
       }
+      // A dialog that shows only its title says nothing more.
+      if (given && boundedClean(layerText.join(''), 2000) === given) layerText.length = 0;
     }
     if (!layerName) layerName = layer.tagName ? layer.tagName.toLowerCase() : 'layer';
     const layerSelector = idSelector(layer) || markerSelector(layer);
@@ -10288,44 +10353,34 @@ _DATE_SEGMENT_READBACK_JS = (
     "el => [el.value, el.textContent].filter(v => v != null && String(v).trim() !== '').join('|')"
 )
 
-# The run of rendered maxlength=1 boxes (domUtils' isOtpDigitBox, not a date spinbutton, disabled ones included)
-# from the target on, widened one container at a time while shorter than `arg.n` and inside the nearest form,
-# section-like or group boundary. A container widens the run only when its boxes read as one field: no visible
-# text but separators and no other control between them, and names that differ at most by digits (the first box
-# may carry the group's label). `before` counts the boxes right before the target. With `arg.tag`, a run of
-# exactly `arg.n` is tagged data-tv3-codebox=i and its boxes marked for OTP masking; with `arg.secret` the document
-# also records the group size as mark_totp_box does, so masking survives a widget remounting the boxes untagged.
-# With `arg.read` the run is instead every otpBoxSize box, whatever its maxlength, on both sides of the target,
-# whose own shape is not checked; a run of exactly `arg.n` is marked for masking before its values are returned, so
-# the digits of a partial or wrong code stay hidden. There the group size is recorded only for a code a secret
-# source produced (`arg.secret`), and only when every box is a digit box.
-_CODE_BOX_GROUP_JS = (
-    r"""(arg) => {
-  const _q = """
-    + _ROOT_QUERY_JS
-    + r""";
-"""
-    + OTP_INPUT_PRIVACY_JS
-    + r"""
-  const isCodeBox = (el) =>
-    (arg.read ? otpBoxSize(el) > 0 : isOtpDigitBox(el) && String(el.getAttribute('maxlength') || '').trim() === '1')
-    && String(el.getAttribute('role') || '').trim().toLowerCase() !== 'spinbutton';
-  if (!arg.read) _q.all('[data-tv3-codebox]').forEach((e) => e.removeAttribute('data-tv3-codebox'));
-  const target = _q.find(arg.sel) || (arg.el && arg.el.isConnected ? arg.el : null);
-  if (!target) return arg.read ? { values: [] } : { run: 0, before: 0, ok: false };
-  if (!arg.read && !isCodeBox(target)) return { run: 0, before: 0, ok: false };
+# Walks out from `target` one container at a time up to the nearest boundary, handing `visit` each run of rendered boxes
+# (`isBox`) around it that reads as one field, whose first box may carry the label, until `visit` returns true. `whole`
+# is false when an input beside the run reads as part of the field too, such as a first box that takes the whole code, or
+# when some of the boxes, not all, are `visibility: hidden` or a pixel wide; `seen` keeps what each container holds, for
+# callers that walk from many boxes.
+_EACH_BOX_RUN_JS = r"""(target, isBox, visit, seen = new Map()) => {
   const BOUNDARY_TAGS = ['form', 'fieldset', 'section', 'article', 'main', 'aside', 'nav', 'header', 'footer', 'dialog'];
+  const isBoundary = (el) =>
+    BOUNDARY_TAGS.includes((el.tagName || '').toLowerCase())
+    || ['group', 'radiogroup'].includes(String(el.getAttribute('role') || '').trim().toLowerCase());
+  // An ordinary field beside the row is much wider than its boxes.
+  const looksLike = (el, box) =>
+    ['text', 'number', 'tel', 'password', 'search'].includes((el.getAttribute('type') || 'text').toLowerCase())
+    && el.offsetWidth < 2 * box.offsetWidth;
+  // Each node once: a form reads `childNodes` or `shadowRoot` as a control of that name, which can lead back up.
   const nodesUnder = (root) => {
-    const out = [];
+    const out = new Set();
     const pending = [root];
     while (pending.length) {
       const node = pending.pop();
-      if (node !== root) out.push(node);
+      if (out.has(node)) continue;
+      out.add(node);
       const children = [...(node.childNodes || [])];
       if (node.shadowRoot) children.unshift(...node.shadowRoot.childNodes);
       for (let i = children.length - 1; i >= 0; i--) pending.push(children[i]);
     }
-    return out;
+    out.delete(root);
+    return [...out];
   };
   const shown = (el) => !!el && el.getClientRects().length > 0 && el.offsetWidth > 1 && el.offsetHeight > 1;
   const nameKey = (el) =>
@@ -10345,17 +10400,22 @@ _CODE_BOX_GROUP_JS = (
   const SEPARATORS = /[\s\-\u2010-\u2015_.\/|:\u00b7\u2022]+/g;
   const CONTROL_TAGS = ['select', 'textarea', 'button', 'label'];
   // A label wrapping a box (in the light DOM or inside the box's shadow host) is that box's own, not another control.
+  // Never a climb by parent: a form reads `parentElement`, and the document `host`, as a control or form of that name.
   const holdsBox = (node, boxes) =>
     boxes.some((b) => {
-      for (let p = b; p; p = otpComposedParent(p)) if (p === node) return true;
+      for (let p = b; p; ) {
+        if (node.contains(p)) return true;
+        const root = p.getRootNode();
+        p = root.nodeType === 11 ? root.host : null;
+      }
       return false;
     });
-  const oneField = (nodes, boxes) => {
+  const oneField = (nodes, order, boxes) => {
     const keys = new Set(boxes.slice(1).map(nameKey));
     if (keys.size > 1) return false;
     for (let b = 0; b + 1 < boxes.length; b++) {
-      const from = nodes.indexOf(boxes[b]);
-      const to = nodes.indexOf(boxes[b + 1]);
+      const from = order.get(boxes[b]);
+      const to = order.get(boxes[b + 1]);
       for (let i = from + 1; i < to; i++) {
         const node = nodes[i];
         if (node.nodeType === 3) {
@@ -10369,6 +10429,86 @@ _CODE_BOX_GROUP_JS = (
     }
     return true;
   };
+  const isInput = (el) => (el.tagName || '').toLowerCase() === 'input';
+  const held = (container) => {
+    const known = seen.get(container);
+    if (known && known.inputs.includes(target)) return known;
+    const nodes = known ? known.nodes : nodesUnder(container);
+    const inputs = nodes.filter((el) => isInput(el) && (el === target || el.getClientRects().length > 0));
+    const order = new Map(nodes.map((node, i) => [node, i]));
+    const verdicts = new Map();
+    const readsAsOne = (first, last) => {
+      const key = first + '-' + last;
+      if (!verdicts.has(key)) verdicts.set(key, oneField(nodes, order, inputs.slice(first, last + 1)));
+      return verdicts.get(key);
+    };
+    const visible = new Set(inputs.filter((el) => shown(el) && getComputedStyle(el).visibility === 'visible'));
+    const holds = { nodes, inputs, visible, readsAsOne };
+    if (!known) seen.set(container, holds);
+    return holds;
+  };
+  for (let container = otpComposedParent(target), depth = 0; container && depth < 8; depth++) {
+    if (['html', 'body'].includes((container.tagName || '').toLowerCase())) return;
+    const { inputs, visible, readsAsOne } = held(container);
+    const at = inputs.indexOf(target);
+    let start = at;
+    while (start > 0 && isBox(inputs[start - 1])) start--;
+    let end = at;
+    while (end + 1 < inputs.length && isBox(inputs[end + 1])) end++;
+    const boxes = inputs.slice(start, end + 1);
+    // Unrelated one-character fields are never widened into a group; they fall back to the single-box fill.
+    if (boxes.length > 1 && !readsAsOne(start, end)) return;
+    const joins = (el, first, last) => !!el && looksLike(el, target) && readsAsOne(first, last);
+    let whole = false;
+    try {
+      whole =
+        !joins(inputs[start - 1], start - 1, end)
+        && !joins(inputs[end + 1], start, end + 1)
+        && boxes.every((box) => visible.has(box) === visible.has(target));
+    } catch (e) {
+      // Only reported, so a failed read here must not cost the write.
+    }
+    if (visit({ boxes, at: at - start, whole }) || isBoundary(container)) return;
+    container = otpComposedParent(container);
+  }
+}"""
+
+# A box `type` can spread a text over: domUtils' isOtpDigitBox with maxlength=1, disabled ones included, not a date
+# spinbutton. Needs OTP_INPUT_PRIVACY_JS in scope.
+_IS_CODE_BOX_JS = r"""(el) =>
+  isOtpDigitBox(el)
+  && String(el.getAttribute('maxlength') || '').trim() === '1'
+  && String(el.getAttribute('role') || '').trim().toLowerCase() !== 'spinbutton'"""
+
+# `near` and `ok` decide a write: the boxes seen by the time a run from the target on has `arg.n` or more, and whether
+# it has exactly that many. `total`, `before` and `whole` describe the widest row and are only reported, since a wider
+# container may join independent fields. With `arg.tag` that run is tagged data-tv3-codebox=i and marked for OTP
+# masking; with `arg.secret` the document also records the group size as mark_totp_box does, so masking survives a
+# widget remounting the boxes untagged.
+# With `arg.read` the run is instead every otpBoxSize box, whatever its maxlength, on both sides of the target,
+# whose own shape is not checked; a run of exactly `arg.n` is marked for masking before its values are returned, so
+# the digits of a partial or wrong code stay hidden. There the group size is recorded only for a code a secret
+# source produced (`arg.secret`), and only when every box is a digit box.
+_CODE_BOX_GROUP_JS = (
+    r"""(arg) => {
+  const _q = """
+    + _ROOT_QUERY_JS
+    + r""";
+"""
+    + OTP_INPUT_PRIVACY_JS
+    + r"""
+  const isCodeBox = """
+    + _IS_CODE_BOX_JS
+    + r""";
+  const isReadBox = (el) =>
+    otpBoxSize(el) > 0 && String(el.getAttribute('role') || '').trim().toLowerCase() !== 'spinbutton';
+  const eachBoxRun = """
+    + _EACH_BOX_RUN_JS
+    + r""";
+  if (!arg.read) _q.all('[data-tv3-codebox]').forEach((e) => e.removeAttribute('data-tv3-codebox'));
+  const target = _q.find(arg.sel) || (arg.el && arg.el.isConnected ? arg.el : null);
+  if (!target) return arg.read ? { values: [] } : null;
+  if (!arg.read && !isCodeBox(target)) return null;
   const recordGroupSize = (n) => {
     const root = target.ownerDocument.documentElement;
     const previous = Number(root.getAttribute('data-skyvern-otp-filled'));
@@ -10377,43 +10517,38 @@ _CODE_BOX_GROUP_JS = (
       String(Number.isInteger(previous) && previous >= 2 ? Math.min(previous, n) : n),
     );
   };
-  let run = 1;
-  let before = 0;
+  let row = { total: 1, before: 0, whole: true };
+  let from = 0;
+  let earlier = 0;
+  let ok = false;
   let group = [target];
-  for (let container = otpComposedParent(target), depth = 0; container && depth < 8; depth++) {
-    const tag = (container.tagName || '').toLowerCase();
-    if (tag === 'html' || tag === 'body') break;
-    const nodes = nodesUnder(container);
-    const inputs = nodes.filter(
-      (el) => (el.tagName || '').toLowerCase() === 'input' && (el === target || el.getClientRects().length > 0),
-    );
-    const at = inputs.indexOf(target);
-    let start = at;
-    while (start > 0 && isCodeBox(inputs[start - 1])) start--;
-    let end = at;
-    while (end + 1 < inputs.length && isCodeBox(inputs[end + 1])) end++;
-    // Unrelated one-character fields are never widened into a group; they fall back to the single-box fill.
-    if (end > start && !oneField(nodes, inputs.slice(start, end + 1))) break;
-    run = Math.max(run, end - at + 1);
-    before = Math.max(before, at - start);
+  const visit = ({ boxes, at, whole }) => {
     if (arg.read) {
-      group = inputs.slice(start, end + 1);
-      if (group.length >= arg.n) break;
-    } else if (end - at + 1 === arg.n) {
-      if (arg.tag) {
-        inputs.slice(at, end + 1).forEach((el, i) => {
-          el.setAttribute('data-tv3-codebox', String(i));
-          el.setAttribute('data-skyvern-otp-box', '1');
-        });
-        if (arg.secret) recordGroupSize(arg.n);
-      }
-      return { run, before, ok: true };
+      group = boxes;
+      return group.length >= arg.n;
     }
-    const role = String(container.getAttribute('role') || '').trim().toLowerCase();
-    if (end - at + 1 > arg.n || BOUNDARY_TAGS.includes(tag) || role === 'group' || role === 'radiogroup') break;
-    container = otpComposedParent(container);
+    row = { total: boxes.length, before: at, whole };
+    if (from >= arg.n) return false;
+    const on = boxes.slice(at);
+    from = Math.max(from, on.length);
+    earlier = Math.max(earlier, at);
+    ok = on.length === arg.n;
+    if (ok && arg.tag) {
+      on.forEach((el, i) => {
+        el.setAttribute('data-tv3-codebox', String(i));
+        el.setAttribute('data-skyvern-otp-box', '1');
+      });
+      if (arg.secret) recordGroupSize(arg.n);
+    }
+    return false;
+  };
+  try {
+    eachBoxRun(target, arg.read ? isReadBox : isCodeBox, visit);
+  } catch (e) {
+    // Once the write is settled, only the report of the wider row is lost.
+    if (from < arg.n) throw e;
   }
-  if (!arg.read) return { run, before, ok: false };
+  if (!arg.read) return { ...row, near: earlier + from, ok };
   if (group.length !== arg.n) return { values: [] };
   group.forEach((el) => el.setAttribute('data-skyvern-otp-box', '1'));
   if (arg.secret && group.every((el) => isOtpDigitBox(el))) recordGroupSize(arg.n);
@@ -10724,10 +10859,11 @@ _SKINNED_CHECKBOX_PROBE_JS = (
         if (n === t || n === el) return true;
       }
       if (!hit) return null;
+      const applies = overflowApplies(t);
       for (let n = t.assignedSlot || t.parentNode || t.host, hops = 0; n && hops < 256; hops++, n = n.assignedSlot || n.parentNode || n.host || null) {
         if (n.nodeType !== 1) continue;
-        const o = getComputedStyle(n).overflow;
-        if (o === 'visible') continue;
+        const s = getComputedStyle(n), o = s.overflow;
+        if (!applies(n, s) || o === 'visible') continue;
         const c = n.getBoundingClientRect();
         if (x >= c.left && x < c.right && y >= c.top && y < c.bottom) continue;
         if (retried || !(/auto|scroll/.test(o) || n.scrollHeight > n.clientHeight || n.scrollWidth > n.clientWidth)) return null;
@@ -12180,6 +12316,7 @@ def _disambiguate_digest_bodies(
 
 
 OBSERVE_GROUP_TEXT_TOTAL_CAP = 4000
+OBSERVE_UNSHOWN_ERROR_MAX = 15
 # What the names declared around fields may take on one reading, repeats included. Repeats are cut to the second width
 # only when the full names don't fit, as a cut can drop the words that tell two questions apart.
 OBSERVE_AROUND_TEXT_TOTAL_CAP = 8000
@@ -12204,8 +12341,8 @@ OBSERVE_DISPLAY_WIDTHS = {
 OBSERVE_RETAIN_WIDTH_MIN = 2000
 OBSERVE_FIELD_DISPLAY_MAX = max(OBSERVE_DISPLAY_WIDTHS.values())
 # A clipped field carries its clip in-band between NULs until the line is final, and so do a hidden toggle's note that
-# follows the scroll position and the ref of what is drawn for a hidden select. repr escapes every control character, so
-# page bytes can never contain one.
+# follows the scroll position, the ref of what is drawn for a hidden select and the refs around fields in error that are
+# not shown. repr escapes every control character, so page bytes can never contain one.
 _OBSERVE_CLIP_SPAN_RE = re.compile("\x00([^\x00]*)\x00")
 # A slot name is printed bare inside near=[slot:text, ...], so only name characters survive.
 _NEAR_SLOT_STRIP_RE = re.compile(r"[^\w.-]")
@@ -12243,6 +12380,23 @@ def _near_suffix(near: object, field: Callable[[str, int], str]) -> str:
     return f" near=[{', '.join(entries)}]" if entries else ""
 
 
+class _CodeBoxGroup(NamedTuple):
+    """What `_CODE_BOX_GROUP_JS` found: `near` and `matched` decide a write, the rest is only reported."""
+
+    near: int
+    matched: bool
+    total: int
+    before: int
+    whole: bool
+
+
+def _box_place(box: object) -> str:
+    match box:
+        case [int(place), int(count)] if count >= _CODE_BOX_MIN:
+            return f" box={place} of {count}"
+    return ""
+
+
 def _names_not_shown(e: dict[str, Any]) -> tuple[str, ...]:
     # Both are compared as the line shows them: a name past a clip still prints, and a long one is not printed twice.
     shown = [
@@ -12264,8 +12418,8 @@ def _observe_render_clips(line: str) -> str:
 
 
 def _observe_render_clip_spans(text: str) -> tuple[str, list[list[int]]]:
-    """`text` with each clip span rendered as its marker (a clip count or a bracketed note), and where each marker
-    landed. The markers are an annotation for the model, not page content, so the loop folds exactly these spans out."""
+    """`text` with each clip span rendered as its marker (a clip count, a bracketed note or a ref), and where each
+    marker landed. The markers annotate the page for the model, so the loop folds exactly these spans out."""
     out: list[str] = []
     spans: list[list[int]] = []
     length = 0
@@ -12274,7 +12428,7 @@ def _observe_render_clip_spans(text: str) -> tuple[str, list[list[int]]]:
         out.append(text[last : match.start()])
         length += match.start() - last
         held = match.group(1)
-        marker = held if held.startswith(" [") else f" …[+{held} chars]"
+        marker = held if held.startswith((" [", " ref=")) else f" …[+{held} chars]"
         out.append(marker)
         spans.append([length, length + len(marker)])
         length += len(marker)
@@ -13250,6 +13404,27 @@ async (__tv3TextArgs) => {
       if (!byArg.has(arg)) byArg.set(arg, fn(box, arg));
       return byArg.get(arg);
     };
+  };
+  // A code box's place in its row and the row's length, by the walk `type` names a place with.
+  const _isCodeBox = """
+    + _IS_CODE_BOX_JS
+    + r""";
+  const _eachBoxRun = """
+    + _EACH_BOX_RUN_JS
+    + r""";
+  const _boxContainers = new Map();
+  const _boxPlace = (el) => {
+    let place = null;
+    if (_isCodeBox(el)) {
+      try {
+        _eachBoxRun(el, _isCodeBox, ({ boxes, at, whole }) => {
+          place = whole ? [at + 1, boxes.length] : null;
+        }, _boxContainers);
+      } catch (e) {
+        // A form control named like a DOM property breaks the reads of its form: the row inside it stands.
+      }
+    }
+    return place;
   };
   // Controls of one kind under box, one shadow level deep, counted only as far as 2. A native input the
   // page hides beside an ARIA proxy of the same kind is that proxy's form value, not a second option.
@@ -14665,6 +14840,9 @@ async (__tv3TextArgs) => {
   const _fixedBlock = """
     + _FIXED_BLOCK_JS
     + r""";
+  const _overflowApplies = """
+    + _OVERFLOW_APPLIES_JS
+    + r""";
   // Whether some scroll could bring box `b` of `node` into the viewport. Errs towards true: any
   // scroll container with overflow above the node counts, whichever way it scrolls. A fixed box does
   // not move with the ancestors above it unless one of them re-anchors it (any transform, filter,
@@ -14930,6 +15108,10 @@ async (__tv3TextArgs) => {
     // in the persistent conversation prefix, so an uncapped label is paid for on every later turn.
     Object.assign(rec, _stateFields(el));
     if (el.getAttribute('aria-required') === 'true' || el.required) rec.required = true;
+    try {
+      const place = _boxPlace(el);
+      if (place) rec.box = place;
+    } catch (e) { /* fail open: the line keeps what it has */ }
     const isChoice = el.type === 'checkbox' || el.type === 'radio' || role === 'checkbox' || role === 'radio';
     const isToggle = !isChoice && _isToggleChoice(el);
     if (isToggle) rec.toggle_choice = true;
@@ -15507,6 +15689,16 @@ async (__tv3TextArgs) => {
     texts.length = 0; texts.push(...kept, t); textTotal = keptTotal + t.length;
     fullText.set(t, full);
   };
+  // From the root down, through slots and shadow roots.
+  const _flatPath = _memo((n) => {
+    const up = (n.nodeType === 3 && n.assignedSlot) || _layoutParentOf(n);
+    return up ? [..._flatPath(up), n] : [n];
+  });
+  const _readsBefore = (a, b) => {
+    const x = _flatPath(a), y = _flatPath(b);
+    const i = x.findIndex((node, k) => node !== y[k]);
+    return i < 0 || (i < y.length && !(_cmpPos.call(x[i], y[i]) & _POS_PRECEDING));
+  };
   const visible = (el) => { const r = el.getBoundingClientRect(); return r.width > 0 && r.height > 0; };
   // Isolated: a hostile page's throwing accessor (fingerprinting scripts poison innerText and
   // friends) must degrade to "no digest", never take element perception down with it.
@@ -15695,13 +15887,12 @@ async (__tv3TextArgs) => {
     });
     const drawn = (b) => b.right - b.left >= 2 && b.bottom - b.top >= 2;
     const view = { left: 0, right: window.innerWidth, top: 0, bottom: window.innerHeight };
-    // The part of the viewport that the content of `el` can show in. A fixed box leaves the clips above it up to a box
-    // that contains fixed ones, an absolute box up to a positioned one.
+    // The part of the viewport that the content of `el` can show in.
     const clipOf = _memo((el) => {
       const cs = styleOf(el);
+      const applies = _overflowApplies(el);
       let up = _layoutParentOf(el);
-      while (up && (cs.position === 'fixed' || (cs.position === 'absolute' && styleOf(up).position === 'static'))
-        && !_fixedBlock(styleOf(up))) up = _layoutParentOf(up);
+      while (up && !applies(up, styleOf(up))) up = _layoutParentOf(up);
       const box = { ...(up ? clipOf(up) : view) };
       if (el === document.body || el === document.documentElement || cs.display === 'contents') return box;
       const r = _bcr.call(el);
@@ -15752,15 +15943,7 @@ async (__tv3TextArgs) => {
     if (nodesLeft < 0) shortTextFull = true;
     if (allRoots.length > 1) {
       // As the page reads, not root by root: a slotted word stands inside its component's sentence.
-      const pathOf = _memo((n) => {
-        const up = (n.nodeType === 3 && n.assignedSlot) || _layoutParentOf(n);
-        return up ? [...pathOf(up), n] : [n];
-      });
-      pieces.sort((a, b) => {
-        const x = pathOf(a.n), y = pathOf(b.n);
-        const i = x.findIndex((node, k) => node !== y[k]);
-        return Node.prototype.compareDocumentPosition.call(x[i], y[i]) & 4 ? -1 : 1;
-      });
+      pieces.sort((a, b) => (_readsBefore(a.n, b.n) ? -1 : 1));
     }
     const shown = pieces.filter((p) => p.on);
     if (__OBSERVE_HIDES_VALUES__) {
@@ -15982,7 +16165,7 @@ async (__tv3TextArgs) => {
   // for exactly that reason). Adding that surface to every run to close one targeted vector is the
   // wrong trade under an anti-bot-first priority. The structural answer below it is running observe
   // in an isolated world, which is a separate change.
-  const outEls = [];
+  const outEls = [], firstNewRef = window.__tv3_ref_next;
   for (let k = 0; k < out.length; k++) {
     const rec = out[k];
     const el = rec[__OBSERVE_EL_KEY__] || null;
@@ -15998,6 +16181,119 @@ async (__tv3TextArgs) => {
     }
     rec.ref = typeof r === 'number' ? r : null;
   }
+  // Fields marked invalid, or linked to a message, in a part of the page that is not shown: they are listed nowhere, so
+  // nothing else says that one of them can hold a form up. `after` and `before` are the listed controls around each.
+  const unshownErrors = [];
+  let unshownScanFailed = 0;
+  try {
+    const question = (radio) => { const g = _choiceGroup(radio); return g.entry && (!g.multi || g.name) ? g.entry : radio; };
+    const listed = out.filter((r) => elOfRec.get(r));
+    const listedRadios = listed.map((r) => elOfRec.get(r)).filter((el) => _matches.call(el, _RADIO_SEL));
+    const unshown = (el) => _screen(el, false).why !== null;
+    // The text a message gives once its field is shown: a page can keep a message, or parts of it, ready and hidden on
+    // their own.
+    const textGiven = (msg, el) => {
+      const { visibility } = getComputedStyle(el), path = _flatPath(el);
+      const flat = (n) => { const cs = getComputedStyle(n); return cs.height === '0px' && cs.overflowY !== 'visible'; };
+      const hidden = (n) => {
+        const cs = getComputedStyle(n);
+        return cs.display === 'none' || cs.opacity === '0'
+          || (cs.maxHeight === '0px' && cs.overflowY !== 'visible') || (flat(n) && !path.some(flat));
+      };
+      for (let n = _layoutParentOf(msg); n && !path.includes(n); n = _layoutParentOf(n)) if (hidden(n)) return '';
+      const read = (n) => (_nodeTypeOf.call(n) === 3
+        ? (getComputedStyle(_parentOf.call(n)).visibility === visibility ? _contentOf.call(n) : '')
+        : _nodeTypeOf.call(n) === 1 && !hidden(n) ? [...n.childNodes].map(read).join('') : '');
+      return _normText(read(msg));
+    };
+    // The texts each field was linked to when a reading first met it: a hint is among them, a message that came or changed
+    // is not.
+    if (!(window.__tv3_linked instanceof WeakMap)) window.__tv3_linked = new WeakMap();
+    const fields = new Map(), linkedToSecret = new Set();
+    for (const root of allRoots) {
+      for (const el of root.querySelectorAll('[aria-invalid],[aria-describedby],[aria-errormessage]')) {
+        try {
+          const controls = [el];
+          const gather = (box) => _eachScope(box, (scope) => {
+            if (scope === box) controls.push(..._qsaIn(scope, _CTRL_SEL)); else gather(scope);
+            return false;
+          }, Infinity);
+          gather(el);
+          if (_openShadowOf(el)) gather(_openShadowOf(el));
+          const declared = (el.getAttribute('aria-errormessage') || '').split(/\s+/);
+          const linked = [...new Set([...declared, ..._noteIds({}, el)])].filter((id) => _idCounts(root).get(id) === 1).map((id) => root.getElementById(id));
+          if (controls.some((c) => _fieldSecret(c))) linked.forEach((m) => linkedToSecret.add(m));
+          const refs = controls.map((c) => _wmGet.call(window.__tv3_refs, c)).filter((ref) => typeof ref === 'number');
+          const listedBefore = refs.length > 0;
+          const given = new Map(linked.map((m) => [m, textGiven(m, el)]).filter(([, text]) => text));
+          // A field that an earlier reading listed without any linked text got its text since.
+          const atFirst = _wmGet.call(window.__tv3_linked, el)
+            || (Math.min(...refs) < firstNewRef ? [] : [...given.values()]);
+          _wmSet.call(window.__tv3_linked, el, atFirst);
+          if (!controls.every(unshown)) continue;
+          const group = _matches.call(el, _GROUP_ROLE_SEL);
+          if (!group && !_isFieldControl(el) && !_matches.call(el, _VALUE_ROLE_SEL + ',' + _CHOICE_SEL)) continue;
+          const mark = el.getAttribute('aria-invalid');
+          if (mark === 'false' || _matches.call(el, ':disabled')) continue;
+          if (!mark && !given.size) continue;
+          const news = [...given].filter(([m, text]) => declared.includes(m.id) || _closest.call(m, '[role~=alert]')
+            || !atFirst.includes(text));
+          // A control hidden behind a drawn stand-in is hidden alone; one in a part that is not shown is hidden with its box.
+          const box = _flatPath(el).slice(0, -1).findLast((n) => getComputedStyle(n).display !== 'contents');
+          if (!box || !(unshown(box) || _transparentContainer(box, true)) || _controlProxy(el, (proxy) => !unshown(proxy))) continue;
+          // A question is one field, wherever its group and its radios carry the marks.
+          let radio = _matches.call(el, _RADIO_SEL) ? el : group ? controls.find((c) => _matches.call(c, _RADIO_SEL)) : null;
+          if (radio && radio !== el && !_namesOnlyThisGroup(el, radio, _choiceGroup(radio))) radio = null;
+          if (radio && listedRadios.some((c) => _inGroup(c, radio, _choiceGroup(radio), _RADIO_SEL)
+            && (_rootOfNode.call(c) === _rootOfNode.call(radio) || question(c) === question(radio)))) continue;
+          const key = radio ? question(radio) : el;
+          const known = fields.get(key);
+          if (!known) { fields.set(key, { el, radio, linked, given, news, marked: !!mark, listedBefore }); continue; }
+          known.marked = known.marked || !!mark;
+          known.listedBefore = known.listedBefore || listedBefore;
+          known.linked.push(...linked);
+          known.news.push(...news);
+          for (const [m, text] of given) known.given.set(m, text);
+        } catch (e) { unshownScanFailed++; continue; }
+      }
+    }
+    if (fields.size) listed.sort((a, b) => (_readsBefore(elOfRec.get(a), elOfRec.get(b)) ? -1 : 1));
+    // A message can hold a secret field's message, or be part of one, and a label can hold either.
+    const holds = (a, b) => Node.prototype.contains.call(a, b);
+    const withheld = (m) => [...linkedToSecret].some((s) => holds(m, s) || holds(s, m));
+    const squash = (t) => t.replace(/\s+/g, '');
+    const secretTexts = [...linkedToSecret].map((m) => squash(_contentOf.call(m))).filter(Boolean);
+    const counts = new Map();
+    // A note names a few fields and clips their messages, so what the page declares as an error or what is new goes first.
+    const newsFirst = [...fields.values()].sort((a, b) => !!b.news.length - !!a.news.length);
+    for (const { el, radio, linked, given, news, marked, listedBefore } of newsFirst) {
+      if (!marked && listedBefore && !news.length) continue;
+      const messages = new Map(marked ? [...news, ...given] : news);
+      const kind = `${marked} ${listedBefore}`;
+      counts.set(kind, (counts.get(kind) || 0) + 1);
+      const field = { marked, listedBefore, name: '', message: '', after: null, before: null };
+      unshownErrors.push(field);
+      if (counts.get(kind) > """
+    + str(OBSERVE_UNSHOWN_ERROR_MAX)
+    + r""") continue;
+      try {
+        // An option's own name is an answer, not the question.
+        const label = el !== radio && el.labels && el.labels[0];
+        const hint = el.getAttribute('placeholder');
+        const names = [radio && _declaredGroupName(radio, _choiceGroup(radio)), el !== radio && _groupElName(el),
+          label && _contentOf.call(label).replace(_contentOf.call(el), ' '),
+          _fieldSecret(el) ? otpSafeInputAttribute(el, 'placeholder', hint) : hint, el !== radio && el.getAttribute('title'), el.getAttribute('name'), el.id];
+        field.name = (names.map((name) => {
+          for (const m of linked) name = _normText(name).replace(_normText(_contentOf.call(m)), ' ');
+          return _normText(name);
+        }).find((name) => name && !secretTexts.some((t) => squash(name).includes(t))) || '').slice(0, _RETAIN_WIDTH);
+        field.message = [...messages].filter(([m]) => !withheld(m)).map(([, text]) => text).join(' ').slice(0, _RETAIN_WIDTH);
+        const before = listed.filter((r) => _readsBefore(elOfRec.get(r), el)).length;
+        field.after = before ? listed[before - 1].ref : null;
+        field.before = before < listed.length ? listed[before].ref : null;
+      } catch (e) { /* the count still shows */ }
+    }
+  } catch (e) { unshownErrors.length = 0; unshownScanFailed++; }
   // Where to find what is drawn in a hidden select's place: that control, or what is listed in it for its text.
   for (const [rec, { own, starts }] of _drawnRecs) {
     try {
@@ -16044,7 +16340,7 @@ async (__tv3TextArgs) => {
   } catch (e) { /* a count the page broke is not worth the reading */ }
   let readyState = '';
   try { readyState = String(_getter(Document.prototype, 'readyState').call(document)); } catch (e) { readyState = ''; }
-  const payload = _ownStringify({ textDelta: textDelta, refsFresh: refsFresh, unnamedNotIcon: _pointerState.notIcon, flutter: __OBSERVE_FLUTTER__, url: location.href, title: document.title, text: texts, textFull: texts.map((t) => { const f = fullText.get(t); return f && f !== t ? f : null; }), shortText: shortTexts, onScreenTexts: onScreenTexts, drawnTexts: drawnTexts, shortTextTruncated: shortTextFull, textTruncated: textFull, textDropped: textDropped, iframes: iframeInfo, frameCensus: frameCensus, dropped: dropped, truncated: truncated, iconsTruncated: iconsTruncated + _pointerState.iconOverflow, truncatedInComponents: truncatedInComponents, addedCapped: addedCapped, pointerCapped: pointerCapped, pointerTruncated: pointerTruncated, pointerDropped: pointerDropped, pointerListed: pointerListed, pointerScanStopped: _pointerState.scanStopped ? 1 : 0, pointerScanFailed: _pointerState.scanFailed ? 1 : 0, unreadableRoot: sawUnreadableRoot, undiscoveredRoots: undiscoveredRoots, rootCount: allRoots.length - 1, hiddenListed: hiddenListed, hiddenDropped: hiddenDropped, hiddenDroppedOffCanvas: hiddenDroppedOffCanvas, hiddenDroppedVisibility: hiddenDroppedVisibility, hiddenDroppedZeroRect: hiddenDroppedZeroRect, hiddenDroppedOffViewport: hiddenDroppedOffViewport, offViewportUnreachableUnnamed: offViewportUnreachableUnnamed, offViewportUnnamedHostExempt: offViewportUnnamedHostExempt, phantomDropped: phantomDropped, offScreenMarkedDropped: offScreenMarkedDropped, markersMinted: markersWritten, markersReused: markersReused, pageMutated: mutated, modalOpen: modalOpen, modalListed: modalListed, modalTruncated: modalTruncated, readyState: readyState, elements: out });
+  const payload = _ownStringify({ unshownErrors: unshownErrors, unshownScanFailed: unshownScanFailed, textDelta: textDelta, refsFresh: refsFresh, unnamedNotIcon: _pointerState.notIcon, flutter: __OBSERVE_FLUTTER__, url: location.href, title: document.title, text: texts, textFull: texts.map((t) => { const f = fullText.get(t); return f && f !== t ? f : null; }), shortText: shortTexts, onScreenTexts: onScreenTexts, drawnTexts: drawnTexts, shortTextTruncated: shortTextFull, textTruncated: textFull, textDropped: textDropped, iframes: iframeInfo, frameCensus: frameCensus, dropped: dropped, truncated: truncated, iconsTruncated: iconsTruncated + _pointerState.iconOverflow, truncatedInComponents: truncatedInComponents, addedCapped: addedCapped, pointerCapped: pointerCapped, pointerTruncated: pointerTruncated, pointerDropped: pointerDropped, pointerListed: pointerListed, pointerScanStopped: _pointerState.scanStopped ? 1 : 0, pointerScanFailed: _pointerState.scanFailed ? 1 : 0, unreadableRoot: sawUnreadableRoot, undiscoveredRoots: undiscoveredRoots, rootCount: allRoots.length - 1, hiddenListed: hiddenListed, hiddenDropped: hiddenDropped, hiddenDroppedOffCanvas: hiddenDroppedOffCanvas, hiddenDroppedVisibility: hiddenDroppedVisibility, hiddenDroppedZeroRect: hiddenDroppedZeroRect, hiddenDroppedOffViewport: hiddenDroppedOffViewport, offViewportUnreachableUnnamed: offViewportUnreachableUnnamed, offViewportUnnamedHostExempt: offViewportUnnamedHostExempt, phantomDropped: phantomDropped, offScreenMarkedDropped: offScreenMarkedDropped, markersMinted: markersWritten, markersReused: markersReused, pageMutated: mutated, modalOpen: modalOpen, modalListed: modalListed, modalTruncated: modalTruncated, readyState: readyState, elements: out });
   return __OBSERVE_RETURN__;
 }
 """
@@ -16739,6 +17035,10 @@ class _PageText(NamedTuple):
 
 class _TextBaseline(NamedTuple):
     nonce: str
+    # All lines in the page's order, also those that `counts` leaves out, then `frame_lines`.
+    lines: list[str]
+    # The frames' lines at their last read, then those that left the page while a read missed the frames.
+    frame_lines: list[str]
     counts: Counter[str]
     # Kept apart from `counts` so a child-frame read that fails leaves the page's own lines reportable.
     # None until this document's child frames have been read once.
@@ -16755,6 +17055,25 @@ class _TextBaseline(NamedTuple):
     # On how many documents in a row, up to the one before this, the tab already showed a line. A site's menu is on
     # all of them, an error that came back on fewer.
     carried: Counter[str]
+
+
+def _frame_lines(read: _PageText, same: _TextBaseline | None) -> list[str]:
+    """The lines of the page's frames. If `read` missed them: their last ones, then those that have left the page since
+    and can have moved there."""
+    if read.frame_lines is not None or same is None:
+        return read.frame_lines or []
+    on_page = same.lines[: len(same.lines) - len(same.frame_lines)]
+    left = _risen_lines(Counter(read.lines), on_page, set()) if read.frames_failed else []
+    return same.frame_lines + [line for line, _ in left]
+
+
+def _page_states(read: _PageText, prior: _TextBaseline | None, checked: list[str] | None = None) -> list[list[str]]:
+    """The page's lines now, and those at the last report if it held a line back: a part of a hidden value can have left
+    the page since then. Without the list `checked`, if it's one."""
+    same = prior if prior is not None and prior.nonce == read.nonce else None
+    now = read.lines + _frame_lines(read, same)
+    states = [now, same.lines] if same is not None and same.deferred and same.lines != now else [now]
+    return [state for state in states if state != checked]
 
 
 def _tell_wait(wait: PageDuringWait, before: _TextBaseline, read: _PageText) -> None:
@@ -16807,18 +17126,19 @@ def _text_delta_cut(
     after_pending: bool = False,
     header: str | None = None,
     keep_repeated: bool = False,
-    page_lines: Iterable[str] = (),
+    page_states: Iterable[list[str]] = (),
 ) -> tuple[str, list[int]]:
     """The section, and the indices of the risen lines it left out. `keep_repeated` puts the first line ranked past 1
-    ahead of all others: one only, or a site's menu would take the room of the new lines. `page_lines` are all lines that
-    the page has now: an earlier result can have shown one part of a hidden value, and a risen line shows the rest."""
+    ahead of all others: one only, or a site's menu would take the room of the new lines. `page_states` are lists of all
+    lines that stood on the page at one time: an earlier result can have shown one part of a hidden value, and a risen
+    line shows the rest."""
     # `render` redacts before the cut, so a cut can split a placeholder but never a hidden value. Lines are
     # chosen for the cap by rank, so held lines go first; the chosen lines keep document order.
     # Each is quoted as a JSON string, so page text cannot close a quote or forge the separator.
     # A tab stands between two cells of a table row.
     encoded = []
-    on_page = [cell for line in page_lines for cell in re.split("(\t)", line)]
-    for line in _parts_hidden_from_model([re.split("(\t)", line) for line, _ in risen], on_page):
+    around = [[cell for line in state for cell in re.split("(\t)", line)] for state in page_states]
+    for line in _parts_hidden_from_model([re.split("(\t)", line) for line, _ in risen], *around):
         text = render(line)
         text = text if len(text) <= _TEXT_DELTA_LINE_MAX_CHARS else text[: _TEXT_DELTA_LINE_MAX_CHARS - 1] + "…"
         encoded.append(json.dumps(text, ensure_ascii=False).translate(_CURLY_QUOTE_ESCAPES))
@@ -17326,22 +17646,24 @@ _CLIPPED_ROW_CLICK_OFFSET_JS = (
   const MIN = """
     + str(_CLIPPED_ROW_MIN_VISIBLE_PX)
     + r""";
+  const overflowApplies = """
+    + _OVERFLOW_APPLIES_JS
+    + r""";
   const r = el.getBoundingClientRect();
   if (!(r.width > 0 && r.height > 0)) return null;
   let top = Math.max(r.top, 0), left = Math.max(r.left, 0);
   let bottom = Math.min(r.bottom, window.innerHeight), right = Math.min(r.right, window.innerWidth);
   const up = (n) => n.assignedSlot || n.parentElement || (n.parentNode && n.parentNode.host) || null;
+  const applies = overflowApplies(el);
   for (let a = up(el), i = 0; a && i < 64; a = up(a), i++) {
-    if (a.localName === 'html' || a.localName === 'body') break;
     const cs = getComputedStyle(a);
-    if (/auto|scroll|hidden|clip/.test(cs.overflowY + ' ' + cs.overflowX)) {
+    if (applies(a, cs) && /auto|scroll|hidden|clip/.test(cs.overflowY + ' ' + cs.overflowX)) {
       const c = a.getBoundingClientRect();
       top = Math.max(top, c.top + a.clientTop);
       bottom = Math.min(bottom, c.top + a.clientTop + a.clientHeight);
       left = Math.max(left, c.left + a.clientLeft);
       right = Math.min(right, c.left + a.clientLeft + a.clientWidth);
     }
-    if (cs.position === 'fixed') break;
   }
   if (bottom - top < MIN || right - left < MIN) return null;
   if (top <= r.top && bottom >= r.bottom && left <= r.left && right >= r.right) return null;
@@ -17782,6 +18104,7 @@ _OBSERVE_SUMMED_KEYS = (
     "pointerListed",
     "pointerScanStopped",
     "pointerScanFailed",
+    "unshownScanFailed",
     "undiscoveredRoots",
     "rootCount",
     "hiddenListed",
@@ -18150,6 +18473,7 @@ def build_browser_tools(
     download_until: DownloadUntil | None = None,
     download_baseline: Collection[str] = (),
     uses_cell_downloads: Callable[[], bool] | None = None,
+    download_tally: Callable[[], DownloadTally | None] | None = None,
     session_downloads: SessionDownloadWatch | None = None,
     recover_page: Callable[[Any], Awaitable[bool | None]] | None = None,
     url_display: UrlDisplay | None = None,
@@ -18422,34 +18746,58 @@ def build_browser_tools(
                     text = text.replace(token, value)
         return text
 
-    def _fill_in_address(address: str, *, names: list[str], look_up: Callable[[str], Any]) -> str:
+    def _fill_in_text(text: str, *, names: list[str], look_up: Callable[[str], Any]) -> str:
         # Each name on its own, because the lookup leaves a single placeholder inside a longer text as it is. Each
-        # lookup pins its own credential as the active one, so an address with several puts the earlier pin back.
+        # lookup pins its own credential as the active one, so a text with several puts the earlier pin back.
         ctx = skyvern_context.current()
         run_id = ctx.workflow_run_id if ctx is not None else None
         run = app.WORKFLOW_CONTEXT_MANAGER.workflow_run_contexts.get(run_id) if run_id else None
         if ctx is None or run is None:
-            return fill_in_names(address, names, look_up)
+            return fill_in_names(text, names, look_up)
         earlier = ctx.active_credential_parameter_key
-        filled_in = fill_in_names(address, names, look_up)
-        ctx.active_credential_parameter_key = _find_credential_key_for_embedded_placeholders(run, address) or earlier
+        filled_in = fill_in_names(text, names, look_up)
+        ctx.active_credential_parameter_key = _find_credential_key_for_embedded_placeholders(run, text) or earlier
         return filled_in
 
+    def _single_placeholder_in(text: str) -> str | None:
+        """The one placeholder in a longer text, unless the text makes it a longer name that the task doesn't hold."""
+        ctx = skyvern_context.current()
+        run_id = ctx.workflow_run_id if ctx is not None else None
+        run = app.WORKFLOW_CONTEXT_MANAGER.workflow_run_contexts.get(run_id) if run_id else None
+        tokens = run.find_embedded_placeholder_tokens(text) if run is not None else []
+        if run is None or len(tokens) != 1 or tokens[0] == text or is_unresolved_totp_placeholder(text):
+            return None
+        value = str(run.secrets.get(tokens[0]) or "")
+        if is_totp_sentinel(value) or value in run.runtime_otp_values:
+            return None
+        # The site check doesn't see a shorter value inside a longer text.
+        if len(value) < SECRET_SUBSTRING_MIN_LENGTH:
+            return None
+        name = re.escape(re.findall(rf"{re.escape(tokens[0])}\w*", text)[0])
+        # The task holds a longer name when the saved value itself goes on there, as in `<username>_2024`.
+        given = name == tokens[0] or any(re.search(rf"{name}(?!\w)", task_text) for task_text in task_texts)
+        return tokens[0] if given else None
+
     def _look_up_for(text: str, url_is_target: bool) -> Callable[[str], Any] | None:
+        if resolve_typed_text is None:
+            return None
+        links = opaque_refs or OpaqueUrlRefs(masked=None, refs={})
+        if not url_is_target:
+            if (placeholder := _single_placeholder_in(text)) is None:
+                return resolve_typed_text
+            names = [placeholder, *(link for link in links.refs if link in text)]
+            return functools.partial(_fill_in_text, names=names, look_up=resolve_typed_text)
         # An address goes out as the model wrote it, unless the task gave it or it is just one placeholder. A token at its
         # start gets its link back: page text shows a longer address that way, and it stays on that link's own host.
-        if not url_is_target or resolve_typed_text is None:
-            return resolve_typed_text
         ctx = skyvern_context.current()
         run_id = ctx.workflow_run_id if ctx is not None else None
         placeholders = (
             app.WORKFLOW_CONTEXT_MANAGER.registered_placeholder_ids_for_run(run_id) if run_id else frozenset()
         )
-        links = opaque_refs or OpaqueUrlRefs(masked=None, refs={})
         names = [name for name in (*placeholders, *links.refs) if name in text]
         if text in placeholders or is_address_in_texts(text, task_texts):
             return (
-                functools.partial(_fill_in_address, names=names, look_up=resolve_typed_text)
+                functools.partial(_fill_in_text, names=names, look_up=resolve_typed_text)
                 if names
                 else resolve_typed_text
             )
@@ -19017,6 +19365,7 @@ def build_browser_tools(
         )
         # Kept apart from the total the frames add to: look marks the main frame only.
         main_data["pageRootCount"] = main_data.get("rootCount")
+        main_data["unshownErrors"] = [(None, field) for field in main_data.get("unshownErrors") or []]
         documents: dict[Any, str] = {None: main_document}
         owners: list[Any] = [None] * len(main_handles)
         frame_owners: list[Any] = [None] * len(frame_handles)
@@ -19056,6 +19405,7 @@ def build_browser_tools(
             frame_data, frame_handles_here, frame_document, nested_handles = result
             documents[frame] = frame_document
             _merge_frame_entries(main_data, frame_data)
+            main_data["unshownErrors"].extend((frame, field) for field in frame_data.get("unshownErrors") or [])
             frame_handles.extend(nested_handles)
             frame_owners.extend([frame] * len(nested_handles))
             kept = _merge_realm(main_data, frame_data)
@@ -19811,6 +20161,8 @@ def build_browser_tools(
             added = bodies[index][len(unqualified[index]) :]
             if _OBSERVE_NTH_RE.fullmatch(place) and f" nth={place}" not in added:
                 bodies[index] += f" nth={place}"
+        # After the qualifiers, so a row's place never costs a line the id or name that says which row it is.
+        bodies = [body + _box_place(e.get("box")) for e, body in zip(elements, bodies, strict=True)]
         for e, body, bare in zip(elements, bodies, unqualified, strict=True):
             held = f" value={_field(e['value'], OBSERVE_DISPLAY_WIDTHS['value'])}" if e.get("value") else ""
             _observe_manifest[e["ref"]] |= {
@@ -19850,6 +20202,47 @@ def build_browser_tools(
             lines.append(_link_destination_omitted_note(to_omitted))
         if in_omitted:
             lines.append(f"(in= left off {in_omitted} more control(s): this reading's budget for it ran out.)")
+        unshown_errors = data.get("unshownErrors") or []
+        captions = {
+            e["ref"]: _field(e.get("label", ""), OBSERVE_DISPLAY_WIDTHS["label"]) for e in elements if unshown_errors
+        }
+        # A wizard can mark the steps it has not reached: in one list with a field that was shown before, those send the
+        # model back over a step it has already filled in. A field the page does not mark is only said to have a message,
+        # or a text.
+        for listed_before, marked, lead in (
+            (True, True, "the page has in error are not shown"),
+            (True, False, "that are not shown have a message"),
+            (False, True, "whose element no reading has listed yet are already in error"),
+            (False, False, "whose element no reading has listed yet are linked to a text"),
+        ):
+            fields = [
+                (realm, field)
+                for realm, field in unshown_errors
+                if field["listedBefore"] is listed_before and field["marked"] is marked
+            ]
+            if not fields:
+                continue
+            # Grouped by place, then by message, so a section of fields states its place and a shared message once.
+            by_place: dict[str, dict[str, list[str]]] = {}
+            for realm, field in fields[:OBSERVE_UNSHOWN_ERROR_MAX]:
+                where = " and ".join(
+                    f"{side}\x00 ref={ref}\x00 {captions[ref]}"
+                    for side in ("after", "before")
+                    if (ref := _public_ref_for_js.get((realm, field[side]), (None, ""))[0]) in captions
+                )
+                message = ""
+                if field["message"] and listed_before:
+                    message = f" ({_field(field['message'], OBSERVE_DISPLAY_WIDTHS['invalid'])})"
+                name = _field(field["name"], OBSERVE_DISPLAY_WIDTHS["label"]) if field["name"] else "(no name found)"
+                by_place.setdefault(where, {}).setdefault(message, []).append(name)
+            entries = []
+            for where, by_message in by_place.items():
+                # A message follows the names it belongs to, so the names without one come last.
+                groups = sorted(by_message.items(), key=lambda group: not group[0])
+                entries.append(f"{', '.join(', '.join(names) + message for message, names in groups)} {where}".rstrip())
+            if len(fields) > OBSERVE_UNSHOWN_ERROR_MAX:
+                entries.append(f"and {len(fields) - OBSERVE_UNSHOWN_ERROR_MAX} more")
+            lines.append(f"note: {len(fields)} field(s) {lead}: {'; '.join(entries)}")
         # Counts only, for the per-call log record: every perception change that alters only what
         # this function renders is otherwise invisible to production telemetry.
         frame_census = data.get("frameCensus") or {}
@@ -19867,6 +20260,8 @@ def build_browser_tools(
             "off_viewport_unnamed_host_exempt": int(data.get("offViewportUnnamedHostExempt") or 0),
             "phantom_dropped": phantom_dropped,
             "off_screen_marked_dropped": off_screen_marked,
+            "unshown_errors": len(unshown_errors),
+            "unshown_scan_failed": int(data.get("unshownScanFailed") or 0),
             "iframes_in_component_roots": iframe_info.get("inComponents") or 0,
             "undiscovered_roots": data.get("undiscoveredRoots") or 0,
             "listed_by_handle_only": sum(1 for e in elements if not e.get("selector")),
@@ -20067,9 +20462,9 @@ def build_browser_tools(
     # The tab whose document changed since the previous browser call's result: the last call loaded it, or the page
     # did before that call ran. Kept until the next browser call.
     landed_on: list[Any] = []
-    # Held lines that can no longer rise on their document, with the call their span starts at; the next ok
-    # result reports them, so a held line is shown exactly once either way.
-    flushed: list[tuple[Counter[str], int]] = []
+    # Held lines that can no longer rise on their document, with the call their span starts at and the document's
+    # baseline; the next ok result reports them, so a held line is shown exactly once either way.
+    flushed: list[tuple[Counter[str], int, _TextBaseline]] = []
     browser_calls = [0]
     # Tabs whose main frame navigated since their last read (a new document may have no baseline yet).
     # Kept in Python from the browser's own events; `watched` is every tab with a listener.
@@ -20180,7 +20575,7 @@ def build_browser_tools(
             # now. In the second case it stays counted, like any line that leaves the page while frames go unread.
             gone = same.deferred - Counter(line for line, _ in risen)
             if gone:
-                flushed.append((gone, same.seq))
+                flushed.append((gone, same.seq, same))
                 if read.frames_failed:
                     counts += gone
         lines = read.lines + (read.frame_lines or [])
@@ -20195,8 +20590,20 @@ def build_browser_tools(
         carried = same.carried if same is not None else Counter[str]()
         if prior is not None and same is None:
             carried.update({line: prior.carried[line] + 1 for line in {*prior.counts, *(prior.frame_counts or ())}})
+        frame_lines = _frame_lines(read, same)
         text_baselines[page] = _TextBaseline(
-            read.nonce, counts, frame_counts, frame_failures, dated, frame_seq, seen, seen_chars, Counter(), carried
+            read.nonce,
+            read.lines + frame_lines,
+            frame_lines,
+            counts,
+            frame_counts,
+            frame_failures,
+            dated,
+            frame_seq,
+            seen,
+            seen_chars,
+            Counter(),
+            carried,
         )
         return risen, since
 
@@ -20204,7 +20611,7 @@ def build_browser_tools(
         """A call that does not report gives held lines no way to rise again, so they go out with it."""
         baseline = text_baselines.get(page)
         if baseline is not None and baseline.deferred:
-            flushed.append((baseline.deferred, baseline.seq))
+            flushed.append((baseline.deferred, baseline.seq, baseline))
             text_baselines[page] = baseline._replace(counts=baseline.counts + baseline.deferred, deferred=Counter())
 
     def _take_flushed(seq: int) -> tuple[str, int]:
@@ -20213,11 +20620,13 @@ def build_browser_tools(
         for stale in [known for known in {*text_baselines, *watched} if _page_is_closed(known)]:
             gone = text_baselines.pop(stale, None)
             if gone is not None and gone.deferred:
-                flushed.append((gone.deferred, gone.seq))
+                flushed.append((gone.deferred, gone.seq, gone))
             navigated.discard(stale)
             watched.discard(stale)
             unread.pop(stale, None)
             read_failures.pop(stale, None)
+        open_tabs = [line for tab in text_baselines.values() for line in (*tab.counts, *(tab.frame_counts or ()))]
+        open_tabs += [line for tab in text_baselines.values() for line in tab.deferred]
         sections = [
             "\n"
             + _text_delta_cut(
@@ -20225,11 +20634,11 @@ def build_browser_tools(
                 seq - since,
                 _render_delta_line,
                 before_this_call=True,
-                page_lines=(t for tab in text_baselines.values() for t in (*tab.counts, *(tab.frame_counts or ()))),
+                page_states=[open_tabs, was.lines],
             )[0]
-            for lines, since in flushed
+            for lines, since, was in flushed
         ]
-        count = sum(sum(lines.values()) for lines, _ in flushed)
+        count = sum(sum(lines.values()) for lines, *_ in flushed)
         flushed.clear()
         return "".join(sections), count
 
@@ -20291,7 +20700,7 @@ def build_browser_tools(
                 landed_on[:] = [page]
             risen, since = _remember(page, read, seq - 1)
             if risen and since is not None:
-                flushed.append((Counter(line for line, _ in risen), since))
+                flushed.append((Counter(line for line, _ in risen), since, text_baselines[page]))
         return True
 
     # The tool, args, tab and call ordinal of the last acting call, so a call that repeats it with nothing
@@ -20693,15 +21102,15 @@ def build_browser_tools(
                 # Lines the pending section held come back in `held` or as risen rank 0; they count once.
                 pending_held = 0
                 if pending is not None and before:
+                    prior_pending = text_baselines.get(page)
                     shown_before, cut_before = _text_delta_cut(
                         before,
                         pending.calls,
                         _render_delta_line,
                         before_this_call=True,
-                        page_lines=pending.read.lines + (pending.read.frame_lines or []),
+                        page_states=_page_states(pending.read, prior_pending),
                     )
                     before_section = "\n" + shown_before
-                    prior_pending = text_baselines.get(page)
                     _remember(page, pending.read, seq)
                     if cut_before:
                         _defer(page, [before[i][0] for i in cut_before], prior_pending, seq - pending.calls)
@@ -20762,9 +21171,16 @@ def build_browser_tools(
                                 unseen_text.stop_page_facts = page, read.nonce, list(pending_lines.elements())
                     if unseen_text is not None and hash(read.nonce) not in perceived:
                         # A finish batched behind this first observe of the document has not received it yet.
-                        first = _risen_lines(Counter(), read.lines + (read.frame_lines or []), set())
+                        first_lines = read.lines + (read.frame_lines or [])
+                        first = _risen_lines(Counter(), first_lines, set())
                         if first:
-                            shown_first, _ = _text_delta_cut(first, 1, _render_delta_line, before_this_call=True)
+                            shown_first, _ = _text_delta_cut(
+                                first,
+                                1,
+                                _render_delta_line,
+                                before_this_call=True,
+                                page_states=_page_states(read, text_baselines.get(page), first_lines),
+                            )
                             unseen_text.batch.append("\n" + shown_first)
                     if unseen_text is not None:
                         perceived.add(hash(read.nonce))
@@ -20785,7 +21201,7 @@ def build_browser_tools(
                         calls,
                         _render_delta_line,
                         after_pending=bool(before) and since == seq,
-                        page_lines=read.lines + (read.frame_lines or []),
+                        page_states=_page_states(read, prior),
                     )
                     section += "\n" + shown
                     if cut and since is not None and not landed:
@@ -20819,6 +21235,7 @@ def build_browser_tools(
 
     def _render_unreported(
         read: _PageText,
+        prior: _TextBaseline | None,
         risen: list[tuple[str, int]],
         calls: int,
         *,
@@ -20837,7 +21254,7 @@ def build_browser_tools(
             _render_delta_line,
             before_this_call=before_this_call,
             keep_repeated=keep_repeated,
-            page_lines=read.lines + (read.frame_lines or []),
+            page_states=_page_states(read, prior),
         )
         if fresh_lines is not None:
             omitted = set(cut)
@@ -20859,7 +21276,7 @@ def build_browser_tools(
         if cut and prior is not None and since is not None:
             _defer(page, [line for line, _ in cut], prior, since)
             if flush_displaced and (displaced := Counter(line for line, rank in cut if rank == 0)):
-                flushed.append((displaced, since))
+                flushed.append((displaced, since, prior))
 
     def _take_unreported(
         page: Any, read: _PageText, seq: int, *, shown_whole: bool = False, before_this_call: bool = True
@@ -20880,6 +21297,7 @@ def build_browser_tools(
             risen += _first_unreported_frame_lines(same, read)
         shown, cut = _render_unreported(
             read,
+            prior,
             risen,
             seq - since if since is not None else 0,
             before_this_call=before_this_call,
@@ -20937,7 +21355,7 @@ def build_browser_tools(
                 frame_news = _risen_lines(prior.frame_counts or Counter(), read.frame_lines or [], set())
                 risen, since = main_news + frame_news, seq - 1
             fresh_lines = {line for line, _ in main_news}
-        shown, cut = _render_unreported(read, risen, seq - since, before_this_call=True, fresh_lines=fresh_lines)
+        shown, cut = _render_unreported(read, prior, risen, seq - since, before_this_call=True, fresh_lines=fresh_lines)
         if not shown:
             return None
 
@@ -21322,43 +21740,11 @@ def build_browser_tools(
                 f"{found} {another_way}".rstrip(),
                 error_class="covered",
             )
-        # A layer that is quoted is reported, not prescribed for: its text may be the page answering the last action,
-        # which closing it and retrying the same field does not address.
-        if (said or facts_only) and not parts:
-            return ToolResult.error(
-                f"{selector} is covered by {layer_desc}, so it cannot be {verb}{also}.{said} {none_found}.",
-                data=blocker,
-                error_class="covered",
-            )
-        if said or facts_only:
-            return ToolResult.error(
-                f"{selector} is covered by {layer_desc}, so it cannot be {verb}{also}.{said} Its controls: "
-                f"{controls_desc}.",
-                data=blocker,
-                error_class="covered",
-            )
-        if not parts:
-            # The probe names controls by tag, role, pointer cursor and inline onclick; a close wired by a script
-            # listener is none of those, so an empty list is no evidence the layer has no way out.
-            none_found = (
-                none_found
-                if (occluder or {}).get("frame")
-                else "The probe found no named controls on it, but it may still have an unlabeled close (an icon or "
-                f"an ×): read get_html of {layer_selector or 'the layer'} to find it, close the layer, then retry "
-                f"{selector}"
-            )
-            return ToolResult.error(
-                f"{selector} is covered by {layer_desc}, so it cannot be {verb}{also}. {none_found}.",
-                data=blocker,
-                error_class="covered",
-            )
+        # What gets past the layer is left to the model: the layer may be the page answering the last action, which
+        # closing it and retrying does not address, and a control on it may do more than close it.
+        listed = f"Its controls: {controls_desc}." if parts else f"{none_found}."
         return ToolResult.error(
-            f"{selector} is covered by {layer_desc}, so it cannot be {verb}{also}. "
-            # The layer may be a general modal, not just a consent wall -- these are every control
-            # found on it, not confirmed dismissers, since a destructive or navigational action
-            # (e.g. "Delete account") is not distinguishable here from a close/cancel button.
-            f"Its controls: {controls_desc}. Pick whichever one actually closes or dismisses the "
-            f"layer, then retry {selector}.",
+            f"{selector} is covered by {layer_desc}, so it cannot be {verb}{also}.{said} {listed}",
             data=blocker,
             error_class="covered",
         )
@@ -22998,6 +23384,9 @@ def build_browser_tools(
     closed_by_scroll: list[str] = []
     # Fields the layer check centred before the typing call, each with whether that closed what was over it.
     centred_by_check: dict[str, bool] = {}
+
+    # Placeholders of the current typing call that no saved value replaced.
+    typed_as_text: list[str] = []
 
     def _saying_it_closed(result: ToolResult, selector: str) -> ToolResult:
         line = f"The page scrolled to {selector}, and what was open over it closed."
@@ -25892,18 +26281,17 @@ def build_browser_tools(
 
     async def _code_box_group(
         page: Any, selector: str, n: int, *, tag: bool, secret: bool = False
-    ) -> tuple[int, int, bool]:
-        # (boxes from the target on, boxes right before it, whether the boxes from it on number exactly n)
+    ) -> _CodeBoxGroup | None:
         try:
             probe = await page.evaluate(
                 _CODE_BOX_GROUP_JS, {**await _probe_arg(page, selector), "n": n, "tag": tag, "secret": secret}
             )
         except Exception:
-            return 0, 0, False
-        if not isinstance(probe, dict) or not isinstance(probe.get("run"), int):
-            return 0, 0, False
-        before = probe.get("before")
-        return probe["run"], before if isinstance(before, int) else 0, probe.get("ok") is True
+            return None
+        match probe:
+            case {"near": int(near), "ok": bool(ok), "total": int(total), "before": int(before), "whole": bool(whole)}:
+                return _CodeBoxGroup(near=near, matched=ok, total=total, before=before, whole=whole)
+        return None
 
     async def _code_box_group_value(page: Any, selector: str, n: int, *, secret: bool, mask: bool) -> str | None:
         # The values of the run of exactly n boxes around the target, joined, when each box holds one character.
@@ -25933,7 +26321,7 @@ def build_browser_tools(
         selector: str,
         text: str,
         *,
-        boxes_before: int,
+        row: _CodeBoxGroup,
         secret: bool,
         mask: bool,
         press_enter: bool,
@@ -25942,13 +26330,24 @@ def build_browser_tools(
         record_typed_login(page, text)
         n = len(text)
         url_before_fill = await _url(_current_page())
-        field = f"the {n}-box code field at {selector}"
+        first = row.before + 1 if row.whole else 1
+        field = f"the {n} boxes of the code field at {selector}"
+        unwritten = ""
+        if not row.whole:
+            field = f"{n} boxes of the code field, from {selector} on"
+            if row.before:
+                unwritten = f"; the {row.before} box(es) before it were not written"
+        elif n < row.total:
+            field = f"boxes {first}..{row.before + n} of the {row.total}-box code field, from {selector} on"
+            unwritten = f"; the other {row.total - n} box(es) were not written"
 
         def outcome(name: str, typed: int) -> None:
             # Read before any Enter: whether the entry alone moved the page on. `url` is cached, not a browser read.
             LOG.info(
                 "taskv3 code box group fill",
                 boxes=n,
+                first_box=row.before + 1,
+                row_boxes=row.total,
                 typed=typed,
                 outcome=name,
                 press_enter=press_enter,
@@ -25980,7 +26379,8 @@ def build_browser_tools(
             # A widget that rejects a code may remount fresh boxes at the target, which drops our tags; a group of
             # n boxes still there is the same field, so it is tagged again and read, not taken for a page that
             # moved on.
-            if not (await _code_box_group(page, selector, n, tag=True, secret=secret))[2]:
+            again = await _code_box_group(page, selector, n, tag=True, secret=secret)
+            if again is None or not again.matched:
                 return None
             return await _code_box_state(page, n)
 
@@ -26022,14 +26422,15 @@ def build_browser_tools(
             if state[i].get("locked"):
                 outcome("box_disabled", typed)
                 return ToolResult.error(
-                    f"typed one character per box into {field}, but box {i + 1} stayed disabled, so the code is "
-                    f"NOT entered: {kept} of {n} boxes hold a character. Re-observe the field before typing again.",
+                    f"typed one character per box into {field}, but box {first + i} stayed disabled, so the "
+                    f"code is NOT entered: {kept} of {n} boxes hold a character. Re-observe the field "
+                    "before typing again.",
                     error_class="disabled",
                 )
             outcome("box_not_held", typed)
             return ToolResult.error(
-                f"typed one character per box into {field}, but box {i + 1} did not keep its character, so the "
-                f"code is NOT entered: {kept} of {n} boxes hold a character. Re-observe the field before typing "
+                f"typed one character per box into {field}, but box {first + i} did not keep its character, "
+                f"so the code is NOT entered: {kept} of {n} boxes hold a character. Re-observe the field before typing "
                 "again.",
                 error_class="text_not_held",
             )
@@ -26046,13 +26447,7 @@ def build_browser_tools(
             remounted = True
         if _code_boxes_hold("".join(str(box_state.get("value") or "") for box_state in state), text):
             outcome("filled", n)
-            filled = f"typed one character into each of the {n} boxes of the code field at {selector}"
-            if boxes_before:
-                filled = (
-                    f"typed one character into each of boxes {boxes_before + 1}..{boxes_before + n} of the "
-                    f"{boxes_before + n}-box code field, from {selector} on; the {boxes_before} box(es) before it "
-                    "were not written"
-                )
+            filled = f"typed one character into each of {field}{unwritten}"
             if not press_enter:
                 return ToolResult.ok(filled)
             await input_dispatch.press(page, f'[data-tv3-codebox="{n - 1}"]', "Enter")
@@ -26061,7 +26456,7 @@ def build_browser_tools(
         if remounted:
             outcome("reset", n)
             return ToolResult.error(
-                f"typed one character into each box of {field}, but the page then reset the boxes, replacing them "
+                f"typed one character per box into {field}, but the page then reset the boxes, replacing them "
                 f"with new ones of which {kept} of {n} hold a character, so the code is NOT entered. The page may "
                 "have rejected it. Re-observe the field before typing again.",
                 error_class="text_not_held",
@@ -26069,14 +26464,14 @@ def build_browser_tools(
         if kept == n:
             outcome("changed", n)
             return ToolResult.error(
-                f"typed one character into each box of {field}, but afterwards the boxes hold a different code "
+                f"typed one character per box into {field}, but afterwards the boxes hold a different code "
                 "than the one typed. The page changed it, and it was left as the page set it. Re-observe the "
                 "field before typing again.",
                 error_class="value_changed_by_page",
             )
         outcome("not_held", n)
         return ToolResult.error(
-            f"typed one character into each box of {field}, but afterwards only {kept} of the {n} boxes hold a "
+            f"typed one character per box into {field}, but afterwards only {kept} of the {n} boxes hold a "
             "character, so the code is NOT entered. Re-observe the field before typing again.",
             error_class="text_not_held",
         )
@@ -26137,8 +26532,13 @@ def build_browser_tools(
         write: dict[str, Any] = {}
         result = None
         closed_by_scroll.clear()
+        typed_as_text.clear()
         try:
             result = await _type_text(args, write)
+            if typed_as_text and result.status != "error":
+                result.content += (
+                    f"\n{', '.join(typed_as_text)} was typed as text: no saved value was put in its place."
+                )
             return _saying_it_closed(result, closed_by_scroll[0]) if closed_by_scroll else result
         finally:
             centred_by_check.clear()
@@ -26157,6 +26557,8 @@ def build_browser_tools(
         text = await _resolve_text(
             args.get("text", ""), operation="type", page=page, selector=selector, replaces=bool(clear)
         )
+        names = re.findall(rf"{RANDOM_SECRET_ID_PREFIX}\w+", args.get("text", ""))
+        typed_as_text.extend(dict.fromkeys(name for name in names if name in text))
         # A secret source resolved the text, or it is a value a tool delivered as secret (a one-time code typed as is).
         resolved_secret = text != args.get("text", "")
         typed_secret = resolved_secret or _is_runtime_secret(text)
@@ -26273,18 +26675,26 @@ def build_browser_tools(
             stored_credential = text != raw_text and not _resolves_to_one_time_code(raw_text)
             # A code copied as shown ("482 913", "482-913") keeps only what goes into the boxes.
             code = text if stored_credential else _CODE_BOX_SEPARATOR_RE.sub("", text)
-            run, boxes_before, matched = await _code_box_group(page, selector, len(code), tag=False)
-            if boxes_before + run >= _CODE_BOX_MIN:
+            row = await _code_box_group(page, selector, len(code), tag=False)
+            if row is not None and row.near >= _CODE_BOX_MIN:
                 if stored_credential:
                     return ToolResult.error(
-                        f"{selector} is one of {boxes_before + run} boxes that take a code typed one character per "
+                        f"{selector} is one of {row.total} boxes that take a code typed one character per "
                         "box, and a stored credential cannot be split across boxes, so nothing was typed. "
                         "Type the code the page asks for.",
                         error_class="not_editable",
                     )
-                if not matched:
+                if not row.matched:
+                    LOG.info(
+                        "taskv3 code box group refused",
+                        first_box=row.before + 1,
+                        row_boxes=row.total,
+                        characters=len(code),
+                    )
+                    place = f"is box {row.before + 1} of {row.total} one-character boxes," if row.whole else "has"
+                    boxes_on = f"{row.total - row.before}{'' if row.whole else ' one-character boxes'}"
                     return ToolResult.error(
-                        f"the field at {selector} has {run} one-character boxes from that box on, but the text has "
+                        f"the field at {selector} {place} {boxes_on} from that box on, but the text has "
                         f"{len(code)} characters once spaces and dashes are dropped. The length does not match the box count, "
                         "so nothing was typed. A text is written one character per box from the box it is typed into, "
                         "so a text for the whole field goes into the first box.",
@@ -26294,7 +26704,8 @@ def build_browser_tools(
                 if blocked is not None:
                     return blocked
                 # Only a code a secret source produced marks the document; an ordinary value never does.
-                if not (await _code_box_group(page, selector, len(code), tag=True, secret=resolved_secret))[2]:
+                tagged = await _code_box_group(page, selector, len(code), tag=True, secret=resolved_secret)
+                if tagged is None or not tagged.matched:
                     return ToolResult.error(
                         f"the one-character boxes at {selector} changed before they could be typed into, so "
                         "nothing was typed. Re-observe the field before typing again.",
@@ -26304,7 +26715,7 @@ def build_browser_tools(
                     page,
                     selector,
                     code,
-                    boxes_before=boxes_before,
+                    row=row,
                     secret=resolved_secret,
                     mask=typed_secret and _masks_typed_secrets(text),
                     press_enter=bool(press_enter),
@@ -29487,7 +29898,13 @@ def build_browser_tools(
         # Said here because no read of a closed tab can be repeated, and the next observe elides the last one.
         read = await _read_page_text(tab, frames=True)
         if isinstance(read, _PageText) and (lines := read.lines + (read.frame_lines or [])):
-            shown, _ = _text_delta_cut(_risen_lines(Counter(), lines, set()), 1, _render_delta_line, header="")
+            shown, _ = _text_delta_cut(
+                _risen_lines(Counter(), lines, set()),
+                1,
+                _render_delta_line,
+                header="",
+                page_states=_page_states(read, text_baselines.get(tab), lines),
+            )
             closed += ", which showed: "
             # Reported as page text, so a finish queued in the same batch is held on it.
             quote = {"delta_at": len(closed), "delta_end": len(closed) + len(shown)}
@@ -31624,6 +32041,7 @@ def build_browser_tools(
         download_baseline=download_baseline,
         navigation_watch=navigation_watch,
         uses_cell_downloads=uses_cell_downloads,
+        download_tally=download_tally,
         session_downloads=session_downloads,
         load_refused_pages_again=_load_refused_pages_again,
     )
@@ -32006,6 +32424,7 @@ def apply_blank_page_guard(tools: list[ToolSpec], guard: BlankWorkingPageGuard |
 
 _DOWNLOAD_FAILURE_RESOURCE_TYPES = frozenset({"xhr", "fetch"})
 _DOWNLOAD_FAILURE_SETTLE_SECONDS = 2.5
+_REPEAT_SETTLE_SECONDS = 3.0
 _SESSION_DOWNLOAD_LIST_TIMEOUT_SECONDS = 2.0
 DOWNLOAD_NO_FILE_THIS_ACTION = "No file downloaded during this action."
 DOWNLOAD_NO_SESSION_FILE_YET = "No file has reached the browser session's storage yet."
@@ -32111,6 +32530,34 @@ def _shown_download_name(name: str, suggested_name: str | None = None) -> str:
     saved, suggested = (_DOWNLOAD_NOTICE_SANITIZE_RE.sub("", text) for text in (name, suggested_name or name))
     shown = _model_text(saved, _DOWNLOAD_FAILURE_URL_MAX)
     return shown if suggested == saved else f"{_model_text(suggested, _DOWNLOAD_FAILURE_URL_MAX)}, saved as {shown}"
+
+
+def _repeat_line(repeat: DownloadRepeat, *, by_browser: bool, now: bool) -> str:
+    files = repeat.files
+    shown = "; ".join(_shown_download_name(name) for name in files[:_DOWNLOAD_SIGNAL_MAX_LINES])
+    if (more := len(files) - _DOWNLOAD_SIGNAL_MAX_LINES) > 0:
+        shown += f"; +{more} more"
+    if not repeat.settled:
+        named = f" of {_shown_download_name(repeat.name)}" if repeat.name else ""
+        unmatched = (
+            f"A download{named} that began {'in' if now else 'before'} this action could not be matched to a file. "
+        )
+        if not files:
+            return (
+                f"{unmatched}The browser's provider lists a copy with its name that could not be read, so the "
+                "download's file can be missing."
+            )
+        return (
+            f"{unmatched}The browser's "
+            f"provider lists copies with its name. Those that could be read are identical to files the run already has: "
+            f"{shown}. It is not known whether one of them is this download's or its file is missing."
+            f"{' Another listed copy could not be read.' if repeat.unread else ''}"
+        )
+    file = shown if len(files) == 1 else f"one of {shown} (not known which)"
+    return (
+        f"{'Downloaded again' if by_browser else 'Loaded again by the page'}{'' if now else ' before this action'}: "
+        f"{file}. This run's copy of it is identical to the file the run already has, so it was not saved again."
+    )
 
 
 def _download_file_fact(name: str, size: int | None, head: bytes | None, suggested_name: str | None = None) -> str:
@@ -32491,6 +32938,7 @@ class PageLoadWatch:
 
 
 REQUEST_RECORD_MAX = 8
+_UNSENT_ADDRESSES_SHOWN = 3
 # Calls that do not act on the page, so a request sent while they run is still the last submitting call's.
 _REQUEST_RECORD_PASSIVE = _PAGE_READ_TOOL_NAMES | {"wait"}
 # The longest standard method and its space, ahead of the URL cap the download lines use.
@@ -32507,7 +32955,7 @@ _INVISIBLE_CATEGORIES = frozenset({"Cc", "Cf", "Zl", "Zp"})
 _REQUEST_METHODS = frozenset({"POST", "PUT", "PATCH", "DELETE", "HEAD", "OPTIONS", "CONNECT", "TRACE"})
 
 
-@dataclasses.dataclass
+@dataclasses.dataclass(eq=False)
 class _SentRequest:
     request: Request
     tool: str
@@ -32521,17 +32969,42 @@ class _SentRequest:
     after: float | None = None
     status: int | None = None
     reported: bool = False
+    # A later non-GET request went to the same address.
+    sent_again: bool = False
     waiter: asyncio.Future[None] | None = None
+
+    @property
+    def address(self) -> tuple[str, str]:
+        return _request_address(self.request.url)
+
+    @property
+    def answered_error(self) -> bool:
+        return self.status is not None and self.status >= 400
+
+    @property
+    def accepted(self) -> bool:
+        return self.status is not None and self.status < 400
+
+
+def _request_address(url: str) -> tuple[str, str]:
+    parsed = urlparse(url)
+    return parsed.netloc, parsed.path or "/"
 
 
 class RequestRecord:
     """The last non-GET requests this run's pages sent from the start of an acting call, and how the site answered
     each.
 
-    It listens on the context from one acting call until the next starts or the run closes, so a tab the call opens is
+    It records from one acting call until the next starts or the run closes, so a tab the call opens is
     included from its first request, a form the page sends again after the call returned is too, and a service
     worker's request is not; an answer that comes later is read off the request, and only `loaded_after_refusal`
-    waits."""
+    waits.
+
+    `_submission` is what the last submitting call that sent any request sent, one entry per address, and `_filled` the
+    field entries that no submitting call followed. `_earlier` is the submission before it, kept while all of
+    `_submission` was sent by script after its call returned: that is a form or the page's own traffic, and nothing in
+    the requests tells which.
+    The listener stays on the context between recorded calls, so a read can state that nothing went there again."""
 
     def __init__(
         self,
@@ -32553,7 +33026,14 @@ class RequestRecord:
         self._unlisted = 0
         self._unattached_logged = False
         self._running: int | None = None
-        self._stop: Callable[[], None] | None = None
+        # The call requests are recorded under: tool, turn, number, and the only addresses recorded, None for any.
+        self._recording: tuple[str, int | None, int, frozenset[tuple[str, str]] | None] | None = None
+        self._context: BrowserContext | None = None
+        self._submission: list[_SentRequest] = []
+        self._earlier: list[_SentRequest] = []
+        self._filled: list[tuple[str, int | None]] = []
+        # The calls that sent more than the record or their submission holds.
+        self._unrecorded_calls: set[int] = set()
         self._loads: PageLoadWatch | None = None
 
     # Built with the result, not in the request hook: that hook runs in Playwright's task, where the run's
@@ -32608,9 +33088,15 @@ class RequestRecord:
         if not evicted.reported:
             self._evicted += 1
         self._sent.remove(evicted)
-        if evicted.waiter is not None:
-            evicted.waiter.cancel()
+        self._stop_unheld([evicted])
         return True
+
+    def _stop_unheld(self, requests: list[_SentRequest]) -> None:
+        """Stops reading the answers of those of `requests` that neither the record nor a submission still holds."""
+        held = [*self._sent, *self._submission, *self._earlier]
+        for sent in requests:
+            if sent.waiter is not None and sent not in held:
+                sent.waiter.cancel()
 
     @staticmethod
     def _answer(sent: _SentRequest) -> str | None:
@@ -32633,9 +33119,78 @@ class RequestRecord:
         first_byte = sent.request.timing.get("responseStart", -1) if response is not None else -1
         sent.after = first_byte / 1000 if first_byte >= 0 else time.monotonic() - sent.started
 
+    def _on_request(self, request: Request) -> None:
+        try:
+            if request.method == "GET":
+                return
+            address = _request_address(request.url)
+            for held in [*self._submission, *self._earlier]:
+                if held.address == address:
+                    held.sent_again = True
+            if self._recording is None or request.service_worker is not None:
+                return
+            tool, turn, call, only_addresses = self._recording
+            if only_addresses is not None and address not in only_addresses:
+                return
+            if not self._make_room():
+                self._unrecorded_calls.add(call)
+                return
+            self._numbered += 1
+            sent = _SentRequest(
+                request,
+                tool,
+                turn,
+                call,
+                time.monotonic(),
+                self._numbered,
+                after_return=self._running != call,
+                navigation=request.is_navigation_request(),
+            )
+            with contextlib.suppress(Exception):
+                sent.page = request.frame.page
+            sent.waiter = asyncio.ensure_future(self._read_answer(sent))
+            self._sent.append(sent)
+            if only_addresses is None:
+                self._add_to_submission(sent)
+        except Exception:
+            LOG.debug("taskv3 request record request hook failed", exc_info=True)
+
+    def _add_to_submission(self, sent: _SentRequest) -> None:
+        before = [*self._submission, *self._earlier]
+        if not self._submission or self._submission[0].call != sent.call:
+            # Of two such submissions in a row the older stays: it is the one a call was seen to send, if either is.
+            if not self._earlier:
+                self._earlier = self._submission
+            self._submission, self._filled = [], []
+        if not sent.after_return or sent.navigation:
+            self._earlier = []
+        others = [held for held in self._submission if held.address != sent.address]
+        # Full, the first addresses stay: a page's own traffic keeps coming after the form was sent.
+        if len(others) < REQUEST_RECORD_MAX:
+            self._submission = [*others, sent]
+        else:
+            self._unrecorded_calls.add(sent.call)
+        self._stop_unheld(before)
+
+    def _detach(self) -> None:
+        if self._context is not None:
+            with contextlib.suppress(Exception):
+                self._context.remove_listener("request", self._on_request)
+        self._context = None
+        before = [*self._submission, *self._earlier]
+        self._submission, self._earlier, self._filled = [], [], []
+        self._stop_unheld(before)
+
+    def _begin(self, tool: str, only_addresses: frozenset[tuple[str, str]] | None = None) -> int:
+        self._calls += 1
+        self._unlisted = 0
+        self._recording = (tool, current_turn(), self._calls, only_addresses)
+        self._running = self._calls
+        return self._calls
+
     async def listen(self, tool: str) -> int | None:
         """Starts recording for one acting call, ending the previous call's recording; returns the call's number."""
-        self.stop()
+        self._pause()
         try:
             context = (await self._page_provider()).context
         except Exception:
@@ -32644,56 +33199,112 @@ class RequestRecord:
                 self._unattached_logged = True
                 LOG.info("taskv3 request record could not attach", exc_info=True)
             return None
-        self._calls += 1
-        self._unlisted = 0
-        call, turn = self._calls, current_turn()
-
-        def on_request(request: Request) -> None:
-            try:
-                if request.method == "GET" or request.service_worker is not None or not self._make_room():
-                    return
-                self._numbered += 1
-                sent = _SentRequest(
-                    request,
-                    tool,
-                    turn,
-                    call,
-                    time.monotonic(),
-                    self._numbered,
-                    after_return=self._running != call,
-                    navigation=request.is_navigation_request(),
-                )
-                with contextlib.suppress(Exception):
-                    sent.page = request.frame.page
-                sent.waiter = asyncio.ensure_future(self._read_answer(sent))
-                self._sent.append(sent)
-            except Exception:
-                LOG.debug("taskv3 request record request hook failed", exc_info=True)
-
-        def stop() -> None:
-            with contextlib.suppress(Exception):
-                context.remove_listener("request", on_request)
-
+        if context is not self._context:
+            self._detach()
         try:
             self._loads = PageLoadWatch(context)
-            # On the context, not each page: a tab the action opens sends its first requests before a listener
-            # added when the context announces the tab is on.
-            context.on("request", on_request)
+            if self._context is None:
+                # On the context, not each page: a tab the action opens sends its first requests before a listener
+                # added when the context announces the tab is on.
+                context.on("request", self._on_request)
+                self._context = context
         except Exception:
             LOG.info("taskv3 request record could not attach", exc_info=True)
             return None
-        self._running, self._stop = call, stop
-        return call
+        return self._begin(tool)
+
+    def watch(self, tool: str) -> int | None:
+        """Starts one acting call that cannot submit. Only its requests to the last submission's addresses are recorded:
+        a page can send its form again by itself once a field is typed."""
+        self._pause()
+        addresses = frozenset(sent.address for sent in [*self._submission, *self._earlier])
+        return self._begin(tool, addresses) if addresses else None
+
+    def acted(self, tool: str, may_submit: bool) -> None:
+        """An acting call succeeded. One that may have submitted ends the entries before it, whatever it sent: the form
+        may have gone by GET or to another address."""
+        if may_submit:
+            self._filled = []
+        elif tool in FILL_TOOLS and self._submission:
+            self._filled.append((tool, current_turn()))
+
+    def _unsent(self) -> tuple[list[_SentRequest], list[_SentRequest]]:
+        """The requests of the last submission and of the one before it that were not sent again, once a field was
+        filled in after them. Empty unless the site answered one of them with an error status: a field filled in after
+        an accepted form often has nothing to send."""
+        unsent = [sent for sent in self._submission if not sent.sent_again]
+        earlier = [sent for sent in self._earlier if not sent.sent_again]
+        if not self._filled or not any(sent.answered_error for sent in [*unsent, *earlier]):
+            return [], []
+        return unsent, earlier
+
+    @property
+    def unsent_statuses(self) -> list[int | None]:
+        """The answers of the requests behind the unsent line, empty when a read shows no such line."""
+        return [sent.status for group in self._unsent() for sent in group]
+
+    def _unsent_line(self) -> str | None:
+        unsent, earlier = self._unsent()
+        if not (unsent or earlier):
+            return None
+        turns: dict[str, list[int]] = {}
+        for tool, turn in self._filled:
+            seen = turns.setdefault(tool, [])
+            if turn is not None and turn not in seen:
+                seen.append(turn)
+        entries = " and ".join(
+            f"your {tool}" + (f" at turn{'s' * (len(at) > 1)} {', '.join(map(str, at[-3:]))}" if at else "")
+            for tool, at in turns.items()
+        )
+
+        def by(sent: _SentRequest) -> str:
+            return f"your {sent.tool}" + (f" at turn {sent.turn}" if sent.turn is not None else "")
+
+        def addresses(requests: list[_SentRequest]) -> str:
+            # Error statuses, then accepted ones, then unanswered. Within each, a page load and a request seen during
+            # the call come before the page's own later traffic.
+            ranked = sorted(
+                requests,
+                key=lambda sent: (not sent.answered_error, sent.status is None, not sent.navigation, sent.after_return),
+            )
+            shown, cut = ranked[:_UNSENT_ADDRESSES_SHOWN], ranked[_UNSENT_ADDRESSES_SHOWN:]
+            # Listed beside the errors: without it, an accepted form whose beacons failed reads as refused.
+            accepted = next((sent for sent in cut if sent.accepted), None)
+            if accepted is not None and not any(sent.accepted for sent in shown):
+                shown.append(accepted)
+                cut.remove(accepted)
+            listed = [
+                f"{self._shown(sent)} ({f'answered {sent.status}' if sent.status is not None else 'no answer seen'})"
+                for sent in shown
+            ]
+            if cut:
+                listed.append(f"and {len(cut)} more not listed")
+            return ", ".join(listed)
+
+        since = (
+            f"Since {by((unsent or earlier)[0])}, {entries} filled in fields. No non-GET request has gone since then to"
+        )
+        groups = [group for group in (unsent, earlier) if group]
+        unrecorded = (
+            " Some requests sent then were not recorded."
+            if any(group[0].call in self._unrecorded_calls for group in groups)
+            else ""
+        )
+        if unsent and earlier:
+            return (
+                f"{since} an address {by(earlier[0])} sent to: {addresses(earlier)}; or to one the page sent to after "
+                f"{by(unsent[0])} returned: {addresses(unsent)}.{unrecorded}"
+            )
+        return f"{since} an address that {(unsent or earlier)[0].tool} sent to: {addresses(unsent or earlier)}.{unrecorded}"
 
     def returned(self, call: int) -> None:
         """Requests sent from now on are reported as sent after `call` returned."""
         if self._running == call:
             self._running = None
 
-    def stop(self) -> None:
-        stop, self._stop, self._running = self._stop, None, None
-        if stop is not None:
-            stop()
+    def _pause(self) -> None:
+        """Ends the previous call's recording and its load watch; the request listener stays."""
+        self._recording = self._running = None
         if self._loads is not None:
             self._loads.close()
             self._loads = None
@@ -32781,6 +33392,8 @@ class RequestRecord:
                 lines.append(
                     f"{self._shown(sent)}, {by}, not answered when this result was built ({now - sent.started:.1f} s)."
                 )
+        if tool in _PAGE_READ_TOOL_NAMES and (unsent := self._unsent_line()) is not None:
+            lines.append(unsent)
         answered_on.discard(None)
         return lines, statuses, bool(own), frozenset(answered_on)
 
@@ -32866,7 +33479,8 @@ class RequestRecord:
         return RequestAnswers("\n".join(lines), answered_on, dialogs)
 
     def close(self) -> None:
-        self.stop()
+        self._pause()
+        self._detach()
         for sent in self._sent:
             if sent.waiter is not None:
                 sent.waiter.cancel()
@@ -32877,9 +33491,10 @@ def apply_request_record(
     tools: list[ToolSpec], record: RequestRecord | None, unseen_text: UnseenPageText | None = None
 ) -> None:
     """Every call that may submit starts recording the non-GET requests the run's pages send; every result reports the
-    record's answers it has not reported yet, and a read also the requests still unanswered. A result that reports an
-    answer from the page the call ended on also quotes that page when no read showed it to the model. Every result also
-    reports the browser dialogs no result has reported yet."""
+    record's answers it has not reported yet, and a read also the requests still unanswered and, once fields were
+    filled in after a submission the site answered with an error status, that nothing has gone to its addresses since.
+    A result that reports an answer from the page the call ended on also quotes that page when no read showed it to
+    the model. Every result also reports the browser dialogs no result has reported yet."""
     if record is None:
         return
     for tool_spec in tools:
@@ -32891,13 +33506,13 @@ def apply_request_record(
             _handler: Callable[[dict[str, Any]], Awaitable[ToolResult]] = tool_spec.handler,
             _tool_name: str = tool_spec.name,
         ) -> ToolResult:
-            call = None
+            call = watched = None
             wait = unseen_text.during_wait if unseen_text is not None else None
             began = wait.started if wait is not None else time.monotonic()
             if _may_submit(_tool_name, args):
                 call = await record.listen(_tool_name)
             elif _tool_name not in _REQUEST_RECORD_PASSIVE:
-                record.stop()
+                watched = record.watch(_tool_name)
 
             answered = False
 
@@ -32914,6 +33529,7 @@ def apply_request_record(
                     lines=len(lines),
                     own=int(own),
                     statuses=statuses,
+                    unsent=record.unsent_statuses,
                     dialogs=len(dialogs),
                     tool_call_seq=current_tool_call_seq(),
                 )
@@ -32932,8 +33548,10 @@ def apply_request_record(
                     set_request_record_on_error(answers.lines, answers.dialogs)
                 raise
             finally:
-                if call is not None:
-                    record.returned(call)
+                if (started := call or watched) is not None:
+                    record.returned(started)
+            if result.status == "ok":
+                record.acted(_tool_name, _may_submit(_tool_name, args))
             answers = report()
             if answers is None:
                 # A deadline can still fire after the handler returns, when the result here is discarded.
@@ -33018,6 +33636,7 @@ def _apply_download_signal(
     download_baseline: Collection[str] = (),
     navigation_watch: DownloadFailureWatch | None = None,
     uses_cell_downloads: Callable[[], bool] | None = None,
+    download_tally: Callable[[], DownloadTally | None] | None = None,
     session_downloads: SessionDownloadWatch | None = None,
     load_refused_pages_again: Callable[[ToolResult], Awaitable[ToolResult]] | None = None,
 ) -> None:
@@ -33047,6 +33666,29 @@ def _apply_download_signal(
     baseline = {"done": False}
     baseline_lock = asyncio.Lock()
     attempt_started_at: datetime | None = None
+    earlier_block_files = {Path(path).name for path in download_baseline if Path(path).parent == local_dir}
+    # The run's downloads as the last result left them, or as the block's first call found them.
+    told_tally: DownloadTally | None = None
+    # When each billable call of this block started.
+    actions_began: list[float] = []
+
+    def _downloaded_again(
+        tally: DownloadTally | None, begun_after: float = 0.0, *, by_browser: bool = False
+    ) -> list[DownloadRepeat]:
+        """The files that were downloaded again since the last result, by a download begun after that time, and only by
+        one that the browser itself began when ``by_browser``. Each comes once, without its time and channel."""
+        if tally is None or not tally.repeats:
+            return []
+        told = len(told_tally.repeats) if told_tally is not None and told_tally.generation == tally.generation else 0
+        repeated = {
+            repeat._replace(began=0.0, by_browser=False, pair_began=None)
+            for repeat in tally.repeats[told:]
+            if repeat.began >= begun_after
+            and (repeat.by_browser or not by_browser)
+            and (repeat.pair_began is None or any(repeat.pair_began < t <= repeat.began for t in actions_began))
+        }
+        completed = set(_list_split()[0])
+        return sorted(again for again in repeated if completed.issuperset(again.files))
 
     def _list_split() -> tuple[list[str], list[str]]:
         if not downloads_dir:
@@ -33252,6 +33894,14 @@ def _apply_download_signal(
             suggested_name = suggested_download_name(path)
             shown = downloaded_line(name, size, read_download_head(path), suggested_name=suggested_name)
             row_lines[shown] = downloaded_line(name, size, suggested_name=suggested_name)
+            others = set(completed) - {name}
+            twin = unnumbered_download_name(name, others)
+            if twin in others:
+                with contextlib.suppress(OSError):
+                    same = filecmp.cmp(path, os.path.join(downloads_dir or "", twin), shallow=False)
+                    relation = "is identical to" if same else "differs from"
+                    display = _shown_download_name(name, suggested_name)
+                    shown += f"\nThe content of {display} {relation} that of {_shown_download_name(twin)}."
             new_lines.append(shown)
             block_files.append(f"{_shown_download_name(name, suggested_name)}, {_human_download_size(size)}")
             landed_files.append(path)
@@ -33341,7 +33991,7 @@ def _apply_download_signal(
             _tool_name: str = tool_spec.name,
             _billable: bool = tool_spec.billable,
         ) -> ToolResult:
-            nonlocal attempt_started_at, session_baseline_late, session_baselined
+            nonlocal attempt_started_at, session_baseline_late, session_baselined, told_tally
             async with baseline_lock:
                 first_call = not baseline["done"]
                 if first_call:
@@ -33359,6 +34009,7 @@ def _apply_download_signal(
                         seen_started.update(_download_signal_identity(n) for n in in_progress0)
                     except Exception:
                         LOG.warning("taskv3 download signal baseline snapshot failed", tool=_tool_name, exc_info=True)
+                    told_tally = download_tally() if download_tally is not None else None
                     baseline["done"] = True
             downloading = _tool_name == "download"
             page_before = None
@@ -33402,6 +34053,9 @@ def _apply_download_signal(
                         )
                     )
             call = await failure_watch.begin() if failure_watch is not None else 0
+            acted_at = time.monotonic()
+            if _billable:
+                actions_began.append(acted_at)
             try:
                 result = await _handler(args)
             except BaseException:
@@ -33417,11 +34071,18 @@ def _apply_download_signal(
             clicked = result.status == "ok" or bool((result.data or {}).get(CLICK_DISPATCHED_DATA_KEY))
             waited_from = time.monotonic()
             if downloading and kind == "control" and clicked and download_until is not None:
+                repeat_seen_at: float | None = None
 
                 async def arrived() -> bool:
-                    nonlocal result
+                    nonlocal repeat_seen_at, result
                     if load_refused_pages_again is not None:
                         result = await load_refused_pages_again(result)
+                    tally = download_tally() if download_tally is not None else None
+                    if tally is not None and _downloaded_again(tally, acted_at, by_browser=True):
+                        # One click can start several files, so a new one gets a moment to follow the repeat.
+                        repeat_seen_at = repeat_seen_at or time.monotonic()
+                        if not tally.downloading and time.monotonic() - repeat_seen_at >= _REPEAT_SETTLE_SECONDS:
+                            return True
                     return await _download_arrived(
                         page_before,
                         not_shown_before,
@@ -33480,6 +34141,29 @@ def _apply_download_signal(
                 result, reported = _with_file_lines(result, _compactable, session_files or [])
             except Exception:
                 LOG.warning("taskv3 download signal computation failed", tool=_tool_name, exc_info=True)
+            # A file this result reports for the first time is not also called a repeat, nor is an earlier block's file
+            # beside a new one, which can be this block's own copy of it.
+            told_new = {os.path.basename(path) for path in result.download_files_landed}
+            told_new |= earlier_block_files if told_new else set()
+            tally_now = download_tally() if download_tally is not None else None
+            untold = [again for again in _downloaded_again(tally_now) if told_new.isdisjoint(again.files)]
+            now_again = _downloaded_again(tally_now, acted_at)
+            by_browser = _downloaded_again(tally_now, by_browser=True)
+            by_browser_now = _downloaded_again(tally_now, acted_at, by_browser=True)
+            repeated = [again for again in untold if again in by_browser_now]
+            told_tally = tally_now or told_tally
+            if untold:
+                lines = [
+                    _repeat_line(
+                        again,
+                        by_browser=again in by_browser,
+                        now=again in (by_browser_now if again in by_browser else now_again),
+                    )
+                    for again in untold[:_DOWNLOAD_SIGNAL_MAX_LINES]
+                ]
+                if (overflow := len(untold) - _DOWNLOAD_SIGNAL_MAX_LINES) > 0:
+                    lines.append(f"+{overflow} more downloads not shown")
+                result = dataclasses.replace(result, content="\n".join([result.content, *lines]))
             # A page can claim a download that never reached the run, so each look also says what did. Before the
             # failure section, whose text the finish hold quotes. A session listing that was not read, or whose
             # baseline was read only after the block had acted, says nothing: the list could be missing a file.
@@ -33520,12 +34204,14 @@ def _apply_download_signal(
                 # Absence is stated only when it is known, and in a session not beside a line naming a file an earlier
                 # call left there. A frame's undisplayed document is named unless the call is known to have got its file.
                 if reported is not None and got_a_file is not True and kind == "control" and clicked:
-                    absent = got_a_file is False and not (in_session and reported)
+                    absent = got_a_file is False and not repeated and not (in_session and reported)
                     failures.extend(_download_no_file_lines(new_hidden, _masked_path, in_session, state_absence=absent))
                 if kind == "frame":
                     outcome = "file_landed" if result.status == "ok" else "save_failed"
                 elif got_a_file is not True and new_hidden:
                     outcome = "document_not_shown"
+                elif repeated and got_a_file is not True:
+                    outcome = "repeat" if any(again.settled for again in repeated) else "unresolved"
                 elif got_a_file is False:
                     outcome = "no_file"
                 elif len(block_files) > files_before:

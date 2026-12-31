@@ -264,7 +264,7 @@ describe("SendEmailBlockForm (SKY-9379)", () => {
     expect(screen.getByText("File Attachments")).toBeDefined();
 
     expect(
-      screen.getByPlaceholderText("example@gmail.com, example2@gmail.com..."),
+      screen.getByPlaceholderText("you@example.com, teammate@example.com..."),
     ).toBeDefined();
     expect(
       screen.getByPlaceholderText("Your Run is Finished {{workflow_run_id}}"),
@@ -305,7 +305,7 @@ describe("SendEmailBlockForm (SKY-9379)", () => {
     render(<SendEmailBlockForm blockId="b1" />);
 
     const input = screen.getByPlaceholderText(
-      "example@gmail.com, example2@gmail.com...",
+      "you@example.com, teammate@example.com...",
     ) as HTMLInputElement;
     fireEvent.change(input, { target: { value: "bob@example.com" } });
 

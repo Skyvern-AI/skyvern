@@ -151,7 +151,7 @@ def _drain_test_inputs(ctx: EmberContext, workflow_run_id: str | None) -> list[E
     return ctx.pending_test_inputs.pop(workflow_run_id, None) or None
 
 
-async def _store_chat_screenshot(organization_id: str, chat_id: str, frame: ChatScreenshotFrame) -> str:
+async def _store_chat_screenshot(organization_id: str, chat_id: str, frame: ChatScreenshotFrame) -> str | None:
     png = await asyncio.to_thread(as_png, frame.image)
     # The chat's own key is a barrier dictation requests also wait on. A key per upload keeps this
     # save's timeout from cancelling their uploads or surfacing as a cancellation in their wait.
@@ -187,6 +187,8 @@ async def _drain_chat_screenshots(stream: EventSourceStream, ctx: EmberContext, 
             for frame in frames:
                 try:
                     artifact_id = await _store_chat_screenshot(ctx.organization_id, chat_id, frame)
+                    if artifact_id is None:
+                        continue
                     narrator_state.screenshots.append(
                         {
                             "artifactId": artifact_id,

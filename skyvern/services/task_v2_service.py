@@ -54,6 +54,7 @@ from skyvern.forge.sdk.core import aiohttp_helper, skyvern_context
 from skyvern.forge.sdk.core.hashing import generate_url_hash
 from skyvern.forge.sdk.core.security import generate_skyvern_webhook_signature
 from skyvern.forge.sdk.core.skyvern_context import SkyvernContext
+from skyvern.forge.sdk.db import unstored_run_texts
 from skyvern.forge.sdk.db.enums import WorkflowBuildSource, WorkflowRunTriggerType
 from skyvern.forge.sdk.executor.run_liveness import (
     acquire_run_lease,
@@ -239,7 +240,10 @@ def _generate_data_extraction_schema_for_loop(loop_values_key: str) -> dict:
 
 
 async def _summarize_max_steps_failure_reason(
-    task_v2: TaskV2, organization_id: str, browser_state: BrowserState | None
+    task_v2: TaskV2,
+    organization_id: str,
+    browser_state: BrowserState | None,
+    task_history: list[dict] | None = None,
 ) -> tuple[str, list[dict] | None, list[UserDefinedError]]:
     """
     Summarize the failure reason for the task v2, and the root's own error codes that match it.
@@ -267,6 +271,11 @@ async def _summarize_max_steps_failure_reason(
         )
 
         history = [f"{idx + 1}. {block.description} -- {block.status}" for idx, block in enumerate(run_blocks[::-1])]
+        if not app.AGENT_FUNCTION.may_record_runs(organization_id):
+            # Such an organization's blocks have no description.
+            history = [
+                f"{idx + 1}. {record['task']} -- {record['status']}" for idx, record in enumerate(task_history or [])
+            ]
 
         thought = await app.DATABASE.observer.create_thought(
             task_v2_id=task_v2.observer_cruise_id,
@@ -509,6 +518,7 @@ async def initialize_task_v2(
         cdp_connect_headers=cdp_connect_headers,
         browser_address=browser_address,
         run_with=run_with,
+        parent_workflow_run_id=parent_workflow_run_id,
     )
     # set task_v2_id in context
     context = skyvern_context.current()
@@ -674,6 +684,11 @@ async def initialize_task_v2_metadata(
     except Exception:
         LOG.warning("Failed to update thought", exc_info=True)
 
+    if not app.AGENT_FUNCTION.may_record_runs(organization.organization_id) and workflow_run.parent_workflow_run_id:
+        if unstored := unstored_run_texts.recall(task_v2.observer_cruise_id, task_v2.observer_cruise_id):
+            unstored["url"] = metadata.url
+        return task_v2.model_copy(update={"url": metadata.url})
+
     # update workflow & tasks with the inferred title and url
     try:
         await app.DATABASE.workflows.update_workflow(
@@ -788,6 +803,7 @@ async def run_task_v2(
         skyvern_context.scoped(context, propagate_captcha_timeout=True),
         browser_session_artifact_system_read(),
         track_run(task_v2.workflow_run_id, "workflow_run") if task_v2.workflow_run_id else nullcontext(),
+        unstored_run_texts.forgotten_at_exit(),
     ):
         if task_v2.workflow_run_id:
             if not await acquire_run_lease(task_v2.workflow_run_id) or await run_lease_lost(task_v2.workflow_run_id):
@@ -1521,30 +1537,33 @@ async def run_task_v2_helper(
         yaml_blocks.extend(block_yaml_list)
         yaml_parameters.extend(parameter_yaml_list)
 
-        # Update workflow definition
-        workflow_definition_yaml = WorkflowDefinitionYAML(
-            parameters=yaml_parameters,
-            blocks=yaml_blocks,
-        )
-        workflow_create_request = WorkflowCreateYAMLRequest(
-            title=workflow.title,
-            description=workflow.description,
-            proxy_location=runtime_proxy_location(task_v2.proxy_location),
-            workflow_definition=workflow_definition_yaml,
-            status=workflow.status,
-            max_screenshot_scrolls=task_v2.max_screenshot_scrolls,
-            extra_http_headers=workflow.extra_http_headers or {},
-            cdp_connect_headers=workflow.cdp_connect_headers or {},
-        )
-        LOG.info("Creating workflow from request", workflow_permanent_id=workflow.workflow_permanent_id)
-        workflow = await app.WORKFLOW_SERVICE.create_workflow_from_request(
-            organization=organization,
-            request=workflow_create_request,
-            workflow_permanent_id=workflow.workflow_permanent_id,
-            delete_script=False,
-            build_source=WorkflowBuildSource.internal,
-        )
-        LOG.info("Workflow created", workflow_id=workflow.workflow_id)
+        # The definition holds the plan and the data read so far, so only a workflow that the customer asked to
+        # keep is saved for an organization without recordings.
+        if workflow.status == WorkflowStatus.published or app.AGENT_FUNCTION.may_record_runs(organization_id):
+            # Update workflow definition
+            workflow_definition_yaml = WorkflowDefinitionYAML(
+                parameters=yaml_parameters,
+                blocks=yaml_blocks,
+            )
+            workflow_create_request = WorkflowCreateYAMLRequest(
+                title=workflow.title,
+                description=workflow.description,
+                proxy_location=runtime_proxy_location(task_v2.proxy_location),
+                workflow_definition=workflow_definition_yaml,
+                status=workflow.status,
+                max_screenshot_scrolls=task_v2.max_screenshot_scrolls,
+                extra_http_headers=workflow.extra_http_headers or {},
+                cdp_connect_headers=workflow.cdp_connect_headers or {},
+            )
+            LOG.info("Creating workflow from request", workflow_permanent_id=workflow.workflow_permanent_id)
+            workflow = await app.WORKFLOW_SERVICE.create_workflow_from_request(
+                organization=organization,
+                request=workflow_create_request,
+                workflow_permanent_id=workflow.workflow_permanent_id,
+                delete_script=False,
+                build_source=WorkflowBuildSource.internal,
+            )
+            LOG.info("Workflow created", workflow_id=workflow.workflow_id)
 
         # generate the extraction task
         block_result = await block.execute_safe(
@@ -1741,7 +1760,7 @@ async def run_task_v2_helper(
         if total_step_count >= max_steps:
             LOG.info("Task v2 failed - run out of steps", max_steps=max_steps, workflow_run_id=workflow_run_id)
             failure_reason, llm_failure_categories, root_user_errors = await _summarize_max_steps_failure_reason(
-                task_v2, organization_id, browser_state
+                task_v2, organization_id, browser_state, task_history
             )
             full_failure_reason = (
                 f"Reached the max number of {max_steps} steps."

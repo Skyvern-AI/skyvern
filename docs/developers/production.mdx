@@ -122,7 +122,7 @@ The body is the run object that `get_run` returns. Agent-run webhooks also carry
 
 Agent runs also carry `failure_category`, described in [Error handling](#error-handling). The full schema is in the [API reference](/api-reference).
 
-If a task has Skyvern 3.0 create an account and gives no password, Skyvern makes one and returns it in `output` as `new_account_password`. In an agent run, it's in the output of the block that created the account: `output.<block label>_output.extracted_information.new_account_password`.
+If a task has Skyvern 3.0 create an account and gives no password, Skyvern makes one and returns it in `output` as `new_account_password`. It does the same if the task lets it choose a new password for an existing account. You also get the password if the site refused it or the run failed, so an existing account can still have its old one. If Skyvern used more than one, `new_account_passwords` lists them all. In an agent run, it's in the output of the block that created the account or changed the password: `output.<block label>_output.extracted_information.new_account_password`.
 
 A browser block that runs on Skyvern 3.0 has limits: 30 minutes, its step budget, and caps on the AI's turns, tool calls, and tokens. When it reaches one, the AI gets one last turn to answer. If it answers that the goal is done, the block stays `completed`, and `limit_reached` in the block's output names the limit:
 
@@ -450,10 +450,10 @@ Agent runs that end in `failed`, `terminated`, or `timed_out` get a `failure_cat
 | `category` | Usual next step |
 |---|---|
 | `ANTI_BOT_DETECTION` | See [Anti-bot and CAPTCHA](#anti-bot-and-captcha). |
-| `PROXY_ERROR` | Retry, or pick another `proxy_location`. |
+| `PROXY_ERROR` | Retry, or pick another `proxy_location`. If the failure reason shows `ERR_TUNNEL_CONNECTION_FAILED`, the proxy provider may refuse the website. Use `RESIDENTIAL_ISP`. |
 | `AUTH_FAILURE`, `CREDENTIAL_ERROR` | Check the credential and 2FA setup. |
 | `MAX_STEPS_EXCEEDED`, `BUDGET_EXHAUSTED` | Raise the step limit or narrow the goal. |
-| `NAVIGATION_FAILURE`, `PAGE_LOAD_TIMEOUT`, `WEBSITE_ERROR` | Check the URL, or retry later. |
+| `NAVIGATION_FAILURE`, `PAGE_LOAD_TIMEOUT`, `WEBSITE_ERROR` | Check the URL, or retry later. If the failure reason shows `ERR_TUNNEL_CONNECTION_FAILED`, the proxy provider may refuse the website. Use `RESIDENTIAL_ISP`. |
 | `BROWSER_ERROR`, `INFRASTRUCTURE_ERROR`, `LLM_ERROR` | Retry. These are usually transient. |
 | `BROWSER_SESSION_EXPIRED` | Create a new browser session, or run without one. |
 | `CODE_BLOCK_ERROR` | Open the run to see the error and the line, then fix the block's code. |

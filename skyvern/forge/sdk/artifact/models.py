@@ -81,6 +81,10 @@ class ArtifactType(StrEnum):
     UNKNOWN = "unknown"
 
 
+# What a run delivers. Every other type is a record of the run, which an organization can choose not to store.
+ALWAYS_STORED_ARTIFACT_TYPES = frozenset({ArtifactType.SCRIPT_FILE, ArtifactType.PDF, ArtifactType.DOWNLOAD})
+
+
 class Artifact(BaseModel):
     created_at: datetime = Field(
         ...,

@@ -39,7 +39,7 @@ returns one must first pass it through ``_redact_azure_client_secret`` or
 import asyncio
 import json
 import time
-from collections.abc import Awaitable, Callable
+from collections.abc import Awaitable, Callable, Sequence
 from contextlib import AbstractAsyncContextManager, nullcontext
 from dataclasses import dataclass
 from datetime import datetime, timedelta
@@ -160,6 +160,7 @@ from skyvern.forge.sdk.schemas.organizations import (
     TestConnectionResponse,
 )
 from skyvern.forge.sdk.schemas.totp_codes import (
+    ForwardedEmailWithoutCode,
     OTPType,
     RawTOTPCodeAccepted,
     TOTPCode,
@@ -842,7 +843,7 @@ def _otp_code_references(code: TOTPCode) -> set[tuple[str, str]]:
 async def _otp_codes_with_usable_credentials(
     principal: RequestPrincipal | None,
     organization_id: str,
-    codes: list[TOTPCode],
+    codes: Sequence[TOTPCode],
     *,
     searched_identifier: str | None,
 ) -> list[TOTPCode]:
@@ -879,7 +880,7 @@ async def _otp_codes_with_usable_credentials(
 
 @base_router.get(
     "/credentials/totp",
-    response_model=list[TOTPCode],
+    response_model=list[TOTPCode | ForwardedEmailWithoutCode],
     summary="List TOTP codes",
     description="Retrieves recent TOTP codes for the current organization.",
     tags=["Credentials"],
@@ -890,7 +891,7 @@ async def _otp_codes_with_usable_credentials(
 )
 @base_router.get(
     "/credentials/totp/",
-    response_model=list[TOTPCode],
+    response_model=list[TOTPCode | ForwardedEmailWithoutCode],
     include_in_schema=False,
 )
 async def get_totp_codes(
@@ -916,6 +917,9 @@ async def get_totp_codes(
         le=200,
         description="Maximum number of codes to return.",
     ),
+    include_emails_without_code: bool = Query(
+        False, description="Also list up to `limit` forwarded emails from which no code has been read yet."
+    ),
 ) -> list[TOTPCode]:
     principal = get_request_principal()
     scoped_folder_ceiling = (
@@ -928,27 +932,7 @@ async def get_totp_codes(
     if (workflow_restricted or credential_restricted) and principal is None:
         return []
 
-    restricted = workflow_restricted or credential_restricted
-    page_size = max(limit, 50) if restricted else limit
-    # shortcut: scan at most 1,000 OTPs; return 503 for incomplete results, use SQL ACL filtering to search older codes.
-    scan_limit = min(page_size * 10, 1_000) if restricted else limit
-    codes: list[TOTPCode] = []
-    offset = 0
-    while len(codes) < limit and offset < scan_limit:
-        page_limit = min(page_size, scan_limit - offset)
-        page, page_length = await app.DATABASE.otp.get_recent_otp_codes(
-            organization_id=curr_org.organization_id,
-            limit=page_limit,
-            offset=offset,
-            valid_lifespan_minutes=None,
-            otp_type=otp_type,
-            workflow_run_id=workflow_run_id,
-            totp_identifier=totp_identifier,
-        )
-        if not page_length:
-            break
-        offset += page_length
-
+    async def accessible(page: Sequence[TOTPCode]) -> list[TOTPCode]:
         if workflow_restricted:
             references_by_code = {
                 code.totp_code_id: {
@@ -973,11 +957,41 @@ async def get_totp_codes(
             ]
 
         if credential_restricted and page and not await app.AGENT_FUNCTION.credential_folder_admin_bypass(principal):
-            page = await _otp_codes_with_usable_credentials(
+            return await _otp_codes_with_usable_credentials(
                 principal, curr_org.organization_id, page, searched_identifier=totp_identifier
             )
+        return list(page)
 
-        codes.extend(page)
+    restricted = workflow_restricted or credential_restricted
+    page_size = max(limit, 50) if restricted else limit
+    # shortcut: scan at most 1,000 OTPs; return 503 for incomplete results, use SQL ACL filtering to search older codes.
+    scan_limit = min(page_size * 10, 1_000) if restricted else limit
+    emails: list[TOTPCode] = []
+    if include_emails_without_code and otp_type is None and workflow_run_id is None:
+        # Emails past the scan limit are left out without a 503, which would also hide the codes.
+        forwarded = await app.DATABASE.otp.get_forwarded_emails_without_code(
+            curr_org.organization_id, limit=scan_limit, totp_identifier=totp_identifier
+        )
+        emails = await accessible(forwarded)
+
+    codes: list[TOTPCode] = []
+    offset = 0
+    while len(codes) < limit and offset < scan_limit:
+        page_limit = min(page_size, scan_limit - offset)
+        page, page_length = await app.DATABASE.otp.get_recent_otp_codes(
+            organization_id=curr_org.organization_id,
+            limit=page_limit,
+            offset=offset,
+            valid_lifespan_minutes=None,
+            otp_type=otp_type,
+            workflow_run_id=workflow_run_id,
+            totp_identifier=totp_identifier,
+        )
+        if not page_length:
+            break
+        offset += page_length
+
+        codes.extend(await accessible(page))
         if page_length < page_limit:
             break
 
@@ -988,7 +1002,13 @@ async def get_totp_codes(
             detail="OTP search reached its access scan limit; add a filter and retry.",
         )
 
-    return codes[:limit]
+    if not emails:
+        return codes[:limit]
+
+    # Each kind has its own limit, so that emails without a code push no code off the list.
+    # A run can read an email between the two queries; then its code wins.
+    entries = {entry.totp_code_id: entry for entry in [*emails[:limit], *codes[:limit]]}
+    return sorted(entries.values(), key=lambda entry: entry.created_at, reverse=True)
 
 
 @legacy_base_router.post("/credentials")

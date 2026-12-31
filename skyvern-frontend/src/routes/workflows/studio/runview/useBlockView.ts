@@ -175,6 +175,7 @@ export function useBlockView(
       runFileUrls: runFilesFor(item, run),
       parameters: run?.workflow.workflow_definition.parameters ?? [],
       mailboxNeedsReconnect: lostMailbox(run?.failure_category) !== null,
+      network: run ?? null,
     });
   }, [action, block, definition, inputs, run, timeline]);
 }

@@ -203,6 +203,7 @@ def workflow_context_manager_factory() -> Callable[..., WorkflowContextManager]:
         runtime_otp_values: set[str] | None = None,
         attempt_number: int = 1,
         redacted_values: frozenset[str] = frozenset(),
+        username_secret_ids: frozenset[str] = frozenset(),
     ) -> WorkflowContextManager:
         manager = WorkflowContextManager()
         manager.workflow_run_contexts[workflow_run_id] = SimpleNamespace(
@@ -212,6 +213,7 @@ def workflow_context_manager_factory() -> Callable[..., WorkflowContextManager]:
             typed_code_placeholders={},
             attempt_number=attempt_number,
             redacted_values=redacted_values,
+            username_secret_ids=username_secret_ids,
             started_run_secrets=[],
         )
         return manager
@@ -281,6 +283,12 @@ def setup_forge_stub_app():
 def _isolate_proxy_observability_renderer(monkeypatch: pytest.MonkeyPatch) -> None:
     """Cloud app bootstrap registers its renderer globally; unit tests start with the OSS renderer."""
     monkeypatch.setattr(log_redaction, "_proxy_observability_renderer", render_proxy_observability_value)
+
+
+@pytest.fixture(autouse=True)
+def gcs_buckets(monkeypatch: pytest.MonkeyPatch) -> None:
+    for kind in ("ARTIFACTS", "SCREENSHOTS", "BROWSER_SESSIONS", "UPLOADS"):
+        monkeypatch.setattr(settings, f"GCS_BUCKET_{kind}", f"test-{kind.lower()}")
 
 
 def cancel_leftover_tasks(loop: asyncio.AbstractEventLoop) -> None:
@@ -389,10 +397,12 @@ def reset_cli_runtime_entry() -> Iterator[None]:
     against the default production URL in any later test that builds a cloud client. The env
     load also records SKYVERN_ENV_INTENT unconditionally, which config reads for env precedence.
     `skyvern browser` also copies the key and the address into the shared settings.
+    `skyvern quickstart --non-interactive` sets SKYVERN_NON_INTERACTIVE.
     """
     entered = cli_bootstrap._CLI_RUNTIME_PREPARED
     command_running = cli_bootstrap._CLI_COMMAND_RUNNING
-    loaded = {name: os.environ.get(name) for name in ("SKYVERN_API_KEY", "SKYVERN_BASE_URL", "SKYVERN_ENV_INTENT")}
+    names = ("SKYVERN_API_KEY", "SKYVERN_BASE_URL", "SKYVERN_ENV_INTENT", "SKYVERN_NON_INTERACTIVE")
+    loaded = {name: os.environ.get(name) for name in names}
     sign_in = settings.SKYVERN_API_KEY, settings.SKYVERN_BASE_URL
     configured = settings.model_fields_set & {"SKYVERN_API_KEY", "SKYVERN_BASE_URL"}
     yield

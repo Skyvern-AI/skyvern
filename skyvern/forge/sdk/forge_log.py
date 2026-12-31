@@ -7,13 +7,16 @@ import random
 import re
 import sys
 import threading
+import traceback
 from collections.abc import Mapping
 from contextlib import contextmanager, suppress
 from contextvars import ContextVar
 from copy import deepcopy
 from dataclasses import dataclass
 from decimal import Decimal
+from enum import Enum
 from functools import lru_cache
+from itertools import chain
 from pathlib import Path
 from types import TracebackType
 from typing import Any, Callable, Iterator, SupportsIndex, TypeGuard, overload
@@ -26,6 +29,8 @@ from structlog.typing import EventDict, Processor
 
 from skyvern._version import __version__
 from skyvern.config import settings
+from skyvern.constants import SCRUBBED_VALUE
+from skyvern.forge import app
 from skyvern.forge.log_redaction import (
     REDACTED,
     is_proxy_observability_key,
@@ -1360,6 +1365,111 @@ def replace_run_text(logger: logging.Logger, method_name: str, event_dict: Event
     return event_dict
 
 
+# Where an organization's runs are not recorded, these fields keep a text of one word: an id, a name, a state, a kind.
+# An element's id is none of them: a model writes it, and it can quote the page.
+_KEPT_TEXT_LOG_KEYS = re.compile(
+    r"(?!.*elements?_ids?$)(?:"
+    r"(?:.*_)?(?:ids?|types?|status|kind|class|hash|model|engine|provider|phase|outcome|variant|source|mode"
+    r"|(?:error|reason|status)_codes?|fp|fingerprint)"
+    r"|.+_category|(?:prompt|model|feature|activity|pod|node|tool)_name|(?:llm|feature|cache)_key|parameter_keys?"
+    r"|block_labels?|tool|proxy_location|task_queue|namespace|(?:plan_)?tier|cache_scope|(?:desired_)?state|stage"
+    r"|method|api_host|served_model_group)"
+)
+# A request's path holds our routes, ids, and names of settings. Any other path is a file, named by a person or a page.
+_API_PATH = re.compile(r"/(?:api/)?v\d+/[\w/-]+", re.ASCII)
+
+
+def may_log_run_texts(event_dict: Mapping[str, Any]) -> bool:
+    context, log_organization = skyvern_context.current(), _log_organization.get()
+    named = (
+        event_dict.get("organization_id"),
+        context.organization_id if context else None,
+        log_organization.organization_id if log_organization else None,
+    )
+    organization_ids = {value for value in named if value and isinstance(value, str)}
+    if not organization_ids:
+        return True  # Never asked without an organization: the answer is a log line itself.
+    try:
+        may_record_runs = app.AGENT_FUNCTION.may_record_runs
+    except (AttributeError, RuntimeError):
+        return True  # Logging starts before the app.
+    return all(may_record_runs(organization_id) for organization_id in organization_ids)
+
+
+def _is_kept_run_log_value(key: str, value: object, constants: tuple[object, ...]) -> bool:
+    if value is None or isinstance(value, (bool, int, float, Enum)) or is_generated_log_field(key, value):
+        return True
+    if isinstance(value, (list, tuple, set, frozenset)):
+        return all(_is_kept_run_log_value(key, item, constants) for item in value)
+    return isinstance(value, str) and (
+        value in constants
+        or (_KEPT_TEXT_LOG_KEYS.fullmatch(key) is not None and len(value.split()) < 2)
+        or (key == "path" and _API_PATH.fullmatch(value) is not None)
+    )
+
+
+def _traceback_without_messages(exc_info: Any) -> str:
+    if isinstance(exc_info, BaseException):
+        exc: BaseException | None = exc_info
+    else:
+        exc = (exc_info if isinstance(exc_info, tuple) else sys.exc_info())[1]
+    parts: list[str] = []
+    while exc is not None and len(parts) < 20:
+        # Without the source lines: a line of a generated script can quote the page.
+        frames = [f"{frame.filename}:{frame.lineno} {frame.name}" for frame in traceback.extract_tb(exc.__traceback__)]
+        parts.append("\n".join([*frames, f"{type(exc).__module__}.{type(exc).__qualname__}"]))
+        exc = exc.__cause__ or (None if exc.__suppress_context__ else exc.__context__)
+    return "\n\n".join(reversed(parts))
+
+
+def _without_run_texts(fields: Mapping[str, Any], constants: tuple[object, ...]) -> EventDict:
+    safe: EventDict = {}
+    for key, value in fields.items():
+        if key == "exc_info" and value:
+            safe["exception"] = _traceback_without_messages(value)
+        elif _is_kept_run_log_value(key, value, constants):
+            safe[key] = value
+        else:
+            safe[key] = SCRUBBED_VALUE if key == "event" else llm_response_log_metadata(value)
+    return safe
+
+
+def drop_run_texts(logger: logging.Logger, method_name: str, event_dict: EventDict) -> EventDict:
+    """Where an organization's runs are not recorded, a line keeps numbers, ids, states, texts of our own code, and a
+    single word in the fields of `_KEPT_TEXT_LOG_KEYS`."""
+    if may_log_run_texts(event_dict):
+        return event_dict
+    frame, _ = _find_first_app_frame_and_name(additional_ignores=[__name__])
+    # The message of a call with `**fields` stands inside a tuple among the constants.
+    groups = (constant if isinstance(constant, tuple) else (constant,) for constant in frame.f_code.co_consts)
+    named = (value for name, value in tuple(frame.f_globals.items()) if name.isupper() and isinstance(value, str))
+    return _without_run_texts(event_dict, (*chain.from_iterable(groups), *named))
+
+
+class RunTextLogFilter(logging.Filter):
+    """The same for a line of another library, which reaches the handlers without the steps of our own lines."""
+
+    def filter(self, record: logging.LogRecord) -> bool:
+        if "_logger" in record.__dict__ or type(record.msg) is _GeneratedLogValue:
+            return True
+        extras = {key: value for key, value in record.__dict__.items() if key not in _STANDARD_LOG_RECORD_FIELDS}
+        if may_log_run_texts(extras):
+            return True
+        # With arguments beside it, the message is the library's own template.
+        constants = (record.msg,) if record.args else ()
+        fields = {**extras, "event": str(record.msg), "exc_info": record.exc_info}
+        safe = _without_run_texts(
+            add_error_processor(logging.getLogger(record.name), record.levelname.lower(), fields), constants
+        )
+        for key in extras:
+            del record.__dict__[key]
+        record.msg = _GeneratedLogValue("msg", ((safe.pop("event"), True),))
+        record.args = ()
+        record.exc_info = record.exc_text = record.stack_info = None
+        record.__dict__.update({key: value for key, value in safe.items() if value is not None})
+        return True
+
+
 # Free-text fields that carry a failing request's URL: Playwright and aiohttp errors and rendered tracebacks.
 _URL_TEXT_LOG_KEYS = frozenset({"error", "exception", "error_message", "failure_reason"})
 _PRINTED_OBJECT_LOG_KEYS = frozenset({"locator", "element"})
@@ -1950,6 +2060,7 @@ def setup_logger() -> None:
             _LogTimeStamper(fmt="iso"),
             _add_entrypoint,
             add_error_processor,
+            drop_run_texts,
             structlog.processors.format_exc_info,
         ]
         + additional_processors
@@ -1975,6 +2086,7 @@ def setup_logger() -> None:
     handler = logging.StreamHandler()
     handler.addFilter(_OUTBOUND_URL_LOG_FILTER)
     handler.addFilter(PrivateRequestLogFilter())
+    handler.addFilter(RunTextLogFilter())
     handler.setFormatter(
         structlog.stdlib.ProcessorFormatter(
             foreign_pre_chain=[

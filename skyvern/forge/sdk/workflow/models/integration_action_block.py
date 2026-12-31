@@ -376,7 +376,7 @@ class IntegrationActionBlock(Block):
         # The description goes to a model and a log, and here the inputs are a caller's own data. The title says enough.
         if _runs_on_its_own():
             return
-        # Described as the block it runs, so that block's exclusions apply, such as keeping Gmail contents out.
+        # Described as the block it runs, so only that block type's description fields reach the prompt.
         try:
             inner = self.inner_block()
         except IntegrationActionError:

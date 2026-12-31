@@ -4,25 +4,55 @@ from __future__ import annotations
 
 import os
 import sys
+from pathlib import Path
 from typing import Any
+
+from dotenv import dotenv_values
+
+from skyvern._cli_bootstrap import environment_at_start
 
 from ._output import output_error
 
 _TRUTHY_VALUES = {"1", "true", "yes"}
+_QUESTIONS_OFF_NAMES = ("CI", "SKYVERN_NON_INTERACTIVE")
 
 
-def is_interactive() -> bool:
-    """Return False if running in a CI or non-interactive context.
+def questions_off() -> bool:
+    """Return True if running in a CI or non-interactive context.
 
     Checks CI and SKYVERN_NON_INTERACTIVE against explicit truthy values
     (1, true, yes) so that setting them to "0" or "false" does not
-    accidentally trigger non-interactive mode.
+    accidentally trigger non-interactive mode. In an .env file they have no effect.
     """
-    if os.environ.get("CI", "").lower() in _TRUTHY_VALUES:
-        return False
-    if os.environ.get("SKYVERN_NON_INTERACTIVE", "").lower() in _TRUTHY_VALUES:
-        return False
-    return sys.stdin is not None and sys.stdin.isatty()
+    environment = environment_at_start()
+    return any(environment.get(name, "").lower() in _TRUTHY_VALUES for name in _QUESTIONS_OFF_NAMES)
+
+
+def environment_for_commands() -> dict[str, str]:
+    """Return the environment for the `skyvern` commands that this one starts."""
+    # A loaded .env file may have added a name that turns questions off.
+    at_start = environment_at_start()
+    return {name: value for name, value in os.environ.items() if name in at_start or name not in _QUESTIONS_OFF_NAMES}
+
+
+def own_env_values(*env_paths: Path) -> dict[str, str]:
+    """Return what counts while questions are off: the environment, then the files that the person chose."""
+    # Any other .env file of the current folder can be somebody else's, and nobody is there to look at its values.
+    # The settings read a name in any letter case, and a later file wins.
+    files = {
+        name.upper(): value
+        for env_path in env_paths
+        for name, value in dotenv_values(env_path).items()
+        if value is not None
+    }
+    at_start = {name.upper(): value for name, value in environment_at_start().items() if value}
+    # An empty value counts as not set.
+    return {name: value for name, value in (files | at_start).items() if value}
+
+
+def is_interactive() -> bool:
+    """Return True if questions are on and a terminal is there to answer them."""
+    return not questions_off() and sys.stdin is not None and sys.stdin.isatty()
 
 
 def require_interactive_or_flag(

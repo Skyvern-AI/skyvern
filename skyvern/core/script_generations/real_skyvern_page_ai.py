@@ -198,6 +198,7 @@ def render_template(template: str, data: dict[str, Any] | None = None) -> str:
     context = skyvern_context.current()
     run_secrets: dict[str, Any] | None = None
     excluded_secret_ids: set[str] | None = None
+    username_secret_ids: set[str] = set()
     login_identifier_secret_ids: set[str] = set()
     if context and context.workflow_run_id:
         workflow_run_id = context.workflow_run_id
@@ -207,6 +208,7 @@ def render_template(template: str, data: dict[str, Any] | None = None) -> str:
             return template_data[template]
         run_secrets = workflow_run_context.secrets
         excluded_secret_ids = workflow_run_context.agent_unmasked_platform_secret_ids()
+        username_secret_ids = workflow_run_context.username_secret_ids
         login_identifier_secret_ids = workflow_run_context.login_identifier_secret_ids
 
     # Inject loop metadata from script `skyvern.loop()` / `skyvern.while_loop()`
@@ -226,6 +228,7 @@ def render_template(template: str, data: dict[str, Any] | None = None) -> str:
             template_data,
             rendered,
             excluded_secret_ids=excluded_secret_ids,
+            username_secret_ids=username_secret_ids,
             login_identifier_secret_ids=login_identifier_secret_ids,
         )
     return rendered

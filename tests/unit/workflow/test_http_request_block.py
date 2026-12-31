@@ -60,6 +60,7 @@ def _make_context(
     context.include_secrets_in_templates = False
     context.credential_totp_identifiers = {}
     context.login_identifier_secret_ids = set()
+    context.username_secret_ids = set()
     context.workflow_title = "workflow"
     context.workflow_id = "workflow-1"
     context.workflow_permanent_id = "wpid-1"
@@ -523,6 +524,37 @@ class TestHttpRequestBlockSecretResponsePaths:
         assert "raw failure payload" not in json.dumps(recorded)
         assert "real-token" not in result.failure_reason
         assert "raw failure payload" not in result.failure_reason
+
+    @pytest.mark.parametrize("padding", [0, 300_000], ids=["on_loop", "off_loop"])
+    @pytest.mark.asyncio
+    async def test_execute_keeps_a_login_username_in_the_output_but_not_in_the_failure_reason(
+        self, monkeypatch: pytest.MonkeyPatch, padding: int
+    ) -> None:
+        """A later block was told to pick "*****" when a response held the login's username."""
+        context = _context_with_credential(None)
+        context.username_secret_ids.add("placeholder_AAAA_username")
+        option = "Billing - agent@example.test"
+        context.values["upstream"] = {"option": option, "rows": ["x" * 100] * (padding // 100)}
+        block = _http_block(body={"option": "{{ upstream.option|upper }}", "upstream": "{{ upstream|json }}"})
+
+        async def fake_aiohttp_request(**_kwargs: object) -> tuple[int, dict[str, str], dict[str, object]]:
+            return 404, {}, {"option": option, "password": "hunter2-secret", "padding": "x" * padding}
+
+        monkeypatch.setattr(HttpRequestBlock, "get_workflow_run_context", lambda _self, _workflow_run_id: context)
+        monkeypatch.setattr(block_module, "aiohttp_request", fake_aiohttp_request)
+        monkeypatch.setattr(block_module.app, "DATABASE", AsyncMock())
+
+        result = await block.execute(workflow_run_id="wr-1", workflow_run_block_id="wrb-1")
+
+        recorded = context.values["http_output"]
+        assert recorded == result.output_parameter_value
+        assert recorded["response_body"]["option"] == option
+        assert recorded["response_body"]["password"] == "*****"
+        assert recorded["request_body"]["option"] == option.upper()
+        assert recorded["request_body"]["upstream"]["option"] == option
+        assert result.failure_reason is not None
+        assert "agent@example.test" not in result.failure_reason
+        assert "hunter2-secret" not in result.failure_reason
 
     @pytest.mark.asyncio
     async def test_save_response_as_file_with_secret_response_paths_fails_before_request(

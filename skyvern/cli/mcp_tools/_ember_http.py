@@ -42,6 +42,7 @@ _QUESTION_GONE_MARKERS = ("no longer active", "no longer pending", "execution wa
 _INVALID_RESUME_TOKEN_DETAIL = "Invalid credential resume token"
 _NO_PROPOSAL_DETAIL = "No proposed workflow to apply"
 _UNKNOWN_MESSAGE_DETAIL = "Unknown Copilot message"
+_EMBER_OFF_CODE = "ember_off"
 
 Endpoint = Literal[
     "chat-post",
@@ -153,6 +154,9 @@ def classify_error(response: httpx.Response, endpoint: Endpoint) -> EmberError:
     if status == 503:
         return EmberError(ErrorCode.RETRY_LATER, detail, retry_after=response.headers.get("Retry-After"))
     if status == 403:
+        body = _json_or_none(response)
+        if isinstance(body, dict) and body.get("error_code") == _EMBER_OFF_CODE:
+            return EmberError(ErrorCode.EMBER_OFF, detail)
         if _is_turn_control_refusal(detail):
             return EmberError(ErrorCode.TURN_CONTROL_DENIED, detail)
         return EmberError(
@@ -491,3 +495,11 @@ async def upload_file(name: str, content: bytes, *, timeout: float | None = None
     if not isinstance(file_id, str):
         raise EmberError(ErrorCode.API_ERROR, f"Upload of {name} returned no file id.")
     return file_id
+
+
+async def delete_file(file_id: str, *, timeout: float | None = None) -> bool:
+    try:
+        response = await _client().request(f"v1/files/{file_id}", method="DELETE", request_options=_options(timeout))
+    except httpx.HTTPError:
+        return False
+    return response.status_code in (204, 404)

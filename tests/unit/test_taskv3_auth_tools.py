@@ -830,6 +830,7 @@ async def test_get_verification_code_resolves_and_registers_for_redaction(monkey
     finally:
         skyvern_context.reset()
     assert result.status == "ok" and "123456" in result.content
+    assert result.data == {taskv3_loop.CODE_DELIVERED_DATA_KEY: True}
     # Registered for redaction on the task context (task-scoped, so a bare task is covered).
     assert "123456" in ctx.runtime_secret_values
 

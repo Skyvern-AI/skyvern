@@ -204,7 +204,7 @@ function SendEmailFields({
         placeholder={
           isReply
             ? "Sender of the original email (leave empty)"
-            : "example@gmail.com, example2@gmail.com..."
+            : "you@example.com, teammate@example.com..."
         }
         className="nopan text-xs"
       />
@@ -553,7 +553,7 @@ function SmtpAdvancedSettings({
                       : sender
                   }
                   placeholder={
-                    isCloud ? "you@yourdomain.com" : "hello@skyvern.com"
+                    isCloud ? "you@example.com" : "hello@skyvern.com"
                   }
                   className="nopan text-xs"
                 />

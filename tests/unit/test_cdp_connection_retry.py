@@ -28,6 +28,7 @@ from skyvern.webeye.cdp_retry import (
     connect_over_cdp_with_retry,
     is_cdp_connection_error,
 )
+from tests.unit.scoped_time import ScopedTime
 
 
 class _FakeEngineError(Exception):
@@ -81,12 +82,22 @@ class TestRetryBehavior:
         pw.chromium.connect_over_cdp.assert_awaited_once()
 
     @pytest.mark.asyncio
-    async def test_validates_browser_address_by_default(self, monkeypatch: pytest.MonkeyPatch) -> None:
-        monkeypatch.setattr(settings, "ENV", "prod")
+    @pytest.mark.parametrize(
+        ("env", "browser_address"),
+        [
+            ("prod", "http://10.0.0.5:9224"),
+            ("prod", "ws:/10.0.0.5:9224/devtools"),
+            ("local", "ws://10.0.0.5:9224\\@localhost:9224/devtools"),
+        ],
+    )
+    async def test_validates_browser_address_by_default(
+        self, monkeypatch: pytest.MonkeyPatch, env: str, browser_address: str
+    ) -> None:
+        monkeypatch.setattr(settings, "ENV", env)
         pw = _make_playwright(["browser"])
 
         with pytest.raises(BlockedHost):
-            await connect_over_cdp_with_retry(pw, "http://10.0.0.5:9224")
+            await connect_over_cdp_with_retry(pw, browser_address)
 
         pw.chromium.connect_over_cdp.assert_not_awaited()
 
@@ -446,8 +457,10 @@ class TestRetryBehavior:
                 await connect_over_cdp_with_retry(pw, "http://10.0.0.1:9224", validate_browser_address=False)
         assert pw.chromium.connect_over_cdp.call_count == 3
 
-        late_attach: asyncio.Task[None] | None = None
-        late_attached = False
+        # The loop's clock stands still, so a slow runner cannot use up the 50 ms. Only the hanging driver moves it.
+        clock = ScopedTime()
+        monkeypatch.setattr(asyncio.get_running_loop(), "time", clock.monotonic)
+        relay_address = ""
 
         async def upstream(connection: websockets.ServerConnection) -> None:
             await connection.wait_closed()
@@ -455,27 +468,18 @@ class TestRetryBehavior:
         async with websockets.serve(upstream, "127.0.0.1", 0) as upstream_server:
             upstream_port = upstream_server.sockets[0].getsockname()[1]
 
-            async def delayed_attach(address: str) -> None:
-                nonlocal late_attached
-                await asyncio.sleep(0.1)
-                try:
-                    connection = await websockets.connect(address)
-                except OSError:
-                    return
-                late_attached = True
-                await connection.close()
-
-            async def ignores_cancellation(
+            async def hanging_connect(
                 address: str, *, headers: dict[str, str] | None = None, timeout: float | None = None
             ) -> str:
-                nonlocal late_attach
+                nonlocal relay_address
                 assert address.startswith("ws://127.0.0.1:")
                 assert timeout is not None and 0 < timeout < 50
-                late_attach = asyncio.create_task(delayed_attach(address))
+                relay_address = address
+                clock.now += 0.1
                 await asyncio.Event().wait()
                 return "unreachable"
 
-            pw.chromium.connect_over_cdp = ignores_cancellation
+            pw.chromium.connect_over_cdp = hanging_connect
             monkeypatch.setattr(
                 "skyvern.webeye.cdp_retry._validate_browser_address_host",
                 AsyncMock(return_value=("127.0.0.1",)),
@@ -490,10 +494,9 @@ class TestRetryBehavior:
                     f"ws://late.example.test:{upstream_port}/devtools/browser/fake",
                     retry=False,
                 )
-            assert late_attach is not None
-            await late_attach
-
-        assert not late_attached
+            # A driver that attaches late finds the relay closed.
+            with pytest.raises(OSError):
+                await websockets.connect(relay_address)
 
     @pytest.mark.asyncio
     async def test_native_non_retryable_connect_failure_is_an_acquisition_fact(self):

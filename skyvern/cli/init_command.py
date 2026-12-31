@@ -26,7 +26,7 @@ from skyvern.utils.env_paths import (
 )
 
 from .commands._output import output_error
-from .commands._tty import is_interactive
+from .commands._tty import is_interactive, questions_off
 from .console import console
 from .database import setup_postgresql
 from .llm_setup import setup_llm_providers, update_or_add_env_var
@@ -292,7 +292,7 @@ def _install_server_extra_for_missing_dependency(exc: ImportError) -> None:
             border_style="yellow",
         )
     )
-    if not Confirm.ask("Install the missing server dependencies now?", default=True):
+    if not questions_off() and not Confirm.ask("Install the missing server dependencies now?", default=True):
         _print_local_server_dependency_hint(missing_module, target)
         raise typer.Exit(1) from exc
 
@@ -623,7 +623,8 @@ def init_app_factory() -> typer.Typer:
         if not is_interactive():
             output_error(
                 "skyvern init browser asks questions, and nobody is here to answer them.",
-                hint="Put BROWSER_TYPE=chromium-headless into your .env file, then run: playwright install chromium",
+                hint="Put BROWSER_TYPE=chromium-headless and BROWSER_STREAMING_MODE=cdp into your .env file, "
+                "then run: playwright install chromium",
             )
         init_browser()
 

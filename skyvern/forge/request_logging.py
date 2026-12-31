@@ -253,7 +253,6 @@ _RUN_PAYLOAD_KEPT_KEYS = frozenset(
         "error_code",
         "detail",
         "block_labels",
-        "other_fields",
     }
 )
 # Keys whose objects and lists are walked; their own scalar values are blanked like any other.
@@ -640,6 +639,8 @@ def _detail_quotes_text(request: Request, status_code: int | None) -> bool:
 def _blank_run_payload_fields(key: object, value: typing.Any, parent: object = None) -> typing.Any:
     if value is None or isinstance(value, bool):
         return value
+    if key == "other_fields":
+        return value if isinstance(value, int) else REDACTED
     kept = key in _RUN_PAYLOAD_KEPT_KEYS or (parent == "detail" and key in _ERROR_DETAIL_KEPT_KEYS)
     walked = kept or key is _RUN_PAYLOAD_ROOT or key in _RUN_PAYLOAD_CONTAINER_KEYS
     is_url = is_url_log_key(key)
@@ -742,7 +743,7 @@ def _strip_url_queries(value: typing.Any, key: object = None) -> typing.Any:
     if isinstance(value, str):
         if is_url_log_key(key):
             value = strip_url_query(value)
-        if "=" not in value and "://" not in value:
+        if "=" not in value and "://" not in value and ":\\" not in value:
             return value
         # The "<" of a masked token would end the URL and keep what follows it.
         return strip_url_queries_in_printed_object(value.replace("=<redacted>", "=redacted"))
@@ -759,8 +760,10 @@ def _blank_detail(item: dict[str, typing.Any]) -> dict[str, typing.Any]:
 
 def _blank_other_names_in_loc(item: dict[str, typing.Any], declared: frozenset[str]) -> dict[str, typing.Any]:
     """A validation error's ``loc`` quotes the field names of the refused request."""
-    if not isinstance(item.get("loc"), list):
+    if "loc" not in item:
         return item
+    if not isinstance(item["loc"], list):
+        return {**item, "loc": REDACTED}
     return {**item, "loc": [part if isinstance(part, int) or part in declared else REDACTED for part in item["loc"]]}
 
 

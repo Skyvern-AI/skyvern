@@ -67,6 +67,7 @@ from skyvern.forge.sdk.api.llm.prompt_cache_envelope import CacheableSystemInstr
 from skyvern.forge.sdk.artifact.models import ArtifactType
 from skyvern.forge.sdk.core import skyvern_context
 from skyvern.forge.sdk.core.http_request_authorization import CALL_REDIRECT_POLICY, with_call_redirect_policy
+from skyvern.forge.sdk.db import unstored_run_texts
 from skyvern.forge.sdk.executor.run_liveness import run_write_authority
 from skyvern.forge.sdk.integrations.account_fit import block_fit, block_needs, connection_fit
 from skyvern.forge.sdk.integrations.catalog import IntegrationAction, IntegrationEntry, action_released
@@ -1645,7 +1646,8 @@ async def _execute_child(child: Block, written: dict[str, Any], state: _RunState
             browser_session_id=state.browser_session_id,
         )
     output = _without_failure_category(result.output_parameter_value)
-    report = {"status": result.status, "output": output, "error": result.failure_reason}
+    error = unstored_run_texts.whole_reason(result.failure_reason)
+    report = {"status": result.status, "output": output, "error": error}
     return report, result.workflow_run_block_id
 
 

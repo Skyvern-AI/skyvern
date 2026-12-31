@@ -45,6 +45,7 @@ from skyvern.forge.taskv3 import engine as engine_mod
 from skyvern.forge.taskv3 import loop as loop_mod
 from skyvern.forge.taskv3 import tools as tools_mod
 from skyvern.forge.taskv3.engine import (
+    BRANCH_CHECK_SYSTEM_PROMPT,
     DEFAULT_MAX_TOOL_CALLS,
     DEFAULT_MAX_TURNS,
     MAX_TOOL_CALLS_PER_ACTION_STEP,
@@ -52,6 +53,7 @@ from skyvern.forge.taskv3.engine import (
     OPAQUE_URL_GUIDANCE,
     PAGE_FREE_SYSTEM_PROMPT,
     SYSTEM_PROMPT,
+    SYSTEM_PROMPT_WITH_PASSWORD_TOOL,
     coerce_v3_parameters,
     model_input_token_limit,
     run_task_v3_agent_loop,
@@ -66,6 +68,7 @@ from skyvern.forge.taskv3.goal_composition import CodeTypedValue, GoalSources, S
 from skyvern.forge.taskv3.llm_call_params import reasoning_effort_with_summary
 from skyvern.forge.taskv3.loop import (
     BROWSER_LOST_GUARD,
+    CODE_DELIVERED_DATA_KEY,
     CODE_TOOL_NAME,
     PERCEPTION_RETAIN_CHARS_HIGH,
     LoopOutcome,
@@ -1287,8 +1290,9 @@ async def test_a_failed_start_reaches_the_model_beside_its_start_url_through_the
 async def test_signed_url_rendered_into_model_facing_text_reaches_model_only_as_a_resolvable_token(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    # A workflow template renders a file parameter into the goal, the system guidance and the block URL,
-    # with no payload carrying it. Each must get the same treatment as the payload: token in, real URL out.
+    # A workflow template renders a file parameter into the goal, the system guidance, the block URL and an error
+    # code's description, with no payload carrying it. Each must get the same treatment as the payload: token in,
+    # real URL out.
     signature = "f1e2d3c4b5a697887766554433221100aabbccddeeff00112233445566778899"
     cover_signature = "99887766554433221100ffeeddccbbaa00112233445566778899aabbccddeeff"
     query = "?X-Amz-Algorithm=AWS4-HMAC-SHA256&X-Amz-Date=20260824T000000Z&X-Amz-Expires=2700&X-Amz-SignedHeaders=host"
@@ -1298,14 +1302,17 @@ async def test_signed_url_rendered_into_model_facing_text_reaches_model_only_as_
     )
     start_signature = "00112233445566778899aabbccddeeff99887766554433221100ffeeddccbbaa"
     start_url = f"https://files.example.test/uploads/O'Brien/posting.pdf{query}&X-Amz-Signature={start_signature}"
+    code_signature = "aabbccddeeff99887766554433221100ffeeddccbbaa00112233445566778899"
+    code_url = f"https://files.example.test/uploads/0123456789abcdef/notice.pdf{query}&X-Amz-Signature={code_signature}"
     plain_url = "https://portfolio.example.test/jo"
     goal = f"Fill out the application.\n\nresume: {signed_url}\nportfolio: {plain_url}.\n"
     # Distinct URLs, so each token can only resolve through the refs minted from its own text.
     token = OpaqueUrlRefs(masked=None, refs={}).mint_in_text(signed_url)
     cover_token = OpaqueUrlRefs(masked=None, refs={}).mint_in_text(cover_url)
+    code_token = OpaqueUrlRefs(masked=None, refs={}).mint_in_text(code_url)
     # The apostrophe is a legal path character that ends a prose URL match.
     start_token = OpaqueUrlRefs(masked=None, refs={}).derive(start_url)
-    assert len({token, cover_token, start_token}) == 3 and cover_token.startswith("opaque_url_")
+    assert len({token, cover_token, code_token, start_token}) == 4 and cover_token.startswith("opaque_url_")
 
     import skyvern.utils.url_validators as urlv
 
@@ -1325,6 +1332,7 @@ async def test_signed_url_rendered_into_model_facing_text_reaches_model_only_as_
         [
             [("file_upload", {"selector": "#cv", "file": token})],
             [("file_upload", {"selector": "#cover", "file": cover_token})],
+            [("file_upload", {"selector": "#notice", "file": code_token})],
             [("navigate", {"url": start_token})],
             [("finish", {"status": "failed", "reason": "upload rejected"})],
         ]
@@ -1339,6 +1347,7 @@ async def test_signed_url_rendered_into_model_facing_text_reaches_model_only_as_
             parameters=None,
             starting_url=start_url,
             extra_system_guidance=f"Always attach the cover letter at {cover_url}",
+            error_code_mapping={"CLOSED": f"The posting shows the notice at {code_url}"},
         )
     finally:
         skyvern_context.reset()
@@ -1350,9 +1359,13 @@ async def test_signed_url_rendered_into_model_facing_text_reaches_model_only_as_
     system_prompt = next(m["content"] for m in outcome.messages if m.get("role") == "system")
     assert f"Always attach the cover letter at {cover_token}" in system_prompt
     assert OPAQUE_URL_GUIDANCE in system_prompt
-    transcript = json.dumps(outcome.messages)
-    assert all(sig not in transcript for sig in (signature, cover_signature, start_signature))
-    assert captured_sources == [signed_url, cover_url]
+    (finish,) = (t["function"] for t in caller.sent_tools or [] if t["function"]["name"] == "finish")
+    offered = finish["parameters"]["properties"]["error_code"]
+    assert offered["enum"] == ["CLOSED", "NONE_OF_THESE"]
+    assert f"- CLOSED: The posting shows the notice at {code_token}" in offered["description"]
+    sent = json.dumps([outcome.messages, caller.sent_tools])
+    assert all(sig not in sent for sig in (signature, cover_signature, code_signature, start_signature))
+    assert captured_sources == [signed_url, cover_url, code_url]
     assert page.url == start_url
 
 
@@ -2861,6 +2874,7 @@ async def _system_prompt_for_run() -> str:
 
 _SYSTEM_PROMPT_SHA256 = "cb330d2c23d5fc0102ab893d2fdfd2ea4aafef77d5e032c2cea954995df7b23a"
 _PAGE_FREE_SYSTEM_PROMPT_SHA256 = "f2467a7f82ea2db5e08b6da7576a3e58371295af0569cfe143d59903d2580f37"
+_BRANCH_CHECK_SYSTEM_PROMPT_SHA256 = "f8ed763699665339cfc420b0a9039d1f0b7d87dafbadfc23ee56cff03c54276d"
 
 
 def test_system_prompts_are_pinned() -> None:
@@ -2872,6 +2886,16 @@ def test_system_prompts_are_pinned() -> None:
     assert hashlib.sha256(PAGE_FREE_SYSTEM_PROMPT.encode()).hexdigest() == _PAGE_FREE_SYSTEM_PROMPT_SHA256, (
         message.format("PAGE_FREE_SYSTEM_PROMPT")
     )
+    assert hashlib.sha256(BRANCH_CHECK_SYSTEM_PROMPT.encode()).hexdigest() == _BRANCH_CHECK_SYSTEM_PROMPT_SHA256, (
+        message.format("BRANCH_CHECK_SYSTEM_PROMPT")
+    )
+    # Pinned as an exact edit of the hashed base, since CodeQL flags any hash of a value whose name says "password".
+    expected_with_tool = SYSTEM_PROMPT.replace(
+        "or credentials and secrets,",
+        "PINs, codes, or credentials and secrets other than a password that `create_account_password` makes,",
+    )
+    assert expected_with_tool != SYSTEM_PROMPT
+    assert SYSTEM_PROMPT_WITH_PASSWORD_TOOL == expected_with_tool, message.format("SYSTEM_PROMPT_WITH_PASSWORD_TOOL")
 
 
 @pytest.mark.asyncio
@@ -3057,7 +3081,10 @@ async def test_block_completion_judge_skips_blocks_that_verify_their_own_complet
     outcome, verdicts = await _run_then_judge_block(
         monkeypatch,
         _achieving_judge(prompts),
-        script=[[("observe", {})], [("finish", {"status": "completed", "reason": "done"})]],
+        script=[
+            [("observe", {})],
+            [("finish", {"status": "completed", "reason": "done", "extracted_output": {}})],
+        ],
         goal="Open the settings page.",
         **scope,
     )
@@ -3120,8 +3147,10 @@ def _code_delivering_tool() -> ToolSpec:
     async def handler(args: dict[str, Any]) -> ToolResult:
         ctx = skyvern_context.current()
         assert ctx is not None
+        known = "482913" in ctx.runtime_secret_values
         ctx.register_secret_value("482913")
-        return ToolResult.ok("verification_code: 482913")
+        # Only a known code needs the flag; a new one must count by growing the run's secret set.
+        return ToolResult.ok("verification_code: 482913", data={CODE_DELIVERED_DATA_KEY: True} if known else None)
 
     return ToolSpec(
         name="fetch_code", description="fetch_code", parameters={"type": "object", "properties": {}}, handler=handler
@@ -3130,21 +3159,38 @@ def _code_delivering_tool() -> ToolSpec:
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize(
-    ("step", "judged"),
+    ("step", "known", "judged"),
     [
-        (("type", {"selector": "#first", "text": "John"}), True),
-        (("type", {"selector": "#first", "text": f"{RANDOM_SECRET_ID_PREFIX}password_1"}), False),
-        (("fetch_code", {}), False),
-        (("navigate", {"url": f"https://example.test/login?t={RANDOM_SECRET_ID_PREFIX}token_1"}), False),
+        (("type", {"selector": "#first", "text": "John"}), "482913", True),
+        (("type", {"selector": "#first", "text": f"{RANDOM_SECRET_ID_PREFIX}password_1"}), None, False),
+        (("fetch_code", {}), None, False),
+        (("fetch_code", {}), "482913", False),
+        (("type", {"selector": "#first", "text": "482913"}), "482913", False),
+        (("open_verification_link", {}), "https://example.test/magic", False),
+        (("navigate", {"url": f"https://example.test/login?t={RANDOM_SECRET_ID_PREFIX}token_1"}), None, False),
     ],
-    ids=["plain_type", "credential_placeholder", "verification_code", "navigate_placeholder"],
+    ids=[
+        "plain_type",
+        "credential_placeholder",
+        "verification_code",
+        "known_code_delivered_again",
+        "known_code_typed",
+        "known_sign_in_link_opened",
+        "navigate_placeholder",
+    ],
 )
 async def test_block_completion_judge_never_judges_a_block_that_entered_a_secret(
-    monkeypatch: pytest.MonkeyPatch, step: tuple[str, Any], judged: bool
+    monkeypatch: pytest.MonkeyPatch, step: tuple[str, Any], known: str | None, judged: bool
 ) -> None:
     # The judge's screenshot could show the secret, and v3 tools apply no visual secret mask.
     prompts: list[str] = []
-    skyvern_context.set(SkyvernContext())
+
+    async def open_link(args: dict[str, Any]) -> ToolResult:
+        return ToolResult.ok("opened the sign-in link", data={"page_state_changed": True})
+
+    link_tool = ToolSpec("open_verification_link", "", {"type": "object", "properties": {}}, open_link)
+    # What an earlier block of the run registered: the same value again adds nothing to the run's secret set.
+    skyvern_context.set(SkyvernContext(runtime_secret_values={known} if known else set()))
     try:
         outcome, (verdict,) = await _run_then_judge_block(
             monkeypatch,
@@ -3152,7 +3198,7 @@ async def test_block_completion_judge_never_judges_a_block_that_entered_a_secret
             # An observe after the secret: the flag must outlive the entry that set it.
             script=[[step], [("observe", {})], [("finish", {"status": "completed", "reason": "done"})]],
             goal="Sign in.",
-            extra_tools=[_code_delivering_tool()],
+            extra_tools=[_code_delivering_tool(), link_tool],
         )
     finally:
         skyvern_context.reset()

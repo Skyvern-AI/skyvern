@@ -32,6 +32,7 @@ import {
   counted,
   DATE,
   listOf,
+  NOTHING_TOLD,
   recordOf,
   shown,
   textOf,
@@ -219,7 +220,28 @@ const readRounds: BlockReader = (source) => {
   };
 };
 
+export type ResultDrawingName =
+  | "agent"
+  | "check"
+  | "answer"
+  | "page"
+  | "wait"
+  | "stop"
+  | "file";
+
+export type ResultFrame = {
+  picture: "Browser" | "Page" | null;
+  empty?: string;
+  draw?: ResultDrawingName;
+  always?: true;
+  script?: true;
+};
+
+/** A round of a loop opens on one of its steps, of any kind, with the page beside it. */
+export const ROUND_FRAME: ResultFrame = { picture: "Browser" };
+
 type BlockKind = {
+  frame?: ResultFrame;
   read: BlockReader;
   // What the big pane shows in place of the result: the browser, the browser only for a block that acted in it,
   // or the pages of the file that the block saved.
@@ -241,8 +263,16 @@ const BLOCK_KINDS: Record<WorkflowBlockType, BlockKind> = {
     storesInputs: true,
   },
   powerbi_query: { read: readers.readPowerBi },
-  file_download: { read: readers.readDownload, pane: "pages" },
-  print_page: { read: readers.readPrintedPage, pane: "pages" },
+  file_download: {
+    frame: { picture: "Browser", draw: "file" },
+    read: readers.readDownload,
+    pane: "pages",
+  },
+  print_page: {
+    frame: { picture: "Browser", draw: "file" },
+    read: readers.readPrintedPage,
+    pane: "pages",
+  },
   file_upload: { read: readers.readUpload },
   upload_to_s3: { read: readers.readUpload },
   download_to_s3: { read: readers.readUpload },
@@ -255,8 +285,14 @@ const BLOCK_KINDS: Record<WorkflowBlockType, BlockKind> = {
     storesInputs: true,
   },
   email_inbox: { read: readers.readInbox },
-  code: { read: readers.readCode, pane: "acted", whenFailed: true },
+  code: {
+    read: readers.readCode,
+    pane: "acted",
+    whenFailed: true,
+    frame: { picture: "Browser", empty: "Nothing returned", script: true },
+  },
   agent_step: {
+    frame: { picture: "Browser", draw: "agent" },
     read: readers.readAgent,
     pane: "acted",
     whenFailed: true,
@@ -275,25 +311,44 @@ const BLOCK_KINDS: Record<WorkflowBlockType, BlockKind> = {
   while_loop: { read: readRounds, whenFailed: true },
   conditional: { read: readers.readDecision, whenFailed: true },
   validation: {
+    frame: { picture: "Page", draw: "check" },
     read: readers.readValidation,
     pane: "browser",
     whenFailed: true,
   },
   human_interaction: {
+    frame: { picture: "Browser", draw: "answer", always: true },
     read: readers.readApproval,
     pane: "browser",
     whenFailed: true,
     storesInputs: true,
   },
-  terminate: { read: readers.readTerminate, pane: "browser", whenFailed: true },
-  wait: { read: readers.readWait, pane: "browser" },
-  extraction: { read: readers.readExtraction, pane: "browser" },
+  terminate: {
+    frame: { picture: "Browser", draw: "stop" },
+    read: readers.readTerminate,
+    pane: "browser",
+    whenFailed: true,
+  },
+  wait: {
+    frame: { picture: null, draw: "wait" },
+    read: readers.readWait,
+    pane: "browser",
+  },
+  extraction: {
+    read: readers.readExtraction,
+    pane: "browser",
+    frame: { picture: "Page", empty: "Nothing found" },
+  },
   login: { read: readers.readBrowserBlock, pane: "browser" },
   navigation: { read: readers.readBrowserBlock, pane: "browser" },
   task: { read: readers.readBrowserBlock, pane: "browser" },
   task_v2: { read: readers.readBrowserBlock, pane: "browser" },
   action: { read: readers.readBrowserBlock, pane: "browser" },
-  goto_url: { read: readers.readBrowserBlock, pane: "browser" },
+  goto_url: {
+    frame: { picture: null, draw: "page" },
+    read: readers.readBrowserBlock,
+    pane: "browser",
+  },
   computer_use: { read: readers.readBrowserBlock, pane: "browser" },
 };
 
@@ -313,12 +368,25 @@ export function storesInputs(block: WorkflowRunBlock): boolean {
   return kindOf(block)?.storesInputs ?? false;
 }
 
+export function frameOf(block: WorkflowRunBlock): ResultFrame | undefined {
+  const frame = kindOf(block)?.frame;
+  return (frame?.always &&
+    (block.status === Status.Running ||
+      block.status === Status.Paused ||
+      block.status === Status.Canceled)) ||
+    block.status === Status.Completed ||
+    (block.status && statusIsAFailureType({ status: block.status }))
+    ? frame
+    : undefined;
+}
+
 export function paneOf(
   block: WorkflowRunBlock,
   definition: WorkflowBlock | null,
 ): "result" | "browser" | "pages" {
   const kind = kindOf(block);
   if (!kind) return "browser";
+  if (frameOf(block)) return "result";
   if (kind.pane !== "acted") return kind.pane ?? "result";
   // The server lists an error in the code as an action, too, and that one never touched the page.
   const acted = block.actions?.some(
@@ -341,6 +409,8 @@ function viewOf(
   }: Pick<BlockView, "sentence" | "detail" | "failed">,
 ): BlockView {
   return {
+    ...("value" in reading ? { value: reading.value } : {}),
+    decidedBy: reading.decidedBy,
     tag: reading.tag ?? null,
     sentence,
     detail,
@@ -385,9 +455,7 @@ export function resolveBlockView(source: BlockSource): BlockView | null {
       return viewOf(
         {},
         {
-          sentence: removed
-            ? "The output was removed by data retention"
-            : "The output is too large to show",
+          sentence: removed ? NOTHING_TOLD.removed : NOTHING_TOLD.tooLarge,
           detail: null,
           failed: false,
         },
@@ -411,9 +479,7 @@ export function resolveBlockView(source: BlockSource): BlockView | null {
     // These kinds have only their output to speak from, so "No rows" would be a guess without one.
     const known =
       block.output || kind.pane || kind.whenFailed ? reading : withoutResult;
-    const sentence =
-      known.sentence ??
-      (canceled ? null : "No output was saved for this block");
+    const sentence = known.sentence ?? (canceled ? null : NOTHING_TOLD.missing);
     return sentence
       ? viewOf(known, { sentence, detail: known.detail ?? null, failed: false })
       : null;
@@ -443,6 +509,7 @@ export function blockTag(block: WorkflowRunBlock): string | null {
     runFileUrls: [],
     parameters: [],
     mailboxNeedsReconnect: false,
+    network: null,
   });
   return view?.tag ?? null;
 }

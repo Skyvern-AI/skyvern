@@ -3,6 +3,7 @@ from __future__ import annotations
 import asyncio
 import contextlib
 import errno
+import functools
 import secrets
 from http import HTTPStatus
 from http.client import HTTPException
@@ -16,6 +17,7 @@ from playwright._impl._errors import TargetClosedError as PWTargetClosedError
 from playwright._impl._errors import TimeoutError as PWTimeoutError
 from playwright._impl._helper import DEFAULT_PLAYWRIGHT_LAUNCH_TIMEOUT_IN_MILLISECONDS
 from playwright.async_api import Browser, Playwright
+from pydantic import AnyUrl, ValidationError
 from websockets.exceptions import InvalidHandshake
 from websockets.http11 import Request, Response
 
@@ -32,7 +34,11 @@ from skyvern.webeye.browser_errors import (
     BrowserTimeoutError,
     BrowserUnresponsiveError,
 )
-from skyvern.webeye.cdp_connection import redact_cdp_url, strip_browser_address_discriminator
+from skyvern.webeye.cdp_connection import (
+    build_cdp_configuration_error,
+    redact_cdp_url,
+    strip_browser_address_discriminator,
+)
 from skyvern.webeye.cdp_discovery import CdpDiscoveryError, resolve_websocket_url
 from skyvern.webeye.silent_tabs import releasing_silent_tabs
 
@@ -170,12 +176,32 @@ def _resolve_retry_budget() -> tuple[int, tuple[float, ...]]:
     return attempts, backoff
 
 
+def _driver_reads_local_host(browser_address: str) -> bool:
+    try:
+        host = AnyUrl(browser_address).host
+    except ValidationError:
+        return False
+    return is_allowed_local_browser_host(host or "")
+
+
+def _with_password(uri: str) -> str:
+    """websockets refuses a user name without a password; a browser driver sends it with an empty one."""
+    parsed = urlparse(uri)
+    if parsed.username is None or parsed.password is not None:
+        return uri
+    userinfo, _separator, authority = parsed.netloc.rpartition("@")
+    return parsed._replace(netloc=f"{userinfo}:@{authority}").geturl()
+
+
 async def _validate_browser_address_host(browser_address: str) -> tuple[str, ...] | None:
-    host = urlparse(browser_address).hostname
-    if not host:
+    host = urlparse(browser_address).hostname or ""
+    if not host and not settings.ENABLE_URL_VALIDATION:
         return None
     await asyncio.to_thread(validate_browser_host, host, resolve_dns=False)
     if is_allowed_local_browser_host(host):
+        # The driver dials this address itself, so the host that it reads must be a local one as well.
+        if settings.ENABLE_URL_VALIDATION and not _driver_reads_local_host(browser_address):
+            raise BlockedHost(host=host)
         return None
     return await asyncio.to_thread(resolve_fetch_host_ips, host)
 
@@ -265,8 +291,10 @@ async def connect_over_cdp_with_retry(
     validate_browser_address: bool = True,
     retry: bool = True,
     release_silent_tabs: bool = False,
+    timeout_ms: float | None = None,
 ) -> Browser:
-    browser_address = strip_browser_address_discriminator(browser_address)
+    # A browser driver cuts off outer spaces and encodes inner ones; the checked dial sends the address as it is.
+    browser_address = strip_browser_address_discriminator(browser_address).strip().replace(" ", "%20")
     browser_address_for_logs = log_browser_address or redact_cdp_url(browser_address)
     max_attempts, backoff_schedule = _resolve_retry_budget()
     if not retry:
@@ -282,7 +310,7 @@ async def connect_over_cdp_with_retry(
     for attempt in range(1, max_attempts + 1):
         connect_started = False
         loop = asyncio.get_running_loop()
-        attempt_deadline = loop.time() + DEFAULT_PLAYWRIGHT_LAUNCH_TIMEOUT_IN_MILLISECONDS / 1000
+        attempt_deadline = loop.time() + (timeout_ms or DEFAULT_PLAYWRIGHT_LAUNCH_TIMEOUT_IN_MILLISECONDS) / 1000
         # Recorded before the attempt (no-op unless an acquisition sample scope is open) so a
         # cancellation mid-connect still reflects the retries made; monotonic-max keeps the highest
         # attempt across a later cross-family fallback that performs its own connect.
@@ -303,9 +331,8 @@ async def connect_over_cdp_with_retry(
                     )
                     parsed = urlparse(websocket_address)
                     websocket_host = parsed.hostname.lower() if parsed.hostname else None
-                    if websocket_host in validated_ips_by_host:
-                        websocket_ips = validated_ips_by_host[websocket_host]
-                    else:
+                    websocket_ips = validated_ips_by_host.get(websocket_host) if websocket_host else None
+                    if websocket_ips is None:
                         websocket_ips = await _validate_browser_address_host(websocket_address)
                         if websocket_host:
                             validated_ips_by_host[websocket_host] = websocket_ips
@@ -313,7 +340,7 @@ async def connect_over_cdp_with_retry(
                     if websocket_ips:
                         port = parsed.port if parsed.port is not None else (443 if parsed.scheme == "wss" else 80)
                         connect_target = (
-                            websocket_address,
+                            _with_password(websocket_address),
                             websocket_ips,
                             port,
                             parsed.hostname if parsed.scheme == "wss" else None,
@@ -326,7 +353,14 @@ async def connect_over_cdp_with_retry(
                 async with (
                     releasing_silent_tabs(direct_address, headers) if release_silent_tabs else contextlib.nullcontext()
                 ):
-                    browser = await playwright.chromium.connect_over_cdp(direct_address, headers=headers)
+                    if timeout_ms is None:
+                        browser = await playwright.chromium.connect_over_cdp(direct_address, headers=headers)
+                    else:
+                        browser = await playwright.chromium.connect_over_cdp(
+                            direct_address,
+                            headers=headers,
+                            timeout=max((attempt_deadline - loop.time()) * 1000, 1),
+                        )
             else:
                 # release_silent_tabs has no effect here: only a session's connect sets it, and that skips validation.
                 connect_url, connect_ips, connect_port, tls_name, connect_headers = connect_target
@@ -402,3 +436,44 @@ async def connect_over_cdp_with_retry(
             )
             await _sleep(backoff)
     raise RuntimeError("unreachable")
+
+
+async def connect_over_checked_cdp_address(
+    playwright: Playwright,
+    browser_address: str,
+    *,
+    headers: dict[str, str] | None,
+    timeout_ms: float,
+) -> Browser:
+    """Dial the address that a caller named for a run, with the address check on every step."""
+    dial = functools.partial(
+        connect_over_cdp_with_retry, playwright, browser_address, retry=False, timeout_ms=timeout_ms
+    )
+    names_host = any(name.lower() == "host" for name in headers or {})
+    try:
+        if urlparse(browser_address).hostname == "host.docker.internal" and not names_host:
+            try:
+                return await dial(headers=headers)
+            except BlockedHost:
+                raise
+            except Exception as error:
+                LOG.warning(
+                    "Retrying CDP connection to host.docker.internal with localhost as the Host header",
+                    error_type=type(error).__name__,
+                    http_status=(error.http_status if isinstance(error, CdpDiscoveryError) else None)
+                    or _refused_http_status(error),
+                )
+                note_cdp_connect_attempts(2)
+            # Chrome answers only when the Host header names localhost or an IP address.
+            headers = {**(headers or {}), "Host": "localhost"}
+        return await dial(headers=headers)
+    except CdpDiscoveryError as error:
+        configuration_error = build_cdp_configuration_error(browser_address, error)
+        if configuration_error is None:
+            raise
+        raise configuration_error from error
+    except (TimeoutError, PWTimeoutError) as error:
+        raise TimeoutError(f"The browser did not answer within {timeout_ms / 1000:g} seconds.") from error
+    except BrowserCdpAcquisitionError as error:
+        # A run's failure text hides the address itself, so it can hold the driver's own reason.
+        raise error.__context__ or error from None

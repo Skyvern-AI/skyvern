@@ -1058,7 +1058,9 @@ class EmberAudioUploadResponse(BaseModel):
     def ember_chat_id(self) -> str:
         return self.workflow_copilot_chat_id
 
-    audio_artifact_id: str = Field(..., description="Stored audio artifact ID")
+    audio_artifact_id: str | None = Field(
+        ..., description="Stored audio artifact ID. Null when the organization stores no recordings"
+    )
 
 
 class EmberStreamMessageType(StrEnum):

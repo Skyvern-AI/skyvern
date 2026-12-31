@@ -462,7 +462,12 @@ export function StudioPane({
 function BrowserStudioPane(
   props: Omit<Parameters<typeof StudioPane>[0], "title">,
 ) {
-  const block = useBrowserPaneView().blockResult?.block;
+  const { view, blockResult, visuals } = useBrowserPaneView();
+  const iteration = view !== "live" ? visuals.iteration : null;
+  const block =
+    view !== "live" && visuals.blockResult?.frame
+      ? visuals.blockResult.block
+      : (blockResult?.block ?? iteration?.loop);
   return (
     <StudioPane
       {...props}
@@ -475,7 +480,10 @@ function BrowserStudioPane(
                   className="size-3.5 text-muted-foreground"
                 />
               ),
-              label: block.label ?? workflowBlockTitle[block.block_type],
+              label:
+                iteration?.title ??
+                block.label ??
+                workflowBlockTitle[block.block_type],
             }
           : null
       }

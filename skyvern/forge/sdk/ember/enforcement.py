@@ -699,9 +699,11 @@ _PACKET_LIST_CAP = 6
 _PACKET_REASON_CAP = 200
 UPSTREAM_OUTPUTS_NOTICE_PREFIX = "run.upstream_outputs_not_supplied "
 PAGE_EXPECTED_BY_NOTICE_PREFIX = "run.browser_start.page_expected_by "
+EARLIER_STEPS_NOTICE_PREFIX = "run.browser_start.earlier_steps_not_run "
 _RETAINED_LIST_NOTICE_PREFIXES = (
     UPSTREAM_OUTPUTS_NOTICE_PREFIX,
     PAGE_EXPECTED_BY_NOTICE_PREFIX,
+    EARLIER_STEPS_NOTICE_PREFIX,
     REGISTERED_OUTPUTS_NOTICE_PREFIX,
     DOWNLOADS_NOTICE_PREFIX,
 )
@@ -754,6 +756,10 @@ def _retained_run_packet(packet: Any) -> dict[str, Any] | None:
                 for lacked in ("workflow_proxy_not_used", "earlier_steps_not_run"):
                     if reason := browser_fact.get(lacked):
                         scalars[lacked] = str(reason)[:_PACKET_NOTICE_CAP]
+                if (omitted := len(str(browser_fact.get("earlier_steps_not_run") or "")) - _PACKET_NOTICE_CAP) > 0:
+                    own_notices.append(
+                        f"{EARLIER_STEPS_NOTICE_PREFIX}shortened in synopsis: {omitted} character(s) omitted."
+                    )
                 bounded_run[key] = scalars
                 if page_steps := browser_fact.get("page_expected_by"):
                     bounded_run[key] = {

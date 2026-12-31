@@ -119,4 +119,19 @@ def test_screenshot_diff_respects_rgb_transparency(capture: bytes) -> None:
         image.save("transparent.png", transparency=(0, 0, 1))
     data = _screenshot("--baseline", "transparent.png")
     assert data["changed_pixels"] == 100
+
+
+def test_screenshot_diff_respects_recording_policy(capture: bytes, monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr("skyvern.cli.core.artifacts._may_store", lambda: False)
+    monkeypatch.setattr(browser, "_may_store", lambda: False)
+    for options in [[], ["--baseline", "before.png"]]:
+        data = _screenshot(*options)
+        assert data["path"] is None
+        assert data["bytes"] == len(capture)
+        if options:
+            assert data["changed_pixels"] == 100
+    for option in ["--output", "--diff-output"]:
+        error = _screenshot("--baseline", "before.png", option, "out.png", success=False)
+        assert "disabled" in error["message"]
+    assert list(Path.cwd().rglob("*.png")) == [Path.cwd() / "before.png"]
     assert data["diff_bbox"] == [12, 20, 22, 30]

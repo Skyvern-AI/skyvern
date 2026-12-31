@@ -10,6 +10,8 @@ from sqlalchemy import and_, delete, func, or_, select, update
 from sqlalchemy.exc import SQLAlchemyError
 from sqlalchemy.orm import aliased, undefer
 
+from skyvern.constants import SCRUBBED_VALUE
+from skyvern.forge import app
 from skyvern.forge.failure_classifier import DIAGNOSABLE_FAILURE_STATUSES, has_classifier_primary, with_diagnostic_entry
 from skyvern.forge.sdk.db._error_handling import db_operation
 from skyvern.forge.sdk.db.base_alchemy_db import read_retry
@@ -30,6 +32,7 @@ from skyvern.forge.sdk.db.models import (
     WorkflowRunModel,
 )
 from skyvern.forge.sdk.db.protocols import TaskReader
+from skyvern.forge.sdk.db.unstored_run_texts import recall, remember
 from skyvern.forge.sdk.db.utils import (
     capped_jsonb_write,
     convert_to_task_v2,
@@ -46,7 +49,13 @@ from skyvern.forge.sdk.services.request_principal import RequestPrincipal
 from skyvern.forge.sdk.utils.sanitization import sanitize_postgres_text
 from skyvern.schemas.runs import ProxyLocationInput, RunEngine, ScriptRunResponse
 from skyvern.schemas.workflows import BlockStatus, BlockType
-from skyvern.utils.run_data_scrub import scrub_block_output, scrub_failure_category, scrub_run_json, scrub_run_text
+from skyvern.utils.run_data_scrub import (
+    scrub_block_output,
+    scrub_failure_category,
+    scrub_run_json,
+    scrub_run_text,
+    stored_run_copy,
+)
 
 LOG = structlog.get_logger()
 
@@ -76,6 +85,11 @@ class BlockRow:
     failure_reason: str | None
     current_index: int | None
     created_at: datetime
+
+
+def _block_row(*columns: Any) -> BlockRow:
+    row = BlockRow(*columns)
+    return dataclasses.replace(row, finish_reason=recall(row.task_id, row.workflow_run_block_id) or row.finish_reason)
 
 
 @dataclasses.dataclass(frozen=True)
@@ -261,6 +275,8 @@ class ObserverRepository(BaseRepository):
         organization_id: str | None,
         tool_calls: list[AgentStepToolCall],
     ) -> None:
+        if not app.AGENT_FUNCTION.may_record_runs(organization_id):
+            tool_calls = [call.model_copy(update={"arguments": SCRUBBED_VALUE, "block": None}) for call in tool_calls]
         stored = [call.model_dump(mode="json", exclude_none=True) for call in tool_calls]
         async with self.Session() as session:
             await session.execute(
@@ -300,9 +316,17 @@ class ObserverRepository(BaseRepository):
         cdp_connect_headers: dict[str, str] | None = None,
         browser_address: str | None = None,
         run_with: str | None = None,
+        parent_workflow_run_id: str | None = None,
     ) -> TaskV2:
         if isinstance(workflow_system_prompt, str):
             workflow_system_prompt = sanitize_postgres_text(workflow_system_prompt)
+        unstored: dict[str, Any] = {}
+        if parent_workflow_run_id is not None and not app.AGENT_FUNCTION.may_record_runs(organization_id):
+            # A block of the parent run rendered these.
+            unstored = {"prompt": prompt, "url": url, "workflow_system_prompt": workflow_system_prompt}
+            prompt = stored_run_copy(prompt, organization_id=organization_id)
+            workflow_system_prompt = stored_run_copy(workflow_system_prompt, organization_id=organization_id)
+            url = None
         async with self.Session() as session:
             if workflow_run_id is not None:
                 owner = (
@@ -347,6 +371,8 @@ class ObserverRepository(BaseRepository):
             session.add(new_task_v2)
             await session.commit()
             await session.refresh(new_task_v2)
+            if unstored:
+                remember(new_task_v2.observer_cruise_id, new_task_v2.observer_cruise_id, unstored)
             return convert_to_task_v2(new_task_v2, debug_enabled=self.debug_enabled)
 
     @db_operation("create_thought")
@@ -371,6 +397,10 @@ class ObserverRepository(BaseRepository):
         thought_cost: float | None = None,
         organization_id: str | None = None,
     ) -> Thought:
+        user_input, observation, thought, answer, output = (
+            stored_run_copy(text, organization_id=organization_id)
+            for text in (user_input, observation, thought, answer, output)
+        )
         async with self.Session() as session:
             new_thought = ThoughtModel(
                 observer_cruise_id=task_v2_id,
@@ -417,6 +447,9 @@ class ObserverRepository(BaseRepository):
         organization_id: str | None = None,
         last_llm_model: str | None = None,
     ) -> Thought:
+        observation, thought, answer, output = (
+            stored_run_copy(text, organization_id=organization_id) for text in (observation, thought, answer, output)
+        )
         async with self.Session() as session:
             thought_obj = (
                 await session.scalars(
@@ -635,7 +668,9 @@ class ObserverRepository(BaseRepository):
                 capped_output=output_write.capped_value,
                 continue_on_failure=continue_on_failure,
                 engine=engine,
-                current_value=scrub_run_text(current_value, workflow_run_id),
+                current_value=scrub_run_text(
+                    stored_run_copy(current_value, organization_id=organization_id), workflow_run_id
+                ),
                 current_index=current_index,
                 attempt_number=attempt_number,
                 script_run=ScriptRunResponse(ai_fallback_triggered=ai_fallback_triggered).model_dump(mode="json")
@@ -713,6 +748,20 @@ class ObserverRepository(BaseRepository):
         # Read before truncation: the jsonb storage guard strips downloaded_files from
         # oversized payloads, which would zero out an otherwise-real count.
         derived_downloaded_file_count = downloaded_file_count_from_output(output)
+        full_finish_reason = finish_reason
+        keeps_texts = app.AGENT_FUNCTION.may_record_runs(organization_id)
+        if not keeps_texts:
+            final_url = None
+            finish_reason = finish_reason and SCRUBBED_VALUE
+            loop_values = recipients = attachments = None
+            current_value = current_value and SCRUBBED_VALUE
+            subject = subject and SCRUBBED_VALUE
+            body = body and SCRUBBED_VALUE
+            prompt = prompt and SCRUBBED_VALUE
+            description = description and SCRUBBED_VALUE
+            http_request_url = http_request_url and SCRUBBED_VALUE
+            http_request_headers = http_request_body = http_request_parameters = None
+            executed_branch_expression = executed_branch_expression and SCRUBBED_VALUE
         # Scrubbed before the session opens: the write below holds the block and lease row locks.
         output_write = None
         if output or failure_reason or loop_values is not None or current_value is not None or prompt:
@@ -805,6 +854,8 @@ class ObserverRepository(BaseRepository):
                 if finish_reason is not None:
                     # "" explicitly clears a stale reason from a prior attempt on the same row.
                     workflow_run_block.finish_reason = finish_reason or None
+                    if not keeps_texts:
+                        remember(workflow_run_block.task_id, workflow_run_block_id, full_finish_reason)
                 # Use `is not None` instead of truthiness checks so that falsy
                 # values like current_index=0, empty loop_values=[], or
                 # current_value="" are correctly persisted. Without this,
@@ -1016,8 +1067,8 @@ class ObserverRepository(BaseRepository):
                     .limit(limit + 1)
                 )
             ).all()
-            own_row = BlockRow(*own[: len(columns)])
-            started = [BlockRow(*row) for row in reversed(newest[:limit])]
+            own_row = _block_row(*own[: len(columns)])
+            started = [_block_row(*row) for row in reversed(newest[:limit])]
             containers = {row.workflow_run_block_id: row for row in started if row.block_type in _CONTAINER_BLOCK_TYPES}
             earlier = [row for row in started if row.workflow_run_block_id not in containers]
             level = [own_row, *started]
@@ -1027,7 +1078,7 @@ class ObserverRepository(BaseRepository):
                         block.organization_id == organization_id, block.workflow_run_block_id.in_(parent_ids)
                     )
                 )
-                level = [BlockRow(*row) for row in rows]
+                level = [_block_row(*row) for row in rows]
                 containers.update({row.workflow_run_block_id: row for row in level})
             oldest = next(iter(started), own_row)
             tasks = (

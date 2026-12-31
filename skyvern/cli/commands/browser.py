@@ -43,7 +43,8 @@ from skyvern.cli.commands._output import (
 )
 from skyvern.cli.commands._star_line import print_star_line_once
 from skyvern.cli.commands._state import CLIState, clear_state, load_state, save_state
-from skyvern.cli.core.artifacts import get_artifact_dir
+from skyvern.cli.commands._tty import questions_off
+from skyvern.cli.core.artifacts import _may_store, get_artifact_dir, save_artifact
 from skyvern.cli.core.browser_ops import (
     do_act,
     do_extract,
@@ -491,6 +492,13 @@ def extension_status() -> None:
         console.print(f"bridge listening on {port}")
 
 
+def _confirm_cancel_pending(cancel_pending: bool) -> None:
+    if not cancel_pending or questions_off():
+        return
+    if not typer.confirm("Cancel the pending broker pairing flow and start a new one?"):
+        raise typer.Exit(code=1)
+
+
 def _extension_pair(cancel_pending: bool) -> None:
     try:
         port = BrowserExtensionRuntime.configured_port()
@@ -498,8 +506,7 @@ def _extension_pair(cancel_pending: bool) -> None:
         console.print("Start your MCP server first: skyvern run mcp --browser-extension")
         raise typer.Exit(code=1) from None
     if broker_mode_enabled():
-        if cancel_pending and not typer.confirm("Cancel the pending broker pairing flow and start a new one?"):
-            raise typer.Exit(code=1)
+        _confirm_cancel_pending(cancel_pending)
         try:
             _begin_broker_pairing(port, cancel_pending=cancel_pending)
         except (BrowserExtensionError, OSError) as exc:
@@ -547,8 +554,7 @@ def extension_broker_pair(
     cancel_pending: bool = typer.Option(False, "--cancel-pending", help="Cancel an existing pairing flow."),
 ) -> None:
     """Start an explicit pairing flow through authenticated broker control."""
-    if cancel_pending and not typer.confirm("Cancel the pending broker pairing flow and start a new one?"):
-        raise typer.Exit(code=1)
+    _confirm_cancel_pending(cancel_pending)
     try:
         _begin_broker_pairing(BrowserExtensionRuntime.configured_port(), cancel_pending=cancel_pending)
     except (BrowserExtensionError, OSError) as exc:
@@ -1288,6 +1294,8 @@ def screenshot(
             timestamp = datetime.now(UTC).strftime("%Y%m%d_%H%M%S_%f" if baseline else "%Y%m%d_%H%M%S")
             path = get_artifact_dir(connection.session_id) / f"screenshot_{timestamp}.png"
         if baseline is not None:
+            if (output_path or diff_output is not None) and not _may_store():
+                raise GuardError("Screenshot output is disabled for this organization.")
             paths = [path, baseline] + ([diff_output] if diff_output is not None else [])
             for a, b in combinations(paths, 2):
                 if a.resolve() == b.resolve() or (a.exists() and b.exists() and a.samefile(b)):
@@ -1298,9 +1306,25 @@ def screenshot(
         await _apply_cli_frame_state(page)
         result = await do_screenshot(page, full_page=full_page, selector=selector)
         diff = await asyncio.to_thread(_screenshot_diff, result.data, baseline, diff_output) if baseline else {}
-        path.parent.mkdir(parents=True, exist_ok=True)
-        path.write_bytes(result.data)
-        return {"path": str(path), "bytes": len(result.data), "full_page": result.full_page, **diff}
+
+        if output_path:
+            path.parent.mkdir(parents=True, exist_ok=True)
+            path.write_bytes(result.data)
+            return {"path": str(path), "bytes": len(result.data), "full_page": result.full_page, **diff}
+
+        artifact = save_artifact(
+            content=result.data,
+            kind="screenshot",
+            filename=path.name,
+            mime="image/png",
+            session_id=connection.session_id,
+        )
+        return {
+            "path": artifact.path if artifact else None,
+            "bytes": len(result.data),
+            "full_page": result.full_page,
+            **diff,
+        }
 
     try:
         data = asyncio.run(_run())
@@ -2360,6 +2384,8 @@ async def _maybe_start_ngrok_tunnel(
 
     # Ask unless --tunnel was passed
     if not auto:
+        if questions_off():
+            return None
         want = Confirm.ask(
             "\nWould you like to set up an [bold yellow]ngrok tunnel[/bold yellow]?",
             default=False,

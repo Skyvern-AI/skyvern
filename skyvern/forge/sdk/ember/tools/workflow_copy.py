@@ -85,7 +85,8 @@ async def recheck_workflow_copy(
 def copy_refusal(error: Exception) -> str | None:
     """Why the save was refused, or None when the error can follow a committed save."""
     if isinstance(error, ValidationError):
-        return "; ".join(f"{'.'.join(map(str, item['loc']))}: {item['msg']}" for item in error.errors())
+        # An error of the whole document has no field.
+        return "; ".join(f"{'.'.join(map(str, e['loc']))}: {e['msg']}".removeprefix(": ") for e in error.errors())
     if isinstance(error, HTTPException) and error.status_code < 500:
         return str(error.detail.get("message", error.detail) if isinstance(error.detail, dict) else error.detail)
     if isinstance(error, SkyvernHTTPException) and error.status_code < 500:
