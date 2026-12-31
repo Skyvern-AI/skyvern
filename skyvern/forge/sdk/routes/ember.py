@@ -334,6 +334,7 @@ from skyvern.forge.sdk.streaming.user_control import mark_user_ever_controlled
 from skyvern.forge.sdk.workflow.authoring_yaml import runs_in_list_order, workflow_to_authoring_yaml
 from skyvern.forge.sdk.workflow.exceptions import BaseWorkflowHTTPException
 from skyvern.forge.sdk.workflow.models.credential_release import normalize_extra_site_urls
+from skyvern.forge.sdk.workflow.models.parameter import WorkflowParameterSensitivity
 from skyvern.forge.sdk.workflow.models.workflow import Workflow
 from skyvern.forge.sdk.workflow.private_settings import strip_private_workflow_settings
 from skyvern.forge.sdk.workflow.runtime_secret_bridge import (
@@ -1250,6 +1251,14 @@ def _build_proposed_workflow_data(updated_workflow: Workflow, agent_result: Agen
     return proposed_data
 
 
+def _input_sensitivities(proposal: dict[str, Any]) -> dict[str, Any]:
+    parameters = (proposal.get("workflow_definition") or {}).get("parameters") or []
+    return {
+        parameter["key"]: parameter.get("sensitivity", WorkflowParameterSensitivity.PERMISSIVE)
+        for parameter in parameters
+    }
+
+
 def _client_visible_proposal(proposal: dict[str, Any], stored: Workflow | None) -> dict[str, Any]:
     submitted = private_workflow_settings_from_proposal(proposal)
     private_settings = submitted_private_workflow_settings(stored.model_dump(mode="json")) if stored else {}
@@ -1421,6 +1430,8 @@ async def _persist_proposed_workflow_state(
                 )
                 and private_workflow_settings_from_proposal(chat.proposed_workflow)
                 == private_workflow_settings_from_proposal(proposed_workflow_data)
+                # The YAML can leave a sensitivity out, so equal bytes can still offer a different one.
+                and _input_sensitivities(chat.proposed_workflow) == _input_sensitivities(proposed_workflow_data)
             )
             if same_bytes:
                 # Same candidate: keep the bytes publication stored and overlay only this turn's
