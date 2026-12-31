@@ -64,6 +64,7 @@ from skyvern.forge.sdk.workflow.models.code_block_recorder import NavigationObse
 from skyvern.forge.sdk.workflow.response_value_caps import without_non_completed_envelopes
 from skyvern.schemas.workflows import BlockStatus, BlockType
 from skyvern.utils.secret_scrub import scrub_all_registered_from_text
+from skyvern.utils.yaml_loader import safe_load_no_dates
 from skyvern.webeye.actions.action_types import ActionType
 from skyvern.webeye.actions.actions import ActionStatus
 from skyvern.webeye.utils.captcha_solver import ChallengeArm, ChallengePageState, ChallengeStatus
@@ -2467,7 +2468,7 @@ def _authored_structure_payload_from_workflow(
 
 def _parse_workflow_yaml(workflow_yaml: str) -> object:
     try:
-        return yaml.safe_load(workflow_yaml)
+        return safe_load_no_dates(workflow_yaml)
     except yaml.YAMLError:
         return None
 

@@ -5355,6 +5355,7 @@ async def test_a_producer_that_cannot_be_normalized_is_unavailable_not_changed(
         raise ValueError("unparseable")
 
     monkeypatch.setattr(frontier_module, "ember_round_trip_definition", _unparseable)
+    frontier_module._pickled_block_shapes.cache_clear()
     _plan_frontier(ctx, ["source_status"], old, new)
 
     assert ctx.frontier_origin_output_refusal is not None
@@ -5443,6 +5444,14 @@ async def test_an_unchanged_producer_is_reused_when_only_its_successor_changes(
     assert seed == {"approval": _APPROVAL_VALUE}
     assert ctx.frontier_origin_reused_labels == ["approval"]
 
+    # The same definition object, edited in place, is compared by its new content.
+    new.blocks[0].data_extraction_goal = "Extract whether request {{ request_id }} was denied."
+    _, seed, _, _ = _plan_frontier(ctx, [requested], old, new)
+
+    assert seed == {}
+    assert ctx.frontier_origin_output_refusal is not None
+    assert ctx.frontier_origin_output_refusal.reason is OriginOutputRefusal.CHANGED_PRODUCER
+
 
 def _with_intake_before_approval(workflow_yaml: str, intake_goal: str = "Read the intake for {{ region }}.") -> str:
     return workflow_yaml.replace(
@@ -5454,13 +5463,48 @@ def _with_intake_before_approval(workflow_yaml: str, intake_goal: str = "Read th
     )
 
 
+def _with_branching_loop_before_approval(workflow_yaml: str) -> str:
+    return workflow_yaml.replace(
+        "  blocks:\n",
+        "  blocks:\n    - block_type: for_loop\n      label: each_request\n"
+        "      loop_variable_reference: request_id\n      loop_blocks:\n"
+        "        - block_type: conditional\n          label: route\n          branch_conditions:\n"
+        '            - criteria:\n                expression: "{{ true }}"\n'
+        "              next_block_label: intake\n            - is_default: true\n"
+        "              next_block_label: intake\n"
+        "        - block_type: extraction\n          label: intake\n          data_extraction_goal: Read the intake.\n",
+        1,
+    )
+
+
+@pytest.mark.parametrize(
+    ("origin_yaml", "candidate_yaml", "changed_label"),
+    [
+        (
+            _with_intake_before_approval(INERT_APPROVAL_WORKFLOW_YAML),
+            _with_intake_before_approval(REPAIRED_APPROVAL_WORKFLOW_YAML, "Read the archived intake for {{ region }}."),
+            "intake",
+        ),
+        (
+            _with_branching_loop_before_approval(INERT_APPROVAL_WORKFLOW_YAML),
+            None,
+            "each_request",
+        ),
+    ],
+    ids=["edited_block", "unedited_conditional_in_a_loop"],
+)
 @pytest.mark.asyncio
 async def test_a_changed_block_before_the_producer_makes_its_origin_output_stale(
-    monkeypatch: pytest.MonkeyPatch,
+    monkeypatch: pytest.MonkeyPatch, origin_yaml: str, candidate_yaml: str | None, changed_label: str
 ) -> None:
-    ctx = await _origin_turn(monkeypatch, origin_yaml=_with_intake_before_approval(INERT_APPROVAL_WORKFLOW_YAML))
-    old, new = await _definitions(
-        _with_intake_before_approval(REPAIRED_APPROVAL_WORKFLOW_YAML, "Read the archived intake for {{ region }}.")
+    monkeypatch.setattr(app.WORKFLOW_SERVICE, "get_workflow_by_permanent_id", AsyncMock(return_value=None))
+    origin = await inert_approval_workflow(origin_yaml, workflow_id="w_origin")
+    ctx = await _origin_turn(monkeypatch, origin=origin)
+    old = origin.workflow_definition
+    new = (
+        old.model_copy(deep=True)
+        if candidate_yaml is None
+        else (await inert_approval_workflow(candidate_yaml, workflow_id="w_candidate")).workflow_definition
     )
 
     _, seed, _, _ = _plan_frontier(ctx, ["source_status"], old, new)
@@ -5473,7 +5517,7 @@ async def test_a_changed_block_before_the_producer_makes_its_origin_output_stale
         "block_label": "approval",
         "output_key": "approval_output",
         "origin_workflow_run_id": ORIGIN_RUN_ID,
-        "changed_label": "intake",
+        "changed_label": changed_label,
     }
 
 
@@ -5647,6 +5691,13 @@ async def test_a_resumed_plan_keeps_its_browser_and_is_given_the_origin_outputs_
             None,
             OriginOutputRefusal.CHANGED_PRODUCER,
         ),
+        (
+            "completed",
+            {},
+            INERT_APPROVAL_WORKFLOW_YAML.replace("is authorized", "is\\Nauthorized"),
+            None,
+            OriginOutputRefusal.CHANGED_PRODUCER,
+        ),
         ("unregistered", {}, None, None, OriginOutputRefusal.OUTPUT_UNAVAILABLE),
         ("completed", {}, None, _SOURCE_STATUS_FIRST_YAML, OriginOutputRefusal.ORDER_UNPROVABLE),
         (
@@ -5672,6 +5723,7 @@ async def test_a_resumed_plan_keeps_its_browser_and_is_given_the_origin_outputs_
         "output_row_without_a_block_row",
         "upstream_failed",
         "changed_producer",
+        "producer_differs_by_a_line_break_character",
         "output_unavailable",
         "order_unprovable",
         "export_schema_edited_while_export_is_on",

@@ -38,6 +38,7 @@ from skyvern.forge.sdk.ember.request_policy import (
 )
 from skyvern.forge.sdk.workflow.block_notes import strip_inert_block_fields
 from skyvern.utils.strings import escape_code_fences
+from skyvern.utils.yaml_loader import safe_load_no_dates
 
 LOG = structlog.get_logger()
 
@@ -1091,7 +1092,7 @@ def _workflow_parameter_reference_state(workflow_yaml: str | None) -> tuple[list
     if not isinstance(workflow_yaml, str) or not workflow_yaml.strip():
         return [], []
     try:
-        parsed = yaml.safe_load(workflow_yaml)
+        parsed = safe_load_no_dates(workflow_yaml)
     except yaml.YAMLError:
         return None
     if not isinstance(parsed, dict):

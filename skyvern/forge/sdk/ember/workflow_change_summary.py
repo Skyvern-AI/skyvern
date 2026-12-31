@@ -124,7 +124,7 @@ def _has_content(value: str | None) -> bool:
 
 
 def _parse(yaml_text: str | None) -> dict[str, Any] | None:
-    if not _has_content(yaml_text):
+    if yaml_text is None or not _has_content(yaml_text):
         return None
     try:
         parsed = safe_load_no_dates(yaml_text)
