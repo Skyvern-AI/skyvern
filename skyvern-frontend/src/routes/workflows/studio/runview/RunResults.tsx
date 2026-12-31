@@ -28,7 +28,6 @@ import { useRunPaneViewStore } from "@/store/useRunPaneViewStore";
 import { compactLocalDateTime, parseServerDate } from "@/util/timeFormat";
 import { cn, isRecord } from "@/util/utils";
 
-import { useGlobalWorkflowsQuery } from "../../hooks/useGlobalWorkflowsQuery";
 import { workflowRunByIdQueryOptions } from "../../hooks/useWorkflowRunQuery";
 import { useWorkflowRunsQuery } from "../../hooks/useWorkflowRunsQuery";
 import {
@@ -111,7 +110,6 @@ function RunResultsBody({
   const pick = savedPick?.scope === scope ? savedPick : null;
   const field = pick?.field ?? null;
   const paneOpen = useStudioPanes().panes.includes("overview");
-  const globalWorkflows = useGlobalWorkflowsQuery();
   // Do not poll this list: no index covers the status filter, so one read can walk the workflow's whole run history.
   const list = useWorkflowRunsQuery({
     workflowPermanentId,
@@ -150,12 +148,7 @@ function RunResultsBody({
     workflowPermanentId,
   });
 
-  // The list waits for the global workflows, so their failure would otherwise load forever.
-  if (
-    list.isLoadingError ||
-    isForbiddenError(list.error) ||
-    globalWorkflows.isLoadingError
-  ) {
+  if (list.isLoadingError || isForbiddenError(list.error)) {
     return (
       <ResultsMessage tone="error">
         Couldn&apos;t load this workflow&apos;s runs
@@ -163,11 +156,8 @@ function RunResultsBody({
           size="sm"
           variant="secondary"
           className="max-md:h-11"
-          disabled={list.isFetching || globalWorkflows.isFetching}
-          onClick={() => {
-            if (globalWorkflows.isLoadingError) void globalWorkflows.refetch();
-            else void list.refetch();
-          }}
+          disabled={list.isFetching}
+          onClick={() => void list.refetch()}
         >
           Try again
         </Button>

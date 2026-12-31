@@ -79,6 +79,7 @@ import {
   useDebugSessionQuery,
 } from "../hooks/useDebugSessionQuery";
 import { useBrowserStartFailure } from "@/routes/workflows/studio/browserStartFailure";
+import { useGlobalWorkflowsQuery } from "../hooks/useGlobalWorkflowsQuery";
 import { useIsGlobalWorkflow } from "../hooks/useIsGlobalWorkflow";
 import { resolveWorkspaceBrowserSessionBindings } from "./browserSessionBindings";
 import { BrowserSessionStream } from "@/routes/browserSessions/BrowserSessionStream";
@@ -628,6 +629,14 @@ function Workspace({
     setSaveBlockedReason(GLOBAL_AGENT_SAVE_MESSAGE);
     return () => setSaveBlockedReason(null);
   }, [isGlobalWorkflow]);
+  // An agent that opened without the list of ready-made agents stays open for editing when the list
+  // comes later and names it. Its owner would lose the YAML draft otherwise.
+  const { isUnavailable: globalWorkflowsUnavailable } =
+    useGlobalWorkflowsQuery();
+  useEffect(() => {
+    if (globalWorkflowsUnavailable)
+      useTemplateEditStore.setState({ workflowPermanentId });
+  }, [globalWorkflowsUnavailable, workflowPermanentId]);
   useEffect(
     () => () => useTemplateEditStore.setState({ workflowPermanentId: null }),
     [workflowPermanentId],
