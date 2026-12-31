@@ -142,10 +142,17 @@ def redacted_url_origin(url: str) -> str:
 
 # JSON can write a slash as "\/".
 _WEB_ADDRESS = r"[a-z][a-z0-9+.-]{0,20}:(?:\\*/){2}"
-_DATA_ADDRESS = r"data:(?:text|image|application|audio|video|font)/"
+# "data:," also stands in sentences ("Missing metadata:, retry"), so there a word has to start and something has to
+# follow without a space. JSON can write the line break before that word as "\n".
+_DATA_ADDRESS = (
+    r"(?:data:(?:text|image|application|audio|video|font)/|"
+    r"""(?:(?<![\w-])|(?<=\\[nrt]))data:(?:,(?=[^\s"'])|;(?:base64,|[\w-]+=)))"""
+)
+# A page without a host. Plain "about:blank" holds nothing, so it stays.
+_HOSTLESS_ADDRESS = r"""(?:about:(?:blank|srcdoc)[?#]|blob:null/)(?=[^\s"'])"""
 # A masked value can stand for the beginning of an address, with its host.
 _MASKED_ADDRESS = r"(?:\[redacted(?:_secret)?\]|\*{5})(?=[.:@]?(?:[\w/?#%&=+~$-]|\\+/))"
-_ADDRESS = rf"(?:{_WEB_ADDRESS}|{_DATA_ADDRESS}|{_MASKED_ADDRESS})"
+_ADDRESS = rf"(?:{_WEB_ADDRESS}|{_DATA_ADDRESS}|{_HOSTLESS_ADDRESS}|{_MASKED_ADDRESS})"
 
 
 def _address_in_quotes(quote: str, closing: str) -> str:
@@ -169,7 +176,8 @@ _ADDRESSES_IN_A_MESSAGE = tuple(
         # Any other address, in quotes or without.
         _address_in_quotes('"', r"(?:[\s,.;:!?)\]}>]|/>|Call log:|$)"),
         _address_in_quotes("'", r"""(?:[,.;:!?)\]}]*(?:[\s"]|$)|/?>)"""),
-        rf"""(?P<before>)(?P<address>{_DATA_ADDRESS}.*|(?:{_WEB_ADDRESS}[^\s"<>/?#@\\]*[/?#@\\]|{_MASKED_ADDRESS})"""
+        rf"""(?P<before>)(?P<address>{_DATA_ADDRESS}.*|"""
+        rf"""(?:{_WEB_ADDRESS}[^\s"<>/?#@\\]*[/?#@\\]|{_HOSTLESS_ADDRESS}|{_MASKED_ADDRESS})"""
         r"""(?:[^\s"<>{]|\{[^{}\n]*\}?|(?<=[\[(,:=])"[^"\n]*"?)*"""
         r"""(?:(?:(?!://)[^"<>\n])*&[\w.$%\[\]-]+=[^\s"<>]*)?)""",
     )

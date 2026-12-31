@@ -188,6 +188,9 @@ async def _deliver_check_back(delivery: ProgressDelivery) -> None:
         workflow_copilot_chat_id=chat_id,
         workflow_run_group_id=delivery.workflow_run_group_id,
     )
+    if not app.AGENT_FUNCTION.may_record_runs(organization_id):
+        log.info("Run group check-back dropped: Ember is off for its organization")
+        return
     chat = await app.DATABASE.workflow_params.get_ember_chat_by_id(
         organization_id=organization_id, workflow_copilot_chat_id=chat_id
     )
