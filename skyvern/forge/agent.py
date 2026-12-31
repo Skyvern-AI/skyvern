@@ -316,7 +316,6 @@ from skyvern.forge.taskv3.loop import (
     UnsavedDownloads,
     UntoldDownloads,
     dialogs_across_contexts,
-    offered_error_codes,
     submissions_across_contexts,
 )
 from skyvern.forge.taskv3.new_account_password import with_new_account_password, with_password_record
@@ -3825,19 +3824,15 @@ class ForgeAgent:
             # Validation only: that is the task type whose criteria a decision-maker weighs against
             # each other in both engines, and the only one this was measured on (SKY-16193).
             criteria_precedence=task.task_type == TaskType.validation,
-            error_codes=offered_error_codes(task.error_code_mapping),
             framing=framing,
             earlier_blocks=block_record,
             code_progress=recovery_code_progress,
             branch_check=task_block is not None and task_block.is_branch_check,
         )
         goal = compose_goal(goal_fields["navigation_goal"] or "", directives)
-        # The codes say how the run may end, never what to answer, and nothing records whether a description's template
-        # read a page. The answer audit takes this goal as the owner's instructions, so no check reads the codes.
-        # Nor the earlier blocks' record: it holds page text, and what an earlier block did proves nothing of this one.
-        checks_goal = compose_goal(
-            goal_fields["navigation_goal"] or "", replace(directives, error_codes=None, earlier_blocks=None)
-        )
+        # No check reads the earlier blocks' record: it holds page text, and what an earlier block did proves nothing of
+        # this one.
+        checks_goal = compose_goal(goal_fields["navigation_goal"] or "", replace(directives, earlier_blocks=None))
         block_renders = task_block.page_derived_renders if task_block is not None else {}
 
         def without_record(text: str) -> PageDerivedRender:

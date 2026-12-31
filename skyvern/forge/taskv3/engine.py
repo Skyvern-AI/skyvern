@@ -565,6 +565,8 @@ async def run_task_v3_agent_loop(
         judged_goal = model_goal if checks_goal is None else refs.mint_in_text(checks_goal)
         extra_system_guidance = refs.mint_in_text(extra_system_guidance)
         goal_instructions = refs.mint_in_text(goal_instructions)
+        if error_code_mapping:
+            error_code_mapping = {code: refs.mint_in_text(str(text)) for code, text in error_code_mapping.items()}
         if skills:
             skills.mint_urls(refs.mint_in_text)
         if unlisted_reask_criteria is not None:
@@ -865,7 +867,7 @@ async def run_task_v3_agent_loop(
                 excluded={otp.value for otp in iter_totp_from_navigation_inputs(parameters)} if parameters else (),
             )
             result = await run_unlisted_reask(
-                # The goal as the loop's model read it, minus error codes and typed rows; the re-ask fences it whole.
+                # The goal as the loop's model read it, minus earlier blocks and typed rows; the re-ask fences it whole.
                 goal=judged_goal,
                 complete_criterion=unlisted_reask_criteria[0],
                 terminate_criterion=unlisted_reask_criteria[1],
