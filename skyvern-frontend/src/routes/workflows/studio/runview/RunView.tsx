@@ -70,6 +70,7 @@ import {
   findAwaitingHumanInteractionBlock,
   parseActiveIterationParam,
 } from "../../workflowRun/workflowTimelineUtils";
+import { isLoginInput } from "../../templateGuidance";
 import { getOrderedRunParameters, getRerunNavigationState } from "../../utils";
 import {
   buildFilmstrip,
@@ -113,6 +114,8 @@ import { RunValueSourcesContext, type PillTarget } from "./variableRunValue";
 import { RunPlaceholder } from "./RunPlaceholder";
 import { RunResults } from "./RunResults";
 import { RunFeedback } from "@/components/feedback/RunFeedback";
+import { readRunAnswer } from "./runAnswer";
+import { RunAnswerView } from "./RunAnswerView";
 import { RunHeaderFiles } from "./RunHeaderFiles";
 import { RunSummaryStrip } from "./RunSummaryStrip";
 import { type WorkflowRunBlock } from "../../types/workflowRunTypes";
@@ -174,6 +177,11 @@ function hasExplicitSelection(params: URLSearchParams): boolean {
   );
 }
 
+// The step that the address names for a picked one. An action without an id of its own has no place in it.
+function activeInUrl(pinnedFrameId: string | null): string | null {
+  return pinnedFrameId && !/:\d+$/.test(pinnedFrameId) ? pinnedFrameId : null;
+}
+
 // Elapsed is derived from Date.now() during render, and nothing re-renders this
 // pane on a schedule — so a live run's clock only advanced when a poll happened
 // to return changed data, and visibly froze whenever it did not.
@@ -219,8 +227,11 @@ export function RunView({
   useRefreshOnboardingOnRunCompletion(
     runIsPlaceholder ? undefined : workflowRun,
   );
-  const { data: retainedTimeline, isPlaceholderData: timelineIsPlaceholder } =
-    useWorkflowRunTimelineQuery(queryOptions);
+  const {
+    data: retainedTimeline,
+    isPlaceholderData: timelineIsPlaceholder,
+    isPending: timelineIsPending,
+  } = useWorkflowRunTimelineQuery(queryOptions);
   // The timeline payload carries no run id of its own, so keepPreviousData serves
   // the previous run's timeline on both a switch and a clear.
   const timeline =
@@ -492,10 +503,7 @@ export function RunView({
       window.location.search || searchParamsRef.current.toString(),
     );
     // Not mirroring also clears a selection left in the URL from before.
-    const desired =
-      mirrorSelectionToUrl && pinnedFrameId && !/:\d+$/.test(pinnedFrameId)
-        ? pinnedFrameId
-        : null;
+    const desired = mirrorSelectionToUrl ? activeInUrl(pinnedFrameId) : null;
     const desiredIteration =
       desired && activeIteration !== null ? String(activeIteration) : null;
     if (
@@ -702,6 +710,32 @@ export function RunView({
     pathRunId,
     runIsPlaceholder,
     timelineIsPlaceholder,
+  ]);
+
+  // The run has opened: its first step is picked, and the address names it. The Browser pane reads it there.
+  const [openedRunId, setOpenedRunId] = useState<string>();
+  useEffect(() => {
+    // Read live: the effect above may just have picked it.
+    const { pinnedAutomatically: byItself, pinnedFrameId: picked } =
+      useRunViewStore.getState();
+    const onItsWay =
+      mirrorSelectionToUrl &&
+      byItself &&
+      activeInUrl(picked) !== null &&
+      requestedActive !== picked;
+    if (autoPinDecidedForRunRef.current === workflowRunId && !onItsWay) {
+      setOpenedRunId(workflowRunId);
+    }
+  }, [
+    workflowRunId,
+    workflowRun,
+    timeline,
+    runIsPlaceholder,
+    timelineIsPlaceholder,
+    pinnedFrameId,
+    pinnedAutomatically,
+    requestedActive,
+    mirrorSelectionToUrl,
   ]);
 
   // This pane never hosts the live stream, so a "stream" pin (or no pin) follows
@@ -998,15 +1032,30 @@ export function RunView({
     [workflowRun?.outputs, outputBlockTypes],
   );
 
+  // Task 2.0 runs carry their output (and any webhook failure) on task_v2,
+  // not on the workflow-run outputs field.
+  const observerOutput = workflowRun?.task_v2?.output ?? null;
+  const answer = useMemo(() => {
+    const { complete, ...found } = readRunAnswer(
+      currentTimeline ?? [],
+      workflowRun?.outputs,
+    );
+    return { ...found, complete: complete && !observerOutput };
+  }, [currentTimeline, workflowRun?.outputs, observerOutput]);
+  // The open Browser pane can show this very answer, large. Of a download it draws only the file, not the values,
+  // and for a picked action it shows the page.
+  const answerFitsPane = Boolean(
+    isPaneOnScreen?.("browser") &&
+    selectedId === answer.step &&
+    cardView?.made.some(({ kind }) => kind !== "files"),
+  );
+
   useRunStatusNotifications({
     run: workflowRun ?? { status: Status.Created },
     title: workflowRun?.workflow?.title,
     watched: watchedStatuses,
   });
 
-  // Task 2.0 runs carry their output (and any webhook failure) on task_v2,
-  // not on the workflow-run outputs field.
-  const observerOutput = workflowRun?.task_v2?.output ?? null;
   const webhookFailureReason =
     workflowRun?.task_v2?.webhook_failure_reason ??
     workflowRun?.webhook_failure_reason ??
@@ -1039,8 +1088,14 @@ export function RunView({
     workflowRun.status === Status.Completed ? (
       <WorkflowRunMilestoneCard
         workflowRunId={workflowRun.workflow_run_id}
+        hasLoginInput={workflow?.workflow_definition?.parameters?.some(
+          isLoginInput,
+        )}
         rerun={embedded ? undefined : milestoneRerun}
-        hidden={view !== "timeline"}
+        // It waits for the answer above it, which comes with the timeline.
+        hidden={
+          view !== "timeline" || timelineIsPending || timelineIsPlaceholder
+        }
       />
     ) : null;
 
@@ -1198,7 +1253,8 @@ export function RunView({
           ) : null}
         </div>
       )}
-      {milestoneCard}
+      {/* On Overview it stands below the answer. */}
+      {view === "timeline" ? null : milestoneCard}
 
       {view === "timeline" ? (
         <div className="flex flex-1 flex-col gap-2">
@@ -1214,10 +1270,22 @@ export function RunView({
             !statusUnavailable &&
             finalized &&
             workflowRun.status === Status.Completed ? (
-              <RunHeaderFiles
-                files={downloadedFiles.filter((file) => !file.retryOnly)}
-                onOpenFile={openOutputFile}
-              />
+              <div className="flex flex-col gap-1.5 empty:hidden">
+                <RunHeaderFiles
+                  files={downloadedFiles.filter((file) => !file.retryOnly)}
+                  onOpenFile={openOutputFile}
+                />
+                {/* Whether the pane does show it is known once the run has opened. Else it comes with the steps. */}
+                {!currentTimeline ||
+                (answerFitsPane && openedRunId !== workflowRunId) ? null : (
+                  <RunAnswerView
+                    key={`${workflowRun.workflow_run_id} ${answer.step} ${isPaneOnScreen?.("browser")}`}
+                    answer={answer}
+                    inPane={answerFitsPane && inPane === "result"}
+                    onSeeOutputs={() => showPaneView("outputs")}
+                  />
+                )}
+              </div>
             ) : null}
             {!embedded &&
             !statusUnavailable &&
@@ -1241,6 +1309,7 @@ export function RunView({
               </RunFailureLine>
             ) : null}
           </div>
+          {milestoneCard}
           {continuedFailures.length > 0 ? (
             <ContinuedFailuresLine
               count={continuedFailures.length}

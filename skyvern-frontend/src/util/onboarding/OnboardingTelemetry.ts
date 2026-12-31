@@ -141,6 +141,31 @@ function cardStepRefusalShown(reason: string, organizationId?: string): void {
   });
 }
 
+function planStepViewed(organizationId: string): void {
+  capture("billing.plan_step.viewed", {
+    organization_id: organizationId,
+    $groups: { organization: organizationId },
+  });
+}
+
+function planStepPlanPicked(
+  plan: "hobby" | "pro",
+  organizationId: string,
+): void {
+  capture("billing.plan_step.plan_picked", {
+    plan,
+    organization_id: organizationId,
+    $groups: { organization: organizationId },
+  });
+}
+
+function planStepDecidedLater(organizationId: string): void {
+  capture("billing.plan_step.decided_later", {
+    organization_id: organizationId,
+    $groups: { organization: organizationId },
+  });
+}
+
 // -- Tour events --
 
 function tourStarted(surface: Surface): void {
@@ -320,6 +345,9 @@ export const OnboardingTelemetry = {
   cardStepReturned,
   cardStepRefusalShown,
   cardForm,
+  planStepViewed,
+  planStepPlanPicked,
+  planStepDecidedLater,
   tourStarted,
   tourStepViewed,
   tourCompleted,

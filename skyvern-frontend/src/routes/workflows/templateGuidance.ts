@@ -25,10 +25,9 @@ const SAMPLE_COMPANIES = [
   ["retail/people/", "Brindlecrate, our sample shop"],
 ] as const;
 
+// Also inside of a list, such as the products for a cart.
 export function onSamplePage(values: unknown[]): boolean {
-  return values.some(
-    (value) => typeof value === "string" && value.startsWith(SAMPLE_PAGES),
-  );
+  return JSON.stringify(values).includes(`"${SAMPLE_PAGES}`);
 }
 
 // Whose sample page an example opens. With the person's own website the line is gone.

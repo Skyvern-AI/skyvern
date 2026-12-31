@@ -4,7 +4,7 @@ import { ProxyLocation } from "@/api/types";
 import { getClient } from "@/api/AxiosClient";
 import { useCredentialGetter } from "@/hooks/useCredentialGetter";
 import type { Parameter, WorkflowParameter } from "./types/workflowTypes";
-import { SCRUBBED_VALUE } from "./workflowRun/secretMarkers";
+import { REDACTED_SECRET, SCRUBBED_VALUE } from "./workflowRun/secretMarkers";
 
 type Location = ReturnType<typeof useLocation>;
 
@@ -247,6 +247,11 @@ export function validateJsonWorkflowParameterValue(
   }
 }
 
+// The server's words in place of an input's value: a form neither shows them nor sends them back.
+function isPlaceholder(value: unknown): boolean {
+  return value === SCRUBBED_VALUE || value === REDACTED_SECRET;
+}
+
 function normalizeWorkflowParameterFormValue(
   parameter: WorkflowParameter,
   value: unknown,
@@ -255,8 +260,8 @@ function normalizeWorkflowParameterFormValue(
   if (parameter.sensitivity === "secret") {
     return getDefaultFormValueForParameter(parameter);
   }
-  // Retention removed this input, so the form starts as it does for a new run.
-  if (value === SCRUBBED_VALUE) {
+  // Retention removed this input, or it was secret in the version that ran: the form starts as it does for a new run.
+  if (isPlaceholder(value)) {
     return getNewRunFormValueForParameter(parameter);
   }
   if (parameter.workflow_parameter_type === "json") {
@@ -328,7 +333,7 @@ export const getInitialValues = (
     }
     // The server refuses "[removed]" for a login that is no longer an input of the agent.
     return Object.fromEntries(
-      Object.entries(raw).filter(([, value]) => value !== SCRUBBED_VALUE),
+      Object.entries(raw).filter(([, value]) => !isPlaceholder(value)),
     );
   }
 

@@ -57,7 +57,11 @@ import {
   wordsIn,
 } from "./blockResult";
 import { textsIn } from "./pageMarks";
-import { pruneBlockOutput, type PrunedOutput } from "./pruneBlockOutput";
+import {
+  pruneBlockOutput,
+  type PrunedOutput,
+  SAVED_FILE_KEYS,
+} from "./pruneBlockOutput";
 import { handsOverAnswer } from "./stepAnswers";
 
 function partsOf(...parts: Array<ResultPart | null>): Array<ResultPart> {
@@ -766,14 +770,6 @@ export const readInbox: BlockReader = (source) => {
     ),
   };
 };
-
-// The server adds these to what the code of a block returned when the block saved a file.
-const SAVED_FILE_KEYS = new Set([
-  "downloaded_files",
-  "downloaded_file_urls",
-  "downloaded_file_artifact_ids",
-  "generated_file_artifact_ids",
-]);
 
 function savedByCode(source: BlockSource): {
   files: Array<ResultFile>;
