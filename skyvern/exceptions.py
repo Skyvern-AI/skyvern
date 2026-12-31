@@ -1501,6 +1501,15 @@ class CredentialSourceNotConfiguredError(ValueError):
     """The organization or workflow lacks configuration a credential read needs."""
 
 
+class FailureWithShortReason(ValueError):
+    """`str()` is the whole reason, also with words that are only for customers' programs. `short` leaves those out, for
+    a reader with little room such as the agent of a later step."""
+
+    def __init__(self, short: str, for_programs: str) -> None:
+        super().__init__(f"{short}\n{for_programs}")
+        self.short = short
+
+
 class CredentialVaultShapeMismatchError(SkyvernHTTPException):
     def __init__(self, credential_id: str, stored_credential_type: str) -> None:
         super().__init__(

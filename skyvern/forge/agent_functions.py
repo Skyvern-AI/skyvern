@@ -3561,6 +3561,9 @@ class AgentFunction:
         is not yet a real completion) so the solver scope is not disarmed early."""
         return default_result
 
+    async def member_display_name(self, organization_id: str, user_id: str) -> str | None:
+        return None
+
     async def google_credential_access(
         self,
         organization_id: str,
@@ -3594,6 +3597,9 @@ class AgentFunction:
         return None
 
     async def can_share_google_credentials(self, organization_id: str) -> bool:
+        return False
+
+    async def can_make_google_credentials_personal(self, organization_id: str) -> bool:
         return False
 
     async def revoke_departed_google_credential(self, organization_id: str, credential_id: str) -> bool:

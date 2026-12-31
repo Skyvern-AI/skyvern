@@ -31,6 +31,7 @@ from google.oauth2.credentials import Credentials
 from google_auth_oauthlib.flow import Flow
 
 from skyvern.config import settings
+from skyvern.exceptions import FailureWithShortReason
 from skyvern.forge import app
 from skyvern.forge.sdk.cache.base import AsyncLock, NoopLock
 from skyvern.forge.sdk.db.enums import OrganizationAuthTokenType
@@ -895,6 +896,9 @@ async def start_authorization(
     return GoogleAuthorizationStart(authorize_url=authorize_url, state=state, credential_id=credential_id)
 
 
+_ADDRESS_IN_TEXT = re.compile(r"[^\s<>()]+@[^\s<>()]+")
+
+
 def account_name_from_address(email_address: str) -> str:
     local = email_address.rsplit("@", 1)[0]
     words = re.split(r"[._-]+", local)
@@ -1511,6 +1515,15 @@ async def resolve_credential_reference(organization_id: str, reference: str) -> 
     return resolution.credential.id if resolution.credential is not None else reference
 
 
+# Two names of this length still fit into the 400 characters that the agent of a later step reads of a failed download.
+_REFUSAL_NAME_MAX_CHARS = 64
+
+
+def _name_in_refusal(name: str) -> str:
+    name = " ".join(name.splitlines()).strip()
+    return name if len(name) <= _REFUSAL_NAME_MAX_CHARS else f"{name[: _REFUSAL_NAME_MAX_CHARS - 1].rstrip()}…"
+
+
 async def describe_credential_failure(
     organization_id: str,
     reference: str,
@@ -1518,20 +1531,25 @@ async def describe_credential_failure(
     visible_reason: str = "Reconnect the Google account: no valid access token.",
 ) -> str:
     """Explain why ``reference`` produced no access token, in terms the workflow author can act on."""
+    return str(await credential_failure(organization_id, reference, visible_reason=visible_reason))
+
+
+async def credential_failure(organization_id: str, reference: str, *, visible_reason: str) -> ValueError:
+    """The same explanation as an error to raise."""
     try:
         credentials = await get_visible_credentials_for_org(organization_id)
     except Exception:
         LOG.warning("Failed to list Google connections while describing a credential failure", exc_info=True)
-        return visible_reason
+        return ValueError(visible_reason)
     reference = reference.strip()
     if any(credential.id == reference for credential in credentials):
-        return visible_reason
+        return ValueError(visible_reason)
 
     matches = resolve_connection_reference(credentials, reference).matches
     if len(matches) == 1:
-        return visible_reason
+        return ValueError(visible_reason)
     if len(matches) > 1:
-        return (
+        return ValueError(
             f"credential_id '{reference}' matches {len(matches)} connected Google accounts. "
             "Rename them on the Integrations page, or pick the account in the block editor."
         )
@@ -1542,21 +1560,40 @@ async def describe_credential_failure(
             hidden = await app.DATABASE.google_oauth.list_hidden_for_org(organization_id, access=access)
     except Exception:
         LOG.warning("Failed to list hidden Google connections while describing a credential failure", exc_info=True)
-    if hidden and (not credentials or resolve_connection_reference(hidden, reference).matches):
-        return (
+    hidden_matches = resolve_connection_reference(hidden, reference).matches
+    if hidden_matches or (hidden and not credentials):
+        account = hidden_matches[0] if len(hidden_matches) == 1 else None
+        # Cut first: the search for an address takes quadratic time on a long text without spaces.
+        label = (account.credential_name if account else reference)[:200]
+        # A person can name an account with its address, which a colleague who runs the step may not know.
+        name = _ADDRESS_IN_TEXT.sub(lambda address: account_name_from_address(address[0]), label)
+        owner = None
+        if account and account.initiating_user_id:
+            owner = await app.AGENT_FUNCTION.member_display_name(organization_id, account.initiating_user_id)
+        # The names come after the ways out, because some readers get only the start of this text.
+        diagnosis = (
+            "Couldn't use the Google account.\n"
+            "Fix: pick one that everyone in your organization can use, or ask its owner to share it, "
+            "or to save the workflow and run it in the app.\n"
+            f"Account: “{_name_in_refusal(name)}”, connected by {_name_in_refusal(owner or '') or 'its owner'} "
+            "for their own runs only."
+        )
+        # Programs of customers can look for this earlier wording, so it stays as it is.
+        earlier_wording = (
             f"credential_id '{reference}' can't be used by this run: this Google account is personal, so only runs "
             "started by the person who connected it, on a version of the workflow they saved, can use it. If you "
             "connected it, open and save the workflow, then run it again. Runs started with an API key, or by a "
             "schedule made with one, need an account shared with the organization: the person who connected "
             "it chooses Share with organization on the Integrations page."
         )
+        return FailureWithShortReason(diagnosis, for_programs=earlier_wording)
     if not credentials:
-        return (
+        return ValueError(
             f"credential_id '{reference}' cannot be resolved: no Google account is connected to this "
             "organization. Connect one on the Integrations page."
         )
     names = ", ".join(f"'{credential.credential_name}'" for credential in credentials)
-    return (
+    return ValueError(
         f"credential_id '{reference}' does not match any connected Google account. "
         f"Connected accounts: {names}. Use one of those names, the account email, or pick the "
         "account in the block editor."

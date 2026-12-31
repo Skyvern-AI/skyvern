@@ -1,4 +1,5 @@
-"""Texts that a run, or the run that waits for it, reads back from rows although its organization stores none."""
+"""Texts that a run, or the run that waits for it, reads back from rows although its organization stores none. Also the
+short form of a failure reason, which no row holds."""
 
 from collections.abc import Iterable, Iterator
 from contextlib import contextmanager
