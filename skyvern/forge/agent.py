@@ -376,9 +376,9 @@ from skyvern.services.webhook_delivery import (
     deliver_webhook_with_retries,
     describe_delivery_error,
     format_http_log_reason,
-    format_no_response_failure_reason,
     status_code_from_exception,
     stored_http_failure_reason,
+    stored_no_response_failure_reason,
 )
 from skyvern.utils.contained_effects import contained_effect
 from skyvern.utils.image_resizer import Resolution
@@ -12089,7 +12089,7 @@ class ForgeAgent:
                     max_attempts=WEBHOOK_DELIVERY_MAX_ATTEMPTS if enable_retries else 1,
                 )
             except Exception as delivery_error:
-                failure_reason = format_no_response_failure_reason(delivery_error)
+                failure_reason = stored_no_response_failure_reason(task.organization_id, delivery_error)
                 status_code = status_code_from_exception(delivery_error)
                 LOG.warning(
                     "Task webhook delivery failed after attempting delivery",

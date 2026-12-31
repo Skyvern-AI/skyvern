@@ -4161,7 +4161,6 @@ class TestReadDocumentTextHelperBinding:
             download_root=tmp_path,
             download_run_id="wr_read",
             organization_id="o_read",
-            inherited_files=frozenset(),
         )
 
         result = await TestSearchWebHelperBinding._block().generate_async_user_function(

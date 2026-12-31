@@ -629,6 +629,26 @@ class OTPRepository(BaseRepository):
         async with self.Session() as session:
             return bool(await session.scalar(select(or_(can_be_forwarded.exists(), has_come.exists()))))
 
+    @db_operation("has_untyped_otp_code_since")
+    async def has_untyped_otp_code_since(
+        self, organization_id: str, totp_identifier: str, created_after: datetime, *, or_overwritten: bool = False
+    ) -> bool:
+        """Whether a code for this address has come since then that nobody typed in the app. With ``or_overwritten``,
+        also one whose address the retention scrub has overwritten, because it may have been for this one."""
+        for_address = _identifier_filter(totp_identifier)
+        if or_overwritten:
+            # A verification URL's code never had an address.
+            had_address = TOTPCodeModel.source.is_distinct_from(_STRICT_WEBHOOK_SOURCE)
+            for_address = or_(for_address, and_(TOTPCodeModel.totp_identifier == SCRUBBED_VALUE, had_address))
+        has_come = select(1).where(
+            TOTPCodeModel.organization_id == organization_id,
+            TOTPCodeModel.created_at >= to_naive_utc(created_after),
+            TOTPCodeModel.source.is_distinct_from("manual_ui"),
+            for_address,
+        )
+        async with self.Session() as session:
+            return bool(await session.scalar(select(has_come.exists())))
+
     @db_operation("count_otp_codes_since")
     async def count_otp_codes_since(
         self,

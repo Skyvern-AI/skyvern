@@ -287,7 +287,7 @@ From v1.0.60, a Code block that uses one of these calls fails with an error that
 | Instead of | Use |
 |---|---|
 | `download.save_as(path)` | `name = await click_and_claim_download(page, selector)`. It clicks the element, saves the file with the run's downloaded files and returns its name. |
-| Reading or writing a file through `download.path()` | `result = await read_document_text(name)`, with the name from `click_and_claim_download`. `result["text"]` is the text of a `.pdf`, `.txt`, `.csv` or `.json` file. For other types, use a [File Parser](/reference/blocks#file-parser) block. |
+| Reading or writing a file through `download.path()` | `result = await read_document_text(name)`, with the name from `click_and_claim_download`. On a self-hosted server, a name from `page.expect_download()` is not accepted. `result["text"]` is the text of a `.pdf`, `.txt`, `.csv` or `.json` file. For other types, use a [File Parser](/reference/blocks#file-parser) block. |
 | A file path in `page.set_input_files`, `locator.set_input_files`, `file_chooser.set_files` or `locator.drop` | `await attach_authorized_file(page, file, selector)`, where `file` is a `file_url` input or a download. Or pass the content: `{"name": "a.csv", "mimeType": "text/csv", "buffer": data}`. |
 | `path=` in `screenshot`, `pdf` or `storage_state` | The same call without `path`, which returns the content. |
 | `path=` in `add_script_tag`, `add_style_tag`, `add_init_script`, `route.fulfill` or `page.screencast.start` | The content itself, with `content=`, `script=` or `body=`. For `screencast.start`, leave `path` out. |

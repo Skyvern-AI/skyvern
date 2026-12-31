@@ -34,6 +34,15 @@ class RunFileReadError(Exception):
     pass
 
 
+class RunFileNotFound(RunFileReadError):
+    pass
+
+
+def too_big(name: str, size: int | None, max_bytes: int) -> str:
+    actual = f"is {size} bytes" if size is not None else "is over the limit or has no known size"
+    return f"The file {name!r} {actual}; the limit is at most {max_bytes} bytes."
+
+
 class RunFileReader:
     """One per code block or upload step: the run's file list is read once and again only for a name it lacks."""
 
@@ -77,20 +86,20 @@ class RunFileReader:
             files = self._files = await self._run_context.run_files(reserved=self._reserved)
         file = files.get(name)
         if file is None:
-            raise RunFileReadError(f"This run has no file named {name!r}. The run's files are {list(files)}.")
+            raise RunFileNotFound(f"This run has no file named {name!r}. The run's files are {list(files)}.")
         if file.file_size is not None and file.file_size > self._max_bytes:
-            raise RunFileReadError(self._too_big(name, file.file_size))
+            raise RunFileReadError(too_big(name, file.file_size, self._max_bytes))
         try:
             path = await self._fetch(file.url, staging_dir)
             size = os.path.getsize(path)
         except DownloadFileMaxSizeExceeded as e:
             # A download sent through a proxy stops at its own, lower limit.
-            raise RunFileReadError(self._too_big(name, None, min(self._max_bytes, e.max_size * _MB))) from None
+            raise RunFileReadError(too_big(name, None, min(self._max_bytes, e.max_size * _MB))) from None
         except Exception as e:
             LOG.warning("Could not fetch a run file", run_file=name, exc_info=True)
             raise self._unreadable(name, e) from None
         if size > self._max_bytes:
-            raise RunFileReadError(self._too_big(name, size))
+            raise RunFileReadError(too_big(name, size, self._max_bytes))
         return path
 
     def _unreadable(self, name: str, error: Exception) -> RunFileReadError:
@@ -119,7 +128,3 @@ class RunFileReader:
             limit_managed_file_size=True,
             require_managed_file_size=True,
         )
-
-    def _too_big(self, name: str, size: int | None, max_bytes: int | None = None) -> str:
-        actual = f"is {size} bytes" if size is not None else "is over the limit or has no known size"
-        return f"The file {name!r} {actual}; the limit is at most {max_bytes or self._max_bytes} bytes."

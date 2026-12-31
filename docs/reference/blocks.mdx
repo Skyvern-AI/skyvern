@@ -519,7 +519,7 @@ refuses the same calls from v1.0.60, except for requests with
 | Instead of | Use |
 |---|---|
 | `download.save_as(path)` | `name = await click_and_claim_download(page, selector)`. It clicks the element, saves the file with the run's downloaded files and returns its name. |
-| Reading a downloaded file by its path | `result = await read_document_text(name)`, with the name from `click_and_claim_download`. `result["text"]` is the text of a `.pdf`, `.txt`, `.csv` or `.json` file. For other types, use a [File Parser](#file-parser) block. |
+| Reading a downloaded file by its path | `result = await read_document_text(name)`, with the name from `click_and_claim_download`, or `suggested_filename` from a `page.expect_download()` download (not on a self-hosted server). `result["text"]` is the text of a `.pdf`, `.txt`, `.csv` or `.json` file. For other types, use a [File Parser](#file-parser) block. |
 | `page.set_input_files(selector, path)` | `await attach_authorized_file(page, file, selector)`, where `file` is a `file_url` input or a download from `page.expect_download()`. |
 | `page.screenshot(path=path)` or `page.pdf(path=path)` | The same call without `path`, which returns the file's bytes. |
 | Sending a request with `page.context.request` | An [HTTP Request](#http-request) block, or `fetch()` in `page.evaluate`. |
