@@ -528,6 +528,14 @@ On Skyvern Cloud, `locator.drop` and `page.context.set_storage_state` are
 refused even when you pass the content instead of a file path. For a file input
 behind a drop area, use `await attach_authorized_file(page, file, selector)`.
 
+On Skyvern Cloud, one page operation's arguments are limited to 1 MiB of JSON.
+`evaluate`, `evaluate_handle` and `evaluate_all` take about 14.3 MiB, of which at
+most 1 MiB may sit outside text strings, so pass a large payload as one string, such as
+base64 or hex, rather than as a list of values. An in-memory `set_input_files`
+upload also takes about 14.3 MiB, for a file of up to 10 MiB. A call over its limit fails on
+its own, so the code around it can catch the error instead of the whole block
+ending. The run page reads **The block sent too much data to the page at once**.
+
 A Code block on Skyvern Cloud can capture the page at another size:
 `await page.screenshot(width=390, height=844)` returns an image exactly that size and
 puts the page back to its own size before anything else uses it. `width` and
