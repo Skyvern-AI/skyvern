@@ -118,8 +118,8 @@ export function useDemonstrationRecorder({
     useState(false);
   const [limitReached, setLimitReached] = useState(false);
   const [browserRestarted, setBrowserRestarted] = useState(false);
-  // The backend refuses demonstrations with 501 when it runs several processes without a shared cache.
-  const [unavailable, setUnavailable] = useState(false);
+  // The server answers 501 with its reason, for example when it runs several processes without a shared cache.
+  const [unavailableReason, setUnavailableReason] = useState<string>();
   const busyRef = useRef(false);
   const streamControllerRef = useRef<AbortController | null>(null);
   const demonstrationIdRef = useRef<string | null>(null);
@@ -646,10 +646,14 @@ export function useDemonstrationRecorder({
         updateBusy(false);
       }
     } catch (error) {
+      const refused = isAxiosError(error) && error.response?.status === 501;
       toast({
         title: "Could not finish the demonstration",
-        description:
-          error instanceof Error ? error.message : "Please try again.",
+        description: refused
+          ? getErrorDetail(error)
+          : error instanceof Error
+            ? error.message
+            : "Please try again.",
         variant: "destructive",
       });
       if (phaseRef.current === "idle") updatePhase("stopped");
@@ -780,7 +784,7 @@ export function useDemonstrationRecorder({
             signal: controller.signal,
           },
         );
-        setUnavailable(false);
+        setUnavailableReason(undefined);
         if (
           !response.data ||
           typeof response.data.demonstration_id !== "string" ||
@@ -807,7 +811,7 @@ export function useDemonstrationRecorder({
         updatePhase("stopped");
       } catch (error) {
         if (isAxiosError(error) && error.response?.status === 501)
-          setUnavailable(true);
+          setUnavailableReason(getErrorDetail(error));
       }
     })();
     return () => controller.abort();
@@ -1021,7 +1025,7 @@ export function useDemonstrationRecorder({
     browserRestarted,
     browserLost,
     insertion,
-    unavailable,
+    unavailableReason,
     busy,
     start,
     resume,

@@ -509,6 +509,7 @@ export function blockTag(block: WorkflowRunBlock): string | null {
     runFileUrls: [],
     parameters: [],
     mailboxNeedsReconnect: false,
+    network: null,
   });
   return view?.tag ?? null;
 }

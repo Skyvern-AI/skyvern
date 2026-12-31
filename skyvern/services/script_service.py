@@ -158,6 +158,7 @@ from skyvern.schemas.scripts import (
 from skyvern.schemas.steps import AgentStepOutput
 from skyvern.schemas.workflows import BlockResult, BlockStatus, BlockType, FileDownloadTarget, FileStorageType, FileType
 from skyvern.utils.contained_effects import contained_effect
+from skyvern.utils.run_data_scrub import log_if_scrub_changes_output
 from skyvern.utils.script_file_paths import SCRIPT_FILE_PATH_ERROR, normalize_script_file_path
 from skyvern.utils.templating import WorkflowSandboxedEnvironment, reject_jinja_transformations_on_variable
 from skyvern.utils.url_validators import validate_fetch_url
@@ -1175,6 +1176,9 @@ async def _update_workflow_block(
             and workflow_run_block_id != context.parent_workflow_run_block_id
         ):
             _append_to_loop_output(final_output, label, output_parameter=recorded_output_parameter)
+
+        if recorded_output_parameter:
+            await log_if_scrub_changes_output(stored_output, context.workflow_run_id, updated_block.block_type)
 
     except Exception as e:
         LOG.warning(

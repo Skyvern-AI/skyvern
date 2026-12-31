@@ -12,6 +12,7 @@ import type { WorkflowRunBlock } from "../../types/workflowRunTypes";
 import { describeCodeBlockFailure } from "../../workflowRun/codeBlockFailure";
 import { failedLineOf } from "./blockFailure";
 import { recordOf, textOf } from "./blockResult";
+import { TUNNEL_ADVICE } from "./failureTips";
 import { OverviewCodeBlock } from "./OverviewCodeBlock";
 import { StepFailure } from "./StepFailure";
 
@@ -150,7 +151,8 @@ export function FailedScript({
 }) {
   const failure = describeCodeBlockFailure(block);
   // In a run that lost its inbox the detail is the reason, and no advice on the code can help.
-  const advice = failure?.guidance === detail ? detail : null;
+  const advice =
+    detail === failure?.guidance || detail === TUNNEL_ADVICE ? detail : null;
   const facts = recordOf(recordOf(block.output).code_failure);
   const line =
     failure?.line ?? (typeof facts.line === "number" ? facts.line : null);

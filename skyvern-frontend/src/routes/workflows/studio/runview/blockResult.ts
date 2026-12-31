@@ -15,6 +15,7 @@ import {
   keptItems,
 } from "../../workflowRun/responseValueCaps";
 import { isEmptyRunValue } from "../runProjections";
+import type { RunNetwork } from "./failureTips";
 
 export type SheetResult = {
   rowCount: number;
@@ -117,6 +118,8 @@ export type BlockSource = {
   parameters: ReadonlyArray<{ key: string }>;
   // The run lost the inbox that its login code goes to, so no advice on the code can help.
   mailboxNeedsReconnect: boolean;
+  // How the run went online. Null for a block that is shown without its run.
+  network: RunNetwork | null;
 };
 
 export type BlockReading = Partial<BlockView>;

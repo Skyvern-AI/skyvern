@@ -1306,7 +1306,13 @@ REDACTED_INPUT_THOUGHT_FIELDS = ("user_input", "observation", "thought", "answer
 _ModelT = TypeVar("_ModelT", bound=BaseModel)
 
 
-async def redacted_input_values_for_stored_run(workflow_run_id: str | None) -> frozenset[str]:
+async def redacted_input_values_for_stored_run(
+    workflow_run_id: str | None,
+    sensitivities: Collection[WorkflowParameterSensitivity] = (
+        WorkflowParameterSensitivity.REDACTED,
+        WorkflowParameterSensitivity.SECRET,
+    ),
+) -> frozenset[str]:
     """The values of the inputs marked redacted or secret on a stored run and the runs above it: a reader has no run context,
     and the run a Task V2 block starts has no inputs of its own."""
     if not settings.ENABLE_SECRET_ARTIFACT_REDACTION:
@@ -1321,12 +1327,59 @@ async def redacted_input_values_for_stored_run(workflow_run_id: str | None) -> f
             for parameter, run_parameter in await app.DATABASE.workflow_runs.get_workflow_run_parameters(
                 workflow_run_id
             )
-            if parameter.sensitivity in (WorkflowParameterSensitivity.REDACTED, WorkflowParameterSensitivity.SECRET)
+            if parameter.sensitivity in sensitivities
             for leaf in redacted_value_leaves(run_parameter.value)
         )
         run = await app.DATABASE.workflow_runs.get_workflow_run(workflow_run_id)
         workflow_run_id = run.parent_workflow_run_id if run else None
     return longest_redacted_values(values - {SCRUBBED_VALUE})
+
+
+async def log_if_mask_changes_step_address(
+    timeline: Sequence[WorkflowRunTimeline], values: frozenset[str], organization_id: str, workflow_run_id: str
+) -> None:
+    """Count the runs whose timeline returns a step's `url` or `final_url` that the mask would change, without naming a
+    value or an address. The steps of a nested run are counted when its own timeline is built."""
+
+    def own_steps(items: Iterable[WorkflowRunTimeline]) -> Iterator[WorkflowRunBlock]:
+        for item in items:
+            for block in (item.block, *(item.task_v2_blocks or ())):
+                if block is not None and block.workflow_run_id == workflow_run_id:
+                    yield block
+            yield from own_steps(item.children)
+
+    def changed_block_types(masked_values: frozenset[str]) -> list[BlockType]:
+        scrub = redacted_value_text_scrubber(masked_values)
+        if scrub is None:
+            return []
+        return sorted(
+            {
+                block.block_type
+                for block in own_steps(timeline)
+                for address in (block.url, block.final_url)
+                if address and scrub(address) != address
+            }
+        )
+
+    with contained_effect("count of step addresses with a marked input", workflow_run_id=workflow_run_id):
+        block_types = changed_block_types(values)
+        if not block_types:
+            return
+        principal = get_request_principal()
+        LOG.info(
+            "Step address in the run timeline differs from its masked copy",
+            organization_id=organization_id,
+            workflow_run_id=workflow_run_id,
+            block_types=block_types,
+            sensitivity_types=[
+                sensitivity
+                for sensitivity in (WorkflowParameterSensitivity.REDACTED, WorkflowParameterSensitivity.SECRET)
+                if changed_block_types(
+                    values & await redacted_input_values_for_stored_run(workflow_run_id, (sensitivity,))
+                )
+            ],
+            auth_kind=principal.auth_kind if principal else None,
+        )
 
 
 def _without_redacted_inputs(model: _ModelT, fields: Iterable[str], scrub: Callable[[str], str]) -> _ModelT:

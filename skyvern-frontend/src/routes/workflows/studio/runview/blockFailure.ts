@@ -14,6 +14,7 @@ import {
   settingsOf,
   textOf,
 } from "./blockResult";
+import { codeFailureAdvice } from "./failureTips";
 import { plainCodeError } from "./plainCodeError";
 
 type BlockFailure = { sentence: string; detail: string | null };
@@ -132,7 +133,7 @@ export function failureOf(source: BlockSource): BlockFailure {
     const line = inCode.sourceLine ?? failedLineOf(script, inCode.line, null);
     return {
       sentence: plainCodeError(inCode, line),
-      detail: inCode.guidance,
+      detail: codeFailureAdvice(inCode, source.network),
     };
   }
   if (!reason) return { sentence: withoutReason(block.status), detail: null };

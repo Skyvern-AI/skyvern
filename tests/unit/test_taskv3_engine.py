@@ -1290,8 +1290,9 @@ async def test_a_failed_start_reaches_the_model_beside_its_start_url_through_the
 async def test_signed_url_rendered_into_model_facing_text_reaches_model_only_as_a_resolvable_token(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    # A workflow template renders a file parameter into the goal, the system guidance and the block URL,
-    # with no payload carrying it. Each must get the same treatment as the payload: token in, real URL out.
+    # A workflow template renders a file parameter into the goal, the system guidance, the block URL and an error
+    # code's description, with no payload carrying it. Each must get the same treatment as the payload: token in,
+    # real URL out.
     signature = "f1e2d3c4b5a697887766554433221100aabbccddeeff00112233445566778899"
     cover_signature = "99887766554433221100ffeeddccbbaa00112233445566778899aabbccddeeff"
     query = "?X-Amz-Algorithm=AWS4-HMAC-SHA256&X-Amz-Date=20260824T000000Z&X-Amz-Expires=2700&X-Amz-SignedHeaders=host"
@@ -1301,14 +1302,17 @@ async def test_signed_url_rendered_into_model_facing_text_reaches_model_only_as_
     )
     start_signature = "00112233445566778899aabbccddeeff99887766554433221100ffeeddccbbaa"
     start_url = f"https://files.example.test/uploads/O'Brien/posting.pdf{query}&X-Amz-Signature={start_signature}"
+    code_signature = "aabbccddeeff99887766554433221100ffeeddccbbaa00112233445566778899"
+    code_url = f"https://files.example.test/uploads/0123456789abcdef/notice.pdf{query}&X-Amz-Signature={code_signature}"
     plain_url = "https://portfolio.example.test/jo"
     goal = f"Fill out the application.\n\nresume: {signed_url}\nportfolio: {plain_url}.\n"
     # Distinct URLs, so each token can only resolve through the refs minted from its own text.
     token = OpaqueUrlRefs(masked=None, refs={}).mint_in_text(signed_url)
     cover_token = OpaqueUrlRefs(masked=None, refs={}).mint_in_text(cover_url)
+    code_token = OpaqueUrlRefs(masked=None, refs={}).mint_in_text(code_url)
     # The apostrophe is a legal path character that ends a prose URL match.
     start_token = OpaqueUrlRefs(masked=None, refs={}).derive(start_url)
-    assert len({token, cover_token, start_token}) == 3 and cover_token.startswith("opaque_url_")
+    assert len({token, cover_token, code_token, start_token}) == 4 and cover_token.startswith("opaque_url_")
 
     import skyvern.utils.url_validators as urlv
 
@@ -1328,6 +1332,7 @@ async def test_signed_url_rendered_into_model_facing_text_reaches_model_only_as_
         [
             [("file_upload", {"selector": "#cv", "file": token})],
             [("file_upload", {"selector": "#cover", "file": cover_token})],
+            [("file_upload", {"selector": "#notice", "file": code_token})],
             [("navigate", {"url": start_token})],
             [("finish", {"status": "failed", "reason": "upload rejected"})],
         ]
@@ -1342,6 +1347,7 @@ async def test_signed_url_rendered_into_model_facing_text_reaches_model_only_as_
             parameters=None,
             starting_url=start_url,
             extra_system_guidance=f"Always attach the cover letter at {cover_url}",
+            error_code_mapping={"CLOSED": f"The posting shows the notice at {code_url}"},
         )
     finally:
         skyvern_context.reset()
@@ -1353,9 +1359,13 @@ async def test_signed_url_rendered_into_model_facing_text_reaches_model_only_as_
     system_prompt = next(m["content"] for m in outcome.messages if m.get("role") == "system")
     assert f"Always attach the cover letter at {cover_token}" in system_prompt
     assert OPAQUE_URL_GUIDANCE in system_prompt
-    transcript = json.dumps(outcome.messages)
-    assert all(sig not in transcript for sig in (signature, cover_signature, start_signature))
-    assert captured_sources == [signed_url, cover_url]
+    (finish,) = (t["function"] for t in caller.sent_tools or [] if t["function"]["name"] == "finish")
+    offered = finish["parameters"]["properties"]["error_code"]
+    assert offered["enum"] == ["CLOSED", "NONE_OF_THESE"]
+    assert f"- CLOSED: The posting shows the notice at {code_token}" in offered["description"]
+    sent = json.dumps([outcome.messages, caller.sent_tools])
+    assert all(sig not in sent for sig in (signature, cover_signature, code_signature, start_signature))
+    assert captured_sources == [signed_url, cover_url, code_url]
     assert page.url == start_url
 
 

@@ -3048,6 +3048,8 @@ def _non_completed(status: object) -> NonCompletedStatus | None:
 
 
 NO_MATCHING_ERROR_CODE = "NONE_OF_THESE"
+# Each customer description is cut here; the enum always carries every code.
+_ERROR_CODE_DESCRIPTION_MAX_CHARS = 1000
 ERROR_CODE_FIELD_GUIDANCE = (
     "Required when status is failed or terminated; ignored when completed. If the task text assigns a code to "
     "what happened, use it, and never use a code the task text rules out for it. Otherwise use the most "
@@ -3063,7 +3065,7 @@ def _offerable_code(code: str) -> bool:
     return bool(code.strip()) and code.strip().upper() != NO_MATCHING_ERROR_CODE
 
 
-def offered_error_codes(error_code_mapping: dict[str, str] | None) -> dict[str, str] | None:
+def _offered_error_codes(error_code_mapping: dict[str, str] | None) -> dict[str, str] | None:
     """The codes `finish` offers, or None to leave the whole mapping to the post-run detector.
 
     A mapping past the workflow caps would ride on every turn, and one with no offerable code could only decline."""
@@ -3076,10 +3078,14 @@ def offered_error_codes(error_code_mapping: dict[str, str] | None) -> dict[str, 
 
 
 def _error_code_schema(error_code_mapping: dict[str, str]) -> dict[str, Any]:
+    codes = "\n".join(
+        f"- {code}: {str(description)[:_ERROR_CODE_DESCRIPTION_MAX_CHARS]}"
+        for code, description in sorted(error_code_mapping.items())
+    )
     return {
         "type": "string",
         "enum": [*sorted(error_code_mapping), NO_MATCHING_ERROR_CODE],
-        "description": ERROR_CODE_FIELD_GUIDANCE,
+        "description": f"{ERROR_CODE_FIELD_GUIDANCE}\nThe user's codes:\n{codes}",
     }
 
 
@@ -3206,7 +3212,7 @@ def make_finish_tool(
     `hold_completed_on_landed_file` holds a completed verdict the same way, for a block whose start URL was a file
     the model never saw land.
     """
-    error_code_mapping = offered_error_codes(error_code_mapping)
+    error_code_mapping = _offered_error_codes(error_code_mapping)
     deferrals = 0
     stale_holds = 0
     stop_news_held = False

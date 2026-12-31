@@ -9,6 +9,7 @@ import {
   whenRuntimeCredentialReady,
 } from "@/util/env";
 import { useAuthIssueStore } from "@/store/AuthIssueStore";
+import { getErrorCode } from "@/util/getErrorDetail";
 import axios, {
   AxiosError,
   AxiosHeaders,
@@ -390,6 +391,7 @@ export function isLocalOnlyRefusal(error: unknown): boolean {
 }
 
 const NON_AUTH_FORBIDDEN_CODES = new Set([
+  "ember_off",
   "organization_admin_required",
   "picker_owner_only",
   "picker_reconnect_required",
@@ -431,7 +433,9 @@ clients.forEach((instance) => {
         const statusCode = error.response?.status;
         const detail = getResponseDetail(error.response?.data);
         const isNonAuthForbidden = NON_AUTH_FORBIDDEN_CODES.has(
-          getResponseErrorCode(error.response?.data) ?? "",
+          getResponseErrorCode(error.response?.data) ??
+            getErrorCode(error) ??
+            "",
         );
         const retryConfig = error.config as UISessionRetryConfig | undefined;
         if (

@@ -124,6 +124,7 @@ function CallRow({
       runFileUrls: [],
       parameters: [],
       mailboxNeedsReconnect: false,
+      network: null,
     });
   const failed = statusIsAFailureType({ status }) || view?.failed;
   const told =
