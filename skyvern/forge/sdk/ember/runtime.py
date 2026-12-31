@@ -46,6 +46,7 @@ from skyvern.forge.sdk.ember.agent_context import (
 from skyvern.forge.sdk.ember.browser_downloads import start_reporting_downloads
 from skyvern.forge.sdk.ember.build_test_connect_failure import (
     BROWSER_TOOLS_UNAVAILABLE_ERROR,
+    FIXED_IP_RECOVERY,
     SELECTED_BROWSER_NOT_REPLACED_ERROR,
     SUPERSEDED_BY_NEWER_TEST_REASON,
     BuildTestConnectFailure,
@@ -424,6 +425,16 @@ class RunSecretsNotRegistered(RuntimeError):
         )
 
 
+class EnteredCodeNotRegistered(RunSecretsNotRegistered):
+    def __init__(self, handoff_id: str) -> None:
+        super().__init__(handoff_id)
+        self.args = (
+            "The user typed a one-time code into this browser from the credential card, and Skyvern could not arrange "
+            "to hide it, so this browser cannot be read or driven for the rest of the turn without risking it. "
+            "Nothing was done. Other browsers are not affected.",
+        )
+
+
 @asynccontextmanager
 async def browser_session_turn(ctx: AgentContext, *, session_id: str | None = None) -> AsyncIterator[None]:
     """Hold a browser for one tool call, first registering any secrets its runs still owed so the
@@ -435,8 +446,7 @@ async def browser_session_turn(ctx: AgentContext, *, session_id: str | None = No
             for owed, settle in list(handoffs.items()):
                 if owed[0] != held_session_id:
                     continue
-                await settle()
-                if owed in handoffs:
+                if await settle() is not True and owed in handoffs:
                     raise RunSecretsNotRegistered(owed[1])
         yield
 
@@ -1172,8 +1182,8 @@ async def _attach_current_browser_generation(ctx: AgentContext) -> None:
             return
 
 
-async def _drop_browser_session_id_at_its_fixed_deadline(ctx: AgentContext) -> None:
-    """Drop a held id whose infrastructure is about to end it, so a replacement is created instead.
+async def ending_browser_seconds_left(ctx: AgentContext) -> float | None:
+    """The seconds the held browser has left when the next acquisition replaces it, or None when it is used.
 
     The attach in mcp_browser_context stays the oracle for a session that is already gone. This
     answers what the attach structurally cannot: a session in its final minute attaches fine and
@@ -1185,10 +1195,9 @@ async def _drop_browser_session_id_at_its_fixed_deadline(ctx: AgentContext) -> N
     """
     session_id = ctx.browser_session_id
     if not session_id:
-        return
+        return None
     if session_id in _REFUSED_BROWSER_SESSIONS:
-        await retire_browser_session_id(ctx, session_id)
-        return
+        return 0
     try:
         remaining_seconds = await app.PERSISTENT_SESSIONS_MANAGER.seconds_until_fixed_deadline(
             session_id, ctx.organization_id
@@ -1204,15 +1213,25 @@ async def _drop_browser_session_id_at_its_fixed_deadline(ctx: AgentContext) -> N
             organization_id=ctx.organization_id,
             exc_info=True,
         )
-        return
+        return None
     if remaining_seconds is None or remaining_seconds >= _FIXED_DEADLINE_REPLACEMENT_MARGIN_SECONDS:
+        return None
+    return remaining_seconds
+
+
+async def _drop_browser_session_id_at_its_fixed_deadline(ctx: AgentContext) -> None:
+    """Drop a held id whose infrastructure is about to end it, so a replacement is created instead."""
+    session_id = ctx.browser_session_id
+    remaining_seconds = await ending_browser_seconds_left(ctx)
+    if remaining_seconds is None:
         return
-    LOG.info(
-        "Held browser session is at the deadline its infrastructure fixes; replacing it before use",
-        session_id=session_id,
-        organization_id=ctx.organization_id,
-        remaining_seconds=remaining_seconds,
-    )
+    if session_id not in _REFUSED_BROWSER_SESSIONS:
+        LOG.info(
+            "Held browser session is at the deadline its infrastructure fixes; replacing it before use",
+            session_id=session_id,
+            organization_id=ctx.organization_id,
+            remaining_seconds=remaining_seconds,
+        )
     # Stop using it, do not close it: the studio browser pane streams this same session, and it is
     # going to be torn down on its own deadline within the minute either way.
     await retire_browser_session_id(ctx, session_id)
@@ -1325,6 +1344,8 @@ def browser_session_acquisition_failure_sentence(failure: BuildTestConnectFailur
         return f"Browser session did not start: no available browser can start a session with {failure.diagnostic}."
     if failure.state == "browser_start_capacity":
         return build_test_connect_failure_sentence(failure)
+    if failure.state == "fixed_ip_incompatible":
+        return f"Browser session did not start: the saved login's fixed IP cannot be used here. {FIXED_IP_RECOVERY}"
     return "Failed to create browser session"
 
 
@@ -1643,9 +1664,6 @@ def _login_ip_seed(ctx: AgentContext) -> BuildTestBrowserSeed | None:
 async def ensure_browser_session(ctx: AgentContext) -> dict[str, Any] | None:
     async with browser_session_recovery(ctx):
         failure = await _provision_browser_session(ctx, seed=_login_ip_seed(ctx))
-        if failure is not None and failure.state == "fixed_ip_incompatible":
-            ctx.login_fixed_ip = None
-            failure = await _provision_browser_session(ctx)
         return None if failure is None else _browser_session_acquisition_failure_result(failure)
 
 
@@ -1654,14 +1672,6 @@ async def ensure_build_test_browser_session(
 ) -> dict[str, Any] | None:
     async with browser_session_recovery(ctx):
         failure = await _provision_browser_session(ctx, seed=seed, proxy_location=proxy_location)
-        if failure is not None and failure.state == "fixed_ip_incompatible" and seed and seed.proxy_session_id:
-            LOG.info("Starting the build-test browser again without the saved login's fixed IP")
-            # An ISP location or the profile's own address would ask for a fixed IP and be refused again.
-            failure = await _provision_browser_session(
-                ctx,
-                seed=replace(seed, proxy_session_id=None, inherit_profile_proxy=False),
-                proxy_location=None if proxy_location == ProxyLocation.RESIDENTIAL_ISP else proxy_location,
-            )
         return None if failure is None else _build_test_connect_failure_result(failure)
 
 
@@ -1975,7 +1985,6 @@ async def _replace_studio_browser(
         if isinstance(exc, SkyvernHTTPException) and app.AGENT_FUNCTION.is_fixed_ip_browser_session_incompatibility(
             exc
         ):
-            ctx.login_fixed_ip = None
             return BuildTestConnectFailure(state="fixed_ip_incompatible", retry_action=None)
         LOG.warning("Failed to create a replacement studio browser", exc_info=True)
         return BuildTestConnectFailure(state="provisioning_unavailable")
@@ -2197,8 +2206,6 @@ async def replace_browser_session(
             return BuildTestConnectFailure(state="provisioning_unavailable")
         await retire_browser_session_id(ctx, old_session_id)
         failure = await _provision_browser_session(ctx, seed=_login_ip_seed(ctx))
-        if failure is not None and failure.state == "fixed_ip_incompatible":
-            ctx.login_fixed_ip = None
         new_session_id = ctx.browser_session_id
         if failure is not None or not new_session_id:
             ctx.browser_session_id = old_session_id

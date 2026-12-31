@@ -43,7 +43,10 @@ export type TriggerCreatedCardSlotProps = Readonly<{
 }>;
 export type WorkflowRunMilestoneCardProps = Readonly<{
   workflowRunId: string;
+  hasLoginInput?: boolean;
   rerun?: Readonly<{ to: string; state?: unknown }>;
+  // Draw nothing, but stay mounted: what the card does on mount must not depend on the open tab.
+  hidden?: boolean;
 }>;
 
 export type EmberSkillPickerArgs = Readonly<{
@@ -149,6 +152,7 @@ export type StartRunOnMachine = (
 ) => Promise<string>;
 
 export type PageSlots = {
+  useOrganizationName?: () => string | null;
   credentialConsistentIp?: React.ComponentType<CredentialConsistentIpSlotProps>;
   powerBIDatasetPicker?: React.ComponentType<
     Readonly<{
@@ -232,8 +236,9 @@ export type PageSlots = {
   useAgentRowExtraActions?: (
     workflowPermanentId: string,
   ) => ReadonlyArray<RowActionItem>;
-  // A hook (called on every render of the block library): whether the agent has a Gmail trigger, on or off.
-  useWorkflowHasGmailTrigger?: (workflowPermanentId: string) => boolean;
+  // A hook (called on every render of the block library): the apps whose new emails start the agent, by catalog ID.
+  // An app counts also while its trigger is off.
+  useWorkflowEmailApps?: (workflowPermanentId: string) => ReadonlySet<string>;
   emberSkillSavedCard?: React.ComponentType<EmberSkillSavedCardProps>;
   // A hook (called on every render of the Ember composer) for the "/" skill picker.
   useEmberSkillPicker?: (args: EmberSkillPickerArgs) => EmberSkillPicker;

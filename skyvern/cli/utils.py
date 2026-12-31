@@ -9,6 +9,7 @@ from rich.panel import Panel
 from rich.progress import Progress, SpinnerColumn, TextColumn
 
 from skyvern.analytics import capture_setup_error, capture_setup_event
+from skyvern.cli.commands._tty import environment_for_commands
 from skyvern.cli.console import console
 from skyvern.utils.env_paths import resolve_backend_env_path, resolve_frontend_env_path
 
@@ -64,8 +65,9 @@ async def start_services(server_only: bool = False) -> None:
         capture_setup_event("services-start", extra_data={"server_only": server_only})
 
         # Start server in the background
+        env = environment_for_commands()
         server_process = await asyncio.create_subprocess_exec(
-            sys.executable, "-m", "skyvern.cli.commands", "run", "server"
+            sys.executable, "-m", "skyvern.cli.commands", "run", "server", env=env
         )
 
         # Give server a moment to start
@@ -73,7 +75,9 @@ async def start_services(server_only: bool = False) -> None:
 
         if not server_only:
             # Start UI in the background
-            ui_process = await asyncio.create_subprocess_exec(sys.executable, "-m", "skyvern.cli.commands", "run", "ui")
+            ui_process = await asyncio.create_subprocess_exec(
+                sys.executable, "-m", "skyvern.cli.commands", "run", "ui", env=env
+            )
 
         capture_setup_event("services-running", success=True, extra_data={"server_only": server_only})
         console.print("\n🎉 [bold green]Skyvern is now running![/bold green]")

@@ -42,6 +42,7 @@ LOG = structlog.get_logger()
 
 MICROSOFT_AUTHORIZE_ENDPOINT_TEMPLATE = "https://login.microsoftonline.com/{tenant}/oauth2/v2.0/authorize"
 MICROSOFT_TOKEN_ENDPOINT_TEMPLATE = "https://login.microsoftonline.com/{tenant}/oauth2/v2.0/token"
+_RECONNECT_ERRORS = ("invalid_grant", "interaction_required", "consent_required")
 
 MICROSOFT_OAUTH_SCOPE_PROFILE_OUTLOOK_MAIL = "outlook_mail"
 OUTLOOK_MAIL_SCOPES = ("Mail.Read", "offline_access", "openid", "profile", "User.Read")
@@ -51,6 +52,7 @@ MICROSOFT_OAUTH_SCOPE_PROFILE_OUTLOOK_MAIL_SEND_ORGANIZE = "outlook_mail_send_or
 MICROSOFT_OAUTH_SCOPE_PROFILE_POWERBI_DATASET_READ = "powerbi_dataset_read"
 POWERBI_DATASET_READ_SCOPE = "https://analysis.windows.net/powerbi/api/Dataset.Read.All"
 POWERBI_DATASET_READ_SCOPES = (POWERBI_DATASET_READ_SCOPE, "offline_access", "openid", "profile")
+MICROSOFT_OAUTH_SCOPE_PROFILE_ONEDRIVE_FILES = "onedrive_files"
 MICROSOFT_OAUTH_SCOPE_PROFILES: dict[str, tuple[str, ...]] = {
     MICROSOFT_OAUTH_SCOPE_PROFILE_OUTLOOK_MAIL: OUTLOOK_MAIL_SCOPES,
     # Unlike gmail_send it keeps Mail.Read, because the callback refuses any Outlook connection without it.
@@ -58,6 +60,23 @@ MICROSOFT_OAUTH_SCOPE_PROFILES: dict[str, tuple[str, ...]] = {
     MICROSOFT_OAUTH_SCOPE_PROFILE_OUTLOOK_MAIL_ORGANIZE: (*OUTLOOK_MAIL_SCOPES, "Mail.ReadWrite"),
     MICROSOFT_OAUTH_SCOPE_PROFILE_OUTLOOK_MAIL_SEND_ORGANIZE: (*OUTLOOK_MAIL_SCOPES, "Mail.Send", "Mail.ReadWrite"),
     MICROSOFT_OAUTH_SCOPE_PROFILE_POWERBI_DATASET_READ: POWERBI_DATASET_READ_SCOPES,
+    MICROSOFT_OAUTH_SCOPE_PROFILE_ONEDRIVE_FILES: (
+        "Files.ReadWrite.All",
+        "offline_access",
+        "openid",
+        "profile",
+        "User.Read",
+    ),
+}
+# The scope that tells one product's connections from another's. In order: the first profile whose scope a connection
+# has names the connection, so a product's plain profile comes before its wider ones.
+SCOPE_PROFILE_IDENTIFYING_SCOPES: dict[str, str] = {
+    MICROSOFT_OAUTH_SCOPE_PROFILE_POWERBI_DATASET_READ: "Dataset.Read.All",
+    MICROSOFT_OAUTH_SCOPE_PROFILE_ONEDRIVE_FILES: "Files.ReadWrite.All",
+    MICROSOFT_OAUTH_SCOPE_PROFILE_OUTLOOK_MAIL: "Mail.Read",
+    MICROSOFT_OAUTH_SCOPE_PROFILE_OUTLOOK_MAIL_SEND: "Mail.Read",
+    MICROSOFT_OAUTH_SCOPE_PROFILE_OUTLOOK_MAIL_ORGANIZE: "Mail.Read",
+    MICROSOFT_OAUTH_SCOPE_PROFILE_OUTLOOK_MAIL_SEND_ORGANIZE: "Mail.Read",
 }
 
 CONSENT_TTL_SECONDS = 600
@@ -263,9 +282,22 @@ def _matches_scope_profile(
 
 
 def scope_profile_from_scopes(scopes: list[str] | tuple[str, ...] | None) -> str:
-    if has_required_scopes(scopes, ["Dataset.Read.All"]):
-        return MICROSOFT_OAUTH_SCOPE_PROFILE_POWERBI_DATASET_READ
-    return MICROSOFT_OAUTH_SCOPE_PROFILE_OUTLOOK_MAIL
+    return next(
+        (
+            profile
+            for profile, identifying_scope in SCOPE_PROFILE_IDENTIFYING_SCOPES.items()
+            if has_required_scopes(scopes, [identifying_scope])
+        ),
+        MICROSOFT_OAUTH_SCOPE_PROFILE_OUTLOOK_MAIL,
+    )
+
+
+def base_scopes_by_identifying_scope() -> dict[str, list[str]]:
+    """The scopes a plain reconnect asks for, by the scope that identifies the connection's product."""
+    base: dict[str, list[str]] = {}
+    for profile, identifying_scope in SCOPE_PROFILE_IDENTIFYING_SCOPES.items():
+        base.setdefault(identifying_scope, scopes_for_profile(profile))
+    return base
 
 
 def email_from_id_token(id_token: str) -> str | None:
@@ -428,8 +460,7 @@ async def start_authorization(
             consent_expires_at=consent_expires_at,
             consent_code_verifier=code_verifier,
             now=now,
-            outlook_scopes=scopes_for_profile(MICROSOFT_OAUTH_SCOPE_PROFILE_OUTLOOK_MAIL),
-            powerbi_scopes=list(POWERBI_DATASET_READ_SCOPES),
+            base_scopes=base_scopes_by_identifying_scope(),
             requested_scopes=requested_scopes,
             consent_app_origin=app_origin,
             requesting_user_id=initiator_id,
@@ -540,7 +571,7 @@ async def _post_token_form(data: dict[str, str]) -> dict:
             error = payload.get("error")
         except ValueError:
             payload = {}
-        if response.status_code in (400, 401) and error == "invalid_grant":
+        if response.status_code in (400, 401) and error in _RECONNECT_ERRORS:
             raise MicrosoftOAuthError(
                 "Microsoft authorization expired or was revoked. Reconnect the Microsoft account.",
                 status_code=response.status_code,
@@ -731,7 +762,7 @@ async def refresh_and_rotate(
     try:
         token_data = await refresh_access_token(credential_secrets.refresh_token, credential_secrets.scopes)
     except MicrosoftOAuthError as exc:
-        if exc.error_code == "invalid_grant":
+        if exc.error_code in _RECONNECT_ERRORS:
             await _mark_credential_expired(organization_id, credential_id, credential_secrets.encrypted_refresh_token)
         raise
     access_token = token_data.get("access_token")

@@ -4,16 +4,23 @@ from datetime import UTC, datetime
 
 import pytest
 
+from skyvern.forge.sdk.ember.context import EmberContext
 from skyvern.forge.sdk.ember.repair_origin_run import (
     OriginExecutionSettings,
     OriginOutputRefusal,
+    SelectedOutputSource,
     bank_completed_outputs,
 )
-from skyvern.forge.sdk.ember.tools.frontier import _plan_frontier, selected_output_run_refusal
+from skyvern.forge.sdk.ember.tools.frontier import (
+    _plan_frontier,
+    selected_output_run_refusals,
+    upstream_outputs_not_supplied,
+)
 from skyvern.forge.sdk.schemas.workflow_runs import WorkflowRunBlock
 from skyvern.forge.sdk.workflow.models.block import CodeBlock
 from skyvern.forge.sdk.workflow.models.parameter import (
     ContextParameter,
+    CredentialParameter,
     OutputParameter,
     WorkflowParameter,
     WorkflowParameterType,
@@ -111,14 +118,14 @@ def _plan(source: Workflow, *, declared: bool = False):
 def test_changed_transitive_input_refuses_stale_completed_value(declared: bool) -> None:
     ctx, candidate, plan = _plan(_workflow(declared=declared), declared=declared)
     assert plan[0] == ["consumer"] and plan[1] == {"double": {"doubled": 14}}
-    refusal = selected_output_run_refusal(
+    refusal = selected_output_run_refusals(
         ctx,
         ctx.frontier_selected_output_sources,
         candidate,
         {"count": 8},
         "consumer",
         execution_settings=OriginExecutionSettings.of(candidate),
-    )
+    ).get("double")
     assert refusal is not None and refusal.reason == OriginOutputRefusal.CHANGED_INPUT
     assert refusal.block_label == "double" and refusal.parameter_key == "count"
 
@@ -142,14 +149,14 @@ def test_upstream_browser_predecessor_changes_refuse_cached_outputs(change: str)
                 ),
             ),
         )
-    refusal = selected_output_run_refusal(
+    refusal = selected_output_run_refusals(
         ctx,
         ctx.frontier_selected_output_sources,
         candidate,
         {"count": 7},
         "consumer",
         execution_settings=OriginExecutionSettings.of(candidate),
-    )
+    ).get("double")
     assert refusal is not None and refusal.reason == OriginOutputRefusal.CHANGED_PRODUCER
     assert refusal.block_label == "double"
     labels, seed, _, _ = _plan_frontier(
@@ -171,14 +178,14 @@ def test_implicit_browser_predecessor_inputs_require_matching_recorded_values(mi
     if missing_custody:
         # A matching default is not evidence of the inputs used by the source run.
         ctx.frontier_selected_output_sources["double"].snapshot.input_values.clear()
-    refusal = selected_output_run_refusal(
+    refusal = selected_output_run_refusals(
         ctx,
         ctx.frontier_selected_output_sources,
         candidate,
         {"count": 7 if missing_custody else 8},
         "consumer",
         execution_settings=OriginExecutionSettings.of(candidate),
-    )
+    ).get("double")
     assert refusal is not None and refusal.reason == OriginOutputRefusal.CHANGED_INPUT
     assert refusal.parameter_key == "count"
 
@@ -193,14 +200,14 @@ def test_context_parameter_source_preserves_transitive_input_custody(templated: 
     middle.code = "result = {{ input_alias }} * 2" if templated else "result = input_alias * 2"
     ctx, candidate, plan = _plan(source)
     assert plan[1] == {"double": {"doubled": 14}}
-    refusal = selected_output_run_refusal(
+    refusal = selected_output_run_refusals(
         ctx,
         ctx.frontier_selected_output_sources,
         candidate,
         {"count": 8},
         "consumer",
         execution_settings=OriginExecutionSettings.of(candidate),
-    )
+    ).get("double")
     assert refusal is not None and refusal.reason == OriginOutputRefusal.CHANGED_INPUT
     assert refusal.parameter_key == "count"
 
@@ -244,7 +251,7 @@ def _loop_workflow(*, nested_dependency: bool = False) -> Workflow:
     return source
 
 
-def _bank_loop_rows(source: Workflow):
+def _bank_loop_rows(source: Workflow) -> EmberContext:
     ctx = make_ember_ctx()
     row = WorkflowRunBlock(
         workflow_run_block_id="rows_block",
@@ -268,6 +275,48 @@ def _bank_loop_rows(source: Workflow):
         settings=OriginExecutionSettings.of(source),
     )
     return ctx
+
+
+def test_a_refused_output_is_left_out_of_the_seed_without_taking_the_good_one_with_it() -> None:
+    """Catches a stale verified output that is dispatched anyway, or that costs the step its other outputs."""
+    source = _loop_workflow()
+    source.workflow_definition.blocks[-1].code = "result = [{{ rows_output }}, {{ iterate_output }}]"
+    ctx = _bank_loop_rows(source)
+    before_the_edit = source.model_copy(deep=True)
+    before_the_edit.workflow_definition.blocks[1].loop_blocks[0].code = "result = 0"
+    carrier = bank_completed_outputs(
+        ctx.repair_origin_outputs,
+        workflow_run_id="earlier",
+        created_at=NOW,
+        definition=before_the_edit.workflow_definition,
+        run_blocks=[
+            WorkflowRunBlock(
+                workflow_run_block_id="iterate_block",
+                workflow_run_id="earlier",
+                organization_id="org",
+                block_type="for_loop",
+                label="iterate",
+                status="completed",
+                output=["stale"],
+                created_at=NOW,
+                modified_at=NOW,
+            )
+        ],
+        output_parameter_rows=[],
+        seeded_only_labels=frozenset(),
+        settings=OriginExecutionSettings.of(source),
+    )
+    carrier.verified_sources["iterate"] = SelectedOutputSource(
+        "iterate", "earlier", "verified", carrier.sources["earlier"].snapshot
+    )
+    ctx.repair_origin_outputs = carrier
+    ctx.verified_block_outputs = {"iterate": ["stale"]}
+
+    labels, seed, _, _ = _plan_frontier(ctx, ["tail"], source.workflow_definition, source.workflow_definition)
+
+    assert (labels, seed) == (["tail"], {"rows": [1, 2]})
+    missing = upstream_outputs_not_supplied(labels, seed, source.workflow_definition, ctx.frontier_output_refusals)
+    assert [(item.block_label, item.reason) for item in missing] == [("iterate", "changed_producer")]
 
 
 @pytest.mark.parametrize("verified_resume", [False, True])
@@ -297,15 +346,39 @@ def test_missing_nested_producer_receipt_restores_the_complete_requested_prefix(
     assert ctx.frontier_origin_output_refusal.block_label == "child"
 
 
-@pytest.mark.parametrize("change", ["nested_config", "nested_input"])
-def test_completed_value_with_unprovable_nested_dependency_is_not_reused(change: str) -> None:
-    from skyvern.forge.sdk.ember.repair_origin_run import SelectedOutputSource
-
+@pytest.mark.parametrize(
+    ("change", "reason"),
+    [
+        ("nested_config", OriginOutputRefusal.CHANGED_PRODUCER),
+        ("nested_input", OriginOutputRefusal.CHANGED_INPUT),
+        ("saved_login_input", OriginOutputRefusal.CHANGED_INPUT),
+        ("login_account_input", OriginOutputRefusal.CHANGED_INPUT),
+        ("file_of_that_run", OriginOutputRefusal.EARLIER_RUN_FILE_PATH),
+        (None, None),
+    ],
+)
+def test_a_value_read_from_a_nested_step_is_reused_only_while_nothing_it_came_from_changed(
+    change: str | None, reason: OriginOutputRefusal | None
+) -> None:
     source = _loop_workflow(nested_dependency=True)
     count = source.workflow_definition.parameters[0]
     child = source.workflow_definition.blocks[1].loop_blocks[0]
-    child.parameters = [count]
-    child.code = "result = count"
+    if change == "saved_login_input":
+        source.browser_profile_key = "{{ count }}"
+    elif change == "login_account_input":
+        login = CredentialParameter(
+            key="login",
+            credential_parameter_id="cp_login",
+            workflow_id="workflow",
+            credential_id="count",
+            created_at=NOW,
+            modified_at=NOW,
+        )
+        source.workflow_definition.parameters.append(login)
+        child.parameters = [login]
+    else:
+        child.parameters = [count]
+        child.code = "result = count"
     ctx = _bank_loop_rows(source)
     tail_row = WorkflowRunBlock(
         workflow_run_block_id="tail_block",
@@ -314,7 +387,7 @@ def test_completed_value_with_unprovable_nested_dependency_is_not_reused(change:
         block_type="code",
         label="tail",
         status="completed",
-        output={"value": 7},
+        output={"file_path": "/downloads/run/a.csv"} if change == "file_of_that_run" else {"value": 7},
         created_at=NOW,
         modified_at=NOW,
     )
@@ -333,17 +406,18 @@ def test_completed_value_with_unprovable_nested_dependency_is_not_reused(change:
     candidate = source.model_copy(deep=True)
     if change == "nested_config":
         candidate.workflow_definition.blocks[1].loop_blocks[0].code = "result = count + 1"
-    resolved = {"count": 8 if change == "nested_input" else 7}
-    refusal = selected_output_run_refusal(
+    resolved = {"count": 8 if reason == OriginOutputRefusal.CHANGED_INPUT else 7}
+    refusal = selected_output_run_refusals(
         ctx,
         {"tail": receipt},
         candidate,
         resolved,
         "tail",
         execution_settings=OriginExecutionSettings.of(candidate),
-    )
-    assert refusal is not None and refusal.reason == OriginOutputRefusal.CHANGED_PRODUCER
-    assert refusal.block_label == "tail" and refusal.origin_workflow_run_id == "run"
+    ).get("tail")
+    assert (refusal and refusal.reason) == reason
+    if refusal is not None:
+        assert refusal.block_label == "tail" and refusal.origin_workflow_run_id == "run"
 
 
 @pytest.mark.parametrize("verified", [False, True])

@@ -1,8 +1,8 @@
 """Deterministic AST denylist over agent-written code blocks, enforced at authoring and at runtime pre-dispatch.
-Denies `page.request`, `page.context` and the dynamic attribute/namespace builtins that reach them, because
-agent-written code may be prompt-injected and those members act outside the page (HTTP sent from the worker process,
-a whole-session export that includes httpOnly cookies, browser state changed for later steps); a guardrail on one
-code path, not a sandbox, and no limit on what a person's own block may read, which `code_block_sensitive_code`
+Denies `page.request`, `page.context`, `route.fetch` and the dynamic attribute/namespace builtins that reach them,
+because agent-written code may be prompt-injected and those members act outside the page (HTTP sent from the worker
+process, a whole-session export that includes httpOnly cookies, browser state changed for later steps); a guardrail on
+one code path, not a sandbox, and no limit on what a person's own block may read, which `code_block_sensitive_code`
 warns its author about."""
 
 from __future__ import annotations
@@ -16,12 +16,14 @@ from dataclasses import dataclass
 _AUTHOR_ATTR_REASONS = {
     "request": "AUTHOR_PAGE_REQUEST",
     "context": "AUTHOR_PAGE_CONTEXT",
+    "fetch": "AUTHOR_PAGE_ROUTE_FETCH",
 }
 _RUNTIME_ATTR_REASONS = {
     "request": "RUNTIME_PAGE_REQUEST",
     "context": "RUNTIME_PAGE_CONTEXT",
+    "fetch": "RUNTIME_PAGE_ROUTE_FETCH",
 }
-DENIED_PAGE_MEMBERS = tuple(_AUTHOR_ATTR_REASONS)
+DENIED_PAGE_MEMBERS = ("page.request", "page.context", "route.fetch")
 _DYNAMIC_ATTRIBUTE_BUILTINS = frozenset({"getattr", "setattr", "delattr", "vars", "globals", "locals"})
 _AUTHOR_DYNAMIC_ATTRIBUTE_REASON = "AUTHOR_DYNAMIC_ATTRIBUTE"
 _RUNTIME_DYNAMIC_ATTRIBUTE_REASON = "RUNTIME_DYNAMIC_ATTRIBUTE"
@@ -132,11 +134,12 @@ class _SlotViolation:
 
 
 def rendering_introduced_security_errors(
-    *, label: str, authored_code: str | None, rendered_code: str
+    *, label: str, authored_code: str | None, rendered_code: str, inputs: Collection[str] = ()
 ) -> list[CodeBlockSecurityError]:
     """Refuse a render whose parameter values contributed anything but literals. `authored_code` is the same template
     rendered under the same control flow with every value slot replaced by a numbered inert slot; None fails closed.
-    Byte equality of the two renders is never a pass: a value equal to the marker produces identical text."""
+    Byte equality of the two renders is never a pass: a value equal to the marker produces identical text. `inputs` are
+    the names that stand for a value the block gets as an input."""
     try:
         # Read the code as both executors do: they remove a common indent first.
         rendered_tree = ast.parse(textwrap.dedent(rendered_code))
@@ -148,7 +151,9 @@ def rendering_introduced_security_errors(
         authored_tree = ast.parse(textwrap.dedent(authored_code))
     except SyntaxError:
         return [_error(label, _PARAMETER_CODE_REASON)]
-    violation = _first_slot_violation(authored_tree, rendered_tree)
+    # A name that the template already says isn't one that this rendering put in.
+    inputs = [name for name in inputs if name not in authored_code]
+    violation = _first_slot_violation(authored_tree, rendered_tree, inputs)
     if violation is None:
         return []
     expressions = authored_code.slot_expressions if isinstance(authored_code, SlottedReference) else ()
@@ -160,11 +165,11 @@ def rendering_introduced_security_errors(
     return [_parameter_code_error(label, expression=expression, rendered_json=violation.rendered_json)]
 
 
-def _first_slot_violation(authored: ast.AST, rendered: ast.AST) -> _SlotViolation | None:
+def _first_slot_violation(authored: ast.AST, rendered: ast.AST, inputs: Collection[str]) -> _SlotViolation | None:
     if isinstance(authored, ast.Name) and is_inert_slot(authored.id):
-        if _is_literal(rendered):
+        if _is_literal(rendered, names=inputs):
             return None
-        return _SlotViolation(_slot_index(authored.id), _is_literal(rendered, json_names=True))
+        return _SlotViolation(_slot_index(authored.id), _is_literal(rendered, names={*inputs, *_JSON_ONLY_NAMES}))
     if isinstance(authored, ast.Constant) and isinstance(authored.value, str) and INERT_SLOT_NAME in authored.value:
         if isinstance(rendered, ast.Constant) and isinstance(rendered.value, str):
             return None
@@ -176,7 +181,7 @@ def _first_slot_violation(authored: ast.AST, rendered: ast.AST) -> _SlotViolatio
         if isinstance(authored_value, ast.AST):
             if not isinstance(rendered_value, ast.AST):
                 return _SlotViolation(None, False)
-            violation = _first_slot_violation(authored_value, rendered_value)
+            violation = _first_slot_violation(authored_value, rendered_value, inputs)
             if violation is not None:
                 return violation
         elif isinstance(authored_value, list):
@@ -186,7 +191,7 @@ def _first_slot_violation(authored: ast.AST, rendered: ast.AST) -> _SlotViolatio
                 if isinstance(authored_item, ast.AST):
                     if not isinstance(rendered_item, ast.AST):
                         return _SlotViolation(None, False)
-                    violation = _first_slot_violation(authored_item, rendered_item)
+                    violation = _first_slot_violation(authored_item, rendered_item, inputs)
                     if violation is not None:
                         return violation
                 elif authored_item != rendered_item:
@@ -201,19 +206,17 @@ def _slot_index(text: str) -> int | None:
     return int(match.group(1)) if match else None
 
 
-def _is_literal(node: ast.AST, *, json_names: bool = False) -> bool:
-    if isinstance(node, ast.Constant):
-        return True
-    if json_names and isinstance(node, ast.Name) and node.id in _JSON_ONLY_NAMES:
+def _is_literal(node: ast.AST, *, names: Collection[str]) -> bool:
+    if isinstance(node, ast.Constant) or (isinstance(node, ast.Name) and node.id in names):
         return True
     if isinstance(node, (ast.List, ast.Tuple, ast.Set)):
-        return all(_is_literal(element, json_names=json_names) for element in node.elts)
+        return all(_is_literal(element, names=names) for element in node.elts)
     if isinstance(node, ast.Dict):
-        return all(key is not None and _is_literal(key, json_names=json_names) for key in node.keys) and all(
-            _is_literal(value, json_names=json_names) for value in node.values
+        return all(key is not None and _is_literal(key, names=names) for key in node.keys) and all(
+            _is_literal(value, names=names) for value in node.values
         )
     if isinstance(node, ast.UnaryOp) and isinstance(node.op, (ast.USub, ast.UAdd)):
-        return _is_literal(node.operand, json_names=json_names)
+        return _is_literal(node.operand, names=names)
     return False
 
 
@@ -273,6 +276,8 @@ def _surface_for_reason(reason_code: str) -> str:
         return "page.request"
     if reason_code.endswith("PAGE_CONTEXT"):
         return "page.context"
+    if reason_code.endswith("ROUTE_FETCH"):
+        return "route.fetch"
     if reason_code.endswith("DYNAMIC_ATTRIBUTE"):
         return f"dynamic attribute access ({'/'.join(sorted(_DYNAMIC_ATTRIBUTE_BUILTINS))})"
     if reason_code == _PARAMETER_CODE_REASON:
@@ -282,7 +287,7 @@ def _surface_for_reason(reason_code: str) -> str:
 
 def denial_reason(reason_code: str) -> str | None:
     """Why the denylist refuses the member behind `reason_code`; None for a refusal that names no member."""
-    if reason_code.endswith("PAGE_REQUEST"):
+    if reason_code.endswith(("PAGE_REQUEST", "ROUTE_FETCH")):
         return _PAGE_REQUEST_DENIAL
     if reason_code.endswith("PAGE_CONTEXT"):
         return _PAGE_CONTEXT_DENIAL

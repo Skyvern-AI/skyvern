@@ -19,13 +19,13 @@ from html import escape
 from html.parser import HTMLParser
 from io import BytesIO
 from pathlib import Path
-from typing import TYPE_CHECKING, Any, Literal, NamedTuple
+from typing import TYPE_CHECKING, Any, Literal, NamedTuple, TypeVar
 
 import structlog
 from opentelemetry import trace as otel_trace
 from PIL import Image
 from playwright._impl._errors import Error as PlaywrightError
-from playwright.async_api import ElementHandle, Frame, Locator, Page
+from playwright.async_api import CDPSession, ElementHandle, Frame, Locator, Page
 
 from skyvern.config import settings as readiness_settings
 from skyvern.constants import PAGE_CONTENT_TIMEOUT, SKYVERN_DIR
@@ -90,6 +90,7 @@ def mask_otp_values_in_html(source: str) -> str:
         def __init__(self) -> None:
             super().__init__(convert_charrefs=False)
             self.minimum = 0
+            self.part_sizes: set[str] = set()
             self.nodes: list[dict[str, Any]] = []
             self.stack: list[int] = []
 
@@ -100,7 +101,8 @@ def mask_otp_values_in_html(source: str) -> str:
                     self.minimum = int(attributes.get("data-skyvern-otp-filled") or "0")
                 except ValueError:
                     self.minimum = 0
-            eligible = False
+                self.part_sizes = set((attributes.get("data-skyvern-otp-parts") or "").split())
+            size = 0
             if tag == "input":
                 raw_maxlength = attributes.get("maxlength")
                 try:
@@ -115,17 +117,20 @@ def mask_otp_values_in_html(source: str) -> str:
                     or "[0-9]" in pattern
                     or bool(re.fullmatch(r"[0-9]+", pattern))
                 )
-                eligible = (attributes.get("type") or "text").lower() in {"text", "number", "tel", "password"} and (
+                if (attributes.get("type") or "text").lower() in {"text", "number", "tel", "password"} and (
                     maxlength == 1 or maxlength is None and digit_constraint
-                )
+                ):
+                    size = 1
+                elif maxlength is not None and str(maxlength) in self.part_sizes:
+                    size = maxlength
             line, column = self.getpos()
             self.nodes.append(
                 {
                     "tag": tag,
                     "attrs": attrs,
                     "parent": self.stack[-1] if self.stack else None,
-                    "eligible": eligible,
-                    "count": int(eligible),
+                    "eligible": size > 0,
+                    "count": size,
                     "start": offsets[line - 1] + column,
                     "raw": self.get_starttag_text() or "",
                     "group": False,
@@ -185,6 +190,17 @@ SECRET_VISUAL_MASK_ATTRIBUTE = "data-skyvern-secret-mask"
 SECRET_VISUAL_MASK_CSS_RULE = '[data-skyvern-secret-mask="true"] { -webkit-text-security: disc !important; }'
 SECRET_VISUAL_MASK_BLUR_FILTER = "blur(6px)"
 
+# For an editable element whose text the page has to keep: dots change its innerText, which a site can send. A black
+# box at any text size, and transparent text where it sticks out: a clip or a mask would take the clicks there away.
+_SECRET_VISUAL_BOX_ATTRIBUTE = "data-skyvern-secret-box"
+_SECRET_VISUAL_BOX_CSS = (
+    "background: #000 !important; filter: brightness(0) !important; transition: none !important; "
+    "-webkit-text-fill-color: transparent !important; text-shadow: none !important;"
+)
+_SECRET_VISUAL_MASK_STYLESHEET = (
+    f'{SECRET_VISUAL_MASK_CSS_RULE} [{_SECRET_VISUAL_BOX_ATTRIBUTE}="true"] {{ {_SECRET_VISUAL_BOX_CSS} }}'
+)
+
 _SECRET_VISUAL_MASK_BODY = f"""
     const ownerDocument = element.ownerDocument;
     if (!ownerDocument) {{
@@ -203,21 +219,29 @@ _SECRET_VISUAL_MASK_BODY = f"""
             (ownerDocument.head || ownerDocument.documentElement).appendChild(style);
         }}
     }}
-    style.textContent = {json.dumps(SECRET_VISUAL_MASK_CSS_RULE)};
+    style.textContent = {json.dumps(_SECRET_VISUAL_MASK_STYLESHEET)};
 
-    element.setAttribute({json.dumps(SECRET_VISUAL_MASK_ATTRIBUTE)}, "true");
+    const box = 'input[maxlength="1"]';
+    for (const field of everyBox && element.matches(box) ? root.querySelectorAll(box) : [element]) {{
+        if (keepText && !field.matches("input, textarea")) {{
+            field.setAttribute({json.dumps(_SECRET_VISUAL_BOX_ATTRIBUTE)}, "true");
+            field.style.cssText += {json.dumps(_SECRET_VISUAL_BOX_CSS)};
+            continue;
+        }}
+        field.setAttribute({json.dumps(SECRET_VISUAL_MASK_ATTRIBUTE)}, "true");
 
-    const elementTagName = element.tagName ? element.tagName.toLowerCase() : "";
-    if (elementTagName !== "input" && elementTagName !== "textarea") {{
-        element.style.filter = {json.dumps(SECRET_VISUAL_MASK_BLUR_FILTER)};
-    }} else {{
-        // Also set through the CSSOM, which a CSP that refuses the injected <style> does not block.
-        element.style.setProperty("-webkit-text-security", "disc", "important");
+        const fieldTagName = field.tagName ? field.tagName.toLowerCase() : "";
+        if (fieldTagName !== "input" && fieldTagName !== "textarea") {{
+            field.style.filter = {json.dumps(SECRET_VISUAL_MASK_BLUR_FILTER)};
+        }} else {{
+            // Also set through the CSSOM, which a CSP that refuses the injected <style> does not block.
+            field.style.setProperty("-webkit-text-security", "disc", "important");
+        }}
     }}
 """
 
 SECRET_VISUAL_MASK_SCRIPT = f"""
-    (element) => {{
+    (element, everyBox = false, keepText = false) => {{
         // Text aimed at a label, or at something inside one, lands in the control the label names.
         if (!element.isContentEditable && !["INPUT", "TEXTAREA", "SELECT"].includes(element.tagName)) {{
             const label = element.closest ? element.closest("label") : null;
@@ -228,6 +252,10 @@ SECRET_VISUAL_MASK_SCRIPT = f"""
         {_SECRET_VISUAL_MASK_BODY}
     }}
 """
+
+# For a whole code that goes into the first box: a page with a box for each character spreads it over all of them.
+SECRET_VISUAL_MASK_EVERY_BOX_SCRIPT = f"(element) => ({SECRET_VISUAL_MASK_SCRIPT})(element, true)"
+SECRET_VISUAL_MASK_KEEP_TEXT_SCRIPT = f"(element) => ({SECRET_VISUAL_MASK_SCRIPT})(element, true, true)"
 
 # A focused element inside an open shadow root leaves only its host active in the document.
 _FOCUSED_ELEMENT_JS = """
@@ -240,7 +268,7 @@ _FOCUSED_ELEMENT_JS = """
 _FOCUSED_ELEMENT_SCRIPT = f"() => {{ {_FOCUSED_ELEMENT_JS} return element; }}"
 
 _SECRET_VISUAL_MASK_ACTIVE_ELEMENT_SCRIPT = f"""
-    () => {{
+    ([skipPasswordInput, everyBox, keepText] = [true, false, false]) => {{
         {_FOCUSED_ELEMENT_JS}
         if (!element) {{
             return false;
@@ -253,7 +281,8 @@ _SECRET_VISUAL_MASK_ACTIVE_ELEMENT_SCRIPT = f"""
             return false;
         }}
         if (
-            activeElementTagName === "input"
+            skipPasswordInput
+            && activeElementTagName === "input"
             && String(element.getAttribute("type") || "").toLowerCase() === "password"
         ) {{
             return true;
@@ -265,7 +294,9 @@ _SECRET_VISUAL_MASK_ACTIVE_ELEMENT_SCRIPT = f"""
 """
 
 
-async def apply_secret_visual_mask_to_active_element(page: Page) -> None:
+async def apply_secret_visual_mask_to_active_element(
+    page: Page, *, skip_password_input: bool = True, every_box: bool = False, keep_text: bool = False
+) -> None:
     try:
         # A focused field inside a frame leaves only the frame element active in the parent document, so follow
         # focus down to the document that holds the field. Each step enters a child frame, so the walk ends.
@@ -278,7 +309,11 @@ async def apply_secret_visual_mask_to_active_element(page: Page) -> None:
             if child is None:
                 break
             frame = child
-        if not await SkyvernFrame.evaluate(frame=frame, expression=_SECRET_VISUAL_MASK_ACTIVE_ELEMENT_SCRIPT):
+        if not await SkyvernFrame.evaluate(
+            frame=frame,
+            expression=_SECRET_VISUAL_MASK_ACTIVE_ELEMENT_SCRIPT,
+            arg=[skip_password_input, every_box, keep_text],
+        ):
             LOG.info("Secret visual mask found no focused field to mask")
     except Exception:
         LOG.warning("Failed to apply secret visual mask to active element", exc_info=True)
@@ -299,7 +334,12 @@ _IS_PASSWORD_INPUT_SCRIPT = """(el) => {
 
 
 async def apply_secret_visual_mask_to_locator(
-    locator: Locator, *, timeout: float, skip_password_input: bool = False
+    locator: Locator,
+    *,
+    timeout: float | None,
+    skip_password_input: bool = False,
+    every_box: bool = False,
+    keep_text: bool = False,
 ) -> None:
     # Waits for the field as long as the write that follows would, so a late render cannot outlast the mask and
     # take the value unmasked; a field that never comes raises here, as the write would have.
@@ -311,9 +351,12 @@ async def apply_secret_visual_mask_to_locator(
                 return
     # A field that detaches or re-renders mid-evaluation fails the first attempt; the retry re-resolves the
     # locator to the element the write will also reach. Each attempt is capped, since the field has attached.
+    script = SECRET_VISUAL_MASK_EVERY_BOX_SCRIPT if every_box else SECRET_VISUAL_MASK_SCRIPT
+    if keep_text:
+        script = SECRET_VISUAL_MASK_KEEP_TEXT_SCRIPT
     for attempt in range(2):
         try:
-            await locator.evaluate(SECRET_VISUAL_MASK_SCRIPT, timeout=_SECRET_VISUAL_MASK_TIMEOUT_MS)
+            await locator.evaluate(script, timeout=_SECRET_VISUAL_MASK_TIMEOUT_MS)
             return
         except Exception:
             if attempt:
@@ -1146,6 +1189,7 @@ class _CaptureDeadline:
     animations: Literal["allow", "disabled"] = "disabled"
     record_health: bool = True
     primary_stalled: bool = False
+    on_unanswered: Callable[[UnansweredRawCapture], None] | None = None
 
     def remaining_ms(self) -> int:
         # Never 0: Playwright reads a zero timeout as no timeout at all.
@@ -1185,6 +1229,13 @@ async def _restore_invalid_viewport_before_screenshot(page: Page) -> None:
     await page.set_viewport_size(restored_viewport)
 
 
+async def _cover_values_before_picture(page: Page) -> None:
+    # Imported here because that module imports this one.
+    from skyvern.webeye.redacted_screen_mask import cover_before_picture
+
+    await cover_before_picture(page)
+
+
 async def _page_screenshot_helper(
     page: Page,
     file_path: str | None = None,
@@ -1204,6 +1255,7 @@ async def _page_screenshot_helper(
         except Exception:
             pass
     try:
+        await _cover_values_before_picture(page)
         return await _control_screenshot(
             page=page,
             file_path=file_path,
@@ -1512,6 +1564,104 @@ class _RescueTimedOut:
 _RESCUE_TIMED_OUT = _RescueTimedOut()
 
 
+_T = TypeVar("_T")
+
+
+async def _wait_out(task: asyncio.Future[_T]) -> bool:
+    """Wait for ``task`` without cancelling it and retrieve its outcome; returns whether the waiter was cancelled."""
+    cancelled = False
+    while not task.done():
+        try:
+            await asyncio.wait([task])
+        except asyncio.CancelledError:
+            cancelled = True
+    if not task.cancelled():
+        task.exception()
+    return cancelled
+
+
+async def _detach_rescue_session(
+    session: CDPSession,
+    *,
+    page: Page,
+    engine_selection: BrowserEngineSelection | None,
+    timeout: float,
+    record_health: bool,
+) -> None:
+    """Detach on its own bound, since cancelling it sooner would leave a wedged session open browser-side. A cancelled
+    health-silent caller waits it out through repeated cancellation; any other caller drains it once."""
+    failure_log = LOG.warning if record_health else LOG.info
+
+    async def detach_with_observation() -> None:
+        detach_start = time.time()
+        try:
+            await asyncio.wait_for(session.detach(), timeout=timeout)
+        except Exception as exc:
+            # Same precedence as the capture/rescue classifier: a selected-engine target closure
+            # is TARGET_CLOSED, else a builtin/selected-engine timeout is TIMEOUT, else ERROR.
+            if _is_screenshot_target_closed(exc, engine_selection) or page.is_closed():
+                detach_outcome = ScreenshotOutcome.TARGET_CLOSED
+            elif isinstance(exc, TimeoutError) or is_engine_timeout(exc, engine_selection):
+                detach_outcome = ScreenshotOutcome.TIMEOUT
+            else:
+                detach_outcome = ScreenshotOutcome.ERROR
+            failure_log(
+                "Raw CDP rescue screenshot detach failed",
+                **_screenshot_observation_fields(
+                    primitive=ScreenshotPrimitive.CDP_RESCUE,
+                    stage=ScreenshotStage.DETACH,
+                    outcome=detach_outcome,
+                    elapsed_ms=(time.time() - detach_start) * 1000,
+                    timeout_budget_ms=timeout * 1000,
+                ),
+            )
+            raise
+
+    detach_task = asyncio.create_task(detach_with_observation())
+    if record_health:
+        with contextlib.suppress(Exception):
+            try:
+                await asyncio.shield(detach_task)
+            except asyncio.CancelledError:
+                with contextlib.suppress(Exception):
+                    await detach_task
+                raise
+        return
+    if await _wait_out(detach_task):
+        raise asyncio.CancelledError
+
+
+@dataclasses.dataclass(eq=False)
+class UnansweredRawCapture:
+    """A health-silent raw capture the browser had not answered by its deadline, still attached on its CDP session."""
+
+    request: asyncio.Task[dict[str, Any]]
+    session: CDPSession
+    page: Page
+    engine_selection: BrowserEngineSelection | None
+    released: bool = False
+
+    def answered(self) -> bool:
+        return self.request.done()
+
+    async def release(self) -> None:
+        """Drop the request and its late frame, then detach the session; a cancelled caller still detaches first."""
+        if self.released:
+            return
+        self.released = True
+        self.request.cancel()
+        cancelled = await _wait_out(self.request)
+        await _detach_rescue_session(
+            self.session,
+            page=self.page,
+            engine_selection=self.engine_selection,
+            timeout=_CDP_RESCUE_RAW_FIRST_DETACH_RESERVE_SECONDS,
+            record_health=False,
+        )
+        if cancelled:
+            raise asyncio.CancelledError
+
+
 async def _cdp_rescue_screenshot(
     page: Page,
     file_path: str | None,
@@ -1531,6 +1681,8 @@ async def _cdp_rescue_screenshot(
     failure_log = LOG.warning if record_health else LOG.info
     work_end: float | None = None
     cleanup_end: float | None = None
+    on_unanswered = capture.on_unanswered if capture is not None else None
+    request: asyncio.Task[dict[str, Any]] | None = None
 
     def _fields(reached: ScreenshotStage, outcome: ScreenshotOutcome) -> dict[str, Any]:
         return _screenshot_observation_fields(
@@ -1599,7 +1751,12 @@ async def _cdp_rescue_screenshot(
                 "captureBeyondViewport": False,
                 **({} if record_health else {"optimizeForSpeed": True}),
             }
-            result = await session.send("Page.captureScreenshot", params)
+            if on_unanswered is None:
+                result = await session.send("Page.captureScreenshot", params)
+            else:
+                # Shielded so a deadline leaves the request outstanding for the caller instead of abandoning it.
+                request = asyncio.create_task(session.send("Page.captureScreenshot", params))
+                result = await asyncio.shield(request)
         stage = ScreenshotStage.VALIDATION
         data = base64.b64decode(result.get("data", ""), validate=False)
         if not data.startswith((_PNG_SIGNATURE, _JPEG_SIGNATURE)):
@@ -1627,48 +1784,37 @@ async def _cdp_rescue_screenshot(
             exc_info=record_health,
             **_fields(stage, outcome),
         )
+        if (
+            on_unanswered is not None
+            and request is not None
+            and not request.done()
+            and session is not None
+            and stage == ScreenshotStage.CAPTURE
+            and outcome == ScreenshotOutcome.TIMEOUT
+        ):
+            on_unanswered(
+                UnansweredRawCapture(request=request, session=session, page=page, engine_selection=engine_selection)
+            )
+            request = None
+            session = None
         return _RESCUE_TIMED_OUT if outcome == ScreenshotOutcome.TIMEOUT else None
     finally:
-        # Owned cleanup: detach is synchronously awaited on its reserved bound. Cancelling it sooner would leave a
-        # wedged session open browser-side.
+        cancelled = False
+        if request is not None:
+            request.cancel()
+            cancelled = await _wait_out(request)
         if session is not None:
             if cleanup_end is not None:
                 detach_timeout = max(0.0, min(detach_timeout, cleanup_end - loop.time()))
-
-            async def detach_with_observation() -> None:
-                detach_start = time.time()
-                try:
-                    await asyncio.wait_for(session.detach(), timeout=detach_timeout)
-                except Exception as exc:
-                    # Same precedence as the capture/rescue classifier: a selected-engine target closure
-                    # is TARGET_CLOSED, else a builtin/selected-engine timeout is TIMEOUT, else ERROR.
-                    if _is_screenshot_target_closed(exc, engine_selection) or page.is_closed():
-                        detach_outcome = ScreenshotOutcome.TARGET_CLOSED
-                    elif isinstance(exc, TimeoutError) or is_engine_timeout(exc, engine_selection):
-                        detach_outcome = ScreenshotOutcome.TIMEOUT
-                    else:
-                        detach_outcome = ScreenshotOutcome.ERROR
-                    failure_log(
-                        "Raw CDP rescue screenshot detach failed",
-                        **_screenshot_observation_fields(
-                            primitive=ScreenshotPrimitive.CDP_RESCUE,
-                            stage=ScreenshotStage.DETACH,
-                            outcome=detach_outcome,
-                            elapsed_ms=(time.time() - detach_start) * 1000,
-                            timeout_budget_ms=detach_timeout * 1000,
-                        ),
-                    )
-                    raise
-
-            detach_task = asyncio.create_task(detach_with_observation())
-            with contextlib.suppress(Exception):
-                try:
-                    await asyncio.shield(detach_task)
-                except asyncio.CancelledError:
-                    # Drain the owned, already-bounded cleanup before propagating cancellation.
-                    with contextlib.suppress(Exception):
-                        await detach_task
-                    raise
+            await _detach_rescue_session(
+                session,
+                page=page,
+                engine_selection=engine_selection,
+                timeout=detach_timeout,
+                record_health=record_health,
+            )
+        if cancelled:
+            raise asyncio.CancelledError
 
 
 async def take_element_screenshot(
@@ -1683,6 +1829,7 @@ async def take_element_screenshot(
 
     if page.is_closed():
         raise FailedToTakeScreenshot(error_message="Page is closed")
+    await _cover_values_before_picture(page)
     try:
         return await locator.screenshot(timeout=timeout, animations="disabled")
     except Exception as error:
@@ -2998,12 +3145,16 @@ class SkyvernFrame:
         keep_partial_on_timeout: bool = False,
         animations: Literal["allow", "disabled"] = "disabled",
         record_health: bool = True,
+        on_unanswered: Callable[[UnansweredRawCapture], None] | None = None,
         before_capture: Callable[[], Awaitable[None]] | None = None,
         after_capture: Callable[[], Awaitable[None]] | None = None,
     ) -> bytes:
         """``timeout`` (ms) is one deadline over setup, viewports, rescue and scroll restore; an ineligible
         ``scrolling_number<=0`` capture, helper cleanup and a driver ignoring its own timeout can overshoot it. On expiry with ``keep_partial_on_timeout``,
-        captured viewports are stitched and returned, not written to ``file_path``."""
+        captured viewports are stitched and returned, not written to ``file_path``; ``on_unanswered`` owns, and
+        must release, a raw capture still unanswered at the deadline."""
+        if on_unanswered is not None and (record_health or scrolling_number > 0):
+            raise ValueError("on_unanswered needs a health-silent capture of the current viewport only")
         context = BrowserRuntimeLogContext.current()
         started = _monotonic()
         partial_frames: list[tuple[bytes, int]] | None = [] if keep_partial_on_timeout else None
@@ -3018,6 +3169,7 @@ class SkyvernFrame:
                 partial_frames=partial_frames,
                 animations=animations,
                 record_health=record_health,
+                on_unanswered=on_unanswered,
                 before_capture=before_capture,
                 after_capture=after_capture,
             )
@@ -3052,12 +3204,15 @@ class SkyvernFrame:
         partial_frames: list[tuple[bytes, int]] | None = None,
         animations: Literal["allow", "disabled"] = "disabled",
         record_health: bool = True,
+        on_unanswered: Callable[[UnansweredRawCapture], None] | None = None,
         before_capture: Callable[[], Awaitable[None]] | None = None,
         after_capture: Callable[[], Awaitable[None]] | None = None,
     ) -> bytes:
         loop = asyncio.get_running_loop()
         deadline = loop.time() + timeout / 1000
-        capture = _CaptureDeadline(at=deadline, animations=animations, record_health=record_health)
+        capture = _CaptureDeadline(
+            at=deadline, animations=animations, record_health=record_health, on_unanswered=on_unanswered
+        )
         # Outside the outer deadline: an ineligible capture keeps its full timeout and terminal mapping. An eligible
         # one ends by ``capture.at`` when Playwright honors its timeout; otherwise ``under_action_deadline`` bounds it.
         if scrolling_number <= 0:

@@ -1,7 +1,7 @@
 from __future__ import annotations
 
 from types import SimpleNamespace
-from unittest.mock import AsyncMock
+from unittest.mock import ANY, AsyncMock
 
 import pytest
 
@@ -52,6 +52,7 @@ async def test_run_local_screencast_timeout_when_browser_state_not_available(
         "browser_session",
         workflow_run_id=None,
         organization_id="org_123",
+        on_unreachable=ANY,
     )
     start_screencast_loop_mock.assert_not_awaited()
     get_current_status.assert_awaited_once()

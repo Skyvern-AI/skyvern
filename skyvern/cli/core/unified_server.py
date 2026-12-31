@@ -8,13 +8,39 @@ This server provides:
 from __future__ import annotations
 
 import secrets
+from contextlib import AbstractAsyncContextManager, nullcontext, suppress
 from dataclasses import dataclass
+from typing import TypeAlias
+from urllib.parse import urlsplit
 
 import httpx
 import structlog
-from aiohttp import WSMsgType, web
+from aiohttp import ClientWebSocketResponse, WSCloseCode, WSMessage, WSMsgType, web
+
+from skyvern.utils.url_validators import is_local_name_or_ip
 
 LOG = structlog.get_logger()
+
+_MAX_WS_MESSAGE_BYTES = 256 * 1024 * 1024
+# The origin of Chrome's own DevTools window. No website can have it.
+_DEVTOOLS_WINDOW_ORIGIN = "devtools://devtools"
+_WebSocket: TypeAlias = web.WebSocketResponse | ClientWebSocketResponse
+
+
+def _close_message(reason: str) -> bytes:
+    """Cut a close reason to the 123 bytes of UTF-8 that a close frame can hold."""
+    return reason.encode()[:123].decode(errors="ignore").encode()
+
+
+def _is_addressed_to_this_machine(request: web.Request) -> bool:
+    """False for a request under another name, and for one whose Origin is another address."""
+    host, origin = request.headers.get("Host", ""), request.headers.get("Origin", "")
+    try:
+        if origin not in ("", _DEVTOOLS_WINDOW_ORIGIN) and urlsplit(origin).netloc.lower() != host.lower():
+            return False
+        return is_local_name_or_ip(urlsplit(f"//{host}").hostname or "")
+    except ValueError:
+        return False
 
 
 @dataclass
@@ -24,6 +50,11 @@ class UnifiedServerConfig:
     port: int
     chrome_cdp_port: int
     api_key: str | None = None
+
+    @property
+    def host(self) -> str:
+        """Other machines can connect only when clients must send a key."""
+        return "0.0.0.0" if self.api_key else "127.0.0.1"
 
 
 class UnifiedServer:
@@ -38,7 +69,7 @@ class UnifiedServer:
 
     @web.middleware
     async def _auth_middleware(self, request: web.Request, handler: web.RequestHandler) -> web.StreamResponse:
-        """Check API key if configured."""
+        """Check the API key, or without one, that the request is addressed to this machine."""
         if self.config.api_key:
             provided_key = request.headers.get("x-api-key")
             # Use secrets.compare_digest to avoid leaking the configured API
@@ -54,6 +85,23 @@ class UnifiedServer:
                     {"error": "Unauthorized", "message": "Invalid or missing x-api-key"},
                     status=401,
                 )
+        elif not _is_addressed_to_this_machine(request):
+            LOG.warning(
+                "Refused a request that isn't addressed to this machine. Other addresses need --api-key",
+                method=request.method,
+                path=request.path,
+                host=request.headers.get("Host"),
+                origin=request.headers.get("Origin"),
+            )
+            return web.json_response(
+                {
+                    "error": "Forbidden",
+                    "message": "Without an API key, this server answers only requests to localhost, "
+                    "host.docker.internal or an IP address, and an Origin header must name the same address. "
+                    "To connect from another address, start it with --api-key.",
+                },
+                status=403,
+            )
         return await handler(request)
 
     def _setup_routes(self) -> None:
@@ -78,8 +126,7 @@ class UnifiedServer:
         """Start the unified server."""
         self._runner = web.AppRunner(self.app)
         await self._runner.setup()
-        # Infra-only bind; SDK quickstart uses run_commands._default_host() instead
-        self._site = web.TCPSite(self._runner, "0.0.0.0", self.config.port)
+        self._site = web.TCPSite(self._runner, self.config.host, self.config.port)
         await self._site.start()
 
     async def stop(self) -> None:
@@ -174,7 +221,7 @@ class UnifiedServer:
         )
 
         # Set up client-facing WebSocket with heartbeat to keep connection alive
-        ws_client = web.WebSocketResponse(heartbeat=30.0)
+        ws_client = web.WebSocketResponse(heartbeat=30.0, max_msg_size=_MAX_WS_MESSAGE_BYTES)
         await ws_client.prepare(request)
 
         # Connect to Chrome's CDP WebSocket with connect timeout and heartbeat
@@ -182,39 +229,70 @@ class UnifiedServer:
         timeout = aiohttp.ClientTimeout(total=None, connect=30)
         async with aiohttp.ClientSession(timeout=timeout) as session:
             try:
-                async with session.ws_connect(chrome_ws_url, heartbeat=30.0) as ws_chrome:
+                async with session.ws_connect(
+                    chrome_ws_url, heartbeat=30.0, max_msg_size=_MAX_WS_MESSAGE_BYTES
+                ) as ws_chrome:
                     LOG.info("CDP WebSocket connected to Chrome", path=path)
 
-                    # Bidirectional message relay
-                    async def relay_client_to_chrome() -> None:
-                        async for msg in ws_client:
-                            if msg.type == WSMsgType.TEXT:
-                                await ws_chrome.send_str(msg.data)
-                            elif msg.type == WSMsgType.BINARY:
-                                await ws_chrome.send_bytes(msg.data)
-                            elif msg.type in (WSMsgType.CLOSE, WSMsgType.ERROR):
-                                break
+                    async def forward(
+                        source: _WebSocket, other: _WebSocket, sending: AbstractAsyncContextManager[None]
+                    ) -> tuple[WSMessage, _WebSocket]:
+                        """Forward messages until `source` ends. Return the message that says how, and `other`."""
+                        while True:
+                            # A write to a side that has ended fails, and the task that reads from it says how it ended.
+                            with suppress(ConnectionError):
+                                msg = await source.receive()
+                                async with sending:
+                                    if msg.type == WSMsgType.TEXT:
+                                        await other.send_str(msg.data)
+                                    elif msg.type == WSMsgType.BINARY:
+                                        await other.send_bytes(msg.data)
+                                    else:
+                                        return msg, other
 
-                    async def relay_chrome_to_client() -> None:
-                        async for msg in ws_chrome:
-                            if msg.type == WSMsgType.TEXT:
-                                await ws_client.send_str(msg.data)
-                            elif msg.type == WSMsgType.BINARY:
-                                await ws_client.send_bytes(msg.data)
-                            elif msg.type in (WSMsgType.CLOSE, WSMsgType.ERROR):
-                                break
-
-                    # Run both relay tasks concurrently
-                    await asyncio.gather(
-                        relay_client_to_chrome(),
-                        relay_chrome_to_client(),
-                        return_exceptions=True,
+                    to_client = asyncio.Lock()
+                    from_client = asyncio.create_task(forward(ws_client, ws_chrome, nullcontext()))
+                    from_chrome = asyncio.create_task(forward(ws_chrome, ws_client, to_client))
+                    try:
+                        await asyncio.wait({from_client, from_chrome}, return_when=asyncio.FIRST_COMPLETED)
+                        side, ended = ("Chrome", from_chrome) if from_chrome.done() else ("client", from_client)
+                        # A send that is cancelled while aiohttp compresses its message logs a traceback.
+                        # Only messages to the client are compressed.
+                        with suppress(TimeoutError):
+                            await asyncio.wait_for(to_client.acquire(), timeout=5)
+                    finally:
+                        # The other task may be sending to a side that no longer reads.
+                        from_client.cancel()
+                        from_chrome.cancel()
+                        # A task that still reads would end its side with a code of its own.
+                        await asyncio.gather(from_client, from_chrome, return_exceptions=True)
+                    msg, other = ended.result()
+                    if msg.type == WSMsgType.CLOSE:
+                        code, reason = msg.data or WSCloseCode.OK, msg.extra or ""
+                    elif isinstance(msg.data, aiohttp.WebSocketError):
+                        code, reason = msg.data.code, f"{side}: {msg.data}"
+                    else:
+                        code, reason = WSCloseCode.ABNORMAL_CLOSURE, f"{side}: {msg.data or 'no close message'}"
+                    normal = code in (WSCloseCode.OK, WSCloseCode.GOING_AWAY)
+                    # A driver that stops after a good run leaves without a close message.
+                    log = LOG.info if normal or msg.type == WSMsgType.CLOSED else LOG.warning
+                    log(
+                        "CDP WebSocket connection closed normally" if normal else "CDP WebSocket connection ended",
+                        path=path,
+                        ended_by=side,
+                        close_code=int(code),
+                        # An address in a close reason can hold a key in its query.
+                        close_reason=reason.partition("?")[0],
                     )
-                    LOG.info("CDP WebSocket connection closed normally", path=path)
+                    # 1006 may not be sent.
+                    await other.close(
+                        code=WSCloseCode.INTERNAL_ERROR if code == WSCloseCode.ABNORMAL_CLOSURE else code,
+                        message=_close_message(reason),
+                    )
             except aiohttp.ClientError as e:
                 LOG.error("CDP WebSocket connection error", path=path, error=str(e))
                 if not ws_client.closed:
-                    await ws_client.close(code=1011, message=str(e).encode())
+                    await ws_client.close(code=1011, message=_close_message(str(e)))
 
         return ws_client
 

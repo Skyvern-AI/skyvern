@@ -41,6 +41,10 @@ BROWSER_DOWNLOAD_TIMEOUT = 600  # 10 minute
 DIALOG_LLM_TIMEOUT = 10  # 10 seconds
 DOWNLOAD_FILE_PREFIX = "downloads"
 SAVE_DOWNLOADED_FILES_TIMEOUT = 180
+# Generated PDF report limits. The publisher enforces them and Ember is told them, so both read one number.
+MAX_PDF_TEXT_CHARS = 200_000
+MAX_PDF_SECTIONS = 3
+MAX_PDF_SECTIONED_TEXT_CHARS = 400_000
 SPECULATIVE_COST_PERSIST_DRAIN_TIMEOUT = 30
 GET_DOWNLOADED_FILES_TIMEOUT = 30
 NAVIGATION_MAX_RETRY_TIME = 5
@@ -92,7 +96,12 @@ BROWSER_CELL_DOWNLOAD_ARTIFACT_ID_PREFIX = "a_0"
 BROWSER_CELL_DOWNLOAD_CDP_PATH = "/devtools/browser/skyvern-cell-downloads"
 MAX_UPLOAD_FILE_COUNT = 300
 AZURE_BLOB_STORAGE_MAX_UPLOAD_FILE_COUNT = 300
+# Largest file a step may load into memory. Steps that stream a file have their own limits.
+MAX_IN_MEMORY_FILE_MB = 512
 CUSTOMER_STORAGE_UPLOAD_MAX_BYTES = 1 * 1024 * 1024 * 1024  # 1 GB per file (FileUploadBlock)
+# Sign-up writes this number into each organization's row, so there it means that nobody chose a limit.
+# Changing it makes every older row look like a choice.
+DEFAULT_MAX_STEPS_PER_RUN_FOR_ORGANIZATION = 10
 DEFAULT_MAX_SCREENSHOT_SCROLLS = 3
 # Sanity ceiling for a user-supplied scroll count. Bounds the value well below the
 # INTEGER column limit (a larger value overflowed workflow_runs on insert) while

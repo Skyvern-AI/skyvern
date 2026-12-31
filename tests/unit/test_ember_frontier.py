@@ -158,6 +158,7 @@ class _FakeDefinition:
         self.blocks = blocks
         self.parameters = parameters or []
         self.workflow_system_prompt = workflow_system_prompt
+        self.finally_block_label = None
 
     def model_dump(self, mode: str = "json", exclude: set[str] | None = None) -> dict[str, Any]:
         dump: dict[str, Any] = {
@@ -730,6 +731,17 @@ def test_plan_frontier_edit_read_only_block_still_walks_back_to_anchor() -> None
     assert frontier == "nav"
 
 
+def _plan_as_dispatched(
+    ctx: Any, requested: list[str], old: Any, new: Any, runtime_page_url: str | None = None
+) -> frontier_module.FrontierPlan:
+    """The plan that runs when nothing stops the whole request from starting."""
+    plan = _plan_frontier(ctx, requested, old, new, runtime_page_url)
+    if not ctx.frontier_needs_whole_request:
+        return plan
+    outputs = frontier_module.whole_request_outputs(ctx, frontier_module.SuffixOutputs(plan[0]), new, requested, {})
+    return frontier_module.plan_restored_request(ctx, outputs, new, None)
+
+
 def _login_then_inspect_edit() -> tuple[Any, Any]:
     # Only code blocks record the page they ended on, so the block that holds the anchor is one.
     def _definition(inspect_code: str) -> Any:
@@ -782,16 +794,14 @@ def test_plan_frontier_edit_runs_in_its_own_browser_when_the_prefix_browser_is_u
     ctx.verified_prefix_block_end_urls = {"login_to_site": "https://app.example.com/dashboard"}
     ctx.verified_prefix_terminal_label = "login_to_site"
 
-    labels, _seed, frontier, provenance = _plan_frontier(
+    labels, _seed, frontier, provenance = _plan_as_dispatched(
         ctx,
         _LOGIN_THEN_INSPECT_LABELS,
         old,
         new,
         "https://app.example.com/dashboard",
     )
-    assert frontier == labels[0]
-    assert set(labels) <= set(_LOGIN_THEN_INSPECT_LABELS)
-    assert ctx.frontier_requires_own_browser is True
+    assert labels == list(_LOGIN_THEN_INSPECT_LABELS) and frontier == labels[0]
     assert provenance != "resumed"
     assert ctx.frontier_resume_session_id is None
 
@@ -818,7 +828,7 @@ def test_plan_frontier_edit_walks_back_when_a_loop_hides_a_credential_fill() -> 
     ctx.verified_prefix_block_end_urls = {"open_site": "https://app.example.com/signin"}
     ctx.verified_prefix_terminal_label = "retry_login"
 
-    _labels, _seed, frontier, _provenance = _plan_frontier(
+    labels, _seed, frontier, _provenance = _plan_as_dispatched(
         ctx,
         ["open_site", "retry_login"],
         old,
@@ -828,8 +838,7 @@ def test_plan_frontier_edit_walks_back_when_a_loop_hides_a_credential_fill() -> 
 
     # The caller asked for the workflow from its head, so a run given its own browser runs all of
     # what was asked rather than a slice a blank browser could not satisfy.
-    assert frontier == "open_site"
-    assert ctx.frontier_requires_own_browser is True
+    assert labels == ["open_site", "retry_login"] and frontier == "open_site"
 
 
 def test_plan_frontier_resume_names_the_browser_that_must_run_it() -> None:
@@ -1045,11 +1054,9 @@ def test_plan_frontier_continuation_with_the_browser_position_forgotten_runs_in_
     ctx.verified_prefix_labels = ["open"]
     ctx.verified_block_outputs = {"open": "ok"}
 
-    labels, seed, frontier, provenance = _plan_frontier(ctx, ["open", "fill_search"], definition, definition, None)
+    labels, seed, frontier, provenance = _plan_as_dispatched(ctx, ["open", "fill_search"], definition, definition, None)
 
-    assert frontier == labels[0]
-    assert set(labels) <= {"open", "fill_search"}
-    assert ctx.frontier_requires_own_browser is True
+    assert labels == ["open", "fill_search"] and frontier == "open"
     assert ctx.frontier_resume_session_id is None
 
 
@@ -2536,7 +2543,7 @@ def test_plan_frontier_retry_after_a_failed_run_runs_in_its_own_browser() -> Non
         workflow_definition=definition,
     )
 
-    labels, seed, frontier, provenance = _plan_frontier(
+    labels, seed, frontier, provenance = _plan_as_dispatched(
         ctx,
         ["open", "search", "extract"],
         definition,
@@ -2544,9 +2551,7 @@ def test_plan_frontier_retry_after_a_failed_run_runs_in_its_own_browser() -> Non
         "https://example.com",
     )
 
-    assert frontier == labels[0]
-    assert set(labels) <= {"open", "search", "extract"}
-    assert ctx.frontier_requires_own_browser is True
+    assert labels == ["open", "search", "extract"] and frontier == "open"
     assert ctx.frontier_resume_session_id is None
 
 
@@ -2665,7 +2670,7 @@ def test_plan_frontier_retry_of_a_head_request_keeps_every_requested_block() -> 
         workflow_definition=definition,
     )
 
-    labels, _seed, frontier, _provenance = _plan_frontier(
+    labels, _seed, frontier, _provenance = _plan_as_dispatched(
         ctx, ["open", "search", "extract"], definition, definition, None
     )
 
@@ -2695,7 +2700,7 @@ def test_plan_frontier_retry_of_a_partial_request_keeps_every_requested_block() 
         workflow_definition=definition,
     )
 
-    labels, _seed, frontier, _provenance = _plan_frontier(ctx, ["search", "extract"], definition, definition, None)
+    labels, _seed, frontier, _provenance = _plan_as_dispatched(ctx, ["search", "extract"], definition, definition, None)
 
     assert labels == ["search", "extract"]
     assert frontier == "search"
@@ -5350,6 +5355,7 @@ async def test_a_producer_that_cannot_be_normalized_is_unavailable_not_changed(
         raise ValueError("unparseable")
 
     monkeypatch.setattr(frontier_module, "ember_round_trip_definition", _unparseable)
+    frontier_module._pickled_block_shapes.cache_clear()
     _plan_frontier(ctx, ["source_status"], old, new)
 
     assert ctx.frontier_origin_output_refusal is not None
@@ -5438,6 +5444,14 @@ async def test_an_unchanged_producer_is_reused_when_only_its_successor_changes(
     assert seed == {"approval": _APPROVAL_VALUE}
     assert ctx.frontier_origin_reused_labels == ["approval"]
 
+    # The same definition object, edited in place, is compared by its new content.
+    new.blocks[0].data_extraction_goal = "Extract whether request {{ request_id }} was denied."
+    _, seed, _, _ = _plan_frontier(ctx, [requested], old, new)
+
+    assert seed == {}
+    assert ctx.frontier_origin_output_refusal is not None
+    assert ctx.frontier_origin_output_refusal.reason is OriginOutputRefusal.CHANGED_PRODUCER
+
 
 def _with_intake_before_approval(workflow_yaml: str, intake_goal: str = "Read the intake for {{ region }}.") -> str:
     return workflow_yaml.replace(
@@ -5449,13 +5463,48 @@ def _with_intake_before_approval(workflow_yaml: str, intake_goal: str = "Read th
     )
 
 
+def _with_branching_loop_before_approval(workflow_yaml: str) -> str:
+    return workflow_yaml.replace(
+        "  blocks:\n",
+        "  blocks:\n    - block_type: for_loop\n      label: each_request\n"
+        "      loop_variable_reference: request_id\n      loop_blocks:\n"
+        "        - block_type: conditional\n          label: route\n          branch_conditions:\n"
+        '            - criteria:\n                expression: "{{ true }}"\n'
+        "              next_block_label: intake\n            - is_default: true\n"
+        "              next_block_label: intake\n"
+        "        - block_type: extraction\n          label: intake\n          data_extraction_goal: Read the intake.\n",
+        1,
+    )
+
+
+@pytest.mark.parametrize(
+    ("origin_yaml", "candidate_yaml", "changed_label"),
+    [
+        (
+            _with_intake_before_approval(INERT_APPROVAL_WORKFLOW_YAML),
+            _with_intake_before_approval(REPAIRED_APPROVAL_WORKFLOW_YAML, "Read the archived intake for {{ region }}."),
+            "intake",
+        ),
+        (
+            _with_branching_loop_before_approval(INERT_APPROVAL_WORKFLOW_YAML),
+            None,
+            "each_request",
+        ),
+    ],
+    ids=["edited_block", "unedited_conditional_in_a_loop"],
+)
 @pytest.mark.asyncio
 async def test_a_changed_block_before_the_producer_makes_its_origin_output_stale(
-    monkeypatch: pytest.MonkeyPatch,
+    monkeypatch: pytest.MonkeyPatch, origin_yaml: str, candidate_yaml: str | None, changed_label: str
 ) -> None:
-    ctx = await _origin_turn(monkeypatch, origin_yaml=_with_intake_before_approval(INERT_APPROVAL_WORKFLOW_YAML))
-    old, new = await _definitions(
-        _with_intake_before_approval(REPAIRED_APPROVAL_WORKFLOW_YAML, "Read the archived intake for {{ region }}.")
+    monkeypatch.setattr(app.WORKFLOW_SERVICE, "get_workflow_by_permanent_id", AsyncMock(return_value=None))
+    origin = await inert_approval_workflow(origin_yaml, workflow_id="w_origin")
+    ctx = await _origin_turn(monkeypatch, origin=origin)
+    old = origin.workflow_definition
+    new = (
+        old.model_copy(deep=True)
+        if candidate_yaml is None
+        else (await inert_approval_workflow(candidate_yaml, workflow_id="w_candidate")).workflow_definition
     )
 
     _, seed, _, _ = _plan_frontier(ctx, ["source_status"], old, new)
@@ -5468,7 +5517,7 @@ async def test_a_changed_block_before_the_producer_makes_its_origin_output_stale
         "block_label": "approval",
         "output_key": "approval_output",
         "origin_workflow_run_id": ORIGIN_RUN_ID,
-        "changed_label": "intake",
+        "changed_label": changed_label,
     }
 
 
@@ -5602,14 +5651,22 @@ async def test_a_turn_opened_about_no_run_plans_exactly_as_before(
 
 
 @pytest.mark.asyncio
-async def test_a_resumed_plan_is_never_given_origin_outputs(monkeypatch: pytest.MonkeyPatch) -> None:
+async def test_a_resumed_plan_keeps_its_browser_and_is_given_the_origin_outputs_it_reads(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
     ctx = await _origin_turn(monkeypatch)
     _, new = await _definitions()
     ctx.frontier_resume_session_id = "pbs_prefix"
     plan: frontier_module.FrontierPlan = (["source_status"], {}, "source_status", "resumed")
 
-    assert frontier_module._fill_seed_from_origin(ctx, plan, new) == plan
-    assert ctx.frontier_origin_reused_labels == []
+    assert frontier_module._fill_seed_from_origin(ctx, plan, new) == (
+        ["source_status"],
+        {"approval": _APPROVAL_VALUE},
+        "source_status",
+        "resumed",
+    )
+    assert ctx.frontier_resume_session_id == "pbs_prefix"
+    assert ctx.frontier_origin_reused_labels == ["approval"]
 
 
 @pytest.mark.parametrize(
@@ -5631,6 +5688,13 @@ async def test_a_resumed_plan_is_never_given_origin_outputs(monkeypatch: pytest.
             "completed",
             {},
             INERT_APPROVAL_WORKFLOW_YAML.replace("is authorized", "was approved"),
+            None,
+            OriginOutputRefusal.CHANGED_PRODUCER,
+        ),
+        (
+            "completed",
+            {},
+            INERT_APPROVAL_WORKFLOW_YAML.replace("is authorized", "is\\Nauthorized"),
             None,
             OriginOutputRefusal.CHANGED_PRODUCER,
         ),
@@ -5659,6 +5723,7 @@ async def test_a_resumed_plan_is_never_given_origin_outputs(monkeypatch: pytest.
         "output_row_without_a_block_row",
         "upstream_failed",
         "changed_producer",
+        "producer_differs_by_a_line_break_character",
         "output_unavailable",
         "order_unprovable",
         "export_schema_edited_while_export_is_on",
@@ -6185,14 +6250,15 @@ async def test_output_backed_failed_suffix_preserves_browser_evidence_policy(
     if case == "verified_prefix_mismatch":
         ctx.verified_prefix_labels = requested[:2]
 
-    labels, seed, start, provenance = _plan_frontier(
+    labels, seed, start, provenance = _plan_as_dispatched(
         ctx, requested, source.workflow_definition, candidate.workflow_definition
     )
 
     assert labels == requested[requested.index(expected_start) :]
     expected_provenance = "replayed" if case in {"browser_suffix", "earlier_failure"} else "unanchored"
     assert start == expected_start and provenance == expected_provenance
-    assert ctx.frontier_requires_own_browser is own_browser
+    if start != requested[0]:  # A run from the first step gets its own browser without asking for one.
+        assert ctx.frontier_requires_own_browser is own_browser
     assert ctx.frontier_resume_session_id is None
     assert ctx.latest_recorded_build_test_outcome is outcome
     assert ctx.composition_verified_labels == [] and ctx.verified_block_outputs == {}
@@ -6415,6 +6481,8 @@ async def test_materialized_parameter_drift_rechecks_the_full_request_before_dis
         return None
 
     monkeypatch.setattr(run_execution_module, "_runtime_code_security_failure_for_selected_labels", security)
+    # A step that needs the page restores the full request before a fresh browser is prepared.
+    monkeypatch.setattr(run_execution_module, "first_steps_on_the_page", lambda *_args, **_kwargs: {})
     result = await run_execution_module._run_blocks_and_collect_debug(
         {"block_labels": ["approval", "source_status"], "parameters": {"request_id": "test-request"}},
         ctx,
@@ -6478,9 +6546,6 @@ def test_output_backed_runtime_anchor_requires_actual_verified_prefix(verified_p
 async def test_same_turn_receipt_rechecks_actual_run_facts_before_dispatch(
     monkeypatch: pytest.MonkeyPatch, source_kind: str, change: str
 ) -> None:
-    from skyvern.forge.sdk.ember.repair_origin_run import OriginExecutionSettings
-    from skyvern.schemas.proxy_location import ProxyLocation
-
     await install_run_blocks_harness(
         monkeypatch, workflow_yaml=REPAIRED_APPROVAL_WORKFLOW_YAML, polled_status="failed", dispatch_to_worker=True
     )
@@ -6510,9 +6575,7 @@ async def test_same_turn_receipt_rechecks_actual_run_facts_before_dispatch(
             receipt.snapshot,
             definition=source.workflow_definition,
             input_values={} if change == "unproven_input" else {"request_id": "recorded"},
-            settings=None
-            if change == "unproven"
-            else replace(OriginExecutionSettings.of(source), proxy_location=ProxyLocation.RESIDENTIAL_ZA),
+            settings=None if change == "unproven" else OriginExecutionSettings.of(source),
         ),
     )
     carrier.sources[ORIGIN_RUN_ID] = receipt
@@ -6731,14 +6794,14 @@ async def test_a_new_turn_tests_downstream_blocks_on_outputs_from_the_run_it_nam
         labels, seed, start, _ = _plan_frontier(ctx, list(_CUSTODY_SUFFIX), definition, definition)
         selected = dict(ctx.frontier_selected_output_sources)
         candidate_settings = await run_execution_module.browser_execution_settings(candidate, ctx, "pbs_chat", fixed_ip)
-        dispatch_refusal = frontier_module.selected_output_run_refusal(
+        dispatch_refusal = frontier_module.selected_output_run_refusals(
             ctx,
             selected,
             candidate,
             {"bearer_token": "token-digest"},
             labels[0],
             execution_settings=candidate_settings,
-        )
+        ).get("Select_Test_Task")
 
     refusal = ctx.frontier_named_output_refusal
     assert ctx.frontier_origin_output_refusal is None
@@ -6879,16 +6942,22 @@ async def test_the_named_run_is_tried_first_and_a_producer_it_cannot_supply_fall
     ("run_overrides", "changed"),
     [
         ({"browser_session_id": "pbs_named"}, ()),
-        ({"browser_session_id": None, "browser_profile_id": "bp_1"}, ()),
-        ({"browser_session_id": "pbs_named_unloaded", "browser_profile_id": "bp_1"}, ("browser_profile_id",)),
-        ({"browser_session_id": "pbs_named_isp", "proxy_location": ProxyLocation.RESIDENTIAL}, ("proxy_location",)),
+        ({"browser_session_id": None, "browser_profile_id": "bp_1"}, ("browser_profile_id",)),
+        ({"browser_session_id": "pbs_named_unloaded", "browser_profile_id": "bp_1"}, ()),
+        (
+            {"browser_session_id": "pbs_named_isp", "proxy_location": ProxyLocation.RESIDENTIAL},
+            ("proxy_location", "browser_profile_id"),
+        ),
         ({"browser_session_id": "pbs_gone"}, tuple(field.name for field in fields(OriginExecutionSettings))),
-        ({"browser_session_id": "pbs_named", "extra_http_headers": {"X-Env": "one"}}, ("extra_http_headers",)),
+        (
+            {"browser_session_id": "pbs_named", "extra_http_headers": {"X-Env": "one"}},
+            ("browser_profile_id", "extra_http_headers"),
+        ),
     ],
     ids=[
-        "same_settings",
-        "no_recorded_session",
-        "named_browser_did_not_load_the_runs_profile",
+        "same_browser_settings",
+        "run_told_another_profile",
+        "named_browser_matches_the_workflow",
         "named_browser_ran_through_another_proxy",
         "named_browser_row_gone",
         "header_override",
@@ -6926,14 +6995,15 @@ async def test_a_named_runs_settings_are_read_from_its_browser_and_version(
 
     async with use_named_output_source(ctx, "wr_named"):
         _plan_frontier(ctx, ["approval", "source_status"], source.workflow_definition, candidate.workflow_definition)
-        refusal = frontier_module.selected_output_run_refusal(
+        refusal = frontier_module.selected_output_run_refusals(
             ctx,
             dict(ctx.frontier_selected_output_sources),
             candidate,
             {"request_id": "req-1"},
             "source_status",
-            execution_settings=await run_execution_module.browser_execution_settings(candidate, ctx, "pbs_chat"),
-        )
+            execution_settings=OriginExecutionSettings.of(candidate),
+            browser_settings=await run_execution_module.browser_execution_settings(candidate, ctx, "pbs_chat"),
+        ).get("approval")
 
     assert ctx.frontier_selected_output_sources["approval"].source == "named"
     if not changed:
@@ -6954,64 +7024,6 @@ def _run_approval_rows(workflow: Workflow, run_id: str) -> OriginRows:
         [row.model_copy(update={"workflow_run_id": run_id}) for row in rows],
         [row.model_copy(update={"workflow_run_id": run_id}) for row in outputs],
     )
-
-
-@pytest.mark.parametrize(
-    "requested", [_CUSTODY_SUFFIX, ["Select_Test_Task", *_CUSTODY_SUFFIX]], ids=["suffix", "producer_and_suffix"]
-)
-@pytest.mark.parametrize("verified", ["none", "outputs", "prefix_browser"])
-@pytest.mark.parametrize("origin", ["no_carrier", "empty_carrier"])
-@pytest.mark.asyncio
-async def test_a_named_output_demoted_at_dispatch_is_replanned_as_the_call_without_the_name(
-    monkeypatch: pytest.MonkeyPatch, origin: str, verified: str, requested: list[str]
-) -> None:
-    prefix = ["Open_Tasks", "API_call", "Filter_Company_Tasks", "Map_Tasks", "Select_Test_Task"]
-
-    async def turn() -> tuple[EmberContext, frontier_module.FrontierRequest]:
-        ctx, candidate = await _custody_turn(monkeypatch)
-        definition = candidate.workflow_definition
-        if verified != "none":
-            ctx.verified_prefix_labels = list(prefix)
-            ctx.verified_block_outputs = {"Map_Tasks": {"tasks": [_SELECTED_TASK["task"]]}}
-        if verified == "prefix_browser":
-            _prefix_ran_in(ctx, "pbs_prefix_run", {label: "https://portal.example.com/tasks" for label in prefix})
-        if origin == "empty_carrier":
-            ctx.repair_origin_outputs = RunOutputCarrier()
-        return ctx, frontier_module.FrontierRequest(
-            list(requested), definition, definition, "https://portal.example.com/tasks"
-        )
-
-    def planned(ctx: EmberContext, plan: frontier_module.FrontierPlan) -> tuple[object, ...]:
-        return (
-            *plan,
-            ctx.frontier_resume_session_id,
-            ctx.frontier_requires_own_browser,
-            [source.as_payload() for source in ctx.frontier_selected_output_sources.values()],
-        )
-
-    unnamed_ctx, request = await turn()
-    unnamed = planned(unnamed_ctx, request.plan(unnamed_ctx))
-
-    ctx, request = await turn()
-    async with use_named_output_source(ctx, "wr_named_test"):
-        plan = request.plan(ctx)
-        selected = dict(ctx.frontier_selected_output_sources)
-        named_label = next(label for label, source in selected.items() if source.source == "named")
-        assert planned(ctx, plan) != unnamed
-        refusal = OriginOutputRefusalDetail(
-            OriginOutputRefusal.CHANGED_INPUT, named_label, "wr_named_test", parameter_key="bearer_token"
-        )
-        replanned_plan = frontier_module.replan_without_named_source(ctx, request, refusal, selected)
-        assert replanned_plan is not None
-        replanned = planned(ctx, replanned_plan)
-        reported = ctx.frontier_named_output_refusal
-
-    assert replanned == unnamed
-    assert reported == refusal
-    labels, seed, _, _ = replanned_plan
-    if "Select_Test_Task" in requested:
-        assert "Select_Test_Task" in labels or "Select_Test_Task" in seed
-    assert all(receipt["source"] != "named" for receipt in replanned[-1])
 
 
 @pytest.mark.parametrize("named", ["value", "refused"])
@@ -7130,7 +7142,7 @@ async def test_a_sign_in_block_tested_with_its_producer_in_its_own_browser_rerun
 ) -> None:
     ctx, definition = await _split_sign_in_turn(monkeypatch, source, ["open_site", "read_value"])
 
-    labels, seed, start, _ = _plan_frontier(ctx, ["read_value", "sign_in"], definition, definition)
+    labels, seed, start, _ = _plan_as_dispatched(ctx, ["read_value", "sign_in"], definition, definition)
 
     assert ctx.frontier_requires_own_browser is True
     assert (labels, start, seed) == (["read_value", "sign_in"], "read_value", {})
@@ -7142,9 +7154,8 @@ async def test_a_restored_request_drops_an_output_its_own_start_cannot_reuse(mon
     # The output was chosen for `sign_in`; the restored request starts at `open_site`, before its producer runs.
     ctx, definition = await _split_sign_in_turn(monkeypatch, "banked", ["open_site"])
 
-    labels, seed, start, _ = _plan_frontier(ctx, ["open_site", "sign_in"], definition, definition)
+    labels, seed, start, _ = _plan_as_dispatched(ctx, ["open_site", "sign_in"], definition, definition)
 
-    assert ctx.frontier_requires_own_browser is True
     assert (labels, start, seed) == (["open_site", "sign_in"], "open_site", {})
     assert ctx.frontier_selected_output_sources == {} and ctx.frontier_origin_reused_labels == []
 
@@ -7157,23 +7168,10 @@ async def test_a_restored_request_keeps_a_same_turn_output_it_reads(
     yaml = _SPLIT_SIGN_IN_YAML.replace("result = read_value_output", "result = {{ read_value_output.value }}")
     ctx, definition = await _split_sign_in_turn(monkeypatch, source, ["open_site", "read_value"], yaml)
 
-    labels, seed, start, _ = _plan_frontier(ctx, ["open_site", "sign_in"], definition, definition)
+    labels, seed, start, _ = _plan_as_dispatched(ctx, ["open_site", "sign_in"], definition, definition)
 
-    assert ctx.frontier_requires_own_browser is True
     assert (labels, start, seed) == (["open_site", "sign_in"], "open_site", {"read_value": _READ_VALUE})
     assert ctx.frontier_selected_output_sources == {} and ctx.frontier_origin_reused_labels == []
-
-
-@pytest.mark.asyncio
-async def test_a_dispatch_fallback_planned_without_seeds_stays_unseeded(monkeypatch: pytest.MonkeyPatch) -> None:
-    ctx, definition = await _split_sign_in_turn(monkeypatch, "verified", ["open_site", "read_value"])
-
-    labels, seed, _, _ = frontier_module._anchored_plan(
-        ctx, (["sign_in"], {}, "sign_in"), definition, None, ["sign_in"]
-    )
-
-    assert ctx.frontier_requires_own_browser is True
-    assert (labels, seed) == (["sign_in"], {})
 
 
 @pytest.mark.parametrize("recheck", ["input", "settings"])
@@ -7202,7 +7200,7 @@ async def test_a_named_output_refused_at_dispatch_falls_back_to_the_plan_without
         output_parameter_rows=outputs,
         seeded_only_labels=frozenset(),
     )
-    settings = replace(OriginExecutionSettings.of(source), proxy_location=ProxyLocation.RESIDENTIAL_ZA)
+    settings = OriginExecutionSettings.of(source)
     banked = carrier.sources[ORIGIN_RUN_ID]
     banked = replace(
         banked,
@@ -7223,7 +7221,7 @@ async def test_a_named_output_refused_at_dispatch_falls_back_to_the_plan_without
                 replace(
                     banked.snapshot,
                     input_values={"request_id": "stale" if recheck == "input" else "recorded"},
-                    settings=replace(settings, proxy_location=ProxyLocation.RESIDENTIAL)
+                    settings=replace(settings, proxy_location=ProxyLocation.RESIDENTIAL_ZA)
                     if recheck == "settings"
                     else settings,
                 ),

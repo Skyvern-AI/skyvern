@@ -15,12 +15,12 @@ _FAKE_ENV = ("test-key", "https://api.skyvern.com")
 
 
 def _patch_env(monkeypatch: pytest.MonkeyPatch) -> None:
-    monkeypatch.setattr("skyvern.cli.setup_commands._get_env_credentials", lambda: _FAKE_ENV)
+    monkeypatch.setattr("skyvern.cli.setup_commands._get_env_credentials", lambda **_: _FAKE_ENV)
     monkeypatch.setattr("skyvern.cli.setup_commands.capture_setup_event", lambda *a, **kw: None)
 
 
 def _patch_local_env(monkeypatch: pytest.MonkeyPatch) -> None:
-    monkeypatch.setattr("skyvern.cli.setup_commands._get_local_env_credentials", lambda: _FAKE_ENV)
+    monkeypatch.setattr("skyvern.cli.setup_commands._get_local_env_credentials", lambda **_: _FAKE_ENV)
     monkeypatch.setattr("skyvern.cli.setup_commands.capture_setup_event", lambda *a, **kw: None)
 
 

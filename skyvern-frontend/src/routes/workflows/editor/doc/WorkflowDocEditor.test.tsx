@@ -3914,6 +3914,15 @@ describe("a long step text", () => {
     act(() => useLocateBlockStore.getState().requestLocate(target.id));
     expect(folded("other_long")).toBe(false);
     expect(folded("long_step")).toBe(true);
+    const panel = () =>
+      screen.queryByRole("complementary", { name: "Document panel" });
+    expect(panel()).toBeNull();
+    act(() =>
+      useLocateBlockStore
+        .getState()
+        .requestLocate(target.id, { openSettings: true }),
+    );
+    expect(panel()?.textContent).toContain("other_long");
   });
 
   test("a search result lands on the whole text", () => {

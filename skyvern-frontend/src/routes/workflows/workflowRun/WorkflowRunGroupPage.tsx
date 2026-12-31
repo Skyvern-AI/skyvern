@@ -107,7 +107,7 @@ function Output({ output }: { output: FinalOutput }) {
     );
   }
   if (output.state === "recorded") {
-    return (
+    return output.value === undefined ? null : (
       <pre className="max-h-48 overflow-auto whitespace-pre-wrap break-words font-mono text-xs">
         {cellText(output.value)}
       </pre>

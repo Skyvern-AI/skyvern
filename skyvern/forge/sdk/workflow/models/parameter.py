@@ -1,5 +1,6 @@
 import abc
 import json
+from collections.abc import Collection, Iterable
 from datetime import datetime
 from enum import StrEnum
 from typing import Annotated, Any, Literal, Union
@@ -374,3 +375,44 @@ ParameterSubclasses = Union[
     CredentialParameter,
 ]
 PARAMETER_TYPE = Annotated[ParameterSubclasses, Field(discriminator="parameter_type")]
+
+
+def _session_cookie_values(inputs: dict[str, Any]) -> list[str]:
+    """The values of cookies that the inputs hold as a browser lists them or in a Cookie or Set-Cookie header."""
+    found: list[Any] = []
+    pending: list[tuple[Any, Any]] = list(inputs.items())
+    while pending:
+        key, item = pending.pop()
+        if isinstance(item, dict):
+            if {"name", "value", "domain"} <= item.keys():
+                found.append(item["value"])
+            pending.extend(item.items())
+        elif isinstance(item, list | tuple):
+            pending.extend((key, nested) for nested in item)
+        elif isinstance(item, str) and (header := str(key).lower()) in ("cookie", "set-cookie"):
+            # In a Set-Cookie line, the cookie's attributes follow its one pair.
+            pairs = item.split(";") if header == "cookie" else [line.split(";")[0] for line in item.splitlines()]
+            found.extend(pair.partition("=")[2].strip(' "') for pair in pairs)
+    # A shorter value, such as `en` or `1`, would also cut up ordinary words and numbers.
+    return [value for value in found if isinstance(value, str) and len(value) >= 8]
+
+
+def secret_parameter_values(
+    values: dict[str, Any], parameters: Iterable[Parameter], credential_parameter_keys: Collection[str]
+) -> dict[str, Any]:
+    ordinary: dict[str, Any] = {}
+    for parameter in parameters:
+        source = parameter
+        while isinstance(source, ContextParameter):
+            source = source.source
+        marked = isinstance(source, WorkflowParameter) and source.sensitivity in (
+            WorkflowParameterSensitivity.REDACTED,
+            WorkflowParameterSensitivity.SECRET,
+        )
+        if parameter.key in values and parameter.key not in credential_parameter_keys and not marked:
+            ordinary[parameter.key] = values[parameter.key]
+    # The code also gets each field of a login under the field's own name, which no parameter declares.
+    secrets = {key: value for key, value in values.items() if key not in ordinary}
+    if cookies := _session_cookie_values(ordinary):
+        secrets["session cookies"] = cookies
+    return secrets

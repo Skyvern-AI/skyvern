@@ -1,13 +1,22 @@
-import { stringify as convertToYAML } from "yaml";
 import type { AxiosInstance } from "axios";
 import type { WorkflowYAMLConversionResponse } from "../ember/emberTypes";
 
 import type { WorkflowSaveData } from "@/store/WorkflowHasChangesStore";
+import { toBackendYaml } from "@/util/backendYaml";
 import { parseHeaderJson } from "@/util/secretHeaders";
 
 import type { WorkflowVersion } from "../hooks/useWorkflowVersionsQuery";
-import type { WorkflowDefinition } from "../types/workflowTypes";
-import type { WorkflowDefinitionYAML } from "../types/workflowYamlTypes";
+import type {
+  UnshownDefinition,
+  WorkflowBlock,
+  WorkflowDefinition,
+} from "../types/workflowTypes";
+import type {
+  AWSSecretParameterYAML,
+  BlockYAML,
+  WorkflowDefinitionYAML,
+} from "../types/workflowYamlTypes";
+import { shouldOmitForComparison } from "../util/compareBlocks";
 
 export class YamlCommitError extends Error {
   constructor(
@@ -34,6 +43,17 @@ export function preservedFinallyBlockLabel(
     ? finallyBlockLabel
     : null;
 }
+
+// An agent that runs with code gets version 2, but one that is stored as running with code without a version keeps
+// none.
+export const defaultCodeVersion = (
+  runWith: string | null,
+  stored: Partial<Pick<WorkflowVersion, "run_with" | "code_version">>,
+): number | null =>
+  runWith === "code" &&
+  (stored.run_with !== "code" || stored.code_version != null)
+    ? 2
+    : null;
 
 // Builds a WorkflowVersion from the live editor state, swapping in a freshly
 // parsed workflow_definition and the settings supplied by the caller.
@@ -86,7 +106,10 @@ export function workflowVersionFromSaveData(
     generate_script_on_terminal: settings.generateScriptOnTerminal,
     mask_secrets: settings.maskSecrets,
     code_version:
-      settings.runWith === "code" ? (settings.codeVersion ?? 2) : null,
+      settings.runWith === "code"
+        ? (settings.codeVersion ??
+          defaultCodeVersion(settings.runWith, workflow))
+        : null,
     run_sequentially: settings.runSequentially,
     sequential_key: settings.sequentialKey,
     folder_id: workflow.folder_id ?? null,
@@ -155,7 +178,7 @@ export async function convertWorkflowReviewBaseline(
   const { data } = await client.post<WorkflowYAMLConversionResponse>(
     "/workflow/convert-yaml-to-blocks",
     {
-      workflow_definition_yaml: convertToYAML({
+      workflow_definition_yaml: toBackendYaml({
         version: definition.version,
         parameters: definition.parameters,
         blocks: definition.blocks,
@@ -216,6 +239,70 @@ const definitionKeys = new Set<string>([
   "parameters",
   "blocks",
 ]);
+
+const codeStepCount = (
+  blocks: ReadonlyArray<WorkflowBlock | BlockYAML>,
+): number =>
+  blocks.reduce(
+    (count, block) =>
+      count +
+      (block.block_type === "code" ? 1 : 0) +
+      ("loop_blocks" in block ? codeStepCount(block.loop_blocks) : 0),
+    0,
+  );
+
+export function unshownDefinition(
+  definition: WorkflowDefinition,
+): UnshownDefinition {
+  return {
+    version: definition.version,
+    // Output parameters are generated from block labels; the API rejects them in YAML requests.
+    parameters: definition.parameters
+      .filter((parameter) => parameter.parameter_type === "aws_secret")
+      .map(
+        (parameter) =>
+          Object.fromEntries(
+            Object.entries(parameter).filter(
+              ([key]) => !shouldOmitForComparison(key),
+            ),
+          ) as AWSSecretParameterYAML,
+      ),
+    settings: Object.fromEntries(
+      Object.entries(definition).filter(([key]) => !definitionKeys.has(key)),
+    ),
+    codeSteps: codeStepCount(definition.blocks),
+  };
+}
+
+/** The agent-wide settings without a field that a save with these steps writes over the stored definition. */
+export function unshownDefinitionSettings(
+  unshown: UnshownDefinition | undefined,
+  blocks: ReadonlyArray<WorkflowBlock | BlockYAML>,
+  stored: WorkflowDefinition | undefined,
+): Partial<WorkflowDefinition> {
+  if (!unshown) return {};
+  const storedUnshown = stored && unshownDefinition(stored);
+  // The server keeps the stored value of some settings that a save leaves out, so one that an older version on this
+  // canvas does not have goes out as null. After a change of Ember's the stored value goes out.
+  const settings: Partial<WorkflowDefinition> = {
+    ...Object.fromEntries(
+      Object.entries(storedUnshown?.settings ?? {}).map(([key, value]) => [
+        key,
+        unshown.isPartial ? value : null,
+      ]),
+    ),
+    ...unshown.settings,
+  };
+  const { codeSteps } =
+    "completion_contract" in unshown.settings
+      ? unshown
+      : (storedUnshown ?? unshown);
+  // Every run must deliver the files that the contract promises for the code steps. Without the step that makes
+  // them no run could pass, and nobody could clear the contract here.
+  if (codeStepCount(blocks) < codeSteps) delete settings.completion_contract;
+  return settings;
+}
+
 export type SettingsPatch = Partial<
   Record<
     | (typeof topLevelSettingKeys)[number]
@@ -342,7 +429,7 @@ export function yamlCommitInputs<T>(
   return {
     kind: "envelope",
     definition: definition as T,
-    definitionYaml: convertToYAML(definition),
+    definitionYaml: toBackendYaml(definition),
     settingsPatch,
     metadataPatch,
   };

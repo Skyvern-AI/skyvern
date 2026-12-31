@@ -14,8 +14,8 @@ if TYPE_CHECKING:
 # Process-wide registry for copilot browser sessions. Keys always carry the
 # owning organization so authenticated HTTP requests cannot address another
 # tenant's entry even when the browser session ID is known.
-# This bypasses ContextVar propagation issues when FastMCP runs tool handlers
-# in a separate task whose context snapshot predates scoped_session().
+# Tool handlers find the session here because SkyvernOverlayMCPServer gives each
+# call a fresh request scope, which hides the caller's scoped_session() from them.
 _ember_sessions: dict[tuple[str, str], list[SessionState]] = {}
 
 

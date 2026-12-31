@@ -8,6 +8,7 @@ import {
 } from "@testing-library/react";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
+import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
 import { FeatureFlagContext } from "@/hooks/useFeatureFlag";
 
 type StreamBody = {
@@ -57,10 +58,28 @@ vi.mock("@/api/sse", () => ({
   getSseClient: vi.fn().mockResolvedValue({ postStreaming }),
 }));
 
+const copyApi = vi.hoisted(() => ({
+  source: null as unknown,
+  reply: (() => Promise.resolve({})) as () => Promise<unknown>,
+  sent: [] as { path: string; body: Record<string, unknown> }[],
+  opened: [] as unknown[],
+  toasts: [] as unknown[],
+}));
+
 vi.mock("@/api/AxiosClient", () => ({
   getClient: vi.fn().mockResolvedValue({
-    get: vi.fn().mockImplementation(() => Promise.resolve(historyResponse)),
-    post: cancelPost,
+    get: vi.fn((path: string) =>
+      Promise.resolve(
+        path === "/workflows/wpid_src"
+          ? { data: copyApi.source }
+          : historyResponse,
+      ),
+    ),
+    post: (path: string, body: Record<string, unknown>) => {
+      if (body?.interaction_id !== "copy_card") return cancelPost(path, body);
+      copyApi.sent.push({ path, body });
+      return copyApi.reply();
+    },
   }),
 }));
 
@@ -68,7 +87,9 @@ vi.mock("@/hooks/useCredentialGetter", () => ({
   useCredentialGetter: () => null,
 }));
 
-vi.mock("@/components/ui/use-toast", () => ({ toast: vi.fn() }));
+vi.mock("@/components/ui/use-toast", () => ({
+  toast: (message: unknown) => copyApi.toasts.push(message),
+}));
 
 vi.mock("react-router-dom", async (importOriginal) => {
   const actual = await importOriginal<typeof import("react-router-dom")>();
@@ -79,7 +100,7 @@ vi.mock("react-router-dom", async (importOriginal) => {
       workflowRunId: undefined,
     }),
     useSearchParams: () => [new URLSearchParams(), vi.fn()],
-    useNavigate: () => vi.fn(),
+    useNavigate: () => (path: unknown) => copyApi.opened.push(path),
     useLocation: () => ({
       pathname: "/",
       search: "",
@@ -141,9 +162,11 @@ import { EmberChat, canonicalRecoveriesByWorkflow } from "./EmberChat";
 
 async function renderChat() {
   const view = render(
-    <FeatureFlagContext.Provider value={() => false}>
-      <EmberChat />
-    </FeatureFlagContext.Provider>,
+    <QueryClientProvider client={new QueryClient()}>
+      <FeatureFlagContext.Provider value={() => false}>
+        <EmberChat />
+      </FeatureFlagContext.Provider>
+    </QueryClientProvider>,
   );
   await waitFor(() => expect(screen.getByRole("textbox")).toBeTruthy());
   return view;
@@ -273,5 +296,143 @@ describe("EmberChat — Confirm chip (SKY-12137)", () => {
     });
 
     expect(screen.queryByRole("button", { name: "Confirm" })).toBeNull();
+  });
+});
+
+const copyReview = {
+  workflow_permanent_id: "wpid_src",
+  workflow_id: "w_src",
+  version: 3,
+  workflow_title: "Invoice pull",
+  modified_at: "2026-01-01T00:00:00Z",
+};
+const copyCard = {
+  interaction_id: "copy_card",
+  turn_id: "turn-1",
+  tool_call_id: "call-1",
+  parts: [],
+  status: "pending",
+  created_at: "2026-01-01T00:00:00Z",
+  workflow_copy_review: copyReview,
+};
+const answeredCopy = (result: Record<string, unknown>) => ({
+  data: {
+    ...copyCard,
+    status: "resolved",
+    response: { answers: [], text: null, skipped: false },
+    workflow_copy_review: { ...copyReview, ...result },
+  },
+});
+const approvedCopy = (result: Record<string, unknown>) =>
+  answeredCopy({ ...result, decision: { approved: true, credential_ids: [] } });
+
+describe("EmberChat: agent copy card", () => {
+  beforeEach(() => {
+    copyApi.sent.length = 0;
+    copyApi.opened.length = 0;
+    copyApi.toasts.length = 0;
+    copyApi.source = {
+      ...copyReview,
+      title: "Invoice pull",
+      extra_http_headers: { "X-Secret": "***" },
+      workflow_definition: { version: 2, blocks: [], parameters: [] },
+    };
+  });
+
+  async function showCopyCard() {
+    await renderChat();
+    await submit("make a copy of Invoice pull");
+    await waitFor(() => expect(streamCalls.length).toBe(1));
+    await act(async () => {
+      streamCalls[0]!.onMessage({
+        type: "question_required",
+        turn_id: "turn-1",
+        ember_chat_id: "chat-1",
+        workflow_copilot_chat_id: "chat-1",
+        cancel_token: "stop",
+        interactions: [copyCard],
+      });
+    });
+    return screen.findByRole("button", { name: "Make a copy" });
+  }
+
+  it.each([
+    ["during the turn", false],
+    ["after the turn has ended", true],
+  ])(
+    "sends one approval with the duplicated agent and opens it once its save is reported %s",
+    async (_when, turnEnded) => {
+      let saved!: (value: unknown) => void;
+      copyApi.reply = () => new Promise((resolve) => (saved = resolve));
+      const button = await showCopyCard();
+      act(() => {
+        fireEvent.click(button);
+        fireEvent.click(button);
+      });
+      await waitFor(() => expect(copyApi.sent.length).toBe(1));
+      expect(copyApi.opened).toEqual([]);
+      if (turnEnded)
+        await act(async () => {
+          streamCalls[0]!.onMessage(terminalResponse("Created a copy."));
+          streamCalls[0]!.resolve();
+        });
+      await act(async () =>
+        saved(approvedCopy({ copy_workflow_permanent_id: "wpid_new" })),
+      );
+
+      await waitFor(() => expect(copyApi.opened.length).toBe(1));
+      expect(copyApi.opened[0]).toContain("wpid_new");
+      expect(copyApi.sent.map(({ path }) => path)).toEqual([
+        "/ember/workflow-copy",
+      ]);
+      const definition = copyApi.sent[0]!.body.yaml_definition;
+      expect(definition).toContain("Copy of Invoice pull");
+      expect(definition).not.toContain("***");
+      expect(JSON.stringify(copyApi.toasts)).toContain("X-Secret");
+    },
+  );
+
+  it.each([
+    [
+      "the save is refused",
+      () => Promise.resolve(approvedCopy({ failure: "Unknown block type" })),
+      "Unknown block type",
+    ],
+    [
+      "the source changed",
+      () =>
+        Promise.reject(
+          Object.assign(new Error("Conflict"), {
+            isAxiosError: true,
+            response: { status: 409, data: { detail: "This agent changed" } },
+          }),
+        ),
+      "This agent changed",
+    ],
+  ])("opens nothing and says why when %s", async (_case, reply, reason) => {
+    copyApi.reply = reply;
+    const button = await showCopyCard();
+    await act(async () => {
+      fireEvent.click(button);
+    });
+
+    await waitFor(() => expect(copyApi.toasts.length).toBe(1));
+    expect(JSON.stringify(copyApi.toasts)).toContain(reason);
+    expect(copyApi.opened).toEqual([]);
+  });
+
+  it("sends no copy when the user declines", async () => {
+    copyApi.reply = () => Promise.resolve(answeredCopy({}));
+    await showCopyCard();
+    await act(async () => {
+      fireEvent.click(screen.getByRole("button", { name: "Don't copy" }));
+    });
+
+    await waitFor(() => expect(copyApi.sent.length).toBe(1));
+    expect(copyApi.sent[0]).toMatchObject({
+      path: "/ember/question-response",
+      body: { skipped: true },
+    });
+    expect(copyApi.opened).toEqual([]);
   });
 });

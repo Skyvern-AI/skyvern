@@ -1,25 +1,32 @@
 from __future__ import annotations
 
+from collections.abc import Callable
+
 import pytest
 
 from skyvern.core.script_generations.fuzzy_matcher import (
+    match_option,
     match_option_exact_or_stem,
     match_option_exact_or_stem_with_tier,
 )
 
 
 @pytest.mark.parametrize(
-    ("candidate", "options", "expected"),
+    ("matcher", "candidate", "options", "expected"),
     [
-        ("United States", ["Canada", "United States"], 1),
-        ("united states", ["Canada", "United States"], 1),
-        ("O'Reilly", ["O'Reilly Auto", "OReilly"], 1),
-        ("Departments", ["Department", "Role"], 0),
-        ("bachelors", ["Bachelor", "Master"], 0),
+        (match_option_exact_or_stem, "United States", ["Canada", "United States"], 1),
+        (match_option_exact_or_stem, "united states", ["Canada", "United States"], 1),
+        (match_option_exact_or_stem, "O'Reilly", ["O'Reilly Auto", "OReilly"], 1),
+        (match_option_exact_or_stem, "Bachelor's Degree", ["Bachelor's Degree - Old", "Bachelor\u2019s Degree"], 1),
+        (match_option_exact_or_stem, "Departments", ["Department", "Role"], 0),
+        (match_option_exact_or_stem, "bachelors", ["Bachelor", "Master"], 0),
+        (match_option, "Master Degree", ["Bachelor\u2019s Degree", "Master\u2019s Degree"], 1),
     ],
 )
-def test_returns_index_on_exact_or_clean_stem(candidate: str, options: list[str], expected: int) -> None:
-    assert match_option_exact_or_stem(candidate, options) == expected
+def test_returns_the_option_that_names_the_value(
+    matcher: Callable[[str, list[str]], int | None], candidate: str, options: list[str], expected: int
+) -> None:
+    assert matcher(candidate, options) == expected
 
 
 @pytest.mark.parametrize(

@@ -17,6 +17,12 @@ import {
 } from "./PasswordCredentialContent";
 import { SecretCredentialContent } from "./SecretCredentialContent";
 import { CredentialFolderSelector } from "./CredentialFolderSelector";
+import {
+  MailboxReconnectButton,
+  MailboxReconnectDescription,
+  MailboxReconnectTitle,
+} from "./MailboxReconnect";
+import { closeLoginTestToast } from "./loginTestToast";
 import type { CredentialFolder } from "./types/credentialFolderTypes";
 import { useState, useEffect, useCallback, useRef } from "react";
 import { Button } from "@/components/ui/button";
@@ -26,6 +32,7 @@ import {
 } from "./CreditCardCredentialContent";
 import { useMutation, useQueryClient } from "@tanstack/react-query";
 import {
+  type AccountToReconnect,
   type CreateCredentialRequest,
   type CreditCardBillingAddress,
   type CreditCardCredential,
@@ -63,6 +70,10 @@ import { useBrowserProfileQuery } from "@/routes/browserProfiles/hooks/useBrowse
 import { useBrowserProfileUsageQuery } from "@/routes/browserProfiles/hooks/useBrowserProfileUsageQuery";
 import { credentialAttachWarning } from "@/routes/workflows/components/browserProfileControlModel";
 import { useInfiniteBrowserProfilesQuery } from "@/routes/workflows/hooks/useInfiniteBrowserProfilesQuery";
+import {
+  failureCause,
+  formatFailureReason,
+} from "@/routes/workflows/workflowRun/failureReasonFormat";
 import { getHostname } from "@/util/getHostname";
 import { useCustomCredentialServiceConfig } from "@/hooks/useCustomCredentialServiceConfig";
 import { useHasCapability, usePageSlots } from "@/store/PageSlots";
@@ -592,6 +603,8 @@ function CredentialsModal({
   const [testFailureReason, setTestFailureReason] = useState<string | null>(
     null,
   );
+  const [accountToReconnect, setAccountToReconnect] =
+    useState<AccountToReconnect | null>(null);
   // The temporary credential ID and workflow run ID created by the test-login endpoint
   const [testCredentialId, setTestCredentialId] = useState<string | null>(null);
   // Workflow run ID used to render the "watch live" link — must be state so the
@@ -831,6 +844,7 @@ function CredentialsModal({
     setAttempted(false);
     setTestStatus("idle");
     setTestFailureReason(null);
+    setAccountToReconnect(null);
     setTestCredentialId(null);
     setTestWorkflowRunId(null);
     testCredentialIdRef.current = null;
@@ -848,7 +862,11 @@ function CredentialsModal({
   }
 
   const pollTestStatus = useCallback(
-    async (credentialId: string, workflowRunId: string) => {
+    async (
+      credentialId: string,
+      workflowRunId: string,
+      lastAccount?: AccountToReconnect | null,
+    ) => {
       // Bail out if test was canceled/closed while this request was in-flight
       if (pollCancelledRef.current) return;
 
@@ -859,15 +877,19 @@ function CredentialsModal({
       ) {
         pollIntervalRef.current = null;
         setTestStatus("failed");
-        setTestFailureReason(
-          "The test timed out after 10 minutes. The login may be taking too long or requires manual interaction.",
-        );
-        toast({
-          title: "Credential test timed out",
-          description:
-            "The test did not complete within 10 minutes. Please try again.",
-          variant: "destructive",
-        });
+        if (lastAccount) {
+          setAccountToReconnect(lastAccount);
+        } else {
+          setTestFailureReason(
+            "The test timed out after 10 minutes. The login may be taking too long or requires manual interaction.",
+          );
+          toast({
+            title: "Credential test timed out",
+            description:
+              "The test did not complete within 10 minutes. Please try again.",
+            variant: "destructive",
+          });
+        }
         // Cancel the backend workflow run so it stops consuming resources
         getClient(credentialGetter, "sans-api-v1")
           .then((client) =>
@@ -929,7 +951,13 @@ function CredentialsModal({
         ) {
           pollIntervalRef.current = null;
           setTestStatus("failed");
-          setTestFailureReason(data.failure_reason ?? "Unknown error");
+          if (data.account_to_reconnect) {
+            setAccountToReconnect(data.account_to_reconnect);
+            return;
+          }
+          const reason =
+            data.failure_reason ?? "The login test did not succeed";
+          setTestFailureReason(failureCause(reason));
           const failedHost =
             (data.tested_url ? getHostname(data.tested_url) : null) ??
             (testUrl ? getHostname(testUrl) : null) ??
@@ -938,15 +966,18 @@ function CredentialsModal({
             title: failedHost
               ? `Unable to save browser session for ${failedHost}`
               : "Unable to save browser session",
-            description:
-              data.failure_reason ?? "The login test did not succeed",
+            description: formatFailureReason(reason).headline,
             variant: "destructive",
           });
           return;
         }
         // Still running — schedule next poll
         pollIntervalRef.current = setTimeout(() => {
-          pollTestStatus(credentialId, workflowRunId);
+          pollTestStatus(
+            credentialId,
+            workflowRunId,
+            data.account_to_reconnect,
+          );
         }, 3000);
       } catch {
         pollErrorCountRef.current++;
@@ -966,7 +997,7 @@ function CredentialsModal({
         }
         // Network error — retry after delay
         pollIntervalRef.current = setTimeout(() => {
-          pollTestStatus(credentialId, workflowRunId);
+          pollTestStatus(credentialId, workflowRunId, lastAccount);
         }, 3000);
       }
     },
@@ -974,6 +1005,7 @@ function CredentialsModal({
   );
 
   const startTest = useCallback(async () => {
+    closeLoginTestToast();
     setAuthenticatorSaveError(null);
     try {
       const client = await getClient(credentialGetter, "sans-api-v1");
@@ -1819,6 +1851,18 @@ function CredentialsModal({
     testStatus === "completed" ||
     testStatus === "failed" ||
     testStatus === "profile_failed";
+  const testRunLink = (label: string) =>
+    testWorkflowRunId && (
+      <a
+        href={`/runs/${testWorkflowRunId}/overview`}
+        target="_blank"
+        rel="noopener noreferrer"
+        className="cw-link inline-flex items-center gap-1"
+      >
+        <ExternalLinkIcon className="size-3" />
+        {label}
+      </a>
+    );
 
   const [testMessageIndex, setTestMessageIndex] = useState(0);
   useEffect(() => {
@@ -1968,17 +2012,7 @@ function CredentialsModal({
                   <ReloadIcon className="size-4 animate-spin" />
                   <span>{TEST_STATUS_MESSAGES[testMessageIndex]}</span>
                 </div>
-                {testWorkflowRunId && (
-                  <a
-                    href={`/runs/${testWorkflowRunId}/overview`}
-                    target="_blank"
-                    rel="noopener noreferrer"
-                    className="cw-link inline-flex items-center gap-1"
-                  >
-                    <ExternalLinkIcon className="size-3" />
-                    Watch Skyvern test login live
-                  </a>
-                )}
+                {testRunLink("Watch Skyvern test login live")}
               </div>
             )}
             {supportsInlineTest && testStatus === "completed" && (
@@ -1990,7 +2024,22 @@ function CredentialsModal({
               </div>
             )}
             {supportsInlineTest &&
-              (testStatus === "profile_failed" || testStatus === "failed") && (
+              (testStatus === "profile_failed" || testStatus === "failed") &&
+              (accountToReconnect ? (
+                <div className="cw-step cw-error" role="alert">
+                  <div className="flex items-center gap-2">
+                    <CrossCircledIcon className="size-4 shrink-0" />
+                    <MailboxReconnectTitle account={accountToReconnect} />
+                  </div>
+                  <p>
+                    <MailboxReconnectDescription account={accountToReconnect} />
+                  </p>
+                  <MailboxReconnectButton
+                    account={accountToReconnect}
+                    onConnected={() => handleTest()}
+                  />
+                </div>
+              ) : (
                 <div className="cw-step cw-error" role="alert">
                   <div className="flex items-center gap-2">
                     <CrossCircledIcon className="size-4" />
@@ -2002,9 +2051,12 @@ function CredentialsModal({
                           : "Unable to save browser session"}
                     </span>
                   </div>
-                  {testFailureReason && <p>{testFailureReason}</p>}
+                  {testFailureReason && (
+                    <p className="whitespace-pre-line">{testFailureReason}</p>
+                  )}
+                  {testRunLink("View login test")}
                 </div>
-              )}
+              ))}
           </>
         ))}
       <Setting
@@ -2213,7 +2265,9 @@ function CredentialsModal({
     pollCancelledRef.current = false;
     setTestStatus("testing");
     setTestFailureReason(null);
+    setAccountToReconnect(null);
     setTestCredentialId(null);
+    setTestWorkflowRunId(null);
     startTest();
   };
 

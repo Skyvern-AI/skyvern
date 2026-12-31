@@ -861,8 +861,8 @@ describe("rewireBlockDropInScope", () => {
     });
   });
 
-  test("rewire preserves siblings so findNextBlockLabel chain reflects new order", () => {
-    // findNextBlockLabel (workflowEditorUtils.ts:2137) derives the saved
+  test("rewire preserves siblings so the saved chain reflects new order", () => {
+    // pictureOf (stepLinks.ts) derives the saved
     // next_block_label chain by walking edges from each block's outgoing
     // chain edge. We simulate that walk here using the rewired edges and
     // assert the chain matches the dropped order — this is the ground truth
@@ -878,7 +878,7 @@ describe("rewireBlockDropInScope", () => {
     expect(result).not.toBeNull();
     // Walk: for each sibling in new order, the edge from it points to the
     // next sibling (or the adder for the tail), which is exactly what
-    // findNextBlockLabel resolves via its outgoing-edge lookup.
+    // pictureOf resolves via its outgoing-edge lookup.
     const chain = walkChain(result!.edges, "start", "adder");
     expect(chain).toEqual(["b", "a", "c", "d"]);
     expect(chainEdgeType(result!.edges, "d", "adder")).toBe("default");

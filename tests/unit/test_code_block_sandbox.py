@@ -37,6 +37,8 @@ import skyvern.forge.sdk.workflow.document_text as document_text
 import skyvern.forge.sdk.workflow.models.block as block_module
 from skyvern.config import settings
 from skyvern.exceptions import CODE_BLOCK_BROWSER_NOT_ACQUIRED_ERROR_CODE
+from skyvern.forge.sdk.core import skyvern_context
+from skyvern.forge.sdk.core.skyvern_context import SkyvernContext
 from skyvern.forge.sdk.db.enums import WorkflowRunStatus
 from skyvern.forge.sdk.schemas.totp_codes import OTPType
 from skyvern.forge.sdk.workflow.code_block_authorized_files import (
@@ -284,7 +286,6 @@ def datetime_facade_defects(namespace: SimpleNamespace, sandbox_builtins: Mappin
         ("page.locator('input').set_input_files('file.txt')", None),
         ("page.locator('input').drop({'files': ['file.txt']})", None),
         ("page.context.set_storage_state('state.json')", None),
-        ("page.context.request.post", None),
         ("page.saved.read_text", None),
         ("page.extension.evaluate", None),
         ("page.url = 'about:blank'", None),
@@ -301,6 +302,7 @@ def datetime_facade_defects(namespace: SimpleNamespace, sandbox_builtins: Mappin
         ("return page.context.new_page()", "new page"),
         ("return page.context.clear_cookies(path='/account')", "/account"),
         ("return page.context.request.get('url')", "url"),
+        ("return page.context.request.post('url')", "url"),
         ("return page.context.set_storage_state({'cookies': []})", {"cookies": []}),
         ("return page.locator('input').drop({'data': {'text/plain': 'a'}})", {"data": {"text/plain": "a"}}),
         ("return page.screenshot(path=None)", b"image"),
@@ -337,7 +339,7 @@ async def test_code_block_page_operations(code: str, expected: object) -> None:
             new_page=lambda self: "new page",
             clear_cookies=lambda self, path: path,
             set_storage_state=lambda self, storage_state: storage_state,
-            request=driver("APIRequestContext", get=lambda self, url: url),
+            request=driver("APIRequestContext", get=lambda self, url: url, post=lambda self, url: url),
         ),
     )
     block = CodeBlock.model_construct(label="code", code=code, parameters=[], output_parameter=MagicMock())
@@ -1445,11 +1447,13 @@ async def wrapper({default_args}):
             workflow_run_id = "wrid_test"
             browser_session_id = None
             workflow_run_outputs: list[object] = []
+            blocks_metadata: dict[str, object] = {}
             workflow = None
 
             reject_platform_smtp_template_references = WorkflowRunContext.reject_platform_smtp_template_references
             agent_unmasked_platform_secret_ids = staticmethod(set)
             login_identifier_secret_ids: frozenset[str] = frozenset()
+            username_secret_ids: frozenset[str] = frozenset()
 
             def __init__(self) -> None:
                 self.parameters: dict[str, object] = {}
@@ -1462,6 +1466,8 @@ async def wrapper({default_args}):
 
             def mask_secrets_in_data(self, data: object, mask: str = "*****") -> object:
                 return data
+
+            mask_secrets_in_output = mask_secrets_in_data
 
         async def validate_code_block(*args: object, **kwargs: object) -> None:
             return None
@@ -1536,11 +1542,13 @@ async def wrapper({default_args}):
             workflow_run_id = "wrid_test"
             browser_session_id = "pbs_test"
             workflow_run_outputs: list[object] = []
+            blocks_metadata: dict[str, object] = {}
             workflow = None
 
             reject_platform_smtp_template_references = WorkflowRunContext.reject_platform_smtp_template_references
             agent_unmasked_platform_secret_ids = staticmethod(set)
             login_identifier_secret_ids: frozenset[str] = frozenset()
+            username_secret_ids: frozenset[str] = frozenset()
 
             def __init__(self) -> None:
                 self.parameters: dict[str, object] = {}
@@ -1553,6 +1561,8 @@ async def wrapper({default_args}):
 
             def mask_secrets_in_data(self, data: object, mask: str = "*****") -> object:
                 return data
+
+            mask_secrets_in_output = mask_secrets_in_data
 
         state = TablessBrowserState()
 
@@ -3421,14 +3431,17 @@ class TestCodeBlockMagicLink:
         original_navigate = block_module.navigate_with_retry
 
         async def capture_navigation(**kwargs: Any) -> Any:
-            browser_contexts.append(kwargs["browser_context"])
+            browser_contexts.append(kwargs["page"].context)
             return await original_navigate(**kwargs)
 
         monkeypatch.setattr(block_module, "navigate_with_retry", capture_navigation)
 
         magic_link = _bind_code_block_magic_link(_CREDENTIAL_KEY, _ORG_ID, _WORKFLOW_RUN_ID)
-        await magic_link(page)
+        context = SkyvernContext()
+        with skyvern_context.scoped(context):
+            await magic_link(page)
 
+        assert context.holds_sign_in_link
         assert captured["expected_otp_type"] is OTPType.MAGIC_LINK
         assert captured["task_url"] == page.url
         assert navigations == [link]
@@ -4148,7 +4161,6 @@ class TestReadDocumentTextHelperBinding:
             download_root=tmp_path,
             download_run_id="wr_read",
             organization_id="o_read",
-            inherited_files=frozenset(),
         )
 
         result = await TestSearchWebHelperBinding._block().generate_async_user_function(

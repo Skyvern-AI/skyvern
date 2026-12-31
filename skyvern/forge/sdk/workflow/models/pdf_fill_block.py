@@ -19,7 +19,7 @@ from pypdf import PdfReader, PdfWriter
 from pypdf.generic import DecodedStreamObject, DictionaryObject, NameObject
 
 from skyvern.config import settings
-from skyvern.constants import GET_DOWNLOADED_FILES_TIMEOUT, SAVE_DOWNLOADED_FILES_TIMEOUT
+from skyvern.constants import GET_DOWNLOADED_FILES_TIMEOUT, MAX_IN_MEMORY_FILE_MB
 from skyvern.exceptions import DownloadSaveIncompleteError, PDFParsingError
 from skyvern.forge import app
 from skyvern.forge.prompts import prompt_engine
@@ -34,6 +34,7 @@ from skyvern.forge.sdk.api.llm.api_handler_factory import (
     LLMAPIHandlerFactory,
     get_org_aware_secondary_llm_api_handler,
 )
+from skyvern.forge.sdk.artifact.download_save_budget import download_save_timeout
 from skyvern.forge.sdk.artifact.models import ArtifactType
 from skyvern.forge.sdk.core import skyvern_context
 from skyvern.forge.sdk.db.exceptions import NotFoundError
@@ -188,7 +189,7 @@ class PdfFillBlock(Block):
             and workflow_run_context.has_parameter(self.file_url)
             and workflow_run_context.has_value(self.file_url)
         ):
-            file_url_parameter_value = workflow_run_context.get_value(self.file_url)
+            file_url_parameter_value = self._value_by_name(workflow_run_context, self.file_url)
             if file_url_parameter_value:
                 self.file_url = extract_file_url_from_block_output(file_url_parameter_value) or file_url_parameter_value
             else:
@@ -260,7 +261,13 @@ class PdfFillBlock(Block):
                 parse_uri_to_path(self.file_url)
             )
             return resolved, is_temp
-        return await download_file(self.file_url, organization_id=organization_id), True
+        path = await download_file(
+            self.file_url,
+            max_size_mb=MAX_IN_MEMORY_FILE_MB,
+            organization_id=organization_id,
+            limit_managed_file_size=True,
+        )
+        return path, True
 
     @staticmethod
     def _dereference(value: Any) -> Any:
@@ -435,10 +442,13 @@ class PdfFillBlock(Block):
             workflow_run_block_id=workflow_run_block_id,
             organization_id=organization_id,
         )
-        return self._parse_llm_json_response(response, expected_key="fields")
+        return self._parse_llm_json_response(response, "fields", keep_placeholders=self._agent_smtp_isolation)
 
     @staticmethod
-    def _parse_llm_json_response(response: Any, expected_key: str) -> dict[str, Any]:
+    def _parse_llm_json_response(response: Any, expected_key: str, keep_placeholders: bool = False) -> dict[str, Any]:
+        # An agent step's model could send the filled PDF to any address, so its PDF gets the placeholder.
+        if not keep_placeholders:
+            response = skyvern_context.show_new_account_passwords(response)
         parsed: Any
         if isinstance(response, str):
             parsed = json.loads(response)
@@ -706,7 +716,7 @@ class PdfFillBlock(Block):
             workflow_run_block_id=workflow_run_block_id,
             organization_id=organization_id,
         )
-        return self._parse_llm_json_response(response, expected_key="placements")
+        return self._parse_llm_json_response(response, "placements", keep_placeholders=self._agent_smtp_isolation)
 
     @staticmethod
     def _sanitize_placements(
@@ -1033,7 +1043,7 @@ class PdfFillBlock(Block):
         if not organization_id:
             return []
         try:
-            async with asyncio.timeout(SAVE_DOWNLOADED_FILES_TIMEOUT):
+            async with download_save_timeout():
                 await app.STORAGE.save_downloaded_files(organization_id=organization_id, run_id=workflow_run_id)
         except DownloadSaveIncompleteError as exc:
             # The filled PDF may be among the files that did save; read back what registered.
@@ -1254,7 +1264,7 @@ class PdfFillBlock(Block):
                 "downloaded_file_urls": [fi.url for fi in own_downloaded_files],
                 "downloaded_file_artifact_ids": [fi.artifact_id for fi in own_downloaded_files if fi.artifact_id],
             }
-            output = workflow_run_context.mask_secrets_in_data(output)
+            output = workflow_run_context.mask_secrets_in_output(output)
             await self.record_output_parameter_value(workflow_run_context, workflow_run_id, output)
             return await self.build_block_result(
                 success=True,

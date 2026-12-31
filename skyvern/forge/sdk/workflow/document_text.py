@@ -1,13 +1,14 @@
-"""Worker-side text reads of a file a code block or browser-code session was issued, for read_document_text."""
+"""Worker-side reads of a file a code block or browser-code session was issued."""
 
 from __future__ import annotations
 
 import asyncio
 import codecs
+import re
 import tempfile
 from collections.abc import Awaitable, Callable
 from concurrent.futures import Executor, ThreadPoolExecutor
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from pathlib import Path, PurePath
 from typing import TYPE_CHECKING, Protocol, TypedDict
 
@@ -26,7 +27,9 @@ from skyvern.forge.sdk.workflow.code_block_authorized_files import (
     read_authorized_file,
 )
 from skyvern.forge.sdk.workflow.exceptions import FileParseTimeout
+from skyvern.forge.sdk.workflow.run_file_reader import too_big
 from skyvern.webeye.browser_object_predicates import DownloadLike
+from skyvern.webeye.cdp_download_interceptor import normalize_download_filename
 
 if TYPE_CHECKING:
     from skyvern.forge.agent_functions import DownloadClaimOutcome
@@ -48,7 +51,8 @@ _PARSE_LOG_IDENTIFIER = "read_document_text"
 _PARSE_EXECUTOR = ThreadPoolExecutor(max_workers=2, thread_name_prefix="read_document_text")
 
 SAVED_BLOCK_HANDLE_ERROR = (
-    "read_document_text accepts only the file name click_and_claim_download returned earlier in this code block."
+    "read_document_text accepts only a file name click_and_claim_download returned in this code block. On the secure "
+    "code runner, it also accepts the name of a page.expect_download() download."
 )
 SESSION_HANDLE_ERROR = (
     "read_document_text accepts only a file_id, or the file dict, that click_and_download returned in this session."
@@ -112,7 +116,7 @@ class DocumentTextReader:
         if self._calls >= READ_DOCUMENT_TEXT_MAX_CALLS:
             return {"error": f"read_document_text can be called at most {READ_DOCUMENT_TEXT_MAX_CALLS} times."}
         self._calls += 1
-        suffix = PurePath(filename).suffix.lower()
+        suffix = PurePath(re.sub(r" \(\d+\)$", "", normalize_download_filename(filename))).suffix.lower()
         if suffix not in SUPPORTED_DOCUMENT_EXTENSIONS:
             return {"error": _UNSUPPORTED_TYPE_ERROR}
         remaining = READ_DOCUMENT_TEXT_MAX_BYTES - self._bytes
@@ -165,6 +169,15 @@ def _document_text(text: str, *, page_count: int | None, truncated: bool, proble
 class _Claim:
     source: DownloadLike | MaterializedAuthorizedFile | None
     registered: RegisteredDownloadSource | None
+    follows_unread_claim: bool
+    inherited_files: frozenset[tuple[str, int, int, int]] = frozenset()
+    read: bool = False
+
+    @property
+    def refusal(self) -> str | None:
+        if self.follows_unread_claim:
+            return _AMBIGUOUS_CLAIM_ERROR
+        return _CLAIM_UNAVAILABLE_ERROR if self.source is None and self.registered is None else None
 
 
 class ClaimedDocuments:
@@ -177,7 +190,6 @@ class ClaimedDocuments:
         download_root: str | Path,
         download_run_id: str,
         organization_id: str | None,
-        inherited_files: frozenset[tuple[str, int, int, int]],
         download_log: BlockDownloadLog | None = None,
     ) -> None:
         self._reader = DocumentTextReader(parse_pdf)
@@ -185,10 +197,7 @@ class ClaimedDocuments:
         self._download_run_id = download_run_id
         self._organization_id = organization_id
         self._download_log = download_log
-        self._inherited_files = inherited_files
         self._claims: dict[str, _Claim] = {}
-        self._ambiguous: set[str] = set()
-        self._captures: dict[str, MaterializedAuthorizedFile] = {}
         self._capture_lock = asyncio.Lock()
 
     def record(
@@ -198,49 +207,78 @@ class ClaimedDocuments:
         *,
         outcome: DownloadClaimOutcome | None,
         registered: RegisteredDownloadSource | None = None,
+        inherited_files: frozenset[tuple[str, int, int, int]] = frozenset(),
     ) -> None:
-        """A claim with no ``source`` (no Download event) resolves by name from the registered downloads, and is
-        dropped unless registration proved delivery, so a placeholder name never becomes readable."""
+        """A claim with no ``source`` (no Download event) resolves by name from the registered downloads. One that
+        cannot be read is still recorded, so an older file of its name never answers for it."""
         if source is None and outcome != "returned_proven":
-            return
-        if name in self._claims:
-            self._ambiguous.add(name)
-            return
-        self._claims[name] = _Claim(source, registered)
+            registered = None
+        previous = self._claims.get(name)
+        self._claims[name] = _Claim(source, registered, previous is not None and not previous.read, inherited_files)
+
+    def names(self) -> list[str]:
+        return list(self._claims)
+
+    async def exclude(self, file: Path, name: str, checksum: str) -> None:
+        """Keeps a file the block is about to save as ``name`` from being taken for a download it claimed. A claimed
+        file can be found by name alone, and saving links ``file`` into the run, so its identity stays the same."""
+        info = file.lstat()
+        async with self._capture_lock:
+            for claim in self._claims.values():
+                claim.inherited_files |= {(name, info.st_ino, info.st_size, info.st_mtime_ns)}
+                if claim.registered is not None and claim.registered.baseline is not None:
+                    claim.registered = replace(
+                        claim.registered, baseline={**claim.registered.baseline, (name, checksum): name}
+                    )
 
     async def read(self, file: object) -> DocumentTextResult:
-        if not isinstance(file, str) or file not in self._claims:
+        claim = self._claims.get(file) if isinstance(file, str) else None
+        if not isinstance(file, str) or claim is None:
             return {"error": SAVED_BLOCK_HANDLE_ERROR}
-        if file in self._ambiguous:
-            return {"error": _AMBIGUOUS_CLAIM_ERROR}
+        if refusal := claim.refusal:
+            return {"error": refusal}
 
         async def load(max_bytes: int) -> bytes:
-            materialized = await self._materialize(file)
+            materialized = await self._materialize(file, claim)
             if materialized.size > max_bytes:
                 raise too_large(max_bytes)
-            try:
-                verified = await asyncio.to_thread(
-                    read_authorized_file,
-                    materialized,
-                    download_root=self._download_root,
-                    workflow_run_id=self._download_run_id,
-                    organization_id=self._organization_id,
-                    max_bytes=max_bytes,
-                )
-            except AuthorizedFileAccessError:
-                raise DocumentUnavailable(_CLAIM_UNAVAILABLE_ERROR) from None
-            return verified.content
+            return await self._verified(claim, materialized, max_bytes)
 
         return await self._reader.read(file, load)
 
-    async def _materialize(self, name: str) -> MaterializedAuthorizedFile:
-        claim = self._claims[name]
+    async def read_bytes(self, name: str, max_bytes: int) -> bytes | None:
+        """The bytes of the file claimed as ``name``, or None when this block claimed no such name."""
+        claim = self._claims.get(name)
+        if claim is None:
+            return None
+        if refusal := claim.refusal:
+            raise DocumentUnavailable(refusal)
+        materialized = await self._materialize(name, claim)
+        if materialized.size > max_bytes:
+            raise DocumentUnavailable(too_big(name, materialized.size, max_bytes))
+        return await self._verified(claim, materialized, max_bytes)
+
+    async def _verified(self, claim: _Claim, materialized: MaterializedAuthorizedFile, max_bytes: int) -> bytes:
+        try:
+            verified = await asyncio.to_thread(
+                read_authorized_file,
+                materialized,
+                download_root=self._download_root,
+                workflow_run_id=self._download_run_id,
+                organization_id=self._organization_id,
+                max_bytes=max_bytes,
+            )
+        except AuthorizedFileAccessError:
+            raise DocumentUnavailable(_CLAIM_UNAVAILABLE_ERROR) from None
+        claim.read = True
+        return verified.content
+
+    async def _materialize(self, name: str, claim: _Claim) -> MaterializedAuthorizedFile:
         if isinstance(claim.source, MaterializedAuthorizedFile):
             return claim.source
         async with self._capture_lock:
-            cached = self._captures.get(name)
-            if cached is not None:
-                return cached
+            if isinstance(claim.source, MaterializedAuthorizedFile):
+                return claim.source
             try:
                 if claim.source is not None:
                     captured = await capture_claimed_download(
@@ -249,7 +287,7 @@ class ClaimedDocuments:
                         download_run_id=self._download_run_id,
                         organization_id=self._organization_id,
                         max_bytes=settings.MAX_UPLOAD_FILE_SIZE,
-                        inherited_files=self._inherited_files,
+                        inherited_files=claim.inherited_files,
                         download_log=self._download_log,
                         registered=claim.registered,
                     )
@@ -267,7 +305,7 @@ class ClaimedDocuments:
                     raise DocumentUnavailable(_CLAIM_UNAVAILABLE_ERROR)
             except AuthorizedFileAccessError:
                 raise DocumentUnavailable(_CLAIM_UNAVAILABLE_ERROR) from None
-            self._captures[name] = captured
+            claim.source = captured
             return captured
 
 

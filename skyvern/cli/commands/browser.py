@@ -38,7 +38,9 @@ from skyvern.cli.commands._output import (
     output,
     output_error,
 )
+from skyvern.cli.commands._star_line import print_star_line_once
 from skyvern.cli.commands._state import CLIState, clear_state, load_state, save_state
+from skyvern.cli.commands._tty import questions_off
 from skyvern.cli.core.artifacts import save_artifact
 from skyvern.cli.core.browser_ops import (
     do_act,
@@ -83,12 +85,17 @@ from skyvern.cli.mcp_tools._element_state import DEFAULT_ACTION_TIMEOUT_MS
 from skyvern.cli.mcp_tools.browser import skyvern_login as tool_login
 from skyvern.cli.mcp_tools.browser import skyvern_run_task as tool_run_task
 from skyvern.cli.mcp_tools.inspection import skyvern_har_start, skyvern_har_stop
+from skyvern.config import settings
 from skyvern.exceptions import SkyvernPageAnalysisTimeout
 from skyvern.schemas.runs import BrowserType
 from skyvern.utils.env_paths import EnvIntent
 from skyvern.webeye.utils.page import SkyvernFrame
 
-browser_app = typer.Typer(cls=SkyvernTyperGroup, help="Browser automation commands.", no_args_is_help=True)
+browser_app = typer.Typer(
+    cls=SkyvernTyperGroup,
+    help="Open a browser and work in it: run a task, click, type, extract data, take screenshots.",
+    no_args_is_help=True,
+)
 session_app = typer.Typer(cls=SkyvernTyperGroup, help="Manage browser sessions.", no_args_is_help=True)
 frame_app = typer.Typer(cls=SkyvernTyperGroup, help="Manage iframe context.", no_args_is_help=True)
 state_app = typer.Typer(cls=SkyvernTyperGroup, help="Save and load browser auth state.", no_args_is_help=True)
@@ -110,6 +117,10 @@ def browser_callback(ctx: typer.Context) -> None:
     if ctx.invoked_subcommand == "extension-broker-daemon":
         return
     prepare_cli_runtime(intent=EnvIntent.CLOUD)
+    # Importing this module has already built the settings, without the saved sign-in that the line above loads.
+    for name in ("SKYVERN_API_KEY", "SKYVERN_BASE_URL"):
+        if name in os.environ:
+            setattr(settings, name, os.environ[name])
     mark_cli_command()
 
 
@@ -478,6 +489,13 @@ def extension_status() -> None:
         console.print(f"bridge listening on {port}")
 
 
+def _confirm_cancel_pending(cancel_pending: bool) -> None:
+    if not cancel_pending or questions_off():
+        return
+    if not typer.confirm("Cancel the pending broker pairing flow and start a new one?"):
+        raise typer.Exit(code=1)
+
+
 def _extension_pair(cancel_pending: bool) -> None:
     try:
         port = BrowserExtensionRuntime.configured_port()
@@ -485,8 +503,7 @@ def _extension_pair(cancel_pending: bool) -> None:
         console.print("Start your MCP server first: skyvern run mcp --browser-extension")
         raise typer.Exit(code=1) from None
     if broker_mode_enabled():
-        if cancel_pending and not typer.confirm("Cancel the pending broker pairing flow and start a new one?"):
-            raise typer.Exit(code=1)
+        _confirm_cancel_pending(cancel_pending)
         try:
             _begin_broker_pairing(port, cancel_pending=cancel_pending)
         except (BrowserExtensionError, OSError) as exc:
@@ -534,8 +551,7 @@ def extension_broker_pair(
     cancel_pending: bool = typer.Option(False, "--cancel-pending", help="Cancel an existing pairing flow."),
 ) -> None:
     """Start an explicit pairing flow through authenticated broker control."""
-    if cancel_pending and not typer.confirm("Cancel the pending broker pairing flow and start a new one?"):
-        raise typer.Exit(code=1)
+    _confirm_cancel_pending(cancel_pending)
     try:
         _begin_broker_pairing(BrowserExtensionRuntime.configured_port(), cancel_pending=cancel_pending)
     except (BrowserExtensionError, OSError) as exc:
@@ -1239,7 +1255,11 @@ def screenshot(
             mime="image/png",
             session_id=connection.session_id,
         )
-        return {"path": artifact.path, "bytes": artifact.bytes, "full_page": result.full_page}
+        return {
+            "path": artifact.path if artifact else None,
+            "bytes": len(result.data),
+            "full_page": result.full_page,
+        }
 
     try:
         data = asyncio.run(_run())
@@ -1864,6 +1884,8 @@ def run_task(
             action="run_task",
             telemetry_tool_name="skyvern_run_task",
         )
+        if not json_output and (result.get("data") or {}).get("status") == "completed":
+            print_star_line_once()
     except typer.BadParameter:
         raise
     except Exception as e:
@@ -1972,12 +1994,14 @@ def serve(
     profile_dir: str | None = typer.Option(
         None,
         "--profile-dir",
-        help="Chrome user data directory. Uses existing cookies/auth if specified.",
+        help="Chrome user data directory, with its cookies and logins. Your own Chrome's directory doesn't work, "
+        "because Google Chrome 136 and later opens no debugging port there: use --use-local-profile instead.",
     ),
     use_local_profile: bool = typer.Option(
         False,
         "--use-local-profile",
-        help="Copy cookies/logins from your local Chrome profile so Skyvern can reuse existing sessions.",
+        help="Copy cookies/logins from your local Chrome profile so Skyvern can reuse existing sessions. "
+        "Replaces the profile of earlier starts, ~/.skyvern/chrome-profile.",
     ),
     chrome_profile_name: str = typer.Option(
         "Default",
@@ -1993,7 +2017,8 @@ def serve(
         None,
         "--api-key",
         envvar="SKYVERN_BROWSER_SERVE_API_KEY",
-        help="API key for authenticating requests. Required for tunnels; clients must send an x-api-key header.",
+        help="API key for authenticating requests. Required for tunnels; clients must send an x-api-key header. "
+        "Without a key, only this machine can connect.",
     ),
     headless: bool = typer.Option(False, "--headless", help="Run Chrome in headless mode."),
     full_profile_copy: bool = typer.Option(
@@ -2027,7 +2052,7 @@ def serve(
       2. (Optional) Auto-tunnel with ngrok, with the API key in SKYVERN_API_KEY:
          skyvern browser serve --tunnel
 
-      3. Or manually set up a tunnel:
+      3. Or manually set up a tunnel (start the server with --api-key YOUR_KEY first):
          ngrok http 9222
 
       4. Use the tunnel URL for browser_address in your task:
@@ -2045,8 +2070,8 @@ def serve(
         launch_chrome_with_cdp,
         terminate_browser,
     )
+    from skyvern.cli.core.ports import get_pids_on_port
     from skyvern.cli.core.unified_server import UnifiedServer, UnifiedServerConfig
-    from skyvern.cli.run_commands import get_pids_on_port
 
     tunnel_api_key_source = "--api-key or SKYVERN_BROWSER_SERVE_API_KEY" if api_key is not None else None
     if tunnel and api_key is None:
@@ -2129,7 +2154,7 @@ def serve(
                 "download_dir": resolved_download_dir,
                 "port": port,
                 "headless": headless,
-                "auth_enabled": api_key is not None,
+                "auth_enabled": bool(api_key),
             },
             action="serve_starting",
             json_mode=False,
@@ -2139,7 +2164,6 @@ def serve(
         raise typer.BadParameter("--tunnel and --json cannot be used together.")
 
     browser_info: LocalBrowserInfo | None = None
-    unified_server: UnifiedServer | None = None
     ngrok_process: subprocess.Popen[bytes] | None = None
     shutdown_requested = False
 
@@ -2152,7 +2176,7 @@ def serve(
     original_sigterm = signal.signal(signal.SIGTERM, signal_handler)
 
     async def run_serve() -> None:
-        nonlocal browser_info, unified_server, shutdown_requested
+        nonlocal browser_info, shutdown_requested
 
         # Launch Chrome on internal port
         browser_info = await launch_chrome_with_cdp(
@@ -2184,7 +2208,7 @@ def serve(
             "cdp_ws_url": f"ws://127.0.0.1:{port}/devtools/browser/{browser_path}",
             "port": port,
             "profile_dir": browser_info.profile_dir,
-            "auth_enabled": api_key is not None,
+            "auth_enabled": bool(api_key),
         }
 
         if json_output:
@@ -2204,8 +2228,8 @@ def serve(
                 api_key_source=tunnel_api_key_source,
             )
 
-        # Keep the event loop running while server is active
-        # This is required because aiohttp's TCPSite needs the event loop to accept connections
+        # aiohttp's TCPSite accepts connections only while this event loop runs. At its end, asyncio.run cancels the
+        # tasks that serve the open ones.
         try:
             while not shutdown_requested:
                 # Check if Chrome process is still alive
@@ -2236,7 +2260,9 @@ def serve(
     except TimeoutError as e:
         output_error(
             str(e),
-            hint="Chrome may have failed to start. Check if the port is available.",
+            hint="Chrome may have failed to start. Check if the port is available. Google Chrome 136 and later opens "
+            "no debugging port in your own Chrome's directory. If that is your --profile-dir, use --use-local-profile "
+            "instead: it copies your logins, and replaces the profile of earlier starts, ~/.skyvern/chrome-profile.",
             json_mode=json_output,
             exc=e,
         )
@@ -2261,10 +2287,6 @@ def serve(
                 ngrok_process.wait(timeout=5)
             except subprocess.TimeoutExpired:
                 ngrok_process.kill()
-
-        # Stop unified server
-        if unified_server is not None:
-            asyncio.run(unified_server.stop())
 
         # Clean up browser
         if browser_info is not None:
@@ -2297,6 +2319,8 @@ async def _maybe_start_ngrok_tunnel(
 
     # Ask unless --tunnel was passed
     if not auto:
+        if questions_off():
+            return None
         want = Confirm.ask(
             "\nWould you like to set up an [bold yellow]ngrok tunnel[/bold yellow]?",
             default=False,
@@ -2398,6 +2422,7 @@ async def _maybe_start_ngrok_tunnel(
                     expand=False,
                 )
             )
+            console.print(f"[cyan]{cdp_url}[/cyan]", soft_wrap=True)
             console.print()
         else:
             console.print("  [yellow]ngrok started but tunnel URL not available yet.[/yellow]")
@@ -2451,6 +2476,8 @@ def _print_serve_instructions_unified(result: dict[str, Any], browser_path: str)
     console.print(
         f"  [bold]Authentication:[/bold]     [cyan]{'Enabled' if result['auth_enabled'] else 'Disabled'}[/cyan]"
     )
+    if not result["auth_enabled"]:
+        console.print("  [dim]Only this machine can connect. For other machines or a tunnel, set --api-key.[/dim]")
     console.print()
 
     console.print("[bold yellow]Endpoints:[/bold yellow]")
@@ -2461,19 +2488,20 @@ def _print_serve_instructions_unified(result: dict[str, Any], browser_path: str)
     console.print("    WS   /devtools/...     - CDP WebSocket connection")
     console.print()
 
-    console.print("[bold yellow]Next steps:[/bold yellow]")
-    console.print()
-    console.print(f"  [bold]1.[/bold] Set up a single HTTP tunnel (port {result['port']}):")
-    console.print()
-    console.print(f"     [green]ngrok http {result['port']}[/green]")
-    console.print()
+    if result["auth_enabled"]:
+        console.print("[bold yellow]Next steps:[/bold yellow]")
+        console.print()
+        console.print(f"  [bold]1.[/bold] Set up a single HTTP tunnel (port {result['port']}):")
+        console.print()
+        console.print(f"     [green]ngrok http {result['port']}[/green]")
+        console.print()
 
-    console.print("  [bold]2.[/bold] Use the tunnel URL for browser_address in your task:")
-    console.print()
-    console.print(f"     [cyan]wss://YOUR_TUNNEL_URL/devtools/browser/{browser_path}[/cyan]")
-    console.print()
-    console.print("     [dim](Replace YOUR_TUNNEL_URL with the ngrok URL)[/dim]")
-    console.print()
+        console.print("  [bold]2.[/bold] Use the tunnel URL for browser_address in your task:")
+        console.print()
+        console.print(f"     [cyan]wss://YOUR_TUNNEL_URL/devtools/browser/{browser_path}[/cyan]")
+        console.print()
+        console.print("     [dim](Replace YOUR_TUNNEL_URL with the ngrok URL)[/dim]")
+        console.print()
 
     console.print("[bold]Press Ctrl+C to stop.[/bold]")
     console.print()
@@ -2642,6 +2670,7 @@ def state_load_cmd(
             "session_storage_count": result.session_storage_count,
             "source_url": result.source_url,
             "skipped_cookies": result.skipped_cookies,
+            "skipped_storage_items": result.skipped_storage_items,
         }
 
     try:

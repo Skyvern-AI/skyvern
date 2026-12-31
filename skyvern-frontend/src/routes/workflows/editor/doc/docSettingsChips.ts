@@ -24,7 +24,10 @@ import { docDetailsText } from "./docDetailsText";
 import type { DocItem } from "./buildDocTree";
 import { DOC_FIELD_MAP, type DocFieldMeta } from "./docFieldMap";
 import { getDocFilledProseFields, getDocProseFields } from "./docStepRegistry";
-import { taskv2NodeDefaultData } from "../nodes/Taskv2Node/types";
+import {
+  MAX_STEPS_DEFAULT,
+  taskv2NodeDefaultData,
+} from "../nodes/Taskv2Node/types";
 
 // createNode makes a navigation step for taskv2, which left the add menu, but saved task_v2 blocks still load as taskv2.
 const newStepData = (node: WorkflowBlockNode): Record<string, unknown> =>
@@ -247,12 +250,25 @@ function withoutShownCondition(block: Record<string, unknown>) {
 // Keyed like the custom-settings cache, so a step is serialized once per edit for both lists.
 const savedBlocks = new WeakMap<object, Record<string, unknown> | null>();
 
+// A navigation block that is stored on the 2.0 engine reads as its form shows it: a task_v2 with the default limit.
+const formData = (node: WorkflowBlockNode) =>
+  node.type === "navigation" && node.data.storedAsNavigation
+    ? {
+        ...node.data,
+        storedAsNavigation: undefined,
+        maxSteps: node.data.maxSteps ?? MAX_STEPS_DEFAULT,
+      }
+    : node.data;
+
 // The step as it saves; null where the editor cannot serialize it.
 function savedBlock(node: WorkflowBlockNode): Record<string, unknown> | null {
   if (!savedBlocks.has(node.data)) {
     let saved: Record<string, unknown> | null = null;
     try {
-      const [block] = getWorkflowBlocks([{ ...node, parentId: undefined }], []);
+      const [block] = getWorkflowBlocks(
+        [{ ...node, parentId: undefined, data: formData(node) } as AppNode],
+        [],
+      );
       saved = (block as Record<string, unknown>) ?? null;
     } catch (error) {
       if (import.meta.env.DEV && !warned) {
@@ -268,7 +284,7 @@ function savedBlock(node: WorkflowBlockNode): Record<string, unknown> | null {
 const proseKeys = (node: Node) =>
   new Set(getDocProseFields(node).map((f) => yamlKey(f.key)));
 
-// By the saved type: a navigation on the 2.0 engine saves as task_v2, which has its own fields.
+// By the type that savedBlock reads: a navigation on the 2.0 engine is a task_v2 there, which has its own fields.
 const typeSpecs = (saved: Record<string, unknown>) =>
   DOC_FIELD_MAP[saved.block_type as WorkflowBlockType] ?? [];
 

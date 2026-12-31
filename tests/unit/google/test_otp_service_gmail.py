@@ -24,6 +24,9 @@ def _visible_credentials_follow_active_stub(monkeypatch: pytest.MonkeyPatch) -> 
         ]
 
     monkeypatch.setattr(google_oauth_service, "get_visible_credentials_for_org", list_visible)
+    monkeypatch.setattr(
+        otp_email.microsoft_oauth_service, "get_visible_credentials_for_org", AsyncMock(return_value=[])
+    )
 
 
 def test_email_otp_source_context_caps_seen_message_ids() -> None:
@@ -152,6 +155,7 @@ async def test_get_otp_value_from_email_uses_gmail_scoped_credentials(monkeypatc
         organization_id="org_1",
         credential_id="goac_1",
         required_scopes=list(google_oauth_service.GOOGLE_GMAIL_SCOPES),
+        rejected_token=None,
     )
     search_messages_args = search_messages.await_args
     assert search_messages_args is not None
@@ -401,74 +405,6 @@ async def test_get_otp_value_from_email_retries_gmail_candidate_after_parser_err
     create_otp_code.assert_awaited_once()
     assert any(
         record.get("event") == "Failed to parse email OTP candidate" and record.get("source") == "gmail"
-        for record in logs
-    )
-
-
-@pytest.mark.asyncio
-async def test_get_otp_value_from_email_rechecks_unseen_gmail_candidate_after_credit_skip(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    agent = AgentFunction()
-    credential = SimpleNamespace(
-        id="goac_1",
-        scopes_granted=list(google_oauth_service.GOOGLE_GMAIL_SCOPES),
-    )
-    monkeypatch.setattr(
-        otp_email.google_oauth_service,
-        "get_credentials_for_org",
-        AsyncMock(return_value=[credential]),
-    )
-    monkeypatch.setattr(
-        agent,
-        "get_google_workspace_credentials",
-        AsyncMock(return_value=SimpleNamespace(token=object())),
-    )
-    create_otp_code = AsyncMock()
-    monkeypatch.setattr(
-        agent_functions.app, "DATABASE", SimpleNamespace(otp=SimpleNamespace(create_otp_code=create_otp_code))
-    )
-    candidates = [
-        google_gmail_service.GmailMessageCandidate(
-            message_id=f"msg_credit_skipped_{index}",
-            content=f"Long relayed authentication message {index}.",
-            internal_date=datetime.now(timezone.utc),
-        )
-        for index in range(2)
-    ]
-    monkeypatch.setattr(
-        otp_email.google_gmail_service,
-        "search_recent_otp_messages",
-        AsyncMock(return_value=candidates),
-    )
-    parsed = otp_service.OTPValue(value="placeholder", type=OTPType.TOTP)
-    parse = AsyncMock(side_effect=[otp_service.InsufficientCreditsForOTPParse, parsed])
-    monkeypatch.setattr(otp_service, "parse_otp_login", parse)
-    context = EmailOTPVerificationContext()
-
-    with structlog.testing.capture_logs() as logs:
-        first_result = await agent.get_otp_value_from_email(
-            organization_id="org_1",
-            totp_identifier="relay@example.test",
-            context=context,
-        )
-        context.for_source("gmail").last_searched_at_by_credential["goac_1"] = datetime(2025, 1, 1, tzinfo=timezone.utc)
-        second_result = await agent.get_otp_value_from_email(
-            organization_id="org_1",
-            totp_identifier="relay@example.test",
-            context=context,
-        )
-
-    assert first_result is None
-    assert second_result == parsed
-    assert parse.await_args_list[0].args[0] == candidates[0].content
-    assert parse.await_args_list[1].args[0] == candidates[1].content
-    create_otp_code.assert_awaited_once()
-    gmail_context = context.for_source("gmail")
-    assert gmail_context.has_seen_message("goac_1", candidates[0].message_id)
-    assert gmail_context.has_seen_message("goac_1", candidates[1].message_id)
-    assert all(
-        record.get("event") != "Failed to parse email OTP candidate" or record.get("source") != "gmail"
         for record in logs
     )
 

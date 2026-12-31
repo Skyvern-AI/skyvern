@@ -20,6 +20,7 @@ from skyvern.config import settings
 from skyvern.core.script_generations.fuzzy_matcher import match_option as _match_option
 from skyvern.core.script_generations.skyvern_page_ai import SkyvernPageAi
 from skyvern.exceptions import (
+    MailboxNeedsReconnect,
     NoTOTPSecretFound,
     ScriptTerminationException,
     SkyvernActionFailed,
@@ -40,7 +41,7 @@ from skyvern.webeye.browser_driver_errors import is_post_dispatch_click_timeout
 from skyvern.webeye.browser_engine import BrowserEngineSelection
 from skyvern.webeye.dom_inspection import read_locator_selected_state
 from skyvern.webeye.machine_file_inputs import input_files_for
-from skyvern.webeye.navigation import redact_url_secrets, revalidate_redirect_chain
+from skyvern.webeye.navigation import explain_refused_redirect, redact_url_secrets, revalidate_redirect_chain
 from skyvern.webeye.redacted_screen_mask import cover_opened_redacted_values
 from skyvern.webeye.typed_logins import before_typing
 from skyvern.webeye.utils.page import apply_secret_visual_mask_to_locator, mask_otp_values_in_html
@@ -217,7 +218,7 @@ class SkyvernPage(Page):
 
     async def goto(self, url: str, **kwargs: Any) -> None:
         url = await asyncio.to_thread(validate_fetch_url, url)
-        response = await self._goto_checked_url(url, **kwargs)
+        response = await explain_refused_redirect(self._goto_checked_url(url, **kwargs), validate_fetch_url, self.page)
         if settings.ENABLE_URL_VALIDATION:
             await revalidate_redirect_chain(response, validate_fetch_url, self._goto_checked_url)
 
@@ -254,13 +255,15 @@ class SkyvernPage(Page):
 
     async def _mask_secret_field(self, locator: Locator, original_value: str, value: str, timeout: float) -> None:
         await before_typing(self._working_frame or self.page, locator, value)
-        # A vault card number or CVV is masked whatever the run's Mask Secrets setting: the mask is CSS-only.
-        if (
-            settings.ENABLE_SECRET_VISUAL_MASKING
-            and value != original_value
-            and self._is_card_secret_reference(original_value)
+        # A vault card number or CVV, or a one-time code that a person typed in the app, is masked whatever the run's
+        # Mask Secrets setting: the mask is CSS-only.
+        if settings.ENABLE_SECRET_VISUAL_MASKING and (
+            (value != original_value and self._is_card_secret_reference(original_value))
+            or self._is_card_secret_reference(value)
         ):
-            await apply_secret_visual_mask_to_locator(locator, timeout=timeout)
+            await apply_secret_visual_mask_to_locator(
+                locator, timeout=timeout, every_box=self._is_card_secret_reference(value)
+            )
         # The step engine's Mask Secrets rule: a field that receives a value the resolver produced (a secret, a TOTP
         # code, a polled one-time code) or a code digit is masked.
         elif (
@@ -1302,7 +1305,7 @@ class SkyvernPage(Page):
                     # and cause the locator to time out mid-input.
                     await locator.fill(value, timeout=timeout)
                     return original_value
-                except NoTOTPSecretFound:
+                except (NoTOTPSecretFound, MailboxNeedsReconnect):
                     raise
                 except StaleFrameSelectionError:
                     raise
@@ -1738,6 +1741,9 @@ class SkyvernPage(Page):
     ) -> bool:
         """Validate the current page state using AI.
 
+        Through the SDK, the call raises an error when the check can't run or doesn't finish. `False` means that
+        the check finished and the answer is no.
+
         Args:
             prompt: Validation criteria or condition to check
             model: Optional model configuration. Can be either:
@@ -1925,7 +1931,7 @@ class SkyvernPage(Page):
                 raise ValueError(f"LLM returned {type(json_response).__name__} instead of dict")
 
             result: dict[int, Any] = {}
-            for k, v in json_response.items():
+            for k, v in skyvern_context.show_new_account_passwords(json_response).items():
                 if v is None:
                     continue
                 try:
@@ -2088,7 +2094,7 @@ class SkyvernPage(Page):
                 elif field_type == "file":
                     await self.upload_file(
                         selector=selector,
-                        files=str(value),
+                        files=skyvern_context.redact_new_account_passwords(str(value)),
                         ai="fallback",
                         prompt=f"Upload file for {label}",
                     )
@@ -3239,7 +3245,7 @@ class SkyvernPage(Page):
             # Convert string keys to int (1-indexed from prompt -> 0-indexed)
             # Filter out null values
             result = {}
-            for k, v in json_response.items():
+            for k, v in skyvern_context.show_new_account_passwords(json_response).items():
                 if v is None:
                     continue
                 try:
@@ -3350,7 +3356,10 @@ class SkyvernPage(Page):
                     await locator.select_option(str(planned_value), timeout=settings.BROWSER_ACTION_TIMEOUT_MS)
             elif method == "upload_file":
                 await self.upload_file(
-                    selector=selector, files=str(planned_value), ai="fallback", prompt=f"Upload file for {label}"
+                    selector=selector,
+                    files=skyvern_context.redact_new_account_passwords(str(planned_value)),
+                    ai="fallback",
+                    prompt=f"Upload file for {label}",
                 )
             elif method == "fill_autocomplete":
                 await self.fill_autocomplete(selector=selector, value=str(planned_value), ai=None)

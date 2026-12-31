@@ -16,6 +16,7 @@ from litellm.llms.openai.chat.gpt_transformation import OpenAIGPTConfig
 from PIL import Image
 
 from skyvern.constants import MAX_DECODED_IMAGE_PIXELS, MAX_IMAGE_BLOCKS, MAX_TOTAL_DECODED_IMAGE_PIXELS
+from skyvern.forge.log_redaction import llm_response_log_metadata  # noqa: F401
 from skyvern.forge.sdk.api.llm import commentjson
 from skyvern.forge.sdk.api.llm.exceptions import (
     EmptyLLMResponseError,
@@ -63,9 +64,10 @@ def gpt_cache_model(model: str) -> str | None:
     return normalized
 
 
-def _reaches_openai_itself(api_base: str | None) -> bool:
+def reaches_openai_itself(api_base: str | None) -> bool:
     # A gateway may refuse the marks, and litellm also takes its address from OPENAI_BASE_URL or OPENAI_API_BASE.
-    return urlsplit(OpenAIGPTConfig.get_api_base(api_base) or "").hostname == "api.openai.com"
+    host = urlsplit(OpenAIGPTConfig.get_api_base(api_base) or "").hostname
+    return host in ("api.openai.com", "us.api.openai.com")
 
 
 def _caches_up_to_a_mark(model: str, params: Mapping[str, Any], model_info: Mapping[str, Any]) -> bool:
@@ -74,7 +76,7 @@ def _caches_up_to_a_mark(model: str, params: Mapping[str, Any], model_info: Mapp
         served = model_info.get("model_name") or model_info.get("base_model") or ""
         # Behind Azure's chat API, the GPT-5.6 deployments have not been tried with the marks.
         return model.startswith("azure/responses/") and gpt_cache_model(served) is not None
-    return gpt_cache_model(model) is not None and _reaches_openai_itself(params.get("api_base"))
+    return gpt_cache_model(model) is not None and reaches_openai_itself(params.get("api_base"))
 
 
 def takes_openai_cache_marks(llm_config: LLMConfig | LLMRouterConfig) -> bool:
@@ -332,16 +334,6 @@ def llm_error_log_metadata(error: BaseException) -> dict[str, str]:
     metadata = exception_log_fields(error)
     if (cause_name := cause_type_name(error)) is not None:
         metadata["cause_type"] = cause_name
-    return metadata
-
-
-def llm_response_log_metadata(response: Any) -> dict[str, str | int]:
-    """Return content-free metadata suitable for logging an LLM response."""
-    metadata: dict[str, str | int] = {"response_type": type(response).__name__}
-    if isinstance(response, dict):
-        metadata["response_keys_count"] = len(response)
-    elif isinstance(response, (list, str)):
-        metadata["response_length"] = len(response)
     return metadata
 
 

@@ -1,9 +1,9 @@
 from __future__ import annotations
 
 from pathlib import Path
-from unittest.mock import patch
 
-from skyvern.forge.sdk.api.files import recover_download_extension
+import pytest
+
 from skyvern.forge.sdk.core import skyvern_context
 from skyvern.forge.sdk.core.skyvern_context import SkyvernContext
 from skyvern.webeye.cdp_download_interceptor import (
@@ -16,18 +16,37 @@ from skyvern.webeye.frame_documents import download_target_path
 _SITE_UUID = "0faafbe5-fc0e-4cb6-9947-332fe1405073.pdf"
 
 
-def test_suffix_without_extension_appends_source_extension() -> None:
-    assert download_filename_from_suffix("REQ-1", ".pdf", set()) == "REQ-1.pdf"
-
-
-def test_suffix_with_extension_is_used_verbatim() -> None:
-    # A suffix that already carries an extension must not be double-suffixed.
-    assert download_filename_from_suffix("report.pdf", ".pdf", set()) == "report.pdf"
+@pytest.mark.parametrize(
+    ("download_suffix", "source_extension", "expected"),
+    [
+        ("REQ-1", ".pdf", "REQ-1.pdf"),
+        ("Statement 11.30.2026", ".pdf", "Statement 11.30.2026.pdf"),
+        ("Example Fund No. 2", ".pdf", "Example Fund No. 2.pdf"),
+        ("Example Fund L.P. Notice", ".pdf", "Example Fund L.P. Notice.pdf"),
+        ("Example Bank N.A", ".pdf", "Example Bank N.A.pdf"),
+        ("report.pdf", ".pdf", "report.pdf"),
+        ("report.PDF", ".pdf", "report.PDF"),
+        ("data.csv", ".txt", "data.csv"),
+        ("remit.835", ".txt", "remit.835"),
+        ("ledger.parquet", ".bin", "ledger.parquet"),
+        ("export.custom", ".custom", "export.custom"),
+        ("export.custom", "", "export.custom"),
+        ("schema.sql", ".aspx", "schema.sql"),
+        ("Statement 11.30.2026", ".aspx", "Statement 11.30.2026"),
+        ("Statement 11.30.2026", ".15", "Statement 11.30.2026"),
+        ("Statement 11.30.2026", ".835", "Statement 11.30.2026.835"),
+        ("Statement", ".aspx", "Statement.aspx"),
+    ],
+)
+def test_suffix_extension(download_suffix: str, source_extension: str, expected: str) -> None:
+    """Catches a PDF saved without ".pdf" when its name holds a dot, "report.pdf.pdf", and "schema.sql.aspx"."""
+    assert download_filename_from_suffix(download_suffix, source_extension, set()) == expected
 
 
 def test_suffix_collisions_are_deduped() -> None:
     assert download_filename_from_suffix("REQ-1", ".pdf", {"REQ-1.pdf"}) == "REQ-1_1.pdf"
     assert download_filename_from_suffix("report.pdf", ".pdf", {"report.pdf"}) == "report_1.pdf"
+    assert download_filename_from_suffix("No. 2", ".pdf", {"No. 2.pdf"}) == "No. 2_1.pdf"
 
 
 def test_suffix_dedup_normalizes_full_path_existing_names() -> None:
@@ -158,6 +177,20 @@ def test_raw_jinja_original_filename_resolves_for_an_unrendered_suffix() -> None
         download_filename_from_suffix("ACME_{{ original_filename }}", ".pdf", set(), original_filename="report.pdf")
         == "ACME_report.pdf"
     )
+    assert (
+        download_filename_from_suffix("{{ original_filename }}.pdf", ".pdf", set(), original_filename="report.pdf")
+        == "report.pdf"
+    )
+    assert (
+        download_filename_from_suffix("ACME_{{ original_filename }}", ".pdf", set(), original_filename="No. 11.30.2026")
+        == "ACME_No. 11.30.2026.pdf"
+    )
+    assert (
+        download_filename_from_suffix(
+            "{{ original_filename }}.pdf", ".pdf", set(), original_filename="GetDocument.aspx"
+        )
+        == "GetDocument.pdf"
+    )
 
 
 def test_already_named_file_keeps_recovered_extension() -> None:
@@ -175,14 +208,6 @@ def test_suffix_dedup_keeps_a_numeric_template_suffix() -> None:
         download_filename_from_suffix(suffix, ".pdf", {"Q4 Report_2024.pdf"}, original_filename="Q4 Report.pdf")
         == "Q4 Report_2024_1.pdf"
     )
-
-
-def test_recover_extension_ignores_dotted_template_prefix_before_original_filename(tmp_path: Path) -> None:
-    with patch("skyvern.forge.sdk.api.files.guess_extension_from_file", return_value=".xlsx"):
-        assert (
-            recover_download_extension(tmp_path / "extensionless", f"Acme Capital L.P._{ORIGINAL_FILENAME_MARKER}")
-            == ".xlsx"
-        )
 
 
 def test_download_target_path_prefixes_the_site_name(tmp_path: Path) -> None:

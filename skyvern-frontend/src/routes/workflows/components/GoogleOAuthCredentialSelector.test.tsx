@@ -188,44 +188,51 @@ describe("GoogleOAuthCredentialSelector", () => {
     },
   );
 
-  test("auto-fills credentials loaded during a save only after unlocking", () => {
-    const onChange = vi.fn();
-    const owner = createYamlCommitOwner("workflow-test");
-    useWorkflowYamlEditorStore.setState({ editorOwner: owner });
-    expect(beginSaveTransaction(owner)).toBe(true);
-    mocks.useGoogleOAuthCredentials.mockReturnValue({
-      credentials: [],
-      isLoading: true,
-      isFetching: true,
-      error: null,
-    });
-    const selector = (value = "") => (
-      <GoogleOAuthCredentialSelector
-        nodeId="d1"
-        value={value}
-        onChange={onChange}
-        requiredScopes={[driveScope]}
-      />
-    );
-    const { rerender } = render(selector());
-    mocks.useGoogleOAuthCredentials.mockReturnValue({
-      credentials: [googleCredential("goac-connected")],
-      isLoading: false,
-      isFetching: false,
-      error: null,
-    });
-    rerender(selector());
-    expect(onChange).not.toHaveBeenCalled();
-
-    act(() => finishSaveTransaction(owner));
-    expect(onChange).toHaveBeenCalledExactlyOnceWith("goac-connected");
-    rerender(selector("goac-connected"));
-    act(() => {
+  test.each([false, true])(
+    "auto-fills credentials loaded during a save only after unlocking (YAML open: %s)",
+    (yamlOpen) => {
+      const filled: string[] = [];
+      const owner = createYamlCommitOwner("workflow-test");
+      useWorkflowYamlEditorStore.setState({ editorOwner: owner });
       expect(beginSaveTransaction(owner)).toBe(true);
-    });
-    act(() => finishSaveTransaction(owner));
-    expect(onChange).toHaveBeenCalledTimes(1);
-  });
+      mocks.useGoogleOAuthCredentials.mockReturnValue({
+        credentials: [],
+        isLoading: true,
+        isFetching: true,
+        error: null,
+      });
+      const selector = (value = "") => (
+        <GoogleOAuthCredentialSelector
+          nodeId="d1"
+          value={value}
+          onChange={(id) => filled.push(id)}
+          requiredScopes={[driveScope]}
+        />
+      );
+      const { rerender } = render(selector());
+      mocks.useGoogleOAuthCredentials.mockReturnValue({
+        credentials: [googleCredential("goac-connected")],
+        isLoading: false,
+        isFetching: false,
+        error: null,
+      });
+      rerender(selector());
+      expect(filled).toEqual([]);
+      if (yamlOpen) {
+        act(() => useWorkflowYamlEditorStore.getState().open("title: Edited"));
+        act(() => finishSaveTransaction(owner));
+        expect(filled).toEqual([]);
+        act(() => useWorkflowYamlEditorStore.getState().close());
+      } else act(() => finishSaveTransaction(owner));
+      expect(filled).toEqual(["goac-connected"]);
+      rerender(selector("goac-connected"));
+      act(() => {
+        expect(beginSaveTransaction(owner)).toBe(true);
+      });
+      act(() => finishSaveTransaction(owner));
+      expect(filled).toEqual(["goac-connected"]);
+    },
+  );
 
   test("keeps an optional credential empty when connected accounts exist", () => {
     const onChange = vi.fn();
@@ -243,18 +250,22 @@ describe("GoogleOAuthCredentialSelector", () => {
     expect(onChange).not.toHaveBeenCalled();
   });
 
-  test("can clear an optional selected account", () => {
+  test("can clear an optional selected account, but not in a comparison of versions", () => {
     const onChange = vi.fn();
-
-    render(
-      <GoogleOAuthCredentialSelector
-        nodeId="d1"
-        value="goac-connected"
-        onChange={onChange}
-        requiredScopes={[driveScope]}
-        optional
-      />,
+    const selector = (readOnly: boolean) => (
+      <WorkflowScopeContext.Provider value={{ workflowId: null, readOnly }}>
+        <GoogleOAuthCredentialSelector
+          nodeId="d1"
+          value="goac-connected"
+          onChange={onChange}
+          requiredScopes={[driveScope]}
+          optional
+        />
+      </WorkflowScopeContext.Provider>
     );
+    const { rerender } = render(selector(true));
+    expect(screen.getByRole<HTMLButtonElement>("combobox").disabled).toBe(true);
+    rerender(selector(false));
 
     fireEvent.click(screen.getByRole("combobox"));
     fireEvent.click(screen.getByText("No Google account"));
@@ -341,17 +352,16 @@ test("combines native and additional accounts without changing the selected sour
       onChange={onChange}
       requiredScopes={[driveScope]}
       ariaLabel="Gmail account"
-      showEmail
     />,
   );
   expect(mocks.useGoogleOAuthCredentials).toHaveBeenCalledWith({
     includeEmail: true,
   });
-  fireEvent.click(screen.getByRole("combobox", { name: "Gmail account" }));
+  fireEvent.click(screen.getByRole("combobox", { name: /Gmail account/ }));
   expect(screen.getByRole("listbox").hasAttribute("data-private")).toBe(true);
   expect(
     screen.getByRole("option", {
-      name: "Primary Drive (SYNTHETIC_EMAIL_LABEL)",
+      name: /Primary Drive.*SYNTHETIC_EMAIL_LABEL/,
     }),
   ).toBeTruthy();
   fireEvent.keyDown(screen.getByRole("listbox"), { key: "Escape" });
@@ -363,7 +373,6 @@ test("combines native and additional accounts without changing the selected sour
       onChange={onChange}
       requiredScopes={[driveScope]}
       ariaLabel="Gmail account"
-      showEmail
       savedAccountRetired
     />,
   );
@@ -371,7 +380,7 @@ test("combines native and additional accounts without changing the selected sour
   fireEvent.click(screen.getByRole("combobox", { name: "Gmail account" }));
   fireEvent.click(
     screen.getByRole("option", {
-      name: "Primary Drive (SYNTHETIC_EMAIL_LABEL)",
+      name: /Primary Drive.*SYNTHETIC_EMAIL_LABEL/,
     }),
   );
   expect(onChange).toHaveBeenCalledExactlyOnceWith("goac-connected");
@@ -397,7 +406,6 @@ test("can switch a retired Gmail account to a template without autofilling", () 
             }}
             requiredScopes={[driveScope]}
             ariaLabel="Gmail account"
-            showEmail
             savedAccountRetired={retired}
           />
         </WorkflowScopeContext.Provider>

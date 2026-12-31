@@ -10,6 +10,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy.sql.elements import ColumnElement
 
 from skyvern.config import settings
+from skyvern.constants import SCRUBBED_VALUE
 from skyvern.forge.sdk.db._error_handling import db_operation
 from skyvern.forge.sdk.db.base_repository import BaseRepository
 from skyvern.forge.sdk.db.datetime_utils import naive_utc_now, to_naive_utc
@@ -19,12 +20,14 @@ from skyvern.forge.sdk.db.models import (
     OTPRequestAcquisitionModel,
     OTPRequestBindingModel,
     TOTPCodeModel,
+    WorkflowModel,
     WorkflowRunModel,
 )
 from skyvern.forge.sdk.encrypt.base import TokenDecryptionError
 from skyvern.forge.sdk.encrypt.totp_fields import encrypt_totp_field, stored_totp_fields, totp_code_digest
-from skyvern.forge.sdk.schemas.email_forwarding import ForwardingMatchMode
+from skyvern.forge.sdk.schemas.email_forwarding import ForwardingAddressStatus, ForwardingMatchMode
 from skyvern.forge.sdk.schemas.totp_codes import (
+    ForwardedEmailWithoutCode,
     OTPType,
     RawTOTPCode,
     TOTPCode,
@@ -548,6 +551,104 @@ class OTPRepository(BaseRepository):
                 )
         return codes, len(rows)
 
+    @db_operation("get_forwarded_emails_without_code")
+    async def get_forwarded_emails_without_code(
+        self, organization_id: str, limit: int, totp_identifier: str | None = None
+    ) -> list[ForwardedEmailWithoutCode]:
+        inbox = OrganizationInboundEmailModel
+        query = (
+            select(
+                TOTPCodeModel.totp_code_id,
+                TOTPCodeModel.totp_identifier,
+                TOTPCodeModel.organization_id,
+                TOTPCodeModel.source,
+                TOTPCodeModel.created_at,
+                TOTPCodeModel.modified_at,
+                TOTPCodeModel.expired_at,
+                inbox.forwarding_address_id,
+            )
+            .select_from(inbox)
+            .join(TOTPCodeModel, TOTPCodeModel.totp_code_id == inbox.totp_code_id)
+            .where(
+                inbox.organization_id == organization_id,
+                TOTPCodeModel.organization_id == organization_id,
+                TOTPCodeModel.parse_status == "raw",
+                TOTPCodeModel.totp_identifier != SCRUBBED_VALUE,
+            )
+        )
+        if totp_identifier:
+            query = query.where(_identifier_filter(totp_identifier))
+        query = query.order_by(inbox.created_at.desc(), inbox.inbound_email_id.desc()).limit(limit)
+        async with self.Session() as session:
+            rows = (await session.execute(query)).all()
+        return [
+            ForwardedEmailWithoutCode(
+                totp_code_id=row.totp_code_id,
+                totp_identifier=row.totp_identifier,
+                organization_id=row.organization_id,
+                source=row.source,
+                created_at=row.created_at,
+                modified_at=row.modified_at,
+                expired_at=row.expired_at,
+                forwarding_address_id=row.forwarding_address_id,
+                code="",
+                content="",
+            )
+            for row in rows
+        ]
+
+    @db_operation("has_other_otp_delivery")
+    async def has_other_otp_delivery(self, organization_id: str, totp_identifier: str) -> bool:
+        """Whether codes for this address have come, or can come, without a search in a connected inbox."""
+        forwarding = OrganizationForwardingAddressModel
+        can_be_forwarded = select(1).where(
+            forwarding.organization_id == organization_id,
+            forwarding.status.in_((ForwardingAddressStatus.PENDING, ForwardingAddressStatus.ACTIVE)),
+            forwarding.deleted_at.is_(None),
+            # A dedicated address files its mail under itself only.
+            forwarding.match_mode != ForwardingMatchMode.DEDICATED,
+        )
+        has_come = select(1).where(
+            TOTPCodeModel.organization_id == organization_id,
+            or_(
+                _identifier_filter(totp_identifier),
+                # The retention scrub overwrites the address, so such a code may have been for this one. Forwarded
+                # codes are answered by the live addresses above, and a verification URL's code never had an address.
+                and_(
+                    TOTPCodeModel.totp_identifier == SCRUBBED_VALUE,
+                    func.coalesce(TOTPCodeModel.source, "").not_in(("email_forwarding", _STRICT_WEBHOOK_SOURCE)),
+                ),
+            ),
+            or_(
+                TOTPCodeModel.source.is_(None),
+                TOTPCodeModel.source.not_in(("gmail", "outlook", "manual_ui")),
+                # A caller of the API may send the same labels; our own inbox search names its run.
+                and_(TOTPCodeModel.source != "manual_ui", TOTPCodeModel.workflow_run_id.is_(None)),
+            ),
+        )
+        async with self.Session() as session:
+            return bool(await session.scalar(select(or_(can_be_forwarded.exists(), has_come.exists()))))
+
+    @db_operation("has_untyped_otp_code_since")
+    async def has_untyped_otp_code_since(
+        self, organization_id: str, totp_identifier: str, created_after: datetime, *, or_overwritten: bool = False
+    ) -> bool:
+        """Whether a code for this address has come since then that nobody typed in the app. With ``or_overwritten``,
+        also one whose address the retention scrub has overwritten, because it may have been for this one."""
+        for_address = _identifier_filter(totp_identifier)
+        if or_overwritten:
+            # A verification URL's code never had an address.
+            had_address = TOTPCodeModel.source.is_distinct_from(_STRICT_WEBHOOK_SOURCE)
+            for_address = or_(for_address, and_(TOTPCodeModel.totp_identifier == SCRUBBED_VALUE, had_address))
+        has_come = select(1).where(
+            TOTPCodeModel.organization_id == organization_id,
+            TOTPCodeModel.created_at >= to_naive_utc(created_after),
+            TOTPCodeModel.source.is_distinct_from("manual_ui"),
+            for_address,
+        )
+        async with self.Session() as session:
+            return bool(await session.scalar(select(has_come.exists())))
+
     @db_operation("count_otp_codes_since")
     async def count_otp_codes_since(
         self,
@@ -806,6 +907,32 @@ class OTPRepository(BaseRepository):
                 query = query.limit(limit)
             rows = (await session.scalars(query)).all()
             return [await raw_totp_code_from_row(row) for row in rows]
+
+    @db_operation("get_workflow_ids_of_run_agents")
+    async def get_workflow_ids_of_run_agents(
+        self, organization_id: str, workflow_run_id: str, workflow_ids: set[str]
+    ) -> set[str]:
+        """The given versions whose agent this run, or a run above it, executes. Only the runs must belong to this
+        organization: another one may own the shared template they run."""
+        runs = (
+            select(WorkflowRunModel.workflow_permanent_id, WorkflowRunModel.parent_workflow_run_id)
+            .where(
+                WorkflowRunModel.workflow_run_id == workflow_run_id,
+                WorkflowRunModel.organization_id == organization_id,
+            )
+            .cte("run_and_runs_above", recursive=True)
+        )
+        runs = runs.union(
+            select(WorkflowRunModel.workflow_permanent_id, WorkflowRunModel.parent_workflow_run_id)
+            .join(runs, WorkflowRunModel.workflow_run_id == runs.c.parent_workflow_run_id)
+            .where(WorkflowRunModel.organization_id == organization_id)
+        )
+        query = select(WorkflowModel.workflow_id).where(
+            WorkflowModel.workflow_id.in_(workflow_ids),
+            WorkflowModel.workflow_permanent_id.in_(select(runs.c.workflow_permanent_id)),
+        )
+        async with self.Session() as session:
+            return set((await session.scalars(query)).all())
 
     @db_operation("get_other_run_otp_code_ids")
     async def get_other_run_otp_code_ids(

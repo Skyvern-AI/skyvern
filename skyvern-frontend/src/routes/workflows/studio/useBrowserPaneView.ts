@@ -26,6 +26,7 @@ import {
   SYSTEM_RUN_FOCUS_PARAM,
   toReadableSearch,
 } from "./panes";
+import type { BlockInPane } from "./runview/BlockResultViews";
 import { useRunVisuals, type RunVisuals } from "./useRunVisuals";
 import { useStudioInspectedRun } from "./useStudioInspectedRun";
 import { useStudioPanes } from "./useStudioPanes";
@@ -34,6 +35,8 @@ type BrowserPaneViewState = {
   view: BrowserPaneView;
   setView: (view: BrowserPaneViewIntent) => void;
   visuals: RunVisuals;
+  // The selected block's result while the pane shows it in place of the browser.
+  blockResult: BlockInPane | null;
   runId: string | undefined;
   // The URL names the run, so the pane is inspecting it rather than falling
   // back to the workflow's latest run in the edit context.
@@ -68,7 +71,7 @@ export function useBrowserPaneView(): BrowserPaneViewState {
   const navigate = useNavigate();
   const { openPane, resolveLivePanes } = useStudioPanes();
   const { runId, explicit } = useStudioInspectedRun();
-  const visuals = useRunVisuals(runId);
+  const visuals = useRunVisuals(runId, explicit);
   const { data: debugSession } = useDebugSessionQuery({
     workflowPermanentId,
     enabled: false,
@@ -106,7 +109,12 @@ export function useBrowserPaneView(): BrowserPaneViewState {
       prev.runId !== runId ||
       manualControlStarted
     ) {
-      if (!recordingDeepLink) {
+      const pickedStep =
+        prev.pinNonce !== pinNonce &&
+        activeParam === useRunViewStore.getState().pinnedFrameId &&
+        prev.activeParam === activeParam &&
+        !useRunViewStore.getState().pinnedAutomatically;
+      if (!recordingDeepLink || pickedStep) {
         setViewIntent("auto");
       }
     }
@@ -216,7 +224,10 @@ export function useBrowserPaneView(): BrowserPaneViewState {
   const { recordingAvailable, screenshotsAvailable } =
     resolveReplayAvailability(visuals);
 
+  const result = visuals.blockResult;
   const resolvedView = resolveBrowserPaneView({
+    resultAvailable: Boolean(result?.frame),
+    codeAvailable: Boolean(result?.script && !result.view?.failed),
     intent,
     recording: userDrivingDebugBrowser,
     scrubbing: visuals.scrubbing,
@@ -234,7 +245,6 @@ export function useBrowserPaneView(): BrowserPaneViewState {
     hasDebugSession: debugBrowserSessionId != null,
     failed: visuals.failed,
   });
-  const view = emberTestStarting ? "live" : resolvedView;
 
   const resolvedLiveSurface = resolveLiveSurface({
     recording: userDrivingDebugBrowser,
@@ -246,11 +256,46 @@ export function useBrowserPaneView(): BrowserPaneViewState {
     runningBrowserSelected: runningBrowserSessionId != null,
   });
   const liveSurface = emberTestStarting ? "starting" : resolvedLiveSurface;
+  // A finished run offers its replays; the debug browser is a different page, so its tab
+  // only stays when the run ran there, while Ember or the user is working in it, or
+  // when there is nothing to replay.
+  const replayOffered =
+    Boolean(result?.frame) ||
+    recordingAvailable ||
+    screenshotsAvailable ||
+    visuals.screenshotsPending;
+  const hideDebugOnPastRun =
+    explicit &&
+    visuals.finalized &&
+    !runInDebugSession &&
+    !emberBrowserFocused &&
+    !userDrivingDebugBrowser &&
+    replayOffered &&
+    liveSurface === "debug";
+  // Same order as resolveBrowserPaneView's replay fallback.
+  const replayView = result?.frame
+    ? "result"
+    : visuals.recordingUrls.length > 0 && !visuals.failed
+      ? "recording"
+      : screenshotsAvailable || visuals.screenshotsPending
+        ? "screenshots"
+        : recordingAvailable
+          ? "recording"
+          : "screenshots";
+  const view = emberTestStarting
+    ? "live"
+    : hideDebugOnPastRun && resolvedView === "live"
+      ? replayView
+      : resolvedView;
 
   return {
     view,
     setView,
     visuals,
+    blockResult:
+      view === "result" || (view === "screenshots" && !result?.frame)
+        ? result
+        : null,
     runId,
     inspectingRun: explicit,
     debugBrowserSessionId,
@@ -263,10 +308,11 @@ export function useBrowserPaneView(): BrowserPaneViewState {
     recordingAvailable,
     screenshotsAvailable,
     liveAvailable:
-      visuals.running ||
-      debugBrowserSessionId != null ||
-      emberBrowserFocused ||
-      runningBrowserSessionId != null,
+      !hideDebugOnPastRun &&
+      (visuals.running ||
+        debugBrowserSessionId != null ||
+        emberBrowserFocused ||
+        runningBrowserSessionId != null),
   };
 }
 

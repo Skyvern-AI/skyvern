@@ -9,6 +9,8 @@ from urllib.parse import quote, unquote
 
 import structlog
 from fastapi import HTTPException
+from sqlalchemy.exc import OperationalError
+from sqlalchemy.exc import TimeoutError as ConnectionPoolTimeoutError
 
 from skyvern.forge import app
 from skyvern.forge.request_logging import (
@@ -17,6 +19,7 @@ from skyvern.forge.request_logging import (
     set_request_auth_failure_reason,
     set_request_principal,
 )
+from skyvern.forge.sdk.db.exceptions import DatabaseConnectionUnavailableError
 from skyvern.forge.sdk.schemas.organizations import OrganizationAuthTokenType
 
 LOG = structlog.get_logger()
@@ -148,6 +151,8 @@ _request_principal: ContextVar[tuple[_ResolutionKey, RequestPrincipal, BearerIde
 
 # Set by the route authorization dependency, which FastAPI resolves before the route's auth dependency.
 pending_route_action: ContextVar[str | None] = ContextVar("pending_route_action", default=None)
+# The route's handler as "module.function": a check that must name single routes cannot go by an action many share.
+pending_route_handler: ContextVar[str | None] = ContextVar("pending_route_handler", default=None)
 pending_stream_authorization: ContextVar[bool] = ContextVar("pending_stream_authorization", default=False)
 
 
@@ -222,15 +227,20 @@ def reject_non_admin_api_key_secret_access(principal: RequestPrincipal | None) -
 async def resolve_api_key_profile_identity(organization_id: str, token_id: str) -> APIKeyAuthProfile:
     try:
         profile = await app.AGENT_FUNCTION.resolve_api_key_profile(organization_id, token_id)
-    except Exception:
+    except Exception as exc:
         LOG.warning("Failed to resolve API key profile", exc_info=True)
-        set_request_auth_failure_reason(AuthFailureReason.invalid)
+        if isinstance(exc, (OperationalError, ConnectionPoolTimeoutError, DatabaseConnectionUnavailableError)):
+            # The database gave no answer, so the key may be good. Clients retry a 503 but give up on a 401.
+            raise HTTPException(
+                status_code=503, detail="API key validation temporarily unavailable", headers={"Retry-After": "1"}
+            ) from None
+        set_request_auth_failure_reason(AuthFailureReason.invalid, api_key_token_id=token_id)
         raise HTTPException(status_code=401, detail="Invalid credentials") from None
     if profile is None:
-        set_request_auth_failure_reason(AuthFailureReason.not_found)
+        set_request_auth_failure_reason(AuthFailureReason.not_found, api_key_token_id=token_id)
         raise HTTPException(status_code=401, detail="Invalid credentials")
     if not profile.valid:
-        set_request_auth_failure_reason(AuthFailureReason.invalid)
+        set_request_auth_failure_reason(AuthFailureReason.invalid, api_key_token_id=token_id)
         raise HTTPException(status_code=401, detail="Invalid credentials")
     if (
         profile.access_mode not in {"full_org", "member", "scoped"}
@@ -238,7 +248,7 @@ async def resolve_api_key_profile_identity(organization_id: str, token_id: str) 
         or (profile.access_mode == "scoped" and profile.reach not in {"organization", "folders"})
         or (profile.access_mode == "scoped" and profile.reach == "folders" and not profile.workflow_folder_grants)
     ):
-        set_request_auth_failure_reason(AuthFailureReason.invalid)
+        set_request_auth_failure_reason(AuthFailureReason.invalid, api_key_token_id=token_id)
         raise HTTPException(status_code=401, detail="Invalid credentials")
     return profile
 

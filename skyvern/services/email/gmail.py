@@ -3,22 +3,43 @@ import base64
 import binascii
 import json
 import re
+import unicodedata
 import uuid
-from collections.abc import Awaitable, Callable, Collection
+from collections import Counter
+from collections.abc import Awaitable, Callable, Collection, Mapping
 from contextlib import suppress
 from dataclasses import dataclass
 from datetime import UTC, datetime
 from email.utils import getaddresses, parseaddr, parsedate_to_datetime
 from enum import StrEnum
-from typing import Any
+from typing import Any, Final
 from urllib.parse import quote
 
 import httpx
 
-from skyvern.schemas.emails import GmailSendErrorCode, GmailSendOutcome, is_gmail_system_label
+from skyvern.forge.sdk.api.email import normalize_recipients, render_html_body, validate_recipient
+from skyvern.forge.sdk.integrations.google.mcp import (
+    GoogleApprovalNeededError,
+    GoogleMCPClient,
+    GoogleMCPError,
+    MCPAction,
+)
+from skyvern.schemas.emails import (
+    INBOX_FILTERS_WITH_ONE_EMAIL_REASON,
+    RECEIVED_AFTER_UNPARSEABLE_REASON,
+    EmailBodyFormat,
+    EmailTransport,
+    GmailSendErrorCode,
+    GmailSendOutcome,
+    is_gmail_system_label,
+    parse_received_after,
+    sets_inbox_filter,
+)
 from skyvern.services.email.gmail_client import (
     GMAIL_API_BASE,
     GmailAPIError,
+    _newer_than_query,
+    body_text,
     decode,
     get_json,
     matching_label_id,
@@ -46,6 +67,9 @@ _QUOTED = r'"(?:[^"\\]|\\.)*"'
 _WHOLE_RECIPIENTS = re.compile(
     rf'(?:(?:[^",(<]|{_QUOTED}|\((?:[^()]|\([^()]*\))*\)|<(?:[^"<>]|{_QUOTED})*>)*,)*', re.DOTALL
 )
+# Each side needs a letter or a digit. U+FFFD, or "?" in the domain, stands for text that could not be read.
+_COMPLETE_ADDRESS = re.compile(r"[^\s@\ufffd]*[^\W_][^\s@\ufffd]*@[^\s@?\ufffd]*[^\W_][^\s@?\ufffd]*")
+_MAX_ADDRESS_CHARS = 320
 # google.rpc.Code names: the only provider text kept from a rejected send.
 _GOOGLE_RPC_CODES = frozenset(
     {
@@ -258,9 +282,7 @@ def _is_own_domain(payload: dict[str, Any], from_email: str) -> bool:
     return bool(domain) and domain == mailbox_domain and domain not in {"gmail.com", "googlemail.com"}
 
 
-def authentication_results(payload: dict[str, Any]) -> list[list[str]]:
-    """Return each sender authentication verdict and its fields from the trusted mail server."""
-    results = first_header(payload, "authentication-results")
+def authentication_checks(results: str) -> list[list[str]]:
     checks: list[list[str]] = [[]]
     depth = 0
     tokens = r'\\.|(?:[\w-]+\.[\w-]+\s*=\s*)?(?:"(?:\\.|[^"\\])*"|[^\s();"\\]+)|[();"]'
@@ -284,7 +306,13 @@ def authentication_results(payload: dict[str, Any]) -> list[list[str]]:
                 value = re.sub(r"\\(.)", r"\1", value[1:-1])
             # The signature prefix is case-sensitive.
             checks[-1].append(name + separator + (value if name == "header.b" else value.lower()))
-    if depth:
+    return [] if depth else checks
+
+
+def authentication_results(payload: dict[str, Any]) -> list[list[str]]:
+    """Return each sender authentication verdict and its fields from the trusted mail server."""
+    checks = authentication_checks(first_header(payload, "authentication-results"))
+    if not checks:
         return []
     server = " ".join(checks[0])
     if server.strip().lower() != "mx.google.com":
@@ -378,6 +406,26 @@ def _clamp_max_results(max_results: int) -> int:
     return max(1, min(max_results, 100))
 
 
+def _too_large_together() -> GmailAPIError:
+    return GmailAPIError(
+        status=413,
+        code="inbox_too_large",
+        message="The matching emails are too large to read together; lower max_results or "
+        "narrow the sender, subject or date filters",
+    )
+
+
+def complete_address(address: str) -> str | None:
+    """The address, or None if it is not complete. A bare domain names nobody."""
+    address = address.strip()
+    return address if len(address) <= _MAX_ADDRESS_CHARS and _COMPLETE_ADDRESS.fullmatch(address) else None
+
+
+def sender_address(message: EmailMessage) -> str | None:
+    """Who sent an email, or None without a complete address."""
+    return complete_address(message.group_sender_email or message.from_email)
+
+
 def is_listed_sender(message: EmailMessage, senders: Collection[str]) -> bool:
     """Whether a list of lowercase addresses and domains names who sent an email. A domain covers its subdomains."""
     for address in filter(None, (message.group_sender_email, message.from_email)):
@@ -405,8 +453,10 @@ async def known_sender(read: Callable[..., Awaitable[dict[str, Any]]], message: 
     sender = _quote_gmail_value(message.group_sender_email or message.from_email)
     if sender is None:
         return KnownSender.no_address
-    if (await read("messages", params={"q": f"in:sent to:{sender}", "maxResults": 1})).get("messages"):
-        return KnownSender.written_to
+    if sender_address(message):
+        sent = await read("messages", params={"q": f"in:sent to:{sender}", "maxResults": 1})
+        if sent.get("messages"):
+            return KnownSender.written_to
     if not message.thread_id:
         return None
     thread = await read(
@@ -498,12 +548,7 @@ async def list_folder_messages(
             if normalized:
                 retained_body_bytes += body_bytes(normalized)
                 if retained_body_bytes > EMAIL_MAX_RETAINED_BODY_BYTES:
-                    raise GmailAPIError(
-                        status=413,
-                        code="inbox_too_large",
-                        message="The matching emails are too large to read together; lower max_results or "
-                        "narrow the sender, subject or date filters",
-                    )
+                    raise _too_large_together()
             return normalized
 
         messages: list[EmailMessage] = []
@@ -675,3 +720,291 @@ async def send_raw_message(
     return GmailSendResult(
         GmailSendOutcome.UNKNOWN, error_code=GmailSendErrorCode.OUTCOME_UNKNOWN, provider_status=status
     )
+
+
+# The labels of Gmail's own that Google names on an email it shows to an AI client, and the words that search for each.
+_MCP_SYSTEM_LABELS: Final = {
+    "INBOX": "in:inbox",
+    "SENT": "in:sent",
+    "TRASH": "in:trash",
+    "STARRED": "is:starred",
+    "IMPORTANT": "is:important",
+    "UNREAD": "is:unread",
+    "CATEGORY_PERSONAL": "category:primary",
+    "CATEGORY_SOCIAL": "category:social",
+    "CATEGORY_PROMOTIONS": "category:promotions",
+    "CATEGORY_UPDATES": "category:updates",
+    "CATEGORY_FORUMS": "category:forums",
+}
+# The most that Google gives in one search. A search counts as ten calls of any size.
+_MCP_PAGE_SIZE = 50
+_MCP_MAX_PAGES = 4
+# With these, every other email would get the same answer: the token is no longer good, or Google limits our calls.
+_MCP_STOPS = frozenset({401, 429})
+
+
+async def _mcp_label(google: GoogleMCPClient, label: str) -> tuple[str, str]:
+    """The ID of a label, and the words that search for it."""
+    if is_gmail_system_label(label):
+        label_id = label.upper()
+        if label_id not in _MCP_SYSTEM_LABELS:
+            raise ValueError(f"Google does not let an AI client look in {label_id}")
+        return label_id, _MCP_SYSTEM_LABELS[label_id]
+    wanted = label.casefold()
+    for item in (await google.read("gmail", "list_labels", {})).get("labels") or []:
+        label_id, name = str(item.get("labelId")), str(item.get("name"))
+        if wanted in (label_id.casefold(), name.casefold()):
+            return label_id, f"label:{_quote_gmail_value(name)}"
+    raise ValueError(f"Gmail label not found: {label}")
+
+
+def _mcp_sender(message: Mapping[str, Any]) -> tuple[str | None, str]:
+    """The name and the address."""
+    address = message.get("sender") or ""
+    named = (person for person in message.get("addressDisplayNames") or [] if person.get("emailAddress") == address)
+    return next((person.get("displayName") for person in named), None), address
+
+
+def _mcp_received(message: Mapping[str, Any]) -> datetime | None:
+    return parse_received_after(message.get("date") or "")
+
+
+def _words(text: str) -> str:
+    plain = (letter for letter in unicodedata.normalize("NFKD", text.casefold()) if not unicodedata.combining(letter))
+    words = re.findall(r"\w+", "".join(plain))
+    return f" {' '.join(words)} "
+
+
+async def _mcp_filters(
+    google: GoogleMCPClient, folder: str, inputs: Mapping[str, Any], received_after: datetime | None
+) -> tuple[str, Callable[[list[dict[str, Any]]], list[dict[str, Any]]]]:
+    """The words to search for, and what picks the emails that fit out of a conversation, which is what Google finds."""
+    sender, days, unread_only = inputs.get("sender"), inputs.get("newer_than_days"), bool(inputs.get("unread_only"))
+    folder_id, folder_words = await _mcp_label(google, folder)
+    skip_label = (inputs.get("skip_label") or "").strip()
+    skip_id, skip_words = await _mcp_label(google, skip_label) if skip_label else (None, "")
+    words = (
+        folder_words,
+        f"-{skip_words}" if skip_words else "",
+        _build_folder_query(sender, inputs.get("subject"), days, unread_only=unread_only),
+        # Google's after: takes only whole days.
+        _newer_than_query(received_after, google.started_at) if received_after else "",
+    )
+    sender_words = _words(sender or "")
+
+    def fits(message: Mapping[str, Any]) -> bool:
+        labels, received = message.get("labelIds") or [], _mcp_received(message)
+        if folder_id not in labels or skip_id in labels or (unread_only and "UNREAD" not in labels):
+            return False
+        if "TRASH" in labels and folder_id != "TRASH":
+            return False
+        if received is None:
+            return True
+        # Gmail counts whole days, so an email can be almost a day older than asked.
+        too_old = days is not None and (google.started_at - received).days > max(1, days)
+        return not too_old and (received_after is None or received >= received_after)
+
+    def from_sender(message: Mapping[str, Any]) -> bool:
+        return sender_words in _words(" ".join(filter(None, _mcp_sender(message))))
+
+    def pick(conversation: list[dict[str, Any]]) -> list[dict[str, Any]]:
+        if sender:
+            # Google's own comparison can be wider. If nobody here matches, its choice of the conversation counts.
+            conversation = list(filter(from_sender, conversation)) or conversation
+        return list(filter(fits, conversation))
+
+    return " ".join(filter(None, words)), pick
+
+
+async def _mcp_search(
+    google: GoogleMCPClient, folder: str, inputs: Mapping[str, Any], skipped: list[dict[str, Any]]
+) -> list[dict[str, Any]]:
+    """The newest emails that fit the inputs."""
+    received_after = None
+    if inputs.get("received_after"):
+        received_after = parse_received_after(inputs["received_after"])
+        if received_after is None:
+            raise ValueError(RECEIVED_AFTER_UNPARSEABLE_REASON)
+    query, pick = await _mcp_filters(google, folder, inputs, received_after)
+    max_results = _clamp_max_results(inputs.get("max_results", 25))
+    oldest = datetime.min.replace(tzinfo=UTC)
+
+    def received(message: Mapping[str, Any]) -> datetime:
+        return _mcp_received(message) or oldest
+
+    async def conversation(thread: Mapping[str, Any]) -> list[dict[str, Any]]:
+        messages = thread.get("messages") or []
+        # A search shows only a few emails of a long conversation.
+        if int(thread.get("messageCount") or 0) > len(messages):
+            arguments = {"threadId": thread["id"], "messageFormat": "MINIMAL"}
+            try:
+                messages = (await google.read("gmail", "get_thread", arguments)).get("messages") or messages
+            except GoogleMCPError as error:
+                if error.status in _MCP_STOPS:
+                    raise
+                reason = f"Skyvern saw only some emails of this conversation. {error.message}"
+                skipped.append({"thread_id": thread["id"], "reason": reason})
+        return [{**message, "threadId": thread["id"]} for message in messages]
+
+    found: dict[str, dict[str, Any]] = {}
+    left_out: Counter[str] = Counter()
+    looked_at, page_token, rest = 0, None, oldest
+    for _ in range(_MCP_MAX_PAGES):
+        page = await google.read(
+            "gmail",
+            "search_threads",
+            {
+                "query": query,
+                "pageSize": _MCP_PAGE_SIZE,
+                "includeTrash": folder.upper() == "TRASH",
+                **({"pageToken": page_token} if page_token else {}),
+            },
+        )
+        for omitted in (page.get("omittedContent") or {}).get("omittedReasonCounts") or []:
+            left_out[omitted.get("reason") or "no reason given"] += int(omitted.get("omittedCount") or 0)
+        conversations = await run_side_by_side(conversation, page.get("threads") or [], at_once=_READS_AT_ONCE)
+        looked_at += len(conversations)
+        found.update({message["id"]: message for each in conversations for message in pick(each)})
+        latest = [max(map(received, each), default=oldest) for each in conversations]
+        # The conversations with the newest emails come first, so the later pages hold no email from after `rest`.
+        rest = min(latest, default=rest)
+        enough = sum(received(message) >= rest for message in found.values()) >= max_results
+        too_old = received_after is not None and max(latest, default=received_after) < received_after
+        page_token = page.get("nextPageToken")
+        if not page_token or enough or too_old:
+            break
+    else:
+        reason = f"Skyvern looked through the first {looked_at} conversations. Narrow the filters to find older emails."
+        skipped.append({"reason": reason})
+    for reason, count in left_out.items():
+        conversations_left_out = "1 conversation" if count == 1 else f"{count} conversations"
+        skipped.append({"reason": f"Google left out {conversations_left_out} that AI clients may not read ({reason})."})
+    return sorted(found.values(), key=received, reverse=True)[:max_results]
+
+
+def _message_from_mcp(message: Mapping[str, Any], include_body: bool) -> EmailMessage:
+    from_name, from_email = _mcp_sender(message)
+    received, html, thread_id = _mcp_received(message), message.get("htmlBody"), message.get("threadId")
+    attachments = [
+        EmailAttachment(
+            name=file.get("filename") or "attachment", mime_type=file.get("mimeType"), attachment_id=file.get("id")
+        )
+        for file in message.get("attachments") or []
+    ]
+    return EmailMessage(
+        id=message["id"],
+        thread_id=thread_id,
+        subject=message.get("subject") or "",
+        from_email=from_email,
+        from_name=from_name,
+        to=message.get("toRecipients") or [],
+        cc=message.get("ccRecipients") or [],
+        date=received.isoformat() if received else None,
+        snippet=message.get("snippet") or "",
+        body_text=message.get("plaintextBody") or (body_text(html, "text/html") if html else ""),
+        body_html=html,
+        has_attachments=bool(attachments) if include_body else None,
+        attachments=attachments,
+        is_read="UNREAD" not in (message.get("labelIds") or []),
+        web_link=f"https://mail.google.com/mail/u/0/#all/{thread_id or message['id']}",
+    )
+
+
+async def mcp_read_inbox(google: GoogleMCPClient, inputs: Mapping[str, Any]) -> dict[str, Any]:
+    include_body, message_id = inputs.get("include_body", True), (inputs.get("message_id") or "").strip()
+    folder: str | None = None
+    skipped: list[dict[str, Any]] = []
+    if message_id:
+        if sets_inbox_filter(inputs):
+            raise ValueError(INBOX_FILTERS_WITH_ONE_EMAIL_REASON)
+        found = [{"id": message_id}]
+    else:
+        folder = (inputs.get("folder") or "").strip() or "INBOX"
+        found = await _mcp_search(google, folder, inputs, skipped)
+    retained_body_bytes = 0
+
+    async def read(message: dict[str, Any]) -> EmailMessage | GoogleMCPError:
+        nonlocal retained_body_bytes
+        if message_id or include_body:
+            view = "FULL_CONTENT" if include_body else "MINIMAL"
+            try:
+                message |= await google.read(
+                    "gmail", "get_message", {"messageId": message["id"], "messageFormat": view}
+                )
+            except GoogleMCPError as error:
+                if error.status in _MCP_STOPS:
+                    raise
+                return error
+        # Reading a large email takes seconds, and other work waits for this event loop.
+        email = await asyncio.to_thread(_message_from_mcp, message, include_body)
+        retained_body_bytes += body_bytes(email)
+        if retained_body_bytes > EMAIL_MAX_RETAINED_BODY_BYTES:
+            raise _too_large_together()
+        return email
+
+    results = await run_side_by_side(read, found, at_once=_READS_AT_ONCE)
+    emails = [result for result in results if isinstance(result, EmailMessage)]
+    for message, result in zip(found, results, strict=True):
+        if isinstance(result, GoogleMCPError):
+            if not emails:
+                # The owner can still approve one of these, which no other refusal allows.
+                raise next((error for error in results if isinstance(error, GoogleApprovalNeededError)), result)
+            subject, from_email = message.get("subject"), message.get("sender")
+            skipped.append(
+                {"id": message["id"], "subject": subject, "from_email": from_email, "reason": result.message}
+            )
+    return {
+        "email_client": "gmail",
+        "folder": folder,
+        "candidate_count": len(found),
+        "matched_count": len(emails),
+        "emails": [email.model_dump(mode="json") for email in emails],
+        **({"skipped_messages": skipped} if skipped else {}),
+    }
+
+
+def reply_subject(subject: str) -> str:
+    return "Re: " + re.sub(r"^(?:re:\s*)+", "", subject.strip(), flags=re.IGNORECASE)
+
+
+async def mcp_send_email(google: GoogleMCPClient, inputs: Mapping[str, Any]) -> dict[str, Any]:
+    to, cc, bcc = (normalize_recipients(inputs.get(field) or []) for field in ("recipients", "cc", "bcc"))
+    reply_to = (inputs.get("reply_to_message_id") or "").strip()
+    everyone = [*to, *cc, *bcc]
+    if not everyone and not reply_to:
+        raise ValueError("The email has no recipients. Add at least one To, Cc or Bcc address")
+    for position, address in enumerate(everyone, start=1):
+        # Each blocks to look up a domain. One by one, so that no lookup starts after this action's time is over.
+        await asyncio.to_thread(validate_recipient, address, position, len(everyone))
+    message: dict[str, Any] = {"body": inputs["body"]}
+    if inputs.get("body_format") == EmailBodyFormat.HTML:
+        html = await asyncio.to_thread(render_html_body, inputs["body"])
+        message = {"htmlBody": html, "body": await asyncio.to_thread(body_text, html, "text/html")}
+    if reply_to:
+        original = await google.read("gmail", "get_message", {"messageId": reply_to, "messageFormat": "MINIMAL"})
+        subject = reply_subject(original.get("subject") or "")
+        if not to and "SENT" in (original.get("labelIds") or []):
+            # Google answers whoever sent the email, which here is the account itself.
+            to = original.get("toRecipients") or []
+        tool, message["messageId"] = "reply", reply_to
+    else:
+        subject = inputs["subject"].strip().replace("\n", "").replace("\r", "")
+        tool, message["subject"] = "send_message", subject
+    message |= {"to": to, "cc": cc, "bcc": bcc}
+    sent = await google.write("gmail", tool, {name: value for name, value in message.items() if value})
+    return {
+        "success": True,
+        "transport": EmailTransport.GMAIL.value,
+        "outcome": GmailSendOutcome.ACCEPTED.value,
+        "provider_message_id": sent.get("id"),
+        "error_code": None,
+        "replayed": False,
+        "to": to,
+        "cc": cc,
+        "bcc": bcc,
+        "subject": subject,
+        "attachments": [],
+    }
+
+
+MCP_ACTIONS: Final[Mapping[str, MCPAction]] = {"read_inbox": mcp_read_inbox, "send_email": mcp_send_email}

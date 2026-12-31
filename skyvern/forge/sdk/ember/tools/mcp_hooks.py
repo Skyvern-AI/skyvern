@@ -8,6 +8,7 @@ import time
 import uuid
 from collections.abc import Awaitable, Callable, Mapping
 from contextvars import ContextVar
+from datetime import UTC, datetime
 from enum import StrEnum
 from typing import Any, get_args
 
@@ -22,6 +23,7 @@ from skyvern.cli.core.js_dispatch import outer_cap_seconds
 from skyvern.cli.mcp_tools._element_state import DEFAULT_ACTION_TIMEOUT_MS, DEFAULT_DIRECT_ACTION_TIMEOUT_MS
 from skyvern.cli.mcp_tools.blocks import (
     AGENT_STEP_KNOWLEDGE_TOPIC,
+    BLOCK_EXAMPLES,
     CODE_BLOCK_RUNTIME_TOPIC,
     NOTES_KNOWLEDGE_TOPIC,
     WORKFLOW_KNOWLEDGE_TOPIC_ALIASES,
@@ -38,6 +40,7 @@ from skyvern.cli.mcp_tools.schedule import (
     skyvern_schedule_update,
 )
 from skyvern.config import settings
+from skyvern.constants import MAX_PDF_SECTIONED_TEXT_CHARS, MAX_PDF_SECTIONS, MAX_PDF_TEXT_CHARS
 from skyvern.forge import app
 from skyvern.forge.sdk.ember.agent_context import ScoutedDragDestination, ScoutedInteraction, ScoutedSelectorCandidate
 from skyvern.forge.sdk.ember.block_type_aliases import normalize_ember_block_type_alias
@@ -64,6 +67,7 @@ from skyvern.forge.sdk.ember.mcp_adapter import (
     POST_HOOK_HELD_PAGE_FACTS,
     PreHook,
     SchemaOverlay,
+    reported_source_url,
     scrub_model_facing_tool_result,
     stamp_page_facts,
 )
@@ -88,6 +92,7 @@ from skyvern.forge.sdk.ember.runtime import (
     AgentContext,
     browser_valid_tab_count,
     current_demonstrated_action,
+    live_working_page,
     mcp_to_ember,
     tab_switch_refusal,
 )
@@ -95,6 +100,7 @@ from skyvern.forge.sdk.ember.screenshot_utils import viewport_visible_effect
 from skyvern.forge.sdk.ember.secret_scrub import (
     registered_scrub_values,
     scrub_secrets_from_structure,
+    scrub_secrets_from_text,
 )
 from skyvern.forge.sdk.services.request_principal import enforce_principal_role, get_request_principal
 from skyvern.forge.sdk.workflow.block_notes import CARRIED_FIELDS, remove_note_fields
@@ -124,6 +130,7 @@ from skyvern.schemas.workflows import (
 )
 from skyvern.utils.raw_secret_redaction import redact_raw_secrets_for_prompt
 from skyvern.utils.secret_headers import SECRET_HEADER_MASK
+from skyvern.utils.secret_redaction import redact_credential_shapes_from_bytes
 from skyvern.webeye.dialog_handler import DIALOG_POLICY_HELPER_CONTRACT
 
 from ._shared import (
@@ -625,10 +632,21 @@ PUBLISH_FILE_HELPER_CONTRACT: dict[str, Any] = {
         "report": {
             "accepted_type": "dict",
             "shape": (
-                '{"title": str | None, "blocks": [{"heading": str} | {"paragraph": str} | '
-                '{"table": [[cell, ...], ...]} | {"image": bytes, "caption": str | None}]}'
+                '{"title": str | None, "blocks": [block, ...]} or '
+                '{"title": str | None, "sections": [{"blocks": [block, ...]}, ...]}, where block is '
+                '{"heading": str} | {"paragraph": str} | {"table": [[cell, ...], ...]} | '
+                '{"image": bytes, "caption": str | None}'
             ),
-            "renders": "PDF report; image bytes must be PNG or JPEG, such as await page.screenshot()",
+            "renders": (
+                "one PDF report, sections printed in list order; image bytes must be PNG or JPEG, such as "
+                "await page.screenshot()"
+            ),
+            "limits": (
+                f"blocks: {MAX_PDF_TEXT_CHARS:,} characters of text, title included. sections: at most "
+                f"{MAX_PDF_SECTIONS}, {MAX_PDF_TEXT_CHARS:,} characters of text each and "
+                f"{MAX_PDF_SECTIONED_TEXT_CHARS:,} together, title included. Table and image limits count the whole "
+                "report. Each table row must fit on one page."
+            ),
         },
         "folder": {
             "accepted_type": "dict[str, str | bytes]",
@@ -776,6 +794,21 @@ COMPUTER_USE_RUNS_ON = (
 )
 
 
+_EXTRACTION_EXPORT_EXAMPLE = {
+    **BLOCK_EXAMPLES["extraction"],
+    "export_enabled": True,
+    "export_file_name": "products",
+    "export_data_schema": {
+        "type": "array",
+        "items": {
+            "type": "object",
+            "properties": {"name": {"type": "string"}, "price": {"type": "number"}},
+        },
+    },
+}
+_PUBLISH_FILE_OTHER_FORMATS = " A code block's publish_file writes files in other formats, CSV included."
+
+
 async def _get_block_schema_post_hook(
     result: dict[str, Any],
     raw: dict[str, Any],
@@ -820,6 +853,19 @@ async def _get_block_schema_post_hook(
         ):
             data["schema"] = _task_v3_pure_schema(data["schema"])
             data["browser_task_guidance"] = _task_v3_block_schema_guidance()
+        execution_limits = None
+        if capability.code_blocks and block_type in ("code", "extraction"):
+            execution_limits = await app.AGENT_FUNCTION.codeblock_execution_limits(
+                organization_id=ctx.organization_id,
+                workflow_permanent_id=ctx.workflow_permanent_id,
+            )
+        can_publish_files = (
+            execution_limits is not None and app.AGENT_FUNCTION.allow_ember_inline_code_execution() is not True
+        )
+        if block_type == "extraction" and isinstance(data.get("schema"), dict):
+            data["example_with_export"] = _EXTRACTION_EXPORT_EXAMPLE
+            if can_publish_files:
+                data["schema"]["properties"]["export_file_name"]["description"] += _PUBLISH_FILE_OTHER_FORMATS
         if capability.code_blocks and block_type == "code":
             schema = data.get("schema")
             if isinstance(schema, dict):
@@ -887,14 +933,10 @@ async def _get_block_schema_post_hook(
             page_operation_contracts = app.AGENT_FUNCTION.page_operation_contracts()
             if page_operation_contracts is not None:
                 data["page_operation_contracts"] = page_operation_contracts
-            execution_limits = await app.AGENT_FUNCTION.codeblock_execution_limits(
-                organization_id=ctx.organization_id,
-                workflow_permanent_id=ctx.workflow_permanent_id,
-            )
             if execution_limits is not None:
                 data["code_execution_limits"] = execution_limits
-                if app.AGENT_FUNCTION.allow_ember_inline_code_execution() is not True:
-                    data["publish_file_helper_contract"] = PUBLISH_FILE_HELPER_CONTRACT
+            if can_publish_files:
+                data["publish_file_helper_contract"] = PUBLISH_FILE_HELPER_CONTRACT
             demonstrated = _demonstrated_step_facts(ctx)
             if demonstrated:
                 data["demonstrated_steps"] = demonstrated
@@ -1175,6 +1217,77 @@ async def _scroll_pre_hook(params: dict[str, Any], ctx: AgentContext) -> dict[st
     if ctx.codeblock_redaction_parameters and isinstance(intent, str) and intent.strip():
         return {"ok": False, "error": "AI-assisted scrolling is unavailable during the code block AI fallback."}
     return None
+
+
+_MAX_CONSOLE_ENTRIES = 30
+_MAX_CONSOLE_TEXT_CHARS = 500
+# Keeps a full result under the size past which parameter redaction withholds all of it.
+_MAX_CONSOLE_SCRUB_CHARS = 1_500
+_WORD_IN_CONSOLE_TEXT = re.compile(r"[^\s\"'<>]+")
+
+
+def _console_text_without_stack(ctx: AgentContext, text: str) -> str:
+    # Registered values go first, because the cut could leave part of one that no later scrub would match.
+    return scrub_secrets_from_text(ctx, text).split("\n    at ", 1)[0][:_MAX_CONSOLE_SCRUB_CHARS]
+
+
+def _without_url_query(word: re.Match[str]) -> str:
+    address, *query = re.split(r"[?#]", word[0], maxsplit=1)
+    return address if query and ("/" in address or "=" in query[0]) else word[0]
+
+
+def _screened_console_text(text: str) -> str:
+    text = _WORD_IN_CONSOLE_TEXT.sub(_without_url_query, text)
+    text = redact_credential_shapes_from_bytes(text.encode(errors="replace"), json_document=False).decode()
+    return redact_raw_secrets_for_prompt(text)[:_MAX_CONSOLE_TEXT_CHARS]
+
+
+async def _console_messages_pre_hook(params: dict[str, Any], ctx: AgentContext) -> dict[str, Any] | None:
+    """Answers from the browser's own log: each call opens a new MCP session, whose message buffer starts empty."""
+    page = await live_working_page(ctx)
+    if page is None:
+        return {"ok": False, "error": "The browser has no open page to read."}
+    # This browser driver never enables the events that fill this log, so its empty answer would read as "no errors".
+    if type(page).__module__.startswith("patchright."):
+        return {"ok": False, "error": "Console output cannot be read in this browser."}
+    level = params.get("level") or None
+    levels = ("error", "assert") if level == "error" else (level,)
+    needle = str(params.get("text") or "").lower()
+    logged = [
+        message
+        for message in await page.console_messages()
+        if (level is None or message.type in levels) and needle in message.text.lower()
+    ]
+    thrown = [f"{error.name or 'Error'}: {error.message}" for error in await page.page_errors()]
+    thrown = [text for text in thrown if level in (None, "error") and needle in text.lower()]
+    messages: list[dict[str, Any]] = []
+    for message in logged[-_MAX_CONSOLE_ENTRIES:]:
+        location = message.location
+        entry = {
+            "level": message.type,
+            "text": _console_text_without_stack(ctx, message.text),
+            "logged_at": datetime.fromtimestamp(message.timestamp / 1000, UTC).isoformat(timespec="milliseconds"),
+        }
+        if url := reported_source_url(ctx, location["url"], page.url):
+            entry["source"] = url
+            # Zero-based, and also zero for a failed resource, which has no line.
+            if location["lineNumber"]:
+                entry["line"] = location["lineNumber"] + 1
+        messages.append(entry)
+    data: dict[str, Any] = {
+        "messages": messages,
+        "uncaught_errors": [
+            {"text": _console_text_without_stack(ctx, text)} for text in thrown[-_MAX_CONSOLE_ENTRIES:]
+        ],
+        "count": len(logged) + len(thrown),
+    }
+    if omitted := data["count"] - len(messages) - len(data["uncaught_errors"]):
+        data["older_omitted"] = omitted
+    result = scrub_model_facing_tool_result(ctx, {"ok": True, "data": data})
+    if result["ok"]:
+        for entry in (*result["data"]["messages"], *result["data"]["uncaught_errors"]):
+            entry["text"] = _screened_console_text(entry["text"])
+    return result
 
 
 def _code_only_has_target_page_evidence(data: object) -> bool:
@@ -3023,13 +3136,14 @@ def _build_skyvern_mcp_overlays(
         ),
         "console_messages": SchemaOverlay(
             description=(
-                "Read console log messages from the browser. "
-                "Use level='error' to find JavaScript errors. "
-                "This is a read-only diagnostic tool."
+                "Read what the current tab has logged since its page last loaded: console messages, including "
+                "resources that failed to load, and uncaught JavaScript errors. Newest last. level='error' returns "
+                "only errors. This is a read-only diagnostic tool."
             ),
-            hide_params=frozenset({"session_id", "cdp_url"}),
+            hide_params=frozenset({"session_id", "cdp_url", "clear"}),
             ember_params={BROWSER_TARGET_PARAM_NAME: BROWSER_TARGET_PARAM},
             requires_browser=True,
+            pre_hook=_console_messages_pre_hook,
         ),
         "select_option": SchemaOverlay(
             description=(

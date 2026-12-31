@@ -1,3 +1,5 @@
+import { WorkflowParameterValueType } from "../workflows/types/workflowTypes";
+
 type TemplateCategory = "gov" | "lookup" | "finance" | "purchasing" | "forms";
 
 const TEMPLATE_CATEGORIES: Record<
@@ -5,8 +7,8 @@ const TEMPLATE_CATEGORIES: Record<
   { label: string; filterLabel: string; stage: string; ink: string }
 > = {
   gov: {
-    label: "Government filing",
-    filterLabel: "Government filings",
+    label: "Government form",
+    filterLabel: "Government forms",
     stage: "bg-indigo-50 dark:bg-indigo-400/15",
     ink: "text-indigo-700 dark:text-indigo-300",
   },
@@ -44,23 +46,47 @@ const CATEGORY_ORDER: Array<TemplateCategory> = [
   "forms",
 ];
 
-// Most clicked first, per home.template_clicked in PostHog (Sept 2026). Each
-// entry lists the same template's ids across production and staging.
-const POPULAR_TEMPLATE_IDS: ReadonlyArray<ReadonlyArray<string>> = [
-  ["wpid_462707285715519276", "wpid_369161749055928862"],
-  ["wpid_459009284178448812"],
-  ["wpid_459004551041605070"],
-  ["wpid_459013964273286908"],
-  ["wpid_459004674259025010"],
+// The six that stand first, in this order: the most used one, then five that gave a right result with their own
+// example (December 2026). Each entry lists the same template's ids across production and staging.
+const FIRST_TEMPLATE_IDS: ReadonlyArray<ReadonlyArray<string>> = [
+  ["wpid_462707285715519276", "wpid_369161749055928862"], // Download invoices
+  ["wpid_611439749735000802"], // Fill out a form
+  ["wpid_611440019722553702"], // Collect product prices
+  ["wpid_459013964273286908"], // Look up a company
+  ["wpid_459004755863403666"], // Look up a person
+  ["wpid_357290139535158898"], // Fill a shopping cart
 ];
+
+// Nobody can read what a Redacted input of ours holds, so its made-up example stands here.
+const REDACTED_EXAMPLES: Readonly<
+  Record<string, Readonly<Record<string, string | string[]>>>
+> = {
+  // Check many licenses
+  wpid_614279825643241762: {
+    licenses: [
+      "Morgan Cloudhollow, S-20773, 02/17/1991",
+      "Robin Windleheath, N-24508, 09/30/1979",
+      "Casey Honeyfen, T-30894, 11/05/1999",
+      "Dana Brightgrove, N-20417, 03/14/1988",
+      "Rowan Juniperbell, A-11830, 07/22/1985",
+    ],
+  },
+  wpid_614300810853449952: { member: "Maria Ortega" }, // Check eligibility
+};
 
 function categorizeTemplate(title: string): TemplateCategory | null {
   if (/\binvoices?\b/i.test(title)) return "finance";
-  if (/\b(purchas\w*|checkout|orders?)\b/i.test(title)) return "purchasing";
+  if (/\b(purchas\w*|checkout|orders?|cart|prices?)\b/i.test(title))
+    return "purchasing";
   if (/\b(look\s?-?up|search|verif\w*)\b/i.test(title)) return "lookup";
-  if (/\b(filings?|registration|annual report|renewal)\b/i.test(title))
+  if (
+    /\b(filings?|registration|annual report|renewal|form DE 1|statement of information)\b/i.test(
+      title,
+    )
+  )
     return "gov";
   if (/\b(application|contact|forms?)\b/i.test(title)) return "forms";
+  if (/^(check|find|watch|screen)\b/i.test(title)) return "lookup";
   return null;
 }
 
@@ -77,18 +103,37 @@ function splitTemplateTitle(title: string): {
   return { name, publisher };
 }
 
-function popularityRank(workflowPermanentId: string): number {
-  const rank = POPULAR_TEMPLATE_IDS.findIndex((ids) =>
+function firstSentence(text: string): string {
+  return /^[\s\S]+?[.!?](?=\s+[^\sa-z]|\s*$)/.exec(text)?.[0] ?? text;
+}
+
+function templateRank(workflowPermanentId: string): number {
+  const rank = FIRST_TEMPLATE_IDS.findIndex((ids) =>
     ids.includes(workflowPermanentId),
   );
-  return rank === -1 ? POPULAR_TEMPLATE_IDS.length : rank;
+  return rank === -1 ? FIRST_TEMPLATE_IDS.length : rank;
+}
+
+/** Only if it fits the type that the input has now: a text input would send a list as one text. */
+function redactedExample(
+  workflowPermanentId: string | undefined,
+  key: string,
+  type: string | undefined,
+): string | string[] | undefined {
+  const example = REDACTED_EXAMPLES[workflowPermanentId ?? ""]?.[key];
+  const fits = Array.isArray(example)
+    ? WorkflowParameterValueType.JSON
+    : WorkflowParameterValueType.String;
+  return type === fits ? example : undefined;
 }
 
 export {
   CATEGORY_ORDER,
   TEMPLATE_CATEGORIES,
   categorizeTemplate,
-  popularityRank,
+  firstSentence,
+  redactedExample,
   splitTemplateTitle,
+  templateRank,
 };
 export type { TemplateCategory };

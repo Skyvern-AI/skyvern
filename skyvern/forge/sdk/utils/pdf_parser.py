@@ -10,14 +10,16 @@ is non-empty but glyph-scrambled needs the same OCR fallback; scrambled_text_lay
 identifies it.
 """
 
+import os
+import threading
 import time
-from collections.abc import Callable, Collection
+from collections.abc import Callable, Collection, Mapping
 from dataclasses import dataclass
 from functools import partial
 from typing import Any, NamedTuple, TypeVar, TypeVarTuple, Unpack
 
 import structlog
-from pypdf import PdfReader
+from pypdf import PageObject, PdfReader
 
 from skyvern.constants import (
     FILE_PARSE_STEP_TIMEOUT_SECONDS,
@@ -48,6 +50,8 @@ class PdfExtractStats:
     page_count: int = 0
     truncated: bool = False
     pages_included: int = 0
+    # Pages read without finding any text, or with a picture and next to no text.
+    pages_maybe_scanned: int = 0
 
 
 class RenderedPages(NamedTuple):
@@ -62,12 +66,18 @@ class _ResultLimit(NamedTuple):
 
 
 # A result is capped in pickled bytes, but the parent holds it decoded: word dicts take 5.9x for real words and up to
-# 6.4x for crafted ones on Python 3.11, text with astral characters up to 6x, and page images 1x because they are read
-# straight into their final buffer.
+# 6.4x for crafted ones on Python 3.11, word tuples up to 12.7x, text with astral characters up to 6x, and page images
+# 1x because they are read straight into their final buffer.
 _PAGE_COUNT_RESULT = _ResultLimit(64 * 1024, 6)
 _TEXT_RESULT = _ResultLimit(32 * 1024 * 1024, 6)
 _UPRIGHT_WORDS_RESULT = _ResultLimit(32 * 1024 * 1024, 7)
 _PAGE_IMAGES_MEMORY_FACTOR = 1
+_VIEWER_PAGES_RESULT = _ResultLimit(16 * 1024 * 1024, 13)
+# 150 dpi for a letter page.
+_VIEWER_LONG_EDGE_PIXELS = 1650
+_VIEWER_BUDGET_SECONDS = 30.0
+# The API draws these pages itself, so the child gets what an interpreter needs to start and none of its credentials.
+_VIEWER_ENV_NAMES = ("PATH", "LD_LIBRARY_PATH", "SYSTEMROOT")
 # Fallback text is read up to this many characters; the child also stops before a page that would push the pickled
 # text past _TEXT_RESULT, so the page that crosses a limit is cut instead of failing the whole parse.
 _TEXT_CHAR_LIMIT = _TEXT_RESULT.max_bytes // 4
@@ -191,6 +201,8 @@ def _run_parser_child(
     started_at: float,
     budget_seconds: float | None = None,
     memory_limit_bytes: int | None = None,
+    cancel_event: threading.Event | None = None,
+    env: Mapping[str, str] | None = None,
 ) -> _T:
     # A crafted document can grow a parser's memory until the pod is OOM-killed (pdfminer decodes PDF streams with no
     # size limit, and a .docx is a zip). The child is capped and gets what is left of the caller's parse budget.
@@ -210,7 +222,21 @@ def _run_parser_child(
             - (time.monotonic() - started_at),
         ),
         log_fields={"file_identifier": log_identifier},
+        cancel_event=cancel_event,
+        env=env,
     )
+
+
+def _maybe_scanned(page: PageObject, text: str) -> bool:
+    if not text.strip():
+        return True
+    # A scan can carry a line of text, such as the ID that an e-signature service stamps on every page.
+    if len(text) >= 100:
+        return False
+    try:
+        return bool(page["/Resources"]["/XObject"])
+    except Exception:
+        return False
 
 
 def _join_within_token_limit(page_texts: list[str], max_tokens: int) -> tuple[str, int | None]:
@@ -275,7 +301,8 @@ def extract_pdf_file(
         stats.page_count = page_count
 
         for i in range(page_count):
-            page_text = reader.pages[i].extract_text() or ""
+            page = reader.pages[i]
+            page_text = page.extract_text() or ""
             if max_tokens:
                 page_tokens = count_tokens(page_text + "\n")
                 if current_tokens + page_tokens > max_tokens:
@@ -291,6 +318,7 @@ def extract_pdf_file(
                     break
                 current_tokens += page_tokens
             extracted_text += page_text + "\n"
+            stats.pages_maybe_scanned += _maybe_scanned(page, page_text)
         else:
             stats.pages_included = page_count
 
@@ -309,11 +337,11 @@ def extract_pdf_file(
         if hit_pypdf_size_limit(pypdf_error):
             raise _size_limit_failure(identifier, pypdf_error) from pypdf_error
         fallbacks = _fallback_parsers(pypdf_error, pypdf_child.page_texts, pdfplumber_child.page_texts)
+        # A parser's error text can quote the page, so the log lines name only the type.
         LOG.warning(
             "Failed to parse PDF with pypdf, trying a fallback parser",
             file_identifier=log_identifier,
             fallback=fallbacks[0][0],
-            error=str(pypdf_error),
             error_type=type(pypdf_error).__name__,
         )
 
@@ -358,7 +386,6 @@ def extract_pdf_file(
                             fallback=fallback,
                             file_identifier=log_identifier,
                             failure=read_on_error.kind,
-                            error=str(read_on_error),
                             pages_included=len(page_texts),
                             total_pages=page_count,
                         )
@@ -368,6 +395,7 @@ def extract_pdf_file(
                 stats.page_count = page_count
                 stats.pages_included = truncated_at_page if truncated_at_page is not None else len(page_texts)
                 stats.truncated = truncated_at_page is not None or not read_every_page
+                stats.pages_maybe_scanned = sum(not text.strip() for text in page_texts[: stats.pages_included])
                 if truncated_at_page is not None:
                     LOG.warning(
                         "PDF text exceeds token limit, truncating at page boundary",
@@ -408,15 +436,15 @@ def extract_pdf_file(
                     "Fallback PDF parser failed, trying the next one",
                     file_identifier=log_identifier,
                     fallback=fallback,
-                    error=str(fallback_error),
+                    error_type=type(fallback_error).__name__,
                 )
 
         pdfplumber_error = _pdfplumber_error_text(fallback_errors)
         LOG.error(
             "Failed to parse PDF with pypdf and its fallback parsers",
             file_identifier=log_identifier,
-            pypdf_error=str(pypdf_error),
-            fallback_errors=fallback_errors,
+            error_type=type(pypdf_error).__name__,
+            fallbacks=list(fallback_errors),
         )
         parsing_error = PDFParsingError(
             file_identifier=identifier,
@@ -433,6 +461,7 @@ def extract_docx_file(
     file_identifier: str | None = None,
     max_tokens: int = MAX_FILE_PARSE_INPUT_TOKENS,
     memory_limit_bytes: int | None = None,
+    stats: PdfExtractStats | None = None,
 ) -> str:
     """Return a Word .docx file's paragraph and table-row text in document order, cut at max_tokens. Raises
     CappedSubprocessError when the file cannot be parsed or the capped child fails."""
@@ -448,6 +477,8 @@ def extract_docx_file(
         memory_limit_bytes=memory_limit_bytes,
     )
     extracted_text, truncated_at_block = _join_within_token_limit(block_texts, max_tokens)
+    if stats is not None:
+        stats.truncated = truncated_at_block is not None or not read_every_block
     if truncated_at_block is not None:
         LOG.warning(
             "DOCX text exceeds token limit, truncating at block boundary",
@@ -618,6 +649,25 @@ def render_pdf_pages_as_images(
     """Return one PNG per page at the requested resolution. Pass max_pages=None to render every page."""
     log_identifier = (file_identifier or file_path).partition("?")[0]
     return _render_pdf_pages(file_path, log_identifier, max_pages, resolution, for_model=False).pictures
+
+
+def render_pdf_pages_for_viewer(
+    file_path: str, first_page: int, count: int, file_id: str, cancel_event: threading.Event
+) -> tuple[list[pdfplumber_child.PagePicture], int]:
+    """Return the pictures of up to count pages, starting at first_page, and the document's page count."""
+    return _run_parser_child(
+        pdfplumber_child.pages_as_pictures,
+        file_path,
+        first_page,
+        count,
+        _VIEWER_LONG_EDGE_PIXELS,
+        result=_VIEWER_PAGES_RESULT,
+        log_identifier=file_id,
+        started_at=time.monotonic(),
+        budget_seconds=_VIEWER_BUDGET_SECONDS,
+        cancel_event=cancel_event,
+        env={name: os.environ[name] for name in _VIEWER_ENV_NAMES if name in os.environ},
+    )
 
 
 def render_pdf_pages_for_model(

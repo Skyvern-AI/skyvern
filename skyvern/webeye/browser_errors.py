@@ -78,6 +78,10 @@ class BrowserCdpConnectionError(BrowserAutomationError):
     """A CDP/transport-level failure talking to the browser."""
 
 
+class BrowserUnresponsiveError(BrowserCdpConnectionError):
+    """A CDP connect ended because the browser or one of its tabs sent no reply. ``message`` says which, for people."""
+
+
 class BrowserRetryableCdpError(BrowserCdpConnectionError):
     """A CDP/transport failure the caller may retry (e.g. a transient disconnect)."""
 

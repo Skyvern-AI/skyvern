@@ -10,12 +10,10 @@ import { OnboardingTelemetry } from "@/util/onboarding/OnboardingTelemetry";
 import { useWorkflowStudioEnabled } from "@/hooks/useWorkflowStudioEnabled";
 import { useFeatureFlag } from "@/hooks/useFeatureFlag";
 import { DISABLE_LEGACY_ENGINES_FLAG } from "@/util/featureFlags";
-import {
-  dropLegacyEnginesFromYaml,
-  toBackendYaml,
-} from "../importWorkflowYaml";
+import { dropLegacyEnginesFromYaml } from "../importWorkflowYaml";
+import { toBackendYaml } from "@/util/backendYaml";
 import { workflowEditorPath } from "../studioNavigation";
-import axios from "axios";
+import { getErrorDetail } from "@/util/getErrorDetail";
 import { HomeTelemetry, type AgentCreationAttempt } from "@/util/homeTelemetry";
 
 type CreateWorkflowInput = WorkflowCreateYAMLRequest & {
@@ -25,6 +23,9 @@ type CreateWorkflowInput = WorkflowCreateYAMLRequest & {
   _agentCreationAttempt?: AgentCreationAttempt;
   // Shown once the agent exists, in one toast with any engine reset, since only one toast shows at a time.
   _note?: { title: string; description: string };
+  // Saves the agent another way than POST /workflows. Resolves to the new agent's ID, or null when there is
+  // nothing to open.
+  _save?: (yaml: string) => Promise<string | null>;
 };
 
 type UseCreateWorkflowMutationOptions = {
@@ -45,22 +46,6 @@ function hasWorkflowShape(data: unknown): data is WorkflowApiResponse {
   );
 }
 
-function getCreateWorkflowErrorMessage(error: unknown) {
-  if (axios.isAxiosError(error)) {
-    const detail = error.response?.data?.detail;
-    if (typeof detail === "string") {
-      return detail;
-    }
-    return error.message;
-  }
-
-  if (error instanceof Error) {
-    return error.message;
-  }
-
-  return "Please try again.";
-}
-
 function useCreateWorkflowMutation({
   onCreated,
 }: UseCreateWorkflowMutationOptions = {}) {
@@ -78,15 +63,19 @@ function useCreateWorkflowMutation({
         _via: _,
         _agentCreationAttempt: __,
         _note: ___,
+        _save: save,
         ...workflow
       } = input;
       void _;
       void __;
       void ___;
-      const client = await getClient(credentialGetter);
       const { yaml, strippedLegacyEngines } = legacyEnginesDisabled
         ? dropLegacyEnginesFromYaml(toBackendYaml(workflow))
         : { yaml: toBackendYaml(workflow), strippedLegacyEngines: false };
+      if (save) {
+        return { createdId: await save(yaml), strippedLegacyEngines };
+      }
+      const client = await getClient(credentialGetter);
       const response = await client.post<string, { data: WorkflowApiResponse }>(
         "/workflows",
         yaml,
@@ -99,10 +88,14 @@ function useCreateWorkflowMutation({
       if (!hasWorkflowShape(response.data)) {
         throw new Error("The server returned an invalid workflow response.");
       }
-      return Object.assign(response, { strippedLegacyEngines });
+      return {
+        createdId: response.data.workflow_permanent_id,
+        strippedLegacyEngines,
+      };
     },
-    onSuccess: (response, variables) => {
-      const reset = response.strippedLegacyEngines
+    onSuccess: ({ createdId, strippedLegacyEngines }, variables) => {
+      if (createdId === null) return;
+      const reset = strippedLegacyEngines
         ? "Legacy engine settings were reset to Default."
         : undefined;
       const note = variables._note;
@@ -117,7 +110,7 @@ function useCreateWorkflowMutation({
       if (variables._agentCreationAttempt) {
         HomeTelemetry.agentCreationSucceeded(
           variables._agentCreationAttempt,
-          response.data.workflow_permanent_id,
+          createdId,
         );
       }
       onCreated?.();
@@ -138,13 +131,7 @@ function useCreateWorkflowMutation({
         OnboardingTelemetry.flowCompleted("discover");
       }
       const search = via ? `?via=${encodeURIComponent(via)}` : "";
-      navigate(
-        workflowEditorPath(
-          response.data.workflow_permanent_id,
-          studioEnabled,
-          search,
-        ),
-      );
+      navigate(workflowEditorPath(createdId, studioEnabled, search));
     },
     onError: (error, variables) => {
       if (variables._agentCreationAttempt) {
@@ -156,7 +143,7 @@ function useCreateWorkflowMutation({
       toast({
         variant: "destructive",
         title: "Could not create agent",
-        description: getCreateWorkflowErrorMessage(error),
+        description: getErrorDetail(error) ?? "Please try again.",
       });
     },
     onSettled: () => {

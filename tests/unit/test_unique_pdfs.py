@@ -451,7 +451,7 @@ async def test_task_webhook_payload_keeps_the_current_attempts_pdf_beside_an_ear
         return httpx.Response(200)
 
     monkeypatch.setattr(agent_module, "deliver_webhook_with_retries", deliver)
-    monkeypatch.setattr(webhook_service, "_get_api_key", AsyncMock(return_value="test-key"))
+    monkeypatch.setattr(webhook_service, "_get_signing_secret", AsyncMock(return_value="test-key"))
     task = await app.DATABASE.tasks.get_task("tsk_1", organization_id="o_1")
     assert task is not None
     await ForgeAgent.execute_task_webhook(app.agent, task=task, api_key="test-key")
@@ -2334,6 +2334,7 @@ async def test_real_browser_popup_download_and_late_fallback_save_reach_every_ou
                 should_apply_banked_cookies=AsyncMock(return_value=False),
                 setup_browser_context_extensions=AsyncMock(),
                 browser_context_route_handlers_allowed=AsyncMock(return_value=None),
+                may_record_runs=lambda _organization_id: True,
             )
         ),
     )

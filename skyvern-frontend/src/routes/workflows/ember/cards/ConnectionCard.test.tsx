@@ -1,3 +1,4 @@
+import { useConnectedAccountStore } from "@/components/google-account/connectedAccountStore";
 import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
 import {
   act,
@@ -23,9 +24,11 @@ const {
   microsoftCredentials,
   microsoftListResponse,
   startAuthorize,
+  googleReload,
 } = vi.hoisted(() => ({
   messages: [] as unknown[],
   googleCredentials: { current: [] as Partial<GoogleOAuthCredential>[] },
+  googleReload: { failures: 0 },
   microsoftCredentials: { current: [] as Record<string, unknown>[] },
   microsoftListResponse: { current: new Promise<unknown>(() => {}) },
   startAuthorize: vi.fn(),
@@ -46,8 +49,10 @@ vi.mock("@/hooks/useGoogleOAuthCredentials", async (importOriginal) => ({
   useGoogleOAuthCredentials: () => ({
     credentials: googleCredentials.current,
     isLoading: false,
-    refetchCredentials: () =>
-      Promise.resolve({ data: googleCredentials.current }),
+    refetchCredentials: async () =>
+      googleReload.failures-- > 0
+        ? { data: [], isError: true }
+        : { data: googleCredentials.current, isError: false },
     startAuthorize,
   }),
 }));
@@ -127,8 +132,10 @@ function stubPopup(credentialId = "goac_new") {
 }
 
 afterEach(() => {
+  useConnectedAccountStore.getState().close();
   messages.length = 0;
   googleCredentials.current = [];
+  googleReload.failures = 0;
   microsoftCredentials.current = [];
   startAuthorize.mockReset();
   sessionStorage.clear();
@@ -290,13 +297,11 @@ describe("ConnectionCard", () => {
     );
 
     expect(screen.getByText("Connected")).toBeTruthy();
-    expect(
-      screen.getByText(
-        (_, node) =>
-          node?.textContent ===
-          "Work (work@example.com) can use Google Sheets.",
-      ),
-    ).toBeTruthy();
+    expect(screen.getAllByText("Work")).toHaveLength(2);
+    const addresses = screen.getAllByText("work@example.com");
+    expect(addresses).toHaveLength(2);
+    for (const address of addresses)
+      expect(address.hasAttribute("data-private")).toBe(true);
     expect(screen.queryByRole("button", { name: /^(Re)?connect/ })).toBeNull();
   });
 
@@ -340,6 +345,7 @@ describe("ConnectionCard", () => {
 
   it.each([
     ["the shared account its own sign-in created", [], "goac_new", "shared"],
+    ["the account that only a later reload shows", [], "goac_new", "late"],
     ["the account made in a personal workspace", [], "goac_new", "workspace"],
     ["the personal account its own sign-in created", [], "goac_new", "owner"],
     // Connect stays enabled while the list loads, so the click-time snapshot can be empty.
@@ -384,27 +390,21 @@ describe("ConnectionCard", () => {
           ]
         : []),
     ];
+    if (access === "late") googleReload.failures = 1;
     popup.closed = true;
 
     await waitFor(
-      () =>
+      () => {
         expect(
           screen.queryByRole("button", { name: "Waiting for sign-in…" }),
-        ).toBeNull(),
-      { timeout: 2000 },
+        ).toBeNull();
+        // The card's own list can show the account before the reload that decides.
+        expect(useConnectedAccountStore.getState().openId).toBe(picked ?? null);
+      },
+      { timeout: 4000 },
     );
     expect(onSelect.mock.calls).toEqual(picked ? [[picked]] : []);
-    expect(messages).toEqual(
-      access === "shared"
-        ? [
-            {
-              title: "Google account connected",
-              description:
-                "Any run in your organization can use it. To change that, go to Integrations.",
-            },
-          ]
-        : [],
-    );
+    expect(messages).toEqual([]);
   });
 
   it("keeps a partial grant visible across a reload and reconnects the partly granted account", async () => {
@@ -428,9 +428,7 @@ describe("ConnectionCard", () => {
     expect(alert.textContent).toContain(
       "Work was connected without the Google Sheets permission",
     );
-    expect(messages).toEqual([
-      expect.objectContaining({ title: "Google account connected" }),
-    ]);
+    expect(useConnectedAccountStore.getState().openId).toBe("goac_new");
     unmount();
     render(
       <ConnectionCard card={SHEETS_CARD} turnId="t1" postedAt={POSTED_AT} />,
@@ -496,11 +494,7 @@ describe("ConnectionCard", () => {
     ];
     rerender(tree());
     expect(screen.getByText("Connected")).toBeTruthy();
-    expect(
-      screen.getByText(
-        (_, node) => node?.textContent === "Work can use Google Sheets.",
-      ),
-    ).toBeTruthy();
+    expect(screen.getAllByText("Work")).toHaveLength(2);
     // Without a sign-in from this card, and with organization accounts, the picker asks.
     expect(onSelect).not.toHaveBeenCalled();
     fireEvent.click(screen.getByRole("button", { name: /Work/ }));

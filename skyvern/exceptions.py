@@ -13,6 +13,7 @@ from skyvern.utils.strings import is_uuid
 
 if TYPE_CHECKING:
     from skyvern.errors.errors import UserDefinedError
+    from skyvern.webeye.utils.challenge_signature import TurnstileState
 
 # Representative modules that indicate the local extra is installed enough for
 # embedded/browser import graphs. Keep this list intentionally small, but include
@@ -717,6 +718,9 @@ class CaptchaSolveError(SkyvernException):
     "Unhandled exception" arm. Cloud captcha-solve exceptions subclass this too.
     """
 
+    # The Cloudflare Turnstile widgets that the solver read before it gave up.
+    turnstiles: "tuple[TurnstileState, ...]" = ()
+
 
 class CaptchaNotSolvedInTime(CaptchaSolveError):
     def __init__(self, task_id: str, final_state: str) -> None:
@@ -1325,6 +1329,19 @@ class DownloadFileMaxWaitingTime(SkyvernException):
         super().__init__(f"Long-time downloading files [{downloading_files}].")
 
 
+class SessionDownloadRefused(SkyvernException):
+    """The browser session refused a download over a limit that a second attempt at the same file passes too."""
+
+
+class SessionDownloadNotSaved(SkyvernException):
+    """The session refused a download over a limit that a second attempt may not pass or that is unknown, or the browser
+    ended the download early."""
+
+
+class SessionDownloadUnfinished(SkyvernException):
+    """A download was still arriving, or being saved, when the step's download wait ended."""
+
+
 class NoFileDownloadTriggered(SkyvernException):
     def __init__(self, element_id: str) -> None:
         super().__init__(f"Clicking on element doesn't trigger the file download. element_id={element_id}")
@@ -1482,6 +1499,15 @@ class CredentialItemNotFoundError(ValueError):
 
 class CredentialSourceNotConfiguredError(ValueError):
     """The organization or workflow lacks configuration a credential read needs."""
+
+
+class FailureWithShortReason(ValueError):
+    """`str()` is the whole reason, also with words that are only for customers' programs. `short` leaves those out, for
+    a reader with little room such as the agent of a later step."""
+
+    def __init__(self, short: str, for_programs: str) -> None:
+        super().__init__(f"{short}\n{for_programs}")
+        self.short = short
 
 
 class CredentialVaultShapeMismatchError(SkyvernHTTPException):
@@ -2001,6 +2027,35 @@ class FailedToGetTOTPVerificationCode(SkyvernException):
         super().__init__(f"Failed to get TOTP verification code. reason: {reason}")
 
 
+MailboxProvider = Literal["gmail", "outlook"]
+MAILBOX_NEEDS_RECONNECT_REASONS: dict[MailboxProvider, str] = {
+    "gmail": (
+        "This login gets its code from a Gmail account that Skyvern can't read any more. "
+        "Reconnect it in Integrations, then run the agent again."
+    ),
+    "outlook": (
+        "This login gets its code from an Outlook account that Skyvern can't read any more. "
+        "Reconnect it in Integrations, then run the agent again."
+    ),
+}
+
+
+def lost_mailbox_provider(reason: str | None) -> MailboxProvider | None:
+    if not reason:
+        return None
+    return next((provider for provider, text in MAILBOX_NEEDS_RECONNECT_REASONS.items() if text in reason), None)
+
+
+class MailboxNeedsReconnect(FailedToGetTOTPVerificationCode):
+    reason: str
+
+    def __init__(self, provider: MailboxProvider, *, other_inbox_connected: bool) -> None:
+        self.provider = provider
+        self.other_inbox_connected = other_inbox_connected
+        self.reason = MAILBOX_NEEDS_RECONNECT_REASONS[provider]
+        SkyvernException.__init__(self, self.reason)
+
+
 class SkyvernContextWindowExceededError(SkyvernException):
     def __init__(self, model: str | None = None, prompt_name: str | None = None) -> None:
         details = []
@@ -2438,6 +2493,16 @@ class CodeBlockRunnerSelectionError(SkyvernException):
     The block-execution call site catches this and fails the block closed instead of
     silently falling back to in-process execution.
     """
+
+
+class DownloadCopyError(SkyvernException):
+    """This process could not keep a stored download on its own disk. The stored file is not affected."""
+
+    def __init__(self, filename: str, error: OSError) -> None:
+        super().__init__(
+            f"The file {filename} was downloaded and stored, but the run could not write its own copy of it to disk: "
+            f"{error.strerror or type(error).__name__}."
+        )
 
 
 class DownloadSaveIncompleteError(SkyvernException):

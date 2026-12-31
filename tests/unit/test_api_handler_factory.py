@@ -157,6 +157,7 @@ async def test_anthropic_response_log_contains_metadata_but_not_response_content
     caller.openai_client = None
     caller._custom_openrouter = False
     caller._router = None
+    caller._uses_anthropic_client = True
 
     with capture_logs() as events:
         result = await caller._dispatch_llm_call([], prompt_name="extract-actions")
@@ -558,8 +559,10 @@ def _stub_successful_llm_caller(
     parse_error: Exception | None = None,
     llm_key: str = "TEST_LLM_CALLER_USAGE",
     supports_vision: bool = False,
+    llm_config: LLMConfig | LLMRouterConfig | None = None,
+    use_anthropic_client: bool = False,
 ) -> tuple[LLMCaller, DummyLogger]:
-    llm_config = LLMConfig(
+    llm_config = llm_config or LLMConfig(
         model_name="gpt-4",
         required_env_vars=[],
         supports_vision=supports_vision,
@@ -578,7 +581,7 @@ def _stub_successful_llm_caller(
     response.usage.completion_tokens = 3
     response.usage.prompt_tokens_details.cached_tokens = 0
     response.usage.prompt_tokens_details.cache_write_tokens = 2
-    caller = LLMCaller(llm_key)
+    caller = LLMCaller(llm_key, use_anthropic_client=use_anthropic_client)
     monkeypatch.setattr(caller, "_dispatch_llm_call", AsyncMock(return_value=response))
     monkeypatch.setattr(
         caller,
@@ -1363,10 +1366,12 @@ async def test_us_only_routes_check_the_current_run_at_dispatch(monkeypatch: pyt
 
     monkeypatch.setattr(httpx.AsyncClient, "send", send)
     registry = api_handler_factory.LLMConfigRegistry
-    monkeypatch.setitem(registry._configs, "STANDARD", _custom_llm_config("openai/gpt-4o"))
-    monkeypatch.setitem(
-        registry._configs, "US", dataclasses.replace(_custom_llm_config("openai/gpt-4.1"), us_only=True)
-    )
+    for key in ("STANDARD", "MODEL_WITH_FALLBACK"):
+        monkeypatch.setitem(registry._configs, key, _custom_llm_config("openai/gpt-4o"))
+    for key in ("US", "MODEL_US_ONLY"):
+        monkeypatch.setitem(
+            registry._configs, key, dataclasses.replace(_custom_llm_config("openai/gpt-4.1"), us_only=True)
+        )
     standard = LLMAPIHandlerFactory.get_llm_api_handler("STANDARD")
     caller = LLMCaller("STANDARD")
     with api_handler_factory.skyvern_context.scoped(
@@ -1378,8 +1383,10 @@ async def test_us_only_routes_check_the_current_run_at_dispatch(monkeypatch: pyt
             with pytest.raises(USOnlyModelRequiredError, match="Clear the model"):
                 await call(prompt="test", prompt_name="text-prompt")
         assert requests == []
-        marked = LLMAPIHandlerFactory.get_override_llm_api_handler("US", default=standard)
-        await marked(prompt="test", prompt_name="text-prompt")
+        for key in ("US", "MODEL_WITH_FALLBACK"):
+            marked = LLMAPIHandlerFactory.get_override_llm_api_handler(key, default=standard)
+            await marked(prompt="test", prompt_name="text-prompt")
+        await LLMAPIHandlerFactory.wrap_for_flex_routing(standard)(prompt="test", prompt_name="text-prompt")
         await LLMCaller("US").call(prompt="test", prompt_name="text-prompt")
     with api_handler_factory.skyvern_context.scoped(SkyvernContext(org_default_secondary_llm_key="MISSING_BUILTIN")):
         fallback = get_org_aware_secondary_llm_api_handler(default=standard)
@@ -1389,7 +1396,9 @@ async def test_us_only_routes_check_the_current_run_at_dispatch(monkeypatch: pyt
         with api_handler_factory.skyvern_context.scoped(SkyvernContext(org_default_llm_key=default)):
             await standard(prompt="test", prompt_name="text-prompt")
             await caller.call(prompt="test", prompt_name="text-prompt")
-    assert requests == ["gpt-4.1"] * 2 + ["gpt-4o"] * 6
+            chosen = LLMAPIHandlerFactory.get_override_llm_api_handler("MODEL_WITH_FALLBACK", default=standard)
+            await chosen(prompt="test", prompt_name="text-prompt")
+    assert requests == ["gpt-4.1"] * 4 + ["gpt-4o"] * 9
 
 
 @pytest.mark.asyncio
@@ -2311,6 +2320,7 @@ def tier_priced_model() -> Any:
                 **{f"{key}_flex": value / 2 for key, value in _TIER_TEST_STANDARD.items()},
                 **_TIER_TEST_LONG_CONTEXT,
                 **{f"{key}_flex": value / 2 for key, value in _TIER_TEST_LONG_CONTEXT.items()},
+                "regional_processing_uplift_multiplier_us": 1.1,
             }
         }
     )
@@ -2427,14 +2437,18 @@ def test_bridge_flex_call_is_costed_at_the_flex_rate_and_fallback_at_the_standar
     router = _TieredRouter()
     flex = _bridge_response(model_id="id:flex-leg")
     fallback = _bridge_response(model_id="id:fallback-leg")
+    us_address = _bridge_response(model_id="id:flex-leg")
+    us_address._hidden_params["api_base"] = "https://us.api.openai.com/v1"
 
     LLMAPIHandlerFactory._record_served_service_tier(router, flex)
     LLMAPIHandlerFactory._record_served_service_tier(router, fallback)
+    LLMAPIHandlerFactory._record_served_service_tier(router, us_address)
 
     flex_cost = LLMAPIHandlerFactory.completion_cost_or_none(flex)
     fallback_cost = LLMAPIHandlerFactory.completion_cost_or_none(fallback)
     assert fallback_cost == pytest.approx(0.0007)
     assert flex_cost == pytest.approx(0.00035)
+    assert LLMAPIHandlerFactory.completion_cost_or_none(us_address) == pytest.approx(0.00035 * 1.1)
 
 
 def test_a_tier_litellm_cannot_price_is_not_recorded(tier_priced_model: str) -> None:
@@ -2543,20 +2557,24 @@ async def test_llm_caller_logs_the_served_leg_and_where_the_tier_came_from(
     assert metrics["service_tier"] == "flex"
 
 
-@pytest.mark.parametrize(("routed", "image_block_type"), [(True, "image_url"), (False, "image")])
+@pytest.mark.parametrize(
+    ("routed", "use_anthropic_client", "image_block_type"),
+    [(True, True, "image_url"), (False, False, "image_url"), (False, True, "image")],
+)
 @pytest.mark.asyncio
 async def test_llm_caller_image_blocks_follow_the_dispatch_path_not_the_key_name(
-    monkeypatch: pytest.MonkeyPatch, routed: bool, image_block_type: str
+    monkeypatch: pytest.MonkeyPatch, routed: bool, use_anthropic_client: bool, image_block_type: str
 ) -> None:
-    """A router key named *ANTHROPIC* reaches litellm, which rejects Anthropic-native image blocks; only
-    the raw Anthropic SDK branch takes them. Every Task V3 turn carries a screenshot."""
+    """Only the native Anthropic client takes image blocks. LiteLLM takes image_url for direct and router keys."""
     real_builder = api_handler_factory.llm_messages_builder_with_history
     caller, _ = _stub_successful_llm_caller(
-        monkeypatch, llm_key="BEDROCK_ANTHROPIC_TEST_WITH_ANTHROPIC_FALLBACK", supports_vision=True
+        monkeypatch,
+        llm_key="ANTHROPIC_TEST",
+        supports_vision=True,
+        llm_config=_flex_fallback_router() if routed else None,
+        use_anthropic_client=use_anthropic_client,
     )
     monkeypatch.setattr(api_handler_factory, "llm_messages_builder_with_history", real_builder)
-    if routed:
-        caller._router = MagicMock(name="litellm_router")  # type: ignore[assignment]
     screenshot = io.BytesIO()
     Image.new("RGB", (4, 4)).save(screenshot, format="PNG")
     caller.message_history = [{"role": "user", "content": [{"type": "text", "text": "goal"}]}]
@@ -3199,8 +3217,7 @@ def test_supports_tool_choice_follows_dispatch_order_for_anthropic_keys(monkeypa
 
     assert LLMCaller("BEDROCK_ANTHROPIC_CLAUDE5_OPUS_WITH_FALLBACK").supports_tool_choice() is True
 
-    # A direct ANTHROPIC key reaches _call_anthropic, which builds its provider kwargs from an
-    # explicit allowlist and would discard the parameter while the run still reported it applied.
+    # LiteLLM forwards tool_choice for this direct Claude model. _call_anthropic omits it.
     direct_config = LLMConfig(
         model_name="anthropic/claude-sonnet-4-6",
         required_env_vars=[],
@@ -3210,7 +3227,8 @@ def test_supports_tool_choice_follows_dispatch_order_for_anthropic_keys(monkeypa
     monkeypatch.setattr(api_handler_factory.LLMConfigRegistry, "get_config", lambda _: direct_config)
     monkeypatch.setattr(api_handler_factory.skyvern_context, "current", lambda: None)
 
-    assert LLMCaller("ANTHROPIC_CLAUDE4.6_SONNET").supports_tool_choice() is False
+    assert LLMCaller("ANTHROPIC_CLAUDE4.6_SONNET").supports_tool_choice() is True
+    assert LLMCaller("ANTHROPIC_CLAUDE4.6_SONNET", use_anthropic_client=True).supports_tool_choice() is False
 
 
 def test_supports_tool_choice_denies_unrecognized_direct_model(monkeypatch: pytest.MonkeyPatch) -> None:

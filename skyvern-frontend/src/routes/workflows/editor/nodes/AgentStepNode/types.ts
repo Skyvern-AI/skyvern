@@ -23,6 +23,7 @@ export const agentStepToolTitles: Record<string, string> = {
   fail: "Fail",
   google_drive__list_folder: "List Drive folder",
   google_drive__search: "Find in Drive",
+  google_drive__read_file: "Read Drive file",
   google_drive__download_from_drive: "Download from Drive",
   google_drive__create_folder: "Create Drive folder",
   google_drive__create_file: "Create Drive file",
@@ -85,7 +86,8 @@ export function approvedDestinationsFromText(
         .filter(Boolean);
       return entries.length > 0 ? [[field, entries] as const] : [];
     });
-    return tools.includes(tool) && lists.length > 0
+    const isLoadedEmpty = Object.keys(fields).length === 0;
+    return tools.includes(tool) && (lists.length > 0 || isLoadedEmpty)
       ? [[tool, Object.fromEntries(lists)] as const]
       : [];
   });

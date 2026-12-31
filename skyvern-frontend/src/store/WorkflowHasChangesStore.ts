@@ -27,7 +27,6 @@ import {
   useMutation,
   useQueryClient,
 } from "@tanstack/react-query";
-import { stringify as convertToYAML } from "yaml";
 import { usePostHog } from "posthog-js/react";
 
 import { getClient } from "@/api/AxiosClient";
@@ -36,8 +35,13 @@ import { toast } from "@/components/ui/use-toast";
 import { useCredentialGetter } from "@/hooks/useCredentialGetter";
 import { useLogging } from "@/hooks/useLogging";
 import { flushBufferedEditorEdits } from "@/hooks/useDeferredLockedEdit";
+import { toBackendYaml } from "@/util/backendYaml";
 import { buildWorkflowSaveRequest } from "@/routes/workflows/editor/workflowYamlDocument";
 import { YamlCommitError } from "@/routes/workflows/editor/workflowVersionFromSaveData";
+import {
+  blankMaskedHeaderValues,
+  SECRET_HEADER_MASK,
+} from "@/util/secretHeaders";
 import {
   type BlockYAML,
   type ParameterYAML,
@@ -62,7 +66,7 @@ type WorkflowHasChangesStore = {
   hydrateSavedSettings:
     | ((
         workflow: WorkflowApiResponse,
-        options?: { hydrateGraph?: boolean },
+        options?: { hydrateGraph?: boolean; keepStartNode?: boolean },
       ) => void)
     | null;
   hasChanges: boolean;
@@ -72,10 +76,15 @@ type WorkflowHasChangesStore = {
   recordPersistedSave: (workflowPermanentId?: string) => void;
   // The server version each workflow's canvas descends from; a save sends it as its precondition.
   baseVersions: Record<string, number>;
+  // That version's CDP headers. The server keeps a hidden value only under its own name.
+  baseCdpHeaders: Record<string, Record<string, string>>;
   // The workflow whose last save the server rejected because a newer version exists.
   saveConflict: string | null;
   recordBaseVersion: (
-    workflow: Pick<WorkflowApiResponse, "workflow_permanent_id" | "version">,
+    workflow: Pick<
+      WorkflowApiResponse,
+      "workflow_permanent_id" | "version" | "cdp_connect_headers"
+    >,
   ) => void;
   // Why workflow saves are held (a locked template, or an Accept whose server outcome is unconfirmed), or null.
   saveBlockedReason: string | null;
@@ -160,12 +169,21 @@ const useWorkflowHasChangesStore = create<WorkflowHasChangesStore>(
             : state.saveGenerationsByWorkflow,
         })),
       baseVersions: {},
+      baseCdpHeaders: {},
       saveConflict: null,
-      recordBaseVersion: ({ workflow_permanent_id, version }) =>
+      recordBaseVersion: ({
+        workflow_permanent_id,
+        version,
+        cdp_connect_headers,
+      }) =>
         set((state) => ({
           baseVersions: {
             ...state.baseVersions,
             [workflow_permanent_id]: version,
+          },
+          baseCdpHeaders: {
+            ...state.baseCdpHeaders,
+            [workflow_permanent_id]: cdp_connect_headers ?? {},
           },
           saveConflict:
             state.saveConflict === workflow_permanent_id
@@ -253,10 +271,25 @@ export class SaveRefusedError extends Error {
   }
 }
 
+class HiddenHeaderValueError extends SaveRefusedError {}
+
 export class SaveStaleError extends Error {
   constructor() {
     super(SAVE_STALE_MESSAGE);
     this.name = "SaveStaleError";
+  }
+}
+
+function refuseHiddenHeaderValues(
+  field: string,
+  headers: Record<string, string> | null | undefined,
+  keepMasked: (name: string) => boolean,
+) {
+  const { blankedNames } = blankMaskedHeaderValues(headers, keepMasked);
+  if (blankedNames.length > 0) {
+    throw new HiddenHeaderValueError(
+      `${field}: enter the real value of ${blankedNames.join(", ")} instead of ***`,
+    );
   }
 }
 
@@ -385,8 +418,23 @@ const useWorkflowSave = (opts?: WorkflowSaveOpts) => {
           explicitDocFields: true,
         });
         const changesState = useWorkflowHasChangesStore.getState();
+        refuseHiddenHeaderValues(
+          "Extra HTTP Headers",
+          requestBody.extra_http_headers,
+          () => true,
+        );
+        // The server keeps a hidden value by its header's name, and drops a CDP header silently when the name is new.
+        const savedCdpHeaders =
+          changesState.baseCdpHeaders[
+            saveData.workflow.workflow_permanent_id
+          ] ?? saveData.workflow.cdp_connect_headers;
+        refuseHiddenHeaderValues(
+          "CDP Connect Headers",
+          requestBody.cdp_connect_headers,
+          (name) => savedCdpHeaders?.[name] === SECRET_HEADER_MASK,
+        );
 
-        const yaml = convertToYAML(requestBody);
+        const yaml = toBackendYaml(requestBody);
         const baseVersion =
           changesState.baseVersions[saveData.workflow.workflow_permanent_id] ??
           saveData.workflow.version;
@@ -629,18 +677,21 @@ const useWorkflowSave = (opts?: WorkflowSaveOpts) => {
         return;
       }
       if (
-        error instanceof SaveRefusedError ||
-        error instanceof SaveStaleError
+        error instanceof YamlCommitError ||
+        error instanceof HiddenHeaderValueError
       ) {
-        toast({ title: error.message, variant: "destructive" });
-        return;
-      }
-      if (error instanceof YamlCommitError) {
         toast({
           title: "Failed to save agent",
           description: error.message,
           variant: "destructive",
         });
+        return;
+      }
+      if (
+        error instanceof SaveRefusedError ||
+        error instanceof SaveStaleError
+      ) {
+        toast({ title: error.message, variant: "destructive" });
         return;
       }
       if (
@@ -721,7 +772,12 @@ const useWorkflowSave = (opts?: WorkflowSaveOpts) => {
   return saveWorkflowMutation;
 };
 
-export function hydrateWorkflowEditor(workflow: WorkflowApiResponse): boolean {
+// A rebuilt canvas gets a new Start node, whose settings fields copy their values once. A save made from a form that
+// the Start node shows keeps the node instead, or the form would close.
+export function hydrateWorkflowEditor(
+  workflow: WorkflowApiResponse,
+  options?: { keepStartNode?: boolean },
+): boolean {
   const owner = useWorkflowYamlEditorStore.getState().editorOwner;
   const hydrate = useWorkflowHasChangesStore.getState().hydrateSavedSettings;
   if (
@@ -730,7 +786,7 @@ export function hydrateWorkflowEditor(workflow: WorkflowApiResponse): boolean {
     !hydrate
   )
     return false;
-  hydrate(workflow, { hydrateGraph: true });
+  hydrate(workflow, { hydrateGraph: true, ...options });
   useWorkflowHasChangesStore.getState().recordBaseVersion(workflow);
   applyYamlCommitMetadata(workflow, {}, true);
   return true;

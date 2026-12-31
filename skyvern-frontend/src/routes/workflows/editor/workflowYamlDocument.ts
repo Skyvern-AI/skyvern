@@ -3,6 +3,7 @@ import { SUPPORTED_COUNTRY_CODES } from "@/util/geoData";
 import { validateRetryPolicyInput } from "./nodes/StartNode/retryPolicyUtils";
 import type { WorkflowSaveData } from "@/store/WorkflowHasChangesStore";
 import { getJsonParseErrorDetail } from "@/util/jsonParseError";
+import { stableStringify } from "@/util/stableStringify";
 import { apiWorkflowToSettings } from "./apiWorkflowToSettings";
 import type {
   WorkflowApiResponse,
@@ -15,8 +16,10 @@ import type {
   WorkflowCreateYAMLRequest,
 } from "../types/workflowYamlTypes";
 import {
+  defaultCodeVersion,
   isPlainMapping,
   preservedFinallyBlockLabel,
+  unshownDefinitionSettings,
   YamlCommitError,
   type SettingsPatch,
 } from "./workflowVersionFromSaveData";
@@ -93,7 +96,12 @@ function withClearedDocFields(
 export function buildWorkflowSaveRequest(
   saveData: Omit<WorkflowSaveData, "workflow"> & {
     workflow: Pick<WorkflowApiResponse, "is_saved_task" | "status"> &
-      Partial<Pick<WorkflowApiResponse, "workflow_definition">>;
+      Partial<
+        Pick<
+          WorkflowApiResponse,
+          "workflow_definition" | "run_with" | "code_version"
+        >
+      >;
   },
   opts?: { status?: string; explicitDocFields?: boolean },
 ): WorkflowCreateYAMLRequest {
@@ -131,8 +139,14 @@ export function buildWorkflowSaveRequest(
     mask_secrets: saveData.settings.maskSecrets,
     code_version:
       saveData.settings.codeVersion ??
-      (saveData.settings.runWith === "code" ? 2 : undefined),
+      defaultCodeVersion(saveData.settings.runWith, saveData.workflow) ??
+      undefined,
     workflow_definition: {
+      ...unshownDefinitionSettings(
+        saveData.settings.unshown,
+        saveData.blocks,
+        saveData.workflow.workflow_definition,
+      ),
       version: saveData.workflowDefinitionVersion,
       parameters: saveData.parameters,
       blocks: opts?.explicitDocFields
@@ -171,6 +185,8 @@ export function buildWorkflowYamlDocument(
     {
       ...input,
       workflowDefinitionVersion: input.definitionVersion,
+      // The YAML view and Ember work only on settings that the editor shows.
+      settings: { ...input.settings, unshown: undefined },
     },
     { explicitDocFields: opts?.explicitDocFields },
   );
@@ -299,6 +315,21 @@ export function buildEmberContext(
   );
   const document = { ...snapshot };
   for (const field of withheldEmberSettings) delete document[field];
+  const { unshown } = input.settings;
+  const stored = input.workflow.workflow_definition;
+  const contract =
+    unshownDefinitionSettings(unshown, input.blocks, stored)
+      .completion_contract ?? null;
+  // The server takes the saved agent's contract for a canvas that names none.
+  if (
+    unshown &&
+    stableStringify(contract) !==
+      stableStringify(stored?.completion_contract ?? null)
+  )
+    document.workflow_definition = {
+      ...document.workflow_definition,
+      completion_contract: contract,
+    };
   const proxy = document.proxy_location;
   if (isPrivateProxyLocation(proxy)) {
     delete document.proxy_location;

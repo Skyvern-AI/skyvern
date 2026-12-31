@@ -14,6 +14,7 @@ import {
 } from "@/util/onboarding/onboardingReplay";
 import "@/util/onboarding/product-tour.css";
 
+import { TEMPLATE_VIA } from "../templateGuidance";
 import { studioPanelId } from "./constants";
 import { liveSearch } from "./liveSearch";
 
@@ -71,7 +72,8 @@ function isShown(selector: string): boolean {
 }
 
 // Entry is read once on mount: Ember strips ?via=discover and autoplay clears
-// itself once consumed. Shared run/block links never start the tour; a Home
+// itself once consumed. Shared run/block links never start the tour, and neither does a
+// copy of a ready-made agent, where it would cover the card with "Run agent"; a Home
 // prompt waits for its run's browser to go live; a directly created agent starts now.
 function useStudioOnboardingTour(
   enabled: boolean,
@@ -87,6 +89,7 @@ function useStudioOnboardingTour(
         params.get("wr") ||
         params.get("active") ||
         params.get("bl") ||
+        params.get("via") === TEMPLATE_VIA ||
         runRouteMatch,
       ),
       fromHome:

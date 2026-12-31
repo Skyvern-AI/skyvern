@@ -99,6 +99,7 @@ function RunFeedback({
       rating={saved?.rating ?? null}
       reason={saved?.reason ?? null}
       onRate={handleRate}
+      keepsReason={saved?.keeps_reason ?? true}
       prompt={prompt ?? undefined}
       supportOption={{ label: "I need help with this" }}
       variant={variant}

@@ -1,3 +1,5 @@
+import asyncio
+from contextlib import suppress
 from typing import Any
 
 import structlog
@@ -21,9 +23,12 @@ from skyvern.exceptions import (
 from skyvern.forge import app
 from skyvern.forge.sdk.api.files import uploaded_file_id_for_local_uri, validate_download_url
 from skyvern.forge.sdk.api.llm.us_only import hold_context_to_us_only
+from skyvern.forge.sdk.artifact.models import ArtifactType
 from skyvern.forge.sdk.core import skyvern_context
 from skyvern.forge.sdk.core.skyvern_context import SkyvernContext
+from skyvern.forge.sdk.db import unstored_run_texts
 from skyvern.forge.sdk.db.enums import TaskType, WorkflowRunTriggerType
+from skyvern.forge.sdk.models import Step
 from skyvern.forge.sdk.routes.routers import base_router
 from skyvern.forge.sdk.schemas.organizations import Organization
 from skyvern.forge.sdk.schemas.sdk_actions import (
@@ -38,6 +43,8 @@ from skyvern.forge.sdk.schemas.tasks import TaskStatus
 from skyvern.forge.sdk.services import org_auth_service
 from skyvern.forge.sdk.workflow.models.workflow import WorkflowRequestBody
 from skyvern.schemas.workflows import BlockType, WorkflowStatus
+from skyvern.webeye.browser_state import BrowserState
+from skyvern.webeye.run_network_recording import RunNetworkRecording, run_recording
 
 LOG = structlog.get_logger()
 
@@ -47,6 +54,8 @@ LOG = structlog.get_logger()
 # never removed, leaving a permanent liveness ghost that would veto a real run's terminal browser
 # close. No await separates an inc from its matching dec, so a plain dict is race-free.
 _sdk_action_context_refcounts: dict[str, int] = {}
+
+_recording_stores: set[asyncio.Task[None]] = set()
 
 
 async def _resolve_sdk_action_attempt_number(workflow_run_id: str) -> int:
@@ -69,6 +78,31 @@ def _release_sdk_action_context(workflow_run_id: str) -> bool:
         return True
     _sdk_action_context_refcounts[workflow_run_id] = remaining
     return False
+
+
+async def _store_sdk_action_recording(browser_state: BrowserState, step: Step, workflow_run_id: str) -> None:
+    try:
+        har_data = await app.BROWSER_MANAGER.get_har_data(browser_state, task_id=step.task_id)
+        if har_data:
+            # on_run_har_captured doesn't get it: that takes no recording of a browser that was open before its run.
+            await app.ARTIFACT_MANAGER.create_task_archive(
+                step, {"har.har": (ArtifactType.HAR, har_data)}, workflow_run_id=workflow_run_id
+            )
+    except Exception:
+        LOG.warning("Failed to store the network recording of an SDK action", task_id=step.task_id, exc_info=True)
+
+
+def _end_sdk_action_recording(
+    browser_state: BrowserState | None, step: Step, workflow_run_id: str
+) -> RunNetworkRecording | None:
+    """The browser stays open after an action, so its network recording ends here. The file is masked and stored in the
+    background, because the caller should not wait for that."""
+    if browser_state is None or (recording := run_recording(browser_state, step.task_id)) is None:
+        return None
+    store = asyncio.create_task(_store_sdk_action_recording(browser_state, step, workflow_run_id))
+    _recording_stores.add(store)
+    store.add_done_callback(_recording_stores.discard)
+    return recording
 
 
 @base_router.post(
@@ -97,7 +131,8 @@ async def run_sdk_action(
             await app.AGENT_FUNCTION.validate_task_execution(organization_id=organization.organization_id)
         except TaskTerminationError:
             raise HTTPException(status_code=status.HTTP_402_PAYMENT_REQUIRED, detail="Not enough credit balance.")
-        return await _run_sdk_action(action_request, organization, created_by=user_id)
+        with unstored_run_texts.forgotten_at_exit():
+            return await _run_sdk_action(action_request, organization, created_by=user_id)
 
 
 async def _run_sdk_action(
@@ -144,6 +179,12 @@ async def _run_sdk_action(
                 detail=f"Workflow {workflow_run.workflow_id} not found",
             )
         task_type = TaskType.general
+        # Only the minting branch below creates a synthetic_sdk_action task, so a client cannot claim a run it did
+        # not get from this route.
+        run_minted_by_sdk_action = await app.DATABASE.tasks.workflow_run_has_synthetic_sdk_action_task(
+            workflow_run_id=workflow_run.workflow_run_id,
+            organization_id=organization_id,
+        )
     else:
         workflow = await app.WORKFLOW_SERVICE.create_empty_workflow(
             organization,
@@ -163,6 +204,7 @@ async def _run_sdk_action(
             created_by=created_by,
         )
         task_type = TaskType.synthetic_sdk_action
+        run_minted_by_sdk_action = True
 
     attempt_number = await _resolve_sdk_action_attempt_number(workflow_run.workflow_run_id)
     task = await app.DATABASE.tasks.create_task(
@@ -247,7 +289,7 @@ async def _run_sdk_action(
 
         context = skyvern_context.ensure_context()
         skyvern_context.replace(
-            SkyvernContext(
+            action_context := SkyvernContext(
                 request_id=context.request_id,
                 organization_id=task.organization_id,
                 org_age=context.org_age
@@ -262,6 +304,8 @@ async def _run_sdk_action(
                 workflow_run_id=workflow_run.workflow_run_id,
                 workflow_run_is_synthetic=created_workflow_run,
                 is_sdk_inline_action=True,
+                workflow_run_minted_by_sdk_action=run_minted_by_sdk_action,
+                recorded_task_id=task.task_id,
             )
         )
         hold_context_to_us_only(organization)
@@ -371,7 +415,7 @@ async def _run_sdk_action(
             LOG.warning(
                 "SDK action failed",
                 action_type=action.type,
-                error=e.reason,
+                failure_reason=e.reason,
             )
             raise HTTPException(status_code=status.HTTP_422_UNPROCESSABLE_CONTENT, detail=e.reason)
         except ScreenshotTargetClosed as e:
@@ -500,6 +544,9 @@ async def _run_sdk_action(
             )
             raise
         finally:
+            recording = _end_sdk_action_recording(
+                action_context.recorded_browser_state, step, workflow_run.workflow_run_id
+            )
             # This route runs the whole mini-task in-process, so nothing in the worker lifecycle
             # ever drains its artifact uploads / step archives (SKY-12524). Best-effort: this drain
             # await may itself be cancelled — the run-context release lives in the OUTER finally so it
@@ -508,7 +555,13 @@ async def _run_sdk_action(
                 await app.ARTIFACT_MANAGER.wait_for_upload_aiotasks([task.task_id])
             except Exception:
                 LOG.warning("Failed to drain artifact uploads for SDK action", task_id=task.task_id, exc_info=True)
-            skyvern_context.reset()
+            try:
+                if recording is not None:
+                    # With the answer the caller uses the browser again, and that traffic is not the action's.
+                    with suppress(Exception):
+                        await recording.finish()
+            finally:
+                skyvern_context.reset()
 
         return RunSdkActionResponse(
             workflow_run_id=workflow_run.workflow_run_id,

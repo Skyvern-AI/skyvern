@@ -27,6 +27,7 @@ export const ArtifactType = {
   SkyvernLog: "skyvern_log",
   SkyvernLogRaw: "skyvern_log_raw",
   PDF: "pdf",
+  BlockInputs: "block_inputs",
 } as const;
 
 export type ArtifactType = (typeof ArtifactType)[keyof typeof ArtifactType];
@@ -41,6 +42,7 @@ export const TriggerType = {
   JobRecipeExtract: "job_recipe_extract",
   JobRecipeApply: "job_recipe_apply",
   SeoRecipeSubmit: "seo_recipe_submit",
+  IntegrationAction: "integration_action",
 } as const;
 
 export type TriggerType = (typeof TriggerType)[keyof typeof TriggerType];
@@ -456,6 +458,7 @@ export interface GoogleOAuthCredential {
 }
 
 export interface GoogleOAuthCredentialResponse {
+  is_reconnect?: boolean;
   credential: GoogleOAuthCredential;
   app_origin?: string | null;
 }
@@ -1125,6 +1128,7 @@ export type WorkflowRunStatusApiResponse = {
 
 export type WorkflowRunStatusApiResponseWithWorkflow = {
   started_by?: { title: string; detail: string | null } | null;
+  marked_input_above?: boolean;
   workflow_id: string;
   workflow_run_id: string;
   status: Status;
@@ -1415,6 +1419,8 @@ export type OtpType = (typeof OtpType)[keyof typeof OtpType];
 export type TotpCode = {
   totp_code_id: string;
   totp_identifier: string | null;
+  // Set only on a forwarded email that has no code yet.
+  forwarding_address_id?: string;
   code: string;
   content: string;
   workflow_run_id: string | null;
@@ -1468,6 +1474,7 @@ export type RunFeedbackApiResponse = {
   reason: string | null;
   needs_support: boolean;
   submitted_by: string | null;
+  keeps_reason?: boolean;
   created_at: string;
   modified_at: string;
 };
@@ -1482,6 +1489,14 @@ export type TestLoginResponse = {
   credential_id: string;
   workflow_run_id: string;
   status: string;
+};
+
+export type MailboxProvider = "gmail" | "outlook";
+
+export type AccountToReconnect = {
+  provider: MailboxProvider;
+  connection_id: string;
+  email_address: string;
 };
 
 export type TestCredentialStatusResponse = {
@@ -1500,4 +1515,5 @@ export type TestCredentialStatusResponse = {
   browser_profile_id?: string | null;
   tested_url?: string | null;
   browser_profile_failure_reason?: string | null;
+  account_to_reconnect?: AccountToReconnect | null;
 };

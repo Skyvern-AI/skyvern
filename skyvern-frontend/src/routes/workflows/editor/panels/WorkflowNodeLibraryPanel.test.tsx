@@ -25,7 +25,10 @@ vi.mock("@/hooks/useFeatureFlag", () => ({
 }));
 vi.mock("@/store/PageSlots", async (importOriginal) => ({
   ...(await importOriginal<object>()),
-  usePageSlots: () => ({ workflowTriggersPanel: () => null }),
+  usePageSlots: () => ({
+    workflowTriggersPanel: () => null,
+    useWorkflowEmailApps: () => new Set(["outlook"]),
+  }),
 }));
 vi.mock("@/hooks/useGoogleOAuthCredentials", async (importOriginal) => ({
   ...(await importOriginal<object>()),
@@ -117,6 +120,20 @@ describe("WorkflowNodeLibraryPanel apps", () => {
     ...sendEmail,
     inputs: { properties: { transport: { const: "outlook" } } },
   };
+  const outlookMove = {
+    id: "move_email",
+    name: "Move email",
+    description: "",
+    runsVia: "block:email_inbox",
+    inputs: {
+      properties: {
+        email_client: { const: "outlook" },
+        organize_action: { const: "move" },
+        trigger_email: { type: "boolean" },
+        folder: { type: "string" },
+      },
+    },
+  };
   beforeEach(() => {
     catalogState.updatesEnabled = false;
     catalogState.data = [
@@ -125,7 +142,7 @@ describe("WorkflowNodeLibraryPanel apps", () => {
         name: "Outlook",
         status: "live",
         oauthProvider: "microsoft",
-        actions: [outlookSend],
+        actions: [outlookSend, outlookMove],
       },
       {
         id: "gmail",
@@ -193,6 +210,13 @@ describe("WorkflowNodeLibraryPanel apps", () => {
       nodeType: "integrationAction",
       integrationAction: { integrationId: "outlook", actionId: "send_email" },
       data: { storedAsEmailBlock: true, storedEmailAction: outlookSend },
+    });
+    fireEvent.click(
+      screen.getByTestId("block-library-app-action-outlook-move_email"),
+    );
+    // With the usual default, the inbox, the step would change nothing when its trigger watches another folder.
+    expect(added[added.length - 1]).toMatchObject({
+      data: { inputs: { trigger_email: true, folder: "" } },
     });
   });
 

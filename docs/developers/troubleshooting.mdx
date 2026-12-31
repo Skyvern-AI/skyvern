@@ -59,15 +59,15 @@ What each status means, and whether to retry, is on [Going to production](/devel
 
 ## Failure categories
 
-When an agent run ends in `failed`, `terminated`, or `timed_out`, Skyvern classifies the cause. Webhooks and the agent run lists (`GET /v1/agents/runs`, `GET /v1/agents/{workflow_id}/runs`) return the code in `failure_category[0].category`. `get_run` does not include it. The run view in the app shows the failure reason and the run's error codes instead of this label.
+When an agent run ends in `failed`, `terminated`, or `timed_out`, Skyvern classifies the cause. Webhooks and the agent run lists (`GET /v1/agents/runs`, `GET /v1/agents/{workflow_id}/runs`) return the code in `failure_category[0].category`. `failure_category` can be null, and it can change after the webhook is sent. If the first entry's `reason_code` is `har_anti_bot_diagnostic`, that entry is extra evidence, not the cause. `get_run` does not include the list. The run view in the app shows the failure reason and the run's error codes instead of this label.
 
 | Code | Label | Cause | Fix |
 |---|---|---|---|
 | `ANTI_BOT_DETECTION` | Blocked by bot protection | A CAPTCHA or bot check the run couldn't pass. | See [Anti-bot and CAPTCHA](/developers/production#anti-bot-and-captcha). |
-| `PROXY_ERROR` | Proxy connection failed | The run couldn't connect through its proxy. | Retry, or use another `proxy_location`. |
+| `PROXY_ERROR` | Proxy connection failed | The run couldn't connect through its proxy. | Retry, or use another `proxy_location`. If the failure reason shows `ERR_TUNNEL_CONNECTION_FAILED`, the proxy provider may refuse the website. Use `RESIDENTIAL_ISP`. |
 | `BROWSER_ERROR` | Browser error | The browser crashed or the page closed. | Retry. |
 | `BROWSER_SESSION_EXPIRED` | Browser session expired | The browser session had already timed out, so the run never started. | Create a new browser session, or run without one. Retrying with the same session fails the same way. |
-| `NAVIGATION_FAILURE` | Couldn't open the page | The page didn't load or redirected, for example to a 404. | Check the URL. |
+| `NAVIGATION_FAILURE` | Couldn't open the page | The page didn't load or redirected, for example to a 404. | Check the URL. If the failure reason shows `ERR_TUNNEL_CONNECTION_FAILED`, the proxy provider may refuse the website. Use `RESIDENTIAL_ISP`. |
 | `PAGE_LOAD_TIMEOUT` | Page load timed out | The page didn't finish loading in time. | Check the URL, or retry if the site is slow. |
 | `ELEMENT_STATE_TIMEOUT` | Element never became ready | An element never became visible or clickable. | Describe the element better, or add a wait. |
 | `AUTH_FAILURE` | Login failed | The site rejected the login or a 2FA step. | See [Login and 2FA](#login-and-2fa). |
@@ -82,6 +82,7 @@ When an agent run ends in `failed`, `terminated`, or `timed_out`, Skyvern classi
 | `WEBSITE_ERROR` | Website error | The site failed on its side, such as a 502 or maintenance. | Retry later. Nothing is wrong with your agent. |
 | `INFRASTRUCTURE_ERROR` | Temporary system error | A network or capacity problem on Skyvern's side. | Retry. |
 | `PARAMETER_BINDING_ERROR` | Parameter setup failed | An internal setup step for the run's inputs failed. | Retry, then contact support. |
+| `CODE_BLOCK_ERROR` | Code block error | A code block's code raised an error, or did or returned something code blocks don't allow. | Open the run to see the error and the line, then fix the code. |
 | `UNKNOWN` | Unknown failure | Skyvern couldn't tell. | Read `failure_reason` and watch the recording. |
 
 A category that isn't in this table is one of your own `error_code_mapping` codes, shown as is.
@@ -92,9 +93,9 @@ A category that isn't in this table is one of your own `error_code_mapping` code
 
 <AccordionGroup>
 <Accordion title="Run completed, but the output is wrong or empty">
-**Cause:** the agent ended on the wrong page, picked a similar element, or the goal was ambiguous.
+**Cause:** the agent ended on the wrong page, picked a similar element, or the goal was ambiguous. Or the block reached one of its limits.
 
-**Fix:** check `screenshot_final` to confirm the page. Add descriptions to your schema fields, such as `"description": "Price in USD, without the currency symbol"`. Add a visual hint: "The price is in bold under the product title."
+**Fix:** check `screenshot_final` to confirm the page. If [`limit_reached`](/developers/production#payload) in the block's output names a limit, split the goal into several blocks. Add descriptions to your schema fields, such as `"description": "Price in USD, without the currency symbol"`. Add a visual hint: "The price is in bold under the product title."
 </Accordion>
 
 <Accordion title="Output contains data that isn't on the page">
@@ -197,8 +198,8 @@ When a TOTP code would have fewer than 20 seconds left, Skyvern waits for the ne
 See [Anti-bot and CAPTCHA](/developers/production#anti-bot-and-captcha). In short: residential or ISP proxy, a saved browser profile, more steps, slower actions, or **Take control** to solve it yourself.
 </Accordion>
 
-<Accordion title="City or state proxy unavailable">
-Skyvern widens the target for you: when the proxy provider repeatedly reports that it has no exit for the requested city or state, that proxy request falls back to the country alone, so the browser starts from elsewhere in that country. The next proxy request, such as a retry or relaunch, tries your city or state first again.
+<Accordion title="City proxy unavailable">
+Skyvern widens the target for you: when the proxy provider repeatedly reports that it has no exit for the requested city, that proxy request falls back to the country alone, so the browser starts from elsewhere in that country. The next proxy request, such as a retry or relaunch, tries your city first again.
 
 **Fix:** if the run still fails to get a proxy, send only `country` in the `GeoTarget`, or retry later.
 </Accordion>
@@ -288,7 +289,7 @@ In the `GET /v1/runs/{run_id}/artifacts` response, a `screenshot_action` item al
 | Which URL did it pick? | `llm_response_rendered` (URLs are shortened to placeholders in `llm_response_parsed`) |
 | Was the element detected at all? | `visible_elements_tree`, `visible_elements_id_frame_map` for iframes |
 | What ran, step by step? | `skyvern_log` (readable) and `skyvern_log_raw` (JSON). Self-hosted only: set `ENABLE_LOG_ARTIFACTS=true` |
-| Did a request fail? | `browser_console_log`, and `har` (self-hosted only) |
+| Did a request fail? | `browser_console_log` and `har` |
 
 To see which block failed in an agent run, call `get_run_timeline`.
 

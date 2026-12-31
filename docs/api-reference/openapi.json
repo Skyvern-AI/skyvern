@@ -3926,9 +3926,6 @@
               }
             }
           },
-          "402": {
-            "description": "Insufficient credits to parse OTP content"
-          },
           "422": {
             "description": "Validation Error",
             "content": {
@@ -7123,7 +7120,7 @@
                     ],
                     "description": "After a run is finished, send an update to this URL. Refer to https://www.skyvern.com/docs/running-tasks/webhooks-faq for more details.",
                     "examples": [
-                      "https://my-site.com/webhook"
+                      "https://your-server.example.com/webhook"
                     ],
                     "format": "uri",
                     "title": "Webhook Url"
@@ -7256,7 +7253,7 @@
                     ],
                     "description": "After a run is finished, send an update to this URL. Refer to https://www.skyvern.com/docs/running-tasks/webhooks-faq for more details.",
                     "examples": [
-                      "https://my-site.com/webhook"
+                      "https://your-server.example.com/webhook"
                     ],
                     "format": "uri",
                     "title": "Webhook Url"
@@ -9985,6 +9982,7 @@
           "step_archive",
           "task_archive",
           "search_response",
+          "block_inputs",
           "download",
           "unknown"
         ],
@@ -11577,7 +11575,7 @@
             "description": "Url for connecting to the browser",
             "examples": [
               "http://localhost:9222",
-              "https://3.12.10.11/browser/123456"
+              "wss://session-router.skyvern.com/pbs_123456"
             ]
           },
           "browser_address_redacted": {
@@ -12293,6 +12291,17 @@
             ],
             "title": "Code Edited By Hand"
           },
+          "waits_for_page": {
+            "anyOf": [
+              {
+                "type": "boolean"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Waits For Page"
+          },
           "totp_verification_url": {
             "anyOf": [
               {
@@ -12567,6 +12576,18 @@
             ],
             "title": "Code Edited By Hand",
             "description": "True when a person edited this block's code in the editor's code field since the Goal was last confirmed, so the Goal may no longer describe the code. Set by the editor; a value Ember submits is ignored in favour of the stored one"
+          },
+          "waits_for_page": {
+            "anyOf": [
+              {
+                "type": "boolean"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Waits For Page",
+            "description": "True when this block's code waits until the page has loaded before it reads the page or acts on it: up to 5 seconds after the page last changed, at most 30 seconds in one call. Set by Ember on code that it writes; a value Ember submits is ignored"
           },
           "totp_verification_url": {
             "anyOf": [
@@ -15600,7 +15621,7 @@
           "trigger_email": {
             "type": "boolean",
             "title": "Use the email that started this agent",
-            "description": "Change only the email that started this run. Use it when the workflow's Gmail trigger uses the same account, and leave the sender, the subject and the number of days empty.",
+            "description": "Change only the email that started this run. Use it when the workflow's Gmail or Outlook trigger uses the same account, and leave the sender, the subject and the number of days empty.",
             "default": false
           },
           "folder": {
@@ -15613,7 +15634,7 @@
               }
             ],
             "title": "Label or folder",
-            "description": "Where to look: a Gmail label or an Outlook folder. Outlook subfolders are written Inbox/Receipts. Empty means the inbox."
+            "description": "Where to look: a Gmail label or an Outlook folder. Outlook subfolders are written Inbox/Receipts. Empty means the inbox. For the email that started this agent, empty means the folder that its Outlook trigger watches."
           },
           "prompt": {
             "anyOf": [
@@ -15758,7 +15779,7 @@
           "skip_known_senders": {
             "type": "boolean",
             "title": "Leave people you know alone",
-            "description": "Never change an email from the account's own company domain, from someone this Gmail account has written to, in a conversation it has written in, or with no sender address. Only for organize steps on a Gmail account connected on the Integrations page.",
+            "description": "Never change an email from the account's own company domain, from someone this account has written to, in a conversation it has written in, or with no sender address. Only for organize steps on a Gmail or Outlook account connected on the Integrations page.",
             "default": false
           },
           "skip_senders": {
@@ -15769,7 +15790,7 @@
             "type": "array",
             "maxItems": 1000,
             "title": "Senders to leave alone",
-            "description": "Never change an email from these addresses or domains, such as ana@example.com or example.com. A domain covers its subdomains. Only for organize steps on a Gmail account connected on the Integrations page."
+            "description": "Never change an email from these addresses or domains, such as ana@example.com or example.com. A domain covers its subdomains. Only for organize steps on a Gmail or Outlook account connected on the Integrations page."
           },
           "checked_label": {
             "anyOf": [
@@ -16465,6 +16486,7 @@
           "export_enabled": {
             "type": "boolean",
             "title": "Export Enabled",
+            "description": "When true, the block also writes a Parquet file, which becomes one of the run's downloaded files. Parquet is the only format it writes. Its rows are the extracted_information inside this block's output (`<label>_output`): a list gives one row per item, an object gives a single row. export_records, when set, replaces it.",
             "default": false
           },
           "export_data_schema": {
@@ -16477,7 +16499,8 @@
                 "type": "null"
               }
             ],
-            "title": "Export Data Schema"
+            "title": "Export Data Schema",
+            "description": "The columns of the exported file, separate from data_schema: a JSON Schema array whose items are an object, one property per column. Required when export_enabled is true. Each column is filled from the row key with the same name, so every column must name a key of the rows. A data_schema that is itself the array of records, such as [{name, price}], gives one row per record with those keys. A data_schema object that holds the list, such as {items: [{name, price}]}, gives one row whose only key is items, and columns name and price would hold no data. A value of another type is written as null. The data_export block writes the same file from a list inside an earlier block's output, so that block's data_schema can stay as it is."
           },
           "export_file_name": {
             "anyOf": [
@@ -16488,7 +16511,8 @@
                 "type": "null"
               }
             ],
-            "title": "Export File Name"
+            "title": "Export File Name",
+            "description": "Defaults to the label. .parquet is added unless the name already ends in it: report.csv is saved as report.csv.parquet and holds Parquet, not CSV. Inside a loop each iteration's file name ends in its number."
           },
           "export_records": {
             "anyOf": [
@@ -16499,7 +16523,8 @@
                 "type": "null"
               }
             ],
-            "title": "Export Records"
+            "title": "Export Records",
+            "description": "Replaces this block's extracted_information as the source of the rows: a template that renders to a JSON array of objects. It is rendered before this block extracts, so it can read workflow parameters and earlier blocks' outputs, but not the result of this extraction."
           }
         },
         "type": "object",
@@ -26476,7 +26501,7 @@
               }
             ],
             "title": "Workflow Id",
-            "description": "The workflow ID the TOTP code is for. It can be the workflow ID of the workflow that the TOTP code is for.",
+            "description": "The ID of the agent that the TOTP code is for (`wpid_...`), or of one of its saved versions (`w_...`). Without `workflow_run_id` or `task_id`, the code reaches the waiting runs of that agent, and the runs that they started. The response repeats the ID that you sent. The list of codes shows the ID of a saved version.",
             "examples": [
               "wpid_123456"
             ]
@@ -26705,7 +26730,7 @@
               }
             ],
             "title": "Workflow Id",
-            "description": "The workflow ID the TOTP code is for. It can be the workflow ID of the workflow that the TOTP code is for.",
+            "description": "The ID of the agent that the TOTP code is for (`wpid_...`), or of one of its saved versions (`w_...`). Without `workflow_run_id` or `task_id`, the code reaches the waiting runs of that agent, and the runs that they started. The response repeats the ID that you sent. The list of codes shows the ID of a saved version.",
             "examples": [
               "wpid_123456"
             ]
@@ -28197,7 +28222,7 @@
             "title": "Webhook Url",
             "description": "\nAfter a run is finished, send an update to this URL. Refer to https://www.skyvern.com/docs/running-tasks/webhooks-faq for more details.\n",
             "examples": [
-              "https://my-site.com/webhook"
+              "https://your-server.example.com/webhook"
             ]
           },
           "totp_identifier": {
@@ -28247,7 +28272,7 @@
             "title": "Totp Url",
             "description": "\nURL that serves TOTP/2FA/MFA codes for Skyvern to use during the workflow run. Refer to https://www.skyvern.com/docs/credentials#let-skyvern-fetch-codes-from-your-endpoint for more details.\n",
             "examples": [
-              "https://my-totp-service.com/totp"
+              "https://your-server.example.com/totp"
             ]
           },
           "browser_session_id": {
@@ -28556,7 +28581,7 @@
             "title": "Webhook Url",
             "description": "\nAfter a run is finished, send an update to this URL. Refer to https://www.skyvern.com/docs/running-tasks/webhooks-faq for more details.\n",
             "examples": [
-              "https://my-site.com/webhook"
+              "https://your-server.example.com/webhook"
             ]
           },
           "totp_identifier": {
@@ -28606,7 +28631,7 @@
             "title": "Totp Url",
             "description": "\nURL that serves TOTP/2FA/MFA codes for Skyvern to use during the workflow run. Refer to https://www.skyvern.com/docs/credentials#let-skyvern-fetch-codes-from-your-endpoint for more details.\n",
             "examples": [
-              "https://my-totp-service.com/totp"
+              "https://your-server.example.com/totp"
             ]
           },
           "browser_session_id": {
@@ -30292,7 +30317,7 @@
             },
             "type": "array",
             "title": "Origins",
-            "description": "One to ten HTTP or HTTPS origins when headers are set."
+            "description": "HTTP or HTTPS origins that receive the headers. Send at least one when you set headers."
           },
           "headers": {
             "additionalProperties": {
@@ -30300,7 +30325,7 @@
             },
             "type": "object",
             "title": "Headers",
-            "description": "Up to ten headers. Use *** to keep a saved value with the same name. Send {} to clear all headers."
+            "description": "The headers to send. Use *** to keep a saved value with the same name. Send {} to clear all headers."
           }
         },
         "type": "object",
@@ -35576,7 +35601,7 @@
             "title": "Totp Url",
             "description": "\nURL that serves TOTP/2FA/MFA codes for Skyvern to use during the workflow run. Refer to https://www.skyvern.com/docs/credentials#let-skyvern-fetch-codes-from-your-endpoint for more details.\n",
             "examples": [
-              "https://my-totp-service.com/totp"
+              "https://your-server.example.com/totp"
             ]
           },
           "totp_identifier": {
@@ -35893,7 +35918,7 @@
             "title": "Totp Url",
             "description": "\nURL that serves TOTP/2FA/MFA codes for Skyvern to use during the workflow run. Refer to https://www.skyvern.com/docs/credentials#let-skyvern-fetch-codes-from-your-endpoint for more details.\n",
             "examples": [
-              "https://my-totp-service.com/totp"
+              "https://your-server.example.com/totp"
             ]
           },
           "totp_identifier": {
@@ -36620,10 +36645,11 @@
           "event",
           "job_recipe_extract",
           "job_recipe_apply",
-          "seo_recipe_submit"
+          "seo_recipe_submit",
+          "integration_action"
         ],
         "title": "WorkflowRunTriggerType",
-        "description": "How a workflow run was initiated.\n\n- manual: User clicked \"Run\" in the UI\n- mcp: First-party MCP client or Skyvern CLI request\n- api: Direct API call to the run endpoint\n- scheduled: Triggered by a cron schedule\n- webhook: Triggered by an external system via the webhook endpoint\n- event: Triggered by an external event source\n- job_recipe_extract: Launched by a job recipe extract request\n- job_recipe_apply: Launched by a job recipe apply request\n- seo_recipe_submit: Launched by an SEO recipe directory submission"
+        "description": "How a workflow run was initiated.\n\n- manual: User clicked \"Run\" in the UI\n- mcp: First-party MCP client or Skyvern CLI request\n- api: Direct API call to the run endpoint\n- scheduled: Triggered by a cron schedule\n- webhook: Triggered by an external system via the webhook endpoint\n- event: Triggered by an external event source\n- job_recipe_extract: Launched by a job recipe extract request\n- job_recipe_apply: Launched by a job recipe apply request\n- seo_recipe_submit: Launched by an SEO recipe directory submission\n- integration_action: One integration action run on its own, with no saved workflow of the caller's"
       },
       "WorkflowSchedule": {
         "properties": {

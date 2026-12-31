@@ -365,14 +365,14 @@ function lastReachedLeafBlock(
 
 /**
  * What a finished run lands on with nothing pinned; shared by the Browser and
- * Overview panes so both resolve the same final state. The filmstrip carries
- * action frames only, so the trailing block wins exactly when it emitted no
- * actions of its own — otherwise its own last frame stays the target.
+ * Overview panes. A block with a result screen opens there even if it also
+ * recorded actions. Explicit action selections still open their screenshot.
  */
 export function resolveLandingSelectionId(
   frames: FilmstripFrame[],
   timeline: WorkflowRunTimelineItem[] | undefined,
   finalized: boolean,
+  preferBlock?: (block: WorkflowRunBlock) => boolean,
 ): string | null {
   const lastFrameId = frames.length > 0 ? frames[frames.length - 1]!.id : null;
   if (!finalized) {
@@ -382,6 +382,7 @@ export function resolveLandingSelectionId(
   if (!lastBlock) {
     return lastFrameId;
   }
+  if (preferBlock?.(lastBlock)) return lastBlock.workflow_run_block_id;
   const blockHasFrames = frames.some(
     (frame) => frame.blockId === lastBlock.workflow_run_block_id,
   );

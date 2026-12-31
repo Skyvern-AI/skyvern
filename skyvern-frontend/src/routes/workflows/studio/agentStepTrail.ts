@@ -4,6 +4,7 @@ import { parseUtcIsoMs } from "@/routes/workflows/ember/narrativeState";
 
 import { agentStepToolTitles } from "../editor/nodes/AgentStepNode/types";
 import { workflowBlockTitle } from "../editor/nodes/types";
+import type { WorkflowBlock } from "../types/workflowTypes";
 import type { BlockYAML } from "../types/workflowYamlTypes";
 import {
   type AgentStepToolCall,
@@ -93,7 +94,7 @@ export function toolCallTitle(call: AgentStepToolCall): string {
   return agentStepToolTitles[call.tool] ?? call.tool;
 }
 
-function parsedArguments(call: AgentStepToolCall): unknown {
+export function parsedArguments(call: AgentStepToolCall): unknown {
   try {
     return JSON.parse(call.arguments);
   } catch {
@@ -161,6 +162,29 @@ export function toolCallBlock(
   } catch {
     return null;
   }
+}
+
+// The stored block is workflow YAML parsed from JSON. The app reads the API shape, which always carries the list and
+// JSON fields YAML may omit; API-only fields such as output_parameter are never read, so none are invented.
+const YAML_OMITTED_DEFAULTS = {
+  data_schema: null,
+  json_schema: null,
+  error_code_mapping: null,
+  recipients: [],
+  file_attachments: [],
+};
+
+export function apiBlockFromYAML(block: BlockYAML): WorkflowBlock {
+  const parsed: unknown = { ...YAML_OMITTED_DEFAULTS, ...block };
+  return parsed as WorkflowBlock;
+}
+
+/** The settings that the agent gave the block of this call, in the shape of a block of the workflow. */
+export function calledBlock(
+  call: AgentStepToolCall | undefined,
+): WorkflowBlock | null {
+  const block = toolCallBlock(call?.block);
+  return block && apiBlockFromYAML(block);
 }
 
 function inCallWindow(call: AgentStepToolCall, created: number): boolean {

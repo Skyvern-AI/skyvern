@@ -5,6 +5,7 @@ from types import SimpleNamespace
 from unittest.mock import AsyncMock
 
 import pytest
+from fastapi import HTTPException
 from sqlalchemy import event
 from sqlalchemy.ext.asyncio import AsyncEngine
 
@@ -13,6 +14,7 @@ from skyvern.forge.sdk.cache.local import LocalCache
 from skyvern.forge.sdk.db import repositories
 from skyvern.forge.sdk.db.base_alchemy_db import BaseAlchemyDB
 from skyvern.forge.sdk.db.repositories.workflow_parameters import WorkflowParametersRepository
+from skyvern.forge.sdk.db.repositories.workflows import WorkflowsRepository
 from skyvern.forge.sdk.ember.ask_user import (
     DETACHED_QUESTION_CLIENT_GRACE,
     QUESTION_CLIENT_GRACE,
@@ -32,7 +34,7 @@ from skyvern.forge.sdk.ember.request_policy import (
     _prior_approved_connection_ids,
     _RawSecretSafetyScreen,
 )
-from skyvern.forge.sdk.ember.tools import ask_user_tool, ember_native_tools
+from skyvern.forge.sdk.ember.tools import ask_user_tool, ember_native_tools, workflow_copy
 from skyvern.forge.sdk.integrations.connected_accounts import IncompleteConnectionRead, OrgConnection
 from skyvern.forge.sdk.routes import ember as ember_routes
 from skyvern.forge.sdk.schemas.ember import EmberPendingTurn
@@ -1166,6 +1168,63 @@ async def test_cleanup_failure_cannot_trap_cancelled_question_owner(sqlite_engin
                 task.cancel()
             await asyncio.gather(task, *cleanup_tasks, return_exceptions=True)
         assert all(item not in questions._PENDING_QUESTION_CLEANUPS for item in cleanup_tasks)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "case, statuses, copied",
+    [
+        ("saved", [200, 409], True),
+        ("refused", [200, 409], False),
+        ("crashed", [200, 409], None),
+        ("changed", [409, 409], False),
+        ("deleted", [403, 403], False),
+    ],
+)
+async def test_an_approved_copy_is_saved_once_and_its_result_recorded(
+    sqlite_engine_factory, monkeypatch, case, statuses, copied
+):
+    """Catches a card that copies twice, copies a version it did not show, or reports a copy that was not saved."""
+    _, client, ctx, frames = await setup_question_chat(sqlite_engine_factory(), monkeypatch)
+    client._transport.app.add_api_route("/copy", ember_routes.ember_workflow_copy, methods=["POST"])
+    client._transport.app.dependency_overrides[ember_routes.org_auth_service.get_current_user_id_or_none] = lambda: None
+    workflows = WorkflowsRepository(BaseAlchemyDB(sqlite_engine_factory()).Session)
+    monkeypatch.setattr(app.DATABASE, "workflows", workflows)
+    principal = RequestPrincipal("org", AuthKind.bearer, "user", "org:admin")
+    monkeypatch.setattr(workflow_copy, "get_request_principal", lambda: principal)
+    monkeypatch.setattr(ember_routes, "get_request_principal", lambda: principal)
+    empty = {"parameters": [], "blocks": []}
+    saved_ids = []
+
+    async def save(**_):
+        if case == "refused":
+            raise HTTPException(status_code=422, detail="Unknown block type")
+        if case == "crashed":
+            raise RuntimeError("connection reset")
+        saved_ids.append((await workflows.create_workflow("Copy", empty, organization_id="org")).workflow_permanent_id)
+        return SimpleNamespace(workflow_permanent_id=saved_ids[-1])
+
+    monkeypatch.setattr(ember_routes, "create_workflow", save)
+    source = await workflows.create_workflow("Invoices", empty, organization_id="org")
+    call = asyncio.create_task(
+        workflow_copy.copy_saved_workflow(ctx, tool_call_id="call", workflow_permanent_id=source.workflow_permanent_id)
+    )
+    card = (await asyncio.wait_for(frames.get(), 5))["interactions"][0]
+    if case == "changed":
+        await workflows.update_workflow(source.workflow_id, organization_id="org", title="Receipts")
+    elif case == "deleted":
+        await workflows.soft_delete_workflow_by_id(source.workflow_id, "org")
+    reply = {"ember_chat_id": ctx.workflow_copilot_chat_id, "interaction_id": card["interaction_id"]}
+
+    approvals = [client.post("/copy", json={**reply, "yaml_definition": "title: Copy"}) for _ in range(2)]
+    assert sorted(response.status_code for response in await asyncio.gather(*approvals)) == statuses
+    if 200 not in statuses:
+        assert not call.done()
+        assert (await client.post("/reply", json={**reply, "skipped": True})).status_code == 200
+    result = await asyncio.wait_for(call, 5)
+    assert (result["copied"], result.get("failure")) == (copied, "Unknown block type" if case == "refused" else None)
+    assert [result["copy_workflow_permanent_id"]] == (saved_ids or [None])
+    await client.aclose()
 
 
 def test_question_records_do_not_exempt_dead_turns_from_retention():

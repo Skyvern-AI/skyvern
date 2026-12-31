@@ -24,7 +24,9 @@ const deprecatedModelNames = new Set<string>([
   "claude-opus-4-6",
   "claude-opus-5",
   "claude-fable-5",
+  "deepseek-v4-flash",
   "mercury-2",
+  "mimo-v2.5",
 ]);
 
 function withDeprecationSuffix(modelName: string, label: string): string {

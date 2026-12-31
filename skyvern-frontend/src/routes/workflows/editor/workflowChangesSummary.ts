@@ -29,6 +29,20 @@ export type WorkflowSnapshot = {
   description: string | null;
 };
 
+// The server gives every if/else branch a new id in each save and each YAML edit.
+function withoutBranchIds(settings: Record<string, unknown>) {
+  const branches = settings.branch_conditions;
+  return settings.block_type === "conditional" && Array.isArray(branches)
+    ? {
+        ...settings,
+        branch_conditions: branches.map((branch: object) => ({
+          ...branch,
+          id: undefined,
+        })),
+      }
+    : settings;
+}
+
 // Recursively sort object keys and drop empty values (null / "" / [] / {}) so
 // two serializations of the same content compare equal despite cosmetic
 // key-order or empty-value differences.
@@ -41,11 +55,11 @@ function canonicalize(value: unknown, dropEmpty = true): unknown {
   }
   if (value !== null && typeof value === "object") {
     const out: Record<string, unknown> = {};
-    for (const key of Object.keys(value as Record<string, unknown>).sort()) {
-      const canon = canonicalize(
-        (value as Record<string, unknown>)[key],
-        dropEmpty,
-      );
+    const settings: Record<string, unknown> = withoutBranchIds(
+      value as Record<string, unknown>,
+    );
+    for (const key of Object.keys(settings).sort()) {
+      const canon = canonicalize(settings[key], dropEmpty);
       if (canon !== undefined) {
         out[key] = canon;
       }
@@ -82,18 +96,31 @@ function normalizedSettings(settings: WorkflowSettings) {
     webhookCallbackUrl: settings.webhookCallbackUrl || null,
     extraHttpHeaders: headers(settings.extraHttpHeaders),
     cdpConnectHeaders: headers(settings.cdpConnectHeaders),
+    unshown: settings.unshown?.settings,
   };
 }
 
-function settingsKey(settings: WorkflowSettings): string {
-  return JSON.stringify(canonicalize(normalizedSettings(settings), false));
+function sameSettings(a: WorkflowSettings, b: WorkflowSettings): boolean {
+  // After a change of Ember's a save takes a setting that `unshown` doesn't hold from the stored agent.
+  const isKnown = (key: string) =>
+    [a, b].every(
+      ({ unshown }) =>
+        unshown && (!unshown.isPartial || key in unshown.settings),
+    );
+  const [first, second] = [a, b].map((settings) => {
+    const { unshown, ...shown } = normalizedSettings(settings);
+    const known = Object.entries(unshown ?? {}).filter(([key]) => isKnown(key));
+    return JSON.stringify(
+      canonicalize({ ...shown, unshown: Object.fromEntries(known) }, false),
+    );
+  });
+  return first === second;
 }
 
 function snapshotKey(snapshot: WorkflowSnapshot): string {
   return JSON.stringify({
     blocks: canonicalize(snapshot.blocks),
     parameters: canonicalize(snapshot.parameters),
-    settings: settingsKey(snapshot.settings),
     title: snapshot.title,
     description: snapshot.description || null,
   });
@@ -339,8 +366,7 @@ function summarizeSettingsChanges(
   const changes: Array<string> = [];
   const normalizedBaseline = normalizedSettings(baseline);
   const normalizedDraft = normalizedSettings(draft);
-  if (settingsKey(baseline) !== settingsKey(draft))
-    changes.push("Workflow settings");
+  if (!sameSettings(baseline, draft)) changes.push("Workflow settings");
   for (const { fields, label } of SETTINGS_LABELS) {
     const changed = fields.some(
       (field) =>
@@ -419,7 +445,11 @@ export function isDraftDirty(
   if (!snapshot) {
     return false;
   }
-  return snapshotKey(effectiveDraft(saveData)) !== snapshotKey(snapshot);
+  const draft = effectiveDraft(saveData);
+  return (
+    snapshotKey(draft) !== snapshotKey(snapshot) ||
+    !sameSettings(draft.settings, snapshot.settings)
+  );
 }
 
 /**

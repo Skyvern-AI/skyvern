@@ -58,7 +58,24 @@ def quote_sheet_name(name: str) -> str:
     return "'" + name.replace("'", "''") + "'"
 
 
+def unquote_sheet_name(name: str) -> str:
+    """Only a matched pair is unquoted: an apostrophe is legal in a tab title, and `'24 Data` is its own sheet."""
+    name = name.strip()
+    return name[1:-1].replace("''", "'") if len(name) > 1 and name[0] == name[-1] == "'" else name
+
+
 def build_a1(sheet_name: str | None, cell_range: str | None) -> str | None:
+    """One A1 destination from a tab name, a range, or both. Raises ValueError when they name different tabs."""
+    if sheet_name and cell_range and "!" in cell_range:
+        # Cells and named ranges cannot hold a "!", so the last one ends the tab name.
+        prefix, cells = cell_range.rsplit("!", 1)
+        tab = unquote_sheet_name(prefix)
+        # Spaces count: "Leads" and "Leads " can be two tabs.
+        if tab and tab.casefold() != sheet_name.casefold():
+            raise ValueError(
+                f"sheet_name is {sheet_name!r} but range {cell_range!r} reads as being on the tab {tab!r}."
+            )
+        cell_range = cells
     quoted = quote_sheet_name(sheet_name) if sheet_name else None
     if quoted and cell_range:
         return f"{quoted}!{cell_range}"
@@ -70,6 +87,9 @@ def build_a1(sheet_name: str | None, cell_range: str | None) -> str | None:
 
 
 def column_letters_to_index(letters: str) -> int:
+    if len(letters) > 3:
+        # Past ZZZ, the last column there is. Converting a very long text would take seconds.
+        return MAX_COLUMN_INDEX + 1
     index = 0
     for ch in letters:
         index = index * 26 + (ord(ch) - ord("A") + 1)

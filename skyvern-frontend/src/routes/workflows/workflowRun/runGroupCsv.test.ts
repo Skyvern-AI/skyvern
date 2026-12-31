@@ -215,32 +215,62 @@ describe("run group CSV", () => {
     expect(csv).not.toContain("only an earlier block");
   });
 
-  test("writes a browser task's recorded envelope, not a synthesized extraction, without its signed links", () => {
+  test("writes the data a task step read, else its summary or the names of its files, and nothing else of its record", () => {
     const signed = "https://bucket.example/s.png?X-Amz-Signature=sig-3310";
-    const taskOutput = {
-      task_id: "tsk_1",
-      status: "completed",
-      extracted_information: { people: [{ name: "Ada" }] },
-      task_screenshots: [signed],
-      downloaded_file_urls: [signed],
-    };
-    const read = run({ lookup_output: taskOutput }, "extraction");
-    const csv = buildRunGroupCsv([row(0, read)], "https://app.test").join("");
-    const [header, line] = parse(csv);
-
-    expect(finalOutput(done, read)).toEqual({
-      state: "recorded",
-      value: {
-        task_id: "tsk_1",
-        status: "completed",
-        extracted_information: { people: [{ name: "Ada" }] },
-      },
+    const saved = (files: string[]) => ({
+      downloaded_files: files.map((filename) => ({ url: signed, filename })),
+      downloaded_file_urls: files.map(() => signed),
     });
-    expect(header).not.toContain("list_name");
-    expect(line![header!.indexOf("output")]).toContain(
-      '"extracted_information":{"people":[{"name":"Ada"}]}',
-    );
-    expect(csv).not.toContain("sig-3310");
+    const task = (
+      read: unknown,
+      files: string[] = [],
+      others: Record<string, unknown> = {},
+      blockType: WorkflowBlockType = "extraction",
+    ) =>
+      run(
+        {
+          lookup_output: {
+            task_id: "tsk_3310",
+            status: "completed",
+            extracted_information: read,
+            errors: [],
+            ...saved(files),
+            ...others,
+            task_screenshots: [signed],
+            task_screenshot_artifact_ids: ["a_3310", "a_3311"],
+          },
+        },
+        blockType,
+      );
+    const summary = "Kim works in Austin";
+    const csv = buildRunGroupCsv(
+      [
+        row(0, task([{ name: "Ada" }, { name: "Lin" }], ["a.pdf"])),
+        row(1, task({ people: [{ name: "Kim" }], page: 2 })),
+        row(2, task(null, ["a.pdf"], { export: saved(["b.parquet"]) })),
+        row(3, task([])),
+        row(4, task({})),
+        row(5, task("[redacted]")),
+        row(6, task(null, ["a.pdf"], { summary }, "task_v2")),
+        row(7, task("Kim is in", [], { model: "m_3310" }, "computer_use")),
+      ],
+      "https://app.test",
+    ).join("");
+    const lines = parse(csv);
+    const start = lines[0]!.indexOf("output_state");
+
+    expect(lines.map((line) => line.slice(start))).toEqual([
+      ["output_state", "output", "output:page", "list_name", "item:name"],
+      ["recorded", "", "", "", "Ada"],
+      ["recorded", "", "", "", "Lin"],
+      ["recorded", "", "2", "people", "Kim"],
+      ["recorded", "a.pdf, b.parquet", "", "", ""],
+      ["recorded", "", "", "", ""],
+      ["recorded", "", "", "", ""],
+      ["redacted", "[redacted]", "", "", ""],
+      ["recorded", "Kim works in Austin", "", "", ""],
+      ["recorded", "Kim is in", "", "", ""],
+    ]);
   });
 
   test("keeps a code block's extracted_information field beside its list and drops a print link", () => {
@@ -391,45 +421,100 @@ describe("run group CSV", () => {
     expect(second![header!.indexOf("input:=company")]).toBe("'  =1+1");
   });
 
-  test("drops signed links from a task and a loop holding a task, and leaves a code block's output as recorded", () => {
-    const signed = "https://bucket.example/s.png?X-Amz-Signature=sig-4410";
-    const envelope = {
+  test("lists what the steps of a loop gave, one line per record or empty item with its loop values", () => {
+    const task = (read: unknown) => ({
+      task_id: "tsk_4410",
       status: "completed",
-      extracted_information: { total: 3 },
-      task_screenshots: [signed],
-      downloaded_file_urls: [signed],
-    };
-    const kept = { status: "completed", extracted_information: { total: 3 } };
-    const task = finalOutput(
-      done,
-      run({ search_output: "earlier", lookup_output: envelope }, "task"),
-    );
-    expect(task).toEqual({ state: "recorded", value: kept });
-
-    const entry = { loop_value: "a", output_parameter: { key: "child_task" } };
+      extracted_information: read,
+      task_screenshot_artifact_ids: ["a_4410", "a_4411"],
+    });
+    const entry = (loop_value: string, key: string, output_value: unknown) => ({
+      loop_value,
+      output_parameter: { key, output_parameter_id: "op_4410" },
+      output_value,
+    });
     const loopRun = run({
-      lookup_output: [[{ ...entry, output_value: envelope }]],
+      lookup_output: [
+        [
+          entry("a", "child_url", task(null)),
+          entry("a", "child_if", { branch_id: "b_4410", evaluations: [1, 2] }),
+          entry("a", "child_task", task([{ name: "Ada" }, { name: "Lin" }])),
+          entry("a", "child_code", null),
+        ],
+        [
+          entry("b", "child_url", task(null)),
+          entry("b", "child_task", task({ total: 3 })),
+          entry("b", "child_code", { people: ["Kim", "Sam"] }),
+        ],
+        [
+          entry("c", "child_url", task(null)),
+          entry("c", "child_if", { branch_id: "b_4411", evaluations: [1, 2] }),
+          entry("c", "child_task", task([])),
+        ],
+        [
+          entry("d", "child_loop", [
+            [
+              entry(
+                "x",
+                "inner_task",
+                task([{ name: "Kim" }, { name: "Sam" }]),
+              ),
+            ],
+            [entry("y", "inner_task", task(null))],
+          ]),
+        ],
+      ],
     });
     loopRun.workflow.workflow_definition.blocks[1] = {
       block_type: "for_loop",
       output_parameter: { key: "lookup_output" },
       loop_blocks: [
+        { block_type: "goto_url", output_parameter: { key: "child_url" } },
+        { block_type: "conditional", output_parameter: { key: "child_if" } },
         { block_type: "task", output_parameter: { key: "child_task" } },
+        { block_type: "code", output_parameter: { key: "child_code" } },
+        {
+          block_type: "for_loop",
+          output_parameter: { key: "child_loop" },
+          loop_blocks: [
+            { block_type: "task", output_parameter: { key: "inner_task" } },
+          ],
+        },
       ],
     };
-    expect(finalOutput(done, loopRun)).toEqual({
-      state: "recorded",
-      value: [[{ ...entry, output_value: kept }]],
-    });
+    const csv = buildRunGroupCsv([row(0, loopRun)], "https://app.test");
+    const lines = parse(csv.join(""));
+    const start = lines[0]!.indexOf("output_state");
 
-    const code = { artifact_url: signed };
-    expect(finalOutput(done, run({ lookup_output: code }, "code"))).toEqual({
-      state: "recorded",
-      value: code,
-    });
-    expect(JSON.stringify([task, finalOutput(done, loopRun)])).not.toContain(
-      "sig-4410",
-    );
+    expect(finalOutput(done, loopRun).value).toEqual([
+      { loop_value: "a", output_value: [{ name: "Ada" }, { name: "Lin" }] },
+      { loop_value: "b", output_value: { total: 3 } },
+      { loop_value: "b", output_value: { people: ["Kim", "Sam"] } },
+      { loop_value: "c" },
+      {
+        loop_value: "d",
+        loop_value_2: "x",
+        output_value: [{ name: "Kim" }, { name: "Sam" }],
+      },
+      { loop_value: "d", loop_value_2: "y" },
+    ]);
+    expect(lines.map((line) => line.slice(start + 1))).toEqual([
+      [
+        "output",
+        "output:loop_value",
+        "output:loop_value_2",
+        "list_name",
+        "item:name",
+      ],
+      ["", "a", "", "", "Ada"],
+      ["", "a", "", "", "Lin"],
+      ['{"total":3}', "b", "", "", ""],
+      ['{"people":["Kim","Sam"]}', "b", "", "", ""],
+      ["", "c", "", "", ""],
+      ["", "d", "x", "", "Kim"],
+      ["", "d", "x", "", "Sam"],
+      ["", "d", "y", "", ""],
+    ]);
   });
 
   test("writes an empty named list as [] on every line of its row", () => {

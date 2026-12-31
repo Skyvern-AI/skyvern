@@ -15,12 +15,16 @@ from playwright.async_api import CDPSession, Page
 
 from skyvern.exceptions import BlockedNavigationDestination, FailedToNavigateToUrl, UnresolvableNavigationHost
 from skyvern.webeye.browser_errors import is_target_closed_message
-from skyvern.webeye.navigation import revalidate_redirect_chain, validate_navigation_destination
+from skyvern.webeye.navigation import (
+    explain_refused_redirect,
+    goto_despite_interruption,
+    revalidate_redirect_chain,
+    validate_navigation_destination,
+)
 
 LOG = structlog.get_logger()
 
 _NAVIGATION_RESET_TIMEOUT_MS = 5_000
-_NAVIGATION_RESET_RETRY_SECONDS = 0.05
 # Also ends the wait for a history move whose load never ends.
 _HISTORY_LOAD_WAIT_SECONDS = 30.0
 # A history move that sets no frame of the session loading moved a frame of another process, or nothing.
@@ -33,8 +37,10 @@ def is_navigation_target_loss(error: BaseException) -> bool:
     return type(error).__name__ in _TARGET_CLOSED_ERROR_TYPES or is_target_closed_message(str(error))
 
 
-async def _leave_page(page: Page) -> None:
-    await page.goto("about:blank", timeout=_NAVIGATION_RESET_TIMEOUT_MS)
+async def _leave_page(page: Page, is_there: t.Callable[[], bool] = lambda: True) -> None:
+    """Open an empty page. ``is_there`` is False once another move has taken away the page to leave."""
+    # A move that cuts in may get no page, and then this one is still there.
+    await goto_despite_interruption(page, "about:blank", timeout=_NAVIGATION_RESET_TIMEOUT_MS, is_wanted=is_there)
 
 
 async def open_address(page: Page, url: str, wait_until: t.Literal["commit", "load"] = "load") -> None:
@@ -49,7 +55,17 @@ async def open_address(page: Page, url: str, wait_until: t.Literal["commit", "lo
             landings.steps.clear()
 
     try:
-        response = await page.goto(url, wait_until=wait_until)
+        response = await explain_refused_redirect(
+            page.goto(url, wait_until=wait_until), validate_navigation_destination, page
+        )
+        # page.goto follows redirects at the network layer, so a validated public entry point
+        # can still land on an internal host -- re-check the followed chain (SKY-13112 pattern).
+        await revalidate_redirect_chain(response, validate_navigation_destination)
+    # The browser already fetched or refused every hop here, so a hop our resolver cannot answer for is a
+    # split-horizon view of a live host rather than a dead one: refused on the same terms.
+    except (BlockedNavigationDestination, UnresolvableNavigationHost) as error:
+        await _leave_page(page)
+        raise BlockedNavigationDestination(url=error.url, reason=error.error_message) from error
     except Exception as error:
         if is_navigation_target_loss(error):
             raise
@@ -57,16 +73,6 @@ async def open_address(page: Page, url: str, wait_until: t.Literal["commit", "lo
         # input so a late redirect cannot commit after a one-time page.url validation.
         await _leave_page(page)
         raise FailedToNavigateToUrl(url=url, error_message=str(error)) from error
-
-    try:
-        # page.goto follows redirects at the network layer, so a validated public entry point
-        # can still land on an internal host -- re-check the followed chain (SKY-13112 pattern).
-        await revalidate_redirect_chain(response, validate_navigation_destination)
-    # The browser already fetched every hop here, so a hop our resolver cannot answer for is a
-    # split-horizon view of a live host rather than a dead one: refused on the same terms.
-    except (BlockedNavigationDestination, UnresolvableNavigationHost) as error:
-        await _leave_page(page)
-        raise BlockedNavigationDestination(url=error.url, reason=error.error_message) from error
 
 
 class HistoryLoadWatch:
@@ -237,20 +243,12 @@ class _Landings:
                 return None
             refusal = BlockedNavigationDestination(url=error.url, reason=error.error_message)
 
-        loop = asyncio.get_running_loop()
-        give_up_at = loop.time() + _NAVIGATION_RESET_TIMEOUT_MS / 1000
-        # A newer step that has landed has taken this page away.
-        while frame is self._newest_landing:
-            try:
-                await _leave_page(self.page)
-                break
-            except Exception as error:
-                # A move that cuts in may get no page, and then this one is still there.
-                if "interrupted by another navigation" not in str(error) or loop.time() >= give_up_at:
-                    # When the viewer has left, nobody else reads this error.
-                    LOG.exception("Live view: failed to reset page after navigation failure")
-                    raise
-                await asyncio.sleep(_NAVIGATION_RESET_RETRY_SECONDS)
+        try:
+            await _leave_page(self.page, lambda: frame is self._newest_landing)
+        except Exception:
+            # When the viewer has left, nobody else reads this error.
+            LOG.exception("Live view: failed to reset page after navigation failure")
+            raise
         return refusal
 
 

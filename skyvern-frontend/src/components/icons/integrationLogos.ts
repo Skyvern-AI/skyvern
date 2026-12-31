@@ -22,6 +22,7 @@ import { MessageIcon } from "@/components/icons/MessageIcon";
 import { OnePasswordIcon } from "@/components/icons/OnePasswordIcon";
 import { BitwardenIcon } from "@/components/icons/BitwardenIcon";
 import { AzureKeyVaultIcon } from "@/components/icons/AzureKeyVaultIcon";
+import { OneDriveIcon } from "@/components/icons/OneDriveIcon";
 import { PowerBIIcon } from "@/components/icons/PowerBIIcon";
 
 type IntegrationLogo = ComponentType<{ className?: string }>;
@@ -46,6 +47,7 @@ const INTEGRATION_LOGOS: Readonly<Record<string, IntegrationLogo>> = {
   bitwarden: BitwardenIcon,
   azure_key_vault: AzureKeyVaultIcon,
   powerbi: PowerBIIcon,
+  onedrive: OneDriveIcon,
   webhook: Link2Icon,
   fax: FileTextIcon,
   sftp: ArchiveIcon,

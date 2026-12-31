@@ -12,7 +12,7 @@ import re
 import time
 from collections.abc import Callable, Mapping, Sequence
 from contextvars import ContextVar
-from dataclasses import dataclass
+from dataclasses import asdict, dataclass
 from typing import TYPE_CHECKING, Any, TypeVar
 from urllib.parse import urlparse
 
@@ -51,6 +51,10 @@ from skyvern.forge.sdk.ember.budget_expiry import (
     BudgetExpiryState,
     RecordedRunState,
     serialize_budget_expiry_observation,
+)
+from skyvern.forge.sdk.ember.build_test_outcome import (
+    UPSTREAM_OUTPUTS_NOT_SUPPLIED_KEY,
+    recorded_navigation_observation,
 )
 from skyvern.forge.sdk.ember.code_block_synthesis import (
     credential_scout_gap,
@@ -693,7 +697,16 @@ def is_synthetic_user_message(item: Any) -> bool:
 _PACKET_FAILURE_SCALARS = ("block_label", "block_status", "reason", "failing_line")
 _PACKET_LIST_CAP = 6
 _PACKET_REASON_CAP = 200
-_RETAINED_LIST_NOTICE_PREFIXES = (REGISTERED_OUTPUTS_NOTICE_PREFIX, DOWNLOADS_NOTICE_PREFIX)
+UPSTREAM_OUTPUTS_NOTICE_PREFIX = "run.upstream_outputs_not_supplied "
+PAGE_EXPECTED_BY_NOTICE_PREFIX = "run.browser_start.page_expected_by "
+EARLIER_STEPS_NOTICE_PREFIX = "run.browser_start.earlier_steps_not_run "
+_RETAINED_LIST_NOTICE_PREFIXES = (
+    UPSTREAM_OUTPUTS_NOTICE_PREFIX,
+    PAGE_EXPECTED_BY_NOTICE_PREFIX,
+    EARLIER_STEPS_NOTICE_PREFIX,
+    REGISTERED_OUTPUTS_NOTICE_PREFIX,
+    DOWNLOADS_NOTICE_PREFIX,
+)
 # The challenge notices are whole sentences whose trailing clauses carry the qualification
 # ("availability ... is not a recommendation"), so the failure-reason cap would cut the meaning out.
 _PACKET_NOTICE_CAP = 400
@@ -716,6 +729,7 @@ def _retained_run_packet(packet: Any) -> dict[str, Any] | None:
     if not isinstance(packet, dict):
         return None
     kept: dict[str, Any] = {}
+    own_notices: list[str] = []
     version = packet.get("contract_version")
     if isinstance(version, str) and version:
         kept["contract_version"] = version
@@ -739,7 +753,39 @@ def _retained_run_packet(packet: Any) -> dict[str, Any] | None:
         for key in ("browser", "browser_start"):
             browser_fact = run.get(key)
             if isinstance(browser_fact, dict) and (scalars := _bounded_scalars(browser_fact)):
+                for lacked in ("workflow_proxy_not_used", "earlier_steps_not_run"):
+                    if reason := browser_fact.get(lacked):
+                        scalars[lacked] = str(reason)[:_PACKET_NOTICE_CAP]
+                if (omitted := len(str(browser_fact.get("earlier_steps_not_run") or "")) - _PACKET_NOTICE_CAP) > 0:
+                    own_notices.append(
+                        f"{EARLIER_STEPS_NOTICE_PREFIX}shortened in synopsis: {omitted} character(s) omitted."
+                    )
                 bounded_run[key] = scalars
+                if page_steps := browser_fact.get("page_expected_by"):
+                    bounded_run[key] = {
+                        **scalars,
+                        "page_expected_by": [str(step)[:_PACKET_NOTICE_CAP] for step in page_steps[:_PACKET_LIST_CAP]],
+                    }
+                    if len(page_steps) > _PACKET_LIST_CAP:
+                        own_notices.append(
+                            f"{PAGE_EXPECTED_BY_NOTICE_PREFIX}shortened in synopsis: "
+                            f"{len(page_steps) - _PACKET_LIST_CAP} item(s) omitted."
+                        )
+        not_supplied = _first_dict_entries(
+            run.get(UPSTREAM_OUTPUTS_NOT_SUPPLIED_KEY), UPSTREAM_OUTPUTS_NOTICE_PREFIX, own_notices
+        )
+        if not_supplied:
+            bounded_run[UPSTREAM_OUTPUTS_NOT_SUPPLIED_KEY] = [
+                {
+                    **{
+                        key: str(entry[key])[:_PACKET_NOTICE_CAP]
+                        for key in ("block_label", "output_key", "reason")
+                        if key in entry
+                    },
+                    "referenced_as": entry.get("referenced_as"),
+                }
+                for entry in not_supplied
+            ]
         if bounded_run:
             kept["run"] = bounded_run
     challenge = packet.get("challenge")
@@ -762,9 +808,11 @@ def _retained_run_packet(packet: Any) -> dict[str, Any] | None:
         codes = failure.get("error_codes")
         if isinstance(codes, list) and codes:
             bounded["error_codes"] = _bounded_error_codes(codes)
+        navigation = recorded_navigation_observation(failure.get("navigation_observation"))
+        if navigation is not None:
+            bounded["navigation_observation"] = asdict(navigation)
         if bounded:
             kept["failure"] = bounded
-    own_notices: list[str] = []
     outputs = _first_dict_entries(packet.get("registered_outputs"), REGISTERED_OUTPUTS_NOTICE_PREFIX, own_notices)
     if outputs:
         kept["registered_outputs"] = [_retained_registered_output(entry) for entry in outputs]
@@ -814,6 +862,10 @@ def _retained_download(entry: dict[str, JsonValue]) -> dict[str, JsonValue]:
         )
     if entry.get("generated") is True:
         kept["generated"] = True
+    if isinstance(row_count := entry.get("row_count"), int):
+        kept["row_count"] = row_count
+    if isinstance(empty_columns := entry.get("empty_columns"), list) and empty_columns:
+        kept["empty_columns"] = empty_columns
     return kept
 
 
@@ -1070,6 +1122,8 @@ def _summarize_tool_output(output: str) -> str:
                     entry["ai_fallback"] = {
                         key: str(value)[:120] for key in ("status", "failure_text") if (value := ai_fallback.get(key))
                     }
+                if block.get("page_still_loading"):
+                    entry["page_still_loading"] = str(block["page_still_loading"])[:200]
                 if block.get("parent_block_label"):
                     entry["parent_block_label"] = str(block["parent_block_label"])[:120]
                 block_summary.append(entry)

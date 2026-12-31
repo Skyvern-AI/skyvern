@@ -81,6 +81,7 @@ export function clearDeferredEdits(workflowId?: string) {
     if (
       key.startsWith(fieldKeyPrefix) ||
       key === `${workflowId}:title` ||
+      key === `${workflowId}:description` ||
       key.startsWith("[null,") ||
       key.startsWith('["__global__",')
     ) {

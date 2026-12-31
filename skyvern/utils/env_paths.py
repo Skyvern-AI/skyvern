@@ -1,5 +1,6 @@
 import os
 from enum import Enum
+from itertools import groupby
 from pathlib import Path
 from typing import Optional
 
@@ -158,6 +159,7 @@ def load_backend_env_files(
     *,
     intent: EnvIntent | str = EnvIntent.AUTO,
     override: bool = False,
+    uses_saved_key: bool = True,
 ) -> Path:
     """Load backend env files for an intent and return the highest-priority path.
 
@@ -165,6 +167,9 @@ def load_backend_env_files(
     override global defaults, while real process env vars still win by default.
     This also records the selected intent in ``SKYVERN_ENV_INTENT`` so later
     settings imports use the same precedence.
+
+    A saved cloud key only goes to the address saved beside it. Pass
+    ``uses_saved_key=False`` when the command sends another key.
 
     This mutates process-global environment state. CLI entrypoints should call
     it once, before importing ``skyvern.config`` or modules that import it, and
@@ -176,9 +181,21 @@ def load_backend_env_files(
     os.environ[BACKEND_ENV_INTENT_ENV_VAR] = normalized_intent.value
 
     values: dict[str, str] = {}
-    for candidate in _backend_env_load_candidates(normalized_intent):
-        if candidate.exists():
-            values.update({key: value for key, value in dotenv_values(candidate).items() if value is not None})
+    address_of_key: str | None = None
+    for _, candidates in groupby(_backend_env_load_candidates(normalized_intent), key=lambda path: path.parent):
+        folder_values: dict[str, str] = {}
+        for candidate in candidates:
+            if candidate.exists():
+                folder_values.update(
+                    {key: value for key, value in dotenv_values(candidate).items() if value is not None}
+                )
+        if "SKYVERN_API_KEY" in folder_values:
+            address_of_key = folder_values.get("SKYVERN_BASE_URL")
+        values.update(folder_values)
+
+    key_is_from_file = uses_saved_key and (override or "SKYVERN_API_KEY" not in os.environ)
+    if normalized_intent is EnvIntent.CLOUD and key_is_from_file and address_of_key:
+        values["SKYVERN_BASE_URL"] = address_of_key
 
     for key, value in values.items():
         if override or key not in os.environ:
@@ -218,6 +235,36 @@ def resolve_backend_env_path(
 
     fallback_scope = _WRITE_SCOPE_DEFAULTS[normalized_intent]
     return backend_env_path_for_scope(fallback_scope, basename)
+
+
+def own_server_url(base_url: str | None) -> str | None:
+    """Return the address of a self-hosted server, or None if it is empty or Skyvern Cloud's."""
+    return base_url if base_url and base_url.rstrip("/") != "https://api.skyvern.com" else None
+
+
+def save_local_api_key(
+    env_path: Path, api_key: str, *, base_url: str | None = None, port: int | str | None = None
+) -> str:
+    """Save a local server's API key with the server's address, and return the address.
+
+    The SDK sends a key that is saved without an address to Skyvern Cloud.
+    """
+    from dotenv import dotenv_values, set_key  # noqa: PLC0415
+
+    env_path = env_path.resolve()
+    env_path.parent.mkdir(parents=True, exist_ok=True)
+    env_path.touch()
+    saved = dotenv_values(env_path, encoding="utf-8-sig")
+    address = (
+        own_server_url(base_url)
+        or own_server_url(saved.get("SKYVERN_BASE_URL"))
+        or f"http://localhost:{port or saved.get('PORT') or 8000}"
+    )
+    # The address goes first, so that a stop in between leaves no local key without one.
+    for name, value in (("SKYVERN_BASE_URL", address), ("SKYVERN_API_KEY", api_key)):
+        if saved.get(name) != value:
+            set_key(env_path, name, value, quote_mode="never")
+    return address
 
 
 def env_scope_label(scope: EnvScope | str) -> str:

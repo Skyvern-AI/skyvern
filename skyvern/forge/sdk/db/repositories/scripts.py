@@ -43,7 +43,7 @@ from skyvern.schemas.scripts import (
     ScriptStatus,
     WorkflowScript,
 )
-from skyvern.utils.run_data_scrub import scrub_run_text
+from skyvern.utils.run_data_scrub import scrub_run_text, stored_run_copy
 
 LOG = structlog.get_logger()
 
@@ -1736,6 +1736,10 @@ class ScriptsRepository(BaseRepository):
         page_text_snapshot: str | None = None,
         reviewer_version: str | None = None,
     ) -> ScriptFallbackEpisode:
+        error_message, classify_result, agent_actions, page_url, page_text_snapshot = (
+            stored_run_copy(value, organization_id=organization_id)
+            for value in (error_message, classify_result, agent_actions, page_url, page_text_snapshot)
+        )
         async with self.Session() as session:
             episode = ScriptFallbackEpisodeModel(
                 organization_id=organization_id,
@@ -1804,6 +1808,10 @@ class ScriptsRepository(BaseRepository):
         incrementally (timeline summaries, agent-action enrichment on fall-through,
         reviewer_version tagging for demotion, etc.).
         """
+        agent_actions, reviewer_output, error_message, classify_result = (
+            stored_run_copy(value, organization_id=organization_id)
+            for value in (agent_actions, reviewer_output, error_message, classify_result)
+        )
         values: dict = {}
         if agent_actions is not None:
             values["agent_actions"] = agent_actions
@@ -1964,6 +1972,7 @@ class ScriptsRepository(BaseRepository):
         Only path that flips ``reviewed`` to True; all additive updates belong
         in ``update_fallback_episode``.
         """
+        reviewer_output = stored_run_copy(reviewer_output, organization_id=organization_id)
         new_reviewer_output = sanitize_postgres_text(reviewer_output) if reviewer_output else None
         async with self.Session() as session:
             await session.execute(

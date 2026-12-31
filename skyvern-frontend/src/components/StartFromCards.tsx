@@ -1,5 +1,5 @@
 import { ChatBubbleIcon, UploadIcon } from "@radix-ui/react-icons";
-import { useRef } from "react";
+import { useRef, type ReactNode } from "react";
 
 import { TooltipProvider } from "@/components/ui/tooltip";
 import { toast } from "@/components/ui/use-toast";
@@ -25,7 +25,7 @@ type UploadSopAction = {
 type RecordTaskAction = {
   onSelect: () => void;
   disabled?: boolean;
-  tooltip?: string;
+  tooltip?: ReactNode;
 };
 
 type StartFromCardsProps = {

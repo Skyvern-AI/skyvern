@@ -943,16 +943,20 @@ _PASSWORD_INPUT_ATTR_RE = re.compile(
 # Words that name the input itself (`passwordField`), so they do not make a password input's name about the form.
 _INPUT_NAMING_WORDS = frozenset({"field", "input", "text", "type"})
 _INPUT_SECRET_LAST_WORDS = frozenset({"token", "secret", "key"})
+_PASSWORD_WORD_RE = re.compile("|".join(sorted(_PASSWORD_WORDS)), re.IGNORECASE)
+
+
+def is_password_input_name(name: str) -> bool:
+    # The keyword path's password-UI words apply: `password_hint` and `show-password` name inputs about the form. A name
+    # ending in a secret word holds one whatever its other words (`reset_password_token`).
+    if not _PASSWORD_WORD_RE.search(name):
+        return False
+    words = _key_words(name)
+    return words[-1] in _INPUT_SECRET_LAST_WORDS or not (_PASSWORD_UI_WORDS - _INPUT_NAMING_WORDS).intersection(words)
 
 
 def _is_password_input(tag: str) -> bool:
-    # The keyword path's password-UI words apply: `password_hint` and `show-password` name inputs about the form. A name
-    # ending in a secret word holds one whatever its other words (`reset_password_token`).
-    for attr in _PASSWORD_INPUT_ATTR_RE.finditer(tag):
-        words = _key_words(attr.group("attr"))
-        if words[-1] in _INPUT_SECRET_LAST_WORDS or not (_PASSWORD_UI_WORDS - _INPUT_NAMING_WORDS).intersection(words):
-            return True
-    return False
+    return any(is_password_input_name(attr.group("attr")) for attr in _PASSWORD_INPUT_ATTR_RE.finditer(tag))
 
 
 # Attributes read in order, each with its quoted value, so `value=` inside another attribute's value is not the value.

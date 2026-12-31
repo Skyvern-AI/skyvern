@@ -3,7 +3,6 @@ import * as React from "react";
 
 import type { ToastActionElement, ToastProps } from "@/components/ui/toast";
 
-const TOAST_LIMIT = 1;
 const TOAST_REMOVE_DELAY = 1000000;
 
 type ToasterToast = Omit<ToastProps, "title"> & {
@@ -69,11 +68,14 @@ const addToRemoveQueue = (toastId: string) => {
 
 export const reducer = (state: State, action: Action): State => {
   switch (action.type) {
-    case "ADD_TOAST":
-      return {
-        ...state,
-        toasts: [action.toast, ...state.toasts].slice(0, TOAST_LIMIT),
-      };
+    case "ADD_TOAST": {
+      // A toast that stays until it is closed makes room only for another one like it.
+      const staying =
+        action.toast.duration === Infinity
+          ? []
+          : state.toasts.filter((t) => t.open && t.duration === Infinity);
+      return { ...state, toasts: [action.toast, ...staying] };
+    }
 
     case "UPDATE_TOAST":
       return {

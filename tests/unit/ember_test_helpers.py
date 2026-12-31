@@ -88,6 +88,7 @@ from skyvern.forge.sdk.ember.session_factory import (
     ember_session_input_callback,
 )
 from skyvern.forge.sdk.ember.tools import credentials as credentials_module
+from skyvern.forge.sdk.ember.tools import frontier as frontier_module
 from skyvern.forge.sdk.ember.tools import reply_ends_turn, reply_tool
 from skyvern.forge.sdk.ember.tools import run_execution as run_execution_module
 from skyvern.forge.sdk.ember.tools import scouting as scouting_module
@@ -441,6 +442,7 @@ def install_get_run_results_harness(
 
         class AGENT_FUNCTION:
             should_dispatch_ember_block_run_to_worker = AsyncMock(return_value=dispatch_to_worker)
+            may_record_runs = staticmethod(lambda _organization_id: True)
             get_organization_usage_quota = (
                 AsyncMock(side_effect=organization_usage)
                 if isinstance(organization_usage, Exception)
@@ -830,10 +832,10 @@ def refuse_seeded_origin_output_once(
 
     def _refuse_once(
         *_args: object, check_settings: bool = True, **_kwargs: object
-    ) -> OriginOutputRefusalDetail | None:
-        return refusals.pop() if check_settings == on_settings_check and refusals else None
+    ) -> dict[str, OriginOutputRefusalDetail]:
+        return {"run_search": refusals.pop()} if check_settings == on_settings_check and refusals else {}
 
-    monkeypatch.setattr(run_execution_module, "selected_output_run_refusal", _refuse_once)
+    monkeypatch.setattr(frontier_module, "selected_output_run_refusals", _refuse_once)
     origin = OriginOutputSnapshot(
         definition=workflow.workflow_definition,
         outputs={
@@ -1417,6 +1419,7 @@ def make_ember_ctx(**overrides: object) -> EmberContext:
         workflow_yaml="",
         browser_session_id=None,
         stream=MagicMock(),
+        api_key="sk-test",
     )
     defaults.update(overrides)
     return EmberContext(**defaults)

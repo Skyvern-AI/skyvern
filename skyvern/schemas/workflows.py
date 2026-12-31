@@ -59,6 +59,7 @@ from skyvern.schemas.browser_settings import BrowserSettings, require_known_time
 from skyvern.schemas.emails import (
     CHECKED_LABEL_NAME_REASON,
     CHECKED_LABEL_REASON,
+    DEFAULT_EMAIL_SENDER,
     EMAIL_SENDER_OR_DOMAIN,
     GMAIL_IMMUTABLE_LABELS,
     GMAIL_ORGANIZE_FORBIDDEN_TARGETS,
@@ -651,12 +652,14 @@ class BlockStatus(StrEnum):
 
 
 class CodeBlockFailureKind(StrEnum):
-    """Whose failure a failed CodeBlock was: the block's own code, or the runner executing it."""
+    """Whose failure a failed CodeBlock was: the block's own code or the runner executing it. ``cause_unclear`` can also be
+    the page, a Skyvern service, the inputs' size or a saved login's settings."""
 
     user_exception = "user_exception"
     browser_operation_failed = "browser_operation_failed"
     runner_timeout = "runner_timeout"
     runner_error = "runner_error"
+    cause_unclear = "cause_unclear"
 
 
 @dataclass(frozen=True)
@@ -681,6 +684,10 @@ class BlockResult:
     failure_category: list[dict[str, Any]] | None = None
     # Set only by an executor that can classify a failed CodeBlock; None means unclassified, not "no failure".
     codeblock_failure_kind: CodeBlockFailureKind | None = None
+    # On a loop, whose own error codes do not repeat its last child's: that child lost its browser.
+    codeblock_lost_browser: bool = False
+    # Downloads that finished but could not be saved. Running the block again would only download them again.
+    unsaved_files: list[str] = field(default_factory=list)
 
 
 class FileType(StrEnum):
@@ -936,7 +943,10 @@ class WorkflowParameterYAML(ParameterYAML):
             self.sensitivity == WorkflowParameterSensitivity.SECRET
             and self.workflow_parameter_type != WorkflowParameterType.STRING
         ):
-            raise ValueError(f"Input '{self.key}' must be a string input to be marked 'secret'.")
+            raise ValueError(
+                f"Input '{self.key}' is marked secret, which only applies to string inputs. "
+                "Set its sensitivity to 'permissive' or 'redacted' when changing its type."
+            )
         return self
 
 
@@ -1359,6 +1369,10 @@ class CodeBlockYAML(BlockYAML):
         default=None,
         description="True when a person edited this block's code in the editor's code field since the Goal was last confirmed, so the Goal may no longer describe the code. Set by the editor; a value Ember submits is ignored in favour of the stored one",
     )
+    waits_for_page: bool | None = Field(
+        default=None,
+        description="True when this block's code waits until the page has loaded before it reads the page or acts on it: up to 5 seconds after the page last changed, at most 30 seconds in one call. Set by Ember on code that it writes; a value Ember submits is ignored",
+    )
     totp_verification_url: str | None = Field(
         default=None,
         description="2FA Verification URL: a webhook the worker asks, ahead of email/SMS sources, when otp() or credential.otp() waits for a code and when credential.magic_link(page) waits for a sign-in link, which it opens in the page. A poll whose webhook request errors skips the email/SMS sources. One URL serves every such call in the block; the helpers take no URL argument",
@@ -1702,10 +1716,43 @@ class ExtractionBlockYAML(BlockYAML):
 
     # Export as a Parquet file, as an output option of this block rather than a
     # separate Data Export block. See skyvern.forge.sdk.workflow.models.data_export_block.
-    export_enabled: bool = False
-    export_data_schema: dict[str, Any] | None = None
-    export_file_name: str | None = None
-    export_records: str | None = None
+    export_enabled: bool = Field(
+        default=False,
+        description=(
+            "When true, the block also writes a Parquet file, which becomes one of the run's downloaded files. Parquet "
+            "is the only format it writes. Its rows are the extracted_information inside this block's output "
+            "(`<label>_output`): a list gives one row per item, an object gives a single row. export_records, when "
+            "set, replaces it."
+        ),
+    )
+    export_data_schema: dict[str, Any] | None = Field(
+        default=None,
+        description=(
+            "The columns of the exported file, separate from data_schema: a JSON Schema array whose items are an "
+            "object, one property per column. Required when export_enabled is true. Each column is filled from the "
+            "row key with the same name, so every column must name a key of the rows. A data_schema that is itself the "
+            "array of records, such as [{name, price}], gives one row per record with those keys. A data_schema object "
+            "that holds the list, such as {items: [{name, price}]}, gives one row whose only key is items, and columns "
+            "name and price would hold no data. A value of another type is written as null. The data_export block "
+            "writes the same file from a list inside an earlier block's output, so that block's data_schema can stay "
+            "as it is."
+        ),
+    )
+    export_file_name: str | None = Field(
+        default=None,
+        description=(
+            "Defaults to the label. .parquet is added unless the name already ends in it: report.csv is saved as "
+            "report.csv.parquet and holds Parquet, not CSV. Inside a loop each iteration's file name ends in its number."
+        ),
+    )
+    export_records: str | None = Field(
+        default=None,
+        description=(
+            "Replaces this block's extracted_information as the source of the rows: a template that renders to a "
+            "JSON array of objects. It is rendered before this block extracts, so it can read workflow parameters "
+            "and earlier blocks' outputs, but not the result of this extraction."
+        ),
+    )
 
 
 class LoginBlockYAML(BlockYAML):
@@ -1757,7 +1804,7 @@ class HumanInteractionBlockYAML(BlockYAML):
     negative_descriptor: str = "Reject"
     timeout_seconds: int = 60 * 60 * 2
 
-    sender: str = "hello@skyvern.com"
+    sender: str = DEFAULT_EMAIL_SENDER
     recipients: list[str]
     subject: str = "Human interaction required for workflow run"
     body: str = "Your interaction is required for a workflow run!"
@@ -2270,14 +2317,15 @@ class EmailInboxBlockYAML(BlockYAML):
     trigger_email: bool = Field(
         default=False,
         title="Use the email that started this agent",
-        description="Change only the email that started this run. Use it when the workflow's Gmail trigger uses the "
-        "same account, and leave the sender, the subject and the number of days empty.",
+        description="Change only the email that started this run. Use it when the workflow's Gmail or Outlook trigger "
+        "uses the same account, and leave the sender, the subject and the number of days empty.",
     )
     folder: str | None = Field(
         default=None,
         title="Label or folder",
         description="Where to look: a Gmail label or an Outlook folder. Outlook subfolders are written Inbox/Receipts. "
-        "Empty means the inbox.",
+        "Empty means the inbox. For the email that started this agent, empty means the folder that its Outlook "
+        "trigger watches.",
     )
     prompt: str | None = Field(
         default=None,
@@ -2358,16 +2406,17 @@ class EmailInboxBlockYAML(BlockYAML):
     skip_known_senders: bool = Field(
         default=False,
         title="Leave people you know alone",
-        description="Never change an email from the account's own company domain, from someone this Gmail account has "
+        description="Never change an email from the account's own company domain, from someone this account has "
         "written to, in a conversation it has written in, or with no sender address. Only for organize steps on a "
-        "Gmail account connected on the Integrations page.",
+        "Gmail or Outlook account connected on the Integrations page.",
     )
     skip_senders: list[Annotated[str, Field(max_length=320)]] = Field(
         default_factory=list,
         max_length=1000,
         title="Senders to leave alone",
         description="Never change an email from these addresses or domains, such as ana@example.com or example.com. A "
-        "domain covers its subdomains. Only for organize steps on a Gmail account connected on the Integrations page.",
+        "domain covers its subdomains. Only for organize steps on a Gmail or Outlook account connected on the "
+        "Integrations page.",
     )
     checked_label: str | None = Field(
         default=None,
@@ -2424,18 +2473,18 @@ class EmailInboxBlockYAML(BlockYAML):
         if (
             self.skip_known_senders
             and not outlook_read
-            and (self.organize_action is None or self.email_client != "gmail" or self.credential_source != "native")
+            and (self.organize_action is None or self.credential_source != "native")
         ):
             raise ValueError(SKIP_KNOWN_SENDERS_REASON)
         if (
             self.skip_senders
             and not outlook_read
-            and (self.organize_action is None or self.email_client != "gmail" or self.credential_source != "native")
+            and (self.organize_action is None or self.credential_source != "native")
         ):
             raise ValueError(
                 "This step has a list of senders to leave alone (skip_senders). Only a step that organizes email in a "
-                "Gmail account connected on the Integrations page can have one. Choose such an action again, or use a "
-                "new step without the list."
+                "Gmail or Outlook account connected on the Integrations page can have one. Choose such an action "
+                "again, or use a new step without the list."
             )
         if self.checked_label is not None and not outlook_read:
             if (
@@ -2470,7 +2519,7 @@ class EmailInboxBlockYAML(BlockYAML):
             raise ValueError("Organizing Outlook email requires a native Outlook account")
         if self.message_id:
             raise ValueError(ORGANIZE_MESSAGE_ID_REASON)
-        if self.trigger_email and (self.email_client != "gmail" or self.credential_source != "native"):
+        if self.trigger_email and self.credential_source != "native":
             raise ValueError(TRIGGER_EMAIL_NATIVE_ONLY_REASON)
         if self.trigger_email and (self.sender or self.subject or self.newer_than_days is not None):
             raise ValueError(
@@ -2497,9 +2546,12 @@ class EmailInboxBlockYAML(BlockYAML):
             first_folder = next((part.strip() for part in (self.organize_label or "").split("/") if part.strip()), "")
             if first_folder.casefold() in OUTLOOK_ORGANIZE_FORBIDDEN_TARGETS:
                 raise ValueError(OUTLOOK_ORGANIZE_FORBIDDEN_REASON)
+        # Only the run knows the folder that an Outlook trigger watches.
+        empty_folder = "" if self.email_client == "outlook" and self.trigger_email else "INBOX"
         if (
             self.organize_action == EmailOrganizeAction.MOVE
-            and (self.organize_label or "").strip().casefold() == ((self.folder or "").strip() or "INBOX").casefold()
+            and (self.organize_label or "").strip().casefold()
+            == ((self.folder or "").strip() or empty_folder).casefold()
         ):
             raise ValueError("move source and target must differ")
         return self

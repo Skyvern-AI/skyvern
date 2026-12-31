@@ -165,8 +165,10 @@ describe("ConnectedEmailAccountPicker", () => {
     expect(screen.getByText("gmail-modify@gmail.test")).toBeTruthy();
     expect(screen.getByText("gmail-full@gmail.test")).toBeTruthy();
     expect(screen.getByText("outlook-active@outlook.test")).toBeTruthy();
+    expect(screen.getAllByText("Default")).toHaveLength(3);
     expect(screen.getAllByText("Gmail")).toHaveLength(3);
-    expect(screen.getByText("Outlook · Finance")).toBeTruthy();
+    expect(screen.getByText("Finance")).toBeTruthy();
+    expect(screen.getByText("Outlook")).toBeTruthy();
     expect(screen.queryByText("gmail-inactive@gmail.test")).toBeNull();
     expect(screen.queryByText("gmail-unscoped@gmail.test")).toBeNull();
     expect(screen.queryByText("outlook-inactive@outlook.test")).toBeNull();

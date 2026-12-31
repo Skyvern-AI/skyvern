@@ -23,6 +23,7 @@ export interface CodeBlock {
     user_owned_goal?: boolean;
     goal_needs_regeneration?: boolean;
     code_edited_by_hand?: boolean;
+    waits_for_page?: boolean;
     totp_verification_url?: string;
 }
 

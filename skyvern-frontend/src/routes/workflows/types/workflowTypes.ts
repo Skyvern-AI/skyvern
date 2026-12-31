@@ -1,5 +1,6 @@
 import { JsonObjectExtendable } from "@/types";
 import { ProxyLocation, RunEngine } from "@/api/types";
+import type { AWSSecretParameterYAML } from "./workflowYamlTypes";
 
 export type WorkflowParameterBase = {
   parameter_type: WorkflowParameterType;
@@ -935,6 +936,19 @@ export type WorkflowDefinition = {
   browser_settings?: Record<string, unknown> | null;
 };
 
+/** What a loaded definition holds that the editor has no place for, so that a save can write it back. */
+export type UnshownDefinition = {
+  version?: number | null;
+  /** Inputs that only the API can set, as a save writes them. */
+  parameters: Array<AWSSecretParameterYAML>;
+  /** Agent-wide settings without a field. */
+  settings: Partial<WorkflowDefinition>;
+  /** After a change of Ember's: where `settings` has no entry, a save takes the setting of the stored agent. */
+  isPartial?: boolean;
+  /** How many code steps the agent had: a completion contract in `settings` was made for them. */
+  codeSteps: number;
+};
+
 export type WorkflowApiResponse = {
   workflow_id: string;
   organization_id: string;
@@ -1020,6 +1034,7 @@ export type WorkflowSettings = {
   finallyBlockLabel: string | null;
   workflowSystemPrompt: string | null;
   errorCodeMapping: Record<string, string> | null;
+  unshown?: UnshownDefinition;
 };
 
 export type WorkflowModel = JsonObjectExtendable<{ model_name: string }>;

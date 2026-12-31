@@ -83,6 +83,7 @@ from skyvern.forge.sdk.schemas.credentials import (
     SecretCredential,
     VaultPasskey,
 )
+from skyvern.forge.sdk.schemas.email_forwarding import ManagedAddressSetup
 from skyvern.forge.sdk.schemas.feedback import AgentFeedback, FeedbackEvent
 from skyvern.forge.sdk.schemas.files import FileInfo
 from skyvern.forge.sdk.schemas.google_credential_authorization import (
@@ -116,7 +117,7 @@ from skyvern.forge.sdk.services.request_reads import RequestReads
 from skyvern.forge.sdk.trace import traced
 from skyvern.forge.sdk.workflow.models.block import BaseTaskBlock, BlockTypeVar, CodeFailure, PageOperationBudget
 from skyvern.forge.sdk.workflow.retry_policy import WORKFLOW_WEBHOOK_HTTP_TIMEOUT_SECONDS
-from skyvern.schemas.emails import EmailOrganizeAction
+from skyvern.schemas.emails import EmailOrganizeAction, OutlookTriggerEmail
 from skyvern.schemas.run_enums import RunEngine, RunType
 from skyvern.schemas.workflow_run_groups import DEFAULT_RUN_GROUP_LIMITS, RunGroupLimits
 from skyvern.schemas.workflows import BlockResult, CodeBlockFailureKind, FileStorageType, FileUploadDestination
@@ -141,13 +142,17 @@ from skyvern.webeye.scraper.scraped_page import (
     ScrapedPage,
     json_to_html,
 )
-from skyvern.webeye.utils.challenge_signature import ChallengeVendor, SolverExtensionCheck
+from skyvern.webeye.utils.challenge_signature import (
+    ChallengeVendor,
+    SolverExtensionCheck,
+    SolverTimeLimit,
+)
 from skyvern.webeye.utils.challenge_solve_record import ChallengeSolveRecord
 from skyvern.webeye.utils.dom import SkyvernElement
 from skyvern.webeye.utils.page import SkyvernFrame, take_element_screenshot
 
 if TYPE_CHECKING:
-    from playwright.async_api import BrowserContext
+    from playwright.async_api import BrowserContext, Playwright
     from sqlalchemy.ext.asyncio import AsyncSession
 
     from skyvern.forge.sdk.db.enums import WorkflowRunTriggerType
@@ -171,10 +176,12 @@ if TYPE_CHECKING:
     from skyvern.forge.sdk.workflow.models.block import DownloadEvidenceProbe
     from skyvern.forge.sdk.workflow.models.code_block_recorder import (
         DocumentFailureReceipt,
+        FillTimeoutObservation,
         NavigationObservation,
         RecordingPage,
         VisibilityWaitObservation,
     )
+    from skyvern.forge.sdk.workflow.models.credential_release import CredentialReleaseRefusal
     from skyvern.forge.sdk.workflow.models.tags import CallerType
     from skyvern.forge.sdk.workflow.models.workflow import (
         Workflow,
@@ -184,6 +191,7 @@ if TYPE_CHECKING:
         WorkflowRunStatus,
     )
     from skyvern.forge.taskv3.answer_basis_audit import AnswerBasisAudit
+    from skyvern.forge.taskv3.goal_composition import GoalSources
     from skyvern.forge.taskv3.intercepted_submission import InterceptedSubmission
     from skyvern.forge.taskv3.loop import ToolSpec
     from skyvern.forge.taskv3.recovery_capture_tools import CaptureFormat, RecoveryCapturePublisher
@@ -194,6 +202,7 @@ if TYPE_CHECKING:
     from skyvern.webeye.browser_artifacts import BrowserArtifacts, DownloadBinding
     from skyvern.webeye.browser_state import BrowserState
     from skyvern.webeye.computer_surface import ComputerSurface
+    from skyvern.webeye.session_downloads import SessionDownload
 
 LOG = structlog.get_logger()
 _T = TypeVar("_T")
@@ -414,13 +423,15 @@ class EmberTriggerSummary:
     account_id: str | None = None
     # The source's settings as {"label", "value"} rows in plain words, for the user-facing trigger card.
     filters: list[dict[str, str]] = field(default_factory=list)
+    # How reading its source goes, for a source that is polled: status, since, needs_person, last_polled_at, next_poll_at.
+    poll: dict[str, JsonValue] | None = None
 
 
 @dataclass(frozen=True)
 class EmberTriggerSource:
     source_kind: str
     description: str
-    # Adapter-managed sources are set up outside Copilot; `set_up_in` names where.
+    # A source that keeps secrets is set up outside Copilot; `set_up_in` names where.
     creatable_in_ember: bool
     settings_schema: dict[str, JsonValue]
     example_event: dict[str, JsonValue]
@@ -499,8 +510,11 @@ class CodeBlockEngineFailure:
     # Unredacted; associated_navigation_output masks it where it is persisted.
     document_failure: DocumentFailureReceipt | None = None
     navigation_observation: NavigationObservation | None = None
-    # Read by the worker, for the block row only.
+    # Both read by the worker, for the block row only.
     visibility_wait_observation: VisibilityWaitObservation | None = None
+    fill_timeout_observation: FillTimeoutObservation | None = None
+    # Unmasked; credential_refusal_output masks it where it is persisted, on the block row only.
+    credential_refusal: CredentialReleaseRefusal | None = None
     # Worker-measured non-strict match count of the failed locator and how the probe resolved
     # ("counted"/"timeout"/"error"); internal operation-attribution evidence, never user-facing.
     locator_match_count: int | None = None
@@ -708,15 +722,23 @@ async def _get_cached_svg_shape(svg_key: str, *, use_local_cache: bool = True) -
     return svg_shape
 
 
+def _unshared_key(key: str) -> str:
+    """Where this process keeps a description that no other organization may get."""
+    return f"unshared-{skyvern_context.ensure_context().organization_id}-{key}"
+
+
 async def _set_svg_cache(
     svg_key: str,
     svg_shape: str,
     *,
     ex: int | timedelta | None = CACHE_EXPIRE_TIME,
     cache_locally: bool = True,
+    shared: bool = True,
 ) -> None:
     if cache_locally:
-        _cache_svg_shape_locally(svg_key, svg_shape, ex=ex)
+        _cache_svg_shape_locally(svg_key if shared else _unshared_key(svg_key), svg_shape, ex=ex)
+    if not shared:
+        return
     try:
         await app.CACHE.set(svg_key, svg_shape, ex=ex)
     except Exception:
@@ -732,7 +754,11 @@ async def _set_css_shape_cache(
     css_shape: str,
     *,
     ex: int | timedelta | None = CACHE_EXPIRE_TIME,
+    shared: bool = True,
 ) -> None:
+    if not shared:
+        _cache_svg_shape_locally(_unshared_key(shape_key), css_shape, ex=ex)
+        return
     try:
         await app.CACHE.set(shape_key, css_shape, ex=ex)
     except Exception:
@@ -896,6 +922,7 @@ async def _convert_svg_to_string(
     svg_html: str | None = None,
     svg_key: str | None = None,
     llm_api_handler: LLMAPIHandler | None = None,
+    shared: bool = True,
 ) -> None:
     """Convert an SVG element to a string description. Assumes element has already passed eligibility checks."""
     element_id = element.get("id", "")
@@ -907,7 +934,8 @@ async def _convert_svg_to_string(
     refresh_svg_cache = False
     use_cache_resilience = not await _is_svg_convert_cache_resilience_disabled()
     async with _svg_conversion_lock_scope(svg_key, use_lock=use_cache_resilience):
-        svg_shape = await _get_cached_svg_shape(svg_key, use_local_cache=use_cache_resilience)
+        svg_shape = None if shared else _get_svg_shape_from_local_cache(_unshared_key(svg_key))
+        svg_shape = svg_shape or await _get_cached_svg_shape(svg_key, use_local_cache=use_cache_resilience)
 
         if svg_shape:
             LOG.debug("SVG loaded from cache", element_id=element_id, key=svg_key, shape=svg_shape)
@@ -947,7 +975,7 @@ async def _convert_svg_to_string(
                     if not svg_shape or not recognized:
                         raise Exception("Empty or unrecognized SVG shape replied by secondary llm")
                     LOG.info("SVG converted by LLM", element_id=element_id, key=svg_key, shape=svg_shape)
-                    await _set_svg_cache(svg_key, svg_shape, cache_locally=use_cache_resilience)
+                    await _set_svg_cache(svg_key, svg_shape, cache_locally=use_cache_resilience, shared=shared)
                     break
                 except LLMProviderError:
                     LOG.info(
@@ -964,6 +992,7 @@ async def _convert_svg_to_string(
                             INVALID_SHAPE,
                             ex=timedelta(hours=1),
                             cache_locally=use_cache_resilience,
+                            shared=shared,
                         )
                     else:
                         await asyncio.sleep(0.5 * (2**retry))
@@ -989,6 +1018,7 @@ async def _convert_svg_to_string(
                             INVALID_SHAPE,
                             ex=timedelta(weeks=1),
                             cache_locally=use_cache_resilience,
+                            shared=shared,
                         )
                     else:
                         await asyncio.sleep(0.5 * (2**retry))
@@ -1006,7 +1036,7 @@ async def _convert_svg_to_string(
     if svg_shape != INVALID_SHAPE:
         # refresh the cache expiration
         if refresh_svg_cache:
-            await _set_svg_cache(svg_key, svg_shape, cache_locally=use_cache_resilience)
+            await _set_svg_cache(svg_key, svg_shape, cache_locally=use_cache_resilience, shared=shared)
         element["attributes"]["alt"] = svg_shape
     if "children" in element:
         del element["children"]
@@ -1021,6 +1051,7 @@ async def _convert_css_shape_to_string(
     *,
     llm_api_handler: LLMAPIHandler | None = None,
     screenshot_admission: asyncio.Semaphore | None = None,
+    shared: bool = True,
 ) -> None:
     element_id: str = element.get("id", "")
 
@@ -1031,9 +1062,9 @@ async def _convert_css_shape_to_string(
     shape_hash = hash_object.hexdigest()
     shape_key = _get_shape_cache_key(shape_hash)
 
-    css_shape: str | None = None
+    css_shape: str | None = None if shared else _get_svg_shape_from_local_cache(_unshared_key(shape_key))
     try:
-        css_shape = await app.CACHE.get(shape_key)
+        css_shape = css_shape or await app.CACHE.get(shape_key)
     except Exception:
         LOG.warning(
             "Failed to loaded CSS shape cache",
@@ -1113,7 +1144,7 @@ async def _convert_css_shape_to_string(
                     if not css_shape or not recognized:
                         raise Exception("Empty or unrecognized css shape replied by secondary llm")
                     LOG.info("CSS Shape converted by LLM", element_id=element_id, key=shape_key, shape=css_shape)
-                    await _set_css_shape_cache(shape_key, css_shape)
+                    await _set_css_shape_cache(shape_key, css_shape, shared=shared)
                     break
                 except LLMProviderError:
                     LOG.info(
@@ -1125,7 +1156,7 @@ async def _convert_css_shape_to_string(
                     )
                     if retry == CSS_SHAPE_CONVERTION_ATTEMPTS - 1:
                         # set the invalid css shape to cache to avoid retry in the near future
-                        await _set_css_shape_cache(shape_key, INVALID_SHAPE, ex=timedelta(hours=1))
+                        await _set_css_shape_cache(shape_key, INVALID_SHAPE, ex=timedelta(hours=1), shared=shared)
                 except asyncio.TimeoutError:
                     LOG.warning(
                         "Timeout to call LLM to parse css shape. Going to abort the convertion directly.",
@@ -1144,7 +1175,7 @@ async def _convert_css_shape_to_string(
                     )
                     if retry == CSS_SHAPE_CONVERTION_ATTEMPTS - 1:
                         # set the invalid css shape to cache to avoid retry in the near future
-                        await _set_css_shape_cache(shape_key, INVALID_SHAPE, ex=timedelta(weeks=1))
+                        await _set_css_shape_cache(shape_key, INVALID_SHAPE, ex=timedelta(weeks=1), shared=shared)
             else:
                 LOG.info(
                     "Max css shape convertion retry, going to abort the convertion.",
@@ -1167,7 +1198,7 @@ async def _convert_css_shape_to_string(
         element["attributes"] = dict()
     if css_shape != INVALID_SHAPE:
         # refresh the cache expiration
-        await _set_css_shape_cache(shape_key, css_shape)
+        await _set_css_shape_cache(shape_key, css_shape, shared=shared)
         element["attributes"]["shape-description"] = css_shape
     return None
 
@@ -1339,6 +1370,12 @@ class AgentFunction:
         """Cloud may hide OSS email-forwarding routes until its ingress is configured."""
         return True
 
+    async def managed_address_setup(
+        self, principal: RequestPrincipal | None, credential: Credential, has_seed: bool
+    ) -> ManagedAddressSetup:
+        """Read whether ``credential`` has its own Skyvern-minted address; open source mints none."""
+        return ManagedAddressSetup(status="unavailable", reason="not_offered")
+
     async def ensure_email_forwarding_management_available(self, organization_id: str) -> bool:
         """Whether the organization may use the shared email-forwarding management routes."""
         return await self.ensure_email_forwarding_available(organization_id)
@@ -1376,7 +1413,7 @@ class AgentFunction:
         return True
 
     def platform_email_sender(self, requested_sender: str) -> PlatformEmailSender:
-        return PlatformEmailSender(address=requested_sender, record_copy=True)
+        return PlatformEmailSender.for_address(requested_sender)
 
     async def accessible_workflow_folder_ids(self, principal: RequestPrincipal | None) -> set[str] | None:
         """Return visible folder IDs for Cloud request lists; OSS keeps organization-wide visibility."""
@@ -1409,6 +1446,12 @@ class AgentFunction:
     ) -> set[str]:
         """Return credentials visible for an action; OSS has no credential-folder ACLs."""
         return credential_ids
+
+    async def credential_ids_bound_to_workflow_references(
+        self, organization_id: str, references: set[tuple[str, str]]
+    ) -> dict[tuple[str, str], set[str] | None]:
+        """Return the credentials each workflow, run or task reference uses (None when unresolved); OSS binds none."""
+        return {reference: set() for reference in references}
 
     async def accessible_browser_session_ids(
         self, principal: RequestPrincipal | None, organization_id: str, browser_session_ids: set[str]
@@ -1574,6 +1617,7 @@ class AgentFunction:
         principal: RequestPrincipal | None = None,
         workflow_run_id: str | None = None,
         requested_by: str | None = None,
+        propagate_lookup_errors: bool = False,
     ) -> None:
         """Cloud checks folder use before releasing a credential secret; OSS has no credential-folder ACLs."""
 
@@ -1715,8 +1759,21 @@ class AgentFunction:
         return None
 
     async def authorize_ui_session_mint(self, organization_id: str, bearer_token: str | None) -> None:
-        """Raising refuses the mint; OSS has no user identity provider, so the organization key alone suffices."""
-        return None
+        """Raising refuses the mint; OSS has no user identity provider, so it refuses any bearer it is given."""
+        if bearer_token is None:
+            return
+        LOG.warning(
+            "UI session refused: sign-in is configured on the UI server, but this API build cannot verify it. "
+            "Unset OIDC_ISSUER_URL on the UI server and put your own authentication in front of it, "
+            "or run an API build that verifies sign-in.",
+            organization_id=organization_id,
+        )
+        raise SkyvernHTTPException(
+            "Sign-in is turned on for this UI, but the Skyvern API it connects to cannot verify sign-ins. "
+            "Signing in again will not help. Contact the person who runs this Skyvern server.",
+            status_code=401,
+            error_code="sign_in_not_supported",
+        )
 
     async def enforce_request_role(
         self,
@@ -1858,6 +1915,7 @@ class AgentFunction:
         organization_id: str | None,
         step: Step | None,
         declaring: bool = False,
+        goal_sources: GoalSources | None = None,
     ) -> AnswerBasisAudit | None:
         return None
 
@@ -2017,6 +2075,12 @@ class AgentFunction:
     def build_proxy_session_extra_http_headers(self, proxy_session_id: str | None) -> dict[str, str] | None:
         return None
 
+    def has_legacy_proxy_session_header(self, extra_http_headers: dict[str, str] | None) -> bool:
+        return False
+
+    def proxy_session_id_from_headers(self, extra_http_headers: dict[str, str] | None) -> str | None:
+        return None
+
     def has_proxy_session_extra_http_headers(self, extra_http_headers: dict[str, str] | None) -> bool:
         return False
 
@@ -2056,6 +2120,18 @@ class AgentFunction:
         Always yes here: a self-hosted deployment runs every browser itself.
         """
         return True
+
+    async def browser_session_ids_with_live_view(
+        self, browser_sessions: Sequence[PersistentBrowserSession]
+    ) -> set[str]:
+        """``supports_live_view`` for a list of sessions, so that an override can answer it with one read."""
+        return {
+            browser_session.persistent_browser_session_id
+            for browser_session in browser_sessions
+            if await self.supports_live_view(
+                browser_session.persistent_browser_session_id, ip_address=browser_session.ip_address
+            )
+        }
 
     async def select_browser_session_recordings(
         self,
@@ -2127,6 +2203,12 @@ class AgentFunction:
 
         Cloud gates this on viewer presence so unwatched runs skip uploads entirely.
         OSS default keeps the historical always-publish behavior."""
+        return True
+
+    def may_record_runs(self, organization_id: str | None) -> bool:
+        """Whether this organization's runs may be recorded: videos, pictures, page copies, model text, console logs
+        and network logs, as files, in the database or in our logs. Inputs, results, script files, PDFs and downloads
+        always stay."""
         return True
 
     async def resolve_recording_video_size(
@@ -2325,7 +2407,7 @@ class AgentFunction:
         return ()
 
     async def agent_skills(
-        self, *, organization_id: str, workflow_permanent_id: str | None, agent: str
+        self, *, organization_id: str, workflow_permanent_id: str | None, agent: str, run_id: str | None = None
     ) -> list[AvailableSkill]:
         return []
 
@@ -2397,7 +2479,7 @@ class AgentFunction:
         del organization_id
         return None
 
-    def ember_trigger_sources(self) -> list[EmberTriggerSource]:
+    async def ember_trigger_sources(self, organization_id: str) -> list[EmberTriggerSource]:
         return []
 
     async def create_ember_trigger(
@@ -2518,14 +2600,6 @@ class AgentFunction:
         """Return whether this workflow run was created for scoped block execution."""
         return workflow_run.debug_session_id is not None
 
-    async def has_sufficient_credit_for_otp_parse(self, organization_id: str) -> bool:
-        """Gate the paid OTP extraction before the LLM call. OSS has no billing."""
-        return True
-
-    async def charge_for_otp_parse(self, organization_id: str) -> None:
-        """Bill one OTP-code extraction. OSS builds have no billing and no-op."""
-        return None
-
     async def bank_credential_profile_after_login(
         self,
         workflow_run: WorkflowRun,
@@ -2624,15 +2698,6 @@ class AgentFunction:
     async def is_mcp_oauth_token_signed_out(self, user_id: str, issued_at: float) -> bool:
         return False
 
-    def build_mcp_auth_db(self, database_string: str, *, debug_enabled: bool) -> Any:
-        """Return the DB instance used by MCP auth middleware.
-
-        OSS builds use the base ``AgentDB``. Cloud overrides this to provide
-        the encryption-aware ``CloudAgentDB`` implementation without importing
-        cloud modules from the OSS-synced ``skyvern/`` tree.
-        """
-        return AgentDB(database_string, debug_enabled=debug_enabled)
-
     def build_azure_client_factory(self, factory: AzureClientFactory) -> AzureClientFactory:
         return factory
 
@@ -2655,6 +2720,9 @@ class AgentFunction:
 
     async def ensure_api_key_issuance_allowed(self, organization_id: str) -> None:
         """Raise HTTPException when the organization may not be handed an API key."""
+        return None
+
+    async def user_display_name(self, user_id: str) -> str | None:
         return None
 
     async def resolve_member_api_key_user_id(self, organization_id: str, token_id: str) -> str | None:
@@ -2780,6 +2848,10 @@ class AgentFunction:
 
     def on_browser_context_abandoned(self, browser_context: BrowserContext) -> None:
         """Creation failed after this context was created, so no run ever acquired it. OSS no-op."""
+
+    def on_raw_har_read(self, path: str, writer: Playwright | BrowserContext | None) -> None:
+        """Nothing reads the unmasked HAR file after this, but the driver of ``writer`` may still write it after a
+        cancelled close. Self-hosted installations keep the file."""
 
     async def on_run_har_captured(
         self,
@@ -3204,7 +3276,8 @@ class AgentFunction:
 
         Called once the parallel verifier has produced a CompleteAction, before the step
         and task are marked completed. Return True to accept; False to reject, which makes
-        the agent keep going and fail safe at max steps rather than falsely completing.
+        the agent keep going and fail safe at max steps rather than falsely completing. Task V3
+        takes one rejection per run: a completed verdict its model sends after that stands.
         OSS accepts everything; a deployment may override to hold specific blocks (e.g. a
         submit block whose AI fallback would otherwise complete without a deterministic
         confirmation check) to a stricter gate. Raising CompletionGateTerminationError ends the
@@ -3374,9 +3447,17 @@ class AgentFunction:
         Cloud override provides actual solving; OSS base is a no-op."""
         return False
 
-    async def solver_extension_check(self, page: Page) -> SolverExtensionCheck | None:
+    async def solver_extension_check(
+        self, page: Page, *, time_limit: SolverTimeLimit | None = None
+    ) -> SolverExtensionCheck | None:
         """What the solver extension found and did on this page, or None when the deployment has none. Exceptions
-        reach the caller."""
+        reach the caller. ``time_limit`` is the caller's own, which a check may extend."""
+        return None
+
+    async def page_after_challenge(self, page: Page) -> SolverExtensionCheck | None:
+        """What is on the page now, after a look at its challenge that did not finish: the challenge (``found``), the
+        page without it (``landed_on``), or neither when the page could not be read. None when the deployment does not
+        read it."""
         return None
 
     async def solve_recaptcha_token(
@@ -3457,6 +3538,10 @@ class AgentFunction:
         call's result or exception. OSS records nothing."""
         return nullcontext(ChallengeSolveRecord())
 
+    def is_custom_hosted_hcaptcha_frame_url(self, url: str) -> bool:
+        """Whether a deployment recognizes this widget frame for failure reporting."""
+        return False
+
     def resolve_captcha_solver_extension_timeout(self, page: Page | RecordingPage, default_timeout: float) -> float:
         """The wait budget for the direct ladder's solver-extension arm, resolved inside the solver scope.
 
@@ -3475,6 +3560,9 @@ class AgentFunction:
         returns it unchanged. A vendor override narrows it (a token seeded while the challenge is still open
         is not yet a real completion) so the solver scope is not disarmed early."""
         return default_result
+
+    async def member_display_name(self, organization_id: str, user_id: str) -> str | None:
+        return None
 
     async def google_credential_access(
         self,
@@ -3509,6 +3597,9 @@ class AgentFunction:
         return None
 
     async def can_share_google_credentials(self, organization_id: str) -> bool:
+        return False
+
+    async def can_make_google_credentials_personal(self, organization_id: str) -> bool:
         return False
 
     async def revoke_departed_google_credential(self, organization_id: str, credential_id: str) -> bool:
@@ -3659,6 +3750,11 @@ class AgentFunction:
     async def revoke_departed_microsoft_credential(self, organization_id: str, credential_id: str) -> bool:
         return False
 
+    async def outlook_trigger_email(
+        self, organization_id: str, workflow_run_id: str, credential_id: str
+    ) -> OutlookTriggerEmail | None:
+        return None
+
     async def get_microsoft_credentials(
         self,
         organization_id: str,
@@ -3748,6 +3844,7 @@ class AgentFunction:
         organization_id: str,
         credential_id: str,
         required_scopes: list[str] | None = None,
+        rejected_token: str | None = None,
     ) -> Credentials | None:
         result = await google_tokens.resolve_google_credentials(
             organization_id,
@@ -3804,7 +3901,6 @@ class AgentFunction:
 
         from skyvern.forge.sdk.schemas.totp_codes import OTPType
         from skyvern.services.otp_service import (
-            InsufficientCreditsForOTPParse,
             looks_like_magic_link,
             parse_otp_login,
         )
@@ -3898,10 +3994,6 @@ class AgentFunction:
                                 organization_id,
                                 enforced_otp_type=expected_otp_type,
                             )
-                        except InsufficientCreditsForOTPParse:
-                            source_context.unreadable_message_keys.discard((credential_id, candidate.message_id))
-                            source_context.remember_message(credential_id, candidate.message_id)
-                            return None
                         except Exception as exc:
                             LOG.warning(
                                 "Failed to parse email OTP candidate",
@@ -4102,6 +4194,8 @@ class AgentFunction:
             svg_css_converter_llm_api_handler = None
             if settings.ENABLE_CSS_SVG_PARSING and _svg_css_converter_llm_api_handler_available():
                 svg_css_converter_llm_api_handler = _get_org_aware_svg_css_converter_llm_api_handler()
+            # All organizations share the stored descriptions of icons, and one can repeat a text of the page.
+            shared = self.may_record_runs(context.organization_id)
             # page won't be in the context.frame_index_map, so the index is going to be 0
             skyvern_frame = await SkyvernFrame.create_instance(frame=frame, engine_selection=engine_selection)
             current_frame_index = context.frame_index_map.get(frame, 0)
@@ -4159,6 +4253,7 @@ class AgentFunction:
                             step=step,
                             llm_api_handler=svg_css_converter_llm_api_handler,
                             screenshot_admission=css_shape_screenshot_admission,
+                            shared=shared,
                         )
                         for elem, sf in eligible_css_shapes
                     ]
@@ -4181,6 +4276,7 @@ class AgentFunction:
                         svg_html=svg_html,
                         svg_key=svg_key,
                         llm_api_handler=svg_css_converter_llm_api_handler,
+                        shared=shared,
                     )
 
                 svg_representatives, svg_duplicates = _partition_svgs_by_cache_key(
@@ -4208,6 +4304,12 @@ class AgentFunction:
 
         Script generation moved to block-level via _generate_pending_script_for_block() in service.py.
         """
+
+    async def session_downloads(
+        self, *, organization_id: str, browser_session_id: str, run_id: str
+    ) -> list[SessionDownload]:
+        """The run's downloads that the browser session has begun and not stored, or has refused."""
+        return []
 
     async def post_action_execution(self, action: Action) -> None:
         pass

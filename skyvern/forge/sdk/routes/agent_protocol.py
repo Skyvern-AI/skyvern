@@ -39,7 +39,7 @@ from skyvern import analytics
 from skyvern._version import __version__
 from skyvern.analytics import get_oss_version
 from skyvern.config import settings
-from skyvern.constants import EMBER_RUN_CREATOR
+from skyvern.constants import EMBER_RUN_CREATOR, SCRUBBED_VALUE
 from skyvern.exceptions import (
     DisabledBlockExecutionError,
     MissingBrowserAddressError,
@@ -82,6 +82,7 @@ from skyvern.forge.sdk.artifact.storage.base import (
     artifact_filename_from_uri,
 )
 from skyvern.forge.sdk.core import skyvern_context
+from skyvern.forge.sdk.core.client_disconnect import cancel_on_disconnect
 from skyvern.forge.sdk.core.curl_converter import curl_to_http_request_block_params
 from skyvern.forge.sdk.core.permissions.permission_checker_factory import PermissionCheckerFactory
 from skyvern.forge.sdk.core.run_submission_gate import OPENAPI_SHED_RESPONSE, run_submission_slot
@@ -152,7 +153,7 @@ from skyvern.forge.sdk.routes.trigger_type import (
     workflow_run_trigger_type_from_user_agent,
 )
 from skyvern.forge.sdk.schemas.ai_suggestions import AISuggestionBase, AISuggestionRequest
-from skyvern.forge.sdk.schemas.files import UploadedFileSignedUrl
+from skyvern.forge.sdk.schemas.files import FilePages, UploadedFileSignedUrl
 from skyvern.forge.sdk.schemas.organizations import (
     GetOrganizationAPIKeysResponse,
     GetOrganizationsResponse,
@@ -206,9 +207,15 @@ from skyvern.forge.sdk.services.request_principal import (
     human_user_id,
     reject_non_admin_api_key_secret_access,
 )
-from skyvern.forge.sdk.services.request_reads import capture_run_status_links, note_artifact_reads
+from skyvern.forge.sdk.services.request_reads import (
+    RunStatusLinkCapture,
+    capture_run_status_links,
+    note_artifact_reads,
+    note_read,
+)
 from skyvern.forge.sdk.services.route_authorization import require_request_actions
 from skyvern.forge.sdk.settings_manager import SettingsManager
+from skyvern.forge.sdk.workflow.block_inputs import get_open_approval, record_answer
 from skyvern.forge.sdk.workflow.browser_profile_key import build_workflow_browser_session_storage_key_from_digest
 from skyvern.forge.sdk.workflow.code_block_warnings import code_block_warnings
 from skyvern.forge.sdk.workflow.definition_limits import WorkflowDefinitionLimitError, validate_identity_template_source
@@ -227,7 +234,14 @@ from skyvern.forge.sdk.workflow.models.parameter import (
     WorkflowParameterType,
     is_secret_input_parameter,
 )
-from skyvern.forge.sdk.workflow.models.tags import CallerType, TagSource, TagWriteContext
+from skyvern.forge.sdk.workflow.models.tags import (
+    EVENT_INPUTS_RUN_TAG_KEY,
+    EVERY_INPUT,
+    CallerType,
+    TagSource,
+    TagWriteContext,
+    event_inputs_of_run,
+)
 from skyvern.forge.sdk.workflow.models.validators import is_reserved_tag_key
 from skyvern.forge.sdk.workflow.models.workflow import (
     WORKFLOW_HUMAN_SAVE,
@@ -252,6 +266,7 @@ from skyvern.forge.sdk.workflow.service import (
     cap_action_payloads,
     capped_task_v1_response,
     capped_task_v2,
+    log_if_mask_changes_step_address,
     mask_redacted_inputs_in_actions,
     mask_redacted_inputs_in_step,
     mask_redacted_inputs_in_timeline,
@@ -335,12 +350,14 @@ from skyvern.schemas.workflows import (
 )
 from skyvern.services import (
     block_service,
+    file_pages_service,
     run_service,
     task_v1_service,
     task_v2_service,
     uploaded_file_service,
     workflow_service,
 )
+from skyvern.services.file_pages_service import FILE_NO_LONGER_AVAILABLE
 from skyvern.services.pdf_import_service import pdf_import_service
 from skyvern.services.strict_otp_terminalization import fail_unclaimed_strict_task_v2
 from skyvern.utils.content_disposition import build_attachment_disposition
@@ -3751,7 +3768,7 @@ async def convert_curl_to_http(
     except Exception as e:
         LOG.error(
             "Failed to convert curl command",
-            error=str(e),
+            error_type=type(e).__name__,
             organization_id=current_org.organization_id,
         )
         raise HTTPException(status_code=400, detail=f"Failed to convert curl command: {str(e)}")
@@ -4204,6 +4221,25 @@ async def get_artifact_content(
         media_type=media_type,
         headers=headers,
     )
+
+
+@base_router.get("/artifacts/{artifact_id}/pages", response_model=FilePages, include_in_schema=False)
+@base_router.get("/artifacts/{artifact_id}/pages/", response_model=FilePages, include_in_schema=False)
+async def get_artifact_pages(
+    request: Request,
+    artifact_id: str,
+    current_org: Organization = Depends(org_auth_service.get_current_org),
+    first_page: Annotated[int, Query(ge=1)] = 1,
+) -> FilePages:
+    artifact = await app.DATABASE.artifacts.get_artifact_by_id(
+        artifact_id=artifact_id, organization_id=current_org.organization_id
+    )
+    if not artifact:
+        raise HTTPException(status_code=404, detail=FILE_NO_LONGER_AVAILABLE)
+    await _authorize_artifact_read(artifact)
+    pages = await cancel_on_disconnect(request, file_pages_service.get_pages(artifact, first_page))
+    note_artifact_reads((artifact,))
+    return pages
 
 
 @base_router.get(
@@ -4951,6 +4987,13 @@ async def _cancel_workflow_run(
             detail=f"Workflow run not found {workflow_run_id}",
         )
 
+    # Looked up first, because the worker closes the step once its browser or its run is gone.
+    approval = (
+        await get_open_approval(workflow_run_id, organization_id)
+        if workflow_run.status == WorkflowRunStatus.paused
+        else None
+    )
+
     # A caller's registered browser is freed only by the worker's own release, so no new run can drive it while
     # the canceled worker is still attached.
     if workflow_run.browser_session_id and not is_external_cdp_session(
@@ -4977,6 +5020,7 @@ async def _cancel_workflow_run(
     except asyncio.CancelledError:
         await asyncio.shield(completion)
         raise
+    await record_answer(approval, organization_id, audit_actor)
 
 
 async def _continue_workflow_run(workflow_run_id: str, organization_id: str) -> None:
@@ -4992,7 +5036,10 @@ async def _continue_workflow_run(workflow_run_id: str, organization_id: str) -> 
             detail=f"Workflow run not found {workflow_run_id}",
         )
 
+    # Read before the run goes on, because its next step can be an approval too.
+    approval = await get_open_approval(workflow_run_id, organization_id)
     await app.WORKFLOW_SERVICE.mark_workflow_run_as_running(workflow_run_id)
+    await record_answer(approval, organization_id, get_request_principal())
 
 
 def _workflow_run_request_from_workflow_request(
@@ -5164,13 +5211,17 @@ async def retry_workflow_run(
         workflow_parameter.key: workflow_run_parameter.value
         for workflow_parameter, workflow_run_parameter in original_workflow_run_parameter_tuples
     }
-    original_run_metadata = None
+    if SCRUBBED_VALUE in original_workflow_run_parameters.values():
+        raise HTTPException(
+            status_code=http_status.HTTP_400_BAD_REQUEST,
+            detail="The inputs of this run have been removed, so it can't be retried. Start a new run instead.",
+        )
+    # If the tags can't be read, every input counts as filled by an event.
+    original_tags = {EVENT_INPUTS_RUN_TAG_KEY: EVERY_INPUT}
     try:
-        original_run_metadata = _user_writable_run_metadata(
-            await app.DATABASE.tags.get_active_grouped_tags_for_run(
-                workflow_run_id=original_workflow_run.workflow_run_id,
-                organization_id=current_org.organization_id,
-            )
+        original_tags = await app.DATABASE.tags.get_active_grouped_tags_for_run(
+            workflow_run_id=original_workflow_run.workflow_run_id,
+            organization_id=current_org.organization_id,
         )
     except Exception:
         LOG.warning(
@@ -5182,7 +5233,7 @@ async def retry_workflow_run(
     legacy_workflow_request = workflow_service.workflow_request_body_from_existing_run(
         workflow_run=original_workflow_run,
         parameters=original_workflow_run_parameters,
-        run_metadata=original_run_metadata,
+        run_metadata=_user_writable_run_metadata(original_tags),
     )
     if guarded_retry:
         legacy_workflow_request.otp_request_id = otp_request_id
@@ -5212,6 +5263,10 @@ async def retry_workflow_run(
                 ignore_inherited_workflow_system_prompt=original_workflow_run.ignore_inherited_workflow_system_prompt,
                 tag_write_context=_tag_write_context_from_caller(caller),
                 created_by=user_id,
+                # What a parent run passed on can come from a page, and the new run has no parent to tell so.
+                event_inputs=EVERY_INPUT
+                if original_workflow_run.parent_workflow_run_id
+                else event_inputs_of_run(original_tags, original_trigger_type),
             )
         except MissingBrowserAddressError as e:
             raise HTTPException(status_code=400, detail=str(e)) from e
@@ -6982,6 +7037,30 @@ async def _build_workflow_run_with_workflow_id(
     )
 
 
+async def _read_workflow_and_run(
+    workflow_run_id: str, current_org: Organization, cap_output_values: bool
+) -> tuple[WorkflowRunWithWorkflowResponse, RunStatusLinkCapture]:
+    # The route needs run read access; the agent definition it also returns needs agent read access.
+    if not await app.AGENT_FUNCTION.role_allows(get_request_principal(), "workflow.read"):
+        raise HTTPException(status_code=http_status.HTTP_403_FORBIDDEN, detail="Your role can't read this agent.")
+    with (
+        browser_session_artifact_read(get_request_principal()),
+        capture_run_status_links(splits_large_outputs=True) as captured,
+    ):
+        response = await run_service.coalesce_in_flight(
+            run_service.build_workflow_and_run_from_workflow_run_id,
+            current_org.organization_id,
+            workflow_run_id,
+            cap_output_values,
+        )
+    response = _copy_for_redaction(response)
+    await _redact_browser_session_addresses([response], current_org.organization_id)
+    response.workflow = response.workflow.model_copy(deep=True)
+    await _redact_inaccessible_workflow_credential_ids([response.workflow])
+    response = response.model_copy(update={"workflow": mask_workflow_for_api(response.workflow)})
+    return response, captured
+
+
 @base_router.get(
     "/workflows/runs/{workflow_run_id}",
     include_in_schema=False,
@@ -6996,24 +7075,9 @@ async def get_workflow_and_run_from_workflow_run_id(
     x_user_agent: Annotated[str | None, Header(include_in_schema=False)] = None,
 ) -> WorkflowRunWithWorkflowResponse:
     analytics.capture("skyvern-oss-agent-workflow-run-get")
-    # The route needs run read access; the agent definition it also returns needs agent read access.
-    if not await app.AGENT_FUNCTION.role_allows(get_request_principal(), "workflow.read"):
-        raise HTTPException(status_code=http_status.HTTP_403_FORBIDDEN, detail="Your role can't read this agent.")
-    with (
-        browser_session_artifact_read(get_request_principal()),
-        capture_run_status_links(splits_large_outputs=True) as captured,
-    ):
-        response = await run_service.coalesce_in_flight(
-            run_service.build_workflow_and_run_from_workflow_run_id,
-            current_org.organization_id,
-            workflow_run_id,
-            caps_run_response_values(x_user_agent),
-        )
-    response = _copy_for_redaction(response)
-    await _redact_browser_session_addresses([response], current_org.organization_id)
-    response.workflow = response.workflow.model_copy(deep=True)
-    await _redact_inaccessible_workflow_credential_ids([response.workflow])
-    response = response.model_copy(update={"workflow": mask_workflow_for_api(response.workflow)})
+    response, captured = await _read_workflow_and_run(
+        workflow_run_id, current_org, caps_run_response_values(x_user_agent)
+    )
     note_returned_run_status_links(response, captured)
     if captured.large_outputs is not None:
         return captured.large_outputs.response(response)  # type: ignore[return-value]
@@ -7255,6 +7319,12 @@ async def _workflows_for_reader(workflows: Sequence[Workflow], organization_id: 
     visible = [workflow_for_reader(workflow, organization_id) for workflow in workflows]
     await _redact_inaccessible_workflow_credential_ids(visible)
     return [mask_workflow_for_api(workflow) for workflow in visible]
+
+
+async def client_visible_workflow(workflow: Workflow) -> Workflow:
+    """A copy of a saved agent as its own organization reads it."""
+    [visible] = await _workflows_for_reader([workflow.model_copy(deep=True)], workflow.organization_id)
+    return visible
 
 
 async def _redact_inaccessible_workflow_credential_ids(workflows: Sequence[Workflow]) -> None:
@@ -7974,7 +8044,20 @@ async def delete_file(
     return Response(status_code=204)
 
 
-FILE_NO_LONGER_AVAILABLE = "File is no longer available"
+@base_router.get("/files/{file_id}/pages", response_model=FilePages, include_in_schema=False)
+@base_router.get("/files/{file_id}/pages/", response_model=FilePages, include_in_schema=False)
+async def get_file_pages(
+    request: Request,
+    file_id: str,
+    workflow_run_id: str,
+    current_org: Organization = Depends(org_auth_service.get_current_org),
+    first_page: Annotated[int, Query(ge=1)] = 1,
+) -> FilePages:
+    with browser_session_artifact_read(get_request_principal()):
+        upload = await file_pages_service.get_run_upload(file_id, workflow_run_id, current_org.organization_id)
+    pages = await cancel_on_disconnect(request, file_pages_service.get_pages(upload, first_page))
+    note_read("workflow_run", workflow_run_id, "uploaded_file", artifact_id=file_id)
+    return pages
 
 
 @base_router.get(
@@ -8342,6 +8425,8 @@ async def _flatten_workflow_run_timeline(
         ]
         final_workflow_run_block_timeline.extend(thought_timeline)
     final_workflow_run_block_timeline.sort(key=lambda x: as_utc(x.created_at), reverse=True)
-    return mask_redacted_inputs_in_timeline(
-        final_workflow_run_block_timeline, await redacted_input_values_for_stored_run(workflow_run_id)
+    marked_values = await redacted_input_values_for_stored_run(workflow_run_id)
+    await log_if_mask_changes_step_address(
+        final_workflow_run_block_timeline, marked_values, organization_id, workflow_run_id
     )
+    return mask_redacted_inputs_in_timeline(final_workflow_run_block_timeline, marked_values)

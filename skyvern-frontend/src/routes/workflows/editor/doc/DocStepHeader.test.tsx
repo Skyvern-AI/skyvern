@@ -75,7 +75,7 @@ const login = (label: string) =>
     parameter_keys: [],
   });
 
-// Row 1 is the element that holds the step's number; the title must be outside it and after it.
+// The lead is the element that holds the step's number and type; the title sits after it on the same header line.
 function header(label: string, nodes: ReturnType<typeof renderDoc>) {
   const id = nodes.find((n) => n.data.label === label)!.id;
   const step = document.querySelector(`[data-doc-node-id="${id}"]`)!;
@@ -86,7 +86,7 @@ function header(label: string, nodes: ReturnType<typeof renderDoc>) {
   return { step, row, tag };
 }
 
-function expectTitleBelow(row: Element, title: string) {
+function expectTitleAfter(row: Element, title: string) {
   const heading = screen.getByText(title);
   expect(row.contains(heading)).toBe(false);
   expect(
@@ -95,11 +95,11 @@ function expectTitleBelow(row: Element, title: string) {
 }
 
 describe("Doc step header", () => {
-  test("the number and type are on the first row, the title is a heading below, and the type label opens the step's actions", () => {
+  test("the number and type lead the header, the title is a heading after them, and the type label opens the step's actions", () => {
     const nodes = renderDoc([login("sample_login")]);
     const { row, tag } = header("sample_login", nodes);
     expect(row.textContent).toMatch(/^1Login/);
-    expectTitleBelow(row, "Sample login");
+    expectTitleAfter(row, "Sample login");
     // The title's text names both the heading and its button, as a browser computes it; Rename is the description.
     expect(screen.getByRole("heading", { name: "Sample login" })).toBeTruthy();
     expect(
@@ -117,7 +117,7 @@ describe("Doc step header", () => {
     expect(screen.getByRole("menuitem", { name: /Settings/ })).toBeTruthy();
   });
 
-  test("a default name has no title: editable, the title row offers Name this step; read-only, there is no title row", () => {
+  test("a default name has no title: editable, the title offers Name this step; read-only, the title is empty", () => {
     let nodes = renderDoc([login("login_1")]);
     let { step, row } = header("login_1", nodes);
     expect(row.nextElementSibling?.textContent).toBe("Name this step");
@@ -125,7 +125,7 @@ describe("Doc step header", () => {
     cleanup();
     nodes = renderDoc([login("login_1")], true);
     ({ step, row } = header("login_1", nodes));
-    expect(row.nextElementSibling).toBeNull();
+    expect(row.nextElementSibling?.textContent).toBe("");
     expect(step.textContent).not.toMatch(/login_1|Login 1|Name this step/);
   });
 
@@ -134,18 +134,20 @@ describe("Doc step header", () => {
     const { row, tag } = header("sample_login", nodes);
     expect(tag.tagName).toBe("SPAN");
     expect(tag.querySelector("svg")).toBeNull();
-    expectTitleBelow(row, "Sample login");
+    expectTitleAfter(row, "Sample login");
   });
 
-  test("a loop keeps its arrow on the first row, above its title", () => {
+  test("a loop keeps its arrow before the number, on its title's line", () => {
     const nodes = renderDoc([
       forLoop("each_row", null, [code("inner_step", null)]),
     ]);
     const { row } = header("each_row", nodes);
+    const arrow = screen.getByRole("button", { name: /^Collapse each_row/ });
+    expect(row.parentElement!.contains(arrow)).toBe(true);
     expect(
-      row.contains(screen.getByRole("button", { name: /^Collapse each_row/ })),
-    ).toBe(true);
-    expectTitleBelow(row, "Each row");
+      row.compareDocumentPosition(arrow) & Node.DOCUMENT_POSITION_PRECEDING,
+    ).toBeTruthy();
+    expectTitleAfter(row, "Each row");
   });
 
   test("an If step has the same order: number and type, then its title", () => {
@@ -160,10 +162,10 @@ describe("Doc step header", () => {
     const { row } = header("check_status", nodes);
     expect(row.textContent).toMatch(/^1Conditional/);
     expect(
-      row.contains(
+      row.parentElement!.contains(
         screen.getByRole("button", { name: /^(Collapse|Expand) (?!all$)/ }),
       ),
     ).toBe(true);
-    expectTitleBelow(row, "Check status");
+    expectTitleAfter(row, "Check status");
   });
 });

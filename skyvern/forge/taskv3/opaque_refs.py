@@ -10,7 +10,7 @@ from __future__ import annotations
 import hashlib
 import re
 from dataclasses import dataclass
-from typing import Any, Callable
+from typing import Any, Callable, Iterable
 from urllib.parse import unquote, unquote_plus, urlsplit
 
 import structlog
@@ -41,6 +41,7 @@ _CAMEL_BOUNDARY_RE = re.compile(r"(?<=[a-z0-9])(?=[A-Z])")
 _KEY_SEP_RE = re.compile(r"[^A-Za-z0-9]+")
 _URL_IN_TEXT_RE = re.compile(r"https?://[^\s'\"<>`]+", re.IGNORECASE)
 _TRAILING_PUNCTUATION = ".,;:!?)]}"
+_URL_SEPARATORS = "/?&#"
 # A JWT's own shape (three base64url segments joined by literal dots) identifies it as a signing
 # artifact regardless of which key or URL part carries it - ordinary path segments and query values
 # don't contain two internal dots surrounded by 10+ url-safe characters on each side. The header
@@ -134,11 +135,36 @@ def _is_high_entropy_blob(decoded: str) -> bool:
     )
 
 
+def url_spans_in_text(text: str) -> list[tuple[int, int]]:
+    """Where each URL that ``urls_in_text`` finds sits in ``text``, as (start, end) offsets."""
+    return [
+        (match.start(), match.start() + len(match.group(0).rstrip(_TRAILING_PUNCTUATION)))
+        for match in _URL_IN_TEXT_RE.finditer(text)
+    ]
+
+
 def urls_in_text(text: str) -> list[str]:
     """Every http(s) URL literal in free ``text``, with sentence punctuation split off the end the way
     ``OpaqueUrlRefs.mint_in_text`` splits it — one scan, so a reader that has to decide whether a URL
     was written by the caller sees exactly the URLs the masker would have seen."""
     return [match.group(0).rstrip(_TRAILING_PUNCTUATION) for match in _URL_IN_TEXT_RE.finditer(text)]
+
+
+def is_address_in_texts(address: str, texts: Iterable[str]) -> bool:
+    """Whether ``address`` comes from one of ``texts``: a literal comparison that reads no meaning in the text. The
+    beginning of a given address (cut at a sign such as / ? & #) and an address inside a longer one count too, but not a
+    cut inside a name, a value or a host. ``https://`` also matches ``http://`` in the text, and a missing scheme or last
+    slash makes no difference."""
+    bare = re.escape(address.strip().removeprefix("https://").rstrip("/"))
+    uncut = re.compile(rf"(?:https?://|(?<![\w./-])){bare}(?!_*[a-zA-Z0-9@]|[.:%-][a-zA-Z0-9])")
+    return any(uncut.search(text) for text in texts)
+
+
+def fill_in_names(text: str, names: Iterable[str], look_up: Callable[[str], Any]) -> str:
+    """Replace each of ``names`` in ``text`` by what ``look_up`` gives for it, in one pass, so that a value that was put
+    in isn't searched for names."""
+    longest_first = sorted(names, key=len, reverse=True)
+    return re.sub("|".join(map(re.escape, longest_first)), lambda name: look_up(name.group()), text)
 
 
 def _signing_values(part: str) -> list[tuple[str, str]]:
@@ -218,6 +244,15 @@ class OpaqueUrlRefs:
             if token in resolved:
                 resolved = resolved.replace(token, url)
         return resolved
+
+    def split_leading_token(self, address: str) -> tuple[str, str]:
+        """Split ``address`` into the link that its leading token stands for ("" if none) and the rest. mask() shows a
+        longer address of a known link that way; the rest must start with a separator, or the link must end with one."""
+        for token, url in self.refs.items():
+            rest = address.removeprefix(token)
+            if rest != address and (not rest or rest[0] in _URL_SEPARATORS or url[-1] in _URL_SEPARATORS):
+                return url, rest
+        return "", address
 
     def derive(self, url: str) -> str:
         """Give ``url`` the provenance of a payload ref — a redirect target reached through one — so the

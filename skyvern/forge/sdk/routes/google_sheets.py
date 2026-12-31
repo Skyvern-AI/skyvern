@@ -92,6 +92,7 @@ async def _mint_access_token(organization_id: str, credential_id: str, rejected_
             organization_id,
             credential_id,
             expected_version=secrets.credential_version if secrets is not None else None,
+            error=exc,
         )
         raise HTTPException(
             status_code=409,

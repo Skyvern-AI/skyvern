@@ -32,7 +32,7 @@ import { studioPanelId, studioTabId } from "./constants";
 import { paneLabel, paneMeta, railLabel } from "./paneMeta";
 import { WORKFLOW_AUTHORING_PANES, type StudioPaneId } from "./panes";
 import { useStudioNarrow } from "./useStudioNarrow";
-import { useStudioPaneIds, useStudioPanes } from "./useStudioPanes";
+import { useStudioAvailablePaneIds, useStudioPanes } from "./useStudioPanes";
 import { useStudioRunSignals } from "./useStudioRunSignals";
 import {
   useStudioShellContext,
@@ -116,7 +116,7 @@ export function StudioPaneToggles({
   // At phone width the pane switch under the stage picks panes; only the run
   // control (it holds Past Runs) stays up here.
   const narrow = useStudioNarrow();
-  const availablePaneIds = useStudioPaneIds();
+  const availablePaneIds = useStudioAvailablePaneIds();
   const paneIds = narrow
     ? availablePaneIds.filter((id) => id === "overview")
     : availablePaneIds;
@@ -205,6 +205,7 @@ export function StudioPaneToggles({
     document.getElementById(studioTabId(next))?.focus();
   };
 
+  if (paneIds.length === 0) return null;
   return (
     <nav
       aria-label="Studio panes"

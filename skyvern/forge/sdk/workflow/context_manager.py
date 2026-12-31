@@ -1,7 +1,10 @@
 import asyncio
+import bisect
 import copy
 import difflib
 import functools
+import heapq
+import itertools
 import json
 import os
 import re
@@ -9,18 +12,18 @@ import string
 import threading
 import weakref
 from collections import Counter
-from collections.abc import Awaitable, Callable, Collection, Iterable, Mapping, Sequence
+from collections.abc import Awaitable, Callable, Collection, Iterable, Iterator, Mapping, Sequence
+from collections.abc import Set as AbstractSet
 from contextlib import suppress
 from dataclasses import dataclass
 from datetime import datetime, timezone
 from http import HTTPStatus
-from typing import TYPE_CHECKING, Any, Literal, NoReturn, Self, overload
+from typing import TYPE_CHECKING, Any, Literal, NamedTuple, NoReturn, Self, overload
 
 import structlog
 from cachetools import TTLCache
 from jinja2 import Template, TemplateError
 from jinja2 import meta as jinja2_meta
-from jinja2.sandbox import SandboxedEnvironment
 from onepassword import ItemFieldType
 
 from skyvern.config import settings
@@ -49,8 +52,8 @@ from skyvern.forge.sdk.api.azure import AsyncAzureVaultClient
 from skyvern.forge.sdk.api.files import _sibling_filename, resolve_run_download_id
 from skyvern.forge.sdk.core import skyvern_context
 from skyvern.forge.sdk.credential_site_policy import LoginSite
-from skyvern.forge.sdk.db.enums import OrganizationAuthTokenType, WorkflowRunStatus
-from skyvern.forge.sdk.schemas.credentials import CredentialVaultType, PasswordCredential
+from skyvern.forge.sdk.db.enums import OrganizationAuthTokenType, WorkflowRunStatus, WorkflowRunTriggerType
+from skyvern.forge.sdk.schemas.credentials import CredentialType, CredentialVaultType, PasswordCredential
 from skyvern.forge.sdk.schemas.files import FileInfo
 from skyvern.forge.sdk.schemas.organizations import Organization
 from skyvern.forge.sdk.services.bitwarden import (
@@ -64,17 +67,21 @@ from skyvern.forge.sdk.services.credential.connected_bitwarden_credential_vault_
 )
 from skyvern.forge.sdk.services.credential.onepassword_credential_vault_service import (
     is_onepassword_card_secret_field,
+    onepassword_item_credential_type,
 )
 from skyvern.forge.sdk.services.credentials import (
     AzureVaultConstants,
     OnePasswordConstants,
     fetch_onepassword_item,
     format_resolved_lookup_context,
+    is_totp_sentinel,
+    is_unresolved_totp_placeholder,
     normalize_totp_config,
 )
 from skyvern.forge.sdk.services.onepassword_token_service import resolve_onepassword_token
 from skyvern.forge.sdk.services.request_principal import scoped_api_key_id_from_actor
 from skyvern.forge.sdk.workflow.block_notes import (
+    NOTES_SECTION_HEADER,
     block_opts_out_of_workflow_prompt,
     definition_step_notes,
     format_notes_section,
@@ -110,7 +117,21 @@ from skyvern.forge.sdk.workflow.models.parameter import (
     WorkflowParameterType,
     is_secret_input_parameter,
 )
-from skyvern.forge.sdk.workflow.page_derived_templates import RootClass, classify_roots
+from skyvern.forge.sdk.workflow.models.tags import (
+    EVENT_INPUTS_RUN_TAG_KEY,
+    EVERY_INPUT,
+    event_input_names,
+    event_inputs_of_run,
+)
+from skyvern.forge.sdk.workflow.page_derived_templates import (
+    NO_RENDER_RECORD,
+    PageDerivedRender,
+    RootClass,
+    classify_roots,
+    owner_render,
+    render_page_derived,
+    strip_segments,
+)
 from skyvern.forge.sdk.workflow.response_value_caps import is_non_completed_envelope
 from skyvern.schemas.emails import EmailTransport
 from skyvern.schemas.workflows import BlockStatus, BlockType
@@ -122,15 +143,22 @@ from skyvern.utils.redacted_input_values import (
 )
 from skyvern.utils.secret_redaction import (
     MIN_NUMERIC_SECRET_LENGTH,
+    MIN_SECRET_LENGTH,
     MIN_UNANCHORED_SECRET_LENGTH,
     collect_redactable_secret_values,
     collect_secret_values_at_any_length,
     is_redactable_secret_value,
 )
 from skyvern.utils.strings import canonical_uuid_or_original, generate_random_string, normalize_dns_name
-from skyvern.utils.templating import get_jinja_template_variable_roots, get_missing_variables
+from skyvern.utils.templating import (
+    WorkflowSandboxedEnvironment,
+    get_jinja_template_variable_roots,
+    get_missing_variables,
+)
 
 if TYPE_CHECKING:
+    from playwright.async_api import Page
+
     from skyvern.forge.sdk.workflow.models.block import SendEmailBlock
     from skyvern.forge.sdk.workflow.models.workflow import Workflow, WorkflowRunParameter
     from skyvern.webeye.browser_artifacts import DownloadBinding
@@ -281,7 +309,24 @@ class BlockOutcome:
     failure_reason: str | None
 
 
-jinja_sandbox_env = SandboxedEnvironment()
+@dataclass(frozen=True)
+class TrueCondition:
+    """A plain-language condition that was just found true, kept for the one block it leads to."""
+
+    checked_by: str
+    block_label: str
+    # As the check's model was given it, so a secret is still its placeholder.
+    text: str
+    # The tab and address the check ended on.
+    page: "Page"
+    url: str
+
+    def __deepcopy__(self, memo: dict[int, Any]) -> "TrueCondition":
+        # A copy of a running block must not copy its live page.
+        return self
+
+
+jinja_sandbox_env = WorkflowSandboxedEnvironment()
 
 RANDOM_SECRET_ID_PREFIX = "placeholder_"
 
@@ -313,11 +358,32 @@ _SAVED_SECRET_ID_RE = re.compile(
 )
 # A CVV is three digits.
 _MIN_SAVED_CREDENTIAL_VALUE_LENGTH = 3
+_VALUE_TYPE_BY_SAVED_FIELD = {
+    "username": "login_username",
+    "password": "login_password",
+    "totp": "login_code",
+    "totp_identifier": "login_code_address",
+    "secret_value": "saved_secret",
+}
 
 # Credential fields whose plaintext must never be legible in a stored screenshot or recording, so
 # they are visually masked regardless of the workflow's Mask Secrets opt-in. Expiry, cardholder
 # name, and brand are deliberately absent: they do not authorize a charge on their own.
 CARD_SECRET_FIELD_KEYS = frozenset({"card_number", "card_cvv"})
+
+
+# A card's expiry date as a form takes it in one field: 05/30, 05 / 2030, 0530, 2030-05.
+_EXPIRY_DATE_RE = re.compile(r"(\d{2})\s*(?:[/.-]\s*)?(?:20)?(\d{2})|20(\d{2})-(\d{2})")
+
+
+def _holds_secret_value(text: str, secret: str) -> bool:
+    """Whether typed text holds this secret value; a short one only as the whole text, as in a block's output."""
+    return secret in text if len(secret) >= SECRET_SUBSTRING_MIN_LENGTH else bool(secret) and secret == text
+
+
+def _ungrouped(value: object) -> str:
+    """A card number without the spaces or dashes between its groups."""
+    return re.sub(r"[\s-]", "", str(value or ""))
 
 
 @dataclass
@@ -342,6 +408,13 @@ def resolve_credential_parameter_binding(
     if not credential_id:
         raise InvalidCredentialId(credential_id)
     return credential_id
+
+
+def is_azure_login_left_empty(
+    parameter: AzureVaultCredentialParameter, resolve: Callable[[str | None], object]
+) -> bool:
+    """Whether the run names none of the login's secrets, so it starts without that login."""
+    return not any(resolve(key) for key in (parameter.username_key, parameter.password_key, parameter.totp_secret_key))
 
 
 _BROAD_DERIVED_SPAN_CHARS = 1024
@@ -374,9 +447,15 @@ def _shaped_canary(secret: str) -> str:
 
 
 def _render_swapped(
-    template: Template, template_data: Mapping[str, Any], referenced: set[str], secret: str, canary: str
+    template: Template,
+    template_data: Mapping[str, Any],
+    referenced: set[str],
+    secret: str,
+    canary: str,
+    *,
+    whole_only: bool = False,
 ) -> str:
-    swapped = {name: _swap_secret(template_data[name], secret, canary) for name in referenced}
+    swapped = {name: _swap_secret(template_data[name], secret, canary, whole_only=whole_only) for name in referenced}
     return template.render({**template_data, **swapped})
 
 
@@ -392,8 +471,12 @@ def _diff_spans(rendered: str, alternate: str, window: int) -> tuple[tuple[int, 
     )
 
 
-def _swap_secret(value: Any, secret: str, canary: str, ancestors: frozenset[int] = frozenset()) -> Any:
+def _swap_secret(
+    value: Any, secret: str, canary: str, ancestors: frozenset[int] = frozenset(), *, whole_only: bool = False
+) -> Any:
     if isinstance(value, str):
+        if whole_only:
+            return canary if value == secret else value
         return value.replace(secret, canary)
     if isinstance(value, (Mapping, list, tuple)):
         if id(value) in ancestors:
@@ -403,10 +486,12 @@ def _swap_secret(value: Any, secret: str, canary: str, ancestors: frozenset[int]
         ancestors = ancestors | {id(value)}
         if isinstance(value, Mapping):
             return {
-                _swap_secret(key, secret, canary, ancestors): _swap_secret(item, secret, canary, ancestors)
+                _swap_secret(key, secret, canary, ancestors, whole_only=whole_only): _swap_secret(
+                    item, secret, canary, ancestors, whole_only=whole_only
+                )
                 for key, item in value.items()
             }
-        return [_swap_secret(item, secret, canary, ancestors) for item in value]
+        return [_swap_secret(item, secret, canary, ancestors, whole_only=whole_only) for item in value]
     if isinstance(value, (int, float)) and not isinstance(value, bool) and str(value) == secret:
         return canary
     return value
@@ -422,6 +507,96 @@ def _held_only_by_login_identifiers(
     return value in collect_redactable_secret_values(login) and value not in collect_redactable_secret_values(other)
 
 
+def _readable_username_ids(secrets: Mapping[str, Any], username_secret_ids: Collection[str]) -> set[str]:
+    """The ids of the login usernames that an output shows. One that is also a hidden value, or has one inside it,
+    stays hidden: a mask inside it would show which part of it is the hidden value."""
+    if not username_secret_ids:
+        return set()
+    hidden = _secret_values_to_mask(secrets, username_secret_ids)
+    hidden_parts = _maskable_substrings(hidden)
+    return {
+        key
+        for key, value in secrets.items()
+        if key in username_secret_ids
+        and isinstance(value, str)
+        and value not in hidden
+        and not any(part in value for part in hidden_parts)
+    }
+
+
+def _username_only_values(secrets: Mapping[str, Any], username_secret_ids: Collection[str]) -> set[str]:
+    return {secrets[key] for key in _readable_username_ids(secrets, username_secret_ids)}
+
+
+def _secrets_below_redaction_floor(secrets: Mapping[str, Any], username_secret_ids: Collection[str]) -> set[str]:
+    return {
+        value
+        for key, value in secrets.items()
+        if key not in username_secret_ids
+        and isinstance(value, str)
+        and value
+        and value not in secrets
+        and not is_totp_sentinel(value)
+        and not is_redactable_secret_value(value, secrets)
+    }
+
+
+class _DerivedText(NamedTuple):
+    """What one secret changes in a rendered template."""
+
+    leaves: set[str]
+    segments: set[tuple[int, int]]
+    covering: tuple[int, int] | None
+    canary_render_failed: bool
+    canary_error: str | None
+
+
+def _derived_text(rendered: str, secret: str, render_with: Callable[[str], str]) -> _DerivedText:
+    coverings: list[tuple[int, int]] = []
+    segments: set[tuple[int, int]] = set()
+    alternates: list[str] = []
+    canary_error: str | None = None
+    window = _RESYNC_WINDOW_PER_SECRET_CHAR * len(secret) + _RESYNC_ANCHOR_CHARS
+    for canary in _canaries(secret):
+        try:
+            alternate = render_with(canary)
+        except Exception as exc:
+            canary_error = type(exc).__name__
+            continue
+        alternates.append(alternate)
+        if diff := _diff_spans(rendered, alternate, window):
+            coverings.append(diff[0])
+            segments.update(diff[1])
+    canary_render_failed = False
+    if canary_error is not None:
+        # A uniform canary loses the secret's punctuation (`split(':')` then raises); one that keeps it still
+        # observes which parts of the output the secret's letters and digits produced.
+        try:
+            shaped = render_with(_shaped_canary(secret))
+        except Exception:
+            # Nothing rendered without the real secret: fail closed.
+            canary_render_failed = True
+        else:
+            alternates.append(shaped)
+            if diff := _diff_spans(rendered, shaped, window):
+                coverings.append(diff[0])
+                segments.update(diff[1])
+    # A `| json` value reaches its consumer decoded, so its leaves are registered as whole values.
+    real_leaves = _json_leaves(rendered) or []
+    # Counted, not set membership: a derived leaf can equal an unrelated literal leaf.
+    leaves = (
+        set(real_leaves)
+        if canary_render_failed
+        else {
+            leaf for alternate in alternates for leaf in Counter(real_leaves) - Counter(_json_leaves(alternate) or ())
+        }
+    )
+    if canary_render_failed:
+        coverings = [(0, len(rendered))]
+    covering = (min(span[0] for span in coverings), max(span[1] for span in coverings)) if coverings else None
+    return _DerivedText(leaves, segments, covering, canary_render_failed, canary_error)
+
+
 def register_secret_derived_output(
     secrets: dict[str, Any],
     template: Template,
@@ -429,11 +604,13 @@ def register_secret_derived_output(
     template_data: Mapping[str, Any],
     rendered: str,
     *,
-    excluded_secret_ids: set[str] | None = None,
+    username_secret_ids: set[str],
     login_identifier_secret_ids: Collection[str] = (),
+    excluded_secret_ids: set[str] | None = None,
 ) -> None:
     """Register the span of `rendered` that changes when each secret is swapped for a canary, so redactors
-    fed from the `secrets` registry also match a secret a Jinja filter transformed (`{{ token|reverse }}`)."""
+    fed from the `secrets` registry also match a secret a Jinja filter transformed (`{{ token|reverse }}`).
+    The id of a value that depends on login usernames alone joins `username_secret_ids`."""
     source_secrets = (
         {key: value for key, value in secrets.items() if key not in excluded_secret_ids}
         if excluded_secret_ids
@@ -446,88 +623,116 @@ def register_secret_derived_output(
     referenced = jinja2_meta.find_undeclared_variables(parsed) & template_data.keys()
     if not referenced:
         return
+    blob: str | None
     try:
         # One serialization pass; JSON escapes per character, so a secret's escaped form is in the blob
         # exactly when the secret is in the data.
         blob = json.dumps([template_data[name] for name in referenced], default=str, ensure_ascii=False)
         present = {secret for secret in present if json.dumps(secret, ensure_ascii=False)[1:-1] in blob}
     except (TypeError, ValueError):
-        pass  # Unserializable data: check every secret.
+        blob = None  # Unserializable data: check every secret.
     if not present:
         return
-    for secret in present:
-        canaries = _canaries(secret)
-        coverings: list[tuple[int, int]] = []
-        segments: list[tuple[int, int]] = []
-        alternates: list[str] = []
-        canary_error: str | None = None
-        window = _RESYNC_WINDOW_PER_SECRET_CHAR * len(secret) + _RESYNC_ANCHOR_CHARS
-        for canary in canaries:
-            try:
-                alternate = _render_swapped(template, template_data, referenced, secret, canary)
-            except Exception as exc:
-                canary_error = type(exc).__name__
-                continue
-            alternates.append(alternate)
-            if diff := _diff_spans(rendered, alternate, window):
-                coverings.append(diff[0])
-                segments += diff[1]
-        canary_render_failed = False
-        if canary_error is not None:
-            # A uniform canary loses the secret's punctuation (`split(':')` then raises); one that keeps it still
-            # observes which parts of the output the secret's letters and digits produced.
-            try:
-                shaped = _render_swapped(template, template_data, referenced, secret, _shaped_canary(secret))
-            except Exception:
-                # Nothing rendered without the real secret: fail closed.
-                canary_render_failed = True
-            else:
-                alternates.append(shaped)
-                if diff := _diff_spans(rendered, shaped, window):
-                    coverings.append(diff[0])
-                    segments += diff[1]
-        # A `| json` value reaches its consumer decoded, so its leaves are registered as whole values.
-        real_leaves = _json_leaves(rendered)
-        if real_leaves:
-            # Counted, not set membership: a derived leaf can equal an unrelated literal leaf.
-            derived_leaves = (
-                set(real_leaves)
-                if canary_render_failed
-                else {
-                    leaf
-                    for alternate in alternates
-                    for leaf in Counter(real_leaves) - Counter(_json_leaves(alternate) or ())
-                }
+    username_only = _username_only_values(secrets, username_secret_ids)
+
+    def derived_text(secret: str, *, whole_only: bool = False) -> _DerivedText:
+        return _derived_text(
+            rendered,
+            secret,
+            lambda canary: _render_swapped(template, template_data, referenced, secret, canary, whole_only=whole_only),
+        )
+
+    def register_covering_span(derived: _DerivedText, span: tuple[int, int], *, from_username: bool) -> None:
+        if derived.canary_render_failed or span[1] - span[0] > _BROAD_DERIVED_SPAN_CHARS:
+            # Every redactor re-encodes registered values per call, so a broad span costs the rest of the run.
+            LOG.warning(
+                "Registering a broad secret-derived template span",
+                span_length=span[1] - span[0],
+                canary_render_failed=derived.canary_render_failed,
+                canary_error=derived.canary_error,
             )
-            for leaf in derived_leaves:
-                _register_secret_value(secrets, leaf)
-        if canary_render_failed:
-            coverings = [(0, len(rendered))]
-        if not coverings:
+        _register_derived_span(
+            secrets, rendered, *span, username_secret_ids=username_secret_ids, from_username=from_username
+        )
+
+    hidden_spans: list[tuple[int, int]] = []
+    hidden_leaves: set[str] = set()
+    for secret in present - username_only:
+        derived = derived_text(secret)
+        hidden_leaves |= derived.leaves
+        for leaf in derived.leaves:
+            _register_secret_value(secrets, leaf, username_secret_ids, from_username=False)
+        if derived.covering is None:
             continue
-        start, end = min(span[0] for span in coverings), max(span[1] for span in coverings)
         # Each changed segment protects the pieces a consumer may split out (a decoded `| json` list). The covering
         # span is registered too when failing closed or a segment is too short to register (`token|list|join('-')`).
-        protected = [_register_derived_span(secrets, rendered, *segment) for segment in set(segments)]
+        hidden_spans += derived.segments
+        protected = [
+            _register_derived_span(
+                secrets, rendered, *segment, username_secret_ids=username_secret_ids, from_username=False
+            )
+            for segment in derived.segments
+        ]
         # A slice of a login username can be too short to register, and its covering span would hide the unrelated
-        # text between slices. For a value only login usernames hold, the changed segments are registered without it.
+        # text between slices, so for a value only logins hold the changed segments are registered without it.
         if (
-            canary_render_failed
-            or not segments
+            derived.canary_render_failed
+            or not derived.segments
             or (
                 not all(protected)
                 and not _held_only_by_login_identifiers(source_secrets, secret, login_identifier_secret_ids)
             )
         ):
-            if canary_render_failed or end - start > _BROAD_DERIVED_SPAN_CHARS:
-                # Every redactor re-encodes registered values per call, so a broad span costs the rest of the run.
-                LOG.warning(
-                    "Registering a broad secret-derived template span",
-                    span_length=end - start,
-                    canary_render_failed=canary_render_failed,
-                    canary_error=canary_error,
-                )
-            _register_derived_span(secrets, rendered, start, end)
+            hidden_spans.append(derived.covering)
+            register_covering_span(derived, derived.covering, from_username=False)
+
+    usernames = present & username_only
+    if not usernames:
+        return
+    # A secret too short to register on its own (a PIN) still keeps the text it touches hidden.
+    for secret in _secrets_below_redaction_floor(source_secrets, username_secret_ids):
+        whole_only = len(secret) < SECRET_SUBSTRING_MIN_LENGTH
+        encoded = json.dumps(secret, ensure_ascii=False)
+        if blob is not None and (encoded if whole_only else encoded[1:-1]) not in blob:
+            continue
+        derived = derived_text(secret, whole_only=whole_only)
+        hidden_leaves |= derived.leaves
+        hidden_spans += derived.segments
+        if derived.covering is not None and (derived.canary_render_failed or not derived.segments):
+            hidden_spans.append(derived.covering)
+
+    hidden_spans.sort()
+    hidden_starts = [start for start, _ in hidden_spans]
+    furthest_ends = list(itertools.accumulate((end for _, end in hidden_spans), max))
+
+    def only_from_username(span: tuple[int, int]) -> bool:
+        start, end = _widened_span(rendered, *span)
+        if rendered[start:end] in username_only:
+            return True
+        # Text with only letters and digits between it and a hidden span counts as mixed with it.
+        start, end = _extended_over_word(rendered, start, end)
+        before = bisect.bisect_right(hidden_starts, end) - 1
+        return before < 0 or furthest_ends[before] < start
+
+    for secret in usernames:
+        derived = derived_text(secret)
+        for leaf in derived.leaves:
+            _register_secret_value(
+                secrets,
+                leaf,
+                username_secret_ids,
+                from_username=leaf in username_only or leaf not in hidden_leaves,
+            )
+        for segment in derived.segments:
+            _register_derived_span(
+                secrets,
+                rendered,
+                *segment,
+                username_secret_ids=username_secret_ids,
+                from_username=only_from_username(segment),
+            )
+        if derived.covering is not None and (derived.canary_render_failed or not derived.segments):
+            register_covering_span(derived, derived.covering, from_username=only_from_username(derived.covering))
 
 
 def _changed_segments(region: str, other: str, offset: int, window: int) -> list[tuple[int, int]]:
@@ -580,29 +785,126 @@ def _changed_segments(region: str, other: str, offset: int, window: int) -> list
     return segments
 
 
-def _register_derived_span(secrets: dict[str, Any], rendered: str, start: int, end: int) -> bool:
+def _extended_over_word(rendered: str, start: int, end: int) -> tuple[int, int]:
+    while start > 0 and rendered[start - 1].isalnum():
+        start -= 1
+    while end < len(rendered) and rendered[end].isalnum():
+        end += 1
+    return start, end
+
+
+def _widened_span(rendered: str, start: int, end: int) -> tuple[int, int]:
+    # A short fragment inside a word (`AUTH{{ token[:4] }}CODE`) would never match on its own.
+    if end - start < MIN_UNANCHORED_SECRET_LENGTH:
+        return _extended_over_word(rendered, start, end)
+    return start, end
+
+
+def _register_derived_span(
+    secrets: dict[str, Any],
+    rendered: str,
+    start: int,
+    end: int,
+    *,
+    username_secret_ids: set[str],
+    from_username: bool,
+) -> bool:
     """Register `rendered[start:end]`; False when it is too short to register."""
     if start >= end:
         return True
-    if end - start < MIN_UNANCHORED_SECRET_LENGTH:
-        # A short fragment inside a word (`AUTH{{ token[:4] }}CODE`) would never match on its own.
-        while start > 0 and rendered[start - 1].isalnum():
-            start -= 1
-        while end < len(rendered) and rendered[end].isalnum():
-            end += 1
-    return _register_secret_value(secrets, rendered[start:end])
+    start, end = _widened_span(rendered, start, end)
+    return _register_secret_value(secrets, rendered[start:end], username_secret_ids, from_username=from_username)
 
 
-def _register_secret_value(secrets: dict[str, Any], value: str) -> bool:
-    """Register `value`; False when it is too short to register."""
+def _register_secret_value(
+    secrets: dict[str, Any], value: str, username_secret_ids: set[str], *, from_username: bool
+) -> bool:
+    """Register `value`; False when it is too short to register. A value that only usernames hold gets a second id
+    when another secret yields it too, so it stays hidden wherever usernames are readable."""
     if not is_redactable_secret_value(value, secrets):
         return False
-    if value not in secrets.values():
+    holders = {key for key, held in secrets.items() if held == value}
+    if holders and (from_username or holders - _readable_username_ids(secrets, username_secret_ids)):
+        return True
+    secret_id = WorkflowRunContext.generate_random_secret_id()
+    while secret_id in secrets:
         secret_id = WorkflowRunContext.generate_random_secret_id()
-        while secret_id in secrets:
-            secret_id = WorkflowRunContext.generate_random_secret_id()
-        secrets[secret_id] = value
+    if from_username:
+        username_secret_ids.add(secret_id)
+    secrets[secret_id] = value
     return True
+
+
+def _secret_values_to_mask(secrets: Mapping[str, Any], excluded_secret_ids: Collection[str] | None = None) -> set[str]:
+    return {
+        value
+        for key, value in secrets.items()
+        if (excluded_secret_ids is None or key not in excluded_secret_ids) and isinstance(value, str) and value
+    }
+
+
+def _maskable_substrings(
+    secret_values: set[str],
+    redacted_inputs: Collection[str] = (),
+    shortest_secret: int = SECRET_SUBSTRING_MIN_LENGTH,
+) -> set[str]:
+    secrets = {secret for secret in secret_values if len(secret) >= shortest_secret}
+    return secrets.union(value for value in redacted_inputs if len(value) >= MIN_SECRET_LENGTH)
+
+
+def _places(text: str, value: str) -> Iterator[tuple[int, int]]:
+    start = text.find(value)
+    while start >= 0:
+        end = start + len(value)
+        following = text.find(value, start + 1)
+        if start < following < end:
+            # The distance between two overlapping places is a period of the value, so a further place at that
+            # distance needs only its last letters compared. A new search would compare the whole value each time.
+            step = value[start - following :]
+            while text.startswith(step, end):
+                end += len(step)
+            following = text.find(value, end - len(value) + 1)
+        yield start, end
+        start = following
+
+
+def _mask_text(text: str, mask: Callable[[str], str], substrings: set[str]) -> str:
+    # One value can be a part of another or overlap it, so each joined stretch of them gets one mask.
+    present = [value for value in substrings if value in text]
+    stretches: list[tuple[int, int]] = []
+    for start, stop in heapq.merge(*(_places(text, value) for value in present)):
+        if stretches and start < stretches[-1][1]:
+            stretches[-1] = (stretches[-1][0], max(stretches[-1][1], stop))
+        else:
+            stretches.append((start, stop))
+    masked: list[str] = []
+    end = 0
+    for start, stop in stretches:
+        masked += [text[end:start], mask(text[start:stop])]
+        end = stop
+    return "".join([*masked, text[end:]])
+
+
+def _mask_values(data: Any, mask: Callable[[str], str], secret_values: set[str], substrings: set[str]) -> Any:
+    if isinstance(data, str):
+        return mask(data) if data in secret_values else _mask_text(data, mask, substrings)
+    # Keys are masked as well as values: authored code is free to build {code: True}, and a
+    # key carrying a secret is as readable in stored output as a value carrying one. Two keys
+    # that both mask to the same string collapse into one entry, which is preferred to leaking.
+    if isinstance(data, dict):
+        return {
+            _mask_values(key, mask, secret_values, substrings): _mask_values(value, mask, secret_values, substrings)
+            for key, value in data.items()
+        }
+    if isinstance(data, list):
+        return [_mask_values(item, mask, secret_values, substrings) for item in data]
+    if isinstance(data, (int, float)) and not isinstance(data, bool):
+        # A numeric secret decoded from `| json` arrives as a number; the redactor's floor keeps counts and years.
+        text = str(data)
+        digits = text.lstrip("-").replace(".", "")
+        if text in secret_values and len(digits) >= MIN_NUMERIC_SECRET_LENGTH:
+            return mask(text)
+    return data
 
 
 def _json_leaves(rendered: str) -> list[str] | None:
@@ -653,7 +955,11 @@ class WorkflowRunContext:
     attempt_number: int = 1
     # The run's own outcome, set before the any-outcome block runs; the summary reports it over block statuses.
     run_status: WorkflowRunStatus | None = None
+    # Kept apart from values, like block_outcomes, so no template can see it.
+    true_condition: TrueCondition | None = None
     run_failure_reason: str | None = None
+    # The names of the inputs that an event filled in this run, set before its first block.
+    event_inputs: frozenset[str] = frozenset()
 
     @classmethod
     async def init(
@@ -686,6 +992,7 @@ class WorkflowRunContext:
         requested_by: str | None = None,
         powerbi_hop_tokens: Mapping[str, str] | None = None,
         powerbi_hop_refusals: Mapping[str, str] | None = None,
+        waiting_run_hides_usernames: bool = False,
     ) -> Self:
         denied_parameters = [
             parameter
@@ -725,6 +1032,7 @@ class WorkflowRunContext:
             requested_by=requested_by,
             powerbi_hop_tokens=powerbi_hop_tokens,
             powerbi_hop_refusals=powerbi_hop_refusals,
+            waiting_run_hides_usernames=waiting_run_hides_usernames,
         )
 
         if context := skyvern_context.current():
@@ -795,6 +1103,9 @@ class WorkflowRunContext:
             for label, value in block_outputs.items():
                 workflow_run_context.values[f"{label}_output"] = value
                 workflow_run_context.register_block_reference_variable(label, value, carried=True)
+            if context:
+                for password in skyvern_context.recorded_new_account_passwords(block_outputs):
+                    context.add_new_account_password(password)
 
         for secret_parameter in secret_parameters:
             if isinstance(secret_parameter, AWSSecretParameter):
@@ -808,6 +1119,13 @@ class WorkflowRunContext:
                     await workflow_run_context.register_onepassword_credential_parameter_value(
                         secret_parameter, organization
                     )
+            elif isinstance(secret_parameter, AzureVaultCredentialParameter) and is_azure_login_left_empty(
+                secret_parameter, workflow_run_context._resolve_parameter_value
+            ):
+                await workflow_run_context._enforce_scoped_credential_use(organization.organization_id)
+                # Null, as a blank saved login is. No vault is read, so no credential fetch is logged.
+                workflow_run_context.parameters[secret_parameter.key] = secret_parameter
+                workflow_run_context.values[secret_parameter.key] = None
             elif isinstance(secret_parameter, AzureVaultCredentialParameter):
                 async with record_credential_fetch(secret_parameter, CredentialVaultType.AZURE_VAULT):
                     await workflow_run_context.register_azure_vault_credential_parameter_value(
@@ -828,6 +1146,7 @@ class WorkflowRunContext:
                     await workflow_run_context.register_bitwarden_sensitive_information_parameter_value(
                         secret_parameter, organization
                     )
+        workflow_run_context.treat_code_addresses_as_usernames()
 
         for context_parameter in context_parameters:
             # All context parameters will be registered with the context manager during initialization but the values
@@ -857,6 +1176,7 @@ class WorkflowRunContext:
         requested_by: str | None = None,
         powerbi_hop_tokens: Mapping[str, str] | None = None,
         powerbi_hop_refusals: Mapping[str, str] | None = None,
+        waiting_run_hides_usernames: bool = False,
     ) -> None:
         self.workflow_title = workflow_title
         self.workflow_id = workflow_id
@@ -871,6 +1191,9 @@ class WorkflowRunContext:
         self.attempt_number = attempt_number
         self.workflow = workflow
         self.mask_secrets: bool = mask_secrets
+        self.waiting_run_hides_usernames = waiting_run_hides_usernames
+        # Runs whose outputs a block of this run copies once they end. The block adds the id before it starts the run.
+        self.awaited_run_ids: set[str] = set()
         # Joined raw workflow_system_prompt(s) from ancestor workflows (outermost
         # first) collected by walking workflow_run.parent_workflow_run_id at
         # execute_workflow time. Jinja-rendered on demand and concatenated with
@@ -919,15 +1242,24 @@ class WorkflowRunContext:
         self.page_derived_loop_labels: set[str] = set()
         # ContextParameter keys a page-derived loop wrote. Never cleared: the value outlives the loop.
         self.page_derived_context_keys: set[str] = set()
+        # ContextParameter keys that a loop wrote, and whether an event filled the list that it ran over.
+        self.event_filled_context_keys: dict[str, bool] = {}
         # Page-derived roots the effective workflow_system_prompt reads, set when it is resolved.
         self.workflow_system_prompt_page_roots: dict[str, RootClass] = {}
+        # The ``(is_page, text)`` runs of the effective workflow_system_prompt's parts, and by label of each block's
+        # notes as last rendered.
+        self._workflow_system_prompt_segments: list[tuple[tuple[bool, str], ...]] = []
+        self._block_notes_segments: dict[str, tuple[tuple[bool, str], ...]] = {}
         self._aws_client = aws_client
         self.organization_id: str | None = None
         self.browser_session_id: str | None = None
         self.include_secrets_in_templates: bool = False
         self.credential_totp_identifiers: dict[str, str] = {}
-        # Secret ids minted for the username slot of a login credential; never derived from a field name.
+        # Usernames of logins saved with a password, read by Task V3; narrower than `username_secret_ids`.
         self.login_identifier_secret_ids: set[str] = set()
+        # Ids that a run output leaves readable: a login's username, with or without a password, and text derived from
+        # usernames alone. `_readable_username_ids` leaves out the ones that stay hidden.
+        self.username_secret_ids: set[str] = set()
         # Secret ids minted for a card number or CVV, recorded where the vault field is known rather
         # than re-derived from the id, so the visual mask does not depend on parsing the id back.
         self.card_secret_ids: set[str] = set()
@@ -943,9 +1275,18 @@ class WorkflowRunContext:
         self.bitwarden_login_sites: dict[str, list[LoginSite]] = {}
         self.materialized_file_paths: dict[str, tuple[str, str]] = {}
         self.runtime_otp_values: set[str] = set()
+        # One-time codes that a person typed in the app, each with the placeholder that a model got for it, if any.
+        self.typed_code_placeholders: dict[str, str | None] = {}
+        # Code identifiers whose last wait in this run ended without a code, or whose last code a person typed.
+        self.ask_person_at_once_for: set[str] = set()
         # The live `secrets` and `runtime_otp_values` of every run started from this one; they outlive its context.
         self.started_run_secrets: list[tuple[dict[str, Any], set[str]]] = []
         self._failure_evidence_capture: _FailureEvidenceCapture | None = None
+
+    @property
+    def hides_usernames(self) -> bool:
+        """A run that waits for this one copies its outputs into its own, so its Mask Secrets setting counts too."""
+        return self.mask_secrets or self.waiting_run_hides_usernames
 
     @property
     def has_failure_evidence_capture(self) -> bool:
@@ -1110,6 +1451,8 @@ class WorkflowRunContext:
         }
 
     def mask_platform_smtp_for_agent(self, data: Any) -> Any:
+        # Every text for an agent step's model comes through here, so a password that v3 made stays its placeholder.
+        data = skyvern_context.redact_new_account_passwords(data)
         keys = self.platform_smtp_parameter_keys()
         placeholders = self.platform_smtp_placeholders()
         excluded = self.agent_unmasked_platform_secret_ids()
@@ -1292,13 +1635,26 @@ class WorkflowRunContext:
         raw = self._step_notes_by_label.get(label)
         return format_notes_section(self._render_block_notes(raw, label) if raw else None)
 
+    def customer_gave_address(self, label: str | None) -> bool:
+        """Whether the workflow's block ``label`` has its address from the customer, and not from a page."""
+        # Imported here because workflow blocks import the run context.
+        from skyvern.forge.sdk.workflow.models.block import BaseTaskBlock, get_all_blocks
+
+        blocks = get_all_blocks(self.workflow.workflow_definition.blocks) if self.workflow is not None else []
+        return any(
+            isinstance(block, BaseTaskBlock) and block.label == label and block.customer_gave_address(self)
+            for block in blocks
+        )
+
     def _render_block_notes(self, raw: str, label: str) -> str:
         """Keep page data and credentials unrendered; a note must never fail its step."""
+        # Notes that stay unrendered are their author's words only.
+        self._block_notes_segments[label] = ((False, raw),)
         if "{" not in raw:
             return raw
         try:
             template = jinja_sandbox_env.from_string(raw)
-            names = jinja2_meta.find_undeclared_variables(jinja_sandbox_env.parse(raw))
+            names = get_jinja_template_variable_roots(raw, jinja_sandbox_env)
             credential_keys = {
                 key
                 for key, parameter in self.parameters.items()
@@ -1317,7 +1673,7 @@ class WorkflowRunContext:
             template_data.update(
                 {key: value for key, value in self.get_block_metadata(label).items() if key in _LOOP_TEMPLATE_KEYS}
             )
-            if names - template_data.keys():
+            if names - template_data.keys() - jinja_sandbox_env.globals.keys():
                 return raw
             rendered = template.render(template_data)
             register_secret_derived_output(
@@ -1327,9 +1683,13 @@ class WorkflowRunContext:
                 template_data,
                 rendered,
                 excluded_secret_ids=self.agent_unmasked_platform_secret_ids(),
+                username_secret_ids=self.username_secret_ids,
                 login_identifier_secret_ids=self.login_identifier_secret_ids,
             )
-            return rendered.strip() or raw
+            if notes := rendered.strip():
+                render = render_page_derived(raw, rendered, jinja_sandbox_env, template_data, self, label)
+                self._block_notes_segments[label] = strip_segments(render.strict_segments or ((True, rendered),))
+            return notes or raw
         except Exception:
             LOG.warning(
                 "Block notes did not render; sending them unrendered",
@@ -1372,27 +1732,36 @@ class WorkflowRunContext:
         inherited = (
             self.inherited_workflow_system_prompt if isinstance(self.inherited_workflow_system_prompt, str) else None
         )
-        inherited_resolved = self.render_workflow_level_template(inherited) if inherited else None
-        own_resolved = self.render_workflow_level_template(own_raw) if own_raw else None
+        parts: list[str] = []
         self.workflow_system_prompt_page_roots = {}
+        self._workflow_system_prompt_segments = []
         for raw in (inherited, own_raw):
             if raw:
-                self.workflow_system_prompt_page_roots.update(
-                    classify_roots(
-                        jinja2_meta.find_undeclared_variables(jinja_sandbox_env.parse(raw)),
-                        self,
-                        None,
-                        jinja_sandbox_env,
-                    )
-                )
-        parts = [p for p in (inherited_resolved, own_resolved) if p]
+                part, render = self.render_workflow_level_template(raw)
+                self.workflow_system_prompt_page_roots.update(render.root_classes)
+                if part:
+                    parts.append(part)
+                    self._workflow_system_prompt_segments.append(render.strict_segments or ((True, part),))
         resolved = "\n\n".join(parts) if parts else None
         self._effective_workflow_system_prompt_cache = resolved
         self._effective_workflow_system_prompt_resolved = True
         return resolved
 
-    def render_workflow_level_template(self, raw_template: str) -> str:
-        """Render a Jinja template against workflow-scoped variables only.
+    def system_prompt_render(self, system_prompt: str, notes_label: str | None) -> PageDerivedRender:
+        """What a page or an event wrote in a task's system prompt, which is made of the workflow's prompt and of the
+        notes of the block ``notes_label``. Any other text has no known source."""
+        rules, notes = self._workflow_system_prompt_segments, self._block_notes_segments.get(notes_label or "")
+        section = [((False, f"{NOTES_SECTION_HEADER}\n"), *notes)] if notes else []
+        for parts in (rules, section, [*rules, *section]):
+            joined = [run for part in parts for run in ((False, "\n\n"), *part)][1:]
+            # Hidden as in the task row.
+            segments = tuple(skyvern_context.redact_new_account_passwords(joined))
+            if "".join(text for _, text in segments) == system_prompt:
+                return PageDerivedRender(status="marked", segments=segments, strict_segments=segments)
+        return NO_RENDER_RECORD
+
+    def render_workflow_level_template(self, raw_template: str) -> tuple[str, PageDerivedRender]:
+        """Render a Jinja template against workflow-scoped variables only, and tell what in it a page or an event wrote.
 
         Shared by every path that resolves the workflow-level workflow_system_prompt
         (block execution, script-path ai_extract) so both produce the same string —
@@ -1400,7 +1769,7 @@ class WorkflowRunContext:
         a workflow-wide prompt has no single "current block" to bind against.
         """
         if not raw_template:
-            return raw_template
+            return raw_template, owner_render(raw_template)
 
         template_data: dict[str, Any] = self.values.copy()
         template_data.setdefault("workflow_title", self.workflow_title)
@@ -1449,9 +1818,10 @@ class WorkflowRunContext:
             template_data,
             rendered,
             excluded_secret_ids=self.agent_unmasked_platform_secret_ids(),
+            username_secret_ids=self.username_secret_ids,
             login_identifier_secret_ids=self.login_identifier_secret_ids,
         )
-        return rendered
+        return rendered, render_page_derived(raw_template, rendered, jinja_sandbox_env, template_data, self, None)
 
     async def _should_include_secrets_in_templates(self) -> bool:
         """
@@ -1583,17 +1953,18 @@ class WorkflowRunContext:
             reverse=True,
         )
         tokens: list[str] = []
-        scan = text
-        while scan:
-            matched = False
-            for key in known_keys:
-                if scan.startswith(key):
-                    tokens.append(key)
-                    scan = scan[len(key) :]
-                    matched = True
-                    break
-            if not matched:
-                scan = scan[1:]
+        if not known_keys:
+            return tokens
+        # Every key starts with the prefix, so only its occurrences can match. Index instead of slicing: the
+        # text can be megabytes, and re-slicing the remainder per character is quadratic.
+        position = text.find(RANDOM_SECRET_ID_PREFIX)
+        while position >= 0:
+            key = next((key for key in known_keys if text.startswith(key, position)), None)
+            if key is None:
+                position = text.find(RANDOM_SECRET_ID_PREFIX, position + 1)
+            else:
+                tokens.append(key)
+                position = text.find(RANDOM_SECRET_ID_PREFIX, position + len(key))
         return tokens
 
     def _resolve_embedded_placeholders(self, text: str) -> str | None:
@@ -1690,48 +2061,88 @@ class WorkflowRunContext:
         Values shorter than SECRET_SUBSTRING_MIN_LENGTH mask only when they are the entire
         string; a short secret embedded inside a longer scalar is knowingly left unmasked.
         """
-        if not self.secrets:
-            return data
-
-        # Collect all non-empty string secret values
-        secret_values = {
-            value
-            for key, value in self.secrets.items()
-            if (excluded_secret_ids is None or key not in excluded_secret_ids) and isinstance(value, str) and value
-        }
-
+        secret_values = _secret_values_to_mask(self.secrets, excluded_secret_ids)
         if not secret_values:
             return data
+        return _mask_values(data, lambda _hidden: mask, secret_values, _maskable_substrings(secret_values))
 
-        if isinstance(data, str):
-            if data in secret_values:
-                return mask
-            result = data
-            # Longest first: a registered slice of a secret masked before it would leave the rest behind.
-            for secret in sorted(secret_values, key=len, reverse=True):
-                if len(secret) >= SECRET_SUBSTRING_MIN_LENGTH:
-                    result = result.replace(secret, mask)
-            return result
-        elif isinstance(data, (dict, list)):
+    def secrets_hidden_in_output(self) -> dict[str, Any]:
+        """The registered secrets that stay hidden in a run output: all of them except readable login usernames."""
+        readable = _readable_username_ids(self.secrets, self.username_secret_ids)
+        return {key: value for key, value in self.secrets.items() if key not in readable}
 
-            def mask_item(value: Any) -> Any:
-                if excluded_secret_ids is None:
-                    return self.mask_secrets_in_data(value, mask)
-                return self.mask_secrets_in_data(value, mask, excluded_secret_ids=excluded_secret_ids)
+    def mask_secrets_in_output(self, data: Any) -> Any:
+        """`mask_secrets_in_data` for a block's output, where a login's username is ordinary data."""
+        readable = _readable_username_ids(self.secrets, self.username_secret_ids)
+        return self.mask_secrets_in_data(data, excluded_secret_ids=readable)
 
-            # Keys are masked as well as values: authored code is free to build {code: True}, and a
-            # key carrying a secret is as readable in stored output as a value carrying one. Two keys
-            # that both mask to the same string collapse into one entry, which is preferred to leaking.
-            if isinstance(data, dict):
-                return {mask_item(key): mask_item(value) for key, value in data.items()}
-            return [mask_item(item) for item in data]
-        elif isinstance(data, (int, float)) and not isinstance(data, bool):
-            # A numeric secret decoded from `| json` arrives as a number; the redactor's floor keeps counts and years.
-            text = str(data)
-            digits = text.lstrip("-").replace(".", "")
-            if text in secret_values and len(digits) >= MIN_NUMERIC_SECRET_LENGTH:
-                return mask
-        return data
+    def mask_secrets_in_goal(self, text: str, preferred_parameter_keys: Collection[str]) -> str:
+        """`text` for an agent that can type placeholders: a hidden credential field shows as its placeholder, any
+        other secret as a mask, and readable login usernames as they are. With Mask Secrets on, every secret is a
+        mask."""
+        if self.mask_secrets:
+            return self.mask_secrets_in_data(text)
+        placeholders: dict[str, str] = {}
+        preferred: dict[str, str] = {}
+        hidden_secrets = self.secrets_hidden_in_output()
+        for secret_id, value in hidden_secrets.items():
+            if not isinstance(value, str) or value in self.runtime_otp_values or is_totp_sentinel(value):
+                continue
+            parameter_key = self.find_credential_parameter_key_for_secret(secret_id)
+            # The engines refuse to type the placeholder of a code or of the address that receives codes.
+            if parameter_key is None or is_unresolved_totp_placeholder(secret_id):
+                continue
+            placeholders.setdefault(value, secret_id)
+            if parameter_key in preferred_parameter_keys:
+                preferred.setdefault(value, secret_id)
+        placeholders |= preferred
+        secret_values = _secret_values_to_mask(hidden_secrets)
+        return _mask_values(
+            text,
+            lambda hidden: placeholders.get(hidden, "*****"),
+            secret_values,
+            _maskable_substrings(secret_values),
+        )
+
+    def without_placeholders(self, data: Any) -> Any:
+        """`data` an agent returned, with each placeholder of a readable login username turned into the username and
+        any other into a mask, because a later HTTP Request block would turn a placeholder into the real value."""
+        if self.mask_secrets:
+            return data
+        placeholders = {secret_id for secret_id in self.secrets if secret_id.startswith(RANDOM_SECRET_ID_PREFIX)}
+        usernames = _username_only_values(self.secrets, self.username_secret_ids)
+
+        def shown(placeholder: str) -> str:
+            value = self.secrets.get(placeholder)
+            return value if value in usernames else "*****"
+
+        return _mask_values(data, shown, placeholders, placeholders)
+
+    async def mask_secrets_in_data_off_loop(
+        self,
+        data: Any,
+        *,
+        redacted_inputs: bool = False,
+        shortest_secret: int = SECRET_SUBSTRING_MIN_LENGTH,
+        usernames_readable: bool = False,
+    ) -> Any:
+        """`mask_secrets_in_data`, or with `usernames_readable` `mask_secrets_in_output`, in a worker thread, for data
+        that only the caller holds."""
+        inputs = self.redacted_values - {""} if redacted_inputs else frozenset()
+
+        def values_to_mask() -> set[str]:
+            return _secret_values_to_mask(self.secrets_hidden_in_output() if usernames_readable else self.secrets)
+
+        while True:
+            secret_values = values_to_mask()
+            values = secret_values | inputs
+            if not values:
+                return data
+            substrings = _maskable_substrings(secret_values, inputs, shortest_secret)
+            masked = await asyncio.to_thread(_mask_values, data, lambda _hidden: "*****", values, substrings)
+            # Another block of the run can register a secret in the meantime.
+            if values_to_mask() == secret_values:
+                return masked
 
     def build_workflow_run_summary(self) -> dict[str, Any]:
         """
@@ -1864,13 +2275,104 @@ class WorkflowRunContext:
         self.secrets[secret_id] = secret_value
         return secret_id
 
+    def _register_username_id(self, secret_id: str) -> None:
+        if not self.hides_usernames:
+            self.username_secret_ids.add(secret_id)
+
+    def register_secret_form(self, value: str, form: str) -> str:
+        """Register `form`, a second copy or spelling of the saved `value`. It counts as a username if `value` does."""
+        from_username = value in _username_only_values(self.secrets, self.username_secret_ids)
+        secret_id = self.register_secret_value(form)
+        if from_username:
+            self.username_secret_ids.add(secret_id)
+        return secret_id
+
+    def is_text_made_from_usernames(self, value: str) -> bool:
+        """Whether `value` is registered only because a template made it from login usernames, not as a saved field."""
+        secret_ids = {secret_id for secret_id, held in self.secrets.items() if held == value}
+        return (
+            bool(secret_ids)
+            and secret_ids <= _readable_username_ids(self.secrets, self.username_secret_ids)
+            and not any(self.find_credential_parameter_key_for_secret(secret_id) for secret_id in secret_ids)
+        )
+
+    def treat_code_addresses_as_usernames(self) -> None:
+        """The address a login gets its sign-in codes at is often a username of the run, saved a second time."""
+        usernames = {self.secrets[secret_id] for secret_id in self.username_secret_ids}
+        for parameter_key in self.credential_totp_identifiers:
+            fields = self.values.get(parameter_key)
+            secret_id = fields.get("totp_identifier") if isinstance(fields, dict) else None
+            if secret_id in self.secrets and self.secrets[secret_id] in usernames:
+                self.username_secret_ids.add(secret_id)
+
+    def types_by_secret_value(self, codes: Collection[str]) -> dict[str, set[str]]:
+        """What each of `codes` and of this run's secret values is, in words that a log line can carry."""
+        type_by_id = dict.fromkeys(secret_input_placeholders(self), "secret_input")
+        type_by_id |= dict.fromkeys(self.card_secret_ids.difference(self.typed_code_placeholders.values()), "card")
+        for parameter_key, fields in self.values.items():
+            if not isinstance(fields, dict) or not self.is_registered_credential_parameter_key(parameter_key):
+                continue
+            for field, secret_id in fields.items():
+                # The id under `totp` holds a marker; the authenticator key has an id of its own.
+                value_id = self.totp_secret_value_key(secret_id) if field == "totp" else secret_id
+                type_by_id.setdefault(value_id, _VALUE_TYPE_BY_SAVED_FIELD.get(field.lower(), "other_saved_field"))
+        types = {code: {"login_code"} for code in codes}
+        for secret_id, value_type in type_by_id.items():
+            if isinstance(value := self.secrets.get(secret_id), str):
+                types.setdefault(value, set()).add(value_type)
+        for value in self.secrets.values():
+            if isinstance(value, str):
+                types.setdefault(value, {"other"})
+        return types
+
+    def snapshot_for_render(self) -> Self:
+        """A context a worker thread can render against while the run goes on: it owns every registry a render
+        iterates or writes to. Values are copied one level deep, enough for the credential fields."""
+        snapshot = copy.copy(self)
+        snapshot.secrets = self.secrets.copy()
+        snapshot.username_secret_ids = self.username_secret_ids.copy()
+        snapshot.parameters = self.parameters.copy()
+        snapshot.values = {
+            key: value.copy() if isinstance(value, dict) else value for key, value in self.values.items()
+        }
+        snapshot._platform_smtp_secret_ids = self._platform_smtp_secret_ids.copy()
+        return snapshot
+
+    def register_derived_secret_values(self, values: Iterable[tuple[str, bool]]) -> None:
+        """Register each value with whether it was derived from login usernames alone."""
+        for value, from_username in values:
+            _register_secret_value(self.secrets, value, self.username_secret_ids, from_username=from_username)
+
     def register_runtime_otp_value(self, value: str) -> None:
         if not value:
             return
         self.runtime_otp_values.add(value)
-        if value in self.secrets.values():
+        if value in self.secrets_hidden_in_output().values():
             return
         self.secrets[self.generate_random_secret_id()] = value
+
+    def register_typed_code(self, code: str) -> None:
+        self.register_runtime_otp_value(code)
+        self.typed_code_placeholders.setdefault(code, None)
+
+    def typed_code_placeholder(self, code: str) -> str | None:
+        """What a model gets for a one-time code that a person typed in the app; None for any other value."""
+        if code not in self.typed_code_placeholders:
+            return None
+        placeholder = self.typed_code_placeholders[code]
+        if placeholder is None:
+            placeholder = self.typed_code_placeholders[code] = self.register_secret_value(code)
+            self.card_secret_ids.add(placeholder)
+        return placeholder
+
+    def secret_input_placeholder(self, identifier: str) -> str | None:
+        """The placeholder of the secret input that holds this email address, phone number, or other identifier."""
+        secret_inputs = secret_input_placeholders(self)
+        wanted = normalize_identifier(identifier)
+        for placeholder, secret in self.secrets.items():
+            if placeholder in secret_inputs and normalize_identifier(str(secret)) == wanted:
+                return placeholder
+        return None
 
     async def _get_credential_vault_and_item_ids(self, credential_id: str) -> tuple[str, str]:
         """
@@ -2037,8 +2539,11 @@ class WorkflowRunContext:
                 self.values[parameter.key][field_key] = secret_id
                 if is_card_secret:
                     self.card_secret_ids.add(secret_id)
-                if isinstance(credential, PasswordCredential) and key == "username" and credential.password:
-                    self.login_identifier_secret_ids.add(secret_id)
+                if isinstance(credential, PasswordCredential):
+                    if key == "username" and credential.password:
+                        self.login_identifier_secret_ids.add(secret_id)
+                    if key == "username":
+                        self._register_username_id(secret_id)
 
         if isinstance(credential, PasswordCredential) and credential.totp:
             random_secret_id = self.generate_random_secret_id()
@@ -2421,12 +2926,20 @@ class WorkflowRunContext:
                     self._add_secret_parameter_value(parameter, "card_cvv", field.value)
                 else:
                     # this will be the username, password or other fields
-                    self._add_secret_parameter_value(
+                    is_card_secret = is_onepassword_card_secret_field(item, field)
+                    secret_id = self._add_secret_parameter_value(
                         parameter,
                         field.id.replace(" ", "_"),
                         field.value,
-                        card_secret=is_onepassword_card_secret_field(item, field),
+                        card_secret=is_card_secret,
                     )
+                    if (
+                        field.id == "username"
+                        and not field.section_id
+                        and not is_card_secret
+                        and onepassword_item_credential_type(item) == CredentialType.PASSWORD
+                    ):
+                        self._register_username_id(secret_id)
 
         # Secure Note support
         if item.notes:
@@ -2716,6 +3229,7 @@ class WorkflowRunContext:
                 # username secret
                 username_secret_id = f"{random_secret_id}_username"
                 self.secrets[username_secret_id] = secret_credentials[BitwardenConstants.USERNAME]
+                self._register_username_id(username_secret_id)
                 password_secret_id = f"{random_secret_id}_password"
                 self.secrets[password_secret_id] = secret_credentials[BitwardenConstants.PASSWORD]
                 if secret_credentials[BitwardenConstants.PASSWORD]:
@@ -2803,6 +3317,7 @@ class WorkflowRunContext:
             username_secret_id = f"{random_secret_id}_username"
             self.secrets[username_secret_id] = secret_username
             self.login_identifier_secret_ids.add(username_secret_id)
+            self._register_username_id(username_secret_id)
             # password secret
             password_secret_id = f"{random_secret_id}_password"
             self.secrets[password_secret_id] = secret_password
@@ -3327,7 +3842,7 @@ class WorkflowRunContext:
 
     def _add_secret_parameter_value(
         self, parameter: Parameter, key: str, value: str, *, card_secret: bool = False
-    ) -> None:
+    ) -> str:
         if parameter.key not in self.values:
             raise ValueError(f"{parameter.key} is missing")
 
@@ -3337,6 +3852,7 @@ class WorkflowRunContext:
         self.values[parameter.key][key] = secret_id
         if card_secret or key in CARD_SECRET_FIELD_KEYS:
             self.card_secret_ids.add(secret_id)
+        return secret_id
 
     @staticmethod
     def _normalize_secret_field_key(key: str) -> str:
@@ -3403,8 +3919,28 @@ class _BrowserRun:
 
     run_id: str
     secrets: dict[str, Any]
-    runtime_otp_values: set[str]
+    runtime_otp_values: AbstractSet[str]
     redacted_values: frozenset[str]
+
+    def secret_values(self) -> set[str]:
+        saved = _saved_credential_values(self.secrets, self.runtime_otp_values)
+        # A short value that was pasted with a space also counts as pasted: in a URL the space is `%20`, whose
+        # last digit touches the value.
+        loaded = collect_secret_values_at_any_length(self.secrets, self.runtime_otp_values)
+        return saved | {
+            value for value in loaded if len(value) >= MIN_UNANCHORED_SECRET_LENGTH or value.strip() in saved
+        }
+
+
+class _BrowserUse:
+    """The runs and tasks that used a browser. Its files can hold the values of all of them."""
+
+    def __init__(self) -> None:
+        self.runs: list[_BrowserRun] = []
+        # The tasks' own sets, not copies: a task registers its codes and sign-in links after it got the browser.
+        self.task_codes: list[set[str]] = []
+        # Runs that got the browser without a context here, so their values are unknown.
+        self.unknown_run_ids: set[str] = set()
 
 
 class WorkflowContextManager:
@@ -3426,8 +3962,11 @@ class WorkflowContextManager:
         return _RetiredRedactionStore()
 
     @functools.cached_property
-    def _runs_by_browser(self) -> weakref.WeakKeyDictionary["BrowserState", list[_BrowserRun]]:
+    def _browser_uses(self) -> weakref.WeakKeyDictionary["BrowserState", _BrowserUse]:
         return weakref.WeakKeyDictionary()
+
+    def _browser_uses_of_run(self, workflow_run_id: str | None) -> list[_BrowserUse]:
+        return [use for use in self._browser_uses.values() if any(run.run_id == workflow_run_id for run in use.runs)]
 
     def _validate_workflow_run_context(self, workflow_run_id: str) -> None:
         if workflow_run_id not in self.workflow_run_contexts:
@@ -3461,6 +4000,7 @@ class WorkflowContextManager:
         attempt_number: int = 1,
         parent_workflow_run_id: str | None = None,
         requested_by: str | None = None,
+        trigger_type: WorkflowRunTriggerType | None = None,
     ) -> WorkflowRunContext:
         powerbi_hop_tokens: Mapping[str, str] = {}
         powerbi_hop_refusals: Mapping[str, str] = {}
@@ -3500,6 +4040,10 @@ class WorkflowContextManager:
                     workflow_run_id=workflow_run_id,
                     block_labels=refused_labels,
                 )
+        parent = self.workflow_run_contexts.get(parent_workflow_run_id or "")
+        waiting_run_hides_usernames = (
+            parent is not None and workflow_run_id in parent.awaited_run_ids and parent.hides_usernames
+        )
         workflow_run_context = await WorkflowRunContext.init(
             self.aws_client,
             organization,
@@ -3520,7 +4064,23 @@ class WorkflowContextManager:
             requested_by=requested_by,
             powerbi_hop_tokens=powerbi_hop_tokens,
             powerbi_hop_refusals=powerbi_hop_refusals,
+            waiting_run_hides_usernames=waiting_run_hides_usernames,
         )
+        if workflow_parameter_tuples:
+            # If the tags can't be read, every input counts as filled by an event.
+            run_tags = {EVENT_INPUTS_RUN_TAG_KEY: EVERY_INPUT}
+            try:
+                run_tags = await app.DATABASE.tags.get_active_grouped_tags_for_run(
+                    workflow_run_id=workflow_run_id, organization_id=organization.organization_id
+                )
+            except Exception:
+                LOG.warning(
+                    "Failed to read which inputs an event filled", workflow_run_id=workflow_run_id, exc_info=True
+                )
+            workflow_run_context.event_inputs = event_input_names(
+                event_inputs_of_run(run_tags, trigger_type),
+                (parameter.key for parameter, _ in workflow_parameter_tuples),
+            )
         self.workflow_run_contexts[workflow_run_id] = workflow_run_context
         # A started run can use its parent's browser, and that browser's network log is stored with the parent.
         ancestor_id = parent_workflow_run_id
@@ -3643,46 +4203,64 @@ class WorkflowContextManager:
             secret_values -= set(totp_values)
         return secret_values | task_secret_values
 
-    def saved_credential_values_for_run(self, workflow_run_id: str | None) -> set[str]:
-        """The secret values of the saved credentials that the run and the runs it started loaded, and the one-time
-        codes, whatever their length and Mask Secrets. Only for a scrub that checks where a value stands, such as
-        `saved_value_redactor`: a short value is also a part of unrelated words and numbers."""
+    def readable_usernames_for_run(self, workflow_run_id: str | None) -> set[str]:
+        """The login usernames that stay readable in the run's block outputs; none once its context is gone."""
+        context = self.workflow_run_contexts.get(workflow_run_id) if workflow_run_id else None
+        return _username_only_values(context.secrets, context.username_secret_ids) if context else set()
+
+    def saved_credential_values_for_run(
+        self, workflow_run_id: str | None, *, whole_browser_except: set[str] | None = None
+    ) -> set[str]:
+        """The saved credential values and one-time codes that the run and the runs it started loaded, whatever their
+        length or Mask Secrets: only for a scrub that checks where a value stands, as a short one is also a part of
+        unrelated words. For a HAR, `whole_browser_except` adds the saved values, and other secret values of 8 or more
+        characters, of every run and attempt that used the browser, except those in it, which the scrub replaces
+        everywhere, also inside a number."""
         context = self.redaction_inputs_for_run(workflow_run_id)
-        if context is None:
-            return set()
-        loaded = [(context.secrets, context.runtime_otp_values), *context.started_run_secrets]
-        return set().union(*(_saved_credential_values(secrets, codes) for secrets, codes in loaded))
+        loaded = [(context.secrets, context.runtime_otp_values), *context.started_run_secrets] if context else []
+        values: set[str] = set().union(*(_saved_credential_values(secrets, codes) for secrets, codes in loaded))
+        if whole_browser_except is not None:
+            for use in self._browser_uses_of_run(workflow_run_id):
+                for run in use.runs:
+                    values |= run.secret_values() - whole_browser_except
+        return values
 
     def note_browser_use(self, browser_state: "BrowserState", workflow_run_id: str | None) -> None:
-        if not workflow_run_id or (context := self.workflow_run_contexts.get(workflow_run_id)) is None:
+        if not workflow_run_id:
             return
-        runs = self._runs_by_browser.setdefault(browser_state, [])
-        if all(run.secrets is not context.secrets for run in runs):
-            runs.append(
-                _BrowserRun(workflow_run_id, context.secrets, context.runtime_otp_values, context.redacted_values)
+        use = self._browser_uses.setdefault(browser_state, _BrowserUse())
+        current = skyvern_context.current()
+        if current and all(codes is not current.runtime_secret_values for codes in use.task_codes):
+            use.task_codes.append(current.runtime_secret_values)
+        inputs = self.redaction_inputs_for_run(workflow_run_id)
+        if inputs is None:
+            # A run that only another run names here has not used the browser itself.
+            if current and current.workflow_run_id == workflow_run_id:
+                use.unknown_run_ids.add(workflow_run_id)
+        elif all(run.secrets is not inputs.secrets for run in use.runs):
+            use.runs.append(
+                _BrowserRun(workflow_run_id, inputs.secrets, inputs.runtime_otp_values, inputs.redacted_values)
             )
 
     def shared_browser_secret_values(self, browser_state: "BrowserState", workflow_run_id: str | None) -> set[str]:
-        """The secret values of all runs that used the browser, for a file that they all wrote into. Empty when no
-        other run used it: the run's own scrub covers its own values."""
+        """The secret values of all runs that used the browser, for a file that they all wrote into. Empty when only
+        this run used it and has no input marked redacted: then its own scrub covers its values."""
         if not settings.ENABLE_SECRET_ARTIFACT_REDACTION or not (
             settings.ENABLE_ARTIFACT_VALUE_SCRUB_ALL_RUNS or self.artifact_redaction_enabled(workflow_run_id)
         ):
             return set()
-        runs = self._runs_by_browser.get(browser_state, [])
-        if all(run.run_id == workflow_run_id for run in runs):
+        runs = self._browser_uses.get(browser_state, _BrowserUse()).runs
+        if all(run.run_id == workflow_run_id for run in runs) and not self.redacted_values_for_run(workflow_run_id):
             return set()
-        # The run's own scrub comes later. A shorter value replaced inside its sign-in link would hide the link from it.
-        values = self.get_secret_values_for_run(workflow_run_id) | self.runtime_secret_values_for_artifacts()
+        # The run's own scrub comes later. A shorter value replaced inside its sign-in link, or inside a password of a
+        # run that it started, would hide the rest from it.
+        values = (
+            self.get_secret_values_for_run(workflow_run_id)
+            | self.runtime_secret_values_for_artifacts(workflow_run_id)
+            | self.saved_credential_values_for_run(workflow_run_id)
+        )
         for run in runs:
-            saved = _saved_credential_values(run.secrets, run.runtime_otp_values)
-            values |= saved
-            # A short value that was pasted with a space also counts as pasted: in a URL the space is `%20`, whose
-            # last digit touches the value.
-            loaded = collect_secret_values_at_any_length(run.secrets, run.runtime_otp_values)
-            values.update(
-                value for value in loaded if len(value) >= MIN_UNANCHORED_SECRET_LENGTH or value.strip() in saved
-            )
+            values |= run.secret_values()
         return values
 
     def redacted_values_for_run(self, workflow_run_id: str | None) -> frozenset[str]:
@@ -3690,17 +4268,23 @@ class WorkflowContextManager:
         context = self.redaction_inputs_for_run(workflow_run_id)
         return context.redacted_values if context is not None else frozenset()
 
-    def redacted_values_for_browser(self, browser_state: "BrowserState", workflow_run_id: str | None) -> frozenset[str]:
-        """Values of the inputs marked redacted or secret of all runs that used the browser, for its network recording.
-        Raises for a run that is not known here: its values would stay in the recording."""
+    def redacted_values_for_browser(
+        self, browser_state: "BrowserState", workflow_run_id: str | None
+    ) -> set[frozenset[str]]:
+        """Values of the inputs marked redacted or secret, one set for each run that used the browser, for a file that
+        they all wrote into. Raises for a run that is not known here: its values would stay in the file."""
         if not settings.ENABLE_SECRET_ARTIFACT_REDACTION:
-            return frozenset()
-        runs = self._runs_by_browser.get(browser_state, [])
+            return set()
+        use = self._browser_uses.get(browser_state, _BrowserUse())
         context = self.redaction_inputs_for_run(workflow_run_id)
-        if context is None and workflow_run_id and all(run.run_id != workflow_run_id for run in runs):
-            raise WorkflowRunContextNotInitialized(workflow_run_id=workflow_run_id)
-        values = context.redacted_values if context is not None else frozenset()
-        return values.union(*(run.redacted_values for run in runs))
+        known_run_ids = {run.run_id for run in use.runs}
+        if context is not None and workflow_run_id:
+            known_run_ids.add(workflow_run_id)
+        for run_id in {workflow_run_id, *use.unknown_run_ids}:
+            if run_id and run_id not in known_run_ids:
+                raise WorkflowRunContextNotInitialized(workflow_run_id=run_id)
+        own = context.redacted_values if context is not None else frozenset()
+        return {own, *(run.redacted_values for run in use.runs)}
 
     def get_one_time_codes_for_run(self, workflow_run_id: str | None) -> set[str]:
         current_context = skyvern_context.current()
@@ -3710,20 +4294,44 @@ class WorkflowContextManager:
             # script generation emit a code fetch in place of the typed value.
             codes |= current_context.runtime_secret_values - current_context.model_hidden_values
         if workflow_run_id is not None and workflow_run_id in self.workflow_run_contexts:
-            codes |= self.workflow_run_contexts[workflow_run_id].runtime_otp_values
+            context = self.workflow_run_contexts[workflow_run_id]
+            codes |= context.runtime_otp_values
+            codes |= {placeholder for placeholder in context.typed_code_placeholders.values() if placeholder}
         return codes
 
-    def runtime_secret_values_for_artifacts(self) -> set[str]:
-        """Runtime-resolved secrets (e.g. a v3-resolved verification code) redact under the global
-        switch alone, regardless of a run's per-workflow mask-secrets opt-in. Covers only
-        engine-minted runtime values — customer-configured credential values stay governed by the
-        per-run opt-in, matching the step engine."""
+    def code_for_model(self, workflow_run_id: str | None, code: str) -> str:
+        """A placeholder that the run resolves if a person typed the code in the app, else the code itself."""
+        context = self.workflow_run_contexts.get(workflow_run_id) if workflow_run_id else None
+        return (context.typed_code_placeholder(code) if context is not None else None) or code
+
+    def is_typed_code(self, workflow_run_id: str | None, text: str) -> bool:
+        """Whether text is a one-time code that a person typed in the app for this run."""
+        context = self.workflow_run_contexts.get(workflow_run_id) if workflow_run_id else None
+        return context is not None and text in context.typed_code_placeholders
+
+    def typed_codes_hidden_from_model(self, workflow_run_id: str | None) -> set[str]:
+        """The typed codes that a model got a placeholder for, whatever Mask Secrets says. The floor for numbers
+        holds: a code of four or five digits can also be a year or a house number on the page."""
+        context = self.workflow_run_contexts.get(workflow_run_id) if workflow_run_id else None
+        if context is None:
+            return set()
+        return collect_redactable_secret_values(
+            {}, [code for code, placeholder in context.typed_code_placeholders.items() if placeholder]
+        )
+
+    def runtime_secret_values_for_artifacts(self, workflow_run_id: str | None = None) -> set[str]:
+        """Engine-minted runtime secrets, such as a v3-resolved verification code, redact under the global switch
+        alone; customer-configured credential values stay governed by the run's mask-secrets opt-in. With
+        `workflow_run_id`, for a file that a browser writes, also those of every task that used one of the run's
+        browsers."""
         if not settings.ENABLE_SECRET_ARTIFACT_REDACTION:
             return set()
         current_context = skyvern_context.current()
-        if current_context is None:
-            return set()
-        return collect_redactable_secret_values({}, otp_values=list(current_context.runtime_secret_values))
+        codes = set(current_context.runtime_secret_values) if current_context is not None else set()
+        if workflow_run_id is not None:
+            for use in self._browser_uses_of_run(workflow_run_id):
+                codes.update(*use.task_codes)
+        return collect_redactable_secret_values({}, otp_values=codes)
 
     def registered_placeholder_ids_for_run(self, workflow_run_id: str | None) -> frozenset[str]:
         """The run's resolvable placeholder ids, so redaction can exempt them by exact value.
@@ -3747,13 +4355,33 @@ class WorkflowContextManager:
         return frozenset(self.workflow_run_contexts[workflow_run_id].login_identifier_secret_ids)
 
     def is_card_secret_text(self, workflow_run_id: str | None, text: str | None) -> bool:
-        """Whether text names a card number or CVV held by this run, alone or among other placeholders."""
+        """Whether text holds a card number or CVV of this run, as its placeholder or as the value that a Code step
+        types, or is a one-time code that a person typed in the app: these are covered on the page whatever Mask
+        Secrets says."""
         if workflow_run_id is None or not isinstance(text, str) or not text:
             return False
         context = self.workflow_run_contexts.get(workflow_run_id)
-        return context is not None and any(
-            token in context.card_secret_ids for token in context.find_embedded_placeholder_tokens(text)
+        return context is not None and (
+            text in context.typed_code_placeholders
+            or any(token in context.card_secret_ids for token in context.find_embedded_placeholder_tokens(text))
+            or any(
+                _holds_secret_value(_ungrouped(text), _ungrouped(context.secrets.get(secret_id)))
+                for secret_id in context.card_secret_ids
+            )
         )
+
+    def is_typed_secret_value(self, workflow_run_id: str | None, text: str) -> bool:
+        """Whether text that a Code step types holds the value of a secret of this run, or a card's expiry date."""
+        context = self.workflow_run_contexts.get(workflow_run_id) if workflow_run_id else None
+        if context is None:
+            return False
+        values = collect_secret_values_at_any_length(context.secrets)
+        expiry = _EXPIRY_DATE_RE.fullmatch(text.strip())
+        if expiry is not None:
+            month, year = expiry[1] or expiry[4], expiry[2] or expiry[3]
+            if not values.isdisjoint({month, month.lstrip("0")}) and not values.isdisjoint({year, f"20{year}"}):
+                return True
+        return any(_holds_secret_value(text, secret) for secret in values)
 
     def is_secret_text(self, workflow_run_id: str | None, text: str | None) -> bool:
         """Whether text names a secret held by this run, alone or among other placeholders."""

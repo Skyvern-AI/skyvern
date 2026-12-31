@@ -2,12 +2,21 @@ import re
 from collections.abc import Mapping
 from datetime import UTC, datetime
 from enum import StrEnum
-from typing import Annotated
+from typing import Annotated, NamedTuple
 
 from pydantic import AfterValidator, BaseModel, Field
 
+DEFAULT_EMAIL_SENDER = "hello@skyvern.com"
 GMAIL_ORGANIZE_UNCERTAIN_ERROR_CODE = "gmail_organize_uncertain"
 GMAIL_TRIGGER_EMAIL_UNAVAILABLE_ERROR_CODE = "gmail_trigger_email_unavailable"
+OUTLOOK_TRIGGER_EMAIL_UNAVAILABLE_ERROR_CODE = "outlook_trigger_email_unavailable"
+
+
+class OutlookTriggerEmail(NamedTuple):
+    message_id: str
+    # The ID of the folder in which the trigger found the email, or a well-known name such as `inbox`.
+    folder_id: str
+    counts_only: bool
 
 
 class EmailBodyFormat(StrEnum):
@@ -46,7 +55,7 @@ CONNECTED_ACCOUNT_OWNER_UNCONFIRMED_REASON = (
 )
 
 CONNECTED_ACCOUNT_EMBER_TEST_RUN_REASON = (
-    "Ember test runs can't use this Gmail account, including runs started with Test end-to-end; save the"
+    "Ember test runs can't use this {provider} account, including runs started with Test end-to-end; save the"
     " workflow and run it to use this account."
 )
 
@@ -84,15 +93,15 @@ ORGANIZE_MESSAGE_ID_REASON = (
     "any email in the mailbox. To change the email that started the run, turn on Use the email that started this "
     "agent (`trigger_email: true`)."
 )
-TRIGGER_EMAIL_NATIVE_ONLY_REASON = "trigger_email needs a Gmail account connected through Skyvern's own Google sign-in"
+TRIGGER_EMAIL_NATIVE_ONLY_REASON = "trigger_email needs a native Gmail or Outlook account"
 INBOX_FILTER_FIELDS = ("unread_only", "skip_label", "received_since_run_start", "received_after", "max_wait_seconds")
 INBOX_FILTERS_WITH_ONE_EMAIL_REASON = (
     "Unread only, skip label, received after and wait search the inbox, so they do not apply to one email: remove the "
     "message ID, or turn off Use the email that started this agent."
 )
 SKIP_KNOWN_SENDERS_REASON = (
-    "Leave people you know alone works on a step that organizes email in a Gmail account connected on the Integrations "
-    "page."
+    "Leave people you know alone works on a step that organizes email in a Gmail or Outlook account connected on "
+    "the Integrations page."
 )
 CHECKED_LABEL_REASON = (
     "checked_label needs a prompt, a time bound (received_after or newer_than_days), and a step that organizes email in "
@@ -177,8 +186,9 @@ class EmailMessage(BaseModel):
     subject: ProviderText = ""
     from_email: ProviderText = ""
     # A Google Group can put its own address in From; this is who sent the email to the group.
-    group_sender_email: str | None = Field(default=None, exclude=True)
+    group_sender_email: ProviderText | None = Field(default=None, exclude=True)
     is_from_colleague: bool = Field(default=False, exclude=True)
+    headers: list[tuple[str, str]] = Field(default_factory=list, exclude=True, repr=False)
     from_name: ProviderText | None = None
     to: list[ProviderText] = Field(default_factory=list)
     cc: list[ProviderText] = Field(default_factory=list)

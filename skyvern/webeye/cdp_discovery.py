@@ -29,7 +29,16 @@ _DISCOVERY_CANDIDATE_STAGGER_SECONDS = 0.3
 
 
 class CdpDiscoveryError(Exception):
-    """The endpoint yielded no websocket URL; ``__cause__`` says why. Messages never name the URL."""
+    """The endpoint yielded no websocket URL; ``__cause__`` or ``http_status`` says why. Messages never name the URL."""
+
+    def __init__(self, message: str, *, http_status: int | None = None) -> None:
+        super().__init__(message)
+        self.http_status = http_status
+
+
+def cdp_version_url(endpoint_url: str) -> str:
+    parts = urlsplit(endpoint_url)
+    return urlunsplit((parts.scheme, parts.netloc, f"{parts.path.rstrip('/')}/json/version", parts.query, ""))
 
 
 def fetch_discovery(
@@ -74,7 +83,9 @@ def fetch_discovery(
         connection.request("GET", urlunsplit(("", "", parts.path or "/", parts.query, "")), headers=request_headers)
         response = connection.getresponse()
         if response.status != 200:
-            raise ValueError(f"CDP discovery returned HTTP {response.status}")
+            raise CdpDiscoveryError(
+                f"the endpoint's /json/version returned HTTP {response.status}", http_status=response.status
+            )
         # A longer reply is cut mid-JSON and fails to parse below.
         body = response.read(DISCOVERY_MAX_BYTES)
     except (OSError, http.client.HTTPException) as error:
@@ -245,7 +256,9 @@ async def _fetch_discovery_through_proxy(
             await writer.drain()
             status_code, body = await _read_proxy_response(reader)
             if status_code != 200:
-                raise ValueError(f"CDP discovery returned HTTP {status_code}")
+                raise CdpDiscoveryError(
+                    f"the endpoint's /json/version returned HTTP {status_code}", http_status=status_code
+                )
             return dict(json.loads(body))
 
     proxy_scheme = urlsplit(proxy_url).scheme.lower()
@@ -317,9 +330,7 @@ async def resolve_websocket_url(
         raise CdpDiscoveryError("the CDP endpoint names no host")
 
     # Userinfo and query ride along, and no error names the URL: either can be the endpoint's credential.
-    version_url = urlunsplit(
-        (parsed.scheme, parsed.netloc, f"{parsed.path.rstrip('/')}/json/version", parsed.query, "")
-    )
+    version_url = cdp_version_url(endpoint_url)
     try:
         timeout = max(timeout_ms / 1000, 1)
         proxy_url = _environment_proxy(parsed)
@@ -339,6 +350,8 @@ async def resolve_websocket_url(
                 headers=headers,
                 proxy_url=proxy_url,
             )
+    except CdpDiscoveryError:
+        raise
     except Exception as exc:
         raise CdpDiscoveryError(f"could not read the endpoint's /json/version ({type(exc).__name__})") from exc
 

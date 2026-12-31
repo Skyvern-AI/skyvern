@@ -20,7 +20,8 @@ from aiohttp.helpers import parse_mimetype
 from aiohttp.resolver import DefaultResolver
 from yarl import URL
 
-from skyvern.exceptions import HttpException, InvalidUrl
+from skyvern.constants import MAX_IN_MEMORY_FILE_MB
+from skyvern.exceptions import DownloadFileMaxSizeExceeded, HttpException, InvalidUrl
 from skyvern.forge import app
 from skyvern.forge.sdk.core.http_request_authorization import GuardedHTTPHopResponse, with_call_redirect_policy
 from skyvern.utils.url_validators import (
@@ -474,6 +475,8 @@ async def aiohttp_request(
                 for field_name, file_path in files.items():
                     if not os.path.exists(file_path):
                         raise FileNotFoundError(f"File not found: {file_path}")
+                    if os.path.getsize(file_path) > MAX_IN_MEMORY_FILE_MB * 1024 * 1024:
+                        raise DownloadFileMaxSizeExceeded(MAX_IN_MEMORY_FILE_MB)
 
                     filename = os.path.basename(file_path)
                     async with aiofiles.open(file_path, "rb") as f:

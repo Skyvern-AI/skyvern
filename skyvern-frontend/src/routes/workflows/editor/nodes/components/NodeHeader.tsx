@@ -401,6 +401,9 @@ function NodeHeader({
   const startDemonstration = useRecordingLauncherStore(
     (state) => state.startDemonstration,
   );
+  const demonstrationUnavailableReason = useRecordingLauncherStore(
+    (state) => state.demonstrationUnavailableReason,
+  );
   const { getAutoplay, setAutoplay } = useAutoplayStore();
 
   useEffect(() => {
@@ -1206,7 +1209,8 @@ function NodeHeader({
     playInert || demonstrationPending || runBlock.isPending
       ? "Wait for the current run to finish"
       : !startDemonstration
-        ? "Ember can't start a demonstration right now"
+        ? (demonstrationUnavailableReason ??
+          "Ember can't start a demonstration right now")
         : null;
   const canRunDemonstrationPrefix = Boolean(
     demonstrationTarget &&

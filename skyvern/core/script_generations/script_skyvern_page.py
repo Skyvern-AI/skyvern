@@ -42,6 +42,7 @@ from skyvern.forge.sdk.api.files import (
     get_path_for_workflow_download_directory,
     list_files_in_directory,
     resolve_run_download_id,
+    wait_for_pending_renames,
 )
 from skyvern.forge.sdk.api.llm.api_handler_factory import get_org_aware_secondary_llm_api_handler
 from skyvern.forge.sdk.artifact.models import ArtifactType
@@ -54,6 +55,7 @@ from skyvern.forge.sdk.schemas.totp_codes import OTPType
 from skyvern.forge.sdk.services.credentials import generate_totp_code
 from skyvern.schemas.steps import AgentStepOutput
 from skyvern.services.otp_service import MAGIC_LINK_ANCHOR_GRACE, poll_otp_value
+from skyvern.services.otp_site_check import read_page_url
 from skyvern.utils.contained_effects import contained_effect
 from skyvern.utils.secret_redaction import redact_secrets_from_text
 from skyvern.utils.url_validators import validate_fetch_url
@@ -81,8 +83,10 @@ from skyvern.webeye.actions.responses import ActionFailure, ActionResult, Action
 from skyvern.webeye.browser_artifacts import DownloadBinding
 from skyvern.webeye.browser_engine import BrowserEngineSelection
 from skyvern.webeye.browser_state import BrowserState, get_browser_connection_loss, raise_if_browser_connection_lost
+from skyvern.webeye.native_downloads import new_downloads
 from skyvern.webeye.navigation import (
     default_navigation_settle,
+    explain_refused_redirect,
     navigate_with_retry,
     redact_url_secrets,
     revalidate_redirect_chain,
@@ -451,6 +455,7 @@ class ScriptSkyvernPage(SkyvernPage):
                             browser_session_id=context.browser_session_id,
                             attempt_started_at=attempt_started_at,
                         )
+                        await wait_for_pending_renames(download_dir)
                         files_after = (
                             list_files_in_directory(download_dir, attempt_started_at=attempt_started_at)
                             if local_files_before is not None
@@ -461,8 +466,8 @@ class ScriptSkyvernPage(SkyvernPage):
                         )
                         files_after += session_files_after or []
 
-                        new_file_paths = set(files_after) - set(
-                            (local_files_before or []) + (session_files_before or [])
+                        new_file_paths = new_downloads(
+                            files_after, (local_files_before or []) + (session_files_before or [])
                         )
                         if new_file_paths:
                             download_triggered = True
@@ -1007,6 +1012,8 @@ class ScriptSkyvernPage(SkyvernPage):
                     totp_verification_url=totp_url,
                     totp_identifier=totp_identifier,
                     expected_otp_type=OTPType.TOTP,
+                    page_url=read_page_url(self.page),
+                    otp_caller="cached_script",
                 )
                 if totp_value:
                     # use the totp verification code
@@ -1192,7 +1199,11 @@ class ScriptSkyvernPage(SkyvernPage):
                 )
                 break
             try:
-                response = await certificate_retry.goto(self.page, url, place="script", timeout=timeout, **kwargs)
+                response = await explain_refused_redirect(
+                    certificate_retry.goto(self.page, url, place="script", timeout=timeout, **kwargs),
+                    validate_fetch_url,
+                    self.page,
+                )
                 if settings.ENABLE_URL_VALIDATION:
                     await revalidate_redirect_chain(response, validate_fetch_url, self.page.goto)
                 await _get_scraped_page(self)._browser_state.record_navigation_result(None, url=url)
@@ -1281,7 +1292,7 @@ class ScriptSkyvernPage(SkyvernPage):
             settle=default_navigation_settle,
             log_url=redact_url_secrets(polled.value),
             stop_retrying=lambda: get_browser_connection_loss(_get_scraped_page(self)._browser_state) is not None,
-            browser_context=getattr(self.page, "context", None),
+            page=self.page,
         )
 
     @action_wrap(ActionType.SOLVE_CAPTCHA)

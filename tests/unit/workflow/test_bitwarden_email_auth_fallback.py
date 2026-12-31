@@ -145,6 +145,7 @@ async def test_org_email_bitwarden_auth_falls_back_to_global_credentials(
     stored = context.values["bitwarden_login"]
     assert stored["username"].endswith("_username")
     assert stored["password"].endswith("_password")
+    assert context.mask_secrets_in_output("fallback-user fallback-password") == "fallback-user *****"
 
 
 @pytest.mark.asyncio

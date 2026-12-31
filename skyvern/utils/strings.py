@@ -18,11 +18,26 @@ _UNTRUSTED_WEB_PAGE_DATA_SENTINELS = (
 )
 _NEUTRALIZED_UNTRUSTED_WEB_PAGE_DATA_SENTINEL = "UNTRUSTED_BLOCK_SENTINEL_REMOVED"
 
-# A `{` ends it, because `(600px<width) {` in a style sheet starts no tag.
+# A `{` ends it unless it starts a value, because `(600px<width) {` in a style sheet starts no tag.
 # Without the possessive `*+`, a tag of 2 MB takes gigabytes of memory.
-_HTML_TAG = re.compile(r"""<[a-zA-Z](?:"[^"]*"|'[^']*'|[^>{])*+""")
+_HTML_TAG = re.compile(r"""<[a-zA-Z](?:"[^"]*"|'[^']*'|[^>{]|(?<=[={])\{)*+""")
 # A number with too many digits is no character.
-_AMPERSAND = re.compile(r"&(?=(\w*[^\W_][;=]?)|#[0-9]{100})", re.ASCII)
+_AMPERSAND_IN_TAG = re.compile(r"&(?=(\w*[^\W_][;=]?)|#[0-9]{100})", re.ASCII)
+# A `<wbr>` only shows where a long address may break.
+_WBR = r"</?(?i:wbr)\b[^<>]*+>"
+# `&nbsp`, `&lt`, `&gt` and `&quot` end an address, because they often stand behind one.
+_REST_OF_ADDRESS = rf"(?:[^\s<>&]++|{_WBR}|&(?!nbsp|(?:[lg]t|quot)\b(?![^\s&;]*=)))*+"
+_TAG_OR_ADDRESS = re.compile(rf"{_HTML_TAG.pattern}|://(?:[^\s<>&/?#]++|{_WBR})++[/?#]{_REST_OF_ADDRESS}")
+# The `#` of `&#160;` starts no parameters.
+_PARAMETERS = re.compile(rf"(?<!&)[?#](?=[^\s<>=?#]++=){_REST_OF_ADDRESS}")
+_AMPERSAND_IN_PARAMETERS = re.compile(r"&(?=(\w+;)|\w\w)", re.ASCII)
+# A word that begins like the name of a character, as in `rules&regulations`, but not `&quotas is&quot` or
+# `&ltd.smith@example.com&gt`.
+_WORD = (
+    r"(?:cent|copy|curren|degr|divide|eth|macr|micro|not|para|pound|reg|sect|thorn|times)[a-z_]"
+    r"|ampli|(?:quot(?:e[ds]?|ations?|ing)|(?<=\w&)quotas?)(?![a-z])|gtm\b|lt[dv]\b(?!\.\w)|[A-Z]{3}"
+)
+_AMPERSAND = re.compile(rf"&(?=\w{{3,}}=|#[0-9]{{100}}|((?:{_WORD})\w*;?))", re.ASCII)
 
 
 def generate_random_string(length: int = 5) -> str:
@@ -100,14 +115,26 @@ def escape_page_attribute(value: str) -> str:
     return escape_page_text(value).replace('"', "&quot;").replace("\uff02", "&quot;")
 
 
+def _escape_unless_named(ampersand: re.Match[str]) -> str:
+    return "&" if ampersand[1] in html5 else "&amp;"
+
+
+def _escape_as_in_a_tag(part: re.Match[str]) -> str:
+    return _AMPERSAND_IN_TAG.sub(_escape_unless_named, part[0])
+
+
 def escape_ampersands(html: str) -> str:
-    """Escape each `&` in front of a word that is no character's name. Python's HTML parser before 3.13.4 reads
-    `&region=` in a link as `®ion=`."""
-    return _AMPERSAND.sub(lambda found: "&" if found[1] in html5 else "&amp;", html)
+    """Escape the `&` of addresses and words that a parser would read as characters: `?a=1&region` as `?a=1®ion`, and
+    `rules&regulations` as `rules®ulations`."""
+    html = _TAG_OR_ADDRESS.sub(_escape_as_in_a_tag, html)
+    html = _PARAMETERS.sub(lambda found: _AMPERSAND_IN_PARAMETERS.sub(_escape_unless_named, found[0]), html)
+    return _AMPERSAND.sub(_escape_unless_named, html)
 
 
 def escape_ampersands_in_tags(html: str) -> str:
-    return _HTML_TAG.sub(lambda tag: escape_ampersands(tag[0]), html)
+    """Escape each `&` in a tag that starts no character. Python's parser before 3.13.4 reads `&region=` there as
+    `®ion=`."""
+    return _HTML_TAG.sub(_escape_as_in_a_tag, html)
 
 
 def page_tree_forms(forms: Iterable[str]) -> set[str]:

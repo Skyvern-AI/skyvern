@@ -70,6 +70,7 @@ import { EXPERIMENT } from "@/util/onboarding/experimentConfig";
 import { isActivationRun } from "@/util/onboarding/rolloutGating";
 import { useOnboardingStateOptional } from "@/store/onboarding/useOnboardingState";
 import { workflowRunApiCommandOptions } from "@/util/apiCommands";
+import { getErrorDetail } from "@/util/getErrorDetail";
 import { parseHeaderJson } from "@/util/secretHeaders";
 import {
   getRecoveryGuidanceRetryContext,
@@ -456,16 +457,16 @@ function FallbackCredentialList({
         {fallbackCredentialIds.map((credentialId, index) => (
           <li
             key={credentialId}
-            className="flex min-w-0 items-center gap-2 rounded border border-slate-700/60 bg-slate-950/40 px-2 py-1.5 text-xs text-slate-200"
+            className="flex min-w-0 items-center gap-2 rounded border border-slate-700/60 bg-background/40 px-2 py-1.5 text-xs text-foreground dark:bg-slate-950/40 dark:text-slate-200"
           >
-            <span className="shrink-0 text-slate-400">{index + 1}.</span>
+            <span className="shrink-0 text-muted-foreground">{index + 1}.</span>
             <span className="truncate">
               {credentialNamesById.get(credentialId) ?? credentialId}
             </span>
           </li>
         ))}
       </ol>
-      <p className="text-xs text-slate-400">
+      <p className="text-xs text-muted-foreground">
         If the run fails {triggerText}, Skyvern retries it automatically with
         the next fallback.
       </p>
@@ -790,11 +791,10 @@ function RunWorkflowForm({
       );
     },
     onError: (error: AxiosError) => {
-      const detail = (error.response?.data as { detail?: string })?.detail;
       toast({
         variant: "destructive",
         title: "Failed to start agent run",
-        description: detail ?? error.message,
+        description: getErrorDetail(error),
       });
     },
   });
@@ -1200,17 +1200,19 @@ function RunWorkflowForm({
                     key={parameter.key}
                     className="flex flex-col gap-3 md:flex-row md:gap-16"
                   >
-                    <div className="w-full shrink-0 text-slate-50 md:w-72">
+                    <div className="w-full shrink-0 text-foreground md:w-72">
                       <div className="flex items-center gap-2 text-lg">
                         {title}
-                        <span className="text-sm text-slate-400">
+                        <span className="text-sm text-muted-foreground">
                           credential
                         </span>
                       </div>
-                      <h2 className="text-sm text-slate-400">{description}</h2>
+                      <h2 className="text-sm text-muted-foreground">
+                        {description}
+                      </h2>
                     </div>
                     <div className="w-full space-y-2">
-                      <div className="flex min-w-0 items-center gap-2 rounded border border-slate-700/60 bg-slate-950/40 px-2 py-1.5 text-xs text-slate-200">
+                      <div className="flex min-w-0 items-center gap-2 rounded border border-slate-700/60 bg-background/40 px-2 py-1.5 text-xs text-foreground dark:bg-slate-950/40 dark:text-slate-200">
                         <span className="min-w-0 truncate">
                           {credentialNamesById.get(primaryCredentialId) ??
                             primaryCredentialId}

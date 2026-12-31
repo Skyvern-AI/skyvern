@@ -50,7 +50,9 @@ from skyvern.forge import app
 from skyvern.forge.sdk.agents.skills import (
     EVERYONE_SKILL_LABEL,
     LOAD_SKILL_TOOL_NAME,
+    READ_SKILL_RESOURCE_DESCRIPTION,
     READ_SKILL_RESOURCE_TOOL_NAME,
+    SKILL_LIST_HEADER,
     SKILL_TOOL_NAMES,
     SkillLoadResult,
     SkillReadResult,
@@ -65,6 +67,7 @@ from skyvern.forge.sdk.api.llm.prompt_cache_envelope import CacheableSystemInstr
 from skyvern.forge.sdk.artifact.models import ArtifactType
 from skyvern.forge.sdk.core import skyvern_context
 from skyvern.forge.sdk.core.http_request_authorization import CALL_REDIRECT_POLICY, with_call_redirect_policy
+from skyvern.forge.sdk.db import unstored_run_texts
 from skyvern.forge.sdk.executor.run_liveness import run_write_authority
 from skyvern.forge.sdk.integrations.account_fit import block_fit, block_needs, connection_fit
 from skyvern.forge.sdk.integrations.catalog import IntegrationAction, IntegrationEntry, action_released
@@ -104,7 +107,6 @@ from skyvern.forge.sdk.workflow.models.agent_step_tools import (
     FAIL_ERROR_CODE_DESCRIPTION,
     FILES_DESCRIPTION,
     FINISH_DESCRIPTION,
-    READ_SKILL_RESOURCE_DESCRIPTION,
     RUN_BLOCK_TYPES,
     RUN_TOOL_DESCRIPTIONS,
     SAVED_BLOCK_ONLY_TOOLS,
@@ -171,7 +173,7 @@ _MAX_TRAIL_BYTES = 512 * 1024
 _TRAIL_WRITE_SECONDS = 2
 _PAGE_TITLE_SECONDS = 2
 _MASK = "*****"
-_Fact = str | list[dict[str, str]]
+_Fact = str | list[dict[str, str]] | dict[str, str | int]
 # Characters that render as nothing and that json.dumps(ensure_ascii=False) leaves raw; written as the escape
 # ensure_ascii would give, so hidden page text stays visible to the model.
 _INVISIBLE_ESCAPES = {
@@ -203,7 +205,6 @@ _FAIL_SCHEMA: dict[str, Any] = {
     "required": ["reason"],
     "additionalProperties": False,
 }
-_SKILL_LIST_HEADER = "load_skill(name) returns a skill's instructions and file list."
 _HIDDEN_SKILL_ARGUMENTS = json.dumps({"name": EVERYONE_SKILL_LABEL})
 
 
@@ -584,7 +585,7 @@ def _stored_view(state: _RunState, data: JsonValue) -> JsonValue:
     system_prompt = data.get("system_prompt")
     if isinstance(system_prompt, str):
         data["system_prompt"] = system_prompt.replace(
-            skill_list, "\n".join([_SKILL_LIST_HEADER, *session.public_catalog_lines()])
+            skill_list, "\n".join([SKILL_LIST_HEADER, *session.public_catalog_lines()])
         )
     items = [
         item
@@ -639,6 +640,8 @@ def _record_call(
         key: _scrubbed(state, fact)
         if isinstance(fact, str)
         else [{k: _scrubbed(state, v) for k, v in row.items()} for row in fact]
+        if isinstance(fact, list)
+        else fact
         for key, fact in (facts or {}).items()
     }
     state.calls.append({**call, "arguments": arguments, **redacted})
@@ -1598,6 +1601,9 @@ async def _run_child_block(
                 action_facts, finish_reason = await _child_action_facts(state, child_block_id, files, report["status"])
                 facts.update(action_facts)
                 note = {"finish_reason": finish_reason} if finish_reason else {}
+                limit = (report["output"] or {}).get("limit_reached")
+                if limit and report["status"] == BlockStatus.completed:
+                    facts["limit_reached"] = limit
             # Ahead of output, so the window that cuts a long output keeps them.
             report = {"status": report["status"], **facts, **note, **report}
             if (
@@ -1640,7 +1646,8 @@ async def _execute_child(child: Block, written: dict[str, Any], state: _RunState
             browser_session_id=state.browser_session_id,
         )
     output = _without_failure_category(result.output_parameter_value)
-    report = {"status": result.status, "output": output, "error": result.failure_reason}
+    error = unstored_run_texts.whole_reason(result.failure_reason)
+    report = {"status": result.status, "output": output, "error": error}
     return report, result.workflow_run_block_id
 
 
@@ -1965,7 +1972,7 @@ async def run_agent_step(
     model, run_config = resolve_agent_model(llm_key)
     state.skills = await _skill_session(state)
     if state.skills:
-        state.skill_list = f"{_SKILL_LIST_HEADER}\n{render_skills_catalog(state.skills)}"
+        state.skill_list = f"{SKILL_LIST_HEADER}\n{render_skills_catalog(state.skills)}"
     finish = _ending_tool("finish", FINISH_DESCRIPTION, block.data_schema, state, _record_answer)
     fail = _ending_tool("fail", *_fail_tool(error_code_mapping), state, _record_failure)
     tools = [*_tools(state), *(_skill_tools(state, state.skills) if state.skills else []), finish, fail]
@@ -2029,7 +2036,7 @@ async def run_agent_step(
                 "declared_error_code": error_code,
             }
         return {
-            "output": state.answer,
+            "output": skyvern_context.show_new_account_passwords(state.answer),
             "stop_reason": stop_reason,
             "tool_calls": state.calls,
             "usage": {

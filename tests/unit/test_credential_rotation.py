@@ -41,6 +41,7 @@ from skyvern.forge.sdk.workflow.credential_selection import (
     select_credential_for_run,
 )
 from skyvern.forge.sdk.workflow.models.parameter import (
+    AzureVaultCredentialParameter,
     ContextParameter,
     CredentialParameter,
     OutputParameter,
@@ -1114,6 +1115,20 @@ _DEFAULTED_CREDENTIAL_INPUT = _workflow_parameter("acct", WorkflowParameterType.
 )
 
 
+def _azure_login(secret_name: str) -> AzureVaultCredentialParameter:
+    now = datetime.now(UTC)
+    return AzureVaultCredentialParameter(
+        key="login",
+        azure_vault_credential_parameter_id="azc_1",
+        workflow_id="wf_test",
+        vault_name="vault",
+        username_key=secret_name,
+        password_key=secret_name,
+        created_at=now,
+        modified_at=now,
+    )
+
+
 @pytest.mark.parametrize(
     ("parameters", "parameter_values", "browser_profile_key", "expected_digest"),
     [
@@ -1167,6 +1182,32 @@ _DEFAULTED_CREDENTIAL_INPUT = _workflow_parameter("acct", WorkflowParameterType.
             None,
             build_browser_profile_key_digest("cred_b"),
         ),
+        (
+            [_workflow_parameter("user").model_copy(update={"default_value": "user_a"}), _azure_login("{{ user }}")],
+            {"user": ""},
+            None,
+            _account_digest("login=az:none"),
+        ),
+        (
+            [
+                _workflow_parameter("user", WorkflowParameterType.JSON),
+                _azure_login("{{ user.name | default('user_a') }}"),
+            ],
+            {"user": '{"name": ""}'},
+            None,
+            None,
+        ),
+        (
+            [
+                _workflow_parameter("user"),
+                _workflow_parameter("no_user"),
+                _azure_login("{{ '' if no_user == 'true' else user }}"),
+            ],
+            {"user": "user_a", "no_user": True},
+            None,
+            None,
+        ),
+        ([_workflow_parameter("user"), _azure_login("{{ user }}")], {"user": ""}, "{{ user }}", None),
     ],
     ids=[
         "pool_key_with_delimiter",
@@ -1179,13 +1220,17 @@ _DEFAULTED_CREDENTIAL_INPUT = _workflow_parameter("acct", WorkflowParameterType.
         "profile_key_equal_to_the_account_segment_splits_digest",
         "credential_parameter_reading_workflow_input_counts_once",
         "pool_with_default_credential_input",
+        "azure_login_left_empty_is_not_the_default_account",
+        "azure_login_left_empty_in_json_text_is_not_the_default_account",
+        "azure_login_switched_off_by_json_true_is_not_the_named_account",
+        "azure_login_left_empty_with_the_profile_key_is_not_refused",
     ],
 )
 def test_managed_browser_profile_digest_separates_accounts(
     parameters: list[Parameter],
     parameter_values: dict[str, str],
     browser_profile_key: str | None,
-    expected_digest: str,
+    expected_digest: str | None,
 ) -> None:
     workflow = SimpleNamespace(
         browser_profile_key=browser_profile_key,
@@ -1193,7 +1238,10 @@ def test_managed_browser_profile_digest_separates_accounts(
     )
     rendered_key = render_browser_profile_key(browser_profile_key, parameter_values)
 
-    digest, _ = WorkflowService()._managed_browser_profile_digest(workflow, parameter_values, rendered_key)
+    try:
+        digest, _ = WorkflowService()._managed_browser_profile_digest(workflow, parameter_values, rendered_key)
+    except ValueError:
+        digest = None
 
     assert digest == expected_digest
 

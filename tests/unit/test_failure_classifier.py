@@ -20,10 +20,15 @@ from skyvern.forge.failure_classifier import (
     classify_from_failure_reason,
     derive_failure_attribution,
     failure_category_for_exception_name,
+    has_classifier_primary,
     partition_failure_categories,
+    place_code_block_record,
+    with_code_block_failure,
     with_root_user_errors,
+    without_output_only_categories,
 )
 from skyvern.forge.sdk.api.llm.exceptions import LLMProviderError as ProviderLLMError
+from skyvern.schemas.workflows import CodeBlockFailureKind
 from skyvern.utils.prompt_engine import MaxStepsReasonResponse
 from skyvern.webeye.actions.actions import CompleteVerifyResult
 from skyvern.webeye.scraper.scraper import build_scraping_failed_reason
@@ -971,22 +976,88 @@ def test_derive_low_confidence_abstains_to_unattributed() -> None:
     assert derive_failure_attribution(fc)["primary_infra_component"] == "unattributed"
 
 
-def test_derive_max_steps_exceeded_maps_to_non_infra() -> None:
-    fc = [{"category": "MAX_STEPS_EXCEEDED", "confidence_float": 0.9, "reasoning": "Keywords matched"}]
-    doc = derive_failure_attribution(fc)
-    assert doc["primary_infra_component"] == "non_infra"
-    assert doc["evidence_source"] == "keyword_match"
+@pytest.mark.parametrize(
+    ("categories", "component", "evidence_source"),
+    [
+        (
+            [{"category": "MAX_STEPS_EXCEEDED", "confidence_float": 0.9, "reasoning": "Keywords matched"}],
+            "non_infra",
+            "keyword_match",
+        ),
+        (
+            [{"category": "ELEMENT_NOT_FOUND", "confidence_float": 0.8, "reasoning": "Exception: ElementNotFound"}],
+            "non_infra",
+            "exception_type",
+        ),
+        (with_code_block_failure(None, CodeBlockFailureKind.user_exception), "non_infra", "reason_code"),
+        (with_code_block_failure(None, CodeBlockFailureKind.runner_error), "codeblock", "reason_code"),
+        (with_code_block_failure(None, CodeBlockFailureKind.runner_error, lost_browser=True), "browser", "reason_code"),
+    ],
+)
+def test_derive_names_the_owner_of_a_typed_category(
+    categories: list[dict], component: str, evidence_source: str
+) -> None:
+    """Catches a customer's own code error counted as a Skyvern outage, or a runner fault or lost browser not counted."""
+    doc = derive_failure_attribution(categories)
+    assert (doc["primary_infra_component"], doc["evidence_source"]) == (component, evidence_source)
+
+
+_TEXT_LABEL = {"category": "PARAMETER_BINDING_ERROR", "reason_code": "failure_classifier_text"}
+_RUN_LABEL = {"category": "PARAMETER_BINDING_ERROR", "reason_code": "failure_classifier_v2"}
+_HIDDEN_OUTCOME = {"category": None, "reason_code": "failure_classifier_v2"}
+_KEYWORD_AUTH = {"category": "AUTH_FAILURE", "evidence_source": "keyword_only"}
+_RUNNER_BUSY = {"category": "INFRASTRUCTURE_ERROR", "reason_code": "secure_codeblock_runner_busy"}
+_AUTHOR_CODE = {"category": "ACCOUNT_NOT_FOUND", "confidence_float": 1.0}
+_USER_EXCEPTION = CodeBlockFailureKind.user_exception
+_RUNNER_ERROR = CodeBlockFailureKind.runner_error
+_EXCEPTION_RECORD = (with_code_block_failure(None, _USER_EXCEPTION) or [])[0]
+_RUNNER_RECORD = (with_code_block_failure(None, _RUNNER_ERROR) or [])[0]
+_LOST_BROWSER_RECORD = (with_code_block_failure(None, _RUNNER_ERROR, lost_browser=True) or [])[0]
+_CAPTCHA_BEFORE_LOSS = {"category": "ANTI_BOT_DETECTION", "reason_code": "unsolved_captcha_before_browser_loss"}
+
+
+@pytest.mark.parametrize(
+    ("failure", "categories", "expected"),
+    [
+        (_USER_EXCEPTION, None, [_EXCEPTION_RECORD]),
+        (_USER_EXCEPTION, [{"category": "UNKNOWN"}], [_EXCEPTION_RECORD, {"category": "UNKNOWN"}]),
+        (_USER_EXCEPTION, [_RUNNER_BUSY], [_EXCEPTION_RECORD, _RUNNER_BUSY]),
+        (_USER_EXCEPTION, [_HIDDEN_OUTCOME, _KEYWORD_AUTH], [_EXCEPTION_RECORD, _HIDDEN_OUTCOME, _KEYWORD_AUTH]),
+        (_USER_EXCEPTION, [_TEXT_LABEL, _KEYWORD_AUTH], [_EXCEPTION_RECORD, _KEYWORD_AUTH]),
+        (_USER_EXCEPTION, [_RUN_LABEL, _TEXT_LABEL], [_EXCEPTION_RECORD, _RUN_LABEL]),
+        (_USER_EXCEPTION, [_KEYWORD_AUTH, _TEXT_LABEL], [_KEYWORD_AUTH, _TEXT_LABEL, _EXCEPTION_RECORD]),
+        (_USER_EXCEPTION, [_AUTHOR_CODE], [_AUTHOR_CODE]),
+        (_USER_EXCEPTION, [_TEXT_LABEL, _AUTHOR_CODE], [_TEXT_LABEL, _AUTHOR_CODE]),
+        (_RUNNER_ERROR, [_RUN_LABEL, _KEYWORD_AUTH], [_RUNNER_RECORD, _RUN_LABEL, _KEYWORD_AUTH]),
+        (_RUNNER_ERROR, [_TEXT_LABEL, _RUNNER_BUSY], [_RUNNER_BUSY, _RUNNER_RECORD]),
+        (_RUNNER_ERROR, [_RUN_LABEL, _RUNNER_BUSY], [_RUNNER_RECORD, _RUN_LABEL, _RUNNER_BUSY]),
+        (_RUNNER_ERROR, [_AUTHOR_CODE], [_AUTHOR_CODE]),
+        ("lost_browser", [_TEXT_LABEL, {"category": "UNKNOWN"}], [_LOST_BROWSER_RECORD, {"category": "UNKNOWN"}]),
+        ("lost_browser", [_CAPTCHA_BEFORE_LOSS], [_CAPTCHA_BEFORE_LOSS, _LOST_BROWSER_RECORD]),
+        (_USER_EXCEPTION, [{"category": "CODE_BLOCK_ERROR"}], [{"category": "CODE_BLOCK_ERROR"}]),
+        (CodeBlockFailureKind.browser_operation_failed, [_TEXT_LABEL], [_TEXT_LABEL]),
+        (CodeBlockFailureKind.runner_timeout, [_TEXT_LABEL], [_TEXT_LABEL]),
+        (None, [_RUN_LABEL, _RUNNER_BUSY], [_RUN_LABEL, _RUNNER_BUSY]),
+    ],
+)
+def test_a_code_block_record_leads_only_over_what_it_contradicts(
+    failure: CodeBlockFailureKind | str | None, categories: list[dict] | None, expected: list[dict]
+) -> None:
+    """Catches customers told Skyvern failed when their code raised, or losing a specific cause or their own code."""
+    lost_browser = failure == "lost_browser"
+    kind = _RUNNER_ERROR if lost_browser else CodeBlockFailureKind(failure) if failure else None
+    placed = with_code_block_failure(categories, kind, lost_browser=lost_browser)
+    assert placed == expected
+    assert place_code_block_record(placed) == expected
+    assert without_output_only_categories(placed) == without_output_only_categories(categories or [])
+    if expected[0] in (_EXCEPTION_RECORD, _RUNNER_RECORD, _LOST_BROWSER_RECORD):
+        assert has_classifier_primary(placed)
 
 
 @pytest.mark.parametrize("category", list(FailureCategory))
 def test_every_typed_run_category_survives_attribution(category: FailureCategory) -> None:
     document = derive_failure_attribution([{"category": category.value, "confidence_float": 1.0}])
     assert document["failure_category"] == category.value
-
-
-def test_derive_element_not_found_maps_to_non_infra() -> None:
-    fc = [{"category": "ELEMENT_NOT_FOUND", "confidence_float": 0.8, "reasoning": "Exception: ElementNotFound"}]
-    assert derive_failure_attribution(fc)["primary_infra_component"] == "non_infra"
 
 
 def test_derive_stamps_versions_and_never_persists_raw_text() -> None:

@@ -2129,7 +2129,7 @@ async def skyvern_workflow_create(
     Call skyvern_block_schema() for block types and schemas. Use {{parameter_key}} for input references.
     When omitted, run_with defaults to "agent" and code_version defaults to 2 for both JSON and YAML
     definitions.
-    Pass run_with="code" to opt into cached script execution. Blocks share a browser session automatically.
+    Leave both out. Blocks share a browser session automatically.
     Give every code block a `prompt`: its plain-language goal, shown as the block's Goal in the
     editor. Code blocks that omit `prompt` are defaulted to prompt="" so they render the current
     code block editor experience. A code block's `steps` outline is always rebuilt from its code, so do not send one.
@@ -2484,7 +2484,8 @@ async def skyvern_workflow_run(
     run_with: Annotated[
         str | None,
         Field(
-            description="Execution mode override (e.g., 'code' for cached script execution). Null inherits from workflow setting."
+            description="Execution mode override: 'agent' or 'code'. 'code' replays a script that an earlier version "
+            "saved, on a self-hosted server only. Null inherits from workflow setting."
         ),
     ] = None,
     max_steps_override: Annotated[
@@ -2494,7 +2495,7 @@ async def skyvern_workflow_run(
     ai_fallback: Annotated[
         bool | None,
         Field(
-            description="With run_with='code', whether a failed cached-script step falls back to AI. "
+            description="For a saved script on a self-hosted server: whether a step that fails falls back to AI. "
             "Null inherits from the workflow setting."
         ),
     ] = None,

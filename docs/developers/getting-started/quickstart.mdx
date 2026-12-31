@@ -15,20 +15,20 @@ keywords:
   - coding agent
 ---
 
-import { ApiKeyPrompt } from "/snippets/api-key-prompt.jsx";
-
 This page takes you from zero to a finished run in Skyvern Cloud. You send Skyvern a prompt and a URL, Skyvern runs a cloud browser, and you get structured output back.
 
 Prefer to build without code? Start with the [app quickstart](/cloud/quickstart). Already built an agent? [Start it by its ID](/developers/browser-automation#run-tasks-and-agents-from-code). Using Claude Code, Cursor or another coding agent? Skip to [Hand it to your coding agent](#hand-it-to-your-coding-agent).
 
 ## Get your API key
 
-Sign in at [app.skyvern.com](https://app.skyvern.com), open [**Settings → API keys**](https://app.skyvern.com/settings/api-keys) and copy the key.
+Sign in at [app.skyvern.com](https://app.skyvern.com) and add a card. That starts your 14-day free trial with 30,000 credits. [Plans](https://www.skyvern.com/pricing) start at $29 a month.
 
-If the app opens **Start your 14-day trial** instead, your organization has not added a card yet. Add one there, and Skyvern creates the key when the trial starts. See [API keys](/cloud/account#api-keys).
+Then open [**Settings → API keys**](https://app.skyvern.com/settings/api-keys) and copy the default key.
+
+If a coding agent sets Skyvern up for you, this is the step that needs you.
 
 <Frame>
-  <img src="/images/get-api-key.png" alt="Settings page with API keys selected, showing a masked key with reveal and copy buttons and a Rotate API Key button" />
+  <img src="/images/get-api-key.png" alt="Settings page with API keys selected, showing the masked default key with reveal and copy buttons and the list of keys" />
 </Frame>
 
 Set it in your shell:
@@ -235,27 +235,29 @@ When the browser launches, the SDK logs a `Launched new cloud browser session` l
 
 ## Hand it to your coding agent
 
-Paste your API key into the box, then copy the prompt into Claude Code, Cursor, Codex or another coding agent. The agent installs the SDK, asks what you want to automate, writes the script and runs it.
+Copy this text into Claude Code, Cursor, Codex or another coding agent. The agent installs the SDK, asks what you want to automate, writes the script and runs it.
 
 To give the agent browser tools directly instead of writing SDK code, connect the [MCP server](/developers/getting-started/mcp).
 
 <Tabs>
 <Tab title="Python">
 
-<ApiKeyPrompt>{`Set up Skyvern for browser automation:
+```text
+Set up Skyvern for browser automation:
 
-1. Install the Skyvern Python SDK with the local extra (requires Python 3.11.5 to 3.14).
+1. Look for my API key in SKYVERN_API_KEY. If it isn't set, ask me to set it, and
+   wait until it's set. I get it at https://app.skyvern.com/settings/api-keys, after
+   I sign in and add a card for the 14-day free trial.
+
+2. Install the Skyvern Python SDK with the local extra (requires Python 3.11.5 to 3.14).
    The browser methods below need it, even with a cloud browser:
    pip install "skyvern[local]"
    If that fails because your default Python is older than 3.11.5, create a virtual environment
    with any Python from 3.11.5 to 3.14 and run the install inside it, for example:
    python3.12 -m venv .venv && source .venv/bin/activate && pip install "skyvern[local]"
 
-2. Install the Skyvern skills into this project:
+3. Install the Skyvern skills into this project:
    skyvern skill copy --output .claude/skills/
-
-3. Set my API key:
-   export SKYVERN_API_KEY="PASTE_YOUR_API_KEY_HERE"
 
 Now ask me what I want to automate in the browser. Suggest this as a default:
 "Go to Hacker News and get the top comment of the #1 post"
@@ -305,19 +307,22 @@ Notes:
 
 Reference docs you can fetch as needed:
 - https://www.skyvern.com/docs/llms.txt (page index for LLMs)
-- https://www.skyvern.com/docs/api-reference/openapi.json (OpenAPI spec for the REST API)`}</ApiKeyPrompt>
+- https://www.skyvern.com/docs/api-reference/openapi.json (OpenAPI spec for the REST API)
+```
 
 </Tab>
 <Tab title="TypeScript">
 
-<ApiKeyPrompt>{`Set up Skyvern for browser automation:
+```text
+Set up Skyvern for browser automation:
 
-1. Initialize a Node.js project if needed (Node 18 or later) and install the Skyvern SDK:
+1. Look for my API key in SKYVERN_API_KEY. If it isn't set, ask me to set it, and
+   wait until it's set. I get it at https://app.skyvern.com/settings/api-keys, after
+   I sign in and add a card for the 14-day free trial.
+
+2. Initialize a Node.js project if needed (Node 18 or later) and install the Skyvern SDK:
    npm init -y
    npm install @skyvern/client
-
-2. Set my API key:
-   export SKYVERN_API_KEY="PASTE_YOUR_API_KEY_HERE"
 
 Now ask me what I want to automate in the browser. Suggest this as a default:
 "Go to Hacker News and get the top comment of the #1 post"
@@ -343,12 +348,12 @@ asked for.
           },
         });
 
-        console.log(\`Status: \${result.status}\`);
-        console.log(\`View run: \${result.app_url}\`);
+        console.log(`Status: ${result.status}`);
+        console.log(`View run: ${result.app_url}`);
         if (result.output != null) {
           console.log("Output:", result.output);
         } else if (result.failure_reason) {
-          console.log(\`Failed: \${result.failure_reason}\`);
+          console.log(`Failed: ${result.failure_reason}`);
         }
       } finally {
         await browser.close();
@@ -367,7 +372,8 @@ Notes:
 
 Reference docs you can fetch as needed:
 - https://www.skyvern.com/docs/llms.txt (page index for LLMs)
-- https://www.skyvern.com/docs/api-reference/openapi.json (OpenAPI spec for the REST API)`}</ApiKeyPrompt>
+- https://www.skyvern.com/docs/api-reference/openapi.json (OpenAPI spec for the REST API)
+```
 
 </Tab>
 </Tabs>
@@ -387,8 +393,12 @@ pip install "skyvern[local]"
 The SDK requires Python 3.11.5 to 3.14. Check with `python3 --version`. On Python 3.11.0 to 3.11.4, pip installs an older Skyvern release instead of the current one. To keep it isolated, install it into a virtual environment made with a supported Python (for example `python3.12 -m venv .venv`; any Python from 3.11.5 to 3.14 works), not with pipx: pipx exposes only the `skyvern` command, so `from skyvern import Skyvern` in your script fails.
 </Accordion>
 
-<Accordion title="401 or invalid API key">
-Copy the key again from [**Settings → API keys**](https://app.skyvern.com/settings/api-keys) and check for stray spaces or newlines. If someone clicked **Rotate** or **Revoke** on it there, that key no longer works.
+<Accordion title="403 or invalid API key">
+`Invalid credentials` means that no key arrived. Set `SKYVERN_API_KEY` in the terminal where you start the script.
+
+`Could not validate credentials` means that the key is wrong. Copy it again from [**Settings → API keys**](https://app.skyvern.com/settings/api-keys), without spaces or line breaks.
+
+`This API key was revoked` means that someone clicked **Rotate** or **Revoke** on it there. That key no longer works. Copy the current one.
 </Accordion>
 
 <Accordion title="I want to run Skyvern on my own machine">

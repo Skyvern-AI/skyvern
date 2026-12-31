@@ -83,6 +83,7 @@ from skyvern.utils.raw_secret_redaction import (
     redact_raw_secrets_for_prompt,
 )
 from skyvern.utils.strings import escape_code_fences
+from skyvern.utils.templating import whole_field_input
 from skyvern.utils.yaml_loader import safe_load_no_dates
 
 LOG = structlog.get_logger()
@@ -653,7 +654,6 @@ SELF_HOSTED_MODEL_UNAVAILABLE_QUESTION = (
     "Setup steps: https://www.skyvern.com/docs/developers/self-hosted/overview#set-up-an-llm-provider"
 )
 # The login fields run-context init resolves as required (`_resolve_required_parameter_value` in context_manager).
-_WHOLE_FIELD_INPUT_RE = re.compile(r"\s*\{\{\s*([A-Za-z_]\w*)\s*\}\}\s*|([A-Za-z_]\w*)")
 _INIT_REQUIRED_VAULT_LOGIN_FIELDS: dict[str, tuple[str, ...]] = {
     ParameterType.AZURE_VAULT_CREDENTIAL.value: ("vault_name", "username_key", "password_key"),
     ParameterType.ONEPASSWORD.value: ("vault_id", "item_id"),
@@ -4826,18 +4826,19 @@ def _init_required_login_fields(param: dict[str, Any]) -> tuple[str, ...]:
     return _INIT_REQUIRED_VAULT_LOGIN_FIELDS.get(str(param.get("parameter_type")), ())
 
 
-def login_credential_input_defaults(workflow_yaml: str | None) -> dict[str, Any]:
+def blank_required_login_inputs(workflow_yaml: str | None, is_blank: Callable[[str, Any], bool]) -> list[str]:
     inputs, login_params = _workflow_inputs_and_login_params(workflow_yaml)
-    referenced = set()
+    blank = {key for key, param in inputs.items() if is_blank(key, param.get("default_value"))}
+    required = set()
     for param in login_params:
-        for field_name in _init_required_login_fields(param):
-            value = param.get(field_name)
-            # Only a field that is exactly one input is blank whenever that input is; filters like `default` can fill it.
-            match = _WHOLE_FIELD_INPUT_RE.fullmatch(value) if isinstance(value, str) else None
-            key = match.group(1) or match.group(2) if match else None
-            if key in inputs:
-                referenced.add(key)
-    return {key: param.get("default_value") for key, param in inputs.items() if key in referenced}
+        # The run starts without an Azure login whose names are all blank (is_azure_login_left_empty in context_manager).
+        if param.get("parameter_type") == ParameterType.AZURE_VAULT_CREDENTIAL.value and all(
+            not param.get(name) or whole_field_input(param[name]) in blank
+            for name in ("username_key", "password_key", "totp_secret_key")
+        ):
+            continue
+        required |= {whole_field_input(param.get(field_name)) for field_name in _init_required_login_fields(param)}
+    return [key for key in inputs if key in blank & required]
 
 
 async def _build_request_policy_bootstrap(

@@ -11,6 +11,7 @@ from pydantic import JsonValue, ValidationError
 from skyvern.forge.sdk.ember.build_test_outcome import (
     BuildTestPacketPageState,
     append_omission_notice,
+    lacked_start,
     newest_failed_block,
     undeclared_browser_stage_codes,
 )
@@ -881,6 +882,17 @@ def inject_runtime_authoring_repair_context(ember_ctx: Any, result: dict[str, An
         clear_runtime_authoring_repair_context(ember_ctx)
         data.pop("authoring_repair_context", None)
         return
+    pending = getattr(ember_ctx, "pending_code_authoring_runtime_repair_context", None)
+    if isinstance(pending, CodeAuthoringRepairContext):
+        # Only now is the page the run ended on known. A failure class is proven from the step's own code,
+        # whatever the test started with.
+        ember_ctx.pending_code_authoring_runtime_repair_context = pending.model_copy(
+            update={
+                "test_lacked_start": not result.get("ok")
+                and pending.runtime_failure_class is None
+                and lacked_start(data)
+            }
+        )
     repair_context = finalize_runtime_authoring_repair_context_from_page_observation(ember_ctx)
     if repair_context is None:
         pending = getattr(ember_ctx, "pending_code_authoring_runtime_repair_context", None)

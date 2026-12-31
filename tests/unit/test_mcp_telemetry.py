@@ -7,6 +7,7 @@ from unittest.mock import AsyncMock, Mock, patch
 
 import pytest
 from fastmcp.server.middleware import MiddlewareContext
+from mcp.types import ClientCapabilities, Implementation, InitializeRequest, InitializeRequestParams
 from starlette.requests import Request
 
 from skyvern import analytics
@@ -348,8 +349,13 @@ async def test_perception_counters_are_isolated_across_concurrent_calls() -> Non
     assert by_tool["bundled"]["evaluate_page_scans"] == 1
 
 
-def _initialize_context(params: object) -> MiddlewareContext:
-    return MiddlewareContext(message=SimpleNamespace(params=params), fastmcp_context=None)
+def _initialize_context(client_name: str = "client", client_version: str = "1.0") -> MiddlewareContext:
+    params = InitializeRequestParams(
+        protocol_version="2025-11-25",
+        capabilities=ClientCapabilities(),
+        client_info=Implementation(name=client_name, version=client_version),
+    )
+    return MiddlewareContext(message=InitializeRequest(params=params), fastmcp_context=None)
 
 
 async def _run_initialize(context: MiddlewareContext) -> dict:
@@ -371,7 +377,7 @@ async def _run_initialize(context: MiddlewareContext) -> dict:
 @pytest.mark.asyncio
 async def test_initialize_does_not_run_boot_ready_callback_on_failure() -> None:
     ready = Mock()
-    context = _initialize_context(SimpleNamespace())
+    context = _initialize_context()
 
     async def fail(_context: MiddlewareContext[object]) -> object:
         raise RuntimeError("initialize failed")
@@ -390,7 +396,7 @@ async def test_initialize_does_not_run_boot_ready_callback_on_failure() -> None:
 
 @pytest.mark.asyncio
 async def test_initialize_truncates_oversized_client_info() -> None:
-    context = _initialize_context(SimpleNamespace(clientInfo=SimpleNamespace(name="x" * 10_000, version="1.0")))
+    context = _initialize_context("x" * 10_000, "1.0")
 
     payload = await _run_initialize(context)
 
@@ -401,9 +407,7 @@ async def test_initialize_truncates_oversized_client_info() -> None:
 
 @pytest.mark.asyncio
 async def test_initialize_escapes_newlines_in_client_info() -> None:
-    context = _initialize_context(
-        SimpleNamespace(clientInfo=SimpleNamespace(name="evil\nclient", version="1.0\r\n2.0"))
-    )
+    context = _initialize_context("evil\nclient", "1.0\r\n2.0")
 
     payload = await _run_initialize(context)
 
@@ -413,7 +417,7 @@ async def test_initialize_escapes_newlines_in_client_info() -> None:
 
 @pytest.mark.asyncio
 async def test_initialize_survives_log_failure() -> None:
-    context = _initialize_context(SimpleNamespace(clientInfo=SimpleNamespace(name="hermes-agent", version="1.2.3")))
+    context = _initialize_context("hermes-agent", "1.2.3")
     payloads: list[dict] = []
 
     def fake_capture(event: str, data: dict | None = None, **_: object) -> None:

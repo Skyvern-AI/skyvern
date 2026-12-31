@@ -5,7 +5,7 @@ from __future__ import annotations
 
 import re
 import unicodedata
-from collections.abc import Collection
+from collections.abc import Callable, Collection
 from typing import Any
 
 from skyvern.utils.raw_secret_redaction import raw_secret_spans_for_prompt
@@ -63,6 +63,24 @@ def _canonical_for_secret_match(value: str) -> str:
     )
 
 
+def secret_matcher(secret_values: Collection[str]) -> Callable[[Any], bool]:
+    """``target_label_hides_a_secret`` for many texts: the forms of ``secret_values`` are built once."""
+    # Every encoded form the shared redaction treats as the secret (URL, JSON, HTML, Base64): a page
+    # can render the credential in any of them.
+    forms = {_canonical_for_secret_match(e) for v in secret_values for e in expand_secret_encodings(v)}
+    # A secret that canonicalizes to nothing would otherwise match every label and silently blank the
+    # whole timeline.
+    needles = forms - {""}
+
+    def hides_a_secret(raw: Any) -> bool:
+        if not isinstance(raw, str) or not needles:
+            return False
+        haystack = _canonical_for_secret_match(raw)
+        return any(needle in haystack for needle in needles)
+
+    return hides_a_secret
+
+
 def target_label_hides_a_secret(raw: Any, secret_values: Collection[str]) -> bool:
     """Whether a captured element name touches a registered secret, in any shape.
 
@@ -72,17 +90,7 @@ def target_label_hides_a_secret(raw: Any, secret_values: Collection[str]) -> boo
     not care about the shape, which lets this check be as lenient as it likes: a false positive costs
     one missing timeline label, where a false negative persists a credential to the database and the
     UI. Run on the RAW capture, upstream of every transform this side applies."""
-    if not isinstance(raw, str) or not secret_values:
-        return False
-    haystack = _canonical_for_secret_match(raw)
-    if not haystack:
-        return False
-    # A secret that canonicalizes to nothing would otherwise match every label and silently blank the
-    # whole timeline.
-    # Every encoded form the shared redaction treats as the secret (URL, JSON, HTML, Base64): a page
-    # can render the credential in any of them.
-    needles = (_canonical_for_secret_match(e) for v in secret_values for e in expand_secret_encodings(v))
-    return any(needle and needle in haystack for needle in needles)
+    return bool(raw) and secret_matcher(secret_values)(raw)
 
 
 # The shape filter is the primary defense: a default (unmasked) run registers no secrets, so the
@@ -223,12 +231,9 @@ _FAILED_TARGET_VERBS = {
 
 
 def describe_target(tool: str, name: Any, kind: Any, secret_values: Collection[str], shown: str | None = None) -> str:
-    """How one acted-on element reads to a person: `the "Continue" button`, or the kind floor
-    (`a button`) when the page's own name cannot be shown. `kind` is only a lookup key, so the floor
-    never contains page text, and `name` enriches it only after passing the shape filter and the secret
-    matcher -- shared by the timeline label below and the loop's action-loop verdict, so a control
-    reads the same way in both. `shown` is the visible text of a control whose bound name does not
-    contain it; it leads, so the label matches the screenshot, and the bound name follows it."""
+    """How one acted-on element reads to a person: `the "Continue" button`, or the kind floor (`a button`, never page
+    text) when no name passes the shape filter and the secret matcher. `shown` is the visible text of a control whose
+    bound name does not contain it; it leads, so the label matches the screenshot."""
     resolved_kind = kind if isinstance(kind, str) and kind in _KIND_NOUNS else _DEFAULT_KIND_BY_TOOL.get(tool)
     floor_phrase, named_noun = _GENERIC_KIND_NOUNS if resolved_kind is None else _KIND_NOUNS[resolved_kind]
     display = _enrichable_name(name, secret_values)

@@ -26,10 +26,12 @@ export function hasFailedTestBlock(turn: TurnNarrativeState): boolean {
     .some((b) => b.state === "failed");
 }
 
-// The backend's ACCESS_REFUSAL_ERROR_CODES: a test run denied an account, or a run no Gmail trigger started.
+// The backend's ACCESS_REFUSAL_ERROR_CODES cover a test run denied an account
+// or a run without a matching email trigger.
 const ACCESS_REFUSED_FAILURE_CODES: ReadonlySet<string> = new Set([
   "copilot_test_run_unsupported",
   "gmail_trigger_email_unavailable",
+  "outlook_trigger_email_unavailable",
 ]);
 
 export function failedLabelsByCode(

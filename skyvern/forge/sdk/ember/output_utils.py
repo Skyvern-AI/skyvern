@@ -41,7 +41,9 @@ from skyvern.forge.sdk.ember.build_test_outcome import (
     OBSERVED_BLOCK_END_URLS_EMPTY,
     OBSERVED_BLOCK_END_URLS_UNREPORTABLE,
     OBSERVED_BLOCK_END_URLS_WITHHELD,
+    SCREENSHOT_OMITTED_NOT_KEPT,
     SOLVER_ATTEMPT_KEY,
+    UPSTREAM_OUTPUTS_NOT_SUPPLIED_KEY,
     URL_SECRET_MASK,
     BuildTestEvidencePacket,
     BuildTestFailedOperation,
@@ -1448,6 +1450,15 @@ def project_build_test_packet_for_llm(
                     max_chars=_BUILD_TEST_DOWNLOAD_TEXT_MAX_CHARS,
                     notices=notices,
                 ),
+                "empty_columns": _compacted(
+                    [_clipped_120(name) or "" for name in download.empty_columns],
+                    _BUILD_TEST_LABEL_MAX_ITEMS,
+                    field_name="downloads[].empty_columns",
+                    notices=notices,
+                    keep="first",
+                )
+                if download.empty_columns
+                else None,
             }
         )
         for download in packet.downloads[:_BUILD_TEST_DOWNLOAD_MAX_ITEMS]
@@ -1632,7 +1643,11 @@ def project_direct_test_handoff_packet_for_llm(packet: BuildTestEvidencePacket) 
     if not packet.downloads:
         notices.append(f"{DOWNLOADS_NOTICE_PREFIX}empty: no registered download artifact was recorded.")
     if not packet.screenshot.present:
-        notices.append("screenshot omitted: no final or failed-block screenshot was recorded.")
+        notices.append(
+            SCREENSHOT_OMITTED_NOT_KEPT
+            if SCREENSHOT_OMITTED_NOT_KEPT in packet.omission_notices
+            else "screenshot omitted: no final or failed-block screenshot was recorded."
+        )
     if not packet.unfinished_items:
         notices.append("unfinished_items empty: recorded outcome and workflow evidence identify none.")
 
@@ -1972,6 +1987,15 @@ def sanitize_tool_result_for_llm(
             data.pop("observed_block_end_urls", None)
             data.pop("per_block_action_observations", None)
             data.pop("block_fact_omission_notices", None)
+            data.pop(UPSTREAM_OUTPUTS_NOT_SUPPLIED_KEY, None)
+            repair_context = data.pop("authoring_repair_context", None)
+            if isinstance(repair_context, dict):
+                hidden = {"test_lacked_start"}
+                if repair_context.get("test_lacked_start"):
+                    hidden |= {"reason_code", "repair_instruction"}
+                data["authoring_repair_context"] = {
+                    key: value for key, value in repair_context.items() if key not in hidden
+                }
             blocks = data.get("blocks")
             if isinstance(blocks, list):
                 data["blocks"] = [
@@ -2154,12 +2178,13 @@ def user_facing_success(
     result: dict[str, Any],
     *,
     blocker_signal: EmberToolBlockerSignal | Iterable[EmberToolBlockerSignal] | None = None,
+    tool_name: str | None = None,
 ) -> bool:
     """Whether a tool result should render without failure affect in the user-facing
     activity stream. A raw ``ok=False`` still counts as success here when it's explained
     by a precondition/authority blocker signal — the agent was redirected, not broken."""
     if result.get("ok", True):
-        return True
+        return _page_challenge_row(result)[1] if tool_name == _PAGE_CHALLENGE_TOOL_NAME else True
     if _is_unconfirmed_extension(result):
         return True
     # A run waiting on a human approval is the designed outcome of a human_interaction block, not a
@@ -2334,15 +2359,55 @@ def browser_code_steps_for_user(tool_name: str, result: dict[str, Any]) -> list[
     return steps
 
 
-_PAGE_CHALLENGE_OUTCOME_SUMMARIES = {
-    "solved": "Challenge solver reported the challenge solved",
-    "typed": "Challenge solver typed the CAPTCHA image's text",
-    "none": "Challenge solver found no challenge on the page",
-    "check_incomplete": "Challenge solver could not finish checking the page",
-    "unsupported": "Challenge solver has no route for the challenge on screen",
-    "unsolved": "Challenge solver could not clear the challenge in this browser",
-    "unavailable": "Challenge solving is not available for this page",
+_PAGE_CHALLENGE_TOOL_NAME = "solve_page_challenge"
+_PAGE_CHALLENGE_ROWS: dict[str, tuple[str, bool]] = {
+    "browser_replaced": ("No challenge solve was completed: the browser was lost and a new one is ready", False),
+    "browser_lost": ("No challenge solve was completed: the browser was lost", False),
+    "no_result": ("No challenge solve was completed", False),
+    "timed_out": ("Timed out before the challenge solver finished", False),
+    "solver_failed": ("Internal error stopped the challenge solver", False),
+    "read_limit_reached": ("CAPTCHA image not read: this request reached its image read limit", False),
+    "image_unread": ("CAPTCHA image's text was not typed", False),
+    "unsolved": ("Challenge solver could not clear the challenge in this browser", False),
+    "unsupported": ("Challenge solver has no route for the challenge on screen", False),
+    "solved": ("Challenge solver reported the challenge solved", True),
+    "typed": ("Challenge solver typed the CAPTCHA image's text", True),
+    "none": ("Challenge solver found no challenge on the page", True),
+    "check_incomplete": ("Challenge solver could not finish checking the page", True),
+    "unavailable": ("Challenge solving is not available for this organization or page", True),
 }
+_PAGE_CHALLENGE_STATE_PHRASES = {
+    "clear": "the bot-protection check read the page as clear",
+    "challenged": "the solver reported a challenge on the page",
+    "not_rechecked": "page not rechecked",
+}
+
+
+def _page_challenge_row(result: dict[str, Any]) -> tuple[str, bool]:
+    """The activity row's text and success, in fixed wording: the result's own detail and error are for the model."""
+    raw_receipt = result.get("challenge")
+    receipt = raw_receipt if isinstance(raw_receipt, dict) else {}
+    outcome = str(result.get("outcome"))
+    if not result.get("ok", False):
+        continuity = _result_data(result).get("browser_session_continuity")
+        if not isinstance(continuity, dict):
+            key = "no_result"
+        else:
+            key = "browser_replaced" if continuity.get("disposition") == "reestablished" else "browser_lost"
+    elif flag := next((f for f in ("timed_out", "solver_failed", "read_limit_reached") if result.get(f)), None):
+        key = flag
+    # The solver's own time budget ends as a plain unsolved outcome, named only among its unfinished looks.
+    elif outcome == "unsolved" and "ladder" in str(receipt.get("unread")).split(","):
+        key = "timed_out"
+    # Only an image read returns unsolved with neither a flag nor a receipt.
+    elif outcome == "unsolved" and not receipt:
+        key = "image_unread"
+    else:
+        key = outcome
+    sentence, success = _PAGE_CHALLENGE_ROWS.get(key, _PAGE_CHALLENGE_ROWS["no_result"])
+    page_state = _PAGE_CHALLENGE_STATE_PHRASES.get(str(receipt.get("page_state")), "page state unknown")
+    return f"{sentence}; {page_state}", success
+
 
 # The first three match the Studio Triggers panel's delivery reasons (triggerErrors.ts).
 _TRIGGER_MAPPING_REASON_LABELS: dict[TriggerMappingReasonCode, str] = {
@@ -2530,9 +2595,8 @@ def summarize_tool_result(tool_name: str, result: dict[str, Any], *, for_display
         if field_count:
             return f"Inspected the page ({field_count} form field(s))"
         return "Inspected the page"
-    if tool_name == "solve_page_challenge":
-        summary = _PAGE_CHALLENGE_OUTCOME_SUMMARIES.get(str(result.get("outcome")), "Challenge solver finished")
-        return f"{summary} (timed out)" if result.get("timed_out") else summary
+    if tool_name == _PAGE_CHALLENGE_TOOL_NAME:
+        return _page_challenge_row(result)[0]
     if tool_name == "start_fresh_browser":
         return "Started a fresh browser; the old browser's cookies, sign-ins and open tabs are gone"
     if tool_name == "extend_browser_session":
@@ -2622,6 +2686,8 @@ def summarize_tool_result_detail(
     structured = _structured_failure_summary_for_user(result, blocker_signal=blocker_signal, blocked_tool=tool_name)
     if structured is not None:
         return structured
+    if tool_name == _PAGE_CHALLENGE_TOOL_NAME:
+        return _page_challenge_row(result)[0]
     failure_message = _extract_failure_message(result)
     # Same internal-validator convention _translate_failure_for_user maps to the generic
     # summary — the tooltip-grade detail must not leak the raw text either.
@@ -2712,6 +2778,8 @@ def format_tool_result_for_user(
         structured = _structured_failure_summary_for_user(result, blocker_signal=blocker_signal, blocked_tool=tool_name)
         if structured is not None:
             return structured
+        if tool_name == _PAGE_CHALLENGE_TOOL_NAME:
+            return _page_challenge_row(result)[0]
         if (outside_cancel := outside_cancel_from_result(result)) is not None:
             return _sanitize_failure_text(outside_cancel_sentence(outside_cancel, include_block_reasons=False), 200)
         return _translate_failure_for_user(_extract_failure_message(result))

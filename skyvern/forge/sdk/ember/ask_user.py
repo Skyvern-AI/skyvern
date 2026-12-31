@@ -285,13 +285,32 @@ class SkillWriteReview(BaseModel):
     decision: AccountGroupDecision | None = Field(default=None, exclude_if=lambda decision: decision is None)
 
 
+WORKFLOW_COPY_TOOL_NAME = "copy_saved_workflow"
+WORKFLOW_COPY_UNKNOWN_NOTE = "The save did not report a result, so a copy may or may not have been saved."
+
+
+class WorkflowCopyReview(BaseModel):
+    workflow_permanent_id: str
+    workflow_id: str
+    version: int
+    workflow_title: str
+    modified_at: datetime
+    pending_proposal_excluded: bool = Field(default=False, exclude_if=lambda excluded: not excluded)
+    claimed_at: datetime | None = Field(default=None, exclude_if=lambda claimed: claimed is None)
+    copy_workflow_permanent_id: str | None = Field(default=None, exclude_if=lambda copy_id: copy_id is None)
+    # Why the server saved no copy. An approved card with neither this nor a copy id has an unknown result.
+    failure: str | None = Field(default=None, exclude_if=lambda failure: failure is None)
+    decision: AccountGroupDecision | None = Field(default=None, exclude_if=lambda decision: decision is None)
+
+
 CREDENTIAL_DELETE_TOOL_NAME = "delete_saved_credentials"
 MAX_CREDENTIALS_PER_CARD = 50
 CREDENTIAL_DELETE_CONCURRENCY = 5
 CREDENTIAL_DELETE_TIMEOUT = timedelta(seconds=30)
 CREDENTIAL_DELETE_RECORD_ATTEMPTS = 3
 CREDENTIAL_DELETE_RECORD_RETRY_DELAY = timedelta(seconds=1)
-# Past this, a claim whose outcomes never arrived (the deleting process died) resolves with its entries failed.
+# Past this, a claim whose outcomes never arrived (the deleting process died) resolves with its entries failed. A
+# workflow copy's claim shares it, and resolves with an unknown result.
 CREDENTIAL_DELETE_CLAIM_LEASE = (
     math.ceil(MAX_CREDENTIALS_PER_CARD / CREDENTIAL_DELETE_CONCURRENCY) * CREDENTIAL_DELETE_TIMEOUT
     + CREDENTIAL_DELETE_RECORD_ATTEMPTS * CREDENTIAL_DELETE_RECORD_RETRY_DELAY
@@ -371,6 +390,7 @@ class QuestionInteraction(BaseModel):
         default=None, exclude_if=lambda review: review is None
     )
     skill_write_review: SkillWriteReview | None = Field(default=None, exclude_if=lambda review: review is None)
+    workflow_copy_review: WorkflowCopyReview | None = Field(default=None, exclude_if=lambda review: review is None)
 
     @field_serializer("skill_write_review", mode="wrap")
     def _skill_text_only_while_pending(
@@ -383,16 +403,18 @@ class QuestionInteraction(BaseModel):
         return handler(review)
 
     @property
+    def claimed_at(self) -> datetime | None:
+        review = self.credential_delete_review or self.workflow_copy_review
+        return review.claimed_at if review is not None else None
+
+    @property
     def awaiting_answer(self) -> bool:
-        # A confirmed deletion stays pending while its deletes run, and nothing but its outcomes may end it.
-        return self.status == "pending" and (
-            self.credential_delete_review is None or self.credential_delete_review.claimed_at is None
-        )
+        # A confirmed deletion or copy stays pending while it runs, and nothing but its outcome may end it.
+        return self.status == "pending" and self.claimed_at is None
 
     @property
     def last_activity_at(self) -> datetime | None:
-        claimed_at = self.credential_delete_review.claimed_at if self.credential_delete_review is not None else None
-        return max((at for at in (self.resolved_at, claimed_at) if at is not None), default=None)
+        return max((at for at in (self.resolved_at, self.claimed_at) if at is not None), default=None)
 
     @property
     def claimed_credential_ids(self) -> list[str]:
@@ -407,6 +429,8 @@ class QuestionInteraction(BaseModel):
             return self.account_group_review.decision
         if self.skill_write_review is not None:
             return self.skill_write_review.decision
+        if self.workflow_copy_review is not None:
+            return self.workflow_copy_review.decision
         if self.account_group_resume is not None:
             return self.account_group_resume.decision
         return self.account_group_cancel.decision if self.account_group_cancel is not None else None
@@ -537,6 +561,33 @@ class QuestionInteraction(BaseModel):
                 "name": self.skill_write_review.name,
                 "approved": decision is not None and decision.approved,
             }
+        if self.workflow_copy_review is not None:
+            copy_review = self.workflow_copy_review
+            approved = copy_review.decision is not None and copy_review.decision.approved
+            copied = (
+                True
+                if copy_review.copy_workflow_permanent_id is not None
+                else None
+                if approved and copy_review.failure is None
+                else False
+            )
+            copy_result: dict[str, Any] = {
+                "copied": copied,
+                "approved": approved,
+                "source_workflow_permanent_id": copy_review.workflow_permanent_id,
+                "source_version": copy_review.version,
+                "copy_workflow_permanent_id": copy_review.copy_workflow_permanent_id,
+                "ok": True,
+                "interaction_id": self.interaction_id,
+                "tool_call_id": self.tool_call_id,
+            }
+            if copy_review.pending_proposal_excluded:
+                copy_result["pending_proposal_excluded"] = True
+            if copy_review.failure is not None:
+                copy_result["failure"] = copy_review.failure
+            if copied is None:
+                copy_result["note"] = WORKFLOW_COPY_UNKNOWN_NOTE
+            return copy_result
         answers = {answer.part_id: answer for answer in self.response.answers}
         parts = []
         for part in self.parts:
@@ -671,6 +722,10 @@ def _validate_account_group_decision(
             raise ValueError("A skill review requires a decision")
         if decision is not None and (decision.credential_ids or decision.item_keys is not None):
             raise ValueError("A skill review approves only the change it shows")
+        return
+    if interaction.workflow_copy_review is not None:
+        if not response.skipped or decision is not None:
+            raise ValueError("A copy is approved on its card; this route only declines it")
         return
     if interaction.account_group_cancel is not None:
         if response.answers or response.text is not None:
@@ -816,14 +871,54 @@ def finish_credential_deletion(
     )
 
 
-def credential_deletion_lease_expired(interaction: QuestionInteraction, now: datetime) -> bool:
-    review = interaction.credential_delete_review
+def claim_workflow_copy(interaction: QuestionInteraction, from_starter: bool) -> QuestionInteraction:
+    review = interaction.workflow_copy_review
+    if review is None:
+        raise ValueError("This question has no copy review")
+    if not interaction.awaiting_answer:
+        raise ValueError("This card was already answered")
+    return interaction.model_copy(
+        update={
+            "response": QuestionResponse(from_starter=from_starter),
+            "workflow_copy_review": review.model_copy(
+                update={
+                    "claimed_at": datetime.now(UTC),
+                    "decision": AccountGroupDecision(approved=True, credential_ids=[]),
+                }
+            ),
+        }
+    )
+
+
+def finish_workflow_copy(
+    interaction: QuestionInteraction, *, copy_workflow_permanent_id: str | None = None, failure: str | None = None
+) -> QuestionInteraction:
+    review = interaction.workflow_copy_review
+    if review is None or review.claimed_at is None or interaction.status != "pending":
+        raise ValueError("This copy was not claimed")
+    return interaction.model_copy(
+        update={
+            "status": "resolved",
+            "resolved_at": datetime.now(UTC),
+            "workflow_copy_review": review.model_copy(
+                update={"copy_workflow_permanent_id": copy_workflow_permanent_id, "failure": failure}
+            ),
+        }
+    )
+
+
+def question_claim_lease_expired(interaction: QuestionInteraction, now: datetime) -> bool:
     return (
         interaction.status == "pending"
-        and review is not None
-        and review.claimed_at is not None
-        and now - review.claimed_at >= CREDENTIAL_DELETE_CLAIM_LEASE
+        and interaction.claimed_at is not None
+        and now - interaction.claimed_at >= CREDENTIAL_DELETE_CLAIM_LEASE
     )
+
+
+def settle_unrecorded_claim(interaction: QuestionInteraction) -> QuestionInteraction:
+    if interaction.workflow_copy_review is not None:
+        return finish_workflow_copy(interaction)
+    return fail_unrecorded_credential_deletion(interaction)
 
 
 def fail_unrecorded_credential_deletion(interaction: QuestionInteraction) -> QuestionInteraction:

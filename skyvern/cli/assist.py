@@ -23,6 +23,7 @@ from skyvern.assist.helper import helper_command
 from skyvern.assist.providers import PROVIDER_NAMES
 from skyvern.assist.replay import replay_client
 from skyvern.assist.serve import serve
+from skyvern.cli.commands._tty import questions_off
 
 assist_app = typer.Typer(help="Let a model use your own computer while you watch.", add_completion=False)
 
@@ -185,6 +186,7 @@ def assist_command(
                     auto_approve=auto_approve,
                     ui_tree=ui_tree,
                     agent_desktop=agent_desktop,
+                    questions=not questions_off(),
                 ),
                 helper_log=log,
                 client=client,

@@ -45,6 +45,7 @@ function WorkflowSettingsBlockFormBody({
       browserProfileKey: data.browserProfileKey,
       browserType: data.browserType,
       extraHttpHeaders: data.extraHttpHeaders,
+      cdpConnectHeaders: data.cdpConnectHeaders,
       maxScreenshotScrolls: data.maxScreenshotScrolls,
       maxElapsedTimeMinutes: data.maxElapsedTimeMinutes,
       finallyBlockLabel: data.finallyBlockLabel,

@@ -720,7 +720,8 @@ async def test_human_interaction_block_notifies_every_address_in_a_comma_joined_
         result = await block.execute("wr_1", "wrb_1", organization_id="o_1")
 
     assert result.success is True, result.failure_reason
-    assert transport.call_args.kwargs["message"]["To"] == "first@example.com, second@example.com, third@example.com"
+    message = transport.call_args.kwargs["message"]
+    assert (message["To"], message["Bcc"]) == ("first@example.com, second@example.com, third@example.com", None)
     persisted = database.observer.update_workflow_run_block.call_args_list[0].kwargs
     assert persisted["recipients"] == ["first@example.com", "second@example.com", "third@example.com"]
 
@@ -781,6 +782,7 @@ def _paused_run_database() -> MagicMock:
     database.workflow_runs.create_or_update_workflow_run_output_parameter = AsyncMock()
     # An approved run ends the block's wait loop on its first check.
     database.workflow_runs.get_workflow_run = AsyncMock(return_value=MagicMock(status=WorkflowRunStatus.running))
+    database.tags.get_active_grouped_tags_for_run = AsyncMock(return_value={})
     return database
 
 

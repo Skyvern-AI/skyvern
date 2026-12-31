@@ -120,7 +120,7 @@ function HumanInteractionEditorBody({
             nodeId={blockId}
             onChange={(next) => update({ recipients: next })}
             value={recipients}
-            placeholder="example@gmail.com, example2@gmail.com..."
+            placeholder="you@example.com, teammate@example.com..."
             className="nopan text-xs"
           />
         </div>

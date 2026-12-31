@@ -1,7 +1,7 @@
 from __future__ import annotations
 
 from collections.abc import Sequence
-from datetime import datetime, timedelta, timezone
+from datetime import datetime, timezone
 from typing import Literal, overload
 
 from sqlalchemy import delete, func, or_, select, update
@@ -10,7 +10,6 @@ from sqlalchemy.exc import IntegrityError
 from skyvern.forge.sdk.core import security
 from skyvern.forge.sdk.core.organization_age_cache import remember_organization_created_at
 from skyvern.forge.sdk.db._error_handling import db_operation
-from skyvern.forge.sdk.db.base_alchemy_db import read_retry
 from skyvern.forge.sdk.db.base_repository import BaseRepository
 from skyvern.forge.sdk.db.enums import OrganizationAuthTokenType
 from skyvern.forge.sdk.db.exceptions import NotFoundError
@@ -18,8 +17,6 @@ from skyvern.forge.sdk.db.id import generate_org_id
 from skyvern.forge.sdk.db.models import (
     OrganizationAuthTokenModel,
     OrganizationModel,
-    TaskModel,
-    WorkflowRunModel,
 )
 from skyvern.forge.sdk.db.utils import (
     convert_to_organization,
@@ -38,8 +35,6 @@ from skyvern.forge.sdk.schemas.organizations import (
     TwilioCredential,
     TwilioOrganizationAuthToken,
 )
-from skyvern.forge.sdk.schemas.tasks import TaskStatus
-from skyvern.forge.sdk.workflow.models.workflow import WorkflowRunStatus
 from skyvern.utils.organization_slug import (
     OrganizationSlugCollisionError,
     derive_org_slug,
@@ -57,67 +52,6 @@ def _invalidated_token_values(token_type: OrganizationAuthTokenType) -> dict[str
 
 class OrganizationsRepository(BaseRepository):
     """Database operations for organization and auth-token management."""
-
-    @read_retry()
-    @db_operation("get_active_verification_requests", log_errors=False)
-    async def get_active_verification_requests(self, organization_id: str) -> list[dict]:
-        """Return active 2FA verification requests for an organization.
-
-        Queries both tasks and workflow runs where waiting_for_verification_code=True.
-        Used to provide initial state when a WebSocket notification client connects.
-        """
-        results: list[dict] = []
-        async with self.Session() as session:
-            # Tasks waiting for verification (exclude finalized tasks)
-            finalized_task_statuses = [s.value for s in TaskStatus if s.is_final()]
-            task_rows = (
-                await session.scalars(
-                    select(TaskModel)
-                    .filter_by(organization_id=organization_id)
-                    .filter_by(waiting_for_verification_code=True)
-                    .filter_by(workflow_run_id=None)
-                    .filter(TaskModel.status.not_in(finalized_task_statuses))
-                    .filter(TaskModel.created_at > datetime.now(timezone.utc) - timedelta(hours=1))
-                )
-            ).all()
-            for t in task_rows:
-                results.append(
-                    {
-                        "task_id": t.task_id,
-                        "workflow_run_id": None,
-                        "verification_code_identifier": t.verification_code_identifier,
-                        "verification_code_polling_started_at": (
-                            t.verification_code_polling_started_at.isoformat()
-                            if t.verification_code_polling_started_at
-                            else None
-                        ),
-                    }
-                )
-            # Workflow runs waiting for verification (exclude finalized runs)
-            finalized_wr_statuses = [s.value for s in WorkflowRunStatus if s.is_final()]
-            wr_rows = (
-                await session.scalars(
-                    select(WorkflowRunModel)
-                    .filter_by(organization_id=organization_id)
-                    .filter_by(waiting_for_verification_code=True)
-                    .filter(WorkflowRunModel.status.not_in(finalized_wr_statuses))
-                    .filter(WorkflowRunModel.created_at > datetime.now(timezone.utc) - timedelta(hours=1))
-                )
-            ).all()
-            for wr in wr_rows:
-                results.append(
-                    {
-                        "task_id": None,
-                        "workflow_run_id": wr.workflow_run_id,
-                        "verification_code_identifier": wr.verification_code_identifier,
-                        "verification_code_polling_started_at": (
-                            wr.verification_code_polling_started_at.isoformat()
-                            if wr.verification_code_polling_started_at
-                            else None
-                        ),
-                    }
-                )
-        return results
 
     @db_operation("get_all_organizations")
     async def get_all_organizations(self) -> list[Organization]:
@@ -390,6 +324,15 @@ class OrganizationsRepository(BaseRepository):
             if token is None:
                 return None
             return await convert_to_organization_auth_token(token, OrganizationAuthTokenType.api)
+
+    async def resolve_webhook_signing_secret(self, organization_id: str, caller_key: str | None) -> str | None:
+        """The secret that signs one webhook: ``caller_key`` (the key that started, canceled or replayed the run, never
+        the one that started a Task V2 run), else the newest API key. A subclass that lets an organization choose a
+        key can ignore ``caller_key``."""
+        if caller_key:
+            return caller_key
+        signer = await self.get_webhook_signing_api_key(organization_id)
+        return signer.token if signer is not None else None
 
     @db_operation("replace_org_auth_token")
     async def replace_org_auth_token(

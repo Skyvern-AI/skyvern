@@ -14,7 +14,7 @@ import yaml
 from skyvern.forge.sdk.workflow.code_block_security import INERT_SLOT_NAME
 from skyvern.forge.sdk.workflow.reached_download_target import DOWNLOAD_CLAIM_HELPER_NAME
 from skyvern.utils.templating import mask_jinja_control_blocks, strip_jinja_control_blocks
-from skyvern.utils.yaml_loader import dump_workflow_yaml, safe_load_no_dates
+from skyvern.utils.yaml_loader import dump_escaped_yaml, dump_workflow_yaml, safe_load_no_dates
 
 LOG = structlog.get_logger()
 
@@ -766,7 +766,7 @@ def derive_code_block_steps_in_yaml(workflow_yaml: str) -> str:
 
     if not changed:
         return workflow_yaml
-    return yaml.safe_dump(data, sort_keys=False)
+    return dump_escaped_yaml(data)
 
 
 def fill_code_block_error_code_mappings_in_yaml(workflow_yaml: str, *, prior_yaml: str | None = None) -> str:
@@ -804,7 +804,7 @@ def fill_code_block_error_code_mappings_in_yaml(workflow_yaml: str, *, prior_yam
 
     if not changed:
         return workflow_yaml
-    return yaml.safe_dump(data, sort_keys=False)
+    return dump_escaped_yaml(data)
 
 
 def _declared_parameter_keys(data: Any) -> set[str]:
@@ -875,7 +875,7 @@ def bind_referenced_parameters_in_yaml(workflow_yaml: str) -> str:
 
     if not changed:
         return workflow_yaml
-    return yaml.safe_dump(data, sort_keys=False)
+    return dump_escaped_yaml(data)
 
 
 def _user_owned_goal_labels(workflow_yaml: str, *, awaiting_rebuild: bool) -> list[str]:

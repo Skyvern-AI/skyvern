@@ -1,6 +1,8 @@
+import base64
 import hashlib
 import hmac
 import json
+import re
 import time
 import uuid
 from collections.abc import Mapping
@@ -16,11 +18,35 @@ from skyvern.config import settings
 
 API_KEY_LIFETIME = timedelta(days=365 * 2)
 _API_KEY_LOOKUP_DIGEST_CONTEXT = b"skyvern-api-key-lookup-v1\0"
+_SIGNED_API_KEY = re.compile(r"[\w-]+\.([\w-]+)\.[\w-]{43}", re.ASCII)
+_ORGANIZATION_ID = re.compile(r"o_[0-9]{1,20}")
 
 
 class ApiKeyGeneration(StrEnum):
     legacy = "legacy"
     v2 = "v2"
+
+
+@dataclass(frozen=True)
+class ApiKeyHint:
+    suffix: str
+    claimed_organization_id: str | None
+
+
+def api_key_hint(api_key: str) -> ApiKeyHint | None:
+    """Identify an API key without revealing it; None for any string that is not shaped like one."""
+    match = _SIGNED_API_KEY.fullmatch(api_key)
+    if match is None:
+        return None
+    try:
+        payload = json.loads(base64.urlsafe_b64decode(match[1] + "=" * (-len(match[1]) % 4)))
+    except (ValueError, RecursionError):
+        return None
+    if not isinstance(payload, dict):
+        return None
+    subject = payload.get("sub")
+    claimed = subject if isinstance(subject, str) and _ORGANIZATION_ID.fullmatch(subject) else None
+    return ApiKeyHint(suffix=api_key[-6:], claimed_organization_id=claimed)
 
 
 def api_key_generation(payload: Mapping[str, object]) -> ApiKeyGeneration:

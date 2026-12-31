@@ -206,10 +206,13 @@ async def test_click_timeout_repairs_valid_seconds_and_rejects_ambiguous_values_
         # Seconds are converted only when the result fits the schema's millisecond range.
         ("skyvern_click", "timeout", 45, 45000),
         ("skyvern_click", "timeout", 60, 60000),
+        # Some clients send an object as the JSON string of that object.
+        ("skyvern_integration", "inputs", '{"folder_name": "Reports"}', {"folder_name": "Reports"}),
+        ("skyvern_integration", "inputs", '["Reports"]', '["Reports"]'),
     ],
 )
-async def test_timeout_repair_rescales_millisecond_parameters_only(
-    tool_name: str, argument: str, sent: int, expected: int
+async def test_argument_repair_changes_only_the_shapes_it_knows(
+    tool_name: str, argument: str, sent: object, expected: object
 ) -> None:
     tool = await mcp.get_tool(tool_name)
     arguments = {argument: sent}

@@ -413,6 +413,7 @@ def _ctx() -> MagicMock:
     ctx.organization_id = "o_test"
     ctx.request_policy = RequestPolicy(allow_update_workflow=True, allow_run_blocks=True)
     ctx.code_artifact_metadata = {}
+    ctx.input_sensitivities = {}
     ctx.code_authoring_guardrail_reject_count = 0
     ctx.blocker_signal = None
     ctx.turn_halt = None

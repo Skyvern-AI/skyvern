@@ -1,11 +1,19 @@
 import base64
 import json
-from typing import Any
+from typing import Any, NoReturn
 
 import curlparser
 import structlog
 
 LOG = structlog.get_logger()
+
+
+def _refuse(message: str = "Not a request") -> NoReturn:
+    raise ValueError(message)
+
+
+# For an option it doesn't know, argparse prints the option with its value and ends the whole process.
+curlparser.parser.parser.error = curlparser.parser.parser.exit = _refuse
 
 
 def _basic_auth_header_value(auth: tuple[str, ...]) -> str:
@@ -40,12 +48,7 @@ def parse_curl_command(curl_command: str) -> dict[str, Any]:
         parsed = curlparser.parse(curl_command)
 
         # Extract the components
-        method = parsed.method.upper() if parsed.method else "GET"
-        if not parsed.method:
-            LOG.info(
-                "No HTTP method found in curl command, defaulting to GET",
-                curl_command=curl_command,
-            )
+        method = parsed.method.upper()
 
         # Process headers - curlparser returns headers as an OrderedDict
         headers: dict[str, str] = {}
@@ -75,32 +78,13 @@ def parse_curl_command(curl_command: str) -> dict[str, Any]:
                 else:
                     data_str = parsed.data
 
-                result["body"] = json.loads(data_str)
+                body = json.loads(data_str)
+                # The HTTP block takes only an object.
+                result["body"] = body if isinstance(body, dict) else {"data": body}
             except (json.JSONDecodeError, TypeError) as e:
                 # If not valid JSON, convert to dict with single "data" key
-                LOG.warning(
-                    "Curl data is not valid JSON, wrapping in data key",
-                    data=parsed.data,
-                    data_str=data_str if "data_str" in locals() else None,
-                    error_type=type(e).__name__,
-                    error_message=str(e),
-                    curl_command=curl_command,
-                )
+                LOG.warning("Curl data is not valid JSON, wrapping in data key", error_type=type(e).__name__)
                 result["body"] = {"data": data_str if "data_str" in locals() else parsed.data}
-
-        # Process JSON data if provided
-        if hasattr(parsed, "json") and parsed.json:
-            try:
-                result["body"] = json.loads(parsed.json)
-            except (json.JSONDecodeError, TypeError) as e:
-                LOG.warning(
-                    "Curl json is not valid JSON",
-                    json=parsed.json,
-                    error_type=type(e).__name__,
-                    error_message=str(e),
-                    curl_command=curl_command,
-                )
-                result["body"] = {"data": parsed.json}
 
         # Validate URL
         if not result["url"]:
@@ -109,10 +93,8 @@ def parse_curl_command(curl_command: str) -> dict[str, Any]:
         return result
 
     except Exception as e:
-        LOG.exception(
-            "Failed to parse curl command",
-            curl_command=curl_command,  # Log entire command for debugging
-        )
+        # The error's own text can quote an option's value.
+        LOG.warning("Failed to parse curl command", error_type=type(e).__name__)
         raise ValueError(f"Failed to parse curl command: {str(e)}")
 
 

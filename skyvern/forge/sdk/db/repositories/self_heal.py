@@ -13,6 +13,7 @@ from skyvern.forge.sdk.db.datetime_utils import naive_utc_now
 from skyvern.forge.sdk.db.models import HealEpisodeModel, WorkflowHealProposalModel, WorkflowModel, WorkflowRunModel
 from skyvern.forge.sdk.utils.sanitization import sanitize_postgres_text
 from skyvern.schemas.self_heal import HealEpisode, HealSkipReason, HealStatus, OutputObligation, WorkflowHealProposal
+from skyvern.utils.run_data_scrub import stored_run_copy
 
 _TERMINAL_WORKFLOW_RUN_STATUSES = ("completed", "failed", "terminated", "timed_out")
 
@@ -98,6 +99,7 @@ class SelfHealRepository(BaseRepository):
         scout_transcript_artifact_id: str | None = None,
         screenshot_artifact_id: str | None = None,
     ) -> HealEpisode:
+        failure_message = stored_run_copy(failure_message, organization_id=organization_id)
         async with self.Session() as session:
             episode = HealEpisodeModel(
                 organization_id=organization_id,

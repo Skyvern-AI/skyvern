@@ -2,8 +2,16 @@ import {
   ChevronDownIcon,
   ChevronRightIcon,
   CrossCircledIcon,
+  ExclamationTriangleIcon,
 } from "@radix-ui/react-icons";
-import { type ReactNode, useEffect, useMemo, useRef, useState } from "react";
+import {
+  type ReactNode,
+  type RefObject,
+  useEffect,
+  useMemo,
+  useRef,
+  useState,
+} from "react";
 
 import {
   type ActionsApiResponse,
@@ -21,12 +29,12 @@ import { cn } from "@/util/utils";
 import { workflowBlockTitle } from "../editor/nodes/types";
 import { WorkflowBlockIcon } from "../editor/nodes/WorkflowBlockIcon";
 import { ToolCallIcon } from "../editor/nodes/AgentStepNode/ToolCallIcon";
+import { callName, callSummary } from "../studio/runview/agentCallWords";
+import { blockTag, loopIterationTitle } from "../studio/runview/blockViews";
 import {
   type AgentStepTrailEntry,
   agentStepCallActions,
   agentStepTrail,
-  toolCallSummary,
-  toolCallTitle,
 } from "../studio/agentStepTrail";
 import {
   useAgentStepOwnsSelectedCall,
@@ -35,6 +43,7 @@ import {
 } from "../studio/useAgentStepTrail";
 import { actionTypeIcons as timelineActionIcons } from "../components/actionTypeIcons";
 import { getActionDisplayStatus } from "../components/actionStatus";
+import { getConditionLabel } from "../editor/nodes/ConditionalNode/branchDisplayUtils";
 import {
   isAction,
   isBlockItem,
@@ -61,8 +70,11 @@ import {
 import { ThoughtCard } from "./ThoughtCard";
 import {
   aggregateIterationStatus,
+  getLoopIterationGroups,
   getConditionalEvaluationError,
+  getLimitNote,
   type SkippedBranchMetadata,
+  type LoopIterationGroup,
   type UnexecutedDefinedBlock,
 } from "./workflowTimelineUtils";
 import { WorkflowRunTimelineUnexecutedBlockItem } from "./WorkflowRunTimelineUnexecutedBlockItem";
@@ -106,11 +118,6 @@ type Props = {
   agentStepCall?: { title: string; select: () => void };
 };
 
-type LoopIterationGroup = {
-  index: number | null;
-  items: Array<WorkflowRunTimelineItem>;
-};
-
 const INDENT_PX = 14;
 const MAX_INDENT_RAIL_DEPTH = 6;
 const RAIL_HIGHLIGHT_OFFSET_PX = INDENT_PX / 2;
@@ -132,6 +139,68 @@ function prefersReducedMotion(): boolean {
     typeof window.matchMedia === "function" &&
     window.matchMedia("(prefers-reduced-motion: reduce)").matches
   );
+}
+
+const LIST_SELECTOR = "[data-radix-scroll-area-viewport]";
+
+// scrollIntoView would also scroll the pane around the list and push what stands above it out of view.
+function scrollRowIntoList(row: HTMLElement | null) {
+  const list = row?.closest(LIST_SELECTOR);
+  if (!row || !list) return;
+  const rowBox = row.getBoundingClientRect();
+  const listBox = list.getBoundingClientRect();
+  const offset =
+    rowBox.top < listBox.top
+      ? rowBox.top - listBox.top
+      : Math.max(rowBox.bottom - listBox.bottom, 0);
+  if (offset === 0) return;
+  list.scrollBy({
+    top: offset,
+    behavior: prefersReducedMotion() ? "auto" : "smooth",
+  });
+}
+
+const LIST_MOVES = ["wheel", "touchmove", "pointerdown", "keydown"] as const;
+
+// The card under the list can grow after the list has scrolled, and then the list gets lower and cuts the chosen row off.
+// The row comes back into view, until the person moves the list: from then on it stays where they put it.
+function keepRowInList(row: HTMLElement | null): (() => void) | undefined {
+  const list = row?.closest(LIST_SELECTOR);
+  // The scrollbar stands beside the list, in the same parent.
+  const area = list?.parentElement;
+  if (!list || !area || typeof ResizeObserver === "undefined") return undefined;
+  let height = list.clientHeight;
+  const observer = new ResizeObserver(() => {
+    if (list.clientHeight === height) return;
+    height = list.clientHeight;
+    scrollRowIntoList(row);
+  });
+  const stop = () => {
+    observer.disconnect();
+    LIST_MOVES.forEach((name) => area.removeEventListener(name, stop));
+  };
+  observer.observe(list);
+  LIST_MOVES.forEach((name) =>
+    area.addEventListener(name, stop, { passive: true }),
+  );
+  return stop;
+}
+
+// An ancestor revealing the row animates its height (see
+// animate-collapsible-down-fade, 0.22s in tailwind.config.js), so the row
+// can still be travelling when it is chosen; scrolling now would aim at
+// where it started. ponytail: one settle beats wiring animationend up
+// through every container.
+function showRowInList(row: RefObject<HTMLElement>): () => void {
+  let stop: (() => void) | undefined;
+  const id = window.setTimeout(() => {
+    scrollRowIntoList(row.current);
+    stop = keepRowInList(row.current);
+  }, COLLAPSIBLE_SETTLE_MS);
+  return () => {
+    window.clearTimeout(id);
+    stop?.();
+  };
 }
 
 function IndentRails({ depth }: { depth: number }) {
@@ -256,60 +325,6 @@ function getCodeActionRowPresentation(
     tone: isCodeError ? "error" : "default",
     wrap: fullFailureReason !== null,
   };
-}
-
-function getLoopIterationGroups(
-  items: Array<WorkflowRunTimelineItem>,
-): Array<LoopIterationGroup> {
-  const groupsByKey = new Map<string, LoopIterationGroup>();
-  const unknownItems: Array<WorkflowRunTimelineItem> = [];
-
-  items.forEach((item) => {
-    const currentIndex = isBlockItem(item) ? item.block.current_index : null;
-
-    if (currentIndex === null) {
-      unknownItems.push(item);
-      return;
-    }
-
-    const groupKey = `index-${currentIndex}`;
-    if (!groupsByKey.has(groupKey)) {
-      groupsByKey.set(groupKey, {
-        index: currentIndex,
-        items: [],
-      });
-    }
-    const group = groupsByKey.get(groupKey)!;
-    group.items.push(item);
-  });
-
-  if (unknownItems.length > 0) {
-    if (groupsByKey.size > 0) {
-      let maxIndex = -1;
-      let maxGroup: LoopIterationGroup | null = null;
-      for (const group of groupsByKey.values()) {
-        if (group.index !== null && group.index > maxIndex) {
-          maxIndex = group.index;
-          maxGroup = group;
-        }
-      }
-      if (maxGroup) {
-        unknownItems.forEach((item) => maxGroup!.items.push(item));
-      }
-    } else {
-      groupsByKey.set("index-0", {
-        index: 0,
-        items: unknownItems,
-      });
-    }
-  }
-
-  return Array.from(groupsByKey.values()).sort((left, right) => {
-    if (left.index === null && right.index === null) return 0;
-    if (left.index === null) return -1;
-    if (right.index === null) return 1;
-    return left.index - right.index;
-  });
 }
 
 function getActiveElementKey(
@@ -466,8 +481,8 @@ function AgentStepCallRow({
   const isSelected =
     selectedCall?.workflowRunBlockId === agentStep.workflow_run_block_id &&
     selectedCall.index === entry.call.index;
-  const title = toolCallTitle(entry.call);
-  const summary = toolCallSummary(entry.call);
+  const title = callName(entry.call);
+  const summary = callSummary(entry.call);
   const callActions = useMemo(
     () => agentStepCallActions(agentStep, entry.call).reverse(),
     [agentStep, entry.call],
@@ -546,7 +561,7 @@ function AgentStepBlockCall({
       subItems={child.children}
       hideActionIndex
       agentStepCall={{
-        title: toolCallTitle(entry.call),
+        title: callName(entry.call),
         select: () => selectCall(agentStep, entry),
       }}
     />
@@ -920,31 +935,15 @@ function getSkippedBranchLabel(branch: SkippedBranchMetadata): string {
     : `Target ${branch.nextBlockLabel}`;
 }
 
-function getExcelStyleLetter(index: number): string {
-  let result = "";
-  let num = index;
-
-  while (num >= 0) {
-    result = String.fromCharCode(65 + (num % 26)) + result;
-    num = Math.floor(num / 26) - 1;
-  }
-
-  return result;
-}
-
 function getSkippedBranchMarker(branch: SkippedBranchMetadata): string {
   if (branch.branchIndex === null) {
     return branch.isDefault ? "Else" : "Branch";
   }
 
-  const letter = getExcelStyleLetter(branch.branchIndex);
-  if (branch.isDefault) {
-    return `${letter} • Else`;
-  }
-  if (branch.branchIndex === 0) {
-    return `${letter} • If`;
-  }
-  return `${letter} • Else If`;
+  return getConditionLabel(
+    { is_default: branch.isDefault },
+    branch.branchIndex,
+  );
 }
 
 function getSkippedBranchReason(branch: SkippedBranchMetadata): string {
@@ -1112,6 +1111,7 @@ function WorkflowRunTimelineBlockItem({
   const actionCount = actions.length;
 
   const hasActions = actionCount > 0;
+  const resultTag = useMemo(() => blockTag(block), [block]);
   const isCodeBlock = block.block_type === WorkflowBlockTypes.Code;
   const definitionCodeSteps = isCodeBlock
     ? (codeStepsByLabel?.get(block.label ?? "") ?? [])
@@ -1120,6 +1120,7 @@ function WorkflowRunTimelineBlockItem({
     agentStepCall?.title ??
     (block.label?.trim() ? block.label : blockTypeTitle);
   const evaluationError = getConditionalEvaluationError(block);
+  const limitNote = getLimitNote(block);
   const showsActionRows = hasActions;
   // Code blocks without recorded actions fall back to their definition step
   // outline so the timeline still reflects what the block was meant to do.
@@ -1313,26 +1314,15 @@ function WorkflowRunTimelineBlockItem({
   const holdsHiddenSelection =
     !expanded && (hasActiveDescendant || isLoopWithSelectedIteration);
 
-  // Follow the selection with the viewport, wherever it came from — the editor
-  // canvas, a deep link, the search jump, or the block detail. "nearest" makes
-  // this a no-op for a row that is already on screen, so clicking a visible row
-  // never moves the list under the pointer.
+  // Follow the selection with the list, wherever it came from — the editor
+  // canvas, a deep link, the search jump, or the block detail. A row that is
+  // already in view stays put, so clicking a visible row never moves the list
+  // under the pointer.
   useEffect(() => {
     if (!isActiveBlock && !holdsHiddenSelection) {
       return;
     }
-    // An ancestor revealing this row animates its height (see
-    // animate-collapsible-down-fade, 0.22s in tailwind.config.js), so the row
-    // is still travelling when this effect runs; scrolling now would aim at
-    // where it started. ponytail: one settle beats wiring animationend up
-    // through every container.
-    const id = window.setTimeout(() => {
-      rowRef.current?.scrollIntoView({
-        behavior: prefersReducedMotion() ? "auto" : "smooth",
-        block: "nearest",
-      });
-    }, COLLAPSIBLE_SETTLE_MS);
-    return () => window.clearTimeout(id);
+    return showRowInList(rowRef);
   }, [isActiveBlock, holdsHiddenSelection]);
 
   const loopValues = Array.isArray(block.loop_values) ? block.loop_values : [];
@@ -1414,7 +1404,12 @@ function WorkflowRunTimelineBlockItem({
                 #{blockIndex}
               </span>
             )}
-            <span className="min-w-0 flex-1 truncate text-foreground dark:text-slate-200">
+            <span
+              className={cn(
+                "min-w-0 flex-1 truncate text-foreground dark:text-slate-200",
+                resultTag && "min-w-12",
+              )}
+            >
               {blockName}
             </span>
             {evaluationError && (
@@ -1425,14 +1420,29 @@ function WorkflowRunTimelineBlockItem({
                 evaluation error
               </span>
             )}
+            {limitNote && (
+              <span
+                title={limitNote}
+                role="img"
+                aria-label={limitNote}
+                className="shrink-0 text-warning-text"
+              >
+                <ExclamationTriangleIcon className="size-3.5" />
+              </span>
+            )}
             {isFinallyBlock && (
               <span className="shrink-0 rounded bg-amber-500/80 px-1 text-[9px] font-medium text-black">
                 finally
               </span>
             )}
-            {hasActions && (
+            {hasActions && !resultTag && (
               <span className="shrink-0 rounded bg-muted px-1 text-[10px] tabular-nums text-muted-foreground">
                 {actionCount} {actionCount === 1 ? "action" : "actions"}
+              </span>
+            )}
+            {resultTag && (
+              <span className="min-w-0 truncate rounded bg-muted px-1 text-[10px] tabular-nums text-muted-foreground">
+                {resultTag}
               </span>
             )}
             {loopCounter && !hasNoLoopIterations && (
@@ -1765,6 +1775,7 @@ function LoopIterationRow({
 
   const iterationIndex = group.index !== null ? group.index : groupIndex;
   const iterationNumber = iterationIndex + 1;
+  const title = loopIterationTitle(loopBlock, iterationIndex, group.items);
   const isActiveIteration =
     isWorkflowRunBlock(activeItem) &&
     activeItem.workflow_run_block_id === loopBlock.workflow_run_block_id &&
@@ -1776,13 +1787,7 @@ function LoopIterationRow({
     if (!holdsHiddenSelection) {
       return;
     }
-    const id = window.setTimeout(() => {
-      rowRef.current?.scrollIntoView({
-        behavior: prefersReducedMotion() ? "auto" : "smooth",
-        block: "nearest",
-      });
-    }, COLLAPSIBLE_SETTLE_MS);
-    return () => window.clearTimeout(id);
+    return showRowInList(rowRef);
   }, [holdsHiddenSelection]);
 
   return (
@@ -1834,9 +1839,24 @@ function LoopIterationRow({
             className="flex min-w-0 flex-1 cursor-pointer items-center gap-1.5 rounded text-left outline-none focus-visible:ring-1 focus-visible:ring-foreground/40"
           >
             <StatusDot status={status} isFinalized={!!workflowRunIsFinalized} />
-            <span className="min-w-0 flex-1 truncate text-muted-foreground">
-              Iteration {iterationNumber}
-            </span>
+            {title ? (
+              <>
+                <span className="sr-only">Iteration {iterationNumber}</span>
+                <span
+                  aria-hidden
+                  className="shrink-0 tabular-nums text-muted-foreground"
+                >
+                  {iterationNumber}
+                </span>
+                <span className="min-w-0 flex-1 truncate" title={title}>
+                  {title}
+                </span>
+              </>
+            ) : (
+              <span className="min-w-0 flex-1 truncate text-muted-foreground">
+                Iteration {iterationNumber}
+              </span>
+            )}
           </button>
         </div>
       </div>

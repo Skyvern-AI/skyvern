@@ -289,9 +289,11 @@ workflow_definition:
     result = await _update_workflow({"workflow_yaml": edited}, ctx)
 
     assert result["ok"] is True
+    link = "      next_block_label: read_total\n"
+    marked = edited.replace(link, f"{link}      waits_for_page: true\n")
     assert persisted
-    assert persisted[-1] == edited
-    assert ctx.workflow_yaml == edited
+    assert persisted[-1] == marked
+    assert ctx.workflow_yaml == marked
     assert (
         edited.replace('page.get_by_role("button", name="View statement")', 'page.locator("#stale-button")') == stored
     )

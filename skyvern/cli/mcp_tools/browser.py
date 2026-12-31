@@ -20,6 +20,7 @@ import structlog
 from playwright.async_api import FilePayload
 from playwright.async_api import TimeoutError as PlaywrightTimeoutError
 from pydantic import Field
+from pydantic_core import to_jsonable_python
 
 from skyvern.cli.core.action_log import enqueue_action_event
 from skyvern.cli.core.browser_ops import (
@@ -1753,6 +1754,8 @@ async def skyvern_screenshot(
         mime="image/png",
         session_id=ctx.session_id,
     )
+    path = artifact.path if artifact else None
+    artifacts = [artifact] if artifact else None
 
     viewport = (
         {"viewport": {"width": result.viewport_css_px[0], "height": result.viewport_css_px[1]}}
@@ -1765,7 +1768,7 @@ async def skyvern_screenshot(
             "skyvern_screenshot",
             browser_context=ctx,
             data={
-                "path": artifact.path,
+                "path": path,
                 "inline": True,
                 "data": data_b64,
                 "mime": "image/png",
@@ -1773,7 +1776,7 @@ async def skyvern_screenshot(
                 "sdk_equivalent": "await page.screenshot()",
                 **viewport,
             },
-            artifacts=[artifact],
+            artifacts=artifacts,
             timing_ms=timer.timing_ms,
             warnings=["Inline mode increases token usage"],
         )
@@ -1781,9 +1784,12 @@ async def skyvern_screenshot(
     return action_result(
         "skyvern_screenshot",
         browser_context=ctx,
-        data={"path": artifact.path, "sdk_equivalent": "await page.screenshot(path='screenshot.png')", **viewport},
-        artifacts=[artifact],
+        data={"path": path, "sdk_equivalent": "await page.screenshot(path='screenshot.png')", **viewport},
+        artifacts=artifacts,
         timing_ms=timer.timing_ms,
+        warnings=None
+        if artifact
+        else ["Skyvern stores no screenshots for this organization. Set inline=true to get the image."],
     )
 
 
@@ -2800,6 +2806,8 @@ async def skyvern_evaluate(
                 timeout_ms=DEFAULT_ACTION_TIMEOUT_MS,
                 deadline=deadline,
             )
+            # FastMCP refuses a whole result that holds NaN or Infinity, so they become null, as in JSON.stringify.
+            result = to_jsonable_python(result, inf_nan_mode="null")
             timer.mark("sdk")
         except Exception as e:
             if cancellation_pending():
@@ -3278,7 +3286,7 @@ async def skyvern_act(
                 browser_context=ctx,
                 timing_ms=timer.timing_ms,
                 error=make_error(
-                    ErrorCode.SDK_ERROR,
+                    ErrorCode.ACTION_FAILED,
                     exception_message(e),
                     "Simplify the prompt or break the task into steps",
                     details=_exception_details(e),
@@ -3447,7 +3455,7 @@ async def skyvern_login(
     totp_url: Annotated[str | None, Field(description="URL to fetch TOTP codes")] = None,
     timeout_seconds: Annotated[int, Field(description="Timeout in seconds (default 180)", ge=10, le=600)] = 180,
 ) -> dict[str, Any]:
-    """Log into a website using stored credentials. AI handles the full login flow including 2FA. Passwords never exposed.
+    """Log into a website using stored credentials, so nobody has to paste a password into the chat. AI handles the full login flow including 2FA.
     Create credentials via CLI: skyvern credentials add."""
     # Validate credential_type
     try:

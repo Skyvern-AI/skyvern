@@ -42,6 +42,7 @@ from skyvern.forge.sdk.ember.ask_user import (
     RUN_GROUP_CHECK_BACK_TOOL_NAME,
     RUN_GROUP_RESULTS_TOOL_NAME,
     SINGLE_RUN_TOOL_NAME,
+    WORKFLOW_COPY_TOOL_NAME,
     AskUserArguments,
     QuestionInput,
 )
@@ -150,6 +151,7 @@ from skyvern.forge.sdk.ember.tools.locator_inspection import (
     inspect_locator_matches,
     visibility_counts,
 )
+from skyvern.forge.sdk.ember.tools.workflow_copy import copy_saved_workflow_tool
 from skyvern.forge.sdk.ember.tracing_setup import ember_span
 from skyvern.forge.sdk.ember.work_plan import WorkPlanArguments, set_work_plan
 from skyvern.forge.sdk.ember.workflow_yaml import (
@@ -616,6 +618,7 @@ async def edit_block_and_run_tool(
     block_labels: list[str] | None = None,
     parameters: dict[str, Any] | None = None,
     reuse_outputs_from_run_id: str | None = None,
+    use_chat_browser_page: bool = False,
     run_every_loop_iteration: bool = False,
 ) -> str:
     """Apply one exact code edit and immediately test the affected frontier.
@@ -638,9 +641,20 @@ async def edit_block_and_run_tool(
     `reuse_outputs_from_run_id` names a finished run of this workflow, including an earlier Ember test run.
     For this call only, its recorded block outputs are the first source for the outputs of blocks this
     test does not run, under the same checks as any reused output: unchanged upstream blocks, equal
-    inputs and execution settings. The result's `reused_block_outputs` lists each output used and its
+    inputs and workflow settings. The result's `reused_block_outputs` lists each output used and its
     source run; `origin_output_not_reused` names a producer the other sources could not supply and why, and
     `named_output_not_reused` the first output the named run could not supply and why.
+
+    A test that starts at a later step continues in an earlier test's browser when every step before it passed
+    there with the same input values. Otherwise it runs in this chat's browser on the page open there, or gets a new
+    browser on an empty page. When the step to test would then, or with `use_chat_browser_page`, lack the page or the
+    sign-in that an earlier requested step leaves, every requested step runs, also ones that passed before, unless
+    that whole test could not start. Unless it continues an earlier test, it asks for the workflow's saved profile,
+    proxy and fixed IP when the workflow has them.
+    `use_chat_browser_page` makes it run in this chat's browser, on the page open there. It does not change the
+    browser when the test starts at the first step, when the user picked a browser, or on a desktop machine.
+    `run.browser_start` says which browser was used. Its `earlier_steps_not_run` says which requested steps did not
+    run because the whole test could not start, and why.
 
     By default the test stops when a loop iteration ends on a failed block and returns that failure.
     Set `run_every_loop_iteration` true to run every iteration, as a saved run would.
@@ -660,6 +674,7 @@ async def edit_block_and_run_tool(
         "has_code_edit": True,
         "edit_source": "executed_source_reference" if reference_route else "anchored_replacement",
         "reuse_outputs_from_run_id": reuse_outputs_from_run_id,
+        "use_chat_browser_page": use_chat_browser_page,
         "run_every_loop_iteration": run_every_loop_iteration,
     }
 
@@ -806,6 +821,7 @@ async def edit_block_and_run_tool(
         parameters=runtime_parameters,
         handler_start=handler_start,
         reuse_outputs_from_run_id=reuse_outputs_from_run_id,
+        use_chat_browser_page=use_chat_browser_page,
         run_every_loop_iteration=run_every_loop_iteration,
     )
 
@@ -1065,7 +1081,7 @@ async def list_credentials_tool(
     result = await _list_credentials(arguments, ember_ctx)
     data = result.get("data") or {}
     if data.get("status") == "resolved" and (resolved_id := data["credential"].get("credential_id")):
-        result.update(await restart_browser_for_login(ember_ctx, resolved_id, _originating_call_id(ctx)))
+        result.update(await restart_browser_for_login(ember_ctx, resolved_id))
     record_tool_step_result_for_ctx(ember_ctx, "list_credentials", arguments, result)
     sanitized = sanitize_tool_result_for_llm("list_credentials", result)
     return json.dumps(sanitized)
@@ -1080,6 +1096,9 @@ async def request_credential_tool(
     rejected_by_site: bool = False,
     registration: CredentialRegistration | None = None,
     suggested_credential_id: str | None = None,
+    code_field_selector: str | None = None,
+    code_submit_selector: str | None = None,
+    email_code_setup: bool = False,
 ) -> str:
     """Ask the user, in chat, how to sign in to a sign-in page: add or pick a saved credential, or
     sign in themselves in the live browser and save that sign-in as a browser profile.
@@ -1093,11 +1112,23 @@ async def request_credential_tool(
     `suggested_credential_id` pins one saved credential from `list_credentials` first in the card's
     picker; it approves nothing, and the user still picks.
     Pass `credential_id` when that selected credential reached a verification-code step it has no
-    authenticator for, so the card asks the user to add one to it instead of picking a login.
+    authenticator for, so the card asks the user to add one to it instead of picking a login. The
+    card also takes one code from the user for `code_field_selector`, a CSS selector matching only that
+    step's code input in this chat's browser; without it, the card has no code entry. Skyvern types that code
+    there without it reaching you or the chat, clicks `code_submit_selector` or presses Enter when none was
+    passed, and the result shows the page that followed.
     Pass `credential_id` with `rejected_by_site=true` when the run and page evidence show the site
     refused that bound credential's saved password or code; a failed run's `credential_update` lever
     names the one credential bound to its failed block. The card asks the user to update it; like the
     pick card it can also offer signing in themselves, which returns `signed_in`.
+    Pass `credential_id` with `email_code_setup=true` when the user wants that saved login's verification
+    codes sent to an email address Skyvern supplies. Such an address belongs to a saved login, so this card
+    cannot open without one; the card a call without `email_code_setup` raises is where the user adds or picks
+    a login. The card shows whether the login has a Skyvern address and lets the user create one in the
+    credential editor; the user, never this call, creates it.
+    `status` is `answered` only when the user chose that login, and choosing it on this card does not authorize
+    it for the site. `email_code_setup` is the state the server read when the card closed or was not shown:
+    `setup_status` is `ready`, `setup_required` or `unavailable`, with a `reason`, and never the address.
     When the user asked you to create one new account and the sign-up form needs a password, pass
     `registration` with the sign-up page as `login_page_url`: the card offers to generate a password
     and save it with that username and credential name, and you only ever get the credential's id.
@@ -1113,6 +1144,9 @@ async def request_credential_tool(
         "rejected_by_site": rejected_by_site,
         "registration": registration.model_dump() if registration else None,
         "suggested_credential_id": suggested_credential_id,
+        "code_field_selector": code_field_selector,
+        "code_submit_selector": code_submit_selector,
+        "email_code_setup": email_code_setup,
     }
     result: dict[str, Any] = {}
     try:
@@ -1129,6 +1163,9 @@ async def request_credential_tool(
                 anchor_tool_call_id=_originating_call_id(ctx),
                 registration=registration,
                 suggested_credential_id=suggested_credential_id,
+                code_field_selector=code_field_selector,
+                code_submit_selector=code_submit_selector,
+                email_code_setup=email_code_setup,
             )
     finally:
         # A card on screen right now owns the gate; this call must not open it for one it never
@@ -1136,7 +1173,7 @@ async def request_credential_tool(
         if not ember_ctx.credential_ask_in_flight:
             release_credential_pause_gate(ember_ctx)
     if result.get("status") == "connected" and (connected_id := result.get("credential_id")):
-        result.update(await restart_browser_for_login(ember_ctx, connected_id, _originating_call_id(ctx)))
+        result.update(await restart_browser_for_login(ember_ctx, connected_id))
     record_tool_step_result_for_ctx(ember_ctx, "request_credential", arguments, result)
     return json.dumps(result)
 
@@ -1652,6 +1689,7 @@ async def run_blocks_tool(
     parameters: dict[str, Any] | None = None,
     new_exit: bool = False,
     reuse_outputs_from_run_id: str | None = None,
+    use_chat_browser_page: bool = False,
     run_every_loop_iteration: bool = False,
     desktop_machine: str | None = None,
 ) -> Any:
@@ -1682,9 +1720,20 @@ async def run_blocks_tool(
     `reuse_outputs_from_run_id` names a finished run of this workflow, including an earlier Ember test run.
     For this call only, its recorded block outputs are the first source for the outputs of blocks this
     test does not run, under the same checks as any reused output: unchanged upstream blocks, equal
-    inputs and execution settings. The result's `reused_block_outputs` lists each output used and its
+    inputs and workflow settings. The result's `reused_block_outputs` lists each output used and its
     source run; `origin_output_not_reused` names a producer the other sources could not supply and why, and
     `named_output_not_reused` the first output the named run could not supply and why.
+
+    A test that starts at a later step continues in an earlier test's browser when every step before it passed
+    there with the same input values. Otherwise it runs in this chat's browser on the page open there, or gets a new
+    browser on an empty page. When the step to test would then, or with `use_chat_browser_page`, lack the page or the
+    sign-in that an earlier requested step leaves, every requested step runs, also ones that passed before, unless
+    that whole test could not start. Unless it continues an earlier test, it asks for the workflow's saved profile,
+    proxy and fixed IP when the workflow has them.
+    `use_chat_browser_page` makes it run in this chat's browser, on the page open there. It does not change the
+    browser when the test starts at the first step, when the user picked a browser, or on a desktop machine.
+    `run.browser_start` says which browser was used. Its `earlier_steps_not_run` says which requested steps did not
+    run because the whole test could not start, and why.
 
     By default the test stops when a loop iteration ends on a failed block and returns that failure.
     Set `run_every_loop_iteration` true to run every iteration, as a saved run would.
@@ -1703,6 +1752,7 @@ async def run_blocks_tool(
         "parameters": parameters or {},
         "new_exit": new_exit,
         "reuse_outputs_from_run_id": reuse_outputs_from_run_id,
+        "use_chat_browser_page": use_chat_browser_page,
         "run_every_loop_iteration": run_every_loop_iteration,
         **({"desktop_machine": desktop_machine} if desktop_machine else {}),
     }
@@ -1713,7 +1763,10 @@ async def run_blocks_tool(
     async with use_named_output_source(ember_ctx, reuse_outputs_from_run_id):
         prior_definition = await _get_prior_workflow_definition(ember_ctx)
         frontier_request = FrontierRequest(
-            list(block_labels), prior_definition, prior_definition, await _frontier_runtime_page_url(ember_ctx)
+            list(block_labels),
+            prior_definition,
+            prior_definition,
+            await _frontier_runtime_page_url(ember_ctx, use_chat_browser_page=use_chat_browser_page),
         )
         labels_to_execute, block_outputs_to_seed, frontier_start_label, start_provenance = frontier_request.plan(
             ember_ctx
@@ -1737,6 +1790,7 @@ async def run_blocks_tool(
                     block_outputs_to_seed=block_outputs_to_seed,
                     frontier_start_label=frontier_start_label,
                     new_exit=new_exit,
+                    use_chat_browser_page=use_chat_browser_page,
                     frontier_request=frontier_request,
                 )
             recorded_outcome = await _verify_and_record_run_blocks_result(ember_ctx, result, handler_start)
@@ -1857,7 +1911,9 @@ amounts of a run that is still going. When the account's credits are not metered
 says why and the result has no credit amounts.
 execution_source with source_kind run_version describes the saved version the run executed, which may
 differ from the current draft (current_draft_code_matches compares each code block); disposition
-unavailable means that version cannot be proven, so no executed source is given."""
+unavailable means that version cannot be proven, so no executed source is given.
+The user can download a finished Ember test run's complete records, with its screenshots, recordings and downloaded
+files, as one ZIP, with Download evidence on its run details page. Its manifest lists any file left out and why."""
 
 
 @function_tool(
@@ -1980,6 +2036,7 @@ async def update_and_run_blocks_tool(
     parameters: dict[str, Any] | None = None,
     executed_source_references: dict[str, str] | None = None,
     reuse_outputs_from_run_id: str | None = None,
+    use_chat_browser_page: bool = False,
     run_every_loop_iteration: bool = False,
 ) -> Any:
     """Update the workflow and immediately run the specified blocks in one step.
@@ -2029,9 +2086,20 @@ async def update_and_run_blocks_tool(
     `reuse_outputs_from_run_id` names a finished run of this workflow, including an earlier Ember test run.
     For this call only, its recorded block outputs are the first source for the outputs of blocks this
     test does not run, under the same checks as any reused output: unchanged upstream blocks, equal
-    inputs and execution settings. The result's `reused_block_outputs` lists each output used and its
+    inputs and workflow settings. The result's `reused_block_outputs` lists each output used and its
     source run; `origin_output_not_reused` names a producer the other sources could not supply and why, and
     `named_output_not_reused` the first output the named run could not supply and why.
+
+    A test that starts at a later step continues in an earlier test's browser when every step before it passed
+    there with the same input values. Otherwise it runs in this chat's browser on the page open there, or gets a new
+    browser on an empty page. When the step to test would then, or with `use_chat_browser_page`, lack the page or the
+    sign-in that an earlier requested step leaves, every requested step runs, also ones that passed before, unless
+    that whole test could not start. Unless it continues an earlier test, it asks for the workflow's saved profile,
+    proxy and fixed IP when the workflow has them.
+    `use_chat_browser_page` makes it run in this chat's browser, on the page open there. It does not change the
+    browser when the test starts at the first step, when the user picked a browser, or on a desktop machine.
+    `run.browser_start` says which browser was used. Its `earlier_steps_not_run` says which requested steps did not
+    run because the whole test could not start, and why.
 
     By default the test stops when a loop iteration ends on a failed block and returns that failure.
     Set `run_every_loop_iteration` true to run every iteration, as a saved run would.
@@ -2052,6 +2120,7 @@ async def update_and_run_blocks_tool(
         "parameters": parameters or {},
         "executed_source_labels": sorted(executed_source_references or {}),
         "reuse_outputs_from_run_id": reuse_outputs_from_run_id,
+        "use_chat_browser_page": use_chat_browser_page,
         "run_every_loop_iteration": run_every_loop_iteration,
     }
     authority_error = _authority_tool_error(ember_ctx, "update_and_run_blocks")
@@ -2110,6 +2179,7 @@ async def update_and_run_blocks_tool(
         parameters=parameters or {},
         handler_start=handler_start,
         reuse_outputs_from_run_id=reuse_outputs_from_run_id,
+        use_chat_browser_page=use_chat_browser_page,
         run_every_loop_iteration=run_every_loop_iteration,
     )
 
@@ -2125,6 +2195,7 @@ async def _run_updated_workflow_blocks(
     parameters: dict[str, Any],
     handler_start: float,
     reuse_outputs_from_run_id: str | None = None,
+    use_chat_browser_page: bool = False,
     run_every_loop_iteration: bool = False,
 ) -> str:
     """Run a just-persisted definition through the shared frontier and debug-evidence seam."""
@@ -2132,7 +2203,10 @@ async def _run_updated_workflow_blocks(
         new_definition = ember_ctx.last_workflow.workflow_definition if ember_ctx.last_workflow is not None else None
 
         frontier_request = FrontierRequest(
-            list(block_labels), prior_definition, new_definition, await _frontier_runtime_page_url(ember_ctx)
+            list(block_labels),
+            prior_definition,
+            new_definition,
+            await _frontier_runtime_page_url(ember_ctx, use_chat_browser_page=use_chat_browser_page),
         )
         labels_to_execute, block_outputs_to_seed, frontier_start_label, start_provenance = frontier_request.plan(
             ember_ctx
@@ -2159,6 +2233,7 @@ async def _run_updated_workflow_blocks(
                     labels_to_execute=labels_to_execute,
                     block_outputs_to_seed=block_outputs_to_seed,
                     frontier_start_label=frontier_start_label,
+                    use_chat_browser_page=use_chat_browser_page,
                     frontier_request=frontier_request,
                 )
             recorded_outcome = await _verify_and_record_run_blocks_result(ember_ctx, run_result, handler_start)
@@ -2636,6 +2711,9 @@ string to `otp()` and ensure an active Gmail or Outlook connection exists for th
 When the code block sets `totp_verification_url`, `otp("<address>")` asks that webhook first on each poll
 and reads the address's inboxes only when that request did not error. A sign-in link from that webhook is
 never returned: the call keeps waiting for a code.
+Where the workspace offers it, a saved login can instead receive its codes at an address Skyvern supplies:
+the user sets it up through `request_credential` with that `credential_id` and `email_code_setup=true`, and
+the code block reads the code with `await <credential_parameter>.otp()`.
 For a saved credential, choose and declare the workflow parameter key, then cite the observed
 `credential_id` and `credential_field` in `code_artifact_metadata.input_bindings`; use that
 declared parameter in the authored code. A code block that signs in should, after submitting,
@@ -2664,7 +2742,7 @@ async def fill_credential_field_tool(
         return json.dumps({"ok": False, "error": binding.unavailable_reason, **binding.provenance()})
     find_restart = None
     if binding.session_id_override is None:
-        find_restart = partial(find_login_restart, ctx.context, _originating_call_id(ctx))
+        find_restart = partial(find_login_restart, ctx.context)
     with bound_call_browser_session(binding.session_id_override):
         result = await fill_credential_field(
             ctx.context, selector, credential_id, field, submit_selector, find_restart=find_restart
@@ -2817,6 +2895,7 @@ NATIVE_TOOLS = [
     hold_account_group_tool,
     resume_account_group_tool,
     delete_saved_credentials_tool,
+    copy_saved_workflow_tool,
     reply_tool,
 ]
 register_argument_models(NATIVE_TOOLS)
@@ -3032,6 +3111,7 @@ def ember_native_tools(
     supports_run_group_resume_card: bool = False,
     supports_credential_delete_card: bool = False,
     supports_skill_write_card: bool = False,
+    supports_workflow_copy_card: bool = False,
     supports_connection_card: bool = False,
     supports_demonstration_offer: bool = False,
     browser_pattern_accepting_calls: tuple[str, ...] = (),
@@ -3055,6 +3135,7 @@ def ember_native_tools(
                 ACCOUNT_GROUP_CANCEL_TOOL_NAME,
                 ACCOUNT_GROUP_RESUME_TOOL_NAME,
                 CREDENTIAL_DELETE_TOOL_NAME,
+                WORKFLOW_COPY_TOOL_NAME,
                 CONNECTION_CARD_TOOL_NAME,
                 DEMONSTRATION_OFFER_TOOL_NAME,
             }
@@ -3079,6 +3160,7 @@ def ember_native_tools(
             or (tool.name == DEMONSTRATION_OFFER_TOOL_NAME and not supports_demonstration_offer)
             or (tool.name in SKILL_TOOL_NAMES and not skills_available)
             or (tool.name in SKILL_WRITE_TOOL_NAMES and not (skill_writes_available and supports_skill_write_card))
+            or (tool.name == WORKFLOW_COPY_TOOL_NAME and not supports_workflow_copy_card)
             or (tool.name == ACCOUNT_GROUP_SUBMIT_TOOL_NAME and not account_group_submit_enabled())
             or (
                 tool.name == INPUT_GROUP_TOOL_NAME

@@ -35,6 +35,7 @@ from skyvern.forge.sdk.schemas.email_forwarding import (
 from skyvern.forge.sdk.utils.sanitization import sanitize_postgres_text
 from skyvern.services.email_origin import OriginEvidence, check_origin, registrable_domain, without_bounce_tag
 from skyvern.utils.email_validation import SAFE_EMAIL_ADDRESS_PATTERN, normalize_email_address
+from skyvern.utils.strings import escape_ampersands
 
 LOG = structlog.get_logger()
 MAX_INBOUND_EMAIL_BYTES = 10 * 1024 * 1024
@@ -82,6 +83,7 @@ def _bound_links_json(links: list[dict[str, str]]) -> list[dict[str, str]]:
 class InboundEmailLimitExceeded(ValueError):
     def __init__(self, limit: str) -> None:
         LOG.warning("Inbound email parsing limit exceeded", limit=limit)
+        self.limit = limit
         super().__init__(f"Inbound email {limit} limit exceeded")
 
 
@@ -215,19 +217,28 @@ def _addresses(*values: str | None) -> list[str]:
         or sum(sizes) > _MAX_HEADER_BYTES
         or any(size > _MAX_HEADER_VALUE_BYTES for size in sizes)
     ):
-        raise ValueError("Inbound email address header limit exceeded")
+        raise InboundEmailLimitExceeded("address header")
     for _, address in getaddresses(sanitized_values):
         normalized = normalize_email_address(address)
         if SAFE_EMAIL_ADDRESS_PATTERN.fullmatch(normalized) and len(normalized.encode()) <= _MAX_EMAIL_ADDRESS_BYTES:
             parsed.append(normalized)
             if len(parsed) > _MAX_RECIPIENTS:
-                raise ValueError("Inbound email recipient limit exceeded")
+                raise InboundEmailLimitExceeded("recipient")
     return list(dict.fromkeys(parsed))
 
 
 def _first_address(*values: str | None) -> str | None:
     addresses = _addresses(*values)
     return addresses[0] if addresses else None
+
+
+def _optional_addresses(message: Message, name: str) -> list[str]:
+    """Read a header that the mail can lose; headers that say who sent or relayed it must fail the parse instead."""
+    try:
+        return _addresses(*_message_header_values(message, name))
+    except InboundEmailLimitExceeded as exc:
+        LOG.warning("Ignored inbound email header over the address limit", header=name, limit=exc.limit)
+        return []
 
 
 def _group_addresses(*values: str) -> list[str]:
@@ -243,9 +254,24 @@ def _decode_email_text(payload: bytes, charset: str) -> str:
             text = payload.decode(codec.name, errors="replace")
             # Some codecs emit surrogates; combine valid pairs and replace unpaired ones.
             return text.encode("utf-16", "surrogatepass").decode("utf-16", "replace")
-    except (LookupError, UnicodeError):
+    except (LookupError, ValueError):
         pass
     return payload.decode("utf-8", errors="replace")
+
+
+def _is_attachment(part: Message) -> bool:
+    try:
+        return bool(part.get_filename()) or part.get_content_disposition() == "attachment"
+    except (TypeError, ValueError):
+        # The stdlib raises on some malformed encoded filenames; the part still names a file.
+        return True
+
+
+def _content_charset(part: Message) -> str:
+    try:
+        return part.get_content_charset() or "utf-8"
+    except (TypeError, ValueError):
+        return "utf-8"
 
 
 def _message_text(message: Message) -> tuple[str, str]:
@@ -265,7 +291,7 @@ def _message_text(message: Message) -> tuple[str, str]:
             traversal_limit = "part_count"
             return
         part_count += 1
-        if part.get_filename() or part.get_content_disposition() == "attachment":
+        if _is_attachment(part):
             return
         if part.is_multipart():
             payload = part.get_payload()
@@ -281,7 +307,7 @@ def _message_text(message: Message) -> tuple[str, str]:
             return
         payload = part.get_payload(decode=True)
         payload_bytes = payload if isinstance(payload, bytes) else b""
-        charset = part.get_content_charset() or "utf-8"
+        charset = _content_charset(part)
         content = _decode_email_text(payload_bytes, charset)
         (plain_parts if content_type == "text/plain" else html_parts).append(content)
 
@@ -356,8 +382,11 @@ def parse_raw_email(raw_mime: bytes) -> NormalizedInboundEmail:
         raise InboundEmailLimitExceeded("cpu_budget")
     text, html = _message_text(message)
     routing_header_groups = [
-        _addresses(*_message_header_values(message, name))
-        for name in ("Delivered-To", "X-Forwarded-To", "Resent-To", "To")
+        *(
+            _addresses(*_message_header_values(message, name))
+            for name in ("Delivered-To", "X-Forwarded-To", "Resent-To")
+        ),
+        _optional_addresses(message, "To"),
     ]
     recipients = next((group for group in routing_header_groups if group), [])
     original_header_groups = [
@@ -382,7 +411,7 @@ def parse_raw_email(raw_mime: bytes) -> NormalizedInboundEmail:
         return_path=_first_address(*_message_header_values(message, "Return-Path")),
         original_recipient=_first_address(*original_headers),
         original_sender=_first_address(*_message_header_values(message, "X-Original-Sender")),
-        reply_to=_first_address(*_message_header_values(message, "Reply-To")),
+        reply_to=next(iter(_optional_addresses(message, "Reply-To")), None),
         delivered_recipients=_addresses(*original_headers),
         relay_groups=relay_groups,
     )
@@ -551,8 +580,9 @@ def extract_email_body(message: NormalizedInboundEmail) -> tuple[str, list[dict[
     html_parser = _HTMLTextExtractor()
     if message.html:
         started = time.thread_time()
-        for offset in range(0, len(message.html), _HTML_PARSE_CHUNK_SIZE):
-            html_parser.feed(message.html[offset : offset + _HTML_PARSE_CHUNK_SIZE])
+        html = escape_ampersands(message.html)
+        for offset in range(0, len(html), _HTML_PARSE_CHUNK_SIZE):
+            html_parser.feed(html[offset : offset + _HTML_PARSE_CHUNK_SIZE])
             if time.thread_time() - started > _MAX_MIME_PARSE_CPU_SECONDS:
                 raise InboundEmailLimitExceeded("HTML CPU")
         html_parser.close()

@@ -259,11 +259,13 @@ def run_in_capped_subprocess(
     result_memory_factor: int = DEFAULT_RESULT_MEMORY_FACTOR,
     log_fields: Mapping[str, object] | None = None,
     cancel_event: threading.Event | None = None,
+    env: Mapping[str, str] | None = None,
 ) -> _T:
     """Call func(*args) in a child that may grow by up to memory_limit_bytes once func's module is imported, by less
     when the pod has less free memory, or not at all (no_headroom). func is pickled by reference, so it must be a
     module-level function taking plain data, and what it returns must be plain builtin data of at most
-    max_result_bytes pickled, which takes result_memory_factor times that once decoded in this process."""
+    max_result_bytes pickled, which takes result_memory_factor times that once decoded in this process. The child
+    gets this process's environment, credentials included, unless env is given."""
     target = f"{func.__module__}.{func.__qualname__}"
     if not MEMORY_CAP_ENFORCED:
         LOG.debug("Capped subprocess cannot set RLIMIT_AS on this platform", platform=sys.platform, target=target)
@@ -278,6 +280,7 @@ def run_in_capped_subprocess(
             target=target,
             log_fields=log_fields,
             cancel_event=cancel_event,
+            env=env,
         )
     result_reserve_bytes = max_result_bytes * result_memory_factor
     with _reserved_memory(memory_limit_bytes, result_reserve_bytes) as reservation:
@@ -306,6 +309,7 @@ def run_in_capped_subprocess(
             target=target,
             log_fields=fields,
             cancel_event=cancel_event,
+            env=env,
         )
 
 
@@ -321,6 +325,7 @@ def _run_child(
     target: str,
     log_fields: Mapping[str, object] | None,
     cancel_event: threading.Event | None,
+    env: Mapping[str, str] | None,
 ) -> _T:
     request = pickle.dumps(
         {
@@ -340,7 +345,7 @@ def _run_child(
         stdin=subprocess.PIPE,
         stdout=subprocess.PIPE,
         stderr=subprocess.PIPE,
-        env={**os.environ, _PROCESS_GROUP_ENV: "1"},
+        env={**(os.environ if env is None else env), _PROCESS_GROUP_ENV: "1"},
         start_new_session=owns_process_group,
     )
     stdin, stdout, stderr = (cast(IO[bytes], stream) for stream in (process.stdin, process.stdout, process.stderr))

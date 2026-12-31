@@ -845,6 +845,7 @@ def test_an_evicted_run_packet_keeps_block_outputs_and_downloads_through_both_pa
                     "downloads": [
                         {"artifact_id": "a_site", "file_name": "app_1.4.2_amd64.deb"},
                         {"artifact_id": "a_gen", "file_name": "release_summary.json", "generated": True},
+                        {"artifact_id": "a_pq", "file_name": "r.parquet", "row_count": 1, "empty_columns": ["name"]},
                     ],
                     "omission_notices": [
                         "registered_outputs redacted 1 item(s) containing registered secret values.",
@@ -866,6 +867,7 @@ def test_an_evicted_run_packet_keeps_block_outputs_and_downloads_through_both_pa
     assert packet["downloads"] == [
         {"file_name": "app_1.4.2_amd64.deb"},
         {"file_name": "release_summary.json", "generated": True},
+        {"file_name": "r.parquet", "row_count": 1, "empty_columns": ["name"]},
     ]
     assert packet["omission_notices"] == [
         "registered_outputs redacted 1 item(s) containing registered secret values.",
@@ -1456,7 +1458,27 @@ class TestPageEvidenceCompaction:
         assert json.loads(compacted)["page_evidence"]["forms"], "the first facts still survive"
 
 
-def test_the_run_packets_typed_failure_facts_survive_compaction() -> None:
+_COMMITTED_GOTO: dict[str, Any] = {
+    "attempt_id": 3,
+    "requested_wait_until": None,
+    "response_status": 200,
+    "commit_ms": 912,
+    "domcontentloaded_ms": None,
+    "load_ms": None,
+    "elapsed_ms": 30004,
+    "superseded": False,
+}
+
+
+@pytest.mark.parametrize(
+    "navigation",
+    [
+        {"navigation_observation": _COMMITTED_GOTO},
+        {},
+    ],
+    ids=["committed_load_not_reported", "no_record"],
+)
+def test_the_run_packets_typed_failure_facts_survive_compaction(navigation: dict[str, Any]) -> None:
     # Retention is an allowlist, so a field added after it was written is dropped in silence. A
     # repair conversation of any length outlives three tool outputs.
     payload = {
@@ -1481,13 +1503,15 @@ def test_the_run_packets_typed_failure_facts_survive_compaction() -> None:
                     "error_codes": ["user_code_error"],
                     "failing_line": 6,
                     "locator_observations": [{"authored_selector": "x", "match_count": 0}] * 40,
+                    **navigation,
                 },
             },
             "page_text": "x" * 6000,
         },
     }
 
-    parsed = json.loads(_summarize_tool_output(json.dumps(payload)))
+    once = _summarize_tool_output(json.dumps(payload))
+    parsed = json.loads(once)
 
     assert parsed["failing_code_line"] == 6
     assert parsed["blocks"][0]["error_codes"] == ["user_code_error"]
@@ -1495,6 +1519,8 @@ def test_the_run_packets_typed_failure_facts_survive_compaction() -> None:
     assert retained["run"]["workflow_run_id"] == "wr_cold"
     assert retained["failure"]["error_codes"] == ["user_code_error"]
     assert retained["failure"]["failing_line"] == 6
+    assert {key: value for key, value in retained["failure"].items() if key == "navigation_observation"} == navigation
+    assert json.loads(_summarize_tool_output(once))["build_test_packet"] == retained
     # The list tail is what yields, not the scalars a repair acts on.
     assert "locator_observations" not in retained["failure"]
 

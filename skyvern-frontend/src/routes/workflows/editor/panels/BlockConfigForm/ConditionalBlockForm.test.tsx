@@ -119,7 +119,6 @@ function setConditionalNode(
         },
       ],
       activeBranchId: "branch_a",
-      mergeLabel: null,
       ...overrides,
     },
   });

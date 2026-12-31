@@ -67,6 +67,7 @@ from skyvern.forge.sdk.schemas.persistent_browser_sessions import FORCED_WORKFLO
 from skyvern.forge.sdk.schemas.tasks import TaskStatus
 from skyvern.forge.sdk.workflow import service as workflow_service_module
 from skyvern.forge.sdk.workflow.models.parameter import CredentialParameter
+from skyvern.forge.sdk.workflow.models.run_limits import LimitReached
 from skyvern.forge.sdk.workflow.models.workflow import WorkflowDefinition, WorkflowRun, WorkflowRunStatus
 from skyvern.forge.sdk.workflow.retry_policy import (
     LEASE_TAKEOVER_SECONDS,
@@ -1343,7 +1344,9 @@ async def test_budget_exhaustion_producer_persists_non_infra_attribution(sqlite_
         session.add(_workflow_run_model(workflow_run_id=workflow_run_id, queued_at=_ATTR_QUEUED_AT))
         await session.commit()
 
-    outcome = LoopOutcome(status="budget_exhausted", reason="Unfinished", cap_trip="max_turns (40) reached")
+    outcome = LoopOutcome(
+        status="budget_exhausted", reason="Unfinished", limit_reached=LimitReached(name="max_turns", value=40)
+    )
     category = _v3_failure_category(
         outcome, task_status=TaskStatus.failed, rejection_guard=None, missing_extraction=False
     )

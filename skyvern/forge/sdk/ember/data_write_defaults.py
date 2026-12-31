@@ -2,11 +2,10 @@ from __future__ import annotations
 
 from typing import Any
 
-import yaml
-
 from skyvern.forge.sdk.ember.workflow_credential_utils import parse_workflow_yaml, workflow_blocks
 from skyvern.forge.sdk.integrations.connected_accounts import as_run_block
 from skyvern.schemas.workflows import BlockType
+from skyvern.utils.yaml_loader import dump_escaped_yaml
 
 # Block types that persist a payload to an external store, where a swallowed
 # failure reads back as a completed run with nothing written.
@@ -61,4 +60,4 @@ def default_data_write_continue_on_failure(new_yaml: str, prior_yaml: str | None
             continue
         block["continue_on_failure"] = False
         changed = True
-    return yaml.safe_dump(parsed, sort_keys=False) if changed else new_yaml
+    return dump_escaped_yaml(parsed) if changed else new_yaml

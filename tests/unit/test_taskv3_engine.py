@@ -11,6 +11,7 @@ import copy
 import hashlib
 import json
 from collections.abc import Callable
+from dataclasses import replace
 from pathlib import Path
 from types import SimpleNamespace
 from typing import Any
@@ -25,6 +26,7 @@ from structlog.testing import capture_logs
 from skyvern.config import settings
 from skyvern.exceptions import FailedToNavigateToUrl, MissingBrowserStatePage
 from skyvern.forge import app
+from skyvern.forge.sdk.agents.skills import SkillSession
 from skyvern.forge.sdk.api.llm import api_handler_factory
 from skyvern.forge.sdk.api.llm.api_handler_factory import (
     LLM_RETRY_CHAIN_EXHAUSTED_MESSAGE,
@@ -33,11 +35,17 @@ from skyvern.forge.sdk.api.llm.api_handler_factory import (
 )
 from skyvern.forge.sdk.core import skyvern_context
 from skyvern.forge.sdk.core.skyvern_context import EnrichTreeMode, SkyvernContext
-from skyvern.forge.sdk.workflow.context_manager import RANDOM_SECRET_ID_PREFIX
+from skyvern.forge.sdk.workflow.context_manager import (
+    RANDOM_SECRET_ID_PREFIX,
+    WorkflowContextManager,
+    WorkflowRunContext,
+)
+from skyvern.forge.sdk.workflow.models.parameter import CredentialParameter
 from skyvern.forge.taskv3 import engine as engine_mod
 from skyvern.forge.taskv3 import loop as loop_mod
 from skyvern.forge.taskv3 import tools as tools_mod
 from skyvern.forge.taskv3.engine import (
+    BRANCH_CHECK_SYSTEM_PROMPT,
     DEFAULT_MAX_TOOL_CALLS,
     DEFAULT_MAX_TURNS,
     MAX_TOOL_CALLS_PER_ACTION_STEP,
@@ -45,6 +53,7 @@ from skyvern.forge.taskv3.engine import (
     OPAQUE_URL_GUIDANCE,
     PAGE_FREE_SYSTEM_PROMPT,
     SYSTEM_PROMPT,
+    SYSTEM_PROMPT_WITH_PASSWORD_TOOL,
     coerce_v3_parameters,
     model_input_token_limit,
     run_task_v3_agent_loop,
@@ -55,10 +64,11 @@ from skyvern.forge.taskv3.goal_check import (
     TERMINATE_PREMISE_PROMPT_NAME,
     UNLISTED_REASK_PROMPT_NAME,
 )
-from skyvern.forge.taskv3.goal_composition import CodeTypedValue, StartingPage
+from skyvern.forge.taskv3.goal_composition import CodeTypedValue, GoalSources, StartingPage
 from skyvern.forge.taskv3.llm_call_params import reasoning_effort_with_summary
 from skyvern.forge.taskv3.loop import (
     BROWSER_LOST_GUARD,
+    CODE_DELIVERED_DATA_KEY,
     CODE_TOOL_NAME,
     PERCEPTION_RETAIN_CHARS_HIGH,
     LoopOutcome,
@@ -69,12 +79,15 @@ from skyvern.forge.taskv3.loop import (
 )
 from skyvern.forge.taskv3.opaque_refs import OpaqueUrlRefs, mask_opaque_urls
 from skyvern.forge.taskv3.run_arms import ANSWER_AUDIT_LOG_ONLY_FLAG, APPLICATION_CONTEXT_FLAG
+from skyvern.forge.taskv3.skills import TaskV3Skills
 from skyvern.forge.taskv3.tools import PAGE_UNAVAILABLE_ERROR, DownloadFailureWatch
 from skyvern.forge.taskv3.turn_dom import TurnDomCapture
 from skyvern.schemas.llm import LLMConfig, LLMRouterConfig, LLMRouterModelConfig
 from skyvern.schemas.workflows import BlockType
 from skyvern.utils.prompt_engine import PROMPT_HARD_CEILING_TOKENS
 from skyvern.utils.token_counter import count_tokens
+from skyvern.webeye.actions.handler import get_actual_value_of_parameter_if_secret
+from tests.unit.ember_test_helpers import available_skill
 from tests.unit.helpers import fallback_receipts
 from tests.unit.scoped_asyncio import ScopedAsyncio
 from tests.unit.test_taskv3_loop import _ScriptedCaller
@@ -206,12 +219,21 @@ async def test_engine_terminate_accepted_immediately() -> None:
 
 
 @pytest.mark.asyncio
-async def test_engine_exposes_browser_and_finish_tools_no_task_ecosystem() -> None:
+@pytest.mark.parametrize("asks_person", [False, True], ids=["own-key-only", "both-kinds-of-login"])
+async def test_engine_exposes_browser_and_finish_tools_no_task_ecosystem(asks_person: bool) -> None:
+    """Catches a typed code that can't be split over inputs because another login of the block has its own key."""
     caller = _ScriptedCaller([[("finish", {"status": "completed", "reason": "x"})]])
-    await run_task_v3_agent_loop(page_provider=_fixed_page_provider(_FakePage()), llm_caller=caller, goal="x")
-    sent = {t["function"]["name"] for t in (caller.sent_tools or [])}
-    assert {"observe", "type", "click", "file_upload", "finish"} <= sent
-    assert not ({"act", "extract", "validate", "run_task", "login"} & sent)
+    await run_task_v3_agent_loop(
+        page_provider=_fixed_page_provider(_FakePage()),
+        llm_caller=caller,
+        goal="x",
+        asks_person=asks_person,
+        credential_totp_usable=True,
+    )
+    sent = {t["function"]["name"]: t["function"] for t in (caller.sent_tools or [])}
+    assert {"observe", "type", "click", "file_upload", "finish"} <= set(sent)
+    assert not ({"act", "extract", "validate", "run_task", "login"} & set(sent))
+    assert ("characters" in sent["type"]["parameters"]["properties"]) is asks_person
 
 
 @pytest.mark.asyncio
@@ -1090,10 +1112,14 @@ async def test_engine_reads_the_observe_screenshot_width_only_when_the_model_rec
 
 
 @pytest.mark.asyncio
-async def test_signed_payload_url_reaches_model_only_as_a_token(monkeypatch: pytest.MonkeyPatch) -> None:
-    # A presigned file URL reaches the model only as its opaque_url_ token in the payload; the tools
+@pytest.mark.parametrize("in_skill", [False, True], ids=["payload", "skill"])
+async def test_signed_url_reaches_model_only_as_a_token(monkeypatch: pytest.MonkeyPatch, in_skill: bool) -> None:
+    # A presigned file URL reaches the model only as its opaque_url_ token in the payload or a loaded skill; the tools
     # resolve that token to the untouched bytes (navigate's goto, file_upload's download), and the
-    # finish output is un-masked so the customer never sees the token.
+    # finish output is un-masked so the customer never sees the token. An address that a text of the task holds is
+    # filled in, also with a single placeholder or cut at a separator; one on another host, cut inside a name or the
+    # host, or with the token inside goes out as the model wrote it, and the reply says so. A token at the start gets
+    # its link back. An address with placeholders of two credentials leaves the active one as it was.
     segment = ("0123456789abcdef" * 3)[:40]
     host_and_path = f"https://files.example.test/uploads/{segment}/resume.pdf"
     credential_value = "AKIAEXAMPLE0123456%2F20260824%2Fus-east-1%2Fs3%2Faws4_request"
@@ -1102,9 +1128,33 @@ async def test_signed_payload_url_reaches_model_only_as_a_token(monkeypatch: pyt
         f"{host_and_path}?X-Amz-Algorithm=AWS4-HMAC-SHA256&X-Amz-Credential={credential_value}"
         f"&X-Amz-Date=20260824T000000Z&X-Amz-Expires=3600&X-Amz-SignedHeaders=host&X-Amz-Signature={signature}"
     )
-    plain_url = "https://portfolio.example.test/jo"
-    parameters = {"first_name": "Jo", "resume_url": signed_url, "portfolio_url": plain_url}
-    token = next(iter(mask_opaque_urls(parameters).refs))
+    plain_url = "https://portfolio.example.test/placeholder_ab12_x?y=placeholder_ab12_y"
+    folder_url = f"https://files.example.test/uploads/{segment}/"
+    long_url = "https://placeholder_ab12_u:placeholder_ab12_v@site.example.test:8443/placeholder_ab12_w_old?z=1"
+    single_url = "https://portfolio.example.test/?y=placeholder_ab12_y"
+    parameters = {
+        "first_name": "Jo",
+        "resume_url": signed_url,
+        "folder_url": folder_url,
+        "links": [plain_url, long_url, single_url],
+    }
+    token, folder_token = mask_opaque_urls(parameters).refs
+    url_with_token = f"https://other.example.test/?file={token}"
+    goal_url, prompt_url, error_url, own_url = (
+        plain_url.replace("portfolio", place) for place in ("goal", "prompt", "error", "own")
+    )
+    given = [plain_url, goal_url, prompt_url, error_url, own_url, single_url, long_url.partition("?")[0]]
+    not_given = [
+        plain_url.replace("portfolio", "other"),
+        long_url.replace("example.test", "example.test.evil.example"),
+        *(long_url.partition(cut)[0] for cut in (".test", ":8443", "@", "_old")),
+        url_with_token,
+    ]
+    skills = None
+    if in_skill:
+        del parameters["resume_url"]
+        skill = available_skill("resume", "organization", f"Upload {signed_url} as the resume.")
+        skills = TaskV3Skills(SkillSession([skill], agent="task_v3"))
 
     import skyvern.utils.url_validators as urlv
 
@@ -1124,7 +1174,9 @@ async def test_signed_payload_url_reaches_model_only_as_a_token(monkeypatch: pyt
     monkeypatch.setattr(files_module, "download_file", fake_download_file)
 
     script = [
-        [("navigate", {"url": token})],
+        *([("navigate", {"url": url})] for url in (*given, *not_given)),
+        *([("navigate", {"url": url})] for url in (token, f"{token}&tab=2", f"{folder_token}orders/5")),
+        [("file_upload", {"selector": "#cv", "file": url_with_token})],
         [("file_upload", {"selector": "#cv", "file": token})],
         [
             (
@@ -1137,28 +1189,49 @@ async def test_signed_payload_url_reaches_model_only_as_a_token(monkeypatch: pyt
             )
         ],
     ]
+    if in_skill:
+        script.insert(0, [("load_skill", {"name": "resume"})])
     caller = _ScriptedCaller(script)
     page = _FakePage()
-    ctx = SkyvernContext(task_id="tsk_1")
+    run = WorkflowRunContext("t", "w_1", "wpid_1", "wr_1", None)
+    run.secrets.update({f"placeholder_ab12_{name}": name for name in "xyuvw"})
+    for key, names in {"portfolio": "xy", "site": "u", "gateway": "vw"}.items():
+        run.parameters[key] = CredentialParameter.model_construct(key=key)
+        run.values[key] = {name: f"placeholder_ab12_{name}" for name in names}
+    manager = WorkflowContextManager()
+    manager.workflow_run_contexts["wr_1"] = run
+    monkeypatch.setattr(app, "WORKFLOW_CONTEXT_MANAGER", manager)
+    ctx = SkyvernContext(workflow_run_id="wr_1", task_id="tsk_1")
     skyvern_context.set(ctx)
     try:
         outcome = await run_task_v3_agent_loop(
             page_provider=_fixed_page_provider(page),
             llm_caller=caller,
-            goal="Apply to the role and upload the attached resume.",
+            goal=f"Apply to the role at {goal_url} and upload the attached resume.",
+            goal_instructions=f"Start at {prompt_url}.",
+            error_code_mapping={"CLOSED": f"The role at {error_url} is closed."},
+            starting_url=own_url,
             parameters=parameters,
+            skills=skills,
+            resolve_typed_text=lambda text: get_actual_value_of_parameter_if_secret("wr_1", text),
         )
         assert ctx.runtime_secret_values == set()  # the customer's own URL is never enrolled in redaction
+        assert ctx.active_credential_parameter_key == "portfolio"
     finally:
         skyvern_context.reset()
 
     assert captured_source["source"] == signed_url  # the real bytes reached the download call
-    assert page.url == signed_url  # navigate resolved the token before goto
+    opened = [call[1]["url"] for call in page.calls if call[0] == "goto"]
+    filled_in = [url.replace("placeholder_ab12_", "") for url in given]
+    assert opened == [*filled_in, *not_given, signed_url, f"{signed_url}&tab=2", f"{folder_url}orders/5"]
+    replies = [m["content"] for m in outcome.messages if m.get("role") == "tool"]
+    told = [arguments for [(_, arguments)], reply in zip(script, replies) if "was not filled in" in reply]
+    assert told == [*({"url": url} for url in not_given), {"selector": "#cv", "file": url_with_token}]
 
     user_prompt = next(m["content"] for m in outcome.messages if m.get("role") == "user")
-    assert signed_url not in user_prompt
-    assert signature not in user_prompt and credential_value not in user_prompt
-    assert token in user_prompt
+    shown = next(m["content"] for m in outcome.messages if m.get("name") == "load_skill") if in_skill else user_prompt
+    assert signature not in user_prompt + shown and credential_value not in user_prompt + shown
+    assert token in shown
     assert plain_url in user_prompt  # nosemgrep: incomplete-url-substring-sanitization
 
     assert outcome.status == "failed"
@@ -1217,8 +1290,9 @@ async def test_a_failed_start_reaches_the_model_beside_its_start_url_through_the
 async def test_signed_url_rendered_into_model_facing_text_reaches_model_only_as_a_resolvable_token(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    # A workflow template renders a file parameter into the goal, the system guidance and the block URL,
-    # with no payload carrying it. Each must get the same treatment as the payload: token in, real URL out.
+    # A workflow template renders a file parameter into the goal, the system guidance, the block URL and an error
+    # code's description, with no payload carrying it. Each must get the same treatment as the payload: token in,
+    # real URL out.
     signature = "f1e2d3c4b5a697887766554433221100aabbccddeeff00112233445566778899"
     cover_signature = "99887766554433221100ffeeddccbbaa00112233445566778899aabbccddeeff"
     query = "?X-Amz-Algorithm=AWS4-HMAC-SHA256&X-Amz-Date=20260824T000000Z&X-Amz-Expires=2700&X-Amz-SignedHeaders=host"
@@ -1228,14 +1302,17 @@ async def test_signed_url_rendered_into_model_facing_text_reaches_model_only_as_
     )
     start_signature = "00112233445566778899aabbccddeeff99887766554433221100ffeeddccbbaa"
     start_url = f"https://files.example.test/uploads/O'Brien/posting.pdf{query}&X-Amz-Signature={start_signature}"
+    code_signature = "aabbccddeeff99887766554433221100ffeeddccbbaa00112233445566778899"
+    code_url = f"https://files.example.test/uploads/0123456789abcdef/notice.pdf{query}&X-Amz-Signature={code_signature}"
     plain_url = "https://portfolio.example.test/jo"
     goal = f"Fill out the application.\n\nresume: {signed_url}\nportfolio: {plain_url}.\n"
     # Distinct URLs, so each token can only resolve through the refs minted from its own text.
     token = OpaqueUrlRefs(masked=None, refs={}).mint_in_text(signed_url)
     cover_token = OpaqueUrlRefs(masked=None, refs={}).mint_in_text(cover_url)
+    code_token = OpaqueUrlRefs(masked=None, refs={}).mint_in_text(code_url)
     # The apostrophe is a legal path character that ends a prose URL match.
     start_token = OpaqueUrlRefs(masked=None, refs={}).derive(start_url)
-    assert len({token, cover_token, start_token}) == 3 and cover_token.startswith("opaque_url_")
+    assert len({token, cover_token, code_token, start_token}) == 4 and cover_token.startswith("opaque_url_")
 
     import skyvern.utils.url_validators as urlv
 
@@ -1255,6 +1332,7 @@ async def test_signed_url_rendered_into_model_facing_text_reaches_model_only_as_
         [
             [("file_upload", {"selector": "#cv", "file": token})],
             [("file_upload", {"selector": "#cover", "file": cover_token})],
+            [("file_upload", {"selector": "#notice", "file": code_token})],
             [("navigate", {"url": start_token})],
             [("finish", {"status": "failed", "reason": "upload rejected"})],
         ]
@@ -1269,6 +1347,7 @@ async def test_signed_url_rendered_into_model_facing_text_reaches_model_only_as_
             parameters=None,
             starting_url=start_url,
             extra_system_guidance=f"Always attach the cover letter at {cover_url}",
+            error_code_mapping={"CLOSED": f"The posting shows the notice at {code_url}"},
         )
     finally:
         skyvern_context.reset()
@@ -1280,9 +1359,13 @@ async def test_signed_url_rendered_into_model_facing_text_reaches_model_only_as_
     system_prompt = next(m["content"] for m in outcome.messages if m.get("role") == "system")
     assert f"Always attach the cover letter at {cover_token}" in system_prompt
     assert OPAQUE_URL_GUIDANCE in system_prompt
-    transcript = json.dumps(outcome.messages)
-    assert all(sig not in transcript for sig in (signature, cover_signature, start_signature))
-    assert captured_sources == [signed_url, cover_url]
+    (finish,) = (t["function"] for t in caller.sent_tools or [] if t["function"]["name"] == "finish")
+    offered = finish["parameters"]["properties"]["error_code"]
+    assert offered["enum"] == ["CLOSED", "NONE_OF_THESE"]
+    assert f"- CLOSED: The posting shows the notice at {code_token}" in offered["description"]
+    sent = json.dumps([outcome.messages, caller.sent_tools])
+    assert all(sig not in sent for sig in (signature, cover_signature, code_signature, start_signature))
+    assert captured_sources == [signed_url, cover_url, code_url]
     assert page.url == start_url
 
 
@@ -1511,6 +1594,9 @@ async def test_engine_hands_an_unsaved_download_completion_back_once_through_the
         reads.append(1)
         return {"capture_failed": 1}
 
+    async def untold_downloads(_batch: str) -> dict[str, str]:
+        return {"refused:g1": "The file big.bin was not saved."}
+
     outcome = await run_task_v3_agent_loop(
         page_provider=_fixed_page_provider(_FakePage()),
         llm_caller=_ScriptedCaller(
@@ -1522,13 +1608,14 @@ async def test_engine_hands_an_unsaved_download_completion_back_once_through_the
         goal="download the file",
         download_settle=_no_download_pending,
         unsaved_downloads=unsaved_downloads,
+        untold_downloads=untold_downloads,
     )
 
     assert outcome.status == "failed"
     assert reads == [1]
     results = [str(m["content"]) for m in outcome.messages if m.get("role") == "tool" and m.get("name") == "finish"]
     assert len(results) == 2, results
-    assert "capture_failed: 1" in results[0]
+    assert "capture_failed: 1" in results[0] and "The file big.bin was not saved." in results[0]
 
 
 @pytest.mark.asyncio
@@ -2286,8 +2373,8 @@ async def test_the_answer_audit_wraps_the_run_tools_and_sees_the_instructions(mo
     applied: list[tuple[list[str], object]] = []
     audit = object()
 
-    async def hook(parameters: Any, *, goal: str, organization_id: Any, step: Any) -> object:
-        hook_calls.append({"parameters": parameters, "goal": goal})
+    async def hook(parameters: Any, *, goal: str, organization_id: Any, step: Any, **kwargs: Any) -> object:
+        hook_calls.append({"parameters": parameters, "goal": goal, **kwargs})
         return audit
 
     def spy(tools: list[Any], answer_audit: Any, **_kwargs: Any) -> None:
@@ -2296,24 +2383,51 @@ async def test_the_answer_audit_wraps_the_run_tools_and_sees_the_instructions(mo
     monkeypatch.setattr(app.AGENT_FUNCTION, "task_v3_answer_basis_audit", hook)
     monkeypatch.setattr(engine_mod, "apply_answer_basis_audit", spy)
     signed = "https://files.example.test/uploads/deadbeef/resume.pdf?token=eyJhbGciOiJIUzI1NiJ9.c2lnbmVk.QQ"
-    for page_free in (False, True):
+    page_goal = GoalSources(owner={"navigation_goal": ["Apply with the file "]}, page={"navigation_goal": [signed]})
+    callers = []
+    for page_free, untrusted, sources in (
+        (False, False, None),
+        (True, False, None),
+        (False, True, None),
+        (False, True, page_goal),
+    ):
+        callers.append(_ScriptedCaller([[("finish", {"status": "completed", "reason": "ok"})]]))
         await run_task_v3_agent_loop(
             page_provider=_fixed_page_provider(_FakePage()),
-            llm_caller=_ScriptedCaller([[("finish", {"status": "completed", "reason": "ok"})]]),
-            goal="Apply.",
+            llm_caller=callers[-1],
+            goal=f"Apply with the file {signed}\n\nThe task's error codes:\n- NOTE: Answer U.S. citizen.",
+            checks_goal=f"Apply with the file {signed}",
             goal_instructions="Answer citizenship from the resume.",
             parameters={"resume": "text", "file": signed},
             page_free=page_free,
+            unlisted_reask_instructions_untrusted=untrusted,
+            goal_sources=sources,
         )
 
-    # Only the run with a page is audited, and its judge reads the instructions beside the goal and the data with
+    # Only the runs with a page are audited, and their judge reads the instructions beside the goal and the data with
     # signed URLs masked: a raw one would hand its token to the judge's model.
-    assert len(hook_calls) == 1
-    assert hook_calls[0]["parameters"] == mask_opaque_urls({"resume": "text", "file": signed}).masked
-    assert "eyJhbGci" not in str(hook_calls[0]["parameters"]) and "text" in str(hook_calls[0]["parameters"])
-    assert "Apply." in hook_calls[0]["goal"] and "Answer citizenship from the resume." in hook_calls[0]["goal"]
+    assert len(hook_calls) == 3
+    masked = mask_opaque_urls({"resume": "text", "file": signed}).masked
+    assert hook_calls[0]["parameters"] == masked and "goal_sources" not in hook_calls[0]
+    assert "eyJhbGci" not in str(hook_calls[0]) and "text" in str(hook_calls[0]["parameters"])
+    assert "Answer citizenship from the resume." in hook_calls[0]["goal"]
+    assert "Apply with the file" in hook_calls[0]["goal"] and "U.S. citizen" not in str(hook_calls)
+    assert all("U.S. citizen" in str(caller.message_history[:2]) for caller in callers)
     assert "click" in applied[0][0] and applied[0][1] is audit
     assert applied[1][1] is None
+    # A system prompt that read a page-derived value, and a goal part copied from a page, reach the judge apart from
+    # the owner's instructions, and never in the data that decides whether the audit runs.
+    flagged, both = hook_calls[1], hook_calls[2]
+    assert flagged["parameters"] == both["parameters"] == masked
+    assert flagged["goal_sources"].page == {"workflow_system_prompt": ["Answer citizenship from the resume."]}
+    assert "Answer citizenship" not in str(flagged["goal_sources"].owner)
+    assert list(both["goal_sources"].owner) == ["navigation_goal"] and "eyJhbGci" not in str(both["goal_sources"])
+    assert set(both["goal_sources"].page) == {"navigation_goal", "workflow_system_prompt"}
+    # The acting model reads the same goal whether or not the audit is told a part of it came from a page.
+    first_turns = [str(caller.message_history[:2]) for caller in callers]
+    assert first_turns[3] == first_turns[2]
+    # Its signed URLs are masked; only the page-free run keeps them verbatim.
+    assert ["eyJhbGci" in turn for turn in first_turns] == [False, True, False, False]
 
 
 @pytest.mark.asyncio
@@ -2419,7 +2533,6 @@ async def test_terminal_log_merges_a_fully_populated_telemetry_without_colliding
             would_fire=True,
         ),
         peak_page_state_stall_rounds=6,
-        peak_probe_revisits=7,
         semantic_commit=stats,
     )
 
@@ -2553,7 +2666,8 @@ _COMBOBOX_BULLET = (
     "AFTER you type, and the raw text you type is NOT accepted until you pick a suggestion. Use the "
     "`select_combobox` tool (selector + value) for these — it types, waits for the suggestions to render, selects "
     "the best-matching one, and verifies the field committed. Do NOT `type` into them or press keys on your own "
-    "initiative. If `select_combobox` returns an error, the field is genuinely unfilled — never treat it as done. "
+    "initiative. If `select_combobox` returns an error, the field is genuinely unfilled — never treat it as done "
+    "— unless the error says the field may already hold the value: then check what the page shows. "
     "Act on what that error tells you rather than substituting a value of your own: this field commits only the "
     "suggestions the page itself offers, and those are often coarser than the value you hold."
 )
@@ -2758,8 +2872,9 @@ async def _system_prompt_for_run() -> str:
     return next(m for m in outcome.messages if m.get("role") == "system")["content"]
 
 
-_SYSTEM_PROMPT_SHA256 = "aa708d82a5277e0f6f554345aad8a3a2a5bc672473c4f4331e5547918ce75bc9"
+_SYSTEM_PROMPT_SHA256 = "cb330d2c23d5fc0102ab893d2fdfd2ea4aafef77d5e032c2cea954995df7b23a"
 _PAGE_FREE_SYSTEM_PROMPT_SHA256 = "f2467a7f82ea2db5e08b6da7576a3e58371295af0569cfe143d59903d2580f37"
+_BRANCH_CHECK_SYSTEM_PROMPT_SHA256 = "f8ed763699665339cfc420b0a9039d1f0b7d87dafbadfc23ee56cff03c54276d"
 
 
 def test_system_prompts_are_pinned() -> None:
@@ -2771,6 +2886,16 @@ def test_system_prompts_are_pinned() -> None:
     assert hashlib.sha256(PAGE_FREE_SYSTEM_PROMPT.encode()).hexdigest() == _PAGE_FREE_SYSTEM_PROMPT_SHA256, (
         message.format("PAGE_FREE_SYSTEM_PROMPT")
     )
+    assert hashlib.sha256(BRANCH_CHECK_SYSTEM_PROMPT.encode()).hexdigest() == _BRANCH_CHECK_SYSTEM_PROMPT_SHA256, (
+        message.format("BRANCH_CHECK_SYSTEM_PROMPT")
+    )
+    # Pinned as an exact edit of the hashed base, since CodeQL flags any hash of a value whose name says "password".
+    expected_with_tool = SYSTEM_PROMPT.replace(
+        "or credentials and secrets,",
+        "PINs, codes, or credentials and secrets other than a password that `create_account_password` makes,",
+    )
+    assert expected_with_tool != SYSTEM_PROMPT
+    assert SYSTEM_PROMPT_WITH_PASSWORD_TOOL == expected_with_tool, message.format("SYSTEM_PROMPT_WITH_PASSWORD_TOOL")
 
 
 @pytest.mark.asyncio
@@ -2788,17 +2913,24 @@ async def test_system_prompt_adds_no_submit_pressure() -> None:
     assert "every required field holds its intended value" in contract
     no_submit = "Do not submit forms or take irreversible actions unless the goal explicitly instructs it."
     assert no_submit in system_prompt
-    # Pinned as a literal so an edit weakening SYSTEM_PROMPT cannot pass by weakening the constant too.
-    do_not_invent = (
-        "Do not invent sensitive or identifying values (government IDs, financial details, or "
-        "legal/eligibility attestations); if one of those is required and not provided, stop and report it "
-        "rather than guessing."
+    # Pinned as literals so an edit weakening SYSTEM_PROMPT cannot pass by weakening the constant too.
+    never_generated = (
+        "Never invent government IDs, financial or payment details beyond a pay expectation, or credentials and "
+        "secrets, whatever the instructions say; enter them only as the task gives them."
     )
-    assert do_not_invent in system_prompt
-    # Operator ruling 2026-09-30: the one date-of-birth default, and the contact values it never extends to.
+    assert never_generated in bullet
+    # Without the owner's direction or permission a sensitive or identifying value is still not invented, and a
+    # required one still stops.
+    assert "Do not invent sensitive or identifying values" in bullet
+    required_stop = (
+        "If a required field gets no value under these rules, stop and report the field and why: the instructions "
+        "forbid generating it, nothing gives or allows it, or it is a kind never generated."
+    )
+    assert required_stop in bullet
+    # Operator ruling 2026-09-30: the one date-of-birth default.
     birth_year_only = (
         "If a required date-of-birth field needs a month and day and the task gives only the birth year, "
-        "enter 01/01/<year>. Never invent a street address or phone number."
+        "enter 01/01/<year>."
     )
     assert birth_year_only in bullet
 
@@ -2949,7 +3081,10 @@ async def test_block_completion_judge_skips_blocks_that_verify_their_own_complet
     outcome, verdicts = await _run_then_judge_block(
         monkeypatch,
         _achieving_judge(prompts),
-        script=[[("observe", {})], [("finish", {"status": "completed", "reason": "done"})]],
+        script=[
+            [("observe", {})],
+            [("finish", {"status": "completed", "reason": "done", "extracted_output": {}})],
+        ],
         goal="Open the settings page.",
         **scope,
     )
@@ -3012,8 +3147,10 @@ def _code_delivering_tool() -> ToolSpec:
     async def handler(args: dict[str, Any]) -> ToolResult:
         ctx = skyvern_context.current()
         assert ctx is not None
+        known = "482913" in ctx.runtime_secret_values
         ctx.register_secret_value("482913")
-        return ToolResult.ok("verification_code: 482913")
+        # Only a known code needs the flag; a new one must count by growing the run's secret set.
+        return ToolResult.ok("verification_code: 482913", data={CODE_DELIVERED_DATA_KEY: True} if known else None)
 
     return ToolSpec(
         name="fetch_code", description="fetch_code", parameters={"type": "object", "properties": {}}, handler=handler
@@ -3022,21 +3159,38 @@ def _code_delivering_tool() -> ToolSpec:
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize(
-    ("step", "judged"),
+    ("step", "known", "judged"),
     [
-        (("type", {"selector": "#first", "text": "John"}), True),
-        (("type", {"selector": "#first", "text": f"{RANDOM_SECRET_ID_PREFIX}password_1"}), False),
-        (("fetch_code", {}), False),
-        (("navigate", {"url": f"https://example.test/login?t={RANDOM_SECRET_ID_PREFIX}token_1"}), False),
+        (("type", {"selector": "#first", "text": "John"}), "482913", True),
+        (("type", {"selector": "#first", "text": f"{RANDOM_SECRET_ID_PREFIX}password_1"}), None, False),
+        (("fetch_code", {}), None, False),
+        (("fetch_code", {}), "482913", False),
+        (("type", {"selector": "#first", "text": "482913"}), "482913", False),
+        (("open_verification_link", {}), "https://example.test/magic", False),
+        (("navigate", {"url": f"https://example.test/login?t={RANDOM_SECRET_ID_PREFIX}token_1"}), None, False),
     ],
-    ids=["plain_type", "credential_placeholder", "verification_code", "navigate_placeholder"],
+    ids=[
+        "plain_type",
+        "credential_placeholder",
+        "verification_code",
+        "known_code_delivered_again",
+        "known_code_typed",
+        "known_sign_in_link_opened",
+        "navigate_placeholder",
+    ],
 )
 async def test_block_completion_judge_never_judges_a_block_that_entered_a_secret(
-    monkeypatch: pytest.MonkeyPatch, step: tuple[str, Any], judged: bool
+    monkeypatch: pytest.MonkeyPatch, step: tuple[str, Any], known: str | None, judged: bool
 ) -> None:
     # The judge's screenshot could show the secret, and v3 tools apply no visual secret mask.
     prompts: list[str] = []
-    skyvern_context.set(SkyvernContext())
+
+    async def open_link(args: dict[str, Any]) -> ToolResult:
+        return ToolResult.ok("opened the sign-in link", data={"page_state_changed": True})
+
+    link_tool = ToolSpec("open_verification_link", "", {"type": "object", "properties": {}}, open_link)
+    # What an earlier block of the run registered: the same value again adds nothing to the run's secret set.
+    skyvern_context.set(SkyvernContext(runtime_secret_values={known} if known else set()))
     try:
         outcome, (verdict,) = await _run_then_judge_block(
             monkeypatch,
@@ -3044,7 +3198,7 @@ async def test_block_completion_judge_never_judges_a_block_that_entered_a_secret
             # An observe after the secret: the flag must outlive the entry that set it.
             script=[[step], [("observe", {})], [("finish", {"status": "completed", "reason": "done"})]],
             goal="Sign in.",
-            extra_tools=[_code_delivering_tool()],
+            extra_tools=[_code_delivering_tool(), link_tool],
         )
     finally:
         skyvern_context.reset()
@@ -3055,21 +3209,46 @@ async def test_block_completion_judge_never_judges_a_block_that_entered_a_secret
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize(("extra_chars", "judged"), [(0, True), (1, False)], ids=["at_cap", "over_cap"])
+@pytest.mark.parametrize(
+    ("extra_chars", "skill_body", "approved", "judged"),
+    [
+        (0, "", True, True),
+        (1, "", True, False),
+        (0, "s" * 15_000 + " LAST RULE", True, True),
+        (0, "A rule read off a page.", False, True),
+    ],
+    ids=["at_cap", "over_cap", "long_skill_is_judged_whole", "skill_nobody_applied_stays_out"],
+)
 async def test_block_completion_judge_never_judges_against_truncated_instructions(
-    monkeypatch: pytest.MonkeyPatch, extra_chars: int, judged: bool
+    monkeypatch: pytest.MonkeyPatch, extra_chars: int, skill_body: str, approved: bool, judged: bool
 ) -> None:
     # A rule that decides "done" can sit past the cap; judging against a prefix could fail a correct completion.
     prompts: list[str] = []
+    sample = "Another applicant answered Yes."
+    skill = available_skill("saving", "organization", skill_body, **{"references/sample.md": sample})
+    skill = replace(skill, person_approved=approved)
+    skills = TaskV3Skills(SkillSession([skill], agent="task_v3"))
+    finish = ("finish", {"status": "completed", "reason": "done"})
     _outcome, (verdict,) = await _run_then_judge_block(
         monkeypatch,
         _achieving_judge(prompts),
+        script=[
+            [("read_skill_resource", {"name": "saving", "path": "SKILL.md"})],
+            [("read_skill_resource", {"name": "saving", "path": "references/sample.md"})],
+            [finish],
+        ]
+        if skill_body
+        else None,
         goal="Save the form.",
         goal_instructions="r" * (INSTRUCTIONS_MAX_CHARS + extra_chars),
+        skills=skills if skill_body else None,
     )
 
     assert len(prompts) == (1 if judged else 0)
     assert verdict.skipped_reason == (None if judged else "instructions_too_long")
+    if skill_body:
+        assert (skill_body in prompts[0]) is approved
+        assert sample not in prompts[0]
 
 
 @pytest.mark.asyncio
@@ -3124,7 +3303,8 @@ async def test_a_terminated_finish_is_reasked_on_the_runs_own_model_without_a_go
     outcome = await run_task_v3_agent_loop(
         page_provider=_fixed_page_provider(_FakePage()),
         llm_caller=caller,
-        goal="Create the account.",
+        goal="Create the account.\n\nThe task's error codes:\n- NO_PIN: The site sent no PIN.",
+        checks_goal="Create the account.",
         unlisted_reask_criteria=("a PIN screen is shown", "the create-account submission fails"),
         **scope,
     )
@@ -3139,6 +3319,7 @@ async def test_a_terminated_finish_is_reasked_on_the_runs_own_model_without_a_go
     assert reask["use_message_history"] is False
     assert "a PIN screen is shown" in reask["prompt"]
     assert "No PIN screen was shown." in reask["prompt"]
+    assert "Create the account." in reask["prompt"] and "NO_PIN" not in reask["prompt"]
     assert outcome.unlisted_reask is not None
     assert outcome.unlisted_reask["asked"] is True
     assert outcome.unlisted_reask["verdict"] == "not_completed"
@@ -3328,24 +3509,21 @@ async def test_a_slow_premise_check_logs_after_the_run_ends_under_the_runs_own_i
         return [log["why"] for log in logs if log["event"] == "taskv3 terminate premise"]
 
     with skyvern_context.scoped(SkyvernContext(task_id="tsk_premise")) as run_context, capture_logs() as logs:
-        outcome = await asyncio.wait_for(
-            run_task_v3_agent_loop(
-                page_provider=_fixed_page_provider(_FakePage()),
-                llm_caller=slow,
-                goal="Open the statements.",
-                unlisted_reask_criteria=("", "the statements link is not on the page"),
-                step=SimpleNamespace(step_id="stp_premise"),
-            ),
-            timeout=1.0,
+        # No time limit: a finish that waited for the check would return only after the check's own judge timeout
+        # logged a verdict, failing the assert that none was logged.
+        outcome = await run_task_v3_agent_loop(
+            page_provider=_fixed_page_provider(_FakePage()),
+            llm_caller=slow,
+            goal="Open the statements.",
+            unlisted_reask_criteria=("", "the statements link is not on the page"),
+            step=SimpleNamespace(step_id="stp_premise"),
         )
         assert outcome.status == "terminated"
         assert premise_whys() == []
         # What the block does once it ends; the shared context then belongs to the next block.
         run_context.task_id = None
         release.set()
-        async with asyncio.timeout(5):
-            while not premise_whys():
-                await asyncio.sleep(0.01)
+        await asyncio.gather(*asyncio.all_tasks() - {asyncio.current_task()}, return_exceptions=True)
 
     assert premise_whys() == ["skipped:unparseable"]
     assert checked_under == ["tsk_premise"]

@@ -7,6 +7,7 @@ from typing import Any
 from unittest.mock import AsyncMock, MagicMock
 
 import pytest
+from agents.stream_events import RunItemStreamEvent
 from playwright.async_api import Page, async_playwright
 
 from skyvern.forge import app
@@ -15,10 +16,18 @@ from skyvern.forge.sdk.ember.runtime import (
     AgentContext,
     EmberBrowserSessionUnavailable,
 )
+from skyvern.forge.sdk.ember.streaming_adapter import stream_to_sse
 from skyvern.forge.sdk.ember.tools import _shared, page_challenge
+from skyvern.forge.sdk.schemas.ember import EmberStreamMessageType
 from skyvern.webeye.utils.captcha_solver import MAX_IMAGE_CAPTCHA_READS, ChallengeOutcome, ChallengeStatus
 from tests.unit.conftest import OcrRecordingAgentFunction
-from tests.unit.ember_test_helpers import skip_no_browser
+from tests.unit.ember_test_helpers import (
+    FakeEmberStream,
+    make_ember_ctx,
+    skip_no_browser,
+    tool_called_event,
+    tool_output_event,
+)
 from tests.unit.test_ember_hooks import _ListenerPage
 from tests.unit.test_ember_runtime import _FakeBrowserContext, _make_ctx
 
@@ -28,6 +37,7 @@ _INCOMPLETE = ChallengeOutcome(ChallengeStatus.ABSENT, page_state="clear", unrea
 _UNSUPPORTED = ChallengeOutcome(ChallengeStatus.UNSUPPORTED, "arkoselabs", None, "challenged")
 _PX_UNSUPPORTED = ChallengeOutcome(ChallengeStatus.UNSUPPORTED, "perimeterx", "vendor_handler", "challenged")
 _UNSOLVED = ChallengeOutcome(ChallengeStatus.UNSOLVED, "datadome", "vendor_handler", "challenged")
+_OUT_OF_TIME = ChallengeOutcome(ChallengeStatus.UNSOLVED, unread=("ladder",))
 _UNTRIED_FRESH_BROWSER = "start_fresh_browser: a new browser session with no cookies, storage or challenge history"
 
 
@@ -66,6 +76,11 @@ def _chat(
     ctx = _make_ctx()
     ctx.browser_session_id = "pbs_chat"
     return ctx
+
+
+async def _events(*events: RunItemStreamEvent) -> AsyncIterator[RunItemStreamEvent]:
+    for event in events:
+        yield event
 
 
 async def _hang(*_args: object, **_kwargs: object) -> bool:
@@ -116,6 +131,7 @@ async def _hang(*_args: object, **_kwargs: object) -> bool:
                 "untried_in_this_request": [_UNTRIED_FRESH_BROWSER],
             },
         ),
+        (AsyncMock(return_value=_OUT_OF_TIME), True, {"outcome": "unsolved", "challenge": _OUT_OF_TIME.receipt()}),
         (AsyncMock(side_effect=_hang), True, {"outcome": "unsolved", "timed_out": True}),
         (AsyncMock(side_effect=RuntimeError("boom")), True, {"outcome": "unsolved", "solver_failed": True}),
         (AsyncMock(return_value=_SOLVED), False, {"outcome": "unavailable"}),
@@ -127,6 +143,7 @@ async def _hang(*_args: object, **_kwargs: object) -> bool:
         "unsupported",
         "px_unsupported",
         "unsolved",
+        "ladder_out_of_time",
         "timed_out",
         "solver_failed",
         "unavailable",
@@ -146,6 +163,27 @@ async def test_each_ladder_result_is_reported_as_its_own_outcome(
     assert {key: result.get(key) for key in expected} == expected
     assert result["ok"] is True
     assert ladder.await_count == (1 if available else 0)
+
+    stream = FakeEmberStream()
+    stream_ctx = make_ember_ctx()
+    events = MagicMock()
+    events.stream_events = lambda: _events(
+        tool_called_event("solve-1", page_challenge.SOLVE_TOOL_NAME), tool_output_event("solve-1", result)
+    )
+    await stream_to_sse(events, stream, stream_ctx)
+    sent = stream.sent[-1]
+    row = stream_ctx.narrator_state.design_activity[-1]
+    assert (sent.type, sent.tool_call_id) == (EmberStreamMessageType.TOOL_RESULT, "solve-1")
+    assert (row["id"], row["text"], row["success"], row["timestamp"]) == (
+        "tr-solve-1",
+        sent.summary,
+        sent.success,
+        sent.timestamp.isoformat(),
+    )
+    assert sent.success is (result["outcome"] not in ("unsolved", "unsupported"))
+    assert sent.detail == (None if sent.success else sent.summary)
+    assert ("Timed out" in sent.summary) is (ladder.return_value is _OUT_OF_TIME or "timed_out" in expected)
+    assert "boom" not in f"{sent.model_dump_json()}{row}"
 
 
 @pytest.mark.asyncio

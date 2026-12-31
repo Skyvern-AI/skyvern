@@ -11,8 +11,6 @@ import { NodeBaseData } from "../types";
 export type ConditionalNodeData = NodeBaseData & {
   branches: Array<BranchCondition>;
   activeBranchId: string | null;
-  mergeLabel: string | null;
-  inferredMergeLabel?: string | null;
   _headerHeight?: number; // internal: measured header card height for layout
 };
 
@@ -56,7 +54,6 @@ export const conditionalNodeDefaultData: ConditionalNodeData = {
   model: null,
   branches: initialBranches,
   activeBranchId: initialBranches[0]!.id,
-  mergeLabel: null,
 };
 
 export function isConditionalNode(node: Node): node is ConditionalNode {
@@ -66,15 +63,10 @@ export function isConditionalNode(node: Node): node is ConditionalNode {
 export function cloneBranchConditions(
   branches: Array<BranchCondition>,
 ): Array<BranchCondition> {
-  return branches.map((branch) =>
-    createBranchCondition({
-      id: branch.id,
-      criteria: branch.criteria,
-      next_block_label: branch.next_block_label,
-      description: branch.description,
-      is_default: branch.is_default,
-    }),
-  );
+  return branches.map((branch) => ({
+    ...branch,
+    ...createBranchCondition(branch),
+  }));
 }
 
 export function createDefaultBranchConditions(): Array<BranchCondition> {

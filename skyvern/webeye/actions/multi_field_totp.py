@@ -99,6 +99,32 @@ def multi_field_totp_candidate_input_count(scraped_page: ScrapedPage) -> int:
     return len(eligible_ids)
 
 
+def code_part_sizes(scraped_page: ScrapedPage, code_length: int) -> dict[str, int]:
+    """Inputs of one size that a code of this length fills exactly, such as six for a character each. Each id comes
+    with how many characters its input takes."""
+    ids_by_maxlength: dict[int | None, set[str]] = {}
+    for element in scraped_page.elements:
+        attributes, element_id = element.get("attributes"), element.get("id")
+        if (
+            str(element.get("tagName", "")).lower() != "input"
+            or not isinstance(attributes, dict)
+            or not isinstance(element_id, str)
+        ):
+            continue
+        try:
+            maxlength = int(attributes.get("maxlength") or 0) or None
+            if _multi_field_totp_input_eligible({**attributes, "maxlength": 1} if maxlength else attributes):
+                ids_by_maxlength.setdefault(maxlength, set()).add(element_id)
+        except (TypeError, ValueError):
+            continue
+    return {
+        element_id: maxlength or 1
+        for maxlength, ids in ids_by_maxlength.items()
+        if (maxlength or 1) < code_length <= len(ids) * (maxlength or 1) and code_length % (maxlength or 1) == 0
+        for element_id in ids
+    }
+
+
 def _multi_field_totp_box_groups(
     scraped_page: ScrapedPage | None, expected_digits: int | None
 ) -> list[MultiFieldTotpGroup] | None:

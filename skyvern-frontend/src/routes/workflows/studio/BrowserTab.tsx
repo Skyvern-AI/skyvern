@@ -15,8 +15,10 @@ import {
   BrowserStartFailureActions,
   useBrowserStartFailure,
 } from "./browserStartFailure";
+import { ResultDrawing } from "./runview/ResultDrawing";
 import { HeroRecording } from "./runview/HeroRecording";
 import { HeroScreenshot } from "./runview/HeroScreenshot";
+import { ScriptView } from "./runview/ScriptView";
 import { RunLiveStream } from "./runview/RunLiveStream";
 import { useBrowserPaneView } from "./useBrowserPaneView";
 import { useStudioShellContext } from "./StudioShellContext";
@@ -33,6 +35,7 @@ export function BrowserTab() {
   const {
     view,
     visuals,
+    blockResult,
     runId,
     debugBrowserSessionId,
     debugMachineId,
@@ -205,6 +208,18 @@ export function BrowserTab() {
             }}
           />
         )
+      ) : view === "code" && visuals.blockResult?.script ? (
+        <div className="size-full min-w-0 px-6 pb-6 pt-3">
+          <ScriptView
+            key={visuals.blockResult.block.workflow_run_block_id}
+            script={visuals.blockResult.script}
+          />
+        </div>
+      ) : blockResult ? (
+        <ResultDrawing
+          key={blockResult.block.workflow_run_block_id}
+          result={blockResult}
+        />
       ) : heroSelection ? (
         <HeroScreenshot selection={heroSelection} running={executing} />
       ) : visuals.finalized ? (

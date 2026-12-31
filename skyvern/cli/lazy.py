@@ -82,15 +82,24 @@ def _resolve_lazy_command(name: str) -> click.BaseCommand:
 
 
 class _LazyPlaceholder(click.Command):
-    """A lightweight stand-in that renders help text without importing anything."""
+    """Show registered help for an unavailable command, and how to install it or why its import fails."""
 
-    def __init__(self, name: str, help_text: str, install_extra: str) -> None:
+    def __init__(self, name: str, help_text: str, install_extra: str, import_error: str = "") -> None:
         self.install_extra = install_extra
+        self.install_command = f'pip install "skyvern[{install_extra}]"'
+        self.import_error = import_error
+        not_installed = "" if import_error else f" Not installed yet: {escape(self.install_command)}"
         super().__init__(
             name=name,
             help=help_text,
+            short_help=f"{help_text}{not_installed}",
             context_settings={"allow_extra_args": True, "ignore_unknown_options": True},
         )
+
+    def get_help(self, ctx: click.Context) -> str:
+        if self.import_error:
+            return f"These commands can't start:\n\n  {self.import_error}"
+        return f"These commands aren't installed yet. Run:\n\n  {self.install_command}\n\nThen run your command again."
 
     def get_short_help_str(self, limit: int = 150) -> str:
         return self.help or ""
@@ -99,6 +108,10 @@ class _LazyPlaceholder(click.Command):
         try:
             real = _resolve_lazy_command(self.name or "")
         except ImportError as exc:
+            if self.import_error or "--json" in ctx.args:
+                from skyvern.cli.commands._output import output_error  # noqa: PLC0415
+
+                output_error(str(exc), json_mode="--json" in ctx.args, exc=exc, install_extra=self.install_extra)
             _handle_missing_dep(exc, install_extra=self.install_extra)
             raise  # unreachable — _handle_missing_dep raises typer.Exit, but satisfies linters
         return real.invoke(ctx)
@@ -155,12 +168,26 @@ class LazyTyperGroup(SkyvernTyperGroup):
                 # Cache so subsequent calls are fast.
                 self.commands[cmd_name] = resolved
                 return resolved
-            except ImportError:
+            except ImportError as exc:
                 # Missing dep — return placeholder so --help doesn't crash.
+                from skyvern.cli.commands._output import _missing_module_name  # noqa: PLC0415
+
                 _, _, help_text, install_extra = _LAZY_COMMANDS[cmd_name]
-                return _LazyPlaceholder(cmd_name, help_text, install_extra)
+                import_error = "" if _missing_module_name(exc) else str(exc)
+                return _LazyPlaceholder(cmd_name, help_text, install_extra, import_error)
 
         return None
+
+    def invoke(self, ctx: click.Context) -> Any:
+        args = ctx.args
+        try:
+            return super().invoke(ctx)
+        except ImportError as exc:
+            from skyvern.cli.commands._output import _missing_module_name, output_error  # noqa: PLC0415
+
+            if _missing_module_name(exc) is None:
+                raise
+            output_error(str(exc), json_mode="--json" in args, exc=exc)
 
     def format_commands(self, ctx: click.Context, formatter: click.HelpFormatter) -> None:
         """Render all commands (eager + lazy) using pre-registered help text."""

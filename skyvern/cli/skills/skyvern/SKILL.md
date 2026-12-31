@@ -8,6 +8,11 @@ allowed-tools: Bash(skyvern:*)
 
 Skyvern uses AI to navigate and interact with websites. Every command below is a runnable `skyvern <command>` invocation.
 
+## Before the First Command (once per computer)
+
+1. **Install:** `pip install "skyvern[local]"` (Python 3.11.5 to 3.14). The `skyvern browser` commands need the `local` part.
+2. **Sign in:** `skyvern login`. This step needs a person. They sign in, add a card once to start the 14-day free trial, and click Authorize. If they want to give you a key instead, they copy it from https://app.skyvern.com/settings/api-keys and set `SKYVERN_API_KEY` and `SKYVERN_BASE_URL=https://api.skyvern.com`.
+
 ## Step 1: Classify Your Task (ALWAYS do this first)
 
 | Classification | Signal | CLI Command | Cost | What Happens |
@@ -121,7 +126,7 @@ skyvern workflow status --run-id wr_789
 ```
 
 Each navigation block runs with visual reasoning + verification. Split complex flows into
-multiple blocks (one per page/step). First run uses AI; subsequent runs replay cached scripts.
+multiple blocks (one per page/step).
 
 ### Repeated/production
 
@@ -132,8 +137,6 @@ skyvern workflow status --run-id wr_789
 ```
 
 Split into one block per step. Use **navigation** blocks for actions, **extraction** for data.
-First run uses AI; subsequent runs replay a cached script (10-100x faster).
-Set `--run-with agent` to force AI mode for debugging.
 
 ## Step 5: Verify
 

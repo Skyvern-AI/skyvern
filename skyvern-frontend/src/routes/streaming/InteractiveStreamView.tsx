@@ -306,7 +306,11 @@ function BufferedFrame({
           ref={ref}
           alt=""
           decoding="sync"
-          className="absolute inset-0 h-full w-full object-contain"
+          className={cn(
+            "absolute inset-0 h-full w-full object-contain",
+            // Chrome outlines an image that has no picture yet; the spare buffer has none until a second frame comes.
+            "[&:not([src])]:invisible",
+          )}
         />
       ))}
     </div>

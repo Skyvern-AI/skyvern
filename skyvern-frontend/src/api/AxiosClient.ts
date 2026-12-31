@@ -9,7 +9,13 @@ import {
   whenRuntimeCredentialReady,
 } from "@/util/env";
 import { useAuthIssueStore } from "@/store/AuthIssueStore";
-import axios, { AxiosHeaders, type InternalAxiosRequestConfig } from "axios";
+import { getErrorCode } from "@/util/getErrorDetail";
+import axios, {
+  AxiosError,
+  AxiosHeaders,
+  type AxiosResponse,
+  type InternalAxiosRequestConfig,
+} from "axios";
 import { isForwardingAccessDenied } from "./emailForwarding";
 
 type ApiVersion = "sans-api-v1" | "v1" | "v2";
@@ -261,6 +267,7 @@ async function requestUiSession(bypassCache = false): Promise<boolean> {
           useAuthIssueStore.getState().reportUiSessionFailure({
             statusCode: response.status,
             detail: failure.detail,
+            reason: failure.reason,
           });
         }
       }
@@ -384,15 +391,35 @@ export function isLocalOnlyRefusal(error: unknown): boolean {
 }
 
 const NON_AUTH_FORBIDDEN_CODES = new Set([
+  "ember_off",
   "organization_admin_required",
   "picker_owner_only",
   "picker_reconnect_required",
   "picker_token_too_broad",
 ]);
 
+const HTML_RESPONSE_MESSAGE =
+  "The API returned a web page instead of data. Check that /api and /v1 both reach the Skyvern backend.";
+
+function isHtmlResponse(response: AxiosResponse): boolean {
+  return /^\s*text\/html\b/i.test(
+    String(response.headers["content-type"] ?? ""),
+  );
+}
+
 clients.forEach((instance) => {
   instance.interceptors.response.use(
     (response) => {
+      // The UI server answers any unknown path with its own index.html and status 200.
+      if (isHtmlResponse(response)) {
+        throw new AxiosError(
+          HTML_RESPONSE_MESSAGE,
+          AxiosError.ERR_BAD_RESPONSE,
+          response.config,
+          response.request,
+          response,
+        );
+      }
       // Without this a single boot-race 403 pins the "requests are unauthorized" banner for the
       // life of the tab, long after the session token mints and every request succeeds.
       useAuthIssueStore.getState().clearAuthIssue();
@@ -406,7 +433,9 @@ clients.forEach((instance) => {
         const statusCode = error.response?.status;
         const detail = getResponseDetail(error.response?.data);
         const isNonAuthForbidden = NON_AUTH_FORBIDDEN_CODES.has(
-          getResponseErrorCode(error.response?.data) ?? "",
+          getResponseErrorCode(error.response?.data) ??
+            getErrorCode(error) ??
+            "",
         );
         const retryConfig = error.config as UISessionRetryConfig | undefined;
         if (

@@ -21,6 +21,7 @@ import {
   QuestionMarkCircledIcon,
   ReloadIcon,
 } from "@radix-ui/react-icons";
+import { OpenerCapture } from "@/components/ui/dialog";
 import { SelectPortalContainer } from "@/components/ui/select";
 import { cn } from "@/util/utils";
 import type { CredentialModalType } from "../useCredentialModalState";
@@ -432,6 +433,7 @@ export function CredentialWindow({
   const isPhone = useIsBelowMd();
   const [sheet, setSheet] = useState<HTMLDivElement | null>(null);
   const nameInput = useRef<HTMLInputElement>(null);
+  const openerRef = useRef<HTMLElement | null>(null);
   const nameId = useId();
   const { noun, example } = words[type];
   const nameLabel = noun.charAt(0).toUpperCase() + noun.slice(1) + " name";
@@ -468,7 +470,15 @@ export function CredentialWindow({
               .querySelector<HTMLInputElement>(".cw-fields input")
               ?.focus();
         }}
+        onCloseAutoFocus={(event) => {
+          const opener = openerRef.current;
+          openerRef.current = null;
+          if (!opener?.isConnected) return;
+          event.preventDefault();
+          opener.focus();
+        }}
       >
+        <OpenerCapture openerRef={openerRef} />
         <SelectPortalContainer.Provider value={sheet ?? undefined}>
           <div className="cw-scroll">
             <header className="cw-head">

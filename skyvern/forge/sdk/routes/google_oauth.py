@@ -341,6 +341,13 @@ async def google_oauth_callback(
         raise HTTPException(status_code=400, detail=str(exc))
     except google_oauth_service.EncryptionNotConfiguredError as exc:
         raise HTTPException(status_code=503, detail=str(exc))
+    LOG.info(
+        "Promoted pending Google OAuth credential",
+        credential_id=credential.id,
+        organization_id=current_org.organization_id,
+        is_reconnect=is_reconnect,
+        refresh_token_expires_in=token_data.get("refresh_token_expires_in"),
+    )
 
     if is_reconnect:
         await record_request_audit_event(
@@ -407,7 +414,9 @@ async def google_oauth_callback(
     # ``start_authorization`` before being persisted to the pending row, so reading
     # it back here is safe. A future refactor that bypasses that pre-storage check
     # must re-validate before echoing this value to the client.
-    return GoogleOAuthCredentialResponse(credential=credential, app_origin=context.consent_app_origin)
+    return GoogleOAuthCredentialResponse(
+        credential=credential, app_origin=context.consent_app_origin, is_reconnect=is_reconnect
+    )
 
 
 @google_oauth_router.get("/oauth/config")
@@ -584,6 +593,11 @@ async def list_google_oauth_credentials(
     if shareable and await app.AGENT_FUNCTION.can_share_google_credentials(current_org.organization_id):
         for credential in shareable:
             credential.can_share = True
+    if any(
+        credential.can_make_personal for credential in credentials
+    ) and not await app.AGENT_FUNCTION.can_make_google_credentials_personal(current_org.organization_id):
+        for credential in credentials:
+            credential.can_make_personal = False
     return GoogleOAuthCredentialListResponse(
         credentials=credentials,
         gmail_organize_available=(await app.AGENT_FUNCTION.google_gmail_organize_available()) is True,

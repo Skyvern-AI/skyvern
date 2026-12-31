@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import datetime
+from collections.abc import Mapping
 from dataclasses import dataclass, field
 from typing import Literal
 
@@ -52,6 +53,19 @@ def _has_scope(scopes: list[str] | None, expected: str) -> bool:
 
 def _is_powerbi_connection(scopes_requested: list[str] | None, scopes_granted: list[str] | None) -> bool:
     return _has_scope(scopes_requested, "Dataset.Read.All") or _has_scope(scopes_granted, "Dataset.Read.All")
+
+
+def _identifying_scope(
+    scopes_requested: list[str] | None, scopes_granted: list[str] | None, base_scopes: Mapping[str, list[str]]
+) -> str:
+    """The scope naming the product a connection was made for. The request decides, since Microsoft can grant more."""
+    if _is_powerbi_connection(scopes_requested, scopes_granted):
+        return "Dataset.Read.All"
+    for scopes in (scopes_requested, scopes_granted):
+        for identifying_scope in base_scopes:
+            if _has_scope(scopes, identifying_scope):
+                return identifying_scope
+    return "Mail.Read"
 
 
 def _can_manage_credential(
@@ -367,8 +381,7 @@ class MicrosoftOAuthRepository(BaseRepository):
         consent_expires_at: datetime.datetime,
         consent_code_verifier: str,
         now: datetime.datetime,
-        outlook_scopes: list[str],
-        powerbi_scopes: list[str],
+        base_scopes: Mapping[str, list[str]],
         requested_scopes: list[str] | None = None,
         consent_app_origin: str | None = None,
         requesting_user_id: str | None = None,
@@ -412,11 +425,11 @@ class MicrosoftOAuthRepository(BaseRepository):
                     "This Microsoft connection has no recorded account identity. Create a new connection instead."
                 )
 
-            profile_scopes = requested_scopes or (powerbi_scopes if existing_is_powerbi else outlook_scopes)
-            requested_is_powerbi = _is_powerbi_connection(profile_scopes, [])
-            if requested_is_powerbi != existing_is_powerbi:
+            own_scope = _identifying_scope(row.scopes_requested, row.scopes_granted, base_scopes)
+            profile_scopes = requested_scopes or base_scopes[own_scope]
+            if _identifying_scope(profile_scopes, None, base_scopes) != own_scope:
                 raise IncompatibleScopeProfileError(
-                    "Microsoft Graph and Power BI permissions require separate connections. Connect a separate account."
+                    "This Microsoft account was connected for a different app. Connect it again as a separate account."
                 )
             if not _can_manage_credential(
                 row.scopes_requested,
@@ -443,11 +456,18 @@ class MicrosoftOAuthRepository(BaseRepository):
                 )
             if existing_is_powerbi:
                 # Credential reads reject a Power BI row whose requested scopes include anything outside the profile.
-                profile_by_name = {scope.rsplit("/", 1)[-1]: scope for scope in powerbi_scopes}
+                profile_by_name = {scope.rsplit("/", 1)[-1]: scope for scope in base_scopes[own_scope]}
                 granted_scopes = [
                     profile_by_name[scope.rsplit("/", 1)[-1]]
                     for scope in granted_scopes
                     if scope.rsplit("/", 1)[-1] in profile_by_name
+                ]
+            else:
+                # Requesting another product's scope would make this row that product's connection.
+                granted_scopes = [
+                    scope
+                    for scope in granted_scopes
+                    if scope.rsplit("/", 1)[-1] == own_scope or scope.rsplit("/", 1)[-1] not in base_scopes
                 ]
             merged_by_name = {scope.rsplit("/", 1)[-1]: scope for scope in granted_scopes}
             for scope in profile_scopes:

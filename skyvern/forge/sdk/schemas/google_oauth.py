@@ -109,7 +109,7 @@ class GoogleOAuthCredentialBase(BaseModel):
     @computed_field  # type: ignore[prop-decorator]
     @property
     def gmail_organize_upgrade_ready(self) -> bool:
-        return self.state == STATE_ACTIVE and bool(self.google_subject)
+        return bool(self.google_subject)
 
     @computed_field  # type: ignore[prop-decorator]
     @property
@@ -118,6 +118,7 @@ class GoogleOAuthCredentialBase(BaseModel):
 
 
 class GoogleOAuthCredentialResponse(BaseModel):
+    is_reconnect: bool = False
     credential: GoogleOAuthCredentialBase
     app_origin: str | None = None
 

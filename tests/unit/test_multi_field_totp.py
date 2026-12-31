@@ -49,7 +49,7 @@ from skyvern.forge.sdk.workflow import service as workflow_service
 from skyvern.forge.sdk.workflow.context_manager import WorkflowContextManager, WorkflowRunContext
 from skyvern.forge.sdk.workflow.models.parameter import CredentialParameter
 from skyvern.schemas.run_enums import RunEngine
-from skyvern.services import otp_service
+from skyvern.services import otp_service, otp_site_check
 from skyvern.services.otp_email import EmailOTPCandidate
 from skyvern.services.otp_service import OTPType, OTPValue
 from skyvern.utils import stall_watch
@@ -161,7 +161,7 @@ def _box_page(
         "children": inputs,
     }
     tree = [parent]
-    return SimpleNamespace(elements=_flatten(tree), element_tree=tree, id_to_frame_dict={})
+    return SimpleNamespace(elements=_flatten(tree), element_tree=tree, id_to_frame_dict={}, url="same")
 
 
 @pytest.mark.parametrize("expected_digits", [4, 6, 8])
@@ -303,6 +303,7 @@ def test_secret_navigation_payload_stashes_secret_and_replaces_model_value(
     manager = SimpleNamespace(
         workflow_run_contexts={"workflow": workflow_context},
         get_workflow_run_context=lambda _workflow_run_id: workflow_context,
+        code_for_model=lambda _workflow_run_id, code: code,
     )
     monkeypatch.setattr(agent_module.app, "WORKFLOW_CONTEXT_MANAGER", manager)
     task = SimpleNamespace(
@@ -418,7 +419,11 @@ async def test_external_stash_survives_pop_missing_code_and_id_only_refresh(
     monkeypatch.setattr(
         agent_module.app,
         "WORKFLOW_CONTEXT_MANAGER",
-        SimpleNamespace(workflow_run_contexts={}, get_secret_values_for_run=lambda _: []),
+        SimpleNamespace(
+            workflow_run_contexts={},
+            get_secret_values_for_run=lambda _: [],
+            code_for_model=lambda _workflow_run_id, code: code,
+        ),
     )
 
     render = MagicMock(wraps=agent_module.prompt_engine.load_prompt)
@@ -577,7 +582,11 @@ async def test_multi_field_totp_browser_privacy_after_fill(monkeypatch: pytest.M
     monkeypatch.setattr(
         agent_module.app,
         "WORKFLOW_CONTEXT_MANAGER",
-        SimpleNamespace(workflow_run_contexts={}, get_secret_values_for_run=lambda _: []),
+        SimpleNamespace(
+            workflow_run_contexts={},
+            get_secret_values_for_run=lambda _: [],
+            is_card_secret_text=lambda _workflow_run_id, _text: False,
+        ),
     )
 
     # Privacy is a document property: exercise real serialization and capture after a real fill.
@@ -2566,6 +2575,7 @@ async def test_execute_step_rebound_group_requires_expected_value(
             get_workflow_run_context=lambda _workflow_run_id: workflow_context,
             has_workflow_run_context=lambda _workflow_run_id: True,
             get_one_time_codes_for_run=lambda _workflow_run_id: set(),
+            is_card_secret_text=lambda _workflow_run_id, _text: False,
         ),
     )
     tree = json.loads((Path(__file__).parent / "fixtures" / "otp_page_elements.json").read_text())
@@ -5451,7 +5461,11 @@ async def test_secret_button_fill_preserves_delivery_through_planned_terminate(m
         box["attributes"]["style"] = ""
     fresh.generate_scraped_page_without_screenshots = AsyncMock(return_value=fresh)
     workflow = _CredentialContext(_SEED)
-    manager = SimpleNamespace(workflow_run_contexts={"workflow": workflow}, get_workflow_run_context=lambda _: workflow)
+    manager = SimpleNamespace(
+        workflow_run_contexts={"workflow": workflow},
+        get_workflow_run_context=lambda _: workflow,
+        is_card_secret_text=lambda _workflow_run_id, _text: False,
+    )
     monkeypatch.setattr(agent_module.app, "WORKFLOW_CONTEXT_MANAGER", manager)
     monkeypatch.setattr(agent_module, "_generate_multi_field_totp_hint", lambda _: _HINT)
     monkeypatch.setattr(handler, "time", SimpleNamespace(time=lambda: 60.0, perf_counter=lambda: 60.0))
@@ -7542,7 +7556,8 @@ async def test_external_otp_browser_press_on_a_control_remounted_earlier_in_the_
         browser, live_page = await _launch_otp_page(playwright, autoSubmit=resend, clear=resend, remountOnRemember=True)
         try:
             site = _OtpSite(monkeypatch, live_page, task, [_CODE])
-            with skyvern_context.scoped(site.context):
+            monkeypatch.setattr(otp_site_check.app.DATABASE.tasks, "get_task", AsyncMock(return_value=task))
+            with skyvern_context.scoped(site.context), structlog.testing.capture_logs() as logs:
                 await site.step(steps[0], entry=False)
                 if resend:
                     await live_page.wait_for_function("() => window.__submits === 1")
@@ -7566,6 +7581,10 @@ async def test_external_otp_browser_press_on_a_control_remounted_earlier_in_the_
                     assert use.used_code_hashes == {
                         hashlib.sha256(code.encode()).hexdigest() for code in (_CODE, _NEW_CODE)
                     }
+                    await asyncio.gather(*otp_site_check._pending)
+                    evidence = {log["otp_caller"]: log["run_page_evidence"] for log in logs if "otp_caller" in log}
+                    # The page is served from a .test host, which has no registrable domain.
+                    assert evidence == {"agent_step": "no_domain", "agent_resend": "no_domain"}
                 assert site.next_step is not None and site.final_status is None
         finally:
             await browser.close()

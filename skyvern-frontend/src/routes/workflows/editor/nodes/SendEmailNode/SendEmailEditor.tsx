@@ -40,7 +40,7 @@ import {
 } from "../../constants";
 import { helpTooltips } from "../../helpContent";
 import { useIsFirstBlockInWorkflow } from "../../hooks/useIsFirstNodeInWorkflow";
-import { splitEmailList } from "../../workflowEditorUtils";
+import { attachmentsFromText } from "../../workflowEditorUtils";
 import { EmailBodyFormatSelect } from "../components/EmailBodyFormatSelect";
 import { WorkflowBlockParameterSelect } from "../WorkflowBlockParameterSelect";
 import { type SendEmailNode, type SendEmailNodeData } from "./types";
@@ -204,7 +204,7 @@ function SendEmailFields({
         placeholder={
           isReply
             ? "Sender of the original email (leave empty)"
-            : "example@gmail.com, example2@gmail.com..."
+            : "you@example.com, teammate@example.com..."
         }
         className="nopan text-xs"
       />
@@ -276,7 +276,7 @@ function SendEmailFields({
       />
     </div>
   );
-  const attachmentEntries = splitEmailList(fileAttachments);
+  const attachmentEntries = attachmentsFromText(fileAttachments);
   const attachDownloads = attachmentEntries.includes(
     SKYVERN_DOWNLOAD_DIRECTORY,
   );
@@ -553,7 +553,7 @@ function SmtpAdvancedSettings({
                       : sender
                   }
                   placeholder={
-                    isCloud ? "you@yourdomain.com" : "hello@skyvern.com"
+                    isCloud ? "you@example.com" : "hello@skyvern.com"
                   }
                   className="nopan text-xs"
                 />

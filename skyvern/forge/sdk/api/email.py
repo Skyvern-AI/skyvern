@@ -12,7 +12,7 @@ import structlog
 from email_validator import EmailNotValidError, EmailSyntaxError, EmailUndeliverableError, validate_email
 
 from skyvern.forge.sdk.settings_manager import SettingsManager
-from skyvern.schemas.emails import EmailBodyFormat
+from skyvern.schemas.emails import DEFAULT_EMAIL_SENDER, EmailBodyFormat
 from skyvern.utils.strings import escape_ampersands, escape_ampersands_in_tags
 
 try:
@@ -93,7 +93,7 @@ def _remove_active_content(soup: BeautifulSoup) -> None:
 
 
 class _TextReader(HTMLParser):
-    """Reads the text of an HTML email in one pass."""
+    """Reads the text of an HTML email in one pass. BeautifulSoup can nest what follows a `<br/>` inside that tag."""
 
     def __init__(self) -> None:
         super().__init__()
@@ -159,12 +159,7 @@ def _plain_text(html: str) -> str:
     return _EXCESS_BLANK_LINES.sub("\n\n", "\n".join(lines)).strip() + "\n"
 
 
-def set_body(
-    message: EmailMessage, body: str | None, body_format: EmailBodyFormat, html_footer: str | None = None
-) -> None:
-    if body_format != EmailBodyFormat.HTML:
-        message.set_content(body)
-        return
+def render_html_body(body: str | None, html_footer: str | None = None) -> str:
     if BeautifulSoup is None:
         raise RuntimeError(
             "HTML email bodies need the beautifulsoup4 package; install skyvern[local] or skyvern[server]"
@@ -176,7 +171,16 @@ def set_body(
         container = soup.body or soup.html or soup
         for element in list(BeautifulSoup(html_footer, "html.parser").contents):
             container.append(element)
-    html = str(soup)
+    return str(soup)
+
+
+def set_body(
+    message: EmailMessage, body: str | None, body_format: EmailBodyFormat, html_footer: str | None = None
+) -> None:
+    if body_format != EmailBodyFormat.HTML:
+        message.set_content(body)
+        return
+    html = render_html_body(body, html_footer)
     message.set_content(_plain_text(html))
     message.add_alternative(html, subtype="html")
 
@@ -228,6 +232,11 @@ class PlatformEmailSender(NamedTuple):
     # Bcc the From address so the sender keeps a record of what was sent.
     record_copy: bool
 
+    @classmethod
+    def for_address(cls, address: str) -> "PlatformEmailSender":
+        # The default address is not the mailbox of whoever set up the step.
+        return cls(address=address, record_copy=address != DEFAULT_EMAIL_SENDER)
+
 
 async def _send(*, message: EmailMessage) -> bool:
     settings = SettingsManager.get_settings()
@@ -269,14 +278,18 @@ def normalize_recipients(recipients: list[str]) -> list[str]:
     ]
 
 
+def validate_recipient(recipient: str, position: int, total: int) -> None:
+    try:
+        validate_email(recipient)
+    except EmailNotValidError as ex:
+        raise InvalidEmailRecipient(position, total, _rejection_reason(ex)) from None
+
+
 def validate_recipients(recipients: list[str]) -> None:
     if not recipients:
         raise ValueError("recipient list cannot be empty")
     for position, recipient in enumerate(recipients, start=1):
-        try:
-            validate_email(recipient)
-        except EmailNotValidError as ex:
-            raise InvalidEmailRecipient(position, len(recipients), _rejection_reason(ex)) from None
+        validate_recipient(recipient, position, len(recipients))
 
 
 async def build_message(

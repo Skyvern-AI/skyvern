@@ -145,13 +145,15 @@ export function parametersEqual(
 }
 
 // The editor derives positions, header heights, and `hidden` from the steps,
-// the folds, and the shown branch. The lock follows the agent. None is an edit.
+// the folds, and the shown branch. The lock and the settings that the editor
+// doesn't show follow the agent. None is an edit.
 function withoutDerived(node: AppNode): Record<string, unknown> {
   const data = Object.fromEntries(
     Object.entries(node.data).filter(
       ([key]) =>
         key !== "editable" &&
         key !== "activeBranchId" &&
+        key !== "unshown" &&
         !LAYOUT_MEASUREMENT_DATA_KEYS.has(key),
     ),
   );
@@ -226,14 +228,8 @@ function withNamesForIds(snapshot: WorkflowSnapshot): WorkflowSnapshot {
     const place = [source, target, data?.conditionalBranchId];
     names.set(id, place.map((part) => names.get(part)).join(" "));
   }
-  // `loadedBranchKey` holds two ids with this separator between them.
-  const rename = (text: string) =>
-    text
-      .split("\u0000")
-      .map((part) => names.get(part) ?? part)
-      .join("\u0000");
   return JSON.parse(JSON.stringify(snapshot), (_key, value: unknown) =>
-    typeof value === "string" ? rename(value) : value,
+    typeof value === "string" ? (names.get(value) ?? value) : value,
   );
 }
 

@@ -32,7 +32,7 @@ def fast_rename_wait(monkeypatch):
 
 @pytest.mark.asyncio
 async def test_waits_for_concurrent_rename_and_returns_final_name(tmp_path) -> None:
-    bare = tmp_path / "71ee78b7"
+    bare = tmp_path / "71ee78b7-0000-4000-8000-000000000001"
     bare.write_bytes(b"%PDF- content")
     named = tmp_path / "invoice.pdf"
 
@@ -49,7 +49,7 @@ async def test_waits_for_concurrent_rename_and_returns_final_name(tmp_path) -> N
 
 @pytest.mark.asyncio
 async def test_returns_original_name_when_no_rename_lands(tmp_path) -> None:
-    bare = tmp_path / "no-extension-ever"
+    bare = tmp_path / "71ee78b7-0000-4000-8000-000000000002"
     bare.write_bytes(b"unsniffable bytes")
 
     assert await downloads_to_save(str(tmp_path), None, None) == [(bare.name, str(bare))]
@@ -57,7 +57,7 @@ async def test_returns_original_name_when_no_rename_lands(tmp_path) -> None:
 
 @pytest.mark.asyncio
 async def test_skips_a_file_that_disappears_during_the_wait(tmp_path) -> None:
-    doomed = tmp_path / "ghost"
+    doomed = tmp_path / "71ee78b7-0000-4000-8000-000000000003"
     doomed.write_bytes(b"bytes")
 
     async def delete_later() -> None:
@@ -75,15 +75,17 @@ async def test_skips_a_file_that_disappears_during_the_wait(tmp_path) -> None:
 async def test_save_pass_waits_once_for_a_fresh_file_not_once_per_old_extensionless_file(tmp_path, monkeypatch) -> None:
     download_dir = tmp_path / "downloads"
     download_dir.mkdir()
-    old_names = {f"old-{index}" for index in range(60)}
+    old_names = {f"00000000-0000-4000-8000-{index:012d}" for index in range(60)}
     for name in old_names:
         (download_dir / name).write_bytes(name.encode())
-    fresh = download_dir / "fresh"
+    fresh = download_dir / "71ee78b7-0000-4000-8000-000000000004"
     fresh.write_bytes(b"%PDF- fresh")
     # The helper's clock runs 10 s ahead, so every file is old except the one dated to match it.
     helper_now = time.time() + 10
     os.utime(fresh, (helper_now, helper_now))
-    monkeypatch.setattr(files_module, "time", SimpleNamespace(time=lambda: helper_now, monotonic=time.monotonic))
+    monkeypatch.setattr(
+        files_module, "time", SimpleNamespace(time=lambda: helper_now, time_ns=time.time_ns, monotonic=time.monotonic)
+    )
 
     async def rename_fresh_then_sleep(seconds: float) -> None:
         if fresh.exists():

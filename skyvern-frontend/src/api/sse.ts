@@ -1,13 +1,17 @@
 import { fetchEventSource } from "@microsoft/fetch-event-source";
 import type { CredentialGetter } from "@/api/AxiosClient";
 import { getRuntimeApiKey, runsApiBaseUrl } from "@/util/env";
+import { getErrorCode } from "@/util/getErrorDetail";
 
 export class SseHttpError extends Error {
+  readonly errorCode?: string;
+
   constructor(
     readonly status: number,
     readonly body: string,
   ) {
     let message = body || "Failed to send request.";
+    let errorCode: string | undefined;
     try {
       const parsed: unknown = JSON.parse(body);
       if (
@@ -17,11 +21,13 @@ export class SseHttpError extends Error {
         typeof parsed.detail === "string"
       )
         message = parsed.detail;
+      errorCode = getErrorCode({ response: { data: parsed } });
     } catch {
       // A proxy can return plain text instead of an API error document.
     }
     super(message);
     this.name = "SseHttpError";
+    this.errorCode = errorCode;
   }
 }
 

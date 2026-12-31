@@ -146,6 +146,7 @@ from skyvern.forge.sdk.ember.tools.workflow_update import (
     publish_workflow_candidate,
     restore_pending_workflow_proposal,
 )
+from skyvern.forge.sdk.ember.workflow_credential_utils import parse_workflow_yaml
 from skyvern.forge.sdk.ember.workflow_yaml import runner_code_block_associations
 from skyvern.forge.sdk.integrations.connected_accounts import OrgConnection, run_connection_ids
 from skyvern.forge.sdk.routes import ember as ember_route
@@ -173,7 +174,9 @@ from skyvern.forge.sdk.workflow.models.workflow import (
     WorkflowRunStatus,
     workflow_definition_sha256,
 )
+from skyvern.forge.sdk.workflow.runtime_completion import contract_from_code_artifact_metadata
 from skyvern.schemas.self_heal import HealEpisode, HealSkipReason, HealStatus
+from skyvern.schemas.steps import AgentStepOutput, PageStillLoading
 from skyvern.schemas.workflows import BlockStatus, BlockType
 from skyvern.services import workflow_service as workflow_service_module
 from skyvern.utils.secret_scrub import clear_session_scrub_values
@@ -3507,6 +3510,12 @@ def test_a_run_names_the_blank_inputs_its_login_credential_key_names_template(
             id="azure_vault_required_key",
         ),
         pytest.param(
+            "{parameter_type: azure_vault_credential, key: c, vault_name: v, username_key: '{{ key_input }}', "
+            "password_key: key_input}",
+            False,
+            id="azure_login_left_empty",
+        ),
+        pytest.param(
             "{parameter_type: onepassword, key: c, vault_id: v, item_id: '{{ key_input }}'}",
             True,
             id="onepassword_required_item",
@@ -5948,11 +5957,13 @@ async def _execute_code_block(monkeypatch: pytest.MonkeyPatch, code: str) -> dic
         workflow_run_id = "wr_executor_witness"
         browser_session_id = None
         workflow_run_outputs: list[object] = []
+        blocks_metadata: dict[str, object] = {}
         workflow = None
 
         reject_platform_smtp_template_references = WorkflowRunContext.reject_platform_smtp_template_references
         agent_unmasked_platform_secret_ids = staticmethod(set)
         login_identifier_secret_ids: frozenset[str] = frozenset()
+        username_secret_ids: frozenset[str] = frozenset()
 
         def __init__(self) -> None:
             self.parameters: dict[str, object] = {}
@@ -5965,6 +5976,8 @@ async def _execute_code_block(monkeypatch: pytest.MonkeyPatch, code: str) -> dic
 
         def mask_secrets_in_data(self, data: object, mask: str = "*****") -> object:
             return data
+
+        mask_secrets_in_output = mask_secrets_in_data
 
     async def noop(*args: object, **kwargs: object) -> None:
         return None
@@ -6579,14 +6592,14 @@ async def test_stale_proposal_token_adoption_keeps_the_saved_completion_contract
     ctx.code_artifact_metadata = {
         "extract_heading": {"completion_criteria": [{"deliverable_kind": "generated_file", "id": "report"}]}
     }
+    ctx.draft_declared_contract = contract_from_code_artifact_metadata(ctx.code_artifact_metadata)
     contract_dropping_edit = HANDBACK_WORKFLOW_YAML.replace(
-        "  parameters: []\n",
-        "  parameters: []\n  completion_contract:\n    schema_version: 1\n    criteria:\n"
-        "      - id: report\n        kind: generated_file\n        min_count: 1\n",
+        "  parameters: []\n", "  parameters: []\n  completion_contract: null\n"
     )
     if dropped_by == "earlier_edit":
         dropped = await _update_workflow({"workflow_yaml": contract_dropping_edit}, ctx)
-        assert dropped["ok"] is True and ctx.clear_persisted_completion_contract is True
+        assert dropped["ok"] is True
+        assert parse_workflow_yaml(ctx.workflow_yaml)["workflow_definition"]["completion_contract"] is None
         await _publish_from_another_turn(chat_id)
         adopting = await _run_extract_heading(ctx)
     else:
@@ -6621,7 +6634,8 @@ async def test_stale_proposal_token_adoption_keeps_the_saved_completion_contract
     edit = HANDBACK_WORKFLOW_YAML.replace("Extract the page heading.", "Extract the page title.")
     assert (await _update_workflow({"workflow_yaml": edit}, ctx))["ok"] is True
 
-    assert (ctx.has_staged_proposal, ctx.clear_persisted_completion_contract) == (True, False)
+    assert ctx.has_staged_proposal is True
+    assert "completion_contract" not in parse_workflow_yaml(ctx.workflow_yaml)["workflow_definition"]
 
 
 @pytest.mark.asyncio
@@ -7203,14 +7217,26 @@ async def test_prior_run_hydration_mints_per_block_facts_and_drops_the_urls_for_
         ) -> None:
             _stamp_block_traces(results)
 
+        search = run_result_block_row(
+            "run_search", "completed", "https://fixture.test/results/widget/page-1", task_id="tsk_search"
+        )
+        search.block_type = BlockType.CODE
         ctx = install_get_run_results_harness(
             monkeypatch,
             blocks=[
                 run_result_block_row("select_first_result", "failed", "https://fixture.test/results/widget"),
-                run_result_block_row("run_search", "completed", "https://fixture.test/results/widget/page-1"),
+                search,
             ],
             workflow_parameters=workflow_parameters,
             attach_action_traces=stamp_traces,
+        )
+        still_loading = PageStillLoading(seconds=5, requests=["https://fixture.test/session/abc"])
+        step = SimpleNamespace(task_id="tsk_search", output=AgentStepOutput(page_still_loading=still_loading))
+        monkeypatch.setattr(
+            run_execution_module.app.DATABASE.tasks,
+            "get_steps_by_task_ids",
+            AsyncMock(return_value=[step]),
+            raising=False,
         )
         result = await run_execution_module._get_run_results({"workflow_run_id": "wr-1"}, ctx)
         assert isinstance(result["data"], dict)
@@ -7232,6 +7258,11 @@ async def test_prior_run_hydration_mints_per_block_facts_and_drops_the_urls_for_
     assert credential_bearing["block_fact_omission_notices"] == [OBSERVED_BLOCK_END_URLS_WITHHELD]
     # A withheld end URL is not a missing one.
     assert "current_url_evidence" not in credential_bearing
+    slow_requests = [
+        next(row["page_still_loading"] for row in data["blocks"] if row["label"] == "run_search")
+        for data in (ordinary, credential_bearing)
+    ]
+    assert ["/session/abc" in told for told in slow_requests] == [True, False]
 
 
 @pytest.mark.asyncio

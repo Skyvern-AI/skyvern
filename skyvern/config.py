@@ -140,6 +140,8 @@ class Settings(BaseSettings):
     VIDEO_FINAL_SYNC_TIMEOUT_SECONDS: float = 750.0
     HAR_PATH: str | None = "./har"
     BROWSER_HAR_RECORDING_ENABLED: bool = True
+    # Ids of the organizations whose runs are recorded while the switch above is off.
+    BROWSER_HAR_RECORDING_FOR: list[str] = []
     LOG_PATH: str = "./log"
     TEMP_PATH: str = "./temp"
     DOWNLOAD_PATH: str = f"{REPO_ROOT_DIR}/downloads"
@@ -547,12 +549,12 @@ class Settings(BaseSettings):
     AZURE_STORAGE_CONTAINER_BROWSER_SESSIONS: str = "skyvern-browser-sessions"
     AZURE_STORAGE_CONTAINER_UPLOADS: str = "skyvern-uploads"
 
-    # Google Cloud Storage settings (bucket names are globally unique — override per deployment)
+    # Google Cloud Storage settings (bucket names are globally unique, so there is no default)
     GCS_PROJECT_ID: str | None = None
-    GCS_BUCKET_ARTIFACTS: str = "skyvern-artifacts"
-    GCS_BUCKET_SCREENSHOTS: str = "skyvern-screenshots"
-    GCS_BUCKET_BROWSER_SESSIONS: str = "skyvern-browser-sessions"
-    GCS_BUCKET_UPLOADS: str = "skyvern-uploads"
+    GCS_BUCKET_ARTIFACTS: str = ""
+    GCS_BUCKET_SCREENSHOTS: str = ""
+    GCS_BUCKET_BROWSER_SESSIONS: str = ""
+    GCS_BUCKET_UPLOADS: str = ""
     # GSA email used to sign V4 URLs when running under Workload Identity (no local private key).
     GCS_SIGNER_SA_EMAIL: str | None = None
 
@@ -766,10 +768,6 @@ class Settings(BaseSettings):
     # A click on a checkbox, radio or switch also reads back every option of its group. Force-on term only: runs are
     # randomized per run by the flag of the same name (CHOICE_GROUP_READBACK_FLAG).
     TASK_V3_CHOICE_GROUP_READBACK: bool = False
-    # solve_captcha records a solver-extension check that found a challenge with nothing on screen to act on as not
-    # an act, and says so. Force-on term only: runs are randomized per run by the flag of the same name
-    # (CAPTCHA_NO_TARGET_FLAG).
-    TASK_V3_CAPTCHA_NO_TARGET: bool = False
     # Store the error code v3's model chose on finish instead of the post-run page guess. Off: the guess is stored
     # as before. Force-on term only: where it is off, organizations are gated by the flag of the same name.
     # Retry policies match on stored codes, so turning this on can change which runs retry.
@@ -785,7 +783,7 @@ class Settings(BaseSettings):
     # On: such verdicts stand, the failed or terminated ones without settling the block's downloads.
     DISABLE_TASK_V3_FILE_LANDED_HOLD: bool = False
     # Kill switch for the hand-back of a failed or terminated Task V3 verdict made before the model was shown a
-    # request's answer. On: such verdicts stand.
+    # request's answer, and of any verdict made before it was shown a browser dialog. On: such verdicts stand.
     DISABLE_TASK_V3_UNSEEN_ANSWERS_HOLD: bool = False
     # Which browser surface the v3 loop offers: today's action tools ("off"), those plus a code
     # tool ("add"), or the code tool instead of them ("replace"). Three states rather than a boolean
@@ -1337,6 +1335,19 @@ class Settings(BaseSettings):
         return self
 
     @model_validator(mode="after")
+    def _validate_gcs_buckets(self) -> "Settings":
+        buckets = {
+            "GCS_BUCKET_ARTIFACTS": self.GCS_BUCKET_ARTIFACTS,
+            "GCS_BUCKET_SCREENSHOTS": self.GCS_BUCKET_SCREENSHOTS,
+            "GCS_BUCKET_BROWSER_SESSIONS": self.GCS_BUCKET_BROWSER_SESSIONS,
+            "GCS_BUCKET_UPLOADS": self.GCS_BUCKET_UPLOADS,
+        }
+        missing = [name for name, bucket in buckets.items() if not bucket]
+        if self.SKYVERN_STORAGE_TYPE == "gcs" and missing:
+            raise RuntimeError(f"SKYVERN_STORAGE_TYPE=gcs requires {', '.join(missing)}")
+        return self
+
+    @model_validator(mode="after")
     def _validate_artifact_writer(self) -> "Settings":
         if self.SKYVERN_ENCRYPT_BROWSER_PROFILES or self.SKYVERN_ENCRYPT_HAR_FILES:
             self.artifact_encryption_roots()
@@ -1457,8 +1468,8 @@ class Settings(BaseSettings):
         if self.ENABLE_XAI:
             mapping["grok-4.5"] = {"llm_key": "XAI_GROK_4_5", "label": "Grok 4.5"}
 
-        # Their configs are registered only under ENABLE_OPENROUTER, so without it the dropdown
-        # would offer models that resolve to unregistered configs and fail at runtime.
+        # The block model selector no longer offers these two; saved blocks that name them still resolve here.
+        # Their configs are registered only under ENABLE_OPENROUTER.
         if self.ENABLE_OPENROUTER:
             mapping["deepseek-v4-flash"] = {"llm_key": "OPENROUTER_DEEPSEEK_V4_FLASH", "label": "DeepSeek V4 Flash"}
             mapping["mimo-v2.5"] = {"llm_key": "OPENROUTER_XIAOMI_MIMO_V2_5", "label": "Xiaomi MiMo V2.5"}

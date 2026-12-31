@@ -35,6 +35,7 @@ from skyvern.forge.antibot_evidence import run_prompt_evidence_str
 from skyvern.forge.failure_classifier import (
     HAR_ANTI_BOT_DIAGNOSTIC_REASON_CODE,
     bounded_failure_categories,
+    failure_category_for_exception_name,
     with_root_user_errors,
 )
 from skyvern.forge.prompts import prompt_engine
@@ -53,6 +54,7 @@ from skyvern.forge.sdk.core import aiohttp_helper, skyvern_context
 from skyvern.forge.sdk.core.hashing import generate_url_hash
 from skyvern.forge.sdk.core.security import generate_skyvern_webhook_signature
 from skyvern.forge.sdk.core.skyvern_context import SkyvernContext
+from skyvern.forge.sdk.db import unstored_run_texts
 from skyvern.forge.sdk.db.enums import WorkflowBuildSource, WorkflowRunTriggerType
 from skyvern.forge.sdk.executor.run_liveness import (
     acquire_run_lease,
@@ -136,16 +138,17 @@ from skyvern.services import planner_levers
 from skyvern.services.webhook_delivery import (
     deliver_webhook_with_retries,
     describe_delivery_error,
-    format_http_failure_reason,
     format_http_log_reason,
-    format_no_response_failure_reason,
     status_code_from_exception,
+    stored_http_failure_reason,
+    stored_no_response_failure_reason,
 )
 from skyvern.utils.deferred_cleanup import finish_cleanup_deferring_cancellation
 from skyvern.utils.prompt_engine import load_prompt_with_elements
 from skyvern.utils.strings import generate_random_string
 from skyvern.utils.url_validators import validate_fetch_url
 from skyvern.webeye.actions.actions import ActionType
+from skyvern.webeye.browser_errors import BrowserUnresponsiveError
 from skyvern.webeye.browser_state import BrowserState, get_browser_connection_loss
 from skyvern.webeye.scraper.scraped_page import ScrapedPage
 from skyvern.webeye.utils.page import SkyvernFrame, build_open_tabs_context, capture_open_tab_screenshots
@@ -237,7 +240,10 @@ def _generate_data_extraction_schema_for_loop(loop_values_key: str) -> dict:
 
 
 async def _summarize_max_steps_failure_reason(
-    task_v2: TaskV2, organization_id: str, browser_state: BrowserState | None
+    task_v2: TaskV2,
+    organization_id: str,
+    browser_state: BrowserState | None,
+    task_history: list[dict] | None = None,
 ) -> tuple[str, list[dict] | None, list[UserDefinedError]]:
     """
     Summarize the failure reason for the task v2, and the root's own error codes that match it.
@@ -265,6 +271,11 @@ async def _summarize_max_steps_failure_reason(
         )
 
         history = [f"{idx + 1}. {block.description} -- {block.status}" for idx, block in enumerate(run_blocks[::-1])]
+        if not app.AGENT_FUNCTION.may_record_runs(organization_id):
+            # Such an organization's blocks have no description.
+            history = [
+                f"{idx + 1}. {record['task']} -- {record['status']}" for idx, record in enumerate(task_history or [])
+            ]
 
         thought = await app.DATABASE.observer.create_thought(
             task_v2_id=task_v2.observer_cruise_id,
@@ -507,6 +518,7 @@ async def initialize_task_v2(
         cdp_connect_headers=cdp_connect_headers,
         browser_address=browser_address,
         run_with=run_with,
+        parent_workflow_run_id=parent_workflow_run_id,
     )
     # set task_v2_id in context
     context = skyvern_context.current()
@@ -672,6 +684,11 @@ async def initialize_task_v2_metadata(
     except Exception:
         LOG.warning("Failed to update thought", exc_info=True)
 
+    if not app.AGENT_FUNCTION.may_record_runs(organization.organization_id) and workflow_run.parent_workflow_run_id:
+        if unstored := unstored_run_texts.recall(task_v2.observer_cruise_id, task_v2.observer_cruise_id):
+            unstored["url"] = metadata.url
+        return task_v2.model_copy(update={"url": metadata.url})
+
     # update workflow & tasks with the inferred title and url
     try:
         await app.DATABASE.workflows.update_workflow(
@@ -764,6 +781,8 @@ async def run_task_v2(
         request_id=request_id,
         browser_session_id=browser_session_id,
         loop_internal_state=copy.deepcopy(parent_context.loop_internal_state) if parent_context else None,
+        new_account_passwords=parent_context.new_account_passwords if parent_context else {},
+        new_account_password_sites=parent_context.new_account_password_sites if parent_context else {},
         trigger_type=parent_context.trigger_type if parent_context else None,
         use_flex_llm_routing=parent_context.use_flex_llm_routing if parent_context else False,
         consecutive_captcha_timeouts=parent_context.consecutive_captcha_timeouts if parent_context else 0,
@@ -776,6 +795,7 @@ async def run_task_v2(
             parent_context.preserve_transient_ui_capture_resolved if parent_context else False
         ),
     )
+    context.register_new_account_passwords()
     # SKY-7005: scoped() restores the parent context on exit, preserving
     # loop_internal_state so per-iteration download filtering continues to
     # work for subsequent blocks in the same loop iteration.
@@ -783,6 +803,7 @@ async def run_task_v2(
         skyvern_context.scoped(context, propagate_captcha_timeout=True),
         browser_session_artifact_system_read(),
         track_run(task_v2.workflow_run_id, "workflow_run") if task_v2.workflow_run_id else nullcontext(),
+        unstored_run_texts.forgotten_at_exit(),
     ):
         if task_v2.workflow_run_id:
             if not await acquire_run_lease(task_v2.workflow_run_id) or await run_lease_lost(task_v2.workflow_run_id):
@@ -818,11 +839,13 @@ async def run_task_v2(
         except Exception as e:
             LOG.error("Failed to run task v2", exc_info=True)
             failure_reason = f"Failed to run task 2.0: {str(e)}"
+            unresponsive = isinstance(e, BrowserUnresponsiveError)
             task_v2 = await mark_task_v2_as_failed(
                 task_v2_id,
                 workflow_run_id=task_v2.workflow_run_id,
                 failure_reason=failure_reason,
                 organization_id=organization_id,
+                failure_category=failure_category_for_exception_name(type(e).__name__) if unresponsive else None,
             )
         finally:
             try:
@@ -1514,30 +1537,33 @@ async def run_task_v2_helper(
         yaml_blocks.extend(block_yaml_list)
         yaml_parameters.extend(parameter_yaml_list)
 
-        # Update workflow definition
-        workflow_definition_yaml = WorkflowDefinitionYAML(
-            parameters=yaml_parameters,
-            blocks=yaml_blocks,
-        )
-        workflow_create_request = WorkflowCreateYAMLRequest(
-            title=workflow.title,
-            description=workflow.description,
-            proxy_location=runtime_proxy_location(task_v2.proxy_location),
-            workflow_definition=workflow_definition_yaml,
-            status=workflow.status,
-            max_screenshot_scrolls=task_v2.max_screenshot_scrolls,
-            extra_http_headers=workflow.extra_http_headers or {},
-            cdp_connect_headers=workflow.cdp_connect_headers or {},
-        )
-        LOG.info("Creating workflow from request", workflow_permanent_id=workflow.workflow_permanent_id)
-        workflow = await app.WORKFLOW_SERVICE.create_workflow_from_request(
-            organization=organization,
-            request=workflow_create_request,
-            workflow_permanent_id=workflow.workflow_permanent_id,
-            delete_script=False,
-            build_source=WorkflowBuildSource.internal,
-        )
-        LOG.info("Workflow created", workflow_id=workflow.workflow_id)
+        # The definition holds the plan and the data read so far, so only a workflow that the customer asked to
+        # keep is saved for an organization without recordings.
+        if workflow.status == WorkflowStatus.published or app.AGENT_FUNCTION.may_record_runs(organization_id):
+            # Update workflow definition
+            workflow_definition_yaml = WorkflowDefinitionYAML(
+                parameters=yaml_parameters,
+                blocks=yaml_blocks,
+            )
+            workflow_create_request = WorkflowCreateYAMLRequest(
+                title=workflow.title,
+                description=workflow.description,
+                proxy_location=runtime_proxy_location(task_v2.proxy_location),
+                workflow_definition=workflow_definition_yaml,
+                status=workflow.status,
+                max_screenshot_scrolls=task_v2.max_screenshot_scrolls,
+                extra_http_headers=workflow.extra_http_headers or {},
+                cdp_connect_headers=workflow.cdp_connect_headers or {},
+            )
+            LOG.info("Creating workflow from request", workflow_permanent_id=workflow.workflow_permanent_id)
+            workflow = await app.WORKFLOW_SERVICE.create_workflow_from_request(
+                organization=organization,
+                request=workflow_create_request,
+                workflow_permanent_id=workflow.workflow_permanent_id,
+                delete_script=False,
+                build_source=WorkflowBuildSource.internal,
+            )
+            LOG.info("Workflow created", workflow_id=workflow.workflow_id)
 
         # generate the extraction task
         block_result = await block.execute_safe(
@@ -1580,7 +1606,8 @@ async def run_task_v2_helper(
                 )
         if extracted_data is not None:
             task_history_record["extracted_data"] = extracted_data
-        task_history.append(task_history_record)
+        # A block's output has the real password, and a compute step saves this history in the workflow's definition.
+        task_history.append(skyvern_context.redact_new_account_passwords(task_history_record))
         # execute the extraction task
         workflow_run = await handle_block_result(
             task_v2_id,
@@ -1733,7 +1760,7 @@ async def run_task_v2_helper(
         if total_step_count >= max_steps:
             LOG.info("Task v2 failed - run out of steps", max_steps=max_steps, workflow_run_id=workflow_run_id)
             failure_reason, llm_failure_categories, root_user_errors = await _summarize_max_steps_failure_reason(
-                task_v2, organization_id, browser_state
+                task_v2, organization_id, browser_state, task_history
             )
             full_failure_reason = (
                 f"Reached the max number of {max_steps} steps."
@@ -2054,10 +2081,15 @@ async def _generate_loop_task(
         workflow_run_id=workflow_run_id,
         organization_id=task_v2.organization_id,
     )
-    LOG.info("Extraction block result", extraction_block_result=extraction_block_result)
+    LOG.info(
+        "Extraction block result",
+        status=extraction_block_result.status,
+        extraction_block_result=extraction_block_result,
+    )
     if extraction_block_result.success is False:
         LOG.error(
             "Failed to execute the extraction block for the loop task",
+            status=extraction_block_result.status,
             extraction_block_result=extraction_block_result,
         )
         raise Exception("extraction_block failed")
@@ -2074,6 +2106,7 @@ async def _generate_loop_task(
     except Exception:
         LOG.error(
             "Failed to validate the output parameter of the extraction block for the loop task",
+            status=extraction_block_result.status,
             extraction_block_result=extraction_block_result,
         )
         raise
@@ -2083,7 +2116,7 @@ async def _generate_loop_task(
     await app.DATABASE.observer.update_thought(
         thought_id=thought.observer_thought_id,
         organization_id=task_v2.organization_id,
-        output=output_value_obj,
+        output=skyvern_context.redact_new_account_passwords(output_value_obj),
     )
 
     # create ContextParameter for the loop over pointer that ForLoopBlock needs.
@@ -2102,7 +2135,8 @@ async def _generate_loop_task(
     await app.WORKFLOW_CONTEXT_MANAGER.set_parameter_values_for_output_parameter_dependent_blocks(
         workflow_run_id=workflow_run_id,
         output_parameter=loop_value_extraction_output_parameter,
-        value=extraction_output_value,
+        # The loop can open these values as links, and a link can be any site's.
+        value=skyvern_context.redact_new_account_passwords(extraction_output_value),
     )
     url: str | None = None
     task_parameters: list[PARAMETER_TYPE] = []
@@ -2270,7 +2304,7 @@ async def _generate_extraction_task(
                 "Empty or invalid LLM response during extraction task generation, retrying",
                 attempt=attempt + 1,
                 max_attempts=max_retries,
-                error=str(e),
+                error_type=type(e).__name__,
             )
             last_exc = e
     else:
@@ -3207,7 +3241,10 @@ async def _generate_task_v2_deliverable(
         thought=summary_description,
         output=task_v2_summary_resp,
     )
-    return summary_description, summarized_output
+    return (
+        skyvern_context.redact_new_account_passwords_as_note(summary_description),
+        skyvern_context.show_new_account_passwords(summarized_output),
+    )
 
 
 async def _best_effort_failure_deliverable(
@@ -3392,7 +3429,7 @@ async def send_task_v2_webhook(task_v2: TaskV2, *, success_marker: str = "") -> 
                 run_id=task_v2.observer_cruise_id,
             )
         except Exception as delivery_error:
-            failure_reason = format_no_response_failure_reason(delivery_error)
+            failure_reason = stored_no_response_failure_reason(organization_id, delivery_error)
             status_code = status_code_from_exception(delivery_error)
             LOG.warning(
                 "Task v2 webhook delivery failed after attempting delivery",
@@ -3432,7 +3469,7 @@ async def send_task_v2_webhook(task_v2: TaskV2, *, success_marker: str = "") -> 
             resp_text = await aiohttp_helper.decode_response_text_off_loop(
                 resp.headers.get("content-type", ""), resp.content
             )
-            failure_reason = format_http_failure_reason(resp.status_code, resp_text)
+            failure_reason = stored_http_failure_reason(organization_id, resp.status_code, resp_text)
             LOG.info(
                 "Task v2 webhook failed",
                 task_v2_id=task_v2.observer_cruise_id,

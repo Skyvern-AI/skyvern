@@ -16,8 +16,8 @@ from skyvern.forge.sdk.integrations.google.client import (
     error_from_response,
     is_rate_limit_refusal,
 )
-from skyvern.forge.sdk.integrations.http import compute_backoff
-from skyvern.services.email.response_limits import EMAIL_MAX_RESPONSE_BYTES, ResponseTooLargeError, get_capped
+from skyvern.forge.sdk.integrations.http import ResponseTooLargeError, compute_backoff
+from skyvern.services.email.response_limits import EMAIL_MAX_RESPONSE_BYTES, get_capped
 
 GMAIL_API_BASE = "https://gmail.googleapis.com/gmail/v1"
 GMAIL_RATE_LIMIT_REASONS = RATE_LIMIT_REASONS
@@ -34,10 +34,10 @@ def _as_utc(value: datetime) -> datetime:
     return value.replace(tzinfo=timezone.utc) if value.tzinfo is None else value.astimezone(timezone.utc)
 
 
-def _newer_than_query(created_after: datetime | None) -> str:
+def _newer_than_query(created_after: datetime | None, now: datetime | None = None) -> str:
     if not created_after:
         return "newer_than:1d"
-    seconds = max(1, (datetime.now(timezone.utc) - _as_utc(created_after)).total_seconds())
+    seconds = max(1, ((now or datetime.now(timezone.utc)) - _as_utc(created_after)).total_seconds())
     days = max(1, ceil(seconds / 86_400))
     return f"newer_than:{days}d"
 

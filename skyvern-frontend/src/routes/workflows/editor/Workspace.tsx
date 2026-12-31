@@ -45,7 +45,7 @@ import {
   type ReactNode,
 } from "react";
 import { nanoid } from "nanoid";
-import { parse as parseYAML, stringify as convertToYAML } from "yaml";
+import { parse as parseYAML } from "yaml";
 import {
   ChevronRightIcon,
   ChevronLeftIcon,
@@ -79,6 +79,7 @@ import {
   useDebugSessionQuery,
 } from "../hooks/useDebugSessionQuery";
 import { useBrowserStartFailure } from "@/routes/workflows/studio/browserStartFailure";
+import { useGlobalWorkflowsQuery } from "../hooks/useGlobalWorkflowsQuery";
 import { useIsGlobalWorkflow } from "../hooks/useIsGlobalWorkflow";
 import { resolveWorkspaceBrowserSessionBindings } from "./browserSessionBindings";
 import { BrowserSessionStream } from "@/routes/browserSessions/BrowserSessionStream";
@@ -151,6 +152,7 @@ import {
   isDefaultTitle,
   useWorkflowTitleStore,
 } from "@/store/WorkflowTitleStore";
+import { toBackendYaml } from "@/util/backendYaml";
 import { isMacPlatform } from "@/util/platform";
 import {
   blankMaskedHeaderValues,
@@ -196,6 +198,7 @@ import {
   layout,
   startNode,
   getWorkflowBlocks,
+  blocksByLabel,
   keepUneditedBlockFields,
   terminalBlockLabels,
   getWorkflowErrors,
@@ -231,6 +234,7 @@ import { WorkflowDefinition, WorkflowSettings } from "../types/workflowTypes";
 import { useAgentsPathMatch } from "../useAgentsPathMatch";
 import { shouldKeepExistingEdgeForInsertion } from "./workflowInsertion";
 
+import { forgetSavedEdits } from "./loadedSettings";
 import { getInitialParameters } from "./utils";
 import { EmberChat, type WorkflowUpdateOptions } from "../ember/EmberChat";
 import { useStudioRunId } from "../studio/useStudioRunId";
@@ -277,6 +281,7 @@ import {
   canvasWorkflowVersionFromSaveData,
   convertWorkflowReviewBaseline,
   type MetadataPatch,
+  unshownDefinition,
   workflowVersionFromSaveData,
   yamlCommitInputs,
 } from "./workflowVersionFromSaveData";
@@ -446,9 +451,6 @@ function Workspace({
     useFeatureFlag(WORKFLOW_INTEGRATION_UPDATES_ENABLED_FLAG) === true;
   const [acceptedWorkflow, setAcceptedWorkflow] =
     useState<WorkflowVersion | null>(null);
-  const [parameterBaselines, setParameterBaselines] = useState<
-    Record<string, WorkflowVersion["workflow_definition"]["parameters"]>
-  >({});
   const workflow =
     acceptedWorkflow?.workflow_permanent_id ===
       loadedWorkflow.workflow_permanent_id &&
@@ -538,7 +540,7 @@ function Workspace({
       shouldOpenEmberPaneForHandoff({
         embedded,
         hasInitialEmberMessage:
-          Boolean(initialEmberMessage) || Boolean(templateGuidance),
+          Boolean(initialEmberMessage) || templateGuidance !== undefined,
         emberPaneOpen: studioEmberOpen,
       })
     ) {
@@ -627,6 +629,14 @@ function Workspace({
     setSaveBlockedReason(GLOBAL_AGENT_SAVE_MESSAGE);
     return () => setSaveBlockedReason(null);
   }, [isGlobalWorkflow]);
+  // An agent that opened without the list of ready-made agents stays open for editing when the list
+  // comes later and names it. Its owner would lose the YAML draft otherwise.
+  const { isUnavailable: globalWorkflowsUnavailable } =
+    useGlobalWorkflowsQuery();
+  useEffect(() => {
+    if (globalWorkflowsUnavailable)
+      useTemplateEditStore.setState({ workflowPermanentId });
+  }, [globalWorkflowsUnavailable, workflowPermanentId]);
   useEffect(
     () => () => useTemplateEditStore.setState({ workflowPermanentId: null }),
     [workflowPermanentId],
@@ -680,9 +690,6 @@ function Workspace({
       nodes,
       edges,
       parameters: useWorkflowParametersStore.getState().parameters,
-      parameterBaseline:
-        parameterBaselines[workflow.workflow_permanent_id] ??
-        workflow.workflow_definition.parameters,
       title: titles.title,
       titleHasBeenGenerated: titles.titleHasBeenGenerated,
       description: titles.description,
@@ -693,7 +700,7 @@ function Workspace({
   const restoreLiveEditorState = (snapshot: EditorStateSnapshot) => {
     // First, because the restore clears the unsaved mark of a pending edit.
     captureEmberUpdate();
-    const result = restoreEditorState(snapshot, {
+    return restoreEditorState(snapshot, {
       workflowPermanentId: workflow.workflow_permanent_id,
       setNodes: (nodes) => setNodes(nodes, false),
       setEdges: (edges) => setEdges(edges, false),
@@ -713,14 +720,6 @@ function Workspace({
       scheduleLayout: () => setRestoreApplyTrigger((value) => value + 1),
       isLockedByOther,
     });
-    if (result === "restored" && snapshot.parameterBaseline)
-      setParameterBaselines((current) => ({
-        ...current,
-        [snapshot.workflowPermanentId]: structuredClone(
-          snapshot.parameterBaseline!,
-        ),
-      }));
-    return result;
   };
   const undoWorkflowEdit = useCallback(() => {
     if (refuseMutationDuringYamlCommit()) return;
@@ -1017,14 +1016,9 @@ function Workspace({
   useLayoutEffect(() => {
     const hydrateSavedSettings = (
       savedWorkflow: WorkflowVersion,
-      options?: { hydrateGraph?: boolean },
+      options?: { hydrateGraph?: boolean; keepStartNode?: boolean },
     ) => {
       const settings = apiWorkflowToSettings(savedWorkflow);
-      setParameterBaselines((current) => ({
-        ...current,
-        [savedWorkflow.workflow_permanent_id]:
-          savedWorkflow.workflow_definition.parameters,
-      }));
       if (options?.hydrateGraph) {
         const elements = getElements(
           savedWorkflow.workflow_definition.blocks,
@@ -1034,6 +1028,11 @@ function Workspace({
           {
             emailProviderCatalog: emailProviderBlocks
               ? emailCatalog
+              : undefined,
+            startNodeId: options.keepStartNode
+              ? getNodes().find(
+                  (node) => node.type === "start" && !node.parentId,
+                )?.id
               : undefined,
           },
         );
@@ -1055,8 +1054,25 @@ function Workspace({
         return;
       }
       // Saved settings are the clean baseline; skip user-edit tracking.
+      const { blocks, parameters } = savedWorkflow.workflow_definition;
+      const storedBlocks = blocksByLabel(blocks);
+      useWorkflowParametersStore.setState((state) => ({
+        parameters: state.parameters.map((parameter) =>
+          forgetSavedEdits(
+            parameter,
+            parameters.find(({ key }) => key === parameter.key),
+          ),
+        ),
+      }));
       updateNodes((current) =>
         current.map((node) => {
+          if (isWorkflowBlockNode(node)) {
+            const data = forgetSavedEdits(
+              node.data,
+              storedBlocks.get(node.data.label),
+            );
+            return data === node.data ? node : ({ ...node, data } as AppNode);
+          }
           if (node.type !== "start" || !node.data.withWorkflowSettings)
             return node;
           const hydrated = getElements([], settings, node.data.editable)
@@ -1083,6 +1099,7 @@ function Workspace({
   }, [
     updateNodes,
     updateEdges,
+    getNodes,
     queryClient,
     emailProviderBlocks,
     emailCatalog,
@@ -1526,6 +1543,9 @@ function Workspace({
   const startDemonstration = useRecordingLauncherStore(
     (s) => s.startDemonstration,
   );
+  const demonstrationUnavailableReason = useRecordingLauncherStore(
+    (s) => s.demonstrationUnavailableReason,
+  );
   const getAppendInsertionPoint = useCallback(() => {
     return resolveAppendInsertionPoint(
       getNodes() as Array<AppNode>,
@@ -1557,31 +1577,50 @@ function Workspace({
       state.emberAcceptance !== null ||
       state.authoringInProgress,
   );
+  const requestAutoRecord = useCallback(
+    (requested: boolean) => {
+      setRecordSearchParams(
+        (current) => {
+          const next = new URLSearchParams(current);
+          if (requested) next.set("record", "1");
+          else next.delete("record");
+          return next;
+        },
+        { replace: true },
+      );
+    },
+    [setRecordSearchParams],
+  );
   const startRecordingAtEnd = useCallback(() => {
     if (!authoringActionAvailability.canRecordTask) return;
-    if (!startDemonstration) return;
+    if (demonstrationUnavailableReason) {
+      toast({
+        title: "Could not start the demonstration",
+        description: demonstrationUnavailableReason,
+        duration: 10_000,
+      });
+      if (autoRecordRequested) requestAutoRecord(false);
+      return;
+    }
+    if (!startDemonstration) {
+      // The chat is still loading; the effect below starts the recording once it can.
+      if (!autoRecordRequested) requestAutoRecord(true);
+      return;
+    }
     const insertion = demonstrationInsertionFromNodes(
       getNodes() as Array<AppNode>,
       getAppendInsertionPoint(),
     );
     if (!insertion) return;
     startDemonstration({ insertion });
-    if (autoRecordRequested) {
-      setRecordSearchParams(
-        (current) => {
-          const next = new URLSearchParams(current);
-          next.delete("record");
-          return next;
-        },
-        { replace: true },
-      );
-    }
+    if (autoRecordRequested) requestAutoRecord(false);
   }, [
     getAppendInsertionPoint,
     authoringActionAvailability.canRecordTask,
     autoRecordRequested,
-    setRecordSearchParams,
+    requestAutoRecord,
     startDemonstration,
+    demonstrationUnavailableReason,
     getNodes,
   ]);
   // `/discover`'s "Demonstrate task" lands here with ?record=1; start once the browser is ready.
@@ -1735,7 +1774,6 @@ function Workspace({
         conditionalBranchId: branch.branchId,
         conditionalLabel: branch.conditionalLabel,
         conditionalNodeId: branch.conditionalNodeId,
-        conditionalMergeLabel: branch.mergeLabel ?? null,
       };
     }
     newNodes.push(node);
@@ -1938,10 +1976,13 @@ function Workspace({
     if (!options?.fromYamlCommit) reconcileYamlDraftAfterGraphChange();
     useWorkflowYamlEditorStore.getState().bumpRevision();
     const savedSettings = apiWorkflowToSettings(workflowData);
+    const isEmberUpdate = options?.userDriven && !options.fromYamlCommit;
     const elementsWith = (settings: WorkflowSettings) =>
       getElements(
         workflowData.workflow_definition.blocks,
-        settings,
+        isEmberUpdate && settings.unshown
+          ? { ...settings, unshown: { ...settings.unshown, isPartial: true } }
+          : settings,
         true,
         workflowEffectiveDefaultEngine(workflowData, queryClient),
         {
@@ -1953,11 +1994,6 @@ function Workspace({
     const collapsedSet = useNodeCollapseStore.getState().collapsed;
     const wpid = workflowPermanentId ?? "__global__";
     if (!options?.keepLocalGraph) {
-      setParameterBaselines((current) => ({
-        ...current,
-        [workflowData.workflow_permanent_id]:
-          workflowData.workflow_definition.parameters,
-      }));
       updateNodes((current) =>
         withGoalUndoRecordsFrom(
           current,
@@ -2015,7 +2051,6 @@ function Workspace({
           snapshot: buildWorkflowSaveData({
             ...elementsWith(savedSettings),
             parameters: getInitialParameters(workflowData),
-            parameterBaseline: workflowData.workflow_definition.parameters,
             title: workflowData.title,
             description: workflowData.description,
             workflow: workflowData,
@@ -2093,7 +2128,7 @@ function Workspace({
       return;
     }
     try {
-      const yaml = convertToYAML(
+      const yaml = toBackendYaml(
         buildWorkflowYamlDocument({
           ...saveData,
           definitionVersion: saveData.workflowDefinitionVersion,
@@ -2261,6 +2296,14 @@ function Workspace({
         },
       );
       if (!isYamlCommitOwnerCurrent(owner)) return false;
+      // The YAML view shows the hidden inputs, but not the hidden agent-wide settings.
+      const { version: draftVersion, parameters: hiddenInputs } =
+        unshownDefinition(response.data.workflow_definition);
+      settings.unshown = settings.unshown && {
+        ...settings.unshown,
+        version: draftVersion,
+        parameters: hiddenInputs,
+      };
       const { nodes: repairedNodes, edges: repairedEdges } = getElements(
         response.data.workflow_definition.blocks ?? [],
         settings,
@@ -2272,10 +2315,8 @@ function Workspace({
       );
       const repairedBlocks = keepUneditedBlockFields(
         getWorkflowBlocks(repairedNodes, repairedEdges),
-        {
-          ...saveData.workflow,
-          workflow_definition: response.data.workflow_definition,
-        },
+        repairedNodes,
+        saveData.workflow.workflow_definition.blocks,
       );
       settings.finallyBlockLabel = resolveFinallyBlockLabel(
         settings.finallyBlockLabel,
@@ -2490,11 +2531,6 @@ function Workspace({
       replayPersistedCollapseVisibility(elements.nodes, wpid, collapsedSet),
     );
     setEdges(elements.edges);
-    setParameterBaselines((current) => ({
-      ...current,
-      [selectedVersion.workflow_permanent_id]:
-        selectedVersion.workflow_definition.parameters,
-    }));
     useWorkflowParametersStore
       .getState()
       .setParameters(getInitialParameters(selectedVersion));
@@ -2781,9 +2817,6 @@ function Workspace({
                     onEdgesChange={onEdgesChange}
                     initialTitle={initialTitle}
                     workflow={workflow}
-                    parameterBaseline={
-                      parameterBaselines[workflow.workflow_permanent_id]
-                    }
                     embedded={embedded}
                     paneEntryKey={embedded ? studioEntryId : undefined}
                     paneLayoutKey={
@@ -2951,9 +2984,6 @@ function Workspace({
                     onEdgesChange={onEdgesChange}
                     initialTitle={initialTitle}
                     workflow={workflow}
-                    parameterBaseline={
-                      parameterBaselines[workflow.workflow_permanent_id]
-                    }
                     containerResizeTrigger={containerResizeTrigger}
                     onRequestDeleteNode={handleRequestDeleteNode}
                     captureHistoryImmediately={captureWorkflowEditImmediately}

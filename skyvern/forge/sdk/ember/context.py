@@ -38,7 +38,10 @@ from skyvern.forge.sdk.ember.verification_evidence import WorkflowVerificationEv
 from skyvern.forge.sdk.workflow.block_notes import block_field_texts
 from skyvern.forge.sdk.workflow.code_block_steps import CREDENTIAL_FILL_TOOL_NAME
 from skyvern.forge.sdk.workflow.models.workflow import Workflow
-from skyvern.schemas.emails import GMAIL_TRIGGER_EMAIL_UNAVAILABLE_ERROR_CODE
+from skyvern.schemas.emails import (
+    GMAIL_TRIGGER_EMAIL_UNAVAILABLE_ERROR_CODE,
+    OUTLOOK_TRIGGER_EMAIL_UNAVAILABLE_ERROR_CODE,
+)
 from skyvern.schemas.proxy_location import ProxyLocationInput
 from skyvern.utils.raw_secret_redaction import redact_raw_secrets_for_structured_prompt
 from skyvern.utils.strings import join_phrases
@@ -203,7 +206,13 @@ class NarrativeBlockAttempt(TypedDict):
 
 
 # A failed block carrying one of these was refused access to an account, so the review card says it could not test.
-ACCESS_REFUSAL_ERROR_CODES = frozenset({EMBER_TEST_RUN_UNSUPPORTED_CODE, GMAIL_TRIGGER_EMAIL_UNAVAILABLE_ERROR_CODE})
+ACCESS_REFUSAL_ERROR_CODES = frozenset(
+    {
+        EMBER_TEST_RUN_UNSUPPORTED_CODE,
+        GMAIL_TRIGGER_EMAIL_UNAVAILABLE_ERROR_CODE,
+        OUTLOOK_TRIGGER_EMAIL_UNAVAILABLE_ERROR_CODE,
+    }
+)
 
 
 # Only the platform's connected-account blocks write the refusal code (saved app actions run as integration_action);
@@ -649,6 +658,7 @@ class CodeAuthoringRepairContext(BaseModel):
     page_obstructions: list[PageObstruction] = Field(default_factory=list)
     page_obstruction_omission_notices: list[str] = Field(default_factory=list)
     repair_instruction: str = ""
+    test_lacked_start: bool = False
 
 
 class StructuredContext(BaseModel):
@@ -1358,9 +1368,6 @@ class AgentResult:
     # Legacy marker for turns that wrote canonical before snapshot isolation.
     # Terminal handlers retain rollback support for those persisted turns.
     canonical_was_persisted_due_to_param_change: bool = False
-    # Exact model-owned contract deletion must survive to the auto-accept write; ordinary saves
-    # still preserve a stored contract when their rebuilt definition omits this Copilot field.
-    clear_persisted_completion_contract: bool = False
     # Criteria lifecycle decision + adjudication counters the route persists
     # after the turn; None when persisted criteria are disabled.
     completion_criteria_turn_state: CompletionCriteriaTurnState | None = None
@@ -1470,6 +1477,7 @@ class EmberContext(AgentContext):
     client_supports_credential_pause_recovery: bool = False
     client_supports_account_question_part: bool = False
     client_supports_credential_generation: bool = False
+    client_supports_credential_email_setup: bool = False
     credential_recovery_token_digest: str | None = field(default=None, repr=False)
     credential_recovery_armed: bool = False
     # One update card (add an authenticator, or replace values a site refused) may follow an answered
@@ -1502,6 +1510,7 @@ class EmberContext(AgentContext):
     # Set once background naming renames the placeholder, so a title the model mints afterwards on
     # this turn is recognised as a mint rather than a rename.
     agent_named_title: str | None = field(init=False, default=None)
+    agent_naming_task: asyncio.Task[str | None] | None = field(init=False, default=None, repr=False)
     # The saved row's title as the turn opened. Independent of the saved YAML, which a workflow with
     # no blocks does not have, and of the submitted canvas, which can carry an unsaved rename.
     opening_workflow_title: str | None = None
@@ -1710,7 +1719,6 @@ class EmberContext(AgentContext):
     # Legacy marker for turns that wrote canonical before snapshot isolation.
     # Terminal handlers retain rollback support for those persisted turns.
     canonical_was_persisted_due_to_param_change: bool = False
-    clear_persisted_completion_contract: bool = False
     completion_criteria_turn_state: CompletionCriteriaTurnState | None = None
     prior_block_count: int | None = None
     narrative_block_attempts: dict[str, NarrativeBlockAttempt] = field(default_factory=dict)

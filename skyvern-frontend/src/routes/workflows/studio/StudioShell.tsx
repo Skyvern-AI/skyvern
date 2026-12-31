@@ -36,8 +36,13 @@ import { usePageSlots } from "@/store/PageSlots";
 import { useTriggerFocusStore } from "@/store/TriggerFocusStore";
 import { cn } from "@/util/utils";
 
+import { WorkflowBlockIcon } from "../editor/nodes/WorkflowBlockIcon";
 import { deriveDropIndicator } from "../editor/sortable/dropIndicator";
+import { EmberMarkdown } from "../ember/EmberMarkdown";
+import { TemplateInputsCard } from "../ember/cards/TemplateInputsCard";
 import { useGlobalWorkflowStatus } from "../hooks/useIsGlobalWorkflow";
+import { useRunReadyMadeAgent } from "../hooks/useRunReadyMadeAgent";
+import { buildTemplateGuidanceMessage } from "../templateGuidance";
 import { WorkflowRunVerificationCodeForm } from "../workflowRun/WorkflowRunVerificationCodeForm";
 
 import { BrowserPaneActions, BrowserPaneViewPills } from "./BrowserPaneHeader";
@@ -52,6 +57,7 @@ import { BrowserTab } from "./BrowserTab";
 import { EditorTab, type StudioWorkspaceProps } from "./EditorTab";
 import { RunTab } from "./RunTab";
 import { RunPaneViewToggles } from "./runview/RunPaneHeader";
+import { nameOf } from "./runview/useBlockView";
 import { StudioBrowserStream } from "./StudioBrowserStream";
 import {
   PANE_HEADER_ICON_BUTTON_CLASS,
@@ -70,6 +76,7 @@ import {
 } from "./paneLayout";
 import { paneAccessibleName, paneLabel, paneMeta } from "./paneMeta";
 import { usePublishBrowserPaneShowsComputer } from "./useBrowserPaneShowsComputer";
+import { useBrowserPaneView } from "./useBrowserPaneView";
 import {
   panesCollapsedForDoc,
   panesListEqual,
@@ -135,6 +142,7 @@ export function StudioPane({
   onToggleExpanded,
   transitionFromBounds = null,
   onTransitionEnd,
+  title,
   headerExtras,
   headerActions,
   iconBadge,
@@ -158,6 +166,8 @@ export function StudioPane({
   onToggleExpanded: () => void;
   transitionFromBounds?: PaneBounds | null;
   onTransitionEnd?: () => void;
+  // What the pane shows now, in place of its own icon and name.
+  title?: { icon: ReactNode; label: string } | null;
   // Rendered after the pane label (badges, view pills).
   headerExtras?: ReactNode;
   // Rendered right-aligned, before the close button.
@@ -337,7 +347,9 @@ export function StudioPane({
           className="relative shrink-0"
           title={`Drag to reorder the ${accessibleLabel} pane (or Ctrl/Cmd+Shift+←/→)`}
         >
-          <Icon className="size-3.5 text-muted-foreground" aria-hidden />
+          {title?.icon ?? (
+            <Icon className="size-3.5 text-muted-foreground" aria-hidden />
+          )}
           {iconBadge}
         </span>
         <span
@@ -349,7 +361,7 @@ export function StudioPane({
           )}
           title={`Drag to reorder the ${accessibleLabel} pane (or Ctrl/Cmd+Shift+←/→)`}
         >
-          {label}
+          {title?.label ?? label}
         </span>
         <StudioPaneCompactContext.Provider value={compact}>
           {headerExtras}
@@ -447,6 +459,36 @@ export function StudioPane({
         </div>
       ) : null}
     </section>
+  );
+}
+
+/** The Browser pane, named after the selected block while it shows what that block read or made. */
+function BrowserStudioPane(
+  props: Omit<Parameters<typeof StudioPane>[0], "title">,
+) {
+  const { view, blockResult, visuals } = useBrowserPaneView();
+  const iteration = view !== "live" ? visuals.iteration : null;
+  const block =
+    view !== "live" && visuals.blockResult?.frame
+      ? visuals.blockResult.block
+      : (blockResult?.block ?? iteration?.loop);
+  return (
+    <StudioPane
+      {...props}
+      title={
+        block
+          ? {
+              icon: (
+                <WorkflowBlockIcon
+                  workflowBlockType={block.block_type}
+                  className="size-3.5 text-muted-foreground"
+                />
+              ),
+              label: iteration?.title ?? nameOf(block, visuals.timeline),
+            }
+          : null
+      }
+    />
   );
 }
 
@@ -775,6 +817,31 @@ function PaneNotice({ children }: { children: ReactNode }) {
   );
 }
 
+/** Ember's pane on one of our originals: the same words and the same card as on a copy. Its run makes the copy. */
+function ReadyMadeAgentIntro({
+  workflow,
+}: {
+  workflow: StudioWorkspaceProps["workflow"];
+}) {
+  const { copyAndRun } = useRunReadyMadeAgent();
+  return (
+    // Reversed, so a pane too low for all of it opens at the end like the chat, with the button in view.
+    <div className="flex h-full flex-col-reverse overflow-y-auto p-4">
+      <div className="mb-auto space-y-3">
+        <div className="pl-1 text-[13px] leading-[1.55] text-foreground dark:text-slate-200">
+          <EmberMarkdown
+            text={buildTemplateGuidanceMessage(workflow, { original: true })}
+          />
+        </div>
+        <TemplateInputsCard
+          original
+          onRun={(...pressed) => copyAndRun(workflow, ...pressed)}
+        />
+      </div>
+    </div>
+  );
+}
+
 /**
  * Pane body while the source agent is deleted: the pane's normal content would
  * operate on the missing workflow (Ember chats, editor saves, debug
@@ -821,7 +888,12 @@ function StudioStage(props: StudioWorkspaceProps) {
   const postHog = usePostHog();
   const logging = useLogging();
   const embedded = searchParams.get("embed") === "true";
-  useStudioOnboardingTour(!embedded, props.workflow.workflow_permanent_id);
+  const globalWorkflow = useStudioGlobalWorkflow();
+  // The tour shows once per person, so it waits for an agent they can edit.
+  useStudioOnboardingTour(
+    !embedded && globalWorkflow === false,
+    props.workflow.workflow_permanent_id,
+  );
   const { panes, closePane, openPane, setPanesOrder } = useStudioPanes();
   // Embedded run views keep their own layout at any iframe width.
   const narrow = useStudioNarrow() && !embedded;
@@ -839,7 +911,6 @@ function StudioStage(props: StudioWorkspaceProps) {
   const runId = useStudioRunId();
   usePublishBrowserPaneShowsComputer(props.workflow, runId);
   const workflowDeleted = Boolean(props.workflow.deleted_at);
-  const globalWorkflow = useStudioGlobalWorkflow();
   const reportPaneCrash = (
     pane: string,
     error: unknown,
@@ -1207,6 +1278,9 @@ function StudioStage(props: StudioWorkspaceProps) {
             </div>
           )}
           {embedded ? null : <StudioRunNotice />}
+          {embedded || overviewOpen ? null : (
+            <WorkflowRunVerificationCodeForm workflowRunId={runId} />
+          )}
           <div className="flex min-h-0 min-w-0 flex-1">
             {/* Panes keep a fixed DOM order (stable mounts for the canvas, chat and
               stream slots); the CSS order carries the layout order instead, so
@@ -1228,10 +1302,7 @@ function StudioStage(props: StudioWorkspaceProps) {
                 {workflowDeleted ? (
                   <WorkflowDeletedPaneNotice />
                 ) : globalWorkflow ? (
-                  <PaneNotice>
-                    This agent is a template. Make a copy to work on it with
-                    Ember.
-                  </PaneNotice>
+                  <ReadyMadeAgentIntro workflow={props.workflow} />
                 ) : (
                   <div className="relative h-full w-full">
                     {/* The chat stays mounted throughout recording. Its transcript
@@ -1256,7 +1327,7 @@ function StudioStage(props: StudioWorkspaceProps) {
               </StudioPane>
               {/* Kept mounted (CSS-hidden) so its stream slot stays registered;
                 the persistent stream node is re-parented in, not remounted. */}
-              <StudioPane
+              <BrowserStudioPane
                 {...paneProps("browser")}
                 headerExtras={<BrowserPaneViewPills />}
                 headerActions={<BrowserPaneActions />}
@@ -1278,7 +1349,7 @@ function StudioStage(props: StudioWorkspaceProps) {
                     />
                   ) : null}
                 </PaneErrorBoundary>
-              </StudioPane>
+              </BrowserStudioPane>
               <StudioPane
                 {...paneProps("overview")}
                 expandButton="whileExpanded"

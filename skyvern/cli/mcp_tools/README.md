@@ -120,6 +120,9 @@ The default, `hand_back=False`, asks Chrome to close the tab.
 ### Findings
 `skyvern_finding_list`, `skyvern_finding_update`, `skyvern_finding_apply_fix`, `skyvern_finding_automatic_changes` -- read the Findings Skyvern Cloud writes about an organization's agents, then mute, unmute, resolve, reopen, or apply a prepared fix, and choose whether Skyvern applies fixes to an agent itself. Self-hosted servers answer that Findings are a Skyvern Cloud feature.
 
+### Connected Apps
+`skyvern_integration` -- list the apps connected to Skyvern Cloud with their actions, describe one action, or run it, without a browser or a workflow. An MCP server that was added to Skyvern is in the list too; list it by its ID to see its tools. Self-hosted servers answer that connected apps are a Skyvern Cloud feature.
+
 ### Feedback
 
 | Tool | Purpose |

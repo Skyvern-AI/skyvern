@@ -6,6 +6,7 @@ import { ProxyLocation, RunEngine } from "@/api/types";
 
 import { isWorkflowBlockNode, type AppNode } from "./nodes";
 import type { CodeBlockNodeData } from "./nodes/CodeBlockNode/types";
+import { outlookActionUpdate } from "./nodes/EmailInboxNode/types";
 import type { IntegrationCatalogEntryWithActions } from "./nodes/IntegrationActionNode/types";
 import type {
   WorkflowApiResponse,
@@ -43,6 +44,7 @@ import {
   scopeOfNode,
 } from "./doc/docGraphEdits";
 import { shouldKeepExistingEdgeForInsertion } from "./workflowInsertion";
+import { unshownDefinition } from "./workflowVersionFromSaveData";
 
 function minimalTaskBlock(
   overrides: { engine?: RunEngine; engine_pinned?: boolean } = {},
@@ -204,6 +206,7 @@ describe("getWorkflowErrors", () => {
       prompt: "Read the total",
       user_owned_goal: true,
       code_edited_by_hand: true,
+      waits_for_page: true,
       continue_on_failure: false,
       next_loop_on_failure: false,
       model: null,
@@ -219,11 +222,18 @@ describe("getWorkflowErrors", () => {
     } as unknown as WorkflowApiResponse;
 
     expect(getWorkflowErrors(nodes, undefined, false)).toEqual([]);
-    expect(getWorkflowBlocks(nodes, edges)[0]).toMatchObject({
+    const [saved] = keepUneditedBlockFields(
+      getWorkflowBlocks(nodes, edges),
+      nodes,
+      [stored],
+    );
+    expect(saved).toMatchObject({
       code_edited_by_hand: true,
+      waits_for_page: true,
     });
     expect(convert(source).workflow_definition.blocks[0]).toMatchObject({
       code_edited_by_hand: true,
+      waits_for_page: true,
     });
   });
 
@@ -455,7 +465,7 @@ test("Gmail message ids survive load, save and export", () => {
   expect(getWorkflowBlocks(reloaded.nodes, reloaded.edges)).toEqual(saved);
 });
 
-test("Gmail message ids are written only when set on a native account", () => {
+test("Inbox steps keep message IDs and triggered actions only in compatible modes", () => {
   const send = {
     block_type: "send_email",
     label: "send",
@@ -504,9 +514,17 @@ test("Gmail message ids are written only when set on a native account", () => {
       connection_id: "conn_1",
       message_id: "{{ email.id }}",
     },
+    {
+      ...read,
+      label: "outlook_sort",
+      email_client: "outlook",
+      credential_id: "moac_1",
+      folder: null,
+      organize_action: "archive",
+      trigger_email: true,
+    },
   ] as unknown as Array<WorkflowBlock>;
   const { nodes, edges } = getElements(stored, SETTINGS, true);
-
   const shown = getElements(stored, SETTINGS, true, null, {
     emailProviderCatalog: EMAIL_CATALOG,
   });
@@ -526,7 +544,33 @@ test("Gmail message ids are written only when set on a native account", () => {
     expect(blocks.find((block) => block.label === "broker_read")).toMatchObject(
       { credential_source: "nango", connection_id: "conn_1" },
     );
+    // Its folder is the one that the trigger watches, so the editor must not name the inbox.
+    expect(
+      blocks.find((block) => block.label === "outlook_sort"),
+    ).toMatchObject({
+      organize_action: "archive",
+      trigger_email: true,
+      folder: "",
+    });
   }
+
+  const edited = nodes.map((node) =>
+    node.type === "emailInbox" && node.data.label === "outlook_sort"
+      ? {
+          ...node,
+          data: {
+            ...node.data,
+            ...outlookActionUpdate("read"),
+            ...outlookActionUpdate("archive"),
+          },
+        }
+      : node,
+  );
+  const saved = getWorkflowBlocks(edited, edges).find(
+    (block) => block.label === "outlook_sort",
+  );
+  expect(saved).toMatchObject({ organize_action: "archive" });
+  expect(saved).not.toHaveProperty("trigger_email");
 });
 
 // Bug: a first Goal on a block with working code could not be saved without rebuilding that code.
@@ -914,7 +958,7 @@ describe("editor save keeps unedited block fields", () => {
       export_data_schema: null,
       next_block_label: null,
     }),
-    { ...code("verify"), model: { model_name: "" } },
+    { ...code("verify"), model: { model_name: "" }, waits_for_page: true },
   ];
   const nullEnds = workflow([
     code("start", "check"),
@@ -988,7 +1032,6 @@ describe("editor save keeps unedited block fields", () => {
           ...node.data,
           ...data,
           conditionalLabel: branch.conditionalLabel,
-          conditionalMergeLabel: branch.mergeLabel ?? null,
         };
       }
       return {
@@ -1019,7 +1062,7 @@ describe("editor save keeps unedited block fields", () => {
   ) => {
     const loaded = getElements(
       canvas.workflow_definition.blocks,
-      SETTINGS,
+      { ...SETTINGS, unshown: unshownDefinition(canvas.workflow_definition) },
       true,
     );
     const { nodes, edges } = change({
@@ -1028,7 +1071,8 @@ describe("editor save keeps unedited block fields", () => {
     });
     const blocks = keepUneditedBlockFields(
       getWorkflowBlocks(nodes, edges),
-      saved,
+      nodes,
+      saved.workflow_definition.blocks,
     );
     const byLabel: Record<string, Record<string, unknown>> = {};
     const index = (list: Array<unknown>) =>
@@ -1047,7 +1091,7 @@ describe("editor save keeps unedited block fields", () => {
       saved: workflow(ticket),
       edit: editCode("verify"),
       expected: {
-        verify: { code: "x = 'edited'", model: null },
+        verify: { code: "x = 'edited'", model: null, waits_for_page: true },
         login: {
           title: "Log in to the site",
           complete_criterion: null,
@@ -1081,7 +1125,7 @@ describe("editor save keeps unedited block fields", () => {
       ),
       edit: editCode("verify"),
       expected: {
-        gate: { branch_conditions: [{ id: "new-1" }, { id: "new-2" }] },
+        gate: { branch_conditions: gateBranches },
       },
     },
     {

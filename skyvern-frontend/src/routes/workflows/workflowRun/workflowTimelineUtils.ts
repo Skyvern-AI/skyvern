@@ -1,5 +1,6 @@
 import { Status, type WorkflowRunAttempt } from "@/api/types";
 import { statusIsFinalized } from "@/routes/tasks/types";
+import { isRecord } from "@/util/utils";
 import { resolveConditionalMergeEdges } from "../conditionalMergeEdges";
 import {
   findUnexecutedDefinedBlocks,
@@ -10,7 +11,11 @@ import {
   WorkflowRunBlock,
   WorkflowRunTimelineItem,
 } from "../types/workflowRunTypes";
-import { BranchCondition, WorkflowBlock } from "../types/workflowTypes";
+import {
+  BranchCondition,
+  isTaskVariantBlock,
+  WorkflowBlock,
+} from "../types/workflowTypes";
 import { WorkflowRunOverviewActiveElement } from "./WorkflowRunOverview";
 
 import { resolveTimelineItemAttempt } from "./runRetryState";
@@ -167,6 +172,42 @@ function getConditionalEvaluationError(
       : "A condition could not be evaluated. The branch that ran was chosen without it.",
     message,
   };
+}
+
+const limitNumber = new Intl.NumberFormat("en-US", {
+  notation: "compact",
+  maximumFractionDigits: 2,
+});
+
+function getLimitNote(block: WorkflowRunBlock): string | null {
+  // Any other block's output is the author's data, which can hold a key of this name.
+  if (block.status !== Status.Completed || !isTaskVariantBlock(block)) {
+    return null;
+  }
+  const limit = isRecord(block.output) ? block.output.limit_reached : null;
+  if (!isRecord(limit)) return null;
+  const { name, value } = limit;
+  if (typeof value !== "number" || !Number.isInteger(value)) return null;
+  const note = (amount: number, unit: string) =>
+    `Hit the ${limitNumber.format(amount)}-${unit} limit. The result may be incomplete.`;
+
+  switch (name) {
+    case "max_seconds":
+      return value % 60 === 0
+        ? note(value / 60, "minute")
+        : note(value, "second");
+    case "max_steps":
+      return note(value, "step");
+    case "max_turns":
+      return note(value, "turn");
+    case "max_tool_calls":
+      return note(value, "tool-call");
+    case "max_tokens":
+    case "max_raw_tokens":
+      return note(value, "token");
+    default:
+      return null;
+  }
 }
 
 function collectExecutedConditionals(
@@ -849,6 +890,65 @@ function aggregateIterationStatus(
   return Status.Completed;
 }
 
+type LoopIterationGroup = {
+  index: number | null;
+  items: Array<WorkflowRunTimelineItem>;
+};
+
+function getLoopIterationGroups(
+  items: Array<WorkflowRunTimelineItem>,
+): Array<LoopIterationGroup> {
+  const groupsByKey = new Map<string, LoopIterationGroup>();
+  const unknownItems: Array<WorkflowRunTimelineItem> = [];
+
+  items.forEach((item) => {
+    const currentIndex = isBlockItem(item) ? item.block.current_index : null;
+
+    if (currentIndex === null) {
+      unknownItems.push(item);
+      return;
+    }
+
+    const groupKey = `index-${currentIndex}`;
+    if (!groupsByKey.has(groupKey)) {
+      groupsByKey.set(groupKey, {
+        index: currentIndex,
+        items: [],
+      });
+    }
+    const group = groupsByKey.get(groupKey)!;
+    group.items.push(item);
+  });
+
+  if (unknownItems.length > 0) {
+    if (groupsByKey.size > 0) {
+      let maxIndex = -1;
+      let maxGroup: LoopIterationGroup | null = null;
+      for (const group of groupsByKey.values()) {
+        if (group.index !== null && group.index > maxIndex) {
+          maxIndex = group.index;
+          maxGroup = group;
+        }
+      }
+      if (maxGroup) {
+        unknownItems.forEach((item) => maxGroup!.items.push(item));
+      }
+    } else {
+      groupsByKey.set("index-0", {
+        index: 0,
+        items: unknownItems,
+      });
+    }
+  }
+
+  return Array.from(groupsByKey.values()).sort((left, right) => {
+    if (left.index === null && right.index === null) return 0;
+    if (left.index === null) return -1;
+    if (right.index === null) return 1;
+    return left.index - right.index;
+  });
+}
+
 export {
   aggregateIterationStatus,
   classifyUnexecutedDefinedBlocks,
@@ -858,13 +958,17 @@ export {
   findBlockSurroundingThought,
   findLastExecutedBlock,
   findTimelineBlock,
+  findTimelineBlockItem,
   flattenTimelineChronologically,
   getConditionalEvaluationError,
+  getLimitNote,
   parseActiveIterationParam,
+  getLoopIterationGroups,
   resolveScreenshotBlockId,
 };
 export type {
   ConditionalEvaluationError,
+  LoopIterationGroup,
   SkippedBranchMetadata,
   UnexecutedBlockReason,
   UnexecutedDefinedBlock,

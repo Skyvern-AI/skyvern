@@ -169,12 +169,18 @@ function WorkflowPage() {
   } = useWorkflowQuery({
     workflowPermanentId,
   });
-  // useWorkflowQuery stays disabled (never loading, never errored) when this one fails.
-  const { isError: globalWorkflowsIsError } = useGlobalWorkflowsQuery();
   // A soft-deleted agent also 404s, but its run history is still listed, so
   // only an agent without any runs (ignoring filters) gets the 404 page.
   const workflowNotFound =
     isAxiosError(workflowError) && workflowError.response?.status === 404;
+  // Without the list of ready-made agents, one of them also 404s, and the list may come later than that answer.
+  const { data: readyMadeAgents, isUnavailable: isListUnavailable } =
+    useGlobalWorkflowsQuery();
+  const mayBeReadyMade =
+    isListUnavailable ||
+    readyMadeAgents?.some(
+      (agent) => agent.workflow_permanent_id === workflowPermanentId,
+    );
   const { data: latestRuns, isLoading: latestRunsIsLoading } =
     useWorkflowRunsQuery({
       workflowPermanentId,
@@ -306,11 +312,10 @@ function WorkflowPage() {
   if (workflowNotFound && latestRunsIsLoading) {
     return null;
   }
-  const deletedWorkflowTitle = (latestRuns ?? workflowRuns)?.[0]
-    ?.workflow_title;
-  const agentTitle = workflowNotFound
-    ? deletedWorkflowTitle && `${deletedWorkflowTitle} (deleted)`
-    : workflow?.title;
+  const titleInRuns = (latestRuns ?? workflowRuns)?.[0]?.workflow_title;
+  const deletedTitle = titleInRuns && `${titleInRuns} (deleted)`;
+  const titleWithoutAgent = mayBeReadyMade ? titleInRuns : deletedTitle;
+  const agentTitle = workflowNotFound ? titleWithoutAgent : workflow?.title;
   const analyticsPath = isCloud
     ? buildWorkflowAnalyticsPath(workflowPermanentId)
     : undefined;
@@ -320,8 +325,7 @@ function WorkflowPage() {
       ? workflow
       : undefined;
   // A disabled or placeholder workflow query is not loading, but its data is not this agent's yet.
-  const analyticsWorkflowIsLoading =
-    !analyticsWorkflow && !workflowIsError && !globalWorkflowsIsError;
+  const analyticsWorkflowIsLoading = !analyticsWorkflow && !workflowIsError;
 
   const runRows = workflowRuns?.map((workflowRun) => {
     const workflowRunId = workflowRun.workflow_run_id ?? "";

@@ -44,7 +44,9 @@ import { useRunPaneViewStore } from "@/store/useRunPaneViewStore";
 import { useRunViewStore } from "@/store/RunViewStore";
 import { useStudioBrowserStore } from "@/store/useStudioBrowserStore";
 import { useWorkflowBlockSearchStore } from "@/store/WorkflowBlockSearchStore";
+import { useWorkflowPanelStore } from "@/store/WorkflowPanelStore";
 import { useWorkflowPresentationStore } from "@/store/WorkflowPresentationStore";
+import { useWorkflowYamlEditorStore } from "@/store/WorkflowYamlEditorStore";
 import { useLocateBlockStore } from "../../editor/runValidation/useLocateBlockStore";
 import type {
   WorkflowRunBlock,
@@ -742,9 +744,11 @@ describe("RunView view toggles", () => {
     expect(overview.queryByTestId("milestone-card")).not.toBeNull();
   });
 
-  test("mounts the milestone slot throughout Overview but not the editor", () => {
+  test("mounts the milestone slot on every run tab, hidden off Overview, but not in the editor", () => {
     seedCompletedRun();
-    const MilestoneCard = vi.fn(() => <div data-testid="milestone-card" />);
+    const MilestoneCard = vi.fn(({ hidden }: { hidden?: boolean }) => (
+      <div data-testid="milestone-card" hidden={hidden} />
+    ));
     const pageSlots = { workflowRunMilestoneCard: MilestoneCard };
 
     const editor = renderRunView(
@@ -765,11 +769,11 @@ describe("RunView view toggles", () => {
       undefined,
       pageSlots,
     );
-    expect(overview.queryByTestId("milestone-card")).not.toBeNull();
-    for (const view of ["inputs", "outputs"] as const) {
+    expect(overview.getByTestId("milestone-card").hidden).toBe(false);
+    for (const view of ["inputs", "outputs", "results"] as const) {
       act(() => useRunPaneViewStore.getState().setView(view));
       overview.rerenderRunView();
-      expect(overview.queryByTestId("milestone-card")).not.toBeNull();
+      expect(overview.getByTestId("milestone-card").hidden).toBe(true);
     }
   });
 
@@ -1472,8 +1476,8 @@ describe("RunView failed blocks of a run that continued", () => {
       within(container).getByRole("region", { name: "Selected block" }),
     );
     expect(card.getByText("fill_policy_dates")).not.toBeNull();
-    // The card never shows a block's failure reason or a Fix.
-    expect(card.queryByText("missing.")).toBeNull();
+    // Outputs names the block's error; a Fix stands only on the failure line.
+    expect(card.getByText("missing.")).not.toBeNull();
     expect(card.queryByRole("button", { name: "Fix with Ember" })).toBeNull();
     expect(card.queryByRole("tab")).toBeNull();
   });
@@ -2034,7 +2038,7 @@ describe("RunView failure presentation", () => {
     expect(line.queryByText(/code sandbox was unreachable/)).toBeNull();
   });
 
-  test("hides the failure line outside the Timeline view", () => {
+  test("hides the failure line outside the Timeline view", async () => {
     seedCompletedRun({
       status: Status.Failed,
       failure_reason: "Login page rejected the credentials",
@@ -2049,6 +2053,89 @@ describe("RunView failure presentation", () => {
     selectRunTab("Outputs", scope);
     expect(queryByTestId("run-failure-line")).toBeNull();
     expect(scope.queryByText("Login page rejected the credentials")).toBeNull();
+
+    cleanup();
+    const reason =
+      "Couldn't use the Google account.\nFix: pick one that everyone in your organization can use, or ask its owner to share it, or to save the workflow and run it in the app.\nAccount: “Reports”, connected by Dana Lee for their own runs only.\n" +
+      "credential_id 'goac_1' can't be used by this run: this Google account is personal, so only runs started by the person who connected it, on a version of the workflow they saved, can use it. If you connected it, open and save the workflow, then run it again. Runs started with an API key, or by a schedule made with one, need an account shared with the organization: the person who connected it chooses Share with organization on the Integrations page.";
+    seedCompletedRun({
+      status: Status.Failed,
+      failure_reason:
+        "google_sheets_write block failed. failure reason: " + reason,
+    });
+    mocks.timeline = [
+      buildBlockItem(
+        buildBlock({
+          label: "write_report",
+          status: Status.Failed,
+          failure_reason: reason,
+        }),
+      ),
+    ];
+    renderRunView(
+      { onFix: vi.fn(), onRetry: vi.fn() },
+      "/?wr=wr_1",
+      false,
+      undefined,
+      { useOrganizationName: () => "Acme Health" },
+    );
+    const failure = within(screen.getByTestId("run-failure-line"));
+    expect(failure.getByText(/everyone in Acme Health/)).toBeTruthy();
+    expect(failure.queryByText("Fix with Ember")).toBeNull();
+    expect(failure.getByRole("button", { name: "Retry" })).toBeTruthy();
+    useWorkflowBlockSearchStore.getState().registerHandle({
+      getTargets: () => [
+        { nodeId: "node-write", label: "write_report", blockType: null },
+      ],
+      focusBlock: () => {},
+    });
+    let committed = false;
+    useWorkflowYamlEditorStore.setState({
+      active: true,
+      draft: "edited",
+      commit: async () => committed,
+    });
+    onTestFinished(() => {
+      useWorkflowBlockSearchStore.getState().registerHandle(null);
+      useWorkflowYamlEditorStore.setState(
+        useWorkflowYamlEditorStore.getInitialState(),
+      );
+      useLocateBlockStore.getState().clearLocate();
+    });
+    const { setWorkflowPanelState } = useWorkflowPanelStore.getState();
+    act(() =>
+      setWorkflowPanelState({
+        active: false,
+        content: "history",
+        data: { showComparison: true, mode: "ember" },
+      }),
+    );
+    expect(failure.queryByText("Choose account")).toBeNull();
+    act(() => setWorkflowPanelState({ active: false, content: "history" }));
+    const choose = failure.getByRole("button", { name: "Choose account" });
+    fireEvent.click(choose);
+    expect(screen.getByTestId("location-search").textContent).toContain(
+      "selected-block=write_report",
+    );
+    expect(screen.getByTestId("runtime-panes").textContent).toContain("editor");
+    // A YAML draft with an error stays on screen.
+    await act(() => new Promise((resolve) => setTimeout(resolve, 50)));
+    expect(useLocateBlockStore.getState().request).toBeNull();
+    committed = true;
+    setWorkflowPanelState({
+      active: true,
+      content: "history",
+      data: { showComparison: true, mode: "history" },
+    });
+    fireEvent.click(choose);
+    await waitFor(() =>
+      expect(useLocateBlockStore.getState().request).toMatchObject({
+        nodeId: "node-write",
+        openSettings: true,
+      }),
+    );
+    const { workflowPanelState } = useWorkflowPanelStore.getState();
+    expect(workflowPanelState.data?.showComparison).toBeFalsy();
   });
 
   test("an unlabeled failed block remains the deep-link and strip recovery target", () => {
@@ -2112,8 +2199,8 @@ describe("RunView live affordances", () => {
       scope
         .getAllByRole("tab")
         .map((tab) => tab.textContent)
-        .slice(0, 4),
-    ).toEqual(["Overview", "Inputs", "Outputs", "API & webhooks"]);
+        .slice(0, 5),
+    ).toEqual(["Overview", "Results", "Inputs", "Outputs", "API & webhooks"]);
     expect(
       scope.queryByRole("button", { name: "Watch live in the Browser pane" }),
     ).toBeNull();
@@ -2763,12 +2850,15 @@ describe("RunView human-interaction banner", () => {
 
   test("the banner stays up outside the Timeline view", () => {
     seedPausedOnHumanInteraction();
-    useRunPaneViewStore.getState().setView("inputs");
-    const { container } = renderRunView();
+    for (const view of ["inputs", "results"]) {
+      const { container, unmount } = renderRunView({}, `/?view=${view}`);
 
-    expect(
-      within(container).getByRole("region", { name: "Action needed" }),
-    ).toBeTruthy();
+      expect(useRunPaneViewStore.getState().view).toBe(view);
+      expect(
+        within(container).getByRole("region", { name: "Action needed" }),
+      ).toBeTruthy();
+      unmount();
+    }
   });
 
   test("a resolved human-interaction block shows no banner while the run is paused elsewhere", () => {

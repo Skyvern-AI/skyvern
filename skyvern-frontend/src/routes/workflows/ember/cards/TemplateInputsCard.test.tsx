@@ -18,6 +18,7 @@ import {
 import type { ParametersState } from "../../editor/types";
 import { TemplateInputsCard } from "./TemplateInputsCard";
 
+const onRun = async () => undefined;
 const onSave = vi.hoisted(() => vi.fn());
 vi.mock("../../editor/hooks/useSaveWorkflow", () => ({
   useSaveWorkflow: () => onSave,
@@ -63,8 +64,8 @@ describe("TemplateInputsCard", () => {
         defaultValue: 3,
       },
     ]);
-    render(<TemplateInputsCard />);
-    const field = screen.getByLabelText("retries");
+    render(<TemplateInputsCard onRun={onRun} />);
+    const field = screen.getByLabelText("Retries");
 
     fireEvent.change(field, { target: { value: "abc" } });
     expect(saveButton().disabled).toBe(true);
@@ -91,7 +92,7 @@ describe("TemplateInputsCard", () => {
         fallbackCredentialIds: ["cred_other"],
       } as ParametersState[number],
     ]);
-    render(<TemplateInputsCard />);
+    render(<TemplateInputsCard onRun={onRun} />);
 
     fireEvent.click(screen.getByText("pick credential"));
     fireEvent.click(saveButton());
@@ -112,12 +113,12 @@ describe("TemplateInputsCard", () => {
         key: "url",
         parameterType: "workflow",
         dataType: "string",
-        defaultValue: "",
+        defaultValue: "https://example.org",
       },
     ]);
-    render(<TemplateInputsCard />);
+    render(<TemplateInputsCard onRun={onRun} />);
 
-    fireEvent.change(screen.getByLabelText("url"), {
+    fireEvent.change(screen.getByLabelText("URL"), {
       target: { value: "https://example.com" },
     });
     fireEvent.click(saveButton());
@@ -151,11 +152,11 @@ describe("TemplateInputsCard", () => {
           key: "url",
           parameterType: "workflow",
           dataType: "string",
-          defaultValue: "",
+          defaultValue: "https://example.org",
         },
       ]);
-      render(<TemplateInputsCard />);
-      fireEvent.change(screen.getByLabelText("url"), {
+      render(<TemplateInputsCard onRun={onRun} />);
+      fireEvent.change(screen.getByLabelText("URL"), {
         target: { value: "https://example.com" },
       });
 

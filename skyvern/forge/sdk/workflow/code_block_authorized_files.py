@@ -11,7 +11,7 @@ import shutil
 import stat
 import tempfile
 import time
-from collections.abc import Awaitable, Callable, Mapping
+from collections.abc import Awaitable, Callable, Iterable, Mapping
 from contextlib import suppress
 from dataclasses import dataclass
 from functools import partial
@@ -32,12 +32,16 @@ from skyvern.webeye.browser_factory import resolve_artifact_path
 from skyvern.webeye.browser_object_predicates import DownloadLike, is_download_like
 from skyvern.webeye.cdp_download_interceptor import (
     DownloadTally,
+    _interceptor_for_context,
+    browser_download_monitor_for_context,
+    browser_saved_download_name,
     download_tally_for_context,
     is_monitoring_browser_downloads_for_context,
     monitor_saved_download_name,
     normalize_download_filename,
     settle_browser_downloads_for_context,
 )
+from skyvern.webeye.native_downloads import listener_names_download, listener_saved_download
 
 AUTHORIZED_FILE_UNAVAILABLE_ERROR = (
     "The declared file input could not be materialized. Check that the file_url is available and retry."
@@ -354,9 +358,7 @@ def read_authorized_file(
 
 
 def _download_disk_name(download: DownloadLike) -> str:
-    # Chrome writes the suggested name literally, so a real "%20" stays "%20" on disk; escaping "%"
-    # keeps the upload-name sanitizer's URL-decoding out of the disk match.
-    return normalize_download_filename((download.suggested_filename or "").replace("%", "%25"))
+    return browser_saved_download_name(download.suggested_filename or "")
 
 
 def _download_name_spellings(download: DownloadLike) -> tuple[str, ...]:
@@ -367,12 +369,50 @@ def _download_name_spellings(download: DownloadLike) -> tuple[str, ...]:
     return (literal,) if decoded in {"", literal} else (literal, decoded)
 
 
+def _browser_download_id(download: DownloadLike) -> str | None:
+    # Raw CDP exposes the GUID directly. Playwright uses it as the artifact's filename.
+    guid = getattr(download, "_guid", None)
+    if isinstance(guid, str):
+        return guid
+    path = getattr(getattr(getattr(download, "_impl_obj", None), "_artifact", None), "absolute_path", None)
+    return PurePath(path).name if isinstance(path, str) and path else None
+
+
+def _share_a_name(names: Iterable[str], others: Iterable[str]) -> bool:
+    """Whether a registered row could be matched under a name of each."""
+    return any(
+        _registered_row_pattern(name).fullmatch(other) or _registered_row_pattern(other).fullmatch(name)
+        for name in names
+        for other in others
+    )
+
+
+def _without_numbers(names: Iterable[str]) -> list[str]:
+    return [re.sub(r"( \(\d+\))+$", "", PurePath(name).stem) + PurePath(name).suffix for name in names]
+
+
+def checksums_held(baseline: Iterable[RegisteredDownloadIdentity], *names: str) -> frozenset[str | None]:
+    """The contents the run already had under ``names`` before the click, whatever their numbers."""
+    unnumbered = _without_numbers(names)
+    return frozenset(
+        checksum
+        for filename, checksum in baseline
+        if filename and _share_a_name(unnumbered, _without_numbers([filename]))
+    )
+
+
+@dataclass(frozen=True, slots=True)
+class _RegisteredRowRead:
+    row: RegisteredDownloadIdentity
+    names: tuple[str, ...]
+    download: DownloadLike | None
+
+
 class BlockDownloadLog:
     """Every download a block's pages start, in start order, and which of them have finished.
 
-    Under the run-scoped binding Chrome overwrites a same-name download in place, and the file ends up
-    holding whichever finished last. Two same-name downloads in flight together therefore leave a file no
-    claim can prove is its own; one started after another has finished simply replaces it.
+    In a browser we only attached to, Chrome overwrites a same-name file with whichever download
+    finished last. If two overlap, neither claim can prove it owns the file.
     """
 
     def __init__(self, context: Any) -> None:
@@ -381,11 +421,15 @@ class BlockDownloadLog:
         self.start_tally_readable = context is not None
         self._pages: list[Any] = []
         self._downloads: list[DownloadLike] = []
+        # Read back from the browser provider's storage by a claim of this block, by the name the copy got in the run.
+        self.stored_copies_read: dict[str, DownloadLike] = {}
+        self._registered_rows_read: list[_RegisteredRowRead] = []
         self._finished: set[int] = set()
         self._overlapped: set[int] = set()
         self._completions: list[asyncio.Future[Any]] = []
         self._closed = False
         self._original_paths: dict[int, Callable[[], Awaitable[Any]]] = {}
+        self._browser_ids: dict[int, str | None] = {}
 
         # Closures, not bound methods: Playwright tags each handler with an attribute, which a bound
         # method refuses, and removal needs the same object that was registered.
@@ -396,6 +440,8 @@ class BlockDownloadLog:
                     self._overlapped.update((id(earlier), id(download)))
             # Taken as the browser emits the object, before authored code can reach it and rebind path().
             self._original_paths[id(download)] = download.path
+            with suppress(Exception):
+                self._browser_ids[id(download)] = _browser_download_id(download)
             self._downloads.append(download)
             with suppress(Exception):
                 completion = asyncio.get_running_loop().create_task(self._until_finished(download))
@@ -423,6 +469,36 @@ class BlockDownloadLog:
         """The path() the browser's object had when it was emitted, not whatever it holds now."""
         return self._original_paths.get(id(download), download.path)
 
+    def saved_file(self, download: DownloadLike) -> Path | None:
+        """The file the download monitor saved for this download, while it is still there."""
+        download_id = self._browser_ids.get(id(download))
+        if download_id is None:
+            return None
+        monitor = browser_download_monitor_for_context(self._context)
+        saved = monitor.saved_browser_download(download_id) if monitor is not None else None
+        return saved if saved is not None and saved.is_file() else None
+
+    def names_in_run(self, download: DownloadLike, request_token: int | None) -> frozenset[str]:
+        """What the claim's file can be called in the run. Without a record, each file of its name that the claim
+        brought counts."""
+        saved = self.saved_file(download)
+        if saved is not None:
+            return frozenset({saved.name})
+        interceptor = _interceptor_for_context(self._context)
+        if interceptor is None or request_token is None:
+            return frozenset()
+        patterns = [_registered_row_pattern(name) for name in _download_name_spellings(download)]
+        return frozenset(
+            name
+            for name in interceptor.requested_download_names(request_token)
+            if any(pattern.fullmatch(name) for pattern in patterns)
+        )
+
+    @property
+    def numbered_names(self) -> frozenset[str]:
+        interceptor = _interceptor_for_context(self._context)
+        return interceptor.numbered_download_names if interceptor is not None else frozenset()
+
     async def _until_finished(self, download: DownloadLike) -> None:
         # failure() alone is not proof: the raw-CDP engine's gives up after a fixed wait and reports no
         # failure for a transfer still running. Only a reported failure or a delivered path is.
@@ -445,27 +521,50 @@ class BlockDownloadLog:
         if completion.exception() is None:
             self._finished.add(key)
 
-    def shares_name(self, download: DownloadLike) -> bool:
+    def registered_row_read(
+        self, row: RegisteredDownloadIdentity, *names: str, download: DownloadLike | None = None
+    ) -> None:
+        self._registered_rows_read.append(_RegisteredRowRead(row, names, download))
+
+    def read_before(self, registered: RegisteredDownloadSource) -> tuple[DownloadLike, ...]:
+        """The downloads whose row was read and is in the claim's baseline, so the claim cannot take it for its own."""
+        baseline = registered.baseline or {}
+        return tuple(
+            read.download for read in self._registered_rows_read if read.download is not None and read.row in baseline
+        )
+
+    def checksums_read(self, *names: str, download: DownloadLike | None = None) -> frozenset[str | None]:
+        """The contents that claims other than ``download``'s already read under ``names``, whatever their numbers. A
+        session can register one file again under the next free number, so such a row does not prove a later download."""
+        unnumbered = _without_numbers(names)
+        return frozenset(
+            read.row[1]
+            for read in self._registered_rows_read
+            if (download is None or read.download is not download)
+            and _share_a_name(unnumbered, _without_numbers(read.names))
+        )
+
+    def shares_name(self, download: DownloadLike, *, excluding: tuple[DownloadLike, ...] = ()) -> bool:
         """True when any other download this block started could have been saved under ``download``'s name.
 
         The same equivalence the registered rows are matched under: whatever spelling can select a row must
         also count as a collision here, or a sibling's row could be taken as the claim's own.
         """
-        return self.shares_name_with(*_download_name_spellings(download), excluding=download)
+        return self.shares_name_with(*_download_name_spellings(download), excluding=(download, *excluding))
 
-    def shares_name_with(self, *names: str, excluding: DownloadLike | None = None) -> bool:
+    def shares_stored_name(self, download: DownloadLike) -> bool:
+        """As ``shares_name``, but a download whose stored copy was read back no longer counts: the listing that a
+        later claim takes before its click already holds that copy, so the claim cannot mistake it for its own."""
+        return self.shares_name(download, excluding=tuple(self.stored_copies_read.values()))
+
+    def shares_name_with(self, *names: str, excluding: tuple[DownloadLike, ...] = ()) -> bool:
         """True when any download this block started, other than ``excluding``, could own a row registered
         under one of ``names``."""
-        patterns = [_registered_row_pattern(name) for name in names]
-        for other in self._downloads:
-            if other is excluding:
-                continue
-            other_names = _download_name_spellings(other)
-            if any(pattern.fullmatch(other_name) for pattern in patterns for other_name in other_names):
-                return True
-            if any(_registered_row_pattern(other_name).fullmatch(name) for other_name in other_names for name in names):
-                return True
-        return False
+        return any(
+            _share_a_name(names, _download_name_spellings(other))
+            for other in self._downloads
+            if not any(other is excluded for excluded in excluding)
+        )
 
     def superseded(self, download: DownloadLike) -> bool:
         """True unless ``download`` is the newest same-name download and none overlapped it in flight."""
@@ -547,7 +646,7 @@ def run_directory_entry_identities(download_root: str | Path, run_id: str) -> fr
 
 def _collision_pattern(filename: str) -> re.Pattern[str]:
     name = PurePath(filename)
-    # Some bindings uniquify a collision as "name (1).ext"; the run-scoped one overwrites instead.
+    # The listener adds " (1)" to a taken name. Chrome overwrites it in an attached browser.
     return re.compile(rf"^{re.escape(name.stem)}( \(\d+\))?{re.escape(name.suffix)}$")
 
 
@@ -625,7 +724,9 @@ async def _materialize_registered_download(
     deadline: float,
     decision: dict[str, str | bool | int | None],
     decide: Callable[[str], None],
-) -> Path:
+    checksums_read: frozenset[str | None],
+    numbered_names: frozenset[str] = frozenset(),
+) -> tuple[Path, RegisteredDownloadIdentity]:
     """Copy the one DOWNLOAD artifact this claim registered into the run directory, verified against its checksum."""
 
     def refuse(outcome: str) -> AuthorizedFileAccessError:
@@ -661,6 +762,7 @@ async def _materialize_registered_download(
                     for row in rows
                     if row.filename
                     and (row.filename, row.checksum) not in baseline
+                    and row.checksum not in checksums_read
                     and any(pattern.fullmatch(row.filename) for pattern in collision_patterns)
                 ]
                 if not matches:
@@ -672,10 +774,16 @@ async def _materialize_registered_download(
         unreadable = True
     if unreadable:
         raise refuse("refused_registration_unreadable")
+    # A session can register an older file again under a new number, so content the run did not have yet goes first.
+    held = checksums_held(baseline, *spellings)
+    matches = [row for row in matches if row.checksum not in held] or matches
     decision["registered_candidates"] = len(matches)
     if len(matches) != 1:
         raise refuse("refused_no_registered_download" if not matches else "refused_ambiguous_registered_download")
     row = matches[0]
+    # No record ties this claim to a file, so a numbered one can belong to another download.
+    if row.filename in numbered_names:
+        raise refuse("refused_numbered_download")
     if row.artifact_id is None:
         raise refuse("refused_registered_download_without_artifact")
     if not row.checksum:
@@ -699,7 +807,7 @@ async def _materialize_registered_download(
     if hashlib.sha256(content).hexdigest() != row.checksum.lower():
         raise refuse("refused_registered_checksum_mismatch")
     try:
-        return await asyncio.to_thread(_write_private_copy, run_directory, content)
+        return await asyncio.to_thread(_write_private_copy, run_directory, content), (row.filename, row.checksum)
     except OSError as error:
         decision["registration_error_type"] = type(error).__name__
         raise refuse("refused_registered_copy_failed") from None
@@ -738,27 +846,55 @@ async def capture_claimed_download(
         decision["settle_error_type"] = type(error).__name__
         decide("refused_settle_failed")
         raise AuthorizedFileAccessError(AUTHORIZED_FILE_UNAVAILABLE_ERROR) from None
+    saved = download_log.saved_file(download) if download_log is not None else None
+    if saved is not None:
+        decision["located_directory"] = str(saved.parent)
+        try:
+            materialized = await asyncio.to_thread(
+                capture_authorized_file,
+                saved,
+                download_root=download_root,
+                workflow_run_id=download_run_id,
+                organization_id=organization_id,
+                max_bytes=max_bytes,
+                filename=normalize_download_filename(download.suggested_filename or "") or saved.name,
+            )
+        except AuthorizedFileAccessError:
+            decide("refused_capture")
+            raise
+        decide("authorized")
+        return materialized
     # The on-disk name is a GUID, or a collision-suffixed copy of the suggested one.
     filename = normalize_download_filename(download.suggested_filename or "")
-    path_of = download.path if download_log is None else download_log.path_of(download)
-    playwright_path = await _playwright_download_path(path_of, deadline)
-    settled = playwright_path if playwright_path is not None and playwright_path.is_file() else None
+    monitoring = is_monitoring_browser_downloads_for_context(context)
+    listener_named = not monitoring and listener_names_download(download, context)
+    listener_save = None
+    playwright_path = None
+    if listener_named:
+        decision["listener_named"] = listener_named
+        if download_log is None or download_log.started(download):
+            listener_save = await listener_saved_download(download, deadline - asyncio.get_running_loop().time())
+        settled = listener_save.path if listener_save is not None else None
+    else:
+        path_of = download.path if download_log is None else download_log.path_of(download)
+        playwright_path = await _playwright_download_path(path_of, deadline)
+        settled = playwright_path if playwright_path is not None and playwright_path.is_file() else None
     if settled is not None and _entry_identity(settled) in inherited_files:
         decide("refused_inherited_file")
         raise AuthorizedFileAccessError(AUTHORIZED_FILE_UNAVAILABLE_ERROR)
     decision["suggested_name_fp"] = diagnostic_fingerprint(filename)
-    decision["playwright_directory"] = None if playwright_path is None else str(playwright_path.parent)
-    decision["playwright_path_is_file"] = settled is not None
-    from_registered_artifact = False
+    if not listener_named:
+        decision["playwright_directory"] = None if playwright_path is None else str(playwright_path.parent)
+        decision["playwright_path_is_file"] = settled is not None
+    registered_row: RegisteredDownloadIdentity | None = None
     if settled is not None:
         filename = filename or settled.name
     else:
-        # Under the run-scoped setDownloadBehavior binding Chrome writes the file itself and Playwright's
-        # own path never exists; the monitor-owned binding saves under names no Download can derive.
-        monitoring = is_monitoring_browser_downloads_for_context(context)
+        # In a browser we only attached to, Chrome writes the file outside Playwright's path.
+        # The monitor saves under names no Download can derive.
         decision["monitor_owns_binding"] = monitoring
         decision["registered_source"] = registered is not None
-        if (monitoring and registered is None) or not filename:
+        if not listener_named and ((monitoring and registered is None) or not filename):
             decide("refused_no_suggested_name" if not filename else "refused_monitor_owned_binding")
             raise AuthorizedFileAccessError(AUTHORIZED_FILE_UNAVAILABLE_ERROR)
         # The monitor denies the browser's own transfer and fetches the file itself, so Playwright reports
@@ -768,11 +904,15 @@ async def capture_claimed_download(
         if failure is not None and not (monitoring and failure == "canceled"):
             decide("refused_browser_reported_failure")
             raise AuthorizedFileAccessError(AUTHORIZED_FILE_UNAVAILABLE_ERROR)
+        if listener_named:
+            decide("refused_no_listener_file")
+            raise AuthorizedFileAccessError(AUTHORIZED_FILE_UNAVAILABLE_ERROR)
         if download_log is not None and download_log.superseded(download):
             decide("refused_superseded_same_name_download")
             raise AuthorizedFileAccessError(AUTHORIZED_FILE_UNAVAILABLE_ERROR)
         candidates: list[Path] = []
-        if not monitoring:
+        # With a registered source, nothing ties a file of this name in the folder to the claim.
+        if registered is None:
             candidates = await asyncio.to_thread(
                 _settled_downloads_in_run_directory, run_directory, _download_disk_name(download), inherited_files
             )
@@ -791,11 +931,10 @@ async def capture_claimed_download(
             if download_log is None:
                 decide("refused_no_download_log")
                 raise AuthorizedFileAccessError(AUTHORIZED_FILE_UNAVAILABLE_ERROR)
-            if download_log.shares_name(download):
+            if download_log.shares_name(download, excluding=download_log.read_before(registered)):
                 decide("refused_same_name_download_in_block")
                 raise AuthorizedFileAccessError(AUTHORIZED_FILE_UNAVAILABLE_ERROR)
-            from_registered_artifact = True
-            settled = await _materialize_registered_download(
+            settled, registered_row = await _materialize_registered_download(
                 _download_name_spellings(download),
                 registered,
                 run_directory=run_directory,
@@ -803,11 +942,13 @@ async def capture_claimed_download(
                 deadline=deadline,
                 decision=decision,
                 decide=decide,
+                checksums_read=download_log.checksums_read(*_download_name_spellings(download), download=download),
+                numbered_names=download_log.numbered_names,
             )
     decision["located_directory"] = str(settled.parent)
     # A refused claim discards the copy this capture wrote: the private directory is unreachable once the
     # token is withheld, and a block can lose the race repeatedly under names that never repeat.
-    private_copy = settled.parent if from_registered_artifact else None
+    private_copy = settled.parent if registered_row is not None else None
     try:
         try:
             materialized = await asyncio.to_thread(
@@ -822,22 +963,32 @@ async def capture_claimed_download(
         except AuthorizedFileAccessError:
             decide("refused_capture")
             raise
-        # Checked again once the bytes are captured: a same-name download that started during the scan could
-        # have overwritten the file first. One that starts later is caught when the captured hash is re-verified.
-        if download_log is not None and download_log.superseded(download):
+        if listener_save is not None and listener_save.identity != (
+            materialized.device,
+            materialized.inode,
+            materialized.size,
+            materialized.mtime_ns,
+        ):
+            decide("refused_replaced_after_save")
+            raise AuthorizedFileAccessError(AUTHORIZED_FILE_UNAVAILABLE_ERROR)
+        # In a browser we only attached to, a same-name download could overwrite the file during capture.
+        # Re-verifying the hash catches later changes.
+        if not listener_named and download_log is not None and download_log.superseded(download):
             decide("refused_superseded_during_capture")
             raise AuthorizedFileAccessError(AUTHORIZED_FILE_UNAVAILABLE_ERROR)
         # A registered row is matched by collision-equivalent name, which supersession compares exactly, so a
         # sibling that started while the poll was waiting could own the row this claim just took.
-        if from_registered_artifact and download_log is not None and download_log.shares_name(download):
-            decide("refused_same_name_download_during_capture")
-            raise AuthorizedFileAccessError(AUTHORIZED_FILE_UNAVAILABLE_ERROR)
+        if registered_row is not None and registered is not None and download_log is not None:
+            if download_log.shares_name(download, excluding=download_log.read_before(registered)):
+                decide("refused_same_name_download_during_capture")
+                raise AuthorizedFileAccessError(AUTHORIZED_FILE_UNAVAILABLE_ERROR)
+            download_log.registered_row_read(registered_row, *_download_name_spellings(download), download=download)
     except BaseException:
         if private_copy is not None:
             with suppress(OSError):
                 await asyncio.to_thread(shutil.rmtree, private_copy)
         raise
-    decide("authorized_registered_artifact" if from_registered_artifact else "authorized")
+    decide("authorized_registered_artifact" if registered_row is not None else "authorized")
     return materialized
 
 
@@ -868,10 +1019,10 @@ async def capture_registered_download(
     if download_log is None:
         decide("refused_no_download_log")
         raise AuthorizedFileAccessError(AUTHORIZED_FILE_UNAVAILABLE_ERROR)
-    if download_log.shares_name_with(name):
+    if download_log.shares_name_with(name, excluding=download_log.read_before(registered)):
         decide("refused_same_name_download_in_block")
         raise AuthorizedFileAccessError(AUTHORIZED_FILE_UNAVAILABLE_ERROR)
-    settled = await _materialize_registered_download(
+    settled, registered_row = await _materialize_registered_download(
         (name,),
         registered,
         run_directory=run_directory,
@@ -879,6 +1030,7 @@ async def capture_registered_download(
         deadline=asyncio.get_running_loop().time() + SAVE_DOWNLOADED_FILES_TIMEOUT,
         decision=decision,
         decide=decide,
+        checksums_read=download_log.checksums_read(name),
     )
     try:
         materialized = await asyncio.to_thread(
@@ -890,13 +1042,14 @@ async def capture_registered_download(
             max_bytes=max_bytes,
             filename=name,
         )
-        if download_log.shares_name_with(name):
+        if download_log.shares_name_with(name, excluding=download_log.read_before(registered)):
             decide("refused_same_name_download_during_capture")
             raise AuthorizedFileAccessError(AUTHORIZED_FILE_UNAVAILABLE_ERROR)
     except BaseException:
         with suppress(OSError):
             await asyncio.to_thread(shutil.rmtree, settled.parent)
         raise
+    download_log.registered_row_read(registered_row, name)
     decide("authorized_registered_name")
     return materialized
 

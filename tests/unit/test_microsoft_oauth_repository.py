@@ -17,7 +17,12 @@ from skyvern.forge.sdk.db.repositories.microsoft_oauth import (
     ReconnectIdentityUnavailableError,
 )
 from skyvern.forge.sdk.encrypt.base import EncryptMethod
-from skyvern.forge.sdk.services.microsoft_oauth_service import POWERBI_DATASET_READ_SCOPES, is_powerbi_scope_profile
+from skyvern.forge.sdk.services.microsoft_oauth_service import (
+    POWERBI_DATASET_READ_SCOPES,
+    base_scopes_by_identifying_scope,
+    is_powerbi_scope_profile,
+    scopes_for_profile,
+)
 from tests.unit.conftest import SqliteEngineFactory
 
 
@@ -81,12 +86,7 @@ async def test_reauthorization_promotes_existing_connection_in_place_and_replace
         "consent_redirect_uri": "https://app/callback",
         "consent_expires_at": now + datetime.timedelta(minutes=10),
         "now": now,
-        "outlook_scopes": ["Mail.Read", "offline_access", "openid", "profile", "User.Read"],
-        "powerbi_scopes": [
-            "https://analysis.windows.net/powerbi/api/Dataset.Read.All",
-            "offline_access",
-            "openid",
-        ],
+        "base_scopes": base_scopes_by_identifying_scope(),
         "requesting_user_id": "user-1",
     }
     first = await repo.begin_reauthorization(
@@ -179,7 +179,10 @@ async def test_reauthorization_promotes_existing_connection_in_place_and_replace
         assert payload is not None and payload.initiating_user_id == "user-1"
 
     await _seed_active_connection(
-        repo, "msoac_sender", scopes=["Mail.Read", "Mail.Send", "User.Read", "offline_access", "openid", "profile"]
+        repo,
+        "msoac_sender",
+        scopes=["Mail.Read", "Mail.Send", "User.Read", "offline_access", "openid", "profile"],
+        scopes_granted=["Mail.Read", "Mail.Send", "Files.ReadWrite.All", "User.Read", "offline_access"],
     )
     read_only_reconnect = await repo.begin_reauthorization(
         **{**common, "credential_id": "msoac_sender"},
@@ -187,6 +190,7 @@ async def test_reauthorization_promotes_existing_connection_in_place_and_replace
         consent_code_verifier="verifier-sender",
     )
     assert read_only_reconnect is not None and "Mail.Send" in read_only_reconnect.scopes_requested
+    assert "Files.ReadWrite.All" not in read_only_reconnect.scopes_requested
 
 
 @pytest.mark.asyncio
@@ -211,8 +215,7 @@ async def test_powerbi_reauthorization_keeps_the_connection_readable_when_email_
         consent_expires_at=now + datetime.timedelta(minutes=10),
         consent_code_verifier="verifier-powerbi",
         now=now,
-        outlook_scopes=["Mail.Read"],
-        powerbi_scopes=powerbi_scopes,
+        base_scopes=base_scopes_by_identifying_scope(),
         requesting_user_id="owner",
     )
 
@@ -230,6 +233,7 @@ async def test_reauthorization_rejects_incompatible_legacy_and_unowned_connectio
     await _seed_active_connection(repo, "msoac_legacy", tenant_id=None, object_id=None)
     powerbi_scopes = ["https://analysis.windows.net/powerbi/api/Dataset.Read.All", "offline_access", "openid"]
     await _seed_active_connection(repo, "msoac_powerbi", scopes=powerbi_scopes, initiating_user_id="owner")
+    await _seed_active_connection(repo, "msoac_files", scopes=scopes_for_profile("onedrive_files"))
     now = datetime.datetime.now(datetime.UTC).replace(tzinfo=None)
     common = {
         "organization_id": "o_test",
@@ -238,17 +242,26 @@ async def test_reauthorization_rejects_incompatible_legacy_and_unowned_connectio
         "consent_expires_at": now + datetime.timedelta(minutes=10),
         "consent_code_verifier": "verifier-new",
         "now": now,
-        "outlook_scopes": ["Mail.Read", "offline_access", "openid", "profile", "User.Read"],
-        "powerbi_scopes": powerbi_scopes,
+        "base_scopes": base_scopes_by_identifying_scope(),
     }
 
-    with pytest.raises(IncompatibleScopeProfileError):
-        await repo.begin_reauthorization(
-            credential_id="msoac_outlook",
-            requested_scopes=powerbi_scopes,
-            requesting_user_id="user-1",
-            **common,
-        )
+    every_row = select(MicrosoftOAuthCredentialModel.__table__).order_by(MicrosoftOAuthCredentialModel.id)
+    async with engine.connect() as conn:
+        before = (await conn.execute(every_row)).all()
+    for credential_id, other_scopes in (
+        ("msoac_outlook", powerbi_scopes),
+        ("msoac_outlook", scopes_for_profile("onedrive_files")),
+        ("msoac_files", scopes_for_profile("outlook_mail")),
+    ):
+        with pytest.raises(IncompatibleScopeProfileError):
+            await repo.begin_reauthorization(
+                credential_id=credential_id,
+                requested_scopes=other_scopes,
+                requesting_user_id="user-1",
+                **common,
+            )
+    async with engine.connect() as conn:
+        assert (await conn.execute(every_row)).all() == before
     with pytest.raises(ReconnectIdentityUnavailableError):
         await repo.begin_reauthorization(
             credential_id="msoac_legacy",

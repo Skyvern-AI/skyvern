@@ -172,6 +172,7 @@ def configure_local_display_recording(
         # VIDEO_PATH is required up front (acquire_display_recorder needs it too): a falsy path must NOT enable
         # whole-display recording, or the run would end up with neither per-page nor whole-display recording.
         and settings.VIDEO_PATH
+        and browser_args.get("record_video_dir")
         and os.environ.get("DISPLAY")
         and not attach_only.is_enforcing()
         and resolve_owner_id(

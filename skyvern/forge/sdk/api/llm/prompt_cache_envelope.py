@@ -18,7 +18,12 @@ from litellm.main import responses_api_bridge_check
 from litellm.types.llms.openai import ChatCompletionTextObject
 from litellm.utils import peek_reasoning_summary_aliases
 
-from skyvern.forge.sdk.api.llm.utils import GPT_ROUTE_PREFIXES, gpt_cache_model, is_anthropic_model
+from skyvern.forge.sdk.api.llm.utils import (
+    GPT_ROUTE_PREFIXES,
+    gpt_cache_model,
+    is_anthropic_model,
+    reaches_openai_itself,
+)
 
 _EXPLICIT_BREAKPOINT = {"mode": "explicit"}
 # LiteLLM runs each fallback with the primary's kwargs, so a hop that does not reset these would
@@ -99,8 +104,10 @@ def _hop_sends_responses(hop: dict[str, Any]) -> bool:
         provider_model, provider, _, _ = litellm.get_llm_provider(hop["model"])
     except litellm.exceptions.BadRequestError:
         return False
-    # A non-Azure hop with its own base is a gateway that may reject the cache params, so it keeps implicit caching.
-    if provider != "azure" and (hop.get("api_base") or hop.get("base_url")):
+    # A non-Azure hop at another address than OpenAI's own is a gateway that may reject the cache params, so it keeps
+    # implicit caching.
+    api_base = hop.get("api_base") or hop.get("base_url")
+    if provider != "azure" and api_base and not reaches_openai_itself(api_base):
         return False
     model_info, _ = responses_api_bridge_check(
         model=provider_model,

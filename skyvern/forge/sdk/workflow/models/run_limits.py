@@ -1,6 +1,6 @@
-from typing import Annotated
+from typing import Annotated, Literal
 
-from pydantic import AfterValidator
+from pydantic import AfterValidator, BaseModel
 
 from skyvern.constants import MAX_SCREENSHOT_SCROLLS
 
@@ -8,6 +8,13 @@ WORKFLOW_RUN_DEFAULT_MAX_ELAPSED_TIME_MINUTES = 4 * 60
 WORKFLOW_RUN_MAX_ELAPSED_TIME_MINUTES = 8 * 60
 # How long the run's any-outcome block may still run after the time limit fell due.
 FINALLY_BLOCK_AFTER_TIME_LIMIT_SECONDS = 300
+
+
+class LimitReached(BaseModel):
+    """The limit that a Task V3 step hit before the one last turn in which it gave its answer."""
+
+    name: Literal["max_seconds", "max_steps", "max_turns", "max_tool_calls", "max_tokens", "max_raw_tokens"]
+    value: int
 
 
 def clamp_max_screenshot_scrolls(value: int | None) -> int | None:

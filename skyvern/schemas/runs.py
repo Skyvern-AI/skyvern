@@ -257,7 +257,7 @@ class TaskRunRequest(BaseModel):
     webhook_url: str | None = Field(
         default=None,
         description=WEBHOOK_URL_DOC_STRING,
-        examples=["https://my-site.com/webhook"],
+        examples=["https://your-server.example.com/webhook"],
     )
     totp_identifier: str | None = Field(
         default=None,

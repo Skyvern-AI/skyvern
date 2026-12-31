@@ -29,7 +29,6 @@ function branchContextFromNodeData(
     conditionalLabel:
       data.conditionalLabel ?? data.label ?? data.conditionalNodeId,
     branchId: data.conditionalBranchId,
-    mergeLabel: data.conditionalMergeLabel ?? null,
   };
 }
 
@@ -48,7 +47,6 @@ function branchContextFromConditionalNode(
     activeBranchId: string | null;
     branches: Array<{ id: string }>;
     label: string;
-    mergeLabel: string | null;
   };
   const activeBranch = conditionalData.branches?.find(
     (branch) => branch.id === conditionalData.activeBranchId,
@@ -62,7 +60,6 @@ function branchContextFromConditionalNode(
     conditionalNodeId: node.id,
     conditionalLabel: conditionalData.label,
     branchId: activeBranch.id,
-    mergeLabel: conditionalData.mergeLabel ?? null,
   };
 }
 

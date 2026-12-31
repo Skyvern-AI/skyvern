@@ -2,7 +2,7 @@ import {
   selectEditorMutationLocked,
   useWorkflowYamlEditorStore,
 } from "@/store/WorkflowYamlEditorStore";
-import { useCallback, useEffect, useMemo, useRef } from "react";
+import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { useNodes, useReactFlow } from "@xyflow/react";
 import {
   PlusIcon,
@@ -11,6 +11,7 @@ import {
 } from "@radix-ui/react-icons";
 
 import { Button } from "@/components/ui/button";
+import { ConfirmDialog } from "@/components/ui/confirm-dialog";
 import { Label } from "@/components/ui/label";
 import {
   DropdownMenu,
@@ -21,6 +22,15 @@ import {
 } from "@/components/ui/dropdown-menu";
 import { cn } from "@/util/utils";
 import { useWorkflowHasChangesStore } from "@/store/WorkflowHasChangesStore";
+import { useWorkflowParametersStore } from "@/store/WorkflowParametersStore";
+import { useWorkflowTitleStore } from "@/store/WorkflowTitleStore";
+import { AffectedBlocksNotice } from "../../AffectedBlocksNotice";
+import { removeBranch } from "../../doc/docGraphEdits";
+import {
+  blockDeleteTarget,
+  getAffectedBlocks,
+  removeJinjaReferenceFromNodes,
+} from "../../jinjaReferences";
 import { useUpdate } from "../../useUpdate";
 import { AppNode, isWorkflowBlockNode } from "..";
 import {
@@ -50,7 +60,8 @@ function BranchesEditor({ nodeId, data }: Props) {
   const mutationLocked = useWorkflowYamlEditorStore(selectEditorMutationLocked);
   const id = nodeId;
   const nodes = useNodes<AppNode>();
-  const { setNodes, setEdges, updateNodeData } = useReactFlow();
+  const { getNodes, getEdges, setNodes, setEdges, updateNodeData } =
+    useReactFlow<AppNode>();
   const { beginInternalUpdate, endInternalUpdate } =
     useWorkflowHasChangesStore();
   // Track pending endInternalUpdate timer from handleSelectBranch so we can
@@ -67,6 +78,7 @@ function BranchesEditor({ nodeId, data }: Props) {
       }
     };
   }, [endInternalUpdate]);
+  const [branchToRemove, setBranchToRemove] = useState<string | null>(null);
 
   const update = useUpdate<ConditionalNodeData>({
     id,
@@ -285,50 +297,48 @@ function BranchesEditor({ nodeId, data }: Props) {
     [id, updateNodeData, beginInternalUpdate, endInternalUpdate],
   );
 
-  const handleRemoveBranch = (branchId: string) => {
+  const withoutBranch = (branchId: string) => {
+    const nodes = getNodes();
+    const rest = removeBranch({ nodes, edges: getEdges() }, id, branchId);
+    if (!rest) {
+      return null; // Need at least one non-default branch
+    }
+    const { parameters } = useWorkflowParametersStore.getState();
+    const target = blockDeleteTarget(
+      nodes,
+      new Set(rest.removed.map((node) => node.id)),
+      new Set(parameters.map((parameter) => parameter.key)),
+    );
+    return {
+      nodes: removeJinjaReferenceFromNodes(rest.nodes, target.jinjaKeys),
+      edges: rest.edges,
+      affectedBlocks: getAffectedBlocks(
+        nodes.filter((node) => !target.deletedIds.has(node.id)),
+        target,
+      ),
+    };
+  };
+
+  const handleRemoveBranch = (branchId: string, isConfirmed = false) => {
     if (!data.editable || mutationLocked) {
       return;
     }
 
-    // Don't allow removing if it's the last non-default branch
-    const nonDefaultBranches = data.branches.filter((b) => !b.is_default);
-    if (nonDefaultBranches.length <= 1) {
-      return; // Need at least one non-default branch
+    const rest = withoutBranch(branchId);
+    if (!rest) {
+      return;
     }
-
-    // Remove nodes that belong to this branch
-    setNodes((currentNodes) => {
-      return (currentNodes as Array<AppNode>).filter((n) => {
-        if (isWorkflowBlockNode(n) && n.data.conditionalBranchId === branchId) {
-          return false;
-        }
-        return true;
-      });
-    });
-
-    // Remove edges that belong to this branch
-    setEdges((currentEdges) => {
-      return currentEdges.filter((edge) => {
-        const edgeData = edge.data as
-          | { conditionalBranchId?: string }
-          | undefined;
-        return edgeData?.conditionalBranchId !== branchId;
-      });
-    });
-
-    // Remove the branch from the branches array
-    const updatedBranches = data.branches.filter((b) => b.id !== branchId);
-
-    // If the deleted branch was active, switch to the first branch
-    const newActiveBranchId =
-      data.activeBranchId === branchId
-        ? (updatedBranches[0]?.id ?? null)
-        : data.activeBranchId;
-
-    update({
-      branches: updatedBranches,
-      activeBranchId: newActiveBranchId,
-    });
+    if (rest.affectedBlocks.length > 0 && !isConfirmed) {
+      setBranchToRemove(branchId);
+      return;
+    }
+    useWorkflowTitleStore.getState().recordEmberGraphEdit();
+    setNodes(rest.nodes);
+    setEdges(rest.edges);
+    // A step that another branch runs, too, can move into the open one
+    setTimeout(() => {
+      window.dispatchEvent(new CustomEvent("conditional-branch-changed"));
+    }, 0);
   };
 
   const handleMoveBranchUp = (branchId: string) => {
@@ -494,7 +504,7 @@ function BranchesEditor({ nodeId, data }: Props) {
                         {getConditionLabel(branch, index)}
                       </Button>
                       {showMenu && (
-                        <DropdownMenu>
+                        <DropdownMenu modal={false}>
                           <DropdownMenuTrigger asChild>
                             <Button
                               type="button"
@@ -640,6 +650,27 @@ function BranchesEditor({ nodeId, data }: Props) {
           />
         </div>
       )}
+      <ConfirmDialog
+        open={branchToRemove !== null}
+        onOpenChange={(open) => {
+          if (!open) setBranchToRemove(null);
+        }}
+        title="Remove this branch?"
+        description="This branch and its blocks will be deleted from the agent."
+        reversible
+        confirmLabel="Remove"
+        onConfirm={() => {
+          if (branchToRemove) handleRemoveBranch(branchToRemove, true);
+          setBranchToRemove(null);
+        }}
+      >
+        <AffectedBlocksNotice
+          affectedBlocks={
+            (branchToRemove && withoutBranch(branchToRemove)?.affectedBlocks) ||
+            []
+          }
+        />
+      </ConfirmDialog>
     </div>
   );
 }

@@ -672,8 +672,10 @@ export function ReviewGateCard({
     testFailed && turn !== undefined
       ? failedLabelsByCode(turn)
       : new Map<string, string[]>();
-  const triggerEmailSteps =
-    failedLabels.get("gmail_trigger_email_unavailable") ?? [];
+  const triggerEmailSteps = [
+    ...(failedLabels.get("gmail_trigger_email_unavailable") ?? []),
+    ...(failedLabels.get("outlook_trigger_email_unavailable") ?? []),
+  ];
   const accountRefusedSteps =
     failedLabels.get("copilot_test_run_unsupported") ?? [];
   const needsTriggerEmail = triggerEmailSteps.length > 0;

@@ -38,6 +38,7 @@ describe("TriggerTypeBadge", () => {
       TriggerType.JobRecipeExtract,
       TriggerType.JobRecipeApply,
       TriggerType.SeoRecipeSubmit,
+      TriggerType.IntegrationAction,
     ].map((triggerType) => {
       const { container } = render(
         <TriggerTypeBadge triggerType={triggerType} />,

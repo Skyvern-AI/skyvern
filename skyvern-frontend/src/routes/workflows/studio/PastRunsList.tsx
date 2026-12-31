@@ -6,6 +6,7 @@ import { getTriggerTypeLabel } from "@/components/TriggerTypeBadge";
 import { StatusBadge } from "@/components/StatusBadge";
 import { WorkflowRunAttemptChip } from "@/components/WorkflowRunAttemptChip";
 import { useWorkflowPermanentId } from "@/routes/workflows/WorkflowPermanentIdContext";
+import { useRunPaneViewStore } from "@/store/useRunPaneViewStore";
 import { cn, handleInfiniteScroll } from "@/util/utils";
 
 import {
@@ -15,6 +16,7 @@ import {
 } from "../debugger/recentActivity/runActivity";
 import { useInfiniteWorkflowRunsQuery } from "../hooks/useInfiniteWorkflowRunsQuery";
 import { useSwitchStudioRun } from "./runSwitchNavigation";
+import { useSelectRunPaneView } from "./runview/useSelectRunPaneView";
 import { useStudioInspectedRun } from "./useStudioInspectedRun";
 
 const PAGE_SIZE = 20;
@@ -23,6 +25,8 @@ const PAGE_SIZE = 20;
 // While the popover is open, poll past the app-wide 5-minute staleTime so an
 // in-flight run's badge and runs started elsewhere surface without a refocus.
 const REFRESH_INTERVAL_MS = 10_000;
+const FOOTER_ACTION_CLASS =
+  "flex flex-1 items-center justify-center px-3 py-2 text-[11px] font-medium text-muted-foreground transition-colors hover:bg-muted hover:text-foreground dark:hover:bg-white/5";
 
 /**
  * The Past Runs list: an infinite-scrolled history of the workflow's runs. A
@@ -42,6 +46,8 @@ export function PastRunsList({
   // Run pane also uses — so the highlighted row matches what the Run pane shows.
   const { runId: inspectedRunId } = useStudioInspectedRun();
   const switchRun = useSwitchStudioRun();
+  const view = useRunPaneViewStore((s) => s.view);
+  const selectView = useSelectRunPaneView();
   const { data, isError, hasNextPage, isFetchingNextPage, fetchNextPage } =
     useInfiniteWorkflowRunsQuery({
       workflowPermanentId,
@@ -117,6 +123,8 @@ export function PastRunsList({
                       // opens/retargets the pane.
                       if (!isCurrent) {
                         switchRun(run.workflow_run_id);
+                      } else if (view === "results") {
+                        selectView("timeline");
                       }
                       onSelect();
                     }}
@@ -172,16 +180,28 @@ export function PastRunsList({
           ) : null}
         </div>
       )}
-      {rows && rows.length > 0 && workflowPermanentId ? (
-        <div className="shrink-0 border-t border-border">
+      {workflowPermanentId ? (
+        <div className="flex shrink-0 divide-x divide-border border-t border-border">
+          <button
+            type="button"
+            onClick={() => {
+              selectView("results");
+              onSelect();
+            }}
+            className={FOOTER_ACTION_CLASS}
+          >
+            Results
+          </button>
           {/* Leaves the studio, which unmounts the popover — so, unlike a row,
               this does not call onSelect (that opens the run pane). */}
-          <Link
-            to={`/agents/${workflowPermanentId}/runs`}
-            className="flex items-center justify-center px-3 py-2 text-[11px] font-medium text-muted-foreground transition-colors hover:bg-muted hover:text-foreground dark:hover:bg-white/5"
-          >
-            View all runs
-          </Link>
+          {rows && rows.length > 0 ? (
+            <Link
+              to={`/agents/${workflowPermanentId}/runs`}
+              className={FOOTER_ACTION_CLASS}
+            >
+              View all runs
+            </Link>
+          ) : null}
         </div>
       ) : null}
     </div>

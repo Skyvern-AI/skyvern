@@ -215,9 +215,20 @@ class AvailableSkill:
     # True for a version distilled from run data that is not available to the caller.
     files_withheld: bool = False
     stored: bool = False
+    # False for a version the curator wrote that no person has applied.
+    person_approved: bool = True
 
 
 EMBER_SKILLS_AGENT = "copilot"
+# Shared by the agent step and Task V3, so both give the model the same protocol.
+SKILL_LIST_HEADER = "load_skill(name) returns a skill's instructions and file list."
+LOAD_SKILL_DESCRIPTION = (
+    "Return the instructions and other file paths of the skill named name. read_skill_resource(name, path) returns "
+    "one of those files."
+)
+READ_SKILL_RESOURCE_DESCRIPTION = "Return the text of the file at path in the skill named name."
+PERSON_SOURCE = "written or applied by a person"
+GENERATED_SOURCE = "generated from past runs, not applied by a person"
 
 
 class SkillSession:
@@ -242,6 +253,15 @@ class SkillSession:
     def catalog_lines(self) -> list[str]:
         return [f"{name} [{skill.owner}]: {skill.package.description}" for name, skill in self._skills.items()]
 
+    def catalog_records(self) -> list[str]:
+        return [
+            json.dumps(
+                {"name": name, "description": skill.package.description, "source": self.source(name)},
+                ensure_ascii=False,
+            )
+            for name, skill in self._skills.items()
+        ]
+
     def public_catalog_lines(self) -> list[str]:
         return [
             f"{EVERYONE_SKILL_LABEL} [everyone]" if skill.owner == "everyone" else line
@@ -257,6 +277,13 @@ class SkillSession:
     def owner(self, name: str) -> SkillOwner | None:
         skill = self._skills.get(name)
         return skill.owner if skill else None
+
+    def person_approved(self, name: str) -> bool:
+        skill = self._skills.get(name)
+        return skill is not None and skill.person_approved
+
+    def source(self, name: str) -> str:
+        return PERSON_SOURCE if self.person_approved(name) else GENERATED_SOURCE
 
     def shows_name(self, name: JsonValue) -> bool:
         return isinstance(name, str) and self.owner(name) in ("organization", "workflow")
@@ -408,8 +435,8 @@ def _withheld(name: str) -> SkillRefusal:
     return SkillRefusal(error="withheld", message=f"{name} was made from run data that is not available to you.")
 
 
-def render_skills_catalog(session: SkillSession) -> str:
-    lines = session.catalog_lines()
+def render_skills_catalog(session: SkillSession, *, records: bool = False) -> str:
+    lines = session.catalog_records() if records else session.catalog_lines()
     catalog = "\n".join(lines)
     if lines:
         LOG.info(

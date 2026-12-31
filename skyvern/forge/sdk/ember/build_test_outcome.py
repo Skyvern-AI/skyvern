@@ -6,13 +6,25 @@ import json
 import re
 import textwrap
 from collections.abc import Iterable, Mapping, Sequence
+from dataclasses import asdict
+from enum import StrEnum
 from itertools import islice
 from typing import Any, Literal, Protocol, TypedDict, TypeVar, get_args
 from urllib.parse import urlsplit
 
 import structlog
 import yaml
-from pydantic import BaseModel, ConfigDict, Field, JsonValue, ValidationError, field_validator, model_validator
+from pydantic import (
+    BaseModel,
+    ConfigDict,
+    Field,
+    JsonValue,
+    TypeAdapter,
+    ValidationError,
+    field_serializer,
+    field_validator,
+    model_validator,
+)
 
 from skyvern.exceptions import (
     CODE_BLOCK_BROWSER_ACCESS_REFUSED_ERROR_CODE,
@@ -48,9 +60,11 @@ from skyvern.forge.sdk.ember.workflow_credential_utils import (
     saved_credential_ids,
     workflow_blocks,
 )
+from skyvern.forge.sdk.workflow.models.code_block_recorder import NavigationObservation
 from skyvern.forge.sdk.workflow.response_value_caps import without_non_completed_envelopes
 from skyvern.schemas.workflows import BlockStatus, BlockType
 from skyvern.utils.secret_scrub import scrub_all_registered_from_text
+from skyvern.utils.yaml_loader import safe_load_no_dates
 from skyvern.webeye.actions.action_types import ActionType
 from skyvern.webeye.actions.actions import ActionStatus
 from skyvern.webeye.utils.captcha_solver import ChallengeArm, ChallengePageState, ChallengeStatus
@@ -255,6 +269,97 @@ class LoopInputsUnavailable(BaseModel):
     executed_definition: Literal["unavailable"] = "unavailable"
 
 
+UPSTREAM_OUTPUTS_NOT_SUPPLIED_KEY = "upstream_outputs_not_supplied"
+
+
+class UpstreamOutputNotSupplied(BaseModel):
+    """One earlier step's output that the run read and did not have."""
+
+    model_config = ConfigDict(extra="forbid", frozen=True)
+
+    block_label: str
+    output_key: str
+    read_by: list[str]
+    referenced_as: list[str]
+    reason: str
+    origin_workflow_run_id: str | None = None
+    parameter_key: str | None = None
+    changed_label: str | None = None
+    changed_settings: list[str] | None = None
+
+
+class SavedProfileNotLoaded(StrEnum):
+    NOTHING_STORED = "nothing_stored"
+    LOOKUP_FAILED = "lookup_failed"
+    NEEDS_RUN_APPROVAL = "needs_run_approval"
+    UNSAVED_PROFILE_PICK = "unsaved_profile_pick"
+    NOT_LOADED = "not_loaded"
+    NOT_CONFIRMED = "not_confirmed"
+    FIXED_IP_INCOMPATIBLE = "fixed_ip_incompatible"
+    BROWSER_NOT_STARTED = "browser_not_started"
+    CHAT_BROWSER_USED = "chat_browser_used"
+    EARLIER_TEST_BROWSER_USED = "earlier_test_browser_used"
+    EARLIER_TEST_HAD_NO_PROFILE = "earlier_test_had_no_profile"
+    BLANK_BROWSER_REQUESTED = "blank_browser_requested"
+
+
+def saved_profile_not_loaded(browser_start: Mapping[str, object] | None) -> SavedProfileNotLoaded | None:
+    reason = (browser_start or {}).get("saved_profile_not_loaded")
+    return SavedProfileNotLoaded(reason) if isinstance(reason, str) else None
+
+
+def started_on_empty_page(browser_start: Mapping[str, object] | None) -> bool:
+    return (browser_start or {}).get("started_on_empty_page") is True
+
+
+MISSED_FIXED_IP = (
+    "This test's browser had another IP address than the saved login's fixed one. A normal run uses the fixed one."
+)
+
+
+def lacked_start(data: Mapping[str, Any]) -> bool:
+    """Whether the step that failed could have needed something a saved run gives it and this test did not. An output
+    or an open page that only a block after the failure needed does not count, unless no row says which block failed."""
+    browser_start = data.get("browser_start") or {}
+    rows = _block_dicts(data.get("blocks"))
+    failed = newest_failed_block(rows)
+    page_url = failed.get("final_url") if failed is not None else None
+    # A block that ran after the failure can have opened the page the run ended on.
+    if not page_url and (failed is None or failed is rows[-1]):
+        page_url = data.get("current_url")
+    if failed is not None:
+        rows = rows[: next(index for index, row in enumerate(rows) if row is failed) + 1]
+    ran = {row.get("label") for row in rows}
+
+    def needed_by(labels: Iterable[str] | None) -> bool:
+        """None is a result from before the steps were recorded, so any of them can have needed it."""
+        return labels is None or any(failed is None or label in ran for label in labels)
+
+    # A profile with nothing stored starts blank in a saved run too, and a test from a blank browser is asked to pass
+    # without one.
+    lacks_browser_settings = (
+        saved_profile_not_loaded(browser_start)
+        not in (None, SavedProfileNotLoaded.NOTHING_STORED, SavedProfileNotLoaded.BLANK_BROWSER_REQUESTED)
+        or browser_start.get("workflow_proxy_not_used")
+        or data.get("fixed_ip") == MISSED_FIXED_IP
+    )
+    if lacks_browser_settings and needed_by(browser_start.get("browser_used_by")):
+        return True
+    # The requested steps that did not run can leave something in the browser, on the desktop or in the run's files.
+    if browser_start.get("earlier_steps_not_run") and needed_by(browser_start.get("state_used_by")):
+        return True
+    # A step that opened a page of its own did not need the one the step before it leaves.
+    if (
+        started_on_empty_page(browser_start)
+        and not str(page_url or "").startswith("http")
+        and needed_by(browser_start.get("page_expected_by"))
+    ):
+        return True
+    return any(
+        failed is None or needed_by(item["read_by"]) for item in data.get(UPSTREAM_OUTPUTS_NOT_SUPPLIED_KEY) or []
+    )
+
+
 class BuildTestPacketRun(BaseModel):
     model_config = ConfigDict(extra="forbid", frozen=True)
 
@@ -270,6 +375,7 @@ class BuildTestPacketRun(BaseModel):
     fixed_ip: str | None = None
     loop_inputs: LoopInputs | LoopInputsUnavailable | None = None
     credits_used: int | None = None
+    upstream_outputs_not_supplied: list[UpstreamOutputNotSupplied] | None = None
 
 
 class BuildTestPacketPageState(BaseModel):
@@ -362,6 +468,16 @@ class BuildTestFailedOperation(BaseModel):
         return redacted_terminal_text(value)
 
 
+_NAVIGATION_OBSERVATION_ADAPTER = TypeAdapter(NavigationObservation)
+
+
+def recorded_navigation_observation(value: object) -> NavigationObservation | None:
+    try:
+        return _NAVIGATION_OBSERVATION_ADAPTER.validate_python(value)
+    except ValidationError:
+        return None
+
+
 class BuildTestPacketFailure(BaseModel):
     model_config = ConfigDict(extra="forbid", frozen=True)
 
@@ -377,6 +493,7 @@ class BuildTestPacketFailure(BaseModel):
     receiver_url: str | None = None
     page_title: str | None = None
     covering_element: str | None = None
+    navigation_observation: NavigationObservation | None = None
     error_codes: list[str] = Field(default_factory=list)
     failing_line: int | None = None
     failed_operation: BuildTestFailedOperation | None = None
@@ -384,6 +501,17 @@ class BuildTestPacketFailure(BaseModel):
     action_trace: list[str] = Field(default_factory=list)
     page_state: BuildTestPacketPageState | None = None
     locator_observations: list[BuildTestPacketLocatorObservation] = Field(default_factory=list)
+
+    @field_validator("navigation_observation", mode="before")
+    @classmethod
+    def drop_unreadable_navigation(cls, value: object) -> NavigationObservation | None:
+        # Secret scrubbing rewrites dict keys, and a rejected record would take the whole packet with it.
+        return recorded_navigation_observation(value)
+
+    @field_serializer("navigation_observation")
+    def keep_unreported_navigation_values(self, value: NavigationObservation | None) -> dict[str, JsonValue] | None:
+        # A null here means the browser did not report the value; exclude_none would drop it from a nested model.
+        return asdict(value) if value is not None else None
 
 
 class BuildTestPacketAiFallbackBlock(BaseModel):
@@ -442,6 +570,9 @@ class BuildTestPacketDownload(BaseModel):
     char_count: int | None = None
     truncated: bool | None = None
     text_layer_problem: str | None = None
+    row_count: int | None = None
+    # Columns that hold no value in any row.
+    empty_columns: list[str] | None = None
     error: RegisteredDownloadTextError | None = None
 
 
@@ -493,7 +624,8 @@ SOLVER_RESULTS: frozenset[str] = frozenset(get_args(SolverResult))
 
 
 class SolverReceipt(BaseModel):
-    """The shared solver's own typed receipt for one ``solve_captcha`` call; ``vendor`` is never page text."""
+    """The shared solver's own typed receipt for one ``solve_captcha`` call; ``vendor`` is never page text, and
+    ``landed_on`` is an address that the solver has cleaned."""
 
     model_config = ConfigDict(extra="ignore", frozen=True)
 
@@ -503,6 +635,13 @@ class SolverReceipt(BaseModel):
     page_state: ChallengePageState = "not_rechecked"
     attempts: str | None = None
     unread: str | None = None
+    landed_on: str | None = None
+    http_status: str | None = None
+    landed_after_click: str | None = None
+    landed_same_page: str | None = None
+    landed_unread: str | None = None
+    turnstiles: str | None = None
+    other_captchas: str | None = None
 
 
 def solver_receipt(value: object) -> SolverReceipt | None:
@@ -575,7 +714,7 @@ def challenge_notices(challenge: ChallengeEffects | None, levers: list[Lever]) -
         if challenge.solver_result == "failed":
             outcome = "raised (see `solver_failure`)"
         elif challenge.solver_result == "not_solved":
-            outcome = "returned `false`, the solver's own report that it did nothing"
+            outcome = "returned `false`, the solver's own report that it has no confirmed solve"
         else:
             outcome = "returned without error, which for either form only means it ran"
         frames = ""
@@ -604,8 +743,8 @@ def challenge_notices(challenge: ChallengeEffects | None, levers: list[Lever]) -
         elif challenge.solver_result == "not_solved":
             outcome = (
                 "this run called `solve_captcha` and the call returned `false`, the solver's own report that "
-                "it cleared nothing; separately, a challenge was recorded for this run, and the call may have run "
-                "before that challenge appeared"
+                "it has no confirmed solve; separately, a challenge was recorded for this run, and the call may have "
+                "run before that challenge appeared"
             )
         elif challenge.solver_result == "failed":
             outcome = "this run called `solve_captcha` and the solver did not clear it"
@@ -629,6 +768,26 @@ def challenge_notices(challenge: ChallengeEffects | None, levers: list[Lever]) -
         # Unread first: a shortened older tool result keeps a notice's first 400 characters.
         if receipt.unread:
             notice += f" Looks that did not finish: `{receipt.unread}`."
+        if receipt.landed_on:
+            clicked = receipt.landed_after_click == "true"
+            when = "after the solver clicked a checkbox" if clicked else "before any click on it"
+            if receipt.landed_same_page == "true":
+                seen = f"The challenge's script left the page, which stayed the same, {when}"
+            elif receipt.landed_same_page == "false":
+                seen = f"The challenge was gone {when}"
+            else:
+                seen = f"The solver clicked {'a checkbox' if clicked else 'nothing'}"
+            if receipt.landed_unread == "true":
+                page_then = f"moved on to the address `{receipt.landed_on}`, which the solver could not check"
+            else:
+                page_then = (
+                    f"had HTTP status `{receipt.http_status or 'unknown'}` and the address `{receipt.landed_on}`"
+                )
+            notice += f" {seen}; the page then {page_then}."
+        if receipt.turnstiles:
+            notice += f" Cloudflare Turnstile widgets at the solver's last look: `{receipt.turnstiles}`."
+        if receipt.other_captchas:
+            notice += f" Other captchas on that page: `{receipt.other_captchas}`."
         if receipt.attempts:
             notice += f" Arms it started, as `arm:result` (a bare arm was cut off): `{receipt.attempts}`."
         notices.append(notice)
@@ -685,6 +844,8 @@ BLOCK_FACT_URL_MAX_CHARS = 2000
 # A notice describing the map must not outgrow the map: nothing downstream bounds omission_notices.
 BLOCK_FACT_SCREEN_NOTICE_MAX_CHARS = 1000
 
+SCREENSHOTS_NOT_KEPT = "Skyvern keeps no screenshots of this organization's runs."
+SCREENSHOT_OMITTED_NOT_KEPT = f"screenshot omitted: {SCREENSHOTS_NOT_KEPT}"
 FAILURE_OMITTED_NONE_RECORDED = "failure omitted: no failed run or failed block was recorded."
 FAILURE_OMITTED_AGENT_STEP_CHILD = (
     "failure omitted: no run failure was recorded; the failed block rows are children of a completed agent_step block."
@@ -907,6 +1068,14 @@ class RecordedBuildTestOutcome(BaseModel):
     observed_page_value_excerpt: str = ""
     key_provenance: dict[str, str] = Field(default_factory=dict)
     ai_fallback_blocks: list[BuildTestPacketAiFallbackBlock] | None = None
+    upstream_outputs_not_supplied: list[UpstreamOutputNotSupplied] = Field(default_factory=list)
+    saved_profile_not_loaded: SavedProfileNotLoaded | None = None
+    started_on_empty_page: bool = False
+    workflow_proxy_not_used: SavedProfileNotLoaded | None = None
+    earlier_steps_not_run: str | None = None
+    missed_fixed_ip: bool = False
+    # The test did not start with what a saved run gives the step, so its failure does not show the step is wrong.
+    failed_after_lacking_start: bool = False
 
     @property
     def structural_key_payload(self) -> dict[str, object] | None:
@@ -2299,7 +2468,7 @@ def _authored_structure_payload_from_workflow(
 
 def _parse_workflow_yaml(workflow_yaml: str) -> object:
     try:
-        return yaml.safe_load(workflow_yaml)
+        return safe_load_no_dates(workflow_yaml)
     except yaml.YAMLError:
         return None
 

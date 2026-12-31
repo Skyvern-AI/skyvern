@@ -3,6 +3,7 @@ from __future__ import annotations
 import asyncio
 import base64
 import contextlib
+import hashlib
 import io
 import os
 import socket
@@ -10,9 +11,10 @@ import time
 import uuid
 import weakref
 from collections import OrderedDict
-from collections.abc import AsyncIterator, Awaitable, Callable
+from collections.abc import AsyncGenerator, AsyncIterator, Awaitable, Callable
 from enum import StrEnum
 from mimetypes import add_type, guess_type
+from pathlib import Path
 from typing import IO, TYPE_CHECKING, Any, cast
 from urllib.parse import urlparse
 
@@ -24,7 +26,8 @@ from boto3.s3.transfer import TransferConfig
 from botocore.exceptions import ClientError, ProfileNotFound
 
 from skyvern.config import settings
-from skyvern.forge.sdk.experimentation.s3_sse_kms import s3_sse_kms_writes_enabled
+from skyvern.exceptions import DownloadCopyError
+from skyvern.forge.sdk.artifact.utils import write_download_copy
 from skyvern.utils.content_disposition import build_attachment_disposition
 
 if TYPE_CHECKING:
@@ -33,8 +36,6 @@ if TYPE_CHECKING:
     from types_boto3_ecs.client import ECSClient
     from types_boto3_s3.client import S3Client
     from types_boto3_secretsmanager.client import SecretsManagerClient
-
-    from skyvern.forge.sdk.experimentation.providers import BaseExperimentationProvider
 
 # Register custom mime types for mimetypes guessing
 add_type("application/json", ".har")
@@ -52,6 +53,7 @@ def _recording_content_type(uri_or_path: str) -> str | None:
 
 
 _S3_OPERATION_RETRIES = 2
+_DOWNLOAD_CHUNK_BYTES = 1024 * 1024
 # get_object on a missing key raises NoSuchKey; head-style paths use 404/NotFound.
 S3_NOT_FOUND_ERROR_CODES = frozenset({"NoSuchKey", "NotFound", "404"})
 # get_object on an object in an archive tier (GLACIER, DEEP_ARCHIVE) that has not been restored.
@@ -154,6 +156,8 @@ _COMPOSE_GEN_META_KEY = "skyvern-compose-gen"
 # stops leaked/extension-changed keys from accumulating. A miss just forces a safe full reseed next step.
 _COMPOSE_STATE_MAX_ENTRIES = 512
 _COMPOSE_STATE_TTL_SECONDS = 30 * 60
+_PART_UPLOAD_TIMEOUT_SECONDS = 60
+_ABORT_TIMEOUT_SECONDS = 10
 
 
 class ComposeUnsupportedError(Exception):
@@ -401,9 +405,7 @@ class AsyncAWSClient:
         endpoint_url: str | None = None,
         profile_name: str | None = None,
         endpoint_resolved_ips: tuple[str, ...] | None = None,
-        sse_kms_flag_provider: BaseExperimentationProvider | None = None,
     ) -> None:
-        self._sse_kms_flag_provider = sse_kms_flag_provider
         self.region_name = region_name or settings.AWS_REGION
         # An empty endpoint_url must behave like an unset one: botocore raises
         # "ValueError: Invalid endpoint:" on "", and callers can reach here with a field that
@@ -676,7 +678,7 @@ class AsyncAWSClient:
             AWSClientType.BATCH, region_name=self.region_name, endpoint_url=self._endpoint_url, config=self._config
         )
 
-    async def sse_kms_args(self, bucket: str) -> dict[str, Any]:
+    def sse_kms_args(self, bucket: str) -> dict[str, Any]:
         # Clients with their own credentials, profile or endpoint write as someone our key does not belong to.
         key_id = settings.AWS_S3_SSE_KMS_KEY_ID
         if (
@@ -691,8 +693,6 @@ class AsyncAWSClient:
                 settings.AWS_S3_BUCKET_UPLOADS,
             )
         ):
-            return {}
-        if not await s3_sse_kms_writes_enabled(self._sse_kms_flag_provider):
             return {}
         return {"ServerSideEncryption": "aws:kms", "SSEKMSKeyId": key_id, "BucketKeyEnabled": True}
 
@@ -782,7 +782,7 @@ class AsyncAWSClient:
                 extra_args: dict[str, Any] = {"Tagging": self._create_tag_string(tags)} if tags else {}
                 if effective_content_type:
                     extra_args["ContentType"] = effective_content_type
-                extra_args.update(await self.sse_kms_args(parsed_uri.bucket))
+                extra_args.update(self.sse_kms_args(parsed_uri.bucket))
                 await client.put_object(
                     Body=data,
                     Bucket=parsed_uri.bucket,
@@ -847,7 +847,7 @@ class AsyncAWSClient:
         parsed = S3Uri(uri)
 
         async def _put() -> None:
-            sse_args = await self.sse_kms_args(parsed.bucket)
+            sse_args = self.sse_kms_args(parsed.bucket)
             async with self._s3_client() as client:
                 try:
                     await client.put_object(
@@ -871,6 +871,81 @@ class AsyncAWSClient:
                         raise ValueError("existing object differs from the confirmed download") from None
 
         await self._s3_with_retry("put_file_if_absent", _put)
+
+    async def put_parts_if_absent(
+        self,
+        uri: str,
+        parts: AsyncGenerator[bytes],
+        size: int,
+        checksum: str,
+        storage_class: S3StorageClass,
+    ) -> None:
+        """put_file_if_absent for an object too large for memory: one part is held at a time.
+
+        Nothing is stored when parts raises. checksum is the SHA-256 of the whole object, which parts must verify.
+        """
+        parsed = S3Uri(uri)
+        target = {"Bucket": parsed.bucket, "Key": parsed.key}
+        sse_args = self.sse_kms_args(parsed.bucket)
+
+        async def _call(operation: str, **kwargs: Any) -> Any:
+            async def _op() -> Any:
+                # A client per request: a large upload can outlive the credentials it started with.
+                async with self._s3_client() as client:
+                    return await getattr(client, operation)(**target, **kwargs)
+
+            async with asyncio.timeout(_PART_UPLOAD_TIMEOUT_SECONDS):
+                return await self._s3_with_retry(operation, _op, uri=uri)
+
+        async def _abort(upload_id: str) -> None:
+            # Never raises: a refused abort leaves the parts to the bucket's lifecycle rule.
+            with contextlib.suppress(Exception):
+                async with asyncio.timeout(_ABORT_TIMEOUT_SECONDS), self._s3_client() as client:
+                    await self._abort_compose(client, parsed, upload_id)
+
+        async with contextlib.aclosing(parts):
+            created = await _call(
+                "create_multipart_upload",
+                ChecksumAlgorithm="SHA256",
+                Metadata={"sha256_checksum": checksum},
+                StorageClass=str(storage_class),
+                **sse_args,
+            )
+            upload_id = created["UploadId"]
+            completed = False
+            try:
+                uploaded: list[dict[str, Any]] = []
+                async for part in parts:
+                    number = len(uploaded) + 1
+                    digest = base64.b64encode(hashlib.sha256(part).digest()).decode("ascii")
+                    stored = await _call(
+                        "upload_part", UploadId=upload_id, PartNumber=number, Body=part, ChecksumSHA256=digest
+                    )
+                    uploaded.append({"PartNumber": number, "ETag": stored["ETag"], "ChecksumSHA256": digest})
+                    # Freed before the next part is asked for, or two would be held.
+                    del part
+                try:
+                    await _call(
+                        "complete_multipart_upload",
+                        UploadId=upload_id,
+                        MultipartUpload={"Parts": uploaded},
+                        IfNoneMatch="*",
+                    )
+                    completed = True
+                except Exception as exc:
+                    # Either the object was already there, or the answer to a Complete that worked was lost.
+                    try:
+                        existing = await _call("head_object")
+                    except Exception:
+                        raise exc from None
+                    if (
+                        existing.get("ContentLength") != size
+                        or existing.get("Metadata", {}).get("sha256_checksum") != checksum
+                    ):
+                        raise ValueError("existing object differs from the confirmed download") from None
+            finally:
+                if not completed:
+                    await asyncio.shield(_abort(upload_id))
 
     async def upload_file_stream(
         self,
@@ -896,7 +971,7 @@ class AsyncAWSClient:
                     extra_args["ContentType"] = effective_content_type
                 if tags:
                     extra_args["Tagging"] = self._create_tag_string(tags)
-                extra_args.update(await self.sse_kms_args(parsed_uri.bucket))
+                extra_args.update(self.sse_kms_args(parsed_uri.bucket))
                 await client.upload_fileobj(
                     file_obj,
                     parsed_uri.bucket,
@@ -1019,7 +1094,7 @@ class AsyncAWSClient:
                                     fb_ct = _recording_content_type(uri)
                                     if fb_ct:
                                         fb_extra["ContentType"] = fb_ct
-                                    fb_extra.update(await self.sse_kms_args(parsed_uri.bucket))
+                                    fb_extra.update(self.sse_kms_args(parsed_uri.bucket))
                                     await client.upload_fileobj(
                                         reader,
                                         parsed_uri.bucket,
@@ -1134,7 +1209,7 @@ class AsyncAWSClient:
         reseed_ct = _recording_content_type(uri)
         if reseed_ct:
             reseed_extra["ContentType"] = reseed_ct
-        reseed_extra.update(await self.sse_kms_args(parsed_uri.bucket))
+        reseed_extra.update(self.sse_kms_args(parsed_uri.bucket))
         await client.upload_fileobj(
             reader,
             parsed_uri.bucket,
@@ -1197,7 +1272,7 @@ class AsyncAWSClient:
             raise ComposeUnsupportedError()
         token = uuid.uuid4().hex
         create_ct = _recording_content_type(uri)  # set on create so S3 carries it onto the completed object
-        sse_args = await self.sse_kms_args(parsed_uri.bucket)
+        sse_args = self.sse_kms_args(parsed_uri.bucket)
         try:
             create = await client.create_multipart_upload(
                 Bucket=parsed_uri.bucket,
@@ -1424,7 +1499,7 @@ class AsyncAWSClient:
                     guessed_type, _ = guess_type(file_path)
                     if guessed_type:
                         extra_args["ContentType"] = guessed_type
-                extra_args.update(await self.sse_kms_args(parsed_uri.bucket))
+                extra_args.update(self.sse_kms_args(parsed_uri.bucket))
                 await client.upload_file(
                     Filename=file_path,
                     Bucket=parsed_uri.bucket,
@@ -1452,7 +1527,12 @@ class AsyncAWSClient:
             async with self._s3_client() as client:
                 parsed_uri = S3Uri(uri)
                 response = await client.get_object(Bucket=parsed_uri.bucket, Key=parsed_uri.key)
-                data = await response["Body"].read()
+                try:
+                    data = await response["Body"].read()
+                except BaseException:
+                    # aiohttp buffers the rest of an abandoned body in memory until the last byte has come.
+                    response["Body"].close()
+                    raise
                 if on_version is not None and (etag := response.get("ETag")):
                     on_version(etag)
                 return data
@@ -1465,6 +1545,25 @@ class AsyncAWSClient:
             if raise_on_error and not self._is_not_found_error(e):
                 raise
             return None
+
+    async def download_file_to_path(self, uri: str, path: Path) -> bool:
+        """Stream the object to ``path``; False, after logging, when it cannot be read. A failed local write raises."""
+
+        async def _op() -> None:
+            stream = await self.open_download_stream(uri)
+            try:
+                await write_download_copy(stream.iter_chunks(_DOWNLOAD_CHUNK_BYTES), path, Path(uri).name)
+            finally:
+                await stream.aclose()
+
+        try:
+            await self._s3_with_retry("download", _op, uri=uri)
+        except DownloadCopyError:
+            raise
+        except Exception as e:
+            self.log_download_failure(e, uri)
+            return False
+        return True
 
     def log_download_failure(self, error: Exception, uri: str) -> None:
         """Log a failed object read; call it from the ``except`` block so a real failure keeps its traceback."""

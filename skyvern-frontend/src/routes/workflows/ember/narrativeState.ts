@@ -503,7 +503,8 @@ export interface TurnNarrativeState {
       | "declined"
       | "signed_in"
       | "not_admitted"
-      | "user_message";
+      | "user_message"
+      | "code_submitted";
     credentialId: string | null;
     name?: string;
     siteAnswer?: CredentialSiteAnswer;
@@ -678,7 +679,8 @@ export function parseCredentialPause(
     outcome !== "declined" &&
     outcome !== "signed_in" &&
     outcome !== "not_admitted" &&
-    outcome !== "user_message"
+    outcome !== "user_message" &&
+    outcome !== "code_submitted"
   ) {
     return null;
   }
@@ -1023,6 +1025,7 @@ const ACTIVITY_TOOL_DISPLAY_LABELS: Record<string, string> = {
   resume_account_group: "Reviewing a resume with you",
   check_back_on_run_group: "Scheduling a later look at the group runs",
   delete_saved_credentials: "Reviewing a credential deletion with you",
+  copy_saved_workflow: "Reviewing an agent copy with you",
 };
 
 // What kind of work a call did, for the activity log's per-step rollup. Keyed
@@ -1093,6 +1096,7 @@ const TOOL_CALL_KINDS: Record<string, ToolCallKind> = {
   resume_account_group: "other",
   check_back_on_run_group: "other",
   delete_saved_credentials: "other",
+  copy_saved_workflow: "other",
 };
 
 export function toolCallKind(toolName: string): ToolCallKind {

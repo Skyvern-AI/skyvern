@@ -4,6 +4,7 @@ import type {
   RestoreResult,
 } from "../editor/editorStateSnapshot";
 import { ATTACHMENT_SIZE_LIMIT_BYTES } from "./attachmentLimits";
+import { toBackendYaml } from "@/util/backendYaml";
 import { bidiIsolate } from "@/util/bidiText";
 import { flushBufferedEditorEdits } from "@/hooks/useDeferredLockedEdit";
 import { hashKey } from "@tanstack/react-query";
@@ -83,8 +84,7 @@ import {
   ExclamationTriangleIcon,
   DownloadIcon,
 } from "@radix-ui/react-icons";
-import { createPortal } from "react-dom";
-import { stringify as convertToYAML } from "yaml";
+import { createPortal, flushSync } from "react-dom";
 import { useWorkflowHasChangesStore } from "@/store/WorkflowHasChangesStore";
 import { useWorkflowTitleStore } from "@/store/WorkflowTitleStore";
 import { useEmberActionStore } from "@/store/useEmberActionStore";
@@ -112,7 +112,11 @@ import {
   WorkflowApiResponse,
   WorkflowSettings,
 } from "@/routes/workflows/types/workflowTypes";
-import { getUploadTypeRejection } from "@/util/getErrorDetail";
+import {
+  getErrorCode,
+  getErrorDetail,
+  getUploadTypeRejection,
+} from "@/util/getErrorDetail";
 import { reviewBaselineFromSaveData } from "@/routes/workflows/editor/workflowVersionFromSaveData";
 import { describeRecordedAction } from "@/routes/workflows/workflowBlockUtils";
 import {
@@ -154,6 +158,7 @@ import {
   EmberCredentialRequiredUpdate,
   EmberCredentialGenerateResult,
   EmberCredentialResponseResult,
+  ManagedAddressSetup,
   EmberCredentialPauseResolvedUpdate,
   CredentialSiteAnswer,
   CredentialSiteQuestion,
@@ -166,6 +171,7 @@ import {
   EmberAudioUploadResponse,
   QuestionInteraction,
   SkillWriteReview,
+  WorkflowCopyReview,
   QuestionResponse,
   EmberQuestionRequired,
   EmberQuestionResolved,
@@ -187,7 +193,7 @@ import {
   TEMPLATE_GUIDANCE_MESSAGE_ID,
   TEMPLATE_INPUTS_MESSAGE_ID,
 } from "../templateGuidance";
-import { TemplateInputsCard } from "./cards/TemplateInputsCard";
+import { CopyInputsCard } from "./cards/TemplateInputsCard";
 import { useMountEffect } from "@/hooks/useMountEffect";
 import { SelectedBlockChip } from "./SelectedBlockChip";
 import { readSelectedBlockLabel } from "./selectedBlockLabel";
@@ -208,6 +214,7 @@ import {
 import { AgentStepCallsLoaderContext } from "./agentStepCallsLoader";
 import { credentialAnchorToolCallId } from "./turnCardPlacement";
 import { EmberMarkdown } from "./EmberMarkdown";
+import { FeedbackRefusedError } from "@/components/feedback/FeedbackRefusedError";
 import { FeedbackThumbs } from "@/components/feedback/FeedbackThumbs";
 import {
   EmberWorkingStatus,
@@ -224,6 +231,10 @@ import {
   fetchWorkflowRunById,
   useWorkflowRunQuery,
 } from "../hooks/useWorkflowRunQuery";
+import {
+  blankedHeadersToast,
+  convertForDuplicate,
+} from "../hooks/useWorkflowRowActions";
 import { runIsLogicallyFinal } from "@/routes/workflows/workflowRun/runRetryState";
 import { useHistoryLoad } from "./useHistoryLoad";
 import { ConfirmCard, shouldShowConfirmCard } from "./cards/ConfirmCard";
@@ -250,6 +261,11 @@ import {
   SkillWriteReceipt,
   SkillWriteReviewCard,
 } from "./cards/SkillWriteCard";
+import {
+  WorkflowCopyReceipt,
+  WorkflowCopyReviewCard,
+  type CreateWorkflow,
+} from "./cards/WorkflowCopyCard";
 import { SkillToken } from "./SkillToken";
 import {
   pickedSkill as pickedSkillOfTurn,
@@ -267,7 +283,7 @@ import {
 } from "./cards/QuestionTray";
 import { useQuestionStepper } from "./useQuestionStepper";
 import { questionLayout, useQuestionCardVisible } from "./questionLayout";
-import { isPlainQuestion } from "./cards/questionAnswers";
+import { copyAnswerFailure, isPlainQuestion } from "./cards/questionAnswers";
 import { WorkPlanCard } from "./cards/WorkPlanCard";
 import { chatShowsRunGroup } from "./cards/runGroup";
 import { nextAnsweringMessage, previousAskingMessage } from "./cardAdjacency";
@@ -308,6 +324,7 @@ import {
   type CredentialRequiredReason,
   type CredentialPauseHistorical,
   type CredentialStepPresentation,
+  type OneTimeCodeOffer,
   type ResolvedCredentialCopy,
   resolvedCredentialCopy,
   UPDATE_ASK_REASONS,
@@ -558,6 +575,8 @@ const isReplaceableInterruptedRow = (
   outcome?.terminal_reason === INTERRUPTED_TERMINAL_REASON &&
   outcome.interrupted_row_final !== true;
 const SEND_FAILED_MESSAGE = "Sorry, I encountered an error. Please try again.";
+// The server refuses Ember with this code; its detail is the sentence for the person.
+const EMBER_OFF_CODE = "ember_off";
 // A severed stream is usually the client losing the network, so recovery reads
 // fail too. Few enough that an offline user gets the plain failure back in
 // seconds; more than one so a single blip does not end a live recovery.
@@ -1352,6 +1371,17 @@ type CredentialResolution = CredentialPauseHistorical & {
 // Per turn: a login saved after the turn's card ended, sent to Ember as a message.
 type LateSavedLogins = Record<string, { credentialId: string; name?: string }>;
 
+// The server records an update card's answer as the turn's own only for a sign-in the user did
+// themselves, a code they entered, or a login chosen on an email-setup card.
+const answersTurnAsk = (
+  reason: string,
+  outcome: CredentialPauseHistorical["outcome"],
+) =>
+  !UPDATE_ASK_REASONS.includes(reason) ||
+  outcome === "signed_in" ||
+  outcome === "code_submitted" ||
+  (reason === "credential_email_setup" && outcome === "connected");
+
 const takesLateSavedLogin = (outcome: CredentialPauseHistorical["outcome"]) =>
   outcome === "timeout" || outcome === "user_message";
 
@@ -1634,7 +1664,7 @@ interface EmberChatProps {
   isLiveBrowserReady?: boolean;
   browserStartFailure?: BrowserStartFailure | null;
   initialMessage?: string;
-  /** Assistant-authored first message shown when a template copy opens. */
+  /** Set when a template copy opens: what the agent does, above the card with its inputs. */
   templateGuidance?: string;
   onTemplateGuidanceShown?: () => void;
   /** Files uploaded before the handoff; sent with the initial message. */
@@ -1839,7 +1869,7 @@ function DemonstrationOfferCard({
   onStart,
 }: {
   disabled: boolean;
-  disabledReason: string;
+  disabledReason: ReactNode;
   onStart: () => void;
 }) {
   const demonstratesComputer = useDemonstratesComputer();
@@ -1971,6 +2001,10 @@ export function EmberChat({
             content: templateGuidance,
             kind: "status_notice" as const,
           },
+        ]
+      : []),
+    ...(templateGuidance !== undefined
+      ? [
           {
             id: TEMPLATE_INPUTS_MESSAGE_ID,
             sender: "ai" as const,
@@ -2011,7 +2045,7 @@ export function EmberChat({
   const templateGuidanceShownRef = useRef(onTemplateGuidanceShown);
   templateGuidanceShownRef.current = onTemplateGuidanceShown;
   useMountEffect(() => {
-    if (templateGuidance) templateGuidanceShownRef.current?.();
+    if (templateGuidance !== undefined) templateGuidanceShownRef.current?.();
   });
   const [workPlan, setWorkPlan] = useState<string[]>([]);
   const [proposedWorkflow, setProposedWorkflow] =
@@ -2310,6 +2344,10 @@ export function EmberChat({
       string,
       { busy: boolean; notFoundHost?: string; saveFailed?: boolean }
     >
+  >({});
+  // Status only, per card; the code itself is never kept here.
+  const [oneTimeCodes, setOneTimeCodes] = useState<
+    Record<string, Omit<OneTimeCodeOffer, "onSubmit">>
   >({});
   // Terminal asks whose auto-continue send failed: the optimistic "connected"
   // receipt is rolled back and the ask is forced actionable again (it is no
@@ -3320,12 +3358,19 @@ export function EmberChat({
   const respondToCredentialPause = useCallback(
     async (
       frame: EmberCredentialRequiredUpdate,
-      action: "connected" | "skip" | "signing_in" | "signed_in" | "generate",
+      action:
+        | "connected"
+        | "skip"
+        | "signing_in"
+        | "signed_in"
+        | "generate"
+        | "one_time_code",
       credentialId?: string,
       name?: string,
       siteAnswer?: CredentialSiteAnswer,
       question?: CredentialSiteQuestion,
       onPauseGone?: (status: number | undefined, toComposer: boolean) => void,
+      oneTimeCode?: string,
     ): Promise<EmberCredentialResponseResult | undefined> => {
       const generation = recoveryGeneration.current;
       const navEpoch = chatNavEpochRef.current;
@@ -3425,6 +3470,9 @@ export function EmberChat({
               credential_id: action === "connected" ? credentialId : undefined,
               ...(action === "connected" ? { asks_site: true } : {}),
               ...(siteAnswer ? { site_answer: siteAnswer } : {}),
+              ...(action === "one_time_code"
+                ? { one_time_code: oneTimeCode }
+                : {}),
             },
           );
           // A backend that predates sign-in answers 204 with no body.
@@ -3464,7 +3512,8 @@ export function EmberChat({
         if (
           action === "signing_in" ||
           result.result === "no_sign_in_found" ||
-          result.result === "save_failed"
+          result.result === "save_failed" ||
+          (action === "one_time_code" && result.result !== "code_submitted")
         ) {
           return result;
         }
@@ -3507,7 +3556,9 @@ export function EmberChat({
                 ? { outcome: "connected", credentialId, name, ...siteFacts }
                 : action === "signed_in"
                   ? { outcome: "signed_in" }
-                  : { outcome: "skipped" };
+                  : action === "one_time_code"
+                    ? { outcome: "code_submitted" }
+                    : { outcome: "skipped" };
         // The waiter's credential_pause_resolved frame can land first and carries the admitted verdict.
         setPauseCardResolutions((prev) =>
           prev[frame.resume_token]
@@ -3515,11 +3566,8 @@ export function EmberChat({
             : withCappedResolution(prev, frame.resume_token, resolution),
         );
         // An update card fixes the credential the turn already chose, so the turn's answer stays put
-        // unless the user signed in themselves, which the server records as the turn's answer.
-        if (
-          !UPDATE_ASK_REASONS.includes(frame.reason) ||
-          resolution.outcome === "signed_in"
-        ) {
+        // unless the server records this one as the turn's answer.
+        if (answersTurnAsk(frame.reason, resolution.outcome)) {
           setCredentialResolutions((prev) =>
             withCappedResolution(prev, frame.turn_id, resolution),
           );
@@ -3541,6 +3589,15 @@ export function EmberChat({
         if (endedPauseStatus !== undefined) {
           fallBackFromEndedPause(endedPauseStatus);
           return;
+        }
+        // Only these answers come before a code is used; after any other, or none, the card cannot say.
+        if (
+          action === "one_time_code" &&
+          ![403, 404, 410, 422, 503].includes(
+            (isAxiosError(error) && error.response?.status) || 0,
+          )
+        ) {
+          return { result: "code_unknown" };
         }
         // Generate is never retried: the save may have gone through, so read the card back instead.
         if (action === "generate") {
@@ -3610,6 +3667,27 @@ export function EmberChat({
       updateRegistration,
     ],
   );
+  const checkEmailSetup = useCallback(
+    async (
+      frame: EmberCredentialRequiredUpdate,
+    ): Promise<ManagedAddressSetup> => {
+      const client = await getClient(credentialGetter, "sans-api-v1");
+      const response = await client.post<EmberCredentialResponseResult>(
+        `${EMBER_API_PREFIX}/credential-response`,
+        {
+          turn_id: frame.turn_id,
+          ember_chat_id: emberChatIdOf(frame),
+          resume_token: frame.resume_token,
+          action: "check_email_setup",
+        },
+      );
+      if (!response.data?.email_setup) {
+        throw new Error("The response carried no email setup");
+      }
+      return response.data.email_setup;
+    },
+    [credentialGetter],
+  );
   const startManualSignIn = useCallback(
     async (frame: EmberCredentialRequiredUpdate) => {
       const result = await respondToCredentialPause(frame, "signing_in");
@@ -3645,6 +3723,40 @@ export function EmberChat({
               ? (result.host ?? undefined)
               : undefined,
           saveFailed: result?.result === "save_failed",
+        },
+      }));
+    },
+    [respondToCredentialPause],
+  );
+  const submitOneTimeCode = useCallback(
+    async (frame: EmberCredentialRequiredUpdate, code: string) => {
+      const token = frame.resume_token;
+      setOneTimeCodes((prev) => ({ ...prev, [token]: { busy: true } }));
+      const result = await respondToCredentialPause(
+        frame,
+        "one_time_code",
+        undefined,
+        undefined,
+        undefined,
+        undefined,
+        undefined,
+        code,
+      );
+      // No result means the code was not used, so the box stays for another try.
+      setOneTimeCodes((prev) => ({
+        ...prev,
+        [token]: {
+          busy: false,
+          failed:
+            !result || result.result === "code_submitted"
+              ? undefined
+              : result.result === "code_not_accepted"
+                ? "not_accepted"
+                : result.result === "code_expired"
+                  ? "expired"
+                  : result.result === "code_unavailable"
+                    ? "unavailable"
+                    : "unknown",
         },
       }));
     },
@@ -3827,7 +3939,7 @@ export function EmberChat({
       setCredentialModalOpen(false);
       // Refresh the picker's cached list so a still-live ask can offer the just-created credential.
       setCredentialsReloadKey((key) => key + 1);
-      if (!ctx) return;
+      if (!ctx || ctx.frame?.reason === "credential_email_setup") return;
       if (ctx.frame) {
         const frame = ctx.frame;
         // The pause ended while the form was open, so the login goes to Ember as the next message.
@@ -3887,6 +3999,7 @@ export function EmberChat({
     ],
   );
   const textareaRef = useRef<HTMLTextAreaElement | null>(null);
+  const composerHintCopyRef = useRef<HTMLSpanElement>(null);
   const { getSaveData } = useWorkflowHasChangesStore();
   const saveDataGetter = useRef(getSaveData);
   saveDataGetter.current = getSaveData;
@@ -3951,6 +4064,12 @@ export function EmberChat({
     const textarea = textareaRef.current;
     if (!textarea) return;
 
+    // The field is one line high while it measures itself. The chat is taller
+    // for that moment, and Safari and Firefox scroll it up.
+    const chat = scrollRef.current;
+    const chatTop = chat?.scrollTop ?? 0;
+    if (composerHintCopyRef.current)
+      composerHintCopyRef.current.hidden = Boolean(textarea.value);
     textarea.style.height = "auto";
     if (!textarea.value) {
       textarea.style.overflowY = "hidden";
@@ -3960,7 +4079,9 @@ export function EmberChat({
     const newHeight = Math.min(textarea.scrollHeight, 150);
     textarea.style.height = `${newHeight}px`;
     textarea.style.overflowY = newHeight >= 150 ? "auto" : "hidden";
-  }, []);
+    // Setting the same place again would stop a smooth scroll.
+    if (chat && chat.scrollTop !== chatTop) chat.scrollTop = chatTop;
+  }, [scrollRef]);
 
   useEffect(() => {
     adjustTextareaHeight();
@@ -5842,7 +5963,7 @@ export function EmberChat({
           if (options?.applied && !options.keepLocalGraph) {
             reconcileYamlDraftAfterGraphChange(() => {
               const definition = convert(workflow).workflow_definition;
-              return convertToYAML(
+              return toBackendYaml(
                 buildWorkflowYamlDocument({
                   workflow,
                   settings:
@@ -6532,20 +6653,23 @@ export function EmberChat({
     ],
   );
   reconcileCanonicalWorkflowRef.current = reconcileCanonicalWorkflow;
+  const captureTurnSnapshot = useCallback((): TurnSnapshot => {
+    const saveData = saveDataGetter.current();
+    return {
+      snapshot: captureEmberEditorState(editorSnapshotCaptureRef.current),
+      settings: structuredClone(saveData?.settings),
+      reviewBaseline: saveData
+        ? reviewBaselineFromSaveData(saveData)
+        : undefined,
+      hadStagedDraft: false,
+      workflowPersisted: false,
+      titlePersisted: false,
+    };
+  }, []);
   // The canvas is snapshotted before the first draft lands so a failed or rejected turn restores it.
   applyInFlightDraftRef.current = (draft, turnId, reservation, recovery) => {
     if (recovery && !recovery.rollback) {
-      const saveData = saveDataGetter.current();
-      recovery.rollback = {
-        snapshot: captureEmberEditorState(editorSnapshotCaptureRef.current),
-        settings: structuredClone(saveData?.settings),
-        reviewBaseline: saveData
-          ? reviewBaselineFromSaveData(saveData)
-          : undefined,
-        hadStagedDraft: false,
-        workflowPersisted: false,
-        titlePersisted: false,
-      };
+      recovery.rollback = captureTurnSnapshot();
       turnSnapshots.current.set(turnId, recovery.rollback);
     }
     if (
@@ -7117,6 +7241,21 @@ export function EmberChat({
     [credentialGetter],
   );
 
+  const deleteUnsentAttachment = useCallback(
+    async (attached: EmberAttachedFile) => {
+      if (await removeUnsentUpload(attached.file_id)) return;
+      // The upload is still stored, so the chip comes back rather than leaving a
+      // file nothing can reach.
+      reclaimingFiles.current.delete(attached.file_id);
+      returnFilesToTray([attached]);
+      toast({
+        title: "Could not remove file",
+        description: `${attached.filename} is still attached. Try removing it again.`,
+      });
+    },
+    [removeUnsentUpload, returnFilesToTray],
+  );
+
   const removeUnsentUploadRef = useRef(removeUnsentUpload);
   removeUnsentUploadRef.current = removeUnsentUpload;
   const returnFilesToTrayRef = useRef(returnFilesToTray);
@@ -7291,16 +7430,22 @@ export function EmberChat({
         throw new Error("No chat to rate");
       }
       const client = await getClient(credentialGetter, "sans-api-v1");
-      const response = await client.post<EmberMessageFeedbackResponse>(
-        `${EMBER_API_PREFIX}/message-feedback`,
-        {
-          ember_chat_id: chatId,
-          ember_chat_message_id: target.messageId ?? null,
-          turn_id: target.turnId ?? null,
-          rating,
-          reason: reason ?? null,
-        },
-      );
+      const response = await client
+        .post<EmberMessageFeedbackResponse>(
+          `${EMBER_API_PREFIX}/message-feedback`,
+          {
+            ember_chat_id: chatId,
+            ember_chat_message_id: target.messageId ?? null,
+            turn_id: target.turnId ?? null,
+            rating,
+            reason: reason ?? null,
+          },
+        )
+        .catch((error: unknown) => {
+          throw getErrorCode(error) === EMBER_OFF_CODE
+            ? new FeedbackRefusedError(getErrorDetail(error))
+            : error;
+        });
       setMessages((prev) =>
         prev.map((message) =>
           message.id === localMessageId
@@ -7818,7 +7963,9 @@ export function EmberChat({
       setMessages((prev) => prev.filter((message) => message.id !== messageId));
     },
   });
-  const demonstrationUnavailable = demonstrationRecorder.unavailable;
+  const demonstrationUnavailableReason =
+    demonstrationRecorder.unavailableReason;
+  const demonstrationUnavailable = demonstrationUnavailableReason !== undefined;
   const isDemonstrating = demonstrationRecorder.phase !== "idle";
   // Busy without an id is the gap before recording starts. Done's send keeps the
   // id until Ember's turn ends, and Editor should be back for that build.
@@ -8259,8 +8406,16 @@ export function EmberChat({
   const handleQuestionAnswer = useCallback(
     async (
       interaction: QuestionInteraction,
-      response: QuestionResponse | { credential_ids: string[] },
+      response:
+        | QuestionResponse
+        | { credential_ids: string[] }
+        | { yaml_definition: string },
       path = `${EMBER_API_PREFIX}/question-response`,
+      // A caller that passes these reports a failure itself, so no toast is shown here.
+      report?: {
+        onRecorded: (recorded: QuestionInteraction) => void;
+        onFailed: (error: unknown) => void;
+      },
     ) => {
       if (!emberChatId || submittingQuestion.current || acceptUnresolved)
         return false;
@@ -8288,6 +8443,8 @@ export function EmberChat({
           interaction_id: interaction.interaction_id,
           ...response,
         });
+        // The turn can end before this answer arrives, and the caller still needs the result.
+        report?.onRecorded(accepted.data);
         if (
           !isEmberTurnCurrent(reservation) ||
           emberChatIdRef.current !== emberChatId
@@ -8315,13 +8472,18 @@ export function EmberChat({
           );
         }
         return true;
-      } catch {
+      } catch (error) {
+        report?.onFailed(error);
         if (!isEmberTurnCurrent(reservation)) return false;
-        toast({
-          title: "Could not send your response",
-          description: "Please check the question and try again.",
-          variant: "destructive",
-        });
+        if (!report)
+          toast({
+            title: "Could not send your response",
+            description:
+              getErrorCode(error) === EMBER_OFF_CODE
+                ? getErrorDetail(error)
+                : "Please check the question and try again.",
+            variant: "destructive",
+          });
         // A lost response may still have been accepted, so return only once history says what happened.
         if (emberChatIdRef.current === emberChatId)
           await loadChatInPlace(emberChatId);
@@ -8340,6 +8502,71 @@ export function EmberChat({
       startRecoveryPoll,
     ],
   );
+
+  const copyInFlight = useRef(false);
+  const [copyingInteractionId, setCopyingInteractionId] = useState<
+    string | null
+  >(null);
+  const makeWorkflowCopy = async (
+    interaction: QuestionInteraction,
+    createWorkflow: CreateWorkflow,
+  ) => {
+    const review = interaction.workflow_copy_review;
+    if (!review || copyInFlight.current) return;
+    copyInFlight.current = true;
+    setCopyingInteractionId(interaction.interaction_id);
+    const stops = stopCount.current;
+    const stillWanted = () =>
+      composerMountedRef.current &&
+      emberChatIdRef.current === emberChatId &&
+      stopCount.current === stops &&
+      !stoppedTurnIds.current.has(interaction.turn_id);
+    try {
+      const client = await getClient(credentialGetter);
+      const { data: source } = await client.get<WorkflowApiResponse>(
+        `/workflows/${review.workflow_permanent_id}`,
+      );
+      if (!stillWanted()) return;
+      const { request, blankedHeaderNames } = convertForDuplicate(source);
+      // The mutation shows its own failure toast.
+      await createWorkflow({
+        ...request,
+        _note: blankedHeadersToast(blankedHeaderNames, "duplicate"),
+        _save: async (yaml) => {
+          let copied: WorkflowCopyReview | undefined;
+          let refusal: string | undefined;
+          await handleQuestionAnswer(
+            interaction,
+            { yaml_definition: yaml },
+            `${EMBER_API_PREFIX}/workflow-copy`,
+            {
+              onRecorded: (recorded) => {
+                copied = recorded.workflow_copy_review;
+              },
+              onFailed: (error) => {
+                refusal = copyAnswerFailure(error);
+              },
+            },
+          );
+          // After a Stop the copy is still saved, and the card's receipt links it.
+          if (!stillWanted()) return null;
+          const failure = refusal ?? copied?.failure;
+          if (failure) throw new Error(failure);
+          return copied?.copy_workflow_permanent_id ?? null;
+        },
+      }).catch(() => undefined);
+    } catch (error) {
+      if (!stillWanted()) return;
+      toast({
+        variant: "destructive",
+        title: "Agent not copied",
+        description: getErrorDetail(error) ?? "The agent could not be read.",
+      });
+    } finally {
+      copyInFlight.current = false;
+      setCopyingInteractionId(null);
+    }
+  };
 
   const navigateDemonstration = useCallback(
     (url: string) => {
@@ -9147,7 +9374,8 @@ export function EmberChat({
           !item.account_group_cancel &&
           !item.account_group_resume &&
           !item.credential_delete_review &&
-          !item.skill_write_review,
+          !item.skill_write_review &&
+          !item.workflow_copy_review,
       );
       // The composer is the text field for the question on screen, so Enter steps through the
       // tray and the last step sends every part's answer together.
@@ -9710,7 +9938,7 @@ export function EmberChat({
             ...saveData,
             definitionVersion: saveData.workflowDefinitionVersion,
           });
-          workflowYaml = convertToYAML(document);
+          workflowYaml = toBackendYaml(document);
           editorSettingsDigest = withheldEmberSettingsDigest(snapshot);
           submittedSettings = structuredClone(saveData.settings);
           pendingSubmitSettings.current = submittedSettings;
@@ -9737,6 +9965,42 @@ export function EmberChat({
             console.warn("Failed to upload dictation audio:", error);
           }
         }
+
+        const applySavedDraft = (
+          saved: WorkflowApiResponse,
+          ownerTurnId: string | null,
+        ) => {
+          // The editor is locked during a turn, so own edits are older than this turn's draft and part of it.
+          const editedSinceDraft =
+            ownerTurnId !== streamTurnId &&
+            useWorkflowTitleStore.getState().emberMetadataEdits[
+              workflowPermanentId
+            ]?.graphEdited === true;
+          const draftWasShown =
+            ownerTurnId !== null &&
+            turnSnapshots.current.get(ownerTurnId)?.hadStagedDraft === true;
+          if (editedSinceDraft && !draftWasShown) return;
+          let applied = false;
+          // Rendered at once, because the snapshot below reads the canvas of the last render.
+          flushSync(() => {
+            applied = applyWorkflowUpdate(
+              saved,
+              {
+                persisted: true,
+                applied: true,
+                fresh: true,
+                keepLocalGraph: editedSinceDraft,
+              },
+              reservation,
+              submittedSettings,
+            );
+          });
+          if (!applied) return;
+          // A later draft of this turn builds on the saved version, so its Reject returns to that one.
+          canonicalAtSubmit = saved;
+          if (submittedSnapshot)
+            Object.assign(submittedSnapshot, captureTurnSnapshot());
+        };
 
         const handleProcessingUpdate = (payload: EmberProcessingUpdate) => {
           const pendingId = pendingMessageId.current;
@@ -10151,6 +10415,7 @@ export function EmberChat({
             keep_pending_proposal: Boolean(pendingProposalTurnId),
             supports_credential_pause: true,
             supports_credential_generation: true,
+            supports_credential_email_setup: true,
             supports_credential_pause_recovery: Boolean(
               credentialRecoveryToken,
             ),
@@ -10163,6 +10428,7 @@ export function EmberChat({
             supports_run_group_resume_card: true,
             supports_credential_delete_card: true,
             supports_skill_write_card: true,
+            supports_workflow_copy_card: true,
             supports_connection_card: true,
             supports_demonstration_offer:
               Boolean(onRecordTask) &&
@@ -10182,6 +10448,12 @@ export function EmberChat({
             }
             switch (payload.type) {
               case "question_resolved":
+                if (payload.saved_workflow)
+                  applySavedDraft(
+                    payload.saved_workflow,
+                    payload.interaction.account_group_review
+                      ?.proposal_owner_turn_id ?? null,
+                  );
                 setQuestionInteractions((current) =>
                   current.map((item) =>
                     item.interaction_id === payload.interaction.interaction_id
@@ -10443,6 +10715,15 @@ export function EmberChat({
           returnPossiblySavedFiles();
         }
       } catch (error) {
+        const emberIsOff = getErrorCode(error) === EMBER_OFF_CODE;
+        if (emberIsOff) {
+          // No message will ever carry these files, so they must not stay stored.
+          for (const attached of sentAttachments) {
+            if (postedFileIds.current.has(attached.file_id)) continue;
+            reclaimingFiles.current.set(attached.file_id, attached);
+            void deleteUnsentAttachment(attached);
+          }
+        }
         if (!isEmberTurnCurrent(reservation)) return false;
         // A stream severed before turn_start may still have been saved by the server. An error frame
         // before turn_start is definitive and leaves the files deletable.
@@ -10459,7 +10740,7 @@ export function EmberChat({
             error.status,
           ) ||
             (error.status === 409 && demonstrationAction));
-        returnPossiblySavedFiles();
+        if (!emberIsOff) returnPossiblySavedFiles();
         console.error("Failed to send message:", error);
         logEmberRequestFailure(
           "send_stream",
@@ -10606,6 +10887,7 @@ export function EmberChat({
       requeueSteers,
       restoreSteersToComposer,
       captureEmberEvent,
+      captureTurnSnapshot,
       createCanonicalRecovery,
       onWorkflowPersisted,
       onRecordTask,
@@ -10650,6 +10932,7 @@ export function EmberChat({
       stopAllRecordedActionsPolls,
       requiresLiveBrowser,
       resyncProposalFromChatRow,
+      deleteUnsentAttachment,
       returnFilesToTray,
       rollbackPendingTerminalContinuation,
       setPendingProposalMetadata,
@@ -10935,6 +11218,7 @@ export function EmberChat({
         !startOnBrowser
         ? requestStartDemonstration
         : null,
+      demonstrationUnavailableReason,
     );
     return () => setStartDemonstration(null);
   }, [
@@ -10947,6 +11231,7 @@ export function EmberChat({
     queuedPrompt,
     isDemonstrating,
     demonstrationUnavailable,
+    demonstrationUnavailableReason,
     runOwnsBrowser,
     setStartDemonstration,
     workflowPermanentId,
@@ -11574,6 +11859,7 @@ export function EmberChat({
       onUpdateCredential={(credential) =>
         openCredentialModal(frame, frame.turn_id, false, credential)
       }
+      onCheckEmailSetup={() => checkEmailSetup(frame)}
       // A picked credential (id + name from the fetched list) answers through the typed resume
       // POST, which origin-binds; the Add-credential CTA (no id) opens the modal.
       onConnect={(credentialId, name) =>
@@ -11628,6 +11914,16 @@ export function EmberChat({
               ),
               onStart: () => void startManualSignIn(frame),
               onDone: () => void finishManualSignIn(frame),
+            }
+          : undefined
+      }
+      oneTimeCode={
+        frame.sign_in_browser_session_id &&
+        frame.sign_in_browser_session_id === liveBrowserSessionId
+          ? {
+              busy: Boolean(oneTimeCodes[frame.resume_token]?.busy),
+              failed: oneTimeCodes[frame.resume_token]?.failed,
+              onSubmit: (code: string) => submitOneTimeCode(frame, code),
             }
           : undefined
       }
@@ -12293,6 +12589,12 @@ export function EmberChat({
       />
     ) : interaction.skill_write_review ? (
       renderSkillWriteReceipt(interaction, interaction.skill_write_review)
+    ) : interaction.workflow_copy_review ? (
+      <WorkflowCopyReceipt
+        key={interaction.interaction_id}
+        interaction={interaction}
+        review={interaction.workflow_copy_review}
+      />
     ) : inlineQuestions &&
       interaction.interaction_id === composerQuestion?.interaction_id ? (
       <QuestionCard
@@ -12465,17 +12767,16 @@ export function EmberChat({
   };
 
   const recordTaskDisabled =
-    !onRecordTask ||
-    !canRecordTask ||
-    demonstrationUnavailable ||
-    startupPending;
+    !onRecordTask || !canRecordTask || demonstrationUnavailable;
   const recordTaskUnavailableReason =
     authoringUnavailableReason ??
-    (demonstrationUnavailable
-      ? "Run this server as one process to record demonstrations."
-      : demonstratesComputer
-        ? "Demonstrate task isn't ready yet"
-        : "Demonstrate task is available when the browser is ready");
+    (demonstrationUnavailableReason ? (
+      <span className="block max-w-sm">{demonstrationUnavailableReason}</span>
+    ) : demonstratesComputer ? (
+      "Demonstrate task isn't ready yet"
+    ) : (
+      "Demonstrate task is available when the browser is ready"
+    ));
   const startRecordTask = () => {
     if (refuseMutationDuringYamlCommit()) return;
     onRecordTask?.();
@@ -12674,7 +12975,7 @@ export function EmberChat({
                   );
                 }
                 if (message.kind === "template_inputs") {
-                  return <TemplateInputsCard key={message.id} />;
+                  return <CopyInputsCard key={message.id} />;
                 }
                 // The demonstration instruction falls through so its live action list renders under it.
                 if (
@@ -12777,13 +13078,14 @@ export function EmberChat({
                     const heldResolution = heldInTurn
                       ? pauseCardResolutions[heldInTurn.frame.resume_token]
                       : undefined;
-                    // The server saves an update ask's sign-in only when the user signed in themselves.
                     const heldServerSaved =
                       heldInTurn !== null &&
                       heldResolution !== undefined &&
                       heldResolution.outcome !== "timeout" &&
-                      (!UPDATE_ASK_REASONS.includes(heldInTurn.frame.reason) ||
-                        heldResolution.outcome === "signed_in");
+                      answersTurnAsk(
+                        heldInTurn.frame.reason,
+                        heldResolution.outcome,
+                      );
                     const anchored = settledPauses.filter(
                       (pause) =>
                         heldAnchor !== null &&
@@ -13658,20 +13960,7 @@ export function EmberChat({
                     // race it, and the 404 loser would put the chip back for a file that is gone.
                     !reclaimingFiles.current.has(attached.file_id)
                   ) {
-                    void removeUnsentUpload(attached.file_id).then(
-                      (deleted) => {
-                        if (deleted) {
-                          return;
-                        }
-                        // The upload is still stored, so the chip comes back rather than leaving a
-                        // file nothing can reach.
-                        returnFilesToTray([attached]);
-                        toast({
-                          title: "Could not remove file",
-                          description: `${attached.filename} is still attached. Try removing it again.`,
-                        });
-                      },
-                    );
+                    void deleteUnsentAttachment(attached);
                   }
                 }}
               />
@@ -13763,6 +14052,26 @@ export function EmberChat({
               void handleQuestionAnswer(trayQuestion, {
                 account_group_decision: { approved, credential_ids: [] },
               })
+            }
+            upNext={attentionUpNext}
+          />
+        ) : trayQuestion?.workflow_copy_review ? (
+          <WorkflowCopyReviewCard
+            key={trayQuestion.interaction_id}
+            review={trayQuestion.workflow_copy_review}
+            disabled={isSubmittingQuestion || acceptUnresolved}
+            copying={
+              copyingInteractionId === trayQuestion.interaction_id ||
+              Boolean(trayQuestion.workflow_copy_review.claimed_at)
+            }
+            lockReason={acceptUnresolved ? acceptHoldReason : null}
+            collapsed={questionTrayCollapsed}
+            onCollapsedChange={setQuestionTrayCollapsed}
+            onCopy={(createWorkflow) =>
+              void makeWorkflowCopy(trayQuestion, createWorkflow)
+            }
+            onDecline={() =>
+              void handleQuestionAnswer(trayQuestion, { skipped: true })
             }
             upNext={attentionUpNext}
           />
@@ -14137,16 +14446,16 @@ export function EmberChat({
                   />
                 </button>
               ) : null}
-              {/* A textarea does not grow with its placeholder, so this copy gives the cell the height that the hint needs. */}
-              {!inputValue ? (
-                <span
-                  aria-hidden
-                  className="invisible whitespace-pre-wrap break-words py-2 text-sm leading-6 [grid-area:1/1] max-md:text-base"
-                  style={{ textIndent: composerSkillIndent || undefined }}
-                >
-                  {composerHint}
-                </span>
-              ) : null}
+              {/* A textarea does not grow with its placeholder, so this copy gives the cell the height that the hint needs.
+                  adjustTextareaHeight hides it once there is text, after it has read the chat's place. */}
+              <span
+                ref={composerHintCopyRef}
+                aria-hidden
+                className="invisible whitespace-pre-wrap break-words py-2 text-sm leading-6 [grid-area:1/1] max-md:text-base"
+                style={{ textIndent: composerSkillIndent || undefined }}
+              >
+                {composerHint}
+              </span>
               <textarea
                 ref={setTextareaRef}
                 data-testid="ember-composer"
@@ -14449,11 +14758,21 @@ export function EmberChat({
             pendingCredentialConnect.current?.frame?.reason ===
             "credential_missing_totp"
               ? "authenticator"
-              : undefined
+              : pendingCredentialConnect.current?.frame?.reason ===
+                  "credential_email_setup"
+                ? "email"
+                : undefined
           }
           onOpenChange={(open) => {
             setCredentialModalOpen(open);
             if (!open) {
+              // An address created in the editor is saved at once, so closing it can change this card too.
+              if (
+                pendingCredentialConnect.current?.frame?.reason ===
+                "credential_email_setup"
+              ) {
+                setCredentialsReloadKey((key) => key + 1);
+              }
               pendingCredentialConnect.current = null;
               pendingDemonstrationCredentialConnect.current = false;
             }

@@ -8,14 +8,14 @@ from pypdf import get_configuration
 from pypdf.errors import LimitReachedError
 
 # pypdf raises one LimitReachedError class for every limit, sometimes re-raised as PdfReadError, so only the raising
-# frame (as of pypdf 6.21, the floor in pyproject.toml) tells a size cap from a structural limit pdfminer reads safely.
+# frame (as of pypdf 7.4, the floor in pyproject.toml) tells a size cap from a structural limit pdfminer reads safely.
 # Any limit in the filter modules is a size cap unless carved out below, so one a later pypdf adds fails closed; the
 # frames after the carve-outs are the other caps pdfminer lacks: a content array, element and token counts, a ToUnicode
-# range, CID widths and an eager page tree.
-_PYPDF_DECOMPRESSION_LIMIT_MODULES = frozenset({"pypdf.filters", "pypdf._codecs._codecs"})
+# map's size and range, CID widths and an eager page tree.
+_PYPDF_DECOMPRESSION_LIMIT_MODULES = frozenset({"pypdf.filters", "pypdf._codecs._codecs", "pypdf._codecs._predictors"})
 # A predictor row length pdfminer never allocates, and JBIG2, which pdfminer passes through undecoded.
 _PYPDF_STRUCTURAL_FILTER_FRAMES = frozenset(
-    {("pypdf.filters", "FlateDecode.decode"), ("pypdf.filters", "JBIG2Decode.decode")}
+    {("pypdf._codecs._predictors", "Predictor.decode"), ("pypdf.filters", "JBIG2Decode.decode")}
 )
 _PYPDF_SIZE_LIMIT_FRAMES = frozenset(
     {
@@ -26,6 +26,7 @@ _PYPDF_SIZE_LIMIT_FRAMES = frozenset(
         ("pypdf.generic._data_structures", "DictionaryObject._read_stream_data"),
         ("pypdf.generic._data_structures", "DictionaryObject._read_unsized_from_stream"),
         ("pypdf._cmap", "_check_mapping_size"),
+        ("pypdf._cmap", "_check_cmap_preparation_size"),
         ("pypdf._doc_common", "PdfDocCommon._pop_next_page_tree_kid"),
     }
 )
@@ -50,7 +51,7 @@ _PYPDF_CID_WIDTH_RANGE_FRAME = ("pypdf.generic._font", "Font.__check_range_lengt
 # pdfplumber misreads some trees past this depth (2 of 512 pages, mirrored text), so these are read with pypdf again
 # in a capped child: looking up each page's inherited attributes costs pages times depth.
 _PYPDF_PAGE_TREE_DEPTH_FRAME = ("pypdf._doc_common", "PdfDocCommon._flatten")
-_PYPDF_PREDICTOR_PARAMETERS_FRAME = ("pypdf.filters", "FlateDecode._get_parameters")
+_PYPDF_PREDICTOR_PARAMETERS_FRAME = ("pypdf._codecs._predictors", "Predictor._get_parameters")
 
 
 def _frame_site(frame: FrameType) -> tuple[str | None, str]:

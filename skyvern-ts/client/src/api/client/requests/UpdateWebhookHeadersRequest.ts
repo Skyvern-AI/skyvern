@@ -8,8 +8,8 @@
  *     }
  */
 export interface UpdateWebhookHeadersRequest {
-    /** One to ten HTTP or HTTPS origins when headers are set. */
+    /** HTTP or HTTPS origins that receive the headers. Send at least one when you set headers. */
     origins?: string[];
-    /** Up to ten headers. Use *** to keep a saved value with the same name. Send {} to clear all headers. */
+    /** The headers to send. Use *** to keep a saved value with the same name. Send {} to clear all headers. */
     headers: Record<string, string>;
 }

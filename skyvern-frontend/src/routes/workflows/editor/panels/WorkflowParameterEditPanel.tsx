@@ -304,10 +304,12 @@ function WorkflowParameterEditPanel({
     initialValues?.parameterType === "secret" ? initialValues.identityKey : "",
   );
 
-  const [identityFields, setIdentityFields] = useState(
+  const loadedIdentityFields =
     initialValues?.parameterType === "secret"
-      ? initialValues.identityFields.join(", ")
-      : "",
+      ? initialValues.identityFields
+      : [];
+  const [identityFields, setIdentityFields] = useState(
+    loadedIdentityFields.join(", "),
   );
 
   const [sensitiveInformationItemId, setSensitiveInformationItemId] = useState(
@@ -1227,9 +1229,16 @@ function WorkflowParameterEditPanel({
                 if (type === "workflow" && !isCredentialSelected) {
                   let defaultValue = defaultValueState.defaultValue;
 
+                  // A JSON input can hold text such as "42", which would become a number here.
+                  const isLoadedDefault =
+                    initialValues?.parameterType === "workflow" &&
+                    initialValues.dataType === "json" &&
+                    initialValues.defaultValue ===
+                      defaultValueState.defaultValue;
                   if (
                     parameterType === "json" &&
-                    typeof defaultValueState.defaultValue === "string"
+                    typeof defaultValueState.defaultValue === "string" &&
+                    !isLoadedDefault
                   ) {
                     try {
                       defaultValue = JSON.parse(defaultValueState.defaultValue);
@@ -1376,10 +1385,14 @@ function WorkflowParameterEditPanel({
                         key,
                         parameterType: "secret",
                         collectionId: bitwardenCollectionId,
-                        identityFields: identityFields
-                          .split(",")
-                          .filter((s) => s.length > 0)
-                          .map((field) => field.trim()),
+                        // A name can hold a comma of its own.
+                        identityFields:
+                          identityFields === loadedIdentityFields.join(", ")
+                            ? loadedIdentityFields
+                            : identityFields
+                                .split(",")
+                                .filter((s) => s.length > 0)
+                                .map((field) => field.trim()),
                         identityKey,
                         description,
                       });

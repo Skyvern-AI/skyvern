@@ -49,7 +49,7 @@ _RENAMED_409 = {
         "This Finding's fix cannot be applied while the agent is set to run as code."
     ),
     "Curator writes currently reject workflows that run a platform script": (
-        "This Finding's fix cannot be applied while the agent runs a Skyvern-generated script."
+        "This Finding's fix cannot be applied while the agent runs a script that comes with Skyvern."
     ),
 }
 _UNSUPPORTED_CHANGES = "This Finding's fix has changes these tools cannot apply."

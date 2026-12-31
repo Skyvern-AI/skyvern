@@ -1,10 +1,12 @@
 import {
+  CodeIcon,
   DotsHorizontalIcon,
   GlobeIcon,
   ImageIcon,
   OpenInNewWindowIcon,
   PlayIcon,
   ReloadIcon,
+  TableIcon,
 } from "@radix-ui/react-icons";
 import { AxiosError } from "axios";
 import { useMutation, useQueryClient } from "@tanstack/react-query";
@@ -36,6 +38,7 @@ import {
   DropdownMenuSeparator,
   DropdownMenuTrigger,
 } from "@/components/ui/dropdown-menu";
+import { Tabs, TabsList, TabsTrigger } from "@/components/ui/tabs";
 import { toast } from "@/components/ui/use-toast";
 import { useCredentialGetter } from "@/hooks/useCredentialGetter";
 import { useExternalBrowserSession } from "@/hooks/useExternalBrowserSession";
@@ -43,8 +46,13 @@ import { useSettingsStore } from "@/store/SettingsStore";
 import { useStudioBrowserStore } from "@/store/useStudioBrowserStore";
 import { cn } from "@/util/utils";
 
-import { PANE_HEADER_ICON_BUTTON_CLASS } from "./constants";
+import {
+  PANE_HEADER_ICON_BUTTON_CLASS,
+  PANE_TAB_TRIGGER_CLASS,
+} from "./constants";
+import { PaneHeaderDivider } from "./PaneHeaderDivider";
 import { browserIsLive } from "./browserLiveStatus";
+import { scrollFadeClass, useScrollEdges } from "./useScrollEdges";
 import { runStarting, runStartupPlaceholder } from "./browserPaneView";
 import { useBrowserStartFailure } from "./browserStartFailure";
 import { ControlTooltip } from "./ControlTooltip";
@@ -52,7 +60,6 @@ import { useBrowserPaneView } from "./useBrowserPaneView";
 import { useExecutingBlockRun } from "./useExecutingBlockRun";
 import { useSwitchDebugBrowser } from "./useSwitchDebugBrowser";
 import { useStudioPaneCompact } from "./StudioShellContext";
-import { ViewToggle } from "./ViewToggle";
 
 const MENU_ITEM_CLASS =
   "cursor-pointer gap-2 rounded px-2 py-1.5 pr-3 text-xs font-medium focus:text-foreground";
@@ -79,6 +86,8 @@ function BrowserLiveStatus({
   startingLabel?: string;
   startingPending?: boolean;
 }) {
+  // A browser that is up says so with its picture; only starting and stopped need words.
+  if (state === "live") return null;
   return (
     <span
       role="status"
@@ -93,19 +102,11 @@ function BrowserLiveStatus({
           aria-hidden
           className={cn(
             "h-1.5 w-1.5 rounded-full",
-            state === "live"
-              ? "bg-success motion-safe:animate-pulse"
-              : state === "starting"
-                ? "bg-success"
-                : "bg-muted-foreground/50",
+            state === "starting" ? "bg-success" : "bg-muted-foreground/50",
           )}
         />
       )}
-      {state === "starting"
-        ? startingLabel
-        : state === "live"
-          ? "Live"
-          : stoppedLabel}
+      {state === "starting" ? startingLabel : stoppedLabel}
     </span>
   );
 }
@@ -118,6 +119,7 @@ function statusFromStream(
 
 export function BrowserPaneViewPills() {
   const compact = useStudioPaneCompact();
+  const { ref: tabsListRef, edges } = useScrollEdges();
   const {
     view,
     setView,
@@ -140,6 +142,7 @@ export function BrowserPaneViewPills() {
   // Studio's stream never reports ready to the route, so isLoadingABrowser
   // alone stays true after the browser is up.
   const debugStream = useStudioBrowserStore((s) => s.debugStream);
+  const debugReconnecting = useStudioBrowserStore((s) => s.debugReconnecting);
   const runStream = useStudioBrowserStore((s) => s.runStream);
   const runningBrowserStream = useStudioBrowserStore(
     (s) => s.emberRunningBrowserStream,
@@ -278,7 +281,12 @@ export function BrowserPaneViewPills() {
       );
     }
     return debugBrowserSessionId || loadingBrowser ? (
-      <BrowserLiveStatus state="starting" />
+      <BrowserLiveStatus
+        state="starting"
+        startingLabel={
+          debugReconnecting ? "Reconnecting…" : "Starting browser…"
+        }
+      />
     ) : null;
   }
 
@@ -291,7 +299,7 @@ export function BrowserPaneViewPills() {
     liveSurface === "run" || (finishedRun && runInDebugSession);
   const liveLabel = showsRunBrowser
     ? finishedRun
-      ? "Run browser"
+      ? "Live browser"
       : "Live"
     : liveSurface === "selected"
       ? "Your browser"
@@ -302,75 +310,120 @@ export function BrowserPaneViewPills() {
           : "Live";
   const showsDebugBrowserAfterRun =
     finishedRun && !showsRunBrowser && liveSurface !== "selected";
+  const showsBlockResult = visuals.blockResult !== null;
 
+  const liveTitle = showsDebugBrowserAfterRun
+    ? runBrowserClosed
+      ? FINISHED_RUN_BROWSER_LABEL
+      : FINISHED_RUN_STUDIO_BROWSER_LABEL
+    : finishedRun && showsRunBrowser
+      ? FINISHED_RUN_OWN_BROWSER_LABEL
+      : undefined;
+  const frame =
+    view !== "live" ||
+    finishedRun ||
+    visuals.scrubbing ||
+    (visuals.running && visuals.blockResult?.frame?.always)
+      ? visuals.blockResult?.frame
+      : undefined;
+  const entries = [
+    frame
+      ? {
+          value: "result" as const,
+          label: "Result",
+          title: undefined,
+          icon: <TableIcon className="size-3" />,
+        }
+      : null,
+    frame && visuals.blockResult?.script && !visuals.blockResult.view?.failed
+      ? {
+          value: "code" as const,
+          label: "Code",
+          title: undefined,
+          icon: <CodeIcon className="size-3" />,
+        }
+      : null,
+    frame?.picture && screenshotsAvailable
+      ? {
+          value: "screenshots" as const,
+          label: frame.picture,
+          title: undefined,
+          icon: <ImageIcon className="size-3" />,
+        }
+      : null,
+    liveAvailable
+      ? {
+          value: "live" as const,
+          label: liveLabel,
+          title: liveTitle,
+          icon: showsDebugBrowserAfterRun ? (
+            <GlobeIcon className="h-3 w-3" />
+          ) : (
+            <span className="h-1.5 w-1.5 rounded-full bg-success" />
+          ),
+        }
+      : null,
+    recordingAvailable
+      ? {
+          value: "recording" as const,
+          label: "Recording",
+          title: undefined,
+          icon: <PlayIcon className="h-3 w-3" />,
+        }
+      : null,
+    screenshotsAvailable && !frame
+      ? {
+          value: "screenshots" as const,
+          label: showsBlockResult ? "Outputs" : "Screenshots",
+          title: undefined,
+          icon: showsBlockResult ? (
+            <TableIcon className="h-3 w-3" />
+          ) : (
+            <ImageIcon className="h-3 w-3" />
+          ),
+        }
+      : null,
+  ].filter((entry) => entry !== null);
+  // The pane is named after the block then, and one word alone is no switch.
+  const onlyBlockResult = showsBlockResult && entries.length === 1;
+  if (entries.length === 0 || onlyBlockResult) return null;
   return (
     <>
-      {runId ? (
-        // Constant across views, so picking a pill never re-lays out the row
-        // it sits in. Grows from zero into leftover space only, so it truncates
-        // before the pane title or the pills give up any width.
-        <span
-          data-testid="browser-pane-run-cue"
-          title={`Run ${runId}`}
-          className="min-w-0 max-w-fit grow-[999] basis-0 truncate text-xs font-medium text-muted-foreground"
-        >
-          Run {runId}
-        </span>
-      ) : null}
-      <div
-        role="group"
-        aria-label={showsComputer ? "Computer view" : "Browser view"}
-        className="flex shrink-0 items-center gap-1"
+      <PaneHeaderDivider />
+      {/* Selection goes through each tab's click, so re-picking the shown view still
+          pins it; manual activation keeps focus alone from switching views. */}
+      <Tabs
+        value={view}
+        activationMode="manual"
+        // Shrinks (and scrolls) before the pane title does, as the Run pane's tabs do.
+        // A block's name in the title can be long, so it is cut first.
+        className={cn(
+          "min-w-0",
+          showsBlockResult ? "shrink-0" : "shrink-[999]",
+        )}
       >
-        {liveAvailable ? (
-          <ViewToggle
-            active={view === "live"}
-            onClick={() => setView("live")}
-            compact={compact}
-            label={liveLabel}
-            title={
-              showsDebugBrowserAfterRun
-                ? runBrowserClosed
-                  ? FINISHED_RUN_BROWSER_LABEL
-                  : FINISHED_RUN_STUDIO_BROWSER_LABEL
-                : finishedRun && showsRunBrowser
-                  ? FINISHED_RUN_OWN_BROWSER_LABEL
-                  : undefined
-            }
-            icon={
-              showsDebugBrowserAfterRun ? (
-                <GlobeIcon className="h-3 w-3" />
-              ) : (
-                <span
-                  className={cn(
-                    "h-1.5 w-1.5 rounded-full bg-success",
-                    (browserLive || view !== "live") &&
-                      "motion-safe:animate-pulse",
-                  )}
-                />
-              )
-            }
-          />
-        ) : null}
-        {recordingAvailable ? (
-          <ViewToggle
-            active={view === "recording"}
-            onClick={() => setView("recording")}
-            compact={compact}
-            label="Recording"
-            icon={<PlayIcon className="h-3 w-3" />}
-          />
-        ) : null}
-        {screenshotsAvailable ? (
-          <ViewToggle
-            active={view === "screenshots"}
-            onClick={() => setView("screenshots")}
-            compact={compact}
-            label="Screenshots"
-            icon={<ImageIcon className="h-3 w-3" />}
-          />
-        ) : null}
-      </div>
+        <TabsList
+          ref={tabsListRef}
+          aria-label={showsComputer ? "Computer view" : "Browser view"}
+          className={cn(
+            "h-7 max-w-full justify-start gap-0.5 overflow-x-auto bg-transparent p-0 [scrollbar-width:none]",
+            scrollFadeClass(edges),
+          )}
+        >
+          {entries.map((entry) => (
+            <TabsTrigger
+              key={entry.value}
+              value={entry.value}
+              title={entry.title ?? (compact ? entry.label : undefined)}
+              aria-label={entry.label}
+              onClick={() => setView(entry.value)}
+              className={PANE_TAB_TRIGGER_CLASS}
+            >
+              {compact ? entry.icon : entry.label}
+            </TabsTrigger>
+          ))}
+        </TabsList>
+      </Tabs>
     </>
   );
 }

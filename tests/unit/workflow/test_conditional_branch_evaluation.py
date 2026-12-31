@@ -25,19 +25,27 @@ from skyvern.forge.sdk.workflow.models.block import (
     ConditionalBlock,
     ExtractionBlock,
     JinjaBranchCriteria,
+    NavigationBlock,
     PromptBranchCriteria,
     TaskBlock,
     _coerce_condition_index,
     _make_empty_params_explicit,
     _neutralize_jinja_delimiters,
 )
-from skyvern.forge.sdk.workflow.models.parameter import OutputParameter, WorkflowParameter, WorkflowParameterType
+from skyvern.forge.sdk.workflow.models.parameter import (
+    OutputParameter,
+    WorkflowParameter,
+    WorkflowParameterSensitivity,
+    WorkflowParameterType,
+)
 from skyvern.forge.sdk.workflow.models.workflow import Workflow, WorkflowDefinition
+from skyvern.forge.taskv3.earlier_blocks import true_condition_of
 from skyvern.schemas.run_enums import RunEngine
 from skyvern.schemas.workflows import BlockResult, BlockStatus
 from skyvern.utils.token_counter import count_tokens
 from tests.unit._task_block_fakes import mock_block_execute_deps
 from tests.unit.fake_workflow_run_context import FakeWorkflowRunContext
+from tests.unit.helpers import make_organization, make_task
 
 BRANCH_CONTEXT_TOO_LARGE_FAILURE_REASON = (
     "Workflow branch evaluation context is too large to process safely. "
@@ -1168,46 +1176,16 @@ async def test_branch_eval_schema_is_strict_and_indexed() -> None:
 
 
 @pytest.mark.asyncio
-async def test_string_condition_index_out_of_order_aligns_by_index() -> None:
-    """The schema requests an integer condition_index but isn't provider-enforced, so the model
-    may type it as a string. Out of order, positional alignment would misroute; digit strings must
-    coerce to int and stay on the index-aligned path (SKY-10682)."""
+@pytest.mark.parametrize("index_type", [str, float])
+async def test_loosely_typed_condition_index_out_of_order_aligns_by_index(index_type: type) -> None:
+    """The schema requests an integer condition_index but isn't provider-enforced, so the model may type it as "2" or
+    2.0. Out of order, positional alignment would misroute; both must stay on the index-aligned path (SKY-10682)."""
     block = _two_branch_block()
     branches = [c for c in block.branch_conditions if not c.is_default]
 
     raw_evals = [
-        {"condition_index": "2", "reasoning": "B", "result": True},
-        {"condition_index": "1", "reasoning": "A", "result": False},
-    ]
-    with (
-        patch("skyvern.forge.sdk.workflow.models.block.prompt_engine.load_prompt", return_value="goal"),
-        patch("skyvern.forge.sdk.workflow.models.block.ExtractionBlock") as mock_extraction_cls,
-    ):
-        mock_extraction = MagicMock()
-        mock_extraction.execute = AsyncMock(return_value=_extraction_result(block.output_parameter, raw_evals))
-        mock_extraction_cls.return_value = mock_extraction
-
-        results, _, _, _ = await block._evaluate_prompt_branches(
-            branches=branches,
-            evaluation_context=_no_context(),
-            workflow_run_id="wr",
-            workflow_run_block_id="wrb",
-            organization_id="org",
-        )
-
-    assert results == [False, True]
-
-
-@pytest.mark.asyncio
-async def test_float_condition_index_out_of_order_aligns_by_index() -> None:
-    """An integral-float condition_index (e.g. 2.0) must align by index too, not fall back to
-    positional ordering, which would misroute on a reversed batch (SKY-10682)."""
-    block = _two_branch_block()
-    branches = [c for c in block.branch_conditions if not c.is_default]
-
-    raw_evals = [
-        {"condition_index": 2.0, "reasoning": "B", "result": True},
-        {"condition_index": 1.0, "reasoning": "A", "result": False},
+        {"condition_index": index_type(2), "reasoning": "B", "result": True},
+        {"condition_index": index_type(1), "reasoning": "A", "result": False},
     ]
     with (
         patch("skyvern.forge.sdk.workflow.models.block.prompt_engine.load_prompt", return_value="goal"),
@@ -1897,3 +1875,92 @@ async def test_first_prompt_conditional_uses_blank_page_but_task_requires_url(
             pytest.raises(MissingStarterUrl),
         ):
             await real_task.execute(workflow_run_id="wr", workflow_run_block_id="wrb", organization_id="org")
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("expression", "default_label", "next_url", "retry", "moved_to", "told"),
+    [
+        ("member {{ member_no }} is shown", "other", None, 0, None, "member placeholder_ab12 is shown"),
+        ("{{ lookup_output }} is shown", "other", None, 0, None, None),
+        ("{{ subject }} is shown", "other", None, 0, None, None),
+        ("{{ member_no == 'x' or true }}", "other", None, 0, None, None),
+        ("a member is shown", "next", None, 0, None, None),
+        ("a member is shown", "other", "https://site.test/a", 0, None, None),
+        ("a member is shown", "other", None, 1, None, None),
+        ("a member is shown", "other", None, 0, "https://site.test/b", None),
+        ("会員が表示されている。" * 150, "other", None, 0, None, None),
+    ],
+    ids=[
+        "secret-stays-hidden",
+        "page-text",
+        "event-text",
+        "template",
+        "runs-either-way",
+        "own-address",
+        "retry",
+        "moved",
+        "long",
+    ],
+)
+async def test_only_the_block_a_true_condition_led_to_is_told_it(
+    expression: str, default_label: str, next_url: str | None, retry: int, moved_to: str | None, told: str | None
+) -> None:
+    """Catches a block told a secret's value or text of a page or an event, that a condition holds for a page it wasn't checked on, or a
+    condition so long that no earlier block fits beside it."""
+    conditional = _prompt_conditional("cond")
+    conditional.branch_conditions = [
+        BranchCondition(criteria=PromptBranchCriteria(expression=expression), next_block_label="next"),
+        BranchCondition(is_default=True, next_block_label=default_label),
+    ]
+    run_context = _run_context(conditional)
+    now = datetime.now(UTC)
+    secret, permissive = WorkflowParameterSensitivity.SECRET, WorkflowParameterSensitivity.PERMISSIVE
+    for key, sensitivity in (("member_no", secret), ("subject", permissive)):
+        run_context.parameters[key] = WorkflowParameter(
+            key=key,
+            workflow_parameter_id="wp",
+            workflow_parameter_type=WorkflowParameterType.STRING,
+            workflow_id="wf",
+            sensitivity=sensitivity,
+            created_at=now,
+            modified_at=now,
+        )
+    run_context.event_inputs = frozenset({"subject"})
+    run_context.values |= {"member_no": "placeholder_ab12", "lookup_output": "text from a page", "subject": "mail text"}
+    run_context.secrets["placeholder_ab12"] = "4410-real-number"
+    page = SimpleNamespace(url="https://site.test/a")
+    browser_state = SimpleNamespace(get_working_page=AsyncMock(return_value=page))
+    with patch.object(
+        block_module.app.BROWSER_MANAGER, "get_for_workflow_run", new=MagicMock(return_value=browser_state)
+    ):
+        await _execute_prompt_conditional(conditional, run_context)
+
+    heard: list[str | None] = []
+
+    async def _hear(self, *args, **kwargs):  # noqa: ANN001, ANN002, ANN003, ANN202
+        task = make_task(now, make_organization(now), retry=retry)
+        condition = true_condition_of(task, self, page)
+        heard.append(condition.text if condition else None)
+        return BlockResult(success=True, output_parameter=self.output_parameter)
+
+    page.url = moved_to or page.url
+    following = [
+        NavigationBlock(label=label, url=next_url, navigation_goal="go", output_parameter=_output_parameter(label))
+        for label in ("next", "next")
+    ]
+    with (
+        patch.object(NavigationBlock, "execute", _hear),
+        patch.object(block_module.app.DATABASE, "observer", new=AsyncMock()),
+        patch.object(block_module.Block, "_generate_workflow_run_block_description", new=AsyncMock()),
+        patch.object(block_module.app.BROWSER_MANAGER, "get_for_workflow_run", new=MagicMock(return_value=None)),
+        patch.object(
+            block_module.app.WORKFLOW_CONTEXT_MANAGER,
+            "get_workflow_run_context",
+            new=MagicMock(return_value=run_context),
+        ),
+    ):
+        for block in following:
+            await block.execute_safe(workflow_run_id="wr", organization_id="org")
+
+    assert heard == [told, None]

@@ -1,0 +1,247 @@
+---
+title: Recipes
+description: Let Skyvern archive the spam in your Gmail or Outlook inbox, and submit your product to web directories.
+keywords:
+  - recipes
+  - email spam filter
+  - spam
+  - newsletters
+  - unsubscribe
+  - Gmail
+  - Outlook
+  - seo recipe
+  - web directories
+  - backlinks
+---
+
+## Email spam filter
+
+The email spam filter archives spam in a Gmail or Outlook inbox. You see the spam before anything is archived, and nothing is deleted. Open **Spam Filter** in the side menu of the app, or on the **Recipes** page. This section describes Gmail. For an Outlook inbox, see also [what is different with Outlook](#email-spam-filter-outlook).
+
+### Turn it on
+
+<Steps>
+  <Step>
+    Click **Connect Gmail** and approve the permissions on Google's screen, or click **Connect Outlook** and approve them on Microsoft's. If an account is already connected, pick it under **Email account** and click **Show me the spam**. With [role-based access control](/cloud/account#roles) on, a role that may not connect accounts sees both buttons disabled, with **Only an admin of your organization can connect an email account.** under them.
+  </Step>
+  <Step>
+    Skyvern reads your last 50 emails. This takes about 20 seconds. The page then shows your inbox with the spam in orange.
+  </Step>
+  <Step>
+    To change what counts as spam, edit **Your instructions** and click **Check again**.
+  </Step>
+  <Step>
+    To also leave newsletters you never open, turn on **Also unsubscribe me from newsletters** above **Clean my inbox**.
+  </Step>
+  <Step>
+    **Send me a daily summary at** is ticked, at 8:00 AM in your browser's time zone. Pick another hour, or untick it to get no summary.
+  </Step>
+  <Step>
+    Click **Clean my inbox**. Skyvern archives the spam on the page and all new spam from now on.
+  </Step>
+</Steps>
+
+### Unsubscribe from newsletters
+
+Turn on **Also unsubscribe me from newsletters** and Skyvern looks through your newest 300 unread emails and lists the newsletters you have not opened in the last 30 days, the ones with the most emails first. Each row shows how many of its emails are unread. Untick a newsletter to keep it: you stay subscribed, and its emails stay in your inbox. Unticking it also puts its sender on **Senders that stay in your inbox** when you click **Clean my inbox**, so the running filter leaves its later emails there and never unsubscribes you from it. Its emails in the **Inbox** on the page then read **Kept**, with an **Undo** that ticks the newsletter again. Skyvern unsubscribes from the ticked ones using the newsletter's own one-click unsubscribe, an email to the unsubscribe address in the message, or a browser run on the newsletter's unsubscribe page, in that order. It never unsubscribes from a cold pitch or a discussion group: those are archived only.
+
+The running filter's page carries the same switch, named **Unsubscribe me from newsletters**, and lists each newsletter with its state: **In progress**, **Unsubscribed**, **Did not work** or **Still sends emails**. The last two offer **Try again**. While the switch is on, Skyvern also unsubscribes from a newsletter that you don't open once it has archived two of its emails.
+
+### Daily summary
+
+While **Send me a daily summary at** is ticked, Skyvern puts one summary into your inbox each day at the hour you pick, as an unread email with the subject **Daily Skyvern Email Filter Summary** and the number of emails archived. It covers the emails archived in the last two days that no earlier summary listed. Each conversation has one line that says who wrote and what they want.
+
+- **Worth a look** comes first: emails that you may want back.
+- The other lines are grouped by kind, for example **Job seekers and recruiters**.
+- **Fakes that use your name or a teammate's** also shows each sender's address.
+
+**Open** shows the email in Gmail on a computer, and **Phone** on a phone. **Not spam** returns it to your inbox. If the sender has an unsubscribe page, **Unsubscribe** opens it. Emails that use your name or a teammate's, but were not sent from that person's own account, have no **Unsubscribe**. Their **Not spam** returns only that one email.
+
+**See all archived emails** opens the filter's page, and **Stop this daily email** turns the summary off, which the page confirms with **Daily email stopped** and an **Undo**. On a day with nothing archived, the summary says so and tells you how many new emails Skyvern checked and left in your inbox. Its link then reads **See what Skyvern kept and why**.
+
+**Send me a daily summary at** is also on the running filter's page, so you can change the hour or turn the summary off there. After a change, the next summary comes at the new hour: on the same day when that hour is still to come, even if one already came at the old hour. A second summary on one day lists no email an earlier summary listed. Skyvern stores the hour with your time zone and names that zone after the hour when it differs from the browser's.
+
+### What it does in Gmail
+
+- It creates two labels: **Skyvern Spam** and **Skyvern checked**.
+- With the daily summary on, it also creates **Skyvern daily email**, which marks each summary it inserts, and **Skyvern in daily email**, which marks the archived emails a summary already listed.
+- It archives each spam email under **Skyvern Spam**. The email leaves your inbox and stays in your mailbox.
+- It puts **Skyvern checked** on every email that it has looked at.
+- It never deletes an email, and never moves one to Trash or to Gmail's Spam folder.
+
+### What Skyvern reads and keeps
+
+Skyvern reads the sender, subject and text of new emails in your inbox. Skyvern's language model providers may process this content only to check which emails match your instructions and to write the daily summary. Skyvern does not use Gmail data to develop, improve or train AI models.
+
+Archived emails stay in Gmail. The running filter uses Gmail labels to record which emails it checked and which it archived.
+
+Only you can open the filter's page for a mailbox you connected. The account itself is shared with your organization, like every newly connected Google account, so other members' agents can use it, unless your role can't share accounts. To keep it for your own runs, pick [**Only you**](/cloud/integrations#manage-a-connected-account); the filter keeps working.
+
+### Google permissions
+
+When you click **Connect Gmail**, Skyvern asks for three permissions.
+
+- `gmail.modify` allows reading, organizing and sending email. The filter reads messages, creates and applies labels, archives spam and returns messages to your inbox. When you ask it to unsubscribe from a newsletter, it sends one email with an empty body to that newsletter's unsubscribe address.
+- `openid` lets Skyvern verify which Google account you connect.
+- `email` lets Skyvern get the account's verified email address for the account picker.
+
+### Correct it
+
+The **Inbox** list on the filter's page shows which emails Skyvern archived or kept, and why.
+
+- An email that is not spam: in the list, click **Move to inbox** on the archived email. The email returns to your inbox, and emails from that sender stay in your inbox from then on. **Undo** reverses this. A few emails carry a sender address Skyvern can't keep as a rule, such as one whose domain has no dot, or `"john doe"@example.com` with a space in the quoted name. In the list, such an email shows the sender's name, or **Unknown sender**. When you open it, **No address** stands where the sender's address would be, and **Move to inbox** returns that one email without keeping the sender.
+- Spam that the filter missed: in the list, click **Archive** on the kept email. Skyvern archives that one email. For other emails in your inbox, click **Archive missed emails**, then click **Archive** on the email.
+- Other rules: edit **Your instructions**. The filter uses the new text for new email.
+
+Senders you kept with **Move to inbox**, or with a click on the **Spam** tag of an email in the preview, are listed under **Senders that stay in your inbox**, below **Your instructions**. Click **Remove** next to one and the filter judges that sender's new emails again. Emails already back in your inbox stay there.
+
+Emails from colleagues and from people you've written to stay in your inbox, too, even if they aren't on that list. So do emails in conversations you've written in, and emails with no sender address.
+
+### Pause it
+
+Click **Pause**. The page shows "The spam filter is paused", and new spam stays in your inbox. Click **Start again** to turn the filter back on.
+
+The filter also stops checking new email when you [disconnect the Gmail account](/cloud/integrations#manage-a-connected-account).
+
+### If the filter stops
+
+The page says **Skyvern has no access to your Gmail** when Google no longer lets Skyvern read the mailbox. Click **Reconnect Gmail**.
+
+<a id="email-spam-filter-outlook" style={{ scrollMarginTop: "var(--scroll-mt)" }}></a>
+
+### What is different with Outlook
+
+- If Skyvern can only read your inbox, Microsoft asks for permission to organize email when you click **Clean my inbox**.
+- The filter archives only spam that arrives after you turn it on. Emails already in your inbox stay there, including spam in the preview.
+- To find people you've written to and conversations you've written in, the filter looks in your **Sent Items** folder only.
+- Archived emails go to Outlook's **Archive** folder. Moving an email there yourself in Outlook doesn't add it to the filter's list.
+- To open an email in Outlook, click it in the list, then **Open in Outlook**.
+- The daily summary has the same settings as in Gmail. **Open** takes you to the email in Outlook on the web. The summary has no **Phone** and no **Unsubscribe** link.
+- Skyvern adds no labels or categories in Outlook. It puts a hidden mark on each daily summary, each email the summary lists and each email you archive on the filter's page.
+- The filter can't unsubscribe you from newsletters in Outlook. The page has no **Archive missed emails** button.
+- When Skyvern loses access to the mailbox, click **Reconnect Outlook**. The filter goes on from where it stopped.
+
+How Skyvern handles your email: see the Gmail paragraph of the [Privacy policy](https://www.skyvern.com/privacy).
+
+## Submit your product to web directories
+
+The SEO recipe writes a listing for your product from your website. After you approve the listing, Skyvern submits it to the web directories that you pick. A web directory is a website that lists products. Click **Recipes** in the sidebar, then click the **SEO** card.
+
+The free trial can't submit to directories. It can write the listing and show you the directories.
+
+### Submit a listing
+
+If you submitted before, click **New submission** first.
+
+<Steps>
+  <Step title="Enter your website">
+    Enter your website address and click **Write my listing**. Skyvern reads that page and up to two linked pages of your site. This uses no credits.
+  </Step>
+  <Step title="Check the listing">
+    On **Listing**, check the listing and edit what is wrong. Fill in each detail that the page marks "Every directory needs it." For other missing details, the page says how many directories need them. Click **Continue**.
+  </Step>
+  <Step title="Connect your email account">
+    On **Email**, click **Connect Gmail**, **Connect Outlook** or **Continue without email**. Some directories send a code or a link by email. Skyvern looks for that email in every Gmail and Outlook account that is shared with your organization. With an account connected, it also reads the directories' answers, once a day for 90 days. See [What Skyvern reads in your mailbox](#what-skyvern-reads-in-your-mailbox).
+
+    If no Gmail account is connected yet, the Gmail page of **Integrations** opens in a new tab. Click **Connect** there, leave **Read inbox** selected, and click **Continue to Google**. Approve the permissions on Google's screen. Then return to this tab and click **Connect Gmail** again. If the page lists several accounts, click the address that you want. When the page shows "Gmail connected:" and your address, click **Pick directories**.
+
+    **Connect Outlook** works the same way, with the Outlook page of **Integrations** and Microsoft's screen. An Outlook account needs no new permission for this recipe. When the page shows "Outlook connected:" and your address, click **Pick directories**.
+  </Step>
+  <Step title="Pick directories">
+    On **Directories**, uncheck the directories that you don't want. A directory that needs a detail that your listing lacks shows **Add:** and the detail's name. Click it to add the detail. The bar at the bottom shows the total. Click **Continue**.
+  </Step>
+  <Step title="Submit">
+    On **Confirm**, check the total and click **Submit to N directories**.
+  </Step>
+</Steps>
+
+### Other choices
+
+- To write the listing yourself, click **Fill in the listing myself** on the first screen.
+- Without a connected email account, Skyvern leaves out the directories marked **Email code**.
+- On **Directories**, the box beside a group's name checks or unchecks that group. **Select all** checks every directory that you can submit to. **Uncheck all** clears them.
+- At first, Skyvern checks the directories that you can submit to, except the ones that ask for a badge. On a plan with a credit limit, it checks only as many as your balance covers.
+- **Review terms** on a directory shows the main points of that directory's terms and the link **Read the full terms**.
+- Below the last group on **Directories**, a card offers the full backlink package. **Book a demo** opens Skyvern's demo form in a new tab.
+- To suggest a directory, go below the last group on **Directories**. Enter an `https://` address under **Directory URL** and click **Suggest directory**. For a new suggestion, the page answers "Thanks. We will review this directory." A suggestion adds no directory and starts no submission.
+
+### What a directory asks for
+
+| Mark | Meaning |
+|---|---|
+| **Account** | Skyvern creates an account at this directory, or signs in to the one that it created before. It saves the sign-in in the folder **SEO directory accounts**. |
+| **Email code** | Skyvern needs a connected email account for this directory. It creates an account there or reads a verification email. |
+| **Work email** | Skyvern submits to this directory only with a work address, not with a free address such as one at gmail.com. |
+| **Badge on your homepage** | The directory asks for its badge or link on your homepage. You add it yourself. |
+
+### Google permissions
+
+You connect the Gmail account on **Integrations**, as [Google and Microsoft accounts](/cloud/integrations#google-and-microsoft-accounts) describes. The SEO recipe needs only **Read inbox**. For a new connection with only **Read inbox** selected, Skyvern asks for three permissions.
+
+- `gmail.readonly` allows reading email. It does not allow sending, changing or deleting email.
+- `openid` lets Skyvern verify which Google account you connect.
+- `email` lets Skyvern get the account's verified email address for the account picker.
+
+If one Gmail account with read access is already connected, **Connect Gmail** selects it. Google asks for nothing new.
+
+In an Outlook account, the search uses the permission to read mail (`Mail.Read`) that the account already has. Skyvern asks Microsoft for nothing new.
+
+### What Skyvern reads in your mailbox
+
+While a submission runs, Skyvern looks for a code or a link:
+
+- It reads email only for a directory marked **Email code**.
+- It reads a Gmail or Outlook account only when the account is shared with your organization. A newly connected account is, unless the role of the person who connected it can't share accounts, or it is an Outlook account first connected with permission to send or organize mail. To share a personal account, the person who connected it opens **Integrations**. For a Gmail account, they click **Only you** on the account's row and pick **Everyone in** your organization. For an Outlook account, they open its **...** menu, click **Share with organization**, and confirm. After that, every run in your organization can use the account. See [Manage a connected account](/cloud/integrations#manage-a-connected-account).
+- With an account that is not shared, Skyvern leaves out the directories that confirm by email.
+- The search covers every Gmail and Outlook account that is shared with your organization, not only the account that you picked.
+- The search looks for recent emails that were sent to the directory's tagged address, for example `name+directory.code@yourcompany.com`. Skyvern reads each of these emails, in any language.
+- Skyvern's language model providers may process this content only to find the code or the link and to use it on the directory's page. Skyvern does not use Gmail data to develop, improve or train AI models.
+- Skyvern saves the code or the link that it finds.
+
+After a submission, Skyvern looks for the directory's answer and for your listing:
+
+- It looks once a day for 90 days, and stops when the listing is live or the directory rejects it.
+- It reads only emails that were sent to the tagged address of that submission, and only in the account that this address belongs to. The account must be shared with your organization.
+- The person who started the submission must still be a member who can run agents. Skyvern does none of this for a submission without a connected account, or for one started with an API key.
+- Fixed rules sort these emails. No language model reads them. Skyvern saves the result and its date, not the email.
+- Skyvern also opens the listing's public page. A listing is **Live** only when that page shows your product.
+
+Skyvern does not send, change or delete email in your account.
+
+How Skyvern handles your email: see the Gmail paragraph of the [Privacy policy](https://www.skyvern.com/privacy).
+
+### What you agree to on Confirm
+
+- Skyvern sends your listing to the selected directories that the total on **Confirm** covers.
+- Where a directory needs an account, Skyvern creates one or signs in to the one that it created before.
+- You accept the terms of the directories in this submission that have terms. Click **terms of N directories** to read them.
+- Skyvern charges 1,000 credits when each directory's submission starts.
+
+### Accounts at directories
+
+Where a directory needs an account, Skyvern creates one at the first submission and signs in to it at later ones. It registers the account with your connected email address and a tag for the directory and the product, for example `name+directory.code@yourcompany.com`.
+
+Skyvern saves the sign-in on the **Credentials** page, in the folder **SEO directory accounts**. The sign-in belongs to your organization. Later submissions of the same product to that directory use the same account. Another product gets its own account. Members who can open that folder see the sign-in's name and its address under **Username/Email**. Nobody sees a saved password.
+
+To sign in yourself, use that address and the directory's own sign-in or password reset. The directory's email arrives in the mailbox of that address.
+
+### After you submit
+
+The page shows the count, for example "6 of 30 submitted". Once every directory has finished and at least one listing went in, the heading names your site instead, as in "example.com is submitted to 6 directories", or "example.com is live in 2 directories" once listings are live. Under the heading, one square stands for each directory, with a legend that counts the squares in each state, such as **live**, **submitted**, **waiting**, **running** or **needs you**. Skyvern continues after you close the page.
+
+- **Needs you** lists the directories that need an action from you. Each row says what to do.
+- When a product detail is missing, click **Start a new submission** on the row.
+- A directory that has left Skyvern's list says "This directory is no longer on our list." and offers no new submission. That happens when it still needs a product detail, a mailbox or your acceptance of new terms, or when it left before its run started. A directory where you already have a listing keeps its link and status.
+- When the directory did not clearly confirm your listing, check the directory. Then click **Mark submitted** or **Mark not submitted**.
+- When no submission is running, **Links** lists the submitted directories that gave a link. A link opens your listing or the directory's page about your submission. When every listing in it is live, this list is called **Live**. **Copy N links** copies the links.
+- A submitted directory that still asks for its badge on your homepage stands under **Needs you**, not under **Links**. Its link still counts in **Copy N links**.
+- The rest stand under **Other directories**, or under **All directories** when no directory needs you and none has a link yet.
+- Each directory decides if and when it shows your listing. When its page shows your product, the row changes to **Live** and links to that page. When it answers by email, the row changes to **Rejected** or **Needs you**, or says that the directory approved your listing.
+- Skyvern emails whoever started the submission after every 25 finished directories, and once for the rest at the end. When a listing goes live after that, or a directory rejects it or needs something from you, another email says so, at most one a day. **Stop these emails** at the end of an email turns all of them off.
+- Some directories take only one kind of product, such as AI tools. Skyvern checks this before it starts a submission. When the check finds that your product is another kind, the row shows **Not submitted** and says that this directory does not fit your product: nothing was sent and nothing was charged.
+
+### If you don't have enough credits
+
+On a plan with a credit limit, Skyvern submits to the first selected directories that your balance covers, in their order on **Directories**. **Confirm** shows how many. You can submit to those without an upgrade. **Upgrade plan** opens **Billing** in a new tab.
+
+On the free trial, **Confirm** offers **Upgrade to Pro**, and nothing is submitted. Your listing and your choices stay on the page.

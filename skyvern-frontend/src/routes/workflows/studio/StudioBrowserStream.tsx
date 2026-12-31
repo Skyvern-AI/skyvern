@@ -28,6 +28,9 @@ export function StudioBrowserStream({
   const setDebugStreamState = useStudioBrowserStore(
     (s) => s.setDebugStreamState,
   );
+  const setDebugReconnecting = useStudioBrowserStore(
+    (s) => s.setDebugReconnecting,
+  );
   const markActivity = useStudioBrowserStore((s) => s.markActivity);
   const clearActivity = useStudioBrowserStore((s) => s.clearActivity);
   const reset = useStudioBrowserStore((s) => s.reset);
@@ -88,6 +91,7 @@ export function StudioBrowserStream({
         onUrlChange={handleUrlChange}
         showConsole={true}
         onStreamStateChange={setDebugStreamState}
+        onReconnectingChange={setDebugReconnecting}
         onActivity={handleActivity}
         centered
       />

@@ -20,6 +20,9 @@ export const RESERVED_EXTRA_PARAM_KEYS = new Set([
   "model_list",
   "deployment_id",
   "azure",
+  "callbacks",
+  "success_callback",
+  "failure_callback",
 ]);
 
 export const MAX_EXTRA_PARAM_COUNT = 30;

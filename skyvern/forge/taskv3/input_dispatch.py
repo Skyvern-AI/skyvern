@@ -543,10 +543,13 @@ async def select_option(
     *,
     label: str | list[str] | None = None,
     value: str | list[str] | None = None,
+    index: list[int] | None = None,
     timeout: float | None = None,
     force: bool | None = None,
 ) -> None:
-    if label is not None:
+    if index is not None:
+        await realm.select_option(selector, index=index, **_opts(timeout=timeout, force=force))
+    elif label is not None:
         await realm.select_option(selector, label=label, **_opts(timeout=timeout, force=force))
     else:
         await realm.select_option(selector, value=value, **_opts(timeout=timeout, force=force))
@@ -554,6 +557,11 @@ async def select_option(
 
 async def set_files(chooser: FileChooser, files: str | Sequence[str] | list[FilePayload]) -> None:
     await chooser.set_files(files)
+
+
+async def cancel_picker(chooser: FileChooser) -> None:
+    """Send the event a person's Cancel would, which the browser leaves out for a picker a listener intercepted."""
+    await chooser.element.dispatch_event("cancel")
 
 
 async def set_input_files(target: Locator | ElementHandle, files: str | Sequence[str] | list[FilePayload]) -> None:

@@ -85,6 +85,14 @@ def _truncation_marker(
     return marker
 
 
+def _can_shrink(value: Any, size_bytes: int, limit_bytes: int, log_context: dict[str, Any]) -> bool:
+    """Whether ``value`` can shrink to ``limit_bytes``: a number stays whole, the rest needs room for its marker."""
+    if isinstance(value, (int, float)):
+        return False
+    marker_size = _response_value_size_bytes(_truncation_marker(size_bytes, limit_bytes=limit_bytes), log_context)
+    return marker_size is not None and marker_size <= limit_bytes
+
+
 def _string_wire_size(value: str) -> int:
     """Serialized size of a string including JSON quoting and escapes."""
     return len(json.dumps(value, ensure_ascii=False).encode("utf-8"))
@@ -313,7 +321,11 @@ def truncate_oversized_response_value(
             child_remaining_trim_depth = (
                 RUN_RESPONSE_MAX_TRIM_DEPTH if grants_loop_payload_budget else remaining_trim_depth - 1
             )
-            if raw_entry_size is not None and 0 < entry_limit < raw_entry_size:
+            if (
+                raw_entry_size is not None
+                and 0 < entry_limit < raw_entry_size
+                and _can_shrink(entry, raw_entry_size, entry_limit, log_context)
+            ):
                 sibling_reserved_entry = truncate_oversized_response_value(
                     entry,
                     _remaining_trim_depth=child_remaining_trim_depth,

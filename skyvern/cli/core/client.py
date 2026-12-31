@@ -37,6 +37,7 @@ _api_key_clients: OrderedDict[str, Skyvern] = OrderedDict()
 _closing_clients: set[_LoopbackSkyvern] = set()
 _clients_lock = RLock()
 _standalone_http_server = False
+_serves_api = False
 LOG = structlog.get_logger(__name__)
 
 
@@ -56,7 +57,7 @@ def _cache_key(api_key: str) -> str:
     from .session_manager import is_stateless_http_mode
 
     stateless = is_stateless_http_mode()
-    destination = _resolve_self_base_url() if stateless else _resolve_base_url()
+    destination = _resolve_self_base_url() if stateless or _serves_api else _resolve_base_url()
     return hash_api_key_for_cache(f"{stateless}\0{destination}\0{api_key}")
 
 
@@ -77,9 +78,14 @@ def is_standalone_http_server() -> bool:
     return _standalone_http_server
 
 
+def set_serves_api(enabled: bool) -> None:
+    global _serves_api
+    _serves_api = enabled
+
+
 def _resolve_self_base_url() -> str:
-    """Hosted MCP runs inside the API process and calls itself on 127.0.0.1, so a staging key never reaches
-    production; a standalone `skyvern run mcp` server is not the API, so it calls SKYVERN_BASE_URL."""
+    """Code inside the API process, such as hosted MCP and Ember, calls that process on 127.0.0.1, so its key never
+    reaches another deployment; a standalone `skyvern run mcp` server is not the API, so it calls SKYVERN_BASE_URL."""
     if _standalone_http_server and settings.is_skyvern_base_url_explicitly_configured:
         return settings.SKYVERN_BASE_URL
     return f"http://127.0.0.1:{settings.PORT}"
@@ -125,6 +131,8 @@ def _build_cloud_client(api_key: str) -> Skyvern:
     base_url: str | None
     if is_stateless_http_mode():
         client_class = _LoopbackSkyvern
+        base_url = _resolve_self_base_url()
+    elif _serves_api:
         base_url = _resolve_self_base_url()
     else:
         # Guard is CLI-scoped on purpose: prod temporal workers run with SKYVERN_BASE_URL

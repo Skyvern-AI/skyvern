@@ -33,6 +33,7 @@ class _FakeContextForTest:
     reject_platform_smtp_template_references = WorkflowRunContext.reject_platform_smtp_template_references
     agent_unmasked_platform_secret_ids = staticmethod(set)
     login_identifier_secret_ids: frozenset[str] = frozenset()
+    username_secret_ids: frozenset[str] = frozenset()
 
     def __init__(self, organization_id: str) -> None:
         self.values: dict[str, Any] = {}
@@ -207,14 +208,20 @@ async def test_a_connected_gmail_id_in_credential_id_says_to_connect_it_directly
     assert not retired.success and "Connect the account directly" in (retired.failure_reason or "")
     assert accessed == []
 
+    refusal = (
+        "Couldn't use the Google account.\n"
+        "Fix: pick one that everyone in your organization can use, or ask its owner to share it, "
+        "or to save the workflow and run it in the app.\n"
+        "Account: “Reports”, connected by its owner for their own runs only."
+    )
     monkeypatch.setattr(
         google_oauth_service,
         "describe_credential_failure",
-        AsyncMock(return_value="credential_id 'cred_test' can't be used by this run."),
+        AsyncMock(return_value=refusal),
     )
     personal = await _execute_block_for_test(_make_block(organize_action="archive"))
     assert not personal.success
-    assert "credential_id 'cred_test' can't be used by this run." in (personal.failure_reason or "")
+    assert refusal in (personal.failure_reason or "")
     assert "Nothing was changed" in (personal.failure_reason or "")
     assert accessed == []
 
@@ -222,7 +229,7 @@ async def test_a_connected_gmail_id_in_credential_id_says_to_connect_it_directly
     someone_elses = await _execute_block_for_test(_make_block(organize_action="archive"))
     assert not someone_elses.success
     assert someone_elses.output_parameter_value["code"] == "organize_failed"
-    assert "cred_test" in (someone_elses.failure_reason or "")
+    assert refusal in (someone_elses.failure_reason or "")
     assert "Nothing was changed." in (someone_elses.failure_reason or "")
     assert accessed == []
 
