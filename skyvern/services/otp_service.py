@@ -1506,12 +1506,13 @@ async def _code_may_come_by_itself(
         return True
     if await app.DATABASE.sms.get_active_phone_number_by_number(totp_identifier, organization_id=organization_id):
         return True
-    since = datetime.utcnow() - _OTHER_DELIVERY_WINDOW
-    codes = await app.DATABASE.otp.count_otp_codes_since(organization_id, totp_identifier, since)
-    typed = await app.DATABASE.otp.count_otp_codes_since(
-        organization_id, totp_identifier, since, source=TYPED_IN_APP_SOURCE
+    return await app.DATABASE.otp.has_untyped_otp_code_since(
+        organization_id,
+        totp_identifier,
+        datetime.utcnow() - _OTHER_DELIVERY_WINDOW,
+        # Its codes keep their address for one day only, so a login that runs once a week has none left to count.
+        or_overwritten=not app.AGENT_FUNCTION.may_record_runs(organization_id),
     )
-    return codes > typed
 
 
 @_code_notice_ends_with_the_wait()

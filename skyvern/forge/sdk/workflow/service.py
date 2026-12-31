@@ -570,11 +570,11 @@ from skyvern.services.webhook_delivery import (
     deliver_webhook_with_retries,
     describe_delivery_error,
     format_http_log_reason,
-    format_no_response_failure_reason,
     log_workflow_webhook_delivery_finalized,
     refine_exhausted_webhook_delivery,
     status_code_from_exception,
     stored_http_failure_reason,
+    stored_no_response_failure_reason,
     workflow_webhook_payload_reducer,
 )
 from skyvern.services.workflow_schedule_service import pause_schedule_after_credits_exhausted
@@ -20801,7 +20801,7 @@ class WorkflowService:
                 reduce_payload=webhook.reduce_payload if settings.WEBHOOK_REDUCE_PAYLOAD_ON_413 else None,
             )
         except Exception as e:
-            failure_reason = format_no_response_failure_reason(e)
+            failure_reason = stored_no_response_failure_reason(webhook.organization_id, e)
             status_code = status_code_from_exception(e)
             exhausted_outcome = refine_exhausted_webhook_delivery(exhausted_projection, error=e)
             log_final_outcome(exhausted_outcome, status_code)

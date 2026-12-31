@@ -139,9 +139,9 @@ from skyvern.services.webhook_delivery import (
     deliver_webhook_with_retries,
     describe_delivery_error,
     format_http_log_reason,
-    format_no_response_failure_reason,
     status_code_from_exception,
     stored_http_failure_reason,
+    stored_no_response_failure_reason,
 )
 from skyvern.utils.deferred_cleanup import finish_cleanup_deferring_cancellation
 from skyvern.utils.prompt_engine import load_prompt_with_elements
@@ -3429,7 +3429,7 @@ async def send_task_v2_webhook(task_v2: TaskV2, *, success_marker: str = "") -> 
                 run_id=task_v2.observer_cruise_id,
             )
         except Exception as delivery_error:
-            failure_reason = format_no_response_failure_reason(delivery_error)
+            failure_reason = stored_no_response_failure_reason(organization_id, delivery_error)
             status_code = status_code_from_exception(delivery_error)
             LOG.warning(
                 "Task v2 webhook delivery failed after attempting delivery",

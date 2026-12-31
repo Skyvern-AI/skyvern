@@ -305,6 +305,7 @@ from skyvern.forge.sdk.workflow.code_block_authorized_files import (
     RegisteredDownloadSource,
     bind_inline_attach_authorized_file,
     capture_authorized_file,
+    checksums_held,
     inline_authorized_file_path,
     pin_file_chooser,
     run_directory_entry_identities,
@@ -7427,18 +7428,21 @@ async def _newly_registered_download_name(
     """The name of a file this click registered, or ``None`` when no new registration can be proven.
 
     A block that downloaded earlier already has registered files, so only a delta is evidence that
-    the click delivered anything."""
+    the click delivered anything. A copy of a file the run already had names the claim only when nothing else is
+    new, since a session can register one file twice."""
     if registered_before_click is None:
         return None
     registered_after_click = await _registered_download_identities(download_evidence)
     if registered_after_click is None:
         return None
-    new_names = sorted(
-        name for identity, name in registered_after_click.items() if identity not in registered_before_click and name
+    new_files = sorted(
+        (checksum in checksums_held(registered_before_click, name), name)
+        for (filename, checksum), name in registered_after_click.items()
+        if (filename, checksum) not in registered_before_click and name
     )
-    if not new_names:
+    if not new_files:
         return None
-    return normalize_download_filename(new_names[0]) or _DOWNLOAD_CLAIM_FALLBACK_STEM
+    return normalize_download_filename(new_files[0][1]) or _DOWNLOAD_CLAIM_FALLBACK_STEM
 
 
 async def _code_block_click_and_claim_download_builtin(
@@ -7748,6 +7752,11 @@ def _bind_code_block_download_claim(
             if claimed_documents is not None
             else None
         )
+        inherited_files = (
+            await asyncio.to_thread(run_directory_entry_identities, settings.DOWNLOAD_PATH, run_id)
+            if claimed_documents is not None and run_id
+            else frozenset()
+        )
         try:
             name = await _code_block_click_and_claim_download_builtin(
                 page,
@@ -7769,7 +7778,13 @@ def _bind_code_block_download_claim(
             source: Download | MaterializedAuthorizedFile | None = claimed[0] if claimed else None
             if saved_documents and run_id:
                 source = await capture_saved_frame_document(saved_documents[0], run_id, organization_id)
-            claimed_documents.record(name, source, outcome=claim_outcome.outcome, registered=registered_downloads)
+            claimed_documents.record(
+                name,
+                source,
+                outcome=claim_outcome.outcome,
+                registered=registered_downloads,
+                inherited_files=inherited_files,
+            )
         return name
 
     return click_and_claim_download
@@ -12468,7 +12483,6 @@ async def wrapper({default_args}):
                     download_root=settings.DOWNLOAD_PATH,
                     download_run_id=resolved_download_id or workflow_run_id,
                     organization_id=organization_id,
-                    inherited_files=inherited_files,
                     download_log=download_log,
                 )
                 run_user_code: Callable[[], Awaitable[dict[str, Any]]]

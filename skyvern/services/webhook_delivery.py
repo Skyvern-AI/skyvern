@@ -247,6 +247,13 @@ def stored_http_failure_reason(organization_id: str | None, status_code: int, bo
     return format_http_log_reason(status_code)
 
 
+def stored_no_response_failure_reason(organization_id: str | None, exc: Exception) -> str:
+    # A protocol error quotes the part of the receiver's answer that is not valid HTTP.
+    if isinstance(exc, httpx.ProtocolError) and not app.AGENT_FUNCTION.may_record_runs(organization_id):
+        exc = type(exc)("")
+    return format_no_response_failure_reason(exc)
+
+
 def http_status_class(status_code: int | None) -> str:
     if status_code is None:
         return "no_response"

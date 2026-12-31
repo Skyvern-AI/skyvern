@@ -85,7 +85,9 @@ _CODE_DESCRIPTION = (
     "`await open_page(page, url)` opens another tab. `await page.screenshot()` returns the image's bytes. "
     "`await page.context.request.get(url)` fetches a URL with the "
     "page's cookies; it can't reach loopback or private hosts. `await response.body()` is its bytes. "
-    "`await read_run_file(name)` returns the bytes of one of this run's files (names from read_run_data). "
+    "`await read_run_file(name)` returns the bytes of one of this run's files (names from read_run_data, "
+    "or, for a file this code just downloaded, the name click_and_claim_download returned or the suggested_filename "
+    "of a page.expect_download() download). "
     "`await publish_file(filename, data=<bytes> | text=<str> | folder={path: bytes or text})` saves a new run file "
     "(folder= makes a ZIP) and returns its name and size. Imports: "
     + ", ".join(sorted(SANDBOX_IMPORTABLE_MODULES))
