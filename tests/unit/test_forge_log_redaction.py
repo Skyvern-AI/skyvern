@@ -1807,6 +1807,7 @@ def test_codeblock_fail_closed_redaction_emits_blanked_records_with_identity(
             file=_CODEBLOCK_PARAMETER_VALUE,
             workflow_run_block_id="wrb_575775527211416595",
             runner_error_code=_generated_log_value("runner_error_code", "page_operation_limit_exceeded"),
+            runner_exception_class=_generated_log_value("runner_exception_class", "PageOperationLimitExceeded"),
             runner_page_operation_count=_generated_log_value("runner_page_operation_count", 1700),
             runner_billable_page_operation_count=16595,
             **{f"key_{_CODEBLOCK_PARAMETER_VALUE}": 1},
@@ -1821,6 +1822,7 @@ def test_codeblock_fail_closed_redaction_emits_blanked_records_with_identity(
                     "payload": _CODEBLOCK_PARAMETER_VALUE,
                     "workflow_run_block_id": "wrb_575775527211416595",
                     "runner_error_code": "plain_code",
+                    "runner_exception_class": "PlainClass",
                     "runner_page_operation_count": _generated_log_value("copied", 16595),
                     f"key_{_CODEBLOCK_PARAMETER_VALUE}": 1,
                 },
@@ -1843,13 +1845,15 @@ def test_codeblock_fail_closed_redaction_emits_blanked_records_with_identity(
         assert CODEBLOCK_LOG_REDACTED not in record["timestamp"]
         assert "exception" not in record
     assert native["msg"] == CODEBLOCK_LOG_REDACTED
-    assert (native["runner_error_code"], native["runner_page_operation_count"]) == (
+    assert (native["runner_error_code"], native["runner_exception_class"], native["runner_page_operation_count"]) == (
         "page_operation_limit_exceeded",
+        "PageOperationLimitExceeded",
         1700,
     )
     for unmarked in (
         native["runner_billable_page_operation_count"],
         stdlib["runner_error_code"],
+        stdlib["runner_exception_class"],
         stdlib["runner_page_operation_count"],
     ):
         assert unmarked == CODEBLOCK_LOG_REDACTED
