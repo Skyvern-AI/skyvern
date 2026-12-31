@@ -21,6 +21,7 @@ import {
 } from "../../workflowRun/responseValueCaps";
 import {
   isMaskedValue,
+  isSecretInput,
   SECRET_PARAMETER_TYPES,
   sensitiveValueLeaves,
 } from "../../workflowRun/secretMarkers";
@@ -214,12 +215,6 @@ function shownValue(
 function sensitiveInputLeaves(scope: RunValueScope): Array<string> {
   return scope.inputs.flatMap(([, value, parameter]) =>
     isSecretInput(parameter) ? sensitiveValueLeaves(value) : [],
-  );
-}
-
-function isSecretInput(parameter: WorkflowParameter | undefined): boolean {
-  return (
-    parameter?.sensitivity === "secret" || parameter?.sensitivity === "redacted"
   );
 }
 

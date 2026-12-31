@@ -70,6 +70,7 @@ import { EXPERIMENT } from "@/util/onboarding/experimentConfig";
 import { isActivationRun } from "@/util/onboarding/rolloutGating";
 import { useOnboardingStateOptional } from "@/store/onboarding/useOnboardingState";
 import { workflowRunApiCommandOptions } from "@/util/apiCommands";
+import { getErrorDetail } from "@/util/getErrorDetail";
 import { parseHeaderJson } from "@/util/secretHeaders";
 import {
   getRecoveryGuidanceRetryContext,
@@ -790,11 +791,10 @@ function RunWorkflowForm({
       );
     },
     onError: (error: AxiosError) => {
-      const detail = (error.response?.data as { detail?: string })?.detail;
       toast({
         variant: "destructive",
         title: "Failed to start agent run",
-        description: detail ?? error.message,
+        description: getErrorDetail(error),
       });
     },
   });

@@ -193,7 +193,7 @@ import {
   TEMPLATE_GUIDANCE_MESSAGE_ID,
   TEMPLATE_INPUTS_MESSAGE_ID,
 } from "../templateGuidance";
-import { TemplateInputsCard } from "./cards/TemplateInputsCard";
+import { CopyInputsCard } from "./cards/TemplateInputsCard";
 import { useMountEffect } from "@/hooks/useMountEffect";
 import { SelectedBlockChip } from "./SelectedBlockChip";
 import { readSelectedBlockLabel } from "./selectedBlockLabel";
@@ -1664,7 +1664,7 @@ interface EmberChatProps {
   isLiveBrowserReady?: boolean;
   browserStartFailure?: BrowserStartFailure | null;
   initialMessage?: string;
-  /** Assistant-authored first message shown when a template copy opens. */
+  /** Set when a template copy opens: what the agent does, above the card with its inputs. */
   templateGuidance?: string;
   onTemplateGuidanceShown?: () => void;
   /** Files uploaded before the handoff; sent with the initial message. */
@@ -2001,6 +2001,10 @@ export function EmberChat({
             content: templateGuidance,
             kind: "status_notice" as const,
           },
+        ]
+      : []),
+    ...(templateGuidance !== undefined
+      ? [
           {
             id: TEMPLATE_INPUTS_MESSAGE_ID,
             sender: "ai" as const,
@@ -2041,7 +2045,7 @@ export function EmberChat({
   const templateGuidanceShownRef = useRef(onTemplateGuidanceShown);
   templateGuidanceShownRef.current = onTemplateGuidanceShown;
   useMountEffect(() => {
-    if (templateGuidance) templateGuidanceShownRef.current?.();
+    if (templateGuidance !== undefined) templateGuidanceShownRef.current?.();
   });
   const [workPlan, setWorkPlan] = useState<string[]>([]);
   const [proposedWorkflow, setProposedWorkflow] =
@@ -12971,7 +12975,7 @@ export function EmberChat({
                   );
                 }
                 if (message.kind === "template_inputs") {
-                  return <TemplateInputsCard key={message.id} />;
+                  return <CopyInputsCard key={message.id} />;
                 }
                 // The demonstration instruction falls through so its live action list renders under it.
                 if (

@@ -123,6 +123,12 @@ vi.mock("../hooks/useIsGlobalWorkflow", () => ({
   useIsGlobalWorkflow: () => globalWorkflow.value ?? false,
   useGlobalWorkflowStatus: () => globalWorkflow.value,
 }));
+vi.mock("../hooks/useRunReadyMadeAgent", () => ({
+  useRunReadyMadeAgent: () => ({ run: vi.fn(), copyAndRun: vi.fn() }),
+}));
+vi.mock("../ember/cards/TemplateInputsCard", () => ({
+  TemplateInputsCard: () => null,
+}));
 vi.mock("../workflowRun/WorkflowRunVerificationCodeForm", () => ({
   WorkflowRunVerificationCodeForm: ({
     workflowRunId,
@@ -222,7 +228,7 @@ describe("StudioShell Triggers pane", () => {
           workflow_permanent_id: "wpid_synthetic",
           organization_id: "org_synthetic",
           deleted_at: deletedAt,
-          workflow_definition: { blocks: [] },
+          workflow_definition: { blocks: [], parameters: [] },
         },
         initialTitle: "Synthetic workflow",
       } as unknown as StudioWorkspaceProps;

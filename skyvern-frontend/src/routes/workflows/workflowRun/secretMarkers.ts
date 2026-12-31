@@ -1,4 +1,13 @@
 import { isRecord } from "@/util/utils";
+import type { WorkflowParameterSensitivity } from "../types/workflowTypes";
+
+export function isSecretInput(
+  parameter: { sensitivity?: WorkflowParameterSensitivity } | undefined,
+): boolean {
+  return (
+    parameter?.sensitivity === "secret" || parameter?.sensitivity === "redacted"
+  );
+}
 
 // Mirrors is_sensitive_workflow_parameter in skyvern/forge/sdk/workflow/models/parameter.py.
 export const SECRET_PARAMETER_TYPES: ReadonlySet<string> = new Set([

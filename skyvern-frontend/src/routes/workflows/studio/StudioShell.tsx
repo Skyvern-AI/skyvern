@@ -39,7 +39,11 @@ import { cn } from "@/util/utils";
 import { workflowBlockTitle } from "../editor/nodes/types";
 import { WorkflowBlockIcon } from "../editor/nodes/WorkflowBlockIcon";
 import { deriveDropIndicator } from "../editor/sortable/dropIndicator";
+import { EmberMarkdown } from "../ember/EmberMarkdown";
+import { TemplateInputsCard } from "../ember/cards/TemplateInputsCard";
 import { useGlobalWorkflowStatus } from "../hooks/useIsGlobalWorkflow";
+import { useRunReadyMadeAgent } from "../hooks/useRunReadyMadeAgent";
+import { buildTemplateGuidanceMessage } from "../templateGuidance";
 import { WorkflowRunVerificationCodeForm } from "../workflowRun/WorkflowRunVerificationCodeForm";
 
 import { BrowserPaneActions, BrowserPaneViewPills } from "./BrowserPaneHeader";
@@ -816,6 +820,31 @@ function PaneNotice({ children }: { children: ReactNode }) {
   );
 }
 
+/** Ember's pane on one of our originals: the same words and the same card as on a copy. Its run makes the copy. */
+function ReadyMadeAgentIntro({
+  workflow,
+}: {
+  workflow: StudioWorkspaceProps["workflow"];
+}) {
+  const { copyAndRun } = useRunReadyMadeAgent();
+  return (
+    // Reversed, so a pane too low for all of it opens at the end like the chat, with the button in view.
+    <div className="flex h-full flex-col-reverse overflow-y-auto p-4">
+      <div className="mb-auto space-y-3">
+        <div className="pl-1 text-[13px] leading-[1.55] text-foreground dark:text-slate-200">
+          <EmberMarkdown
+            text={buildTemplateGuidanceMessage(workflow, { original: true })}
+          />
+        </div>
+        <TemplateInputsCard
+          original
+          onRun={(values, pressedOn) => copyAndRun(workflow, values, pressedOn)}
+        />
+      </div>
+    </div>
+  );
+}
+
 /**
  * Pane body while the source agent is deleted: the pane's normal content would
  * operate on the missing workflow (Ember chats, editor saves, debug
@@ -1276,10 +1305,7 @@ function StudioStage(props: StudioWorkspaceProps) {
                 {workflowDeleted ? (
                   <WorkflowDeletedPaneNotice />
                 ) : globalWorkflow ? (
-                  <PaneNotice>
-                    This agent is a template. Make a copy to work on it with
-                    Ember.
-                  </PaneNotice>
+                  <ReadyMadeAgentIntro workflow={props.workflow} />
                 ) : (
                   <div className="relative h-full w-full">
                     {/* The chat stays mounted throughout recording. Its transcript

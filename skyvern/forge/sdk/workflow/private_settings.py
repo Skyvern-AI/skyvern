@@ -17,6 +17,7 @@ from skyvern.forge.sdk.workflow.models.parameter import (
     ContextParameter,
     CredentialParameter,
     WorkflowParameter,
+    WorkflowParameterSensitivity,
     is_sensitive_workflow_parameter,
 )
 from skyvern.forge.sdk.workflow.secret_encryption import SENSITIVE_DESTINATION_FIELDS, SENSITIVE_SEND_EMAIL_FIELDS
@@ -208,7 +209,9 @@ def _clear_owner_fields(definition: "WorkflowDefinition", owner_values: list[obj
     input_keys = {parameter.key for parameter in definition.parameters}
     models = list(_models(definition))
     for model in models:
-        if isinstance(model, WorkflowParameter) and is_sensitive_workflow_parameter(model):
+        if isinstance(model, WorkflowParameter) and (
+            is_sensitive_workflow_parameter(model) or model.sensitivity == WorkflowParameterSensitivity.REDACTED
+        ):
             owner_values.append(model.key)
         fields = type(model).model_fields
         values = {name: getattr(model, name) for name in _OWNER_DEFINITION_FIELDS & fields.keys()}

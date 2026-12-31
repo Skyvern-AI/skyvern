@@ -168,10 +168,7 @@ function WorkflowTemplates({ folderId }: { folderId?: string | null } = {}) {
               if (!plainClick) return;
               event.preventDefault();
               createWorkflow.mutate({
-                ...convert(
-                  { ...workflow, title: `${workflow.title} (copy)` },
-                  { asNewWorkflow: true },
-                ),
+                ...convert(workflow, { asNewWorkflow: true }),
                 folder_id: folderId,
                 mask_secrets: true,
                 _via: TEMPLATE_VIA,

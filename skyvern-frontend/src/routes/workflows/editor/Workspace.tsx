@@ -539,7 +539,7 @@ function Workspace({
       shouldOpenEmberPaneForHandoff({
         embedded,
         hasInitialEmberMessage:
-          Boolean(initialEmberMessage) || Boolean(templateGuidance),
+          Boolean(initialEmberMessage) || templateGuidance !== undefined,
         emberPaneOpen: studioEmberOpen,
       })
     ) {

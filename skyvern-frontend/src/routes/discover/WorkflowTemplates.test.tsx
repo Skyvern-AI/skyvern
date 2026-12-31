@@ -66,7 +66,7 @@ describe("WorkflowTemplates", () => {
     fireEvent.click(card);
     expect(mutate).toHaveBeenCalledWith(
       expect.objectContaining({
-        title: "Invoice Downloading (copy)",
+        title: "Invoice Downloading",
         folder_id: "fld_1",
         mask_secrets: true,
         _via: "template",

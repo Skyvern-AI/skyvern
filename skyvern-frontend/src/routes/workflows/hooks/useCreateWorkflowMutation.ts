@@ -13,7 +13,7 @@ import { DISABLE_LEGACY_ENGINES_FLAG } from "@/util/featureFlags";
 import { dropLegacyEnginesFromYaml } from "../importWorkflowYaml";
 import { toBackendYaml } from "@/util/backendYaml";
 import { workflowEditorPath } from "../studioNavigation";
-import axios from "axios";
+import { getErrorDetail } from "@/util/getErrorDetail";
 import { HomeTelemetry, type AgentCreationAttempt } from "@/util/homeTelemetry";
 
 type CreateWorkflowInput = WorkflowCreateYAMLRequest & {
@@ -44,22 +44,6 @@ function hasWorkflowShape(data: unknown): data is WorkflowApiResponse {
     definition !== null &&
     Array.isArray(definition.blocks)
   );
-}
-
-function getCreateWorkflowErrorMessage(error: unknown) {
-  if (axios.isAxiosError(error)) {
-    const detail = error.response?.data?.detail;
-    if (typeof detail === "string") {
-      return detail;
-    }
-    return error.message;
-  }
-
-  if (error instanceof Error) {
-    return error.message;
-  }
-
-  return "Please try again.";
 }
 
 function useCreateWorkflowMutation({
@@ -159,7 +143,7 @@ function useCreateWorkflowMutation({
       toast({
         variant: "destructive",
         title: "Could not create agent",
-        description: getCreateWorkflowErrorMessage(error),
+        description: getErrorDetail(error) ?? "Please try again.",
       });
     },
     onSettled: () => {
