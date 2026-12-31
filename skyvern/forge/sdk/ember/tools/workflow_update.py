@@ -109,11 +109,13 @@ from skyvern.forge.sdk.ember.workflow_yaml import (
     _repair_next_block_label_chain,
     dump_workflow_yaml,
     effective_completion_contract,
+    fill_input_sensitivities_in_yaml,
     inherited_header_settings,
     inherited_workflow_settings,
     mark_page_waits_in_yaml,
     merge_extra_http_headers,
     merge_private_workflow_settings,
+    named_input_sensitivities,
     new_secret_field_locations,
     private_workflow_settings_from_yaml,
     promises_by_file,
@@ -152,6 +154,7 @@ from skyvern.forge.sdk.workflow.code_block_steps import (
 )
 from skyvern.forge.sdk.workflow.exceptions import BaseWorkflowHTTPException, InsecureCodeDetected
 from skyvern.forge.sdk.workflow.models.block import CodeBlock
+from skyvern.forge.sdk.workflow.models.parameter import WorkflowParameterSensitivity
 from skyvern.forge.sdk.workflow.models.workflow import Workflow, WorkflowDefinition
 from skyvern.forge.sdk.workflow.private_settings import (
     PRIVATE_WORKFLOW_SETTINGS_FIELDS,
@@ -174,6 +177,7 @@ from skyvern.schemas.workflows import (
     ForLoopBlockYAML,
     WhileLoopBlockYAML,
     WorkflowCreateYAMLRequest,
+    WorkflowParameterYAML,
 )
 from skyvern.utils.raw_secret_redaction import redact_raw_secrets_for_prompt
 from skyvern.utils.secret_headers import SECRET_HEADER_MASK, merge_masked_headers
@@ -3667,6 +3671,8 @@ def carry_author_time_findings(update_result: dict[str, Any], result: dict[str, 
             "stored_notes_dropped",
             "stored_notes_dropped_text",
             "stored_notes_dropped_message",
+            "stored_sensitivity_kept",
+            "stored_sensitivity_kept_message",
             "connection_resolution",
             "persistence",
             "persistence_message",
@@ -3798,6 +3804,13 @@ def ember_workflow_yaml_matches(
             )
             if title_exempt:
                 submitted_canvas.title = source_canvas.title
+            # Saved YAML leaves out permissive, and a sensitivity that the submitted YAML leaves out is not a change.
+            sensitivities: dict[str, WorkflowParameterSensitivity] = {}
+            for canvas in (source_canvas, submitted_canvas):
+                for parameter in canvas.workflow_definition.parameters:
+                    if isinstance(parameter, WorkflowParameterYAML):
+                        known = sensitivities.get(parameter.key, WorkflowParameterSensitivity.PERMISSIVE)
+                        sensitivities[parameter.key] = parameter.sensitivity = parameter.sensitivity or known
             if submitted_canvas == source_canvas:
                 return True
     except Exception:  # noqa: BLE001 - Normalization reparses YAML with the same constructor failures.
@@ -4035,6 +4048,11 @@ def resolve_revision_title(
     return title
 
 
+def shown_proposal_yaml(proposal: dict[str, Any], workflow_yaml: str) -> str:
+    """The proposal's YAML with the input sensitivities of its definition, which the YAML can leave out."""
+    return fill_input_sensitivities_in_yaml(workflow_yaml, named_input_sensitivities(proposal))[0]
+
+
 async def _validated_pending_workflow_proposal(
     ctx: EmberContext,
     *,
@@ -4086,6 +4104,7 @@ async def _validated_pending_workflow_proposal(
     sanitized_yaml = strip_ember_yaml_headers(workflow_yaml)
     if sanitized_yaml is None:
         return None
+    shown_yaml = shown_proposal_yaml(proposal, sanitized_yaml)
     # An explicit canvas edit remains the model's input to the normal update tool, so restore only over the
     # saved canvas or the same pending proposal.
     saved = canonical or ctx.saved_workflow
@@ -4094,7 +4113,7 @@ async def _validated_pending_workflow_proposal(
     if ctx.workflow_yaml and not ember_workflow_yaml_matches(
         ctx.workflow_yaml,
         saved_workflow_canvas(ctx, saved),
-        title_exempt_source=sanitized_yaml,
+        title_exempt_source=shown_yaml,
         inherited_proxy_location=canonical.proxy_location if canonical is not None else None,
         inherited_code_version=canonical.code_version if canonical is not None else None,
         inherited_settings=proposal_restore_inherited_settings(saved) if saved is not None else None,
@@ -4104,7 +4123,7 @@ async def _validated_pending_workflow_proposal(
             reason="canvas_custody_mismatch",
             workflow_permanent_id=ctx.workflow_permanent_id,
         )
-        ctx.canvas_rejected_proposal_yaml = sanitized_yaml
+        ctx.canvas_rejected_proposal_yaml = shown_yaml
         return None
     ctx.proposal_canvas_rename = (
         proposal_canvas_rename(ctx.workflow_yaml, sanitized_yaml, saved.title if saved is not None else None)
@@ -4278,6 +4297,10 @@ async def restore_pending_workflow_proposal(
         return
     pending = await _validated_pending_workflow_proposal(ctx, required_workflow_run_id=required_workflow_run_id)
     proposal = pending[0] if pending is not None else {}
+    # The later source wins: after a reload the canvas shows the saved workflow, while the chat shows the proposal.
+    for version in (ctx.persisted_workflow_yaml, ctx.canvas_rejected_proposal_yaml, ctx.workflow_yaml):
+        ctx.input_sensitivities.update(named_input_sensitivities(parse_workflow_yaml(version or "")))
+    ctx.input_sensitivities.update(named_input_sensitivities(proposal))
     request_settings = merge_private_workflow_settings(
         ctx.private_workflow_settings, inherited_settings=ctx.private_workflow_settings
     )
@@ -4426,10 +4449,13 @@ async def adopt_stored_workflow_candidate(ctx: EmberContext) -> ProposalAdoption
         ctx.private_workflow_settings = settings.effective
         ctx.settings_diverged_proposal_token = None
         ctx.workflow_yaml = workflow_yaml
+        ctx.input_sensitivities.update(named_input_sensitivities(proposal))
     elif canonical is not None:
         # With no candidate left the saved row is the only source; omitted settings make edits inherit its own.
         ctx.workflow_id = canonical.workflow_id
         ctx.workflow_yaml = workflow_to_authoring_yaml(canonical)
+        # That YAML leaves out "permissive", so a mark of the replaced draft would stay.
+        ctx.input_sensitivities.update(named_input_sensitivities(canonical.model_dump(mode="json")))
         ctx.authored_private_workflow_settings = {}
         ctx.private_workflow_settings = {}
     else:
@@ -4930,6 +4956,7 @@ async def _update_workflow(
         workflow_yaml = mark_page_waits_in_yaml(
             workflow_yaml, prior_yaml, ctx.persisted_workflow_yaml if isinstance(ctx, EmberContext) else None
         )
+        workflow_yaml, kept_sensitivities = fill_input_sensitivities_in_yaml(workflow_yaml, ctx.input_sensitivities)
         # Copilot never writes images, and writes notes only with the Doc editor; saved values are carried.
         workflow_yaml = drop_submitted_note_fields(workflow_yaml, keep_notes=ember_sees_notes(ctx))
         workflow_yaml, kept_note_labels, dropped_note_labels = carry_block_notes_from_versions(
@@ -5060,6 +5087,7 @@ async def _update_workflow(
             ctx.has_staged_proposal = True
             ctx.workflow_yaml = workflow_yaml
         ctx.draft_declared_contract = contract_from_code_artifact_metadata(declarations)
+        ctx.input_sensitivities.update(named_input_sensitivities(submitted_definition))
         params["workflow_yaml"] = workflow_yaml
         if isinstance(ctx, EmberContext):
             # Recorded only once the draft is durably published, and before the next await, so a stop
@@ -5169,6 +5197,15 @@ async def _update_workflow(
                 dropped_note_labels,
                 prior_yaml,
                 ctx.persisted_workflow_yaml if isinstance(ctx, EmberContext) else None,
+            )
+        marked_inputs = {
+            key: level for key, level in kept_sensitivities.items() if level != WorkflowParameterSensitivity.PERMISSIVE
+        }
+        if marked_inputs:
+            data["stored_sensitivity_kept"] = marked_inputs
+            data["stored_sensitivity_kept_message"] = (
+                "The submitted YAML left out the sensitivity of these inputs, so each keeps the one it had. "
+                "An input with sensitivity: permissive is a normal one."
             )
         if stored_code or stored_code_withheld:
             LOG.info(

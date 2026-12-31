@@ -6,7 +6,7 @@ from contextlib import suppress
 from copy import deepcopy
 from dataclasses import asdict
 from datetime import datetime, timezone
-from typing import Any, Literal, TypeAlias
+from typing import Any, Literal, TypeAlias, TypeGuard
 from uuid import uuid4
 
 import structlog
@@ -34,7 +34,11 @@ from skyvern.forge.sdk.workflow.code_block_steps import (
 )
 from skyvern.forge.sdk.workflow.exceptions import InvalidWorkflowDefinition
 from skyvern.forge.sdk.workflow.models.block import build_workflow_graph, strip_finally_block_references
-from skyvern.forge.sdk.workflow.models.parameter import ParameterType
+from skyvern.forge.sdk.workflow.models.parameter import (
+    ParameterType,
+    WorkflowParameterSensitivity,
+    WorkflowParameterType,
+)
 from skyvern.forge.sdk.workflow.models.workflow import Workflow, WorkflowDefinition
 from skyvern.forge.sdk.workflow.private_settings import (
     PRIVATE_WORKFLOW_SETTINGS_FIELDS,
@@ -1547,6 +1551,43 @@ def mark_page_waits_in_yaml(workflow_yaml: str, *earlier_yamls: str | None) -> s
                 fields = {"waits_for_page": waits}
                 workflow_yaml = _replace_block_fields_source(workflow_yaml, str(block.get("label")), fields)
     return workflow_yaml
+
+
+def _can_have_sensitivity(parameter: object) -> TypeGuard[dict[str, Any]]:
+    return (
+        isinstance(parameter, dict)
+        and isinstance(parameter.get("key"), str)
+        and parameter.get("parameter_type") == ParameterType.WORKFLOW
+        and parameter.get("workflow_parameter_type") != WorkflowParameterType.CREDENTIAL_ID
+    )
+
+
+def named_input_sensitivities(document: object) -> dict[str, str]:
+    """The sensitivity of each input that a parsed workflow document or a stored proposal names one for."""
+    definition = document.get("workflow_definition") if isinstance(document, dict) else None
+    parameters = definition.get("parameters") if isinstance(definition, dict) else None
+    return {
+        parameter["key"]: parameter["sensitivity"]
+        for parameter in (parameters if isinstance(parameters, list) else [])
+        if _can_have_sensitivity(parameter) and parameter.get("sensitivity") in list(WorkflowParameterSensitivity)
+    }
+
+
+def fill_input_sensitivities_in_yaml(workflow_yaml: str, known: Mapping[str, str]) -> tuple[str, dict[str, str]]:
+    """An input that the YAML lists without a sensitivity gets the known one. Also returns what was filled in."""
+    parsed, definition = _parsed_workflow_definition(workflow_yaml)
+    listed = definition.get("parameters")
+    parameters = list(listed) if isinstance(listed, list) else []
+    filled: dict[str, str] = {}
+    for index, parameter in enumerate(parameters):
+        if _can_have_sensitivity(parameter) and parameter.get("sensitivity") is None and parameter["key"] in known:
+            filled[parameter["key"]] = known[parameter["key"]]
+            # A copy, because a YAML anchor can make the same mapping a part of a step.
+            parameters[index] = {**parameter, "sensitivity": known[parameter["key"]]}
+    if not filled:
+        return workflow_yaml, filled
+    definition["parameters"] = parameters
+    return dump_workflow_yaml(parsed), filled
 
 
 def stored_block_code(stored_yaml: str, label: str, *, allow_empty: bool = False) -> str | None:
