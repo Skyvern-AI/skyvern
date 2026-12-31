@@ -292,6 +292,7 @@ from skyvern.forge.sdk.utils.pdf_parser import (
 )
 from skyvern.forge.sdk.utils.sanitization import sanitize_postgres_text
 from skyvern.forge.sdk.workflow import web_search
+from skyvern.forge.sdk.workflow.block_description import block_description_prompt_data
 from skyvern.forge.sdk.workflow.block_inputs import store_block_inputs
 from skyvern.forge.sdk.workflow.code_block_authorized_files import (
     AuthorizedFileAccessError,
@@ -459,8 +460,6 @@ from skyvern.forge.sdk.workflow.response_value_caps import (
     is_non_completed_envelope,
 )
 from skyvern.forge.sdk.workflow.secret_encryption import (
-    SENSITIVE_DESTINATION_FIELDS,
-    SENSITIVE_SEND_EMAIL_FIELDS,
     decrypt_secret_field_value,
     is_encrypted_secret,
 )
@@ -2400,54 +2399,19 @@ class Block(BaseModel, abc.ABC):
     async def _generate_workflow_run_block_description(
         self, workflow_run_block_id: str, organization_id: str | None = None
     ) -> None:
-        if self.block_type in {BlockType.CODE, BlockType.FOR_LOOP, BlockType.WHILE_LOOP, BlockType.WEB_SEARCH}:
-            return
         # A description retells the block's rendered values, so it isn't made where they are not stored.
         if not app.AGENT_FUNCTION.may_record_runs(organization_id):
             return
-        # The description prompt carries the block's recipients, subject and body to an LLM and into its logs.
-        if isinstance(self, SendEmailBlock) and self.transport in (EmailTransport.GMAIL, EmailTransport.OUTLOOK):
-            return
         description = None
         try:
-            block_data = self.model_dump(
-                exclude=SENSITIVE_DESTINATION_FIELDS
-                | SENSITIVE_SEND_EMAIL_FIELDS
-                | {
-                    "skip_senders",
-                    "workflow_run_block_id",
-                    "organization_id",
-                    "task_id",
-                    "workflow_run_id",
-                    "parent_workflow_run_block_id",
-                    "label",
-                    "description",
-                    "status",
-                    "output",
-                    "continue_on_failure",
-                    "failure_reason",
-                    "actions",
-                    "created_at",
-                    "modified_at",
-                },
-                exclude_none=True,
-            )
+            prompt_block_data = block_description_prompt_data(self)
+            if prompt_block_data is None:
+                return
             # The description is a pure function of the rendered prompt, and a
             # workflow's blocks are identical run over run — cache on a hash of the
             # prompt itself so repeat runs skip the LLM call entirely and a template
-            # change naturally invalidates the cache. output_parameter is reduced to
-            # its key first: its row ids/timestamps vary per workflow revision
-            # without changing what the description says. Cache failures fall
+            # change naturally invalidates the cache. Cache failures fall
             # through to generation; only non-empty summaries are cached.
-            prompt_block_data = dict(block_data)
-            output_parameter_data = prompt_block_data.get("output_parameter")
-            if isinstance(output_parameter_data, dict):
-                prompt_block_data["output_parameter"] = output_parameter_data.get("key")
-            if isinstance(self, HttpRequestBlock):
-                # Its url, headers, body, files and parameters can hold a credential, typed in or filled in for the
-                # request, and this prompt goes to an LLM and into its logs.
-                method = self.method.upper() if self.method.upper() in _STANDARD_HTTP_METHODS else None
-                prompt_block_data = {"block_type": self.block_type.value, "method": method}
             description_generation_prompt = prompt_engine.load_prompt(
                 "generate_workflow_run_block_description",
                 block=prompt_block_data,
@@ -20997,7 +20961,6 @@ def _is_remote_file_url(value: object) -> bool:
 HTTP_RETRY_MAX_WAIT_SECONDS = 300
 # RFC 9110 9.2.2: sending one of these again has the same effect on the server as sending it once.
 _IDEMPOTENT_HTTP_METHODS = frozenset({"GET", "HEAD", "OPTIONS", "PUT", "DELETE"})
-_STANDARD_HTTP_METHODS = _IDEMPOTENT_HTTP_METHODS | {"POST", "PATCH"}
 
 
 def _is_idempotent_http_method(method: str) -> bool:
