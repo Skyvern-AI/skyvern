@@ -207,19 +207,22 @@ Add to `~/.cursor/mcp.json`:
 </Tab>
 <Tab title="Windsurf">
 
-Add to `~/.codeium/windsurf/mcp_config.json`:
+Windsurf is now Devin Desktop.
+
+Add to `~/.config/devin/mcp_config.json`, or to `%APPDATA%\devin\mcp_config.json` on Windows:
 
 ```json
 {
   "mcpServers": {
     "Skyvern": {
-      "type": "streamable-http",
       "url": "https://api.skyvern.com/mcp/",
       "headers": { "x-api-key": "YOUR_SKYVERN_API_KEY" }
     }
   }
 }
 ```
+
+Add and change this entry by hand: `skyvern setup` and `skyvern mcp switch` still use Windsurf's old settings file.
 
 </Tab>
 <Tab title="Codex CLI">
@@ -301,7 +304,7 @@ pip install "skyvern[local]"
 skyvern setup
 ```
 
-To configure one client, name it: `skyvern setup claude-code`, `skyvern setup claude` (Claude Desktop), `cursor`, `windsurf`, `hermes`, `openclaw` or `opencode`. Add `--dry-run` to preview the change. `skyvern setup mcporter` writes nothing, because MCPorter discovers MCP servers from other tools' configs. It lists which of your Claude Desktop, Claude Code, Cursor, Windsurf and OpenCode configs have a Skyvern entry.
+To configure one client, name it: `skyvern setup claude-code`, `skyvern setup claude` (Claude Desktop), `cursor`, `hermes`, `openclaw` or `opencode`. Add `--dry-run` to preview the change. `skyvern setup mcporter` writes nothing, because MCPorter discovers MCP servers from other tools' configs. It lists which of your Claude Desktop, Claude Code, Cursor, Windsurf and OpenCode configs have a Skyvern entry.
 
 To change the API key or server in configs you already have, run `skyvern mcp switch`. It shows which apps have a Skyvern entry, lets you pick which to update, and writes a backup first. Restart your client afterwards.
 
