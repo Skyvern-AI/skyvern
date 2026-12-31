@@ -1102,7 +1102,7 @@ export function RunView({
   const adviceInPane = inPane === "result" && cardBlockId === failureBlockId;
   const failureTips = [
     ...(codeFailure && !adviceInPane ? [codeFailure.guidance] : []),
-    ...matchFailureTips(workflowRun.failure_reason ?? null),
+    ...matchFailureTips(workflowRun),
   ];
   // Editing code cannot reach a sandbox that was never available, or an inbox that
   // Skyvern can't read, so a fault the block did not cause offers no Ember session

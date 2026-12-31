@@ -213,6 +213,9 @@ from skyvern.forge.sdk.ember.turn_outcome import (
     with_turn_id,
 )
 from skyvern.forge.sdk.ember.workflow_credential_utils import workflow_connection_ids
+from skyvern.forge.sdk.ember.workflow_yaml import (
+    INHERITED_WORKFLOW_SETTINGS_FIELDS,
+)
 from skyvern.forge.sdk.ember.workflow_yaml import _process_workflow_yaml as _ember_process_workflow_yaml
 from skyvern.forge.sdk.ember.workflow_yaml import _repair_next_block_label_chain as _repair_next_block_label_chain
 from skyvern.forge.sdk.ember.workflow_yaml import (
@@ -1260,6 +1263,12 @@ def _input_sensitivities(proposal: dict[str, Any]) -> dict[str, Any]:
     }
 
 
+def _inherited_settings(proposal: dict[str, Any]) -> dict[str, Any]:
+    return {
+        name: proposal.get(name, Workflow.model_fields[name].default) for name in INHERITED_WORKFLOW_SETTINGS_FIELDS
+    }
+
+
 def _client_visible_proposal(proposal: dict[str, Any], stored: Workflow | None) -> dict[str, Any]:
     submitted = private_workflow_settings_from_proposal(proposal)
     private_settings = submitted_private_workflow_settings(stored.model_dump(mode="json")) if stored else {}
@@ -1431,8 +1440,9 @@ async def _persist_proposed_workflow_state(
                 )
                 and private_workflow_settings_from_proposal(chat.proposed_workflow)
                 == private_workflow_settings_from_proposal(proposed_workflow_data)
-                # The YAML can leave a sensitivity out, so equal bytes can still offer a different one.
+                # The YAML can leave a sensitivity or a setting out, so equal bytes can still offer a different one.
                 and _input_sensitivities(chat.proposed_workflow) == _input_sensitivities(proposed_workflow_data)
+                and _inherited_settings(chat.proposed_workflow) == _inherited_settings(proposed_workflow_data)
             )
             if same_bytes:
                 # Same candidate: keep the bytes publication stored and overlay only this turn's

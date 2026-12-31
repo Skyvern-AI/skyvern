@@ -70,7 +70,7 @@ export function FailureTips({ tips }: { tips: Array<string> }) {
       {tips.map((tip) => (
         <span
           key={tip}
-          className="basis-full text-[11px] italic text-muted-foreground"
+          className="basis-full text-[11px] italic text-muted-foreground max-md:text-[13px]"
         >
           {tip}
         </span>
