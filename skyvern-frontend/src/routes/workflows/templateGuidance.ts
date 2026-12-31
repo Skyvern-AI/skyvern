@@ -1,84 +1,93 @@
-import { workflowBlockTitle } from "./editor/nodes/types";
 import {
   WorkflowParameterValueType,
+  type Parameter,
   type WorkflowApiResponse,
-  type WorkflowBlock,
 } from "./types/workflowTypes";
 
 export const TEMPLATE_VIA = "template";
-const MAX_STEP_LENGTH = 110;
-const MAX_STEPS = 8;
 export const TEMPLATE_GUIDANCE_MESSAGE_ID = "template-guidance";
 export const TEMPLATE_INPUTS_MESSAGE_ID = "template-inputs";
 
-function describeBlock(block: WorkflowBlock): string {
-  const fields = block as unknown as Record<string, unknown>;
-  const field = [
-    "navigation_goal",
-    "data_extraction_goal",
-    "prompt",
-    "goal",
-    "url",
-  ].find((name) => typeof fields[name] === "string" && fields[name]);
-  const goal = field ? String(fields[field]).trim() : "";
-  const text = goal
-    ? field === "url"
-      ? `Open ${goal}`
-      : (goal.split(/(?<=[.!?])\s/)[0] ?? goal)
-    : workflowBlockTitle[block.block_type];
-  const oneLine = text.replace(/\s+/g, " ");
-  const step =
-    oneLine.length > MAX_STEP_LENGTH
-      ? `${oneLine.slice(0, MAX_STEP_LENGTH)}…`
-      : oneLine;
-  return block.block_type === "for_loop" ? `Repeat: ${step}` : step;
-}
+// Our own sample pages open without a login. Any other website may need the one that the agent asks for.
+const SAMPLE_PAGES = "https://www.skyvern.com/demo/";
 
-function buildSteps(blocks: Array<WorkflowBlock>): string {
-  if (blocks.length === 0) return "";
-  const shown = blocks
-    .slice(0, MAX_STEPS)
-    .map((block, index) => `${index + 1}. ${describeBlock(block)}`);
-  const more =
-    blocks.length > MAX_STEPS ? [`…and ${blocks.length - MAX_STEPS} more`] : [];
-  return `**What it does**\n\n${[...shown, ...more].join("\n")}`;
-}
+const SAMPLE_COMPANIES = [
+  ["telecom/simple-portal/", "Ferrowline, our sample phone company"],
+  ["retail/quote/", "Brindlecrate, our sample shop"],
+  ["retail/shop/", "Brindlecrate, our sample shop"],
+  ["retail/office-shop/", "Larkmere, our sample shop"],
+  ["finance/company-register/", "Our sample company register"],
+  ["licensing/board/", "Our sample license register"],
+  ["healthcare/eligibility/", "Stavermoor Health, our sample insurer"],
+  ["healthcare/payer-portal/", "Stavermoor Health, our sample insurer"],
+  ["finance/sanctions/", "Our sample sanctions list"],
+  ["retail/vendors/", "Brindlecrate, our sample shop"],
+  ["retail/people/", "Brindlecrate, our sample shop"],
+] as const;
 
-export function buildTemplateGuidanceMessage(
-  workflow: Pick<
-    WorkflowApiResponse,
-    "title" | "description" | "workflow_definition"
-  >,
-): string {
-  const inputs = workflow.workflow_definition.parameters.filter(
-    (parameter) =>
-      parameter.parameter_type === "workflow" ||
-      parameter.parameter_type === "credential",
+export function onSamplePage(values: unknown[]): boolean {
+  return values.some(
+    (value) => typeof value === "string" && value.startsWith(SAMPLE_PAGES),
   );
-  const isCredential = (parameter: (typeof inputs)[number]) =>
+}
+
+// Whose sample page an example opens. With the person's own website the line is gone.
+export function sampleCompany(value: string): string | undefined {
+  return SAMPLE_COMPANIES.find(([page]) =>
+    value.includes(SAMPLE_PAGES + page),
+  )?.[1];
+}
+
+export function isLoginInput(parameter: Parameter): boolean {
+  return (
     parameter.parameter_type === "credential" ||
     (parameter.parameter_type === "workflow" &&
       parameter.workflow_parameter_type ===
-        WorkflowParameterValueType.CredentialId);
-  const hasCredential = inputs.some(isCredential);
-  const hasOther = inputs.some((parameter) => !isCredential(parameter));
-  const steps = buildSteps(workflow.workflow_definition.blocks);
-  const intro = [
-    `I copied **${workflow.title}** into your agents.`,
-    workflow.description,
-    steps,
+        WorkflowParameterValueType.CredentialId)
+  );
+}
+
+// An input of texts, such as web addresses: the card shows one on each line.
+export function isTextList(value: unknown): value is string[] {
+  return (
+    Array.isArray(value) && value.every((item) => typeof item === "string")
+  );
+}
+
+// "https://" alone is the start of an address, not one.
+export function isNothingYet(text: string): boolean {
+  return /^\s*(https?:\/\/)?\s*$/i.test(text);
+}
+
+// What the agent does, in its own words. The card below says the rest: "example values", or "2 to fill in".
+export function buildTemplateGuidanceMessage(
+  workflow: Pick<WorkflowApiResponse, "description" | "workflow_definition">,
+  // On our original there is no chat yet.
+  { original = false }: { original?: boolean } = {},
+): string {
+  const { parameters } = workflow.workflow_definition;
+  const asksForLogin =
+    !onSamplePage(
+      parameters.map((parameter) =>
+        parameter.parameter_type === "workflow"
+          ? parameter.default_value
+          : null,
+      ),
+    ) &&
+    parameters.some(
+      (parameter) =>
+        isLoginInput(parameter) &&
+        !(parameter.parameter_type === "workflow"
+          ? parameter.default_value
+          : parameter.parameter_type === "credential" &&
+            parameter.credential_id),
+    );
+  return [
+    workflow.description?.trim(),
+    !original && asksForLogin && "Never share a password in chat.",
   ]
     .filter(Boolean)
     .join("\n\n");
-  if (inputs.length === 0) {
-    return `${intro}\n\nIt has no inputs to fill in, so you can run it as is.`;
-  }
-  const ask = !hasCredential
-    ? "fill in the inputs below, or tell me the values here."
-    : `fill in the inputs below. Choose or add credentials in the card, and never share a password in chat.${
-        hasOther ? " Other values you can also tell me here." : ""
-      }`;
-  return `${intro}\n\n**To run it**, ${ask}`;
 }
 
 export function withoutTemplateViaParam(search: string): string {

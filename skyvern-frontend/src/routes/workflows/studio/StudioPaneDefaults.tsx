@@ -15,6 +15,7 @@ import { useStudioFirstRunStore } from "@/store/StudioFirstRunStore";
 import { useManualSignInStore } from "@/store/useManualSignInStore";
 import { sanitizePaneWidth, type PaneWidths } from "@/store/paneWidths";
 
+import { TEMPLATE_VIA } from "../templateGuidance";
 import {
   CREATE_STUDIO_PANES,
   DEFAULT_STUDIO_PANES,
@@ -115,9 +116,12 @@ export function StudioPaneDefaultsProvider({
 
   const initialPanes = () => {
     // Create flows mark their entry with ?via= or ?record=, and some strip it only
-    // after this first resolve. An agent opened without one is being edited.
+    // after this first resolve. A copied ready-made agent opens like one that is being
+    // edited: an empty Browser would take the width that its card in the chat needs.
     const params = new URLSearchParams(location.search);
-    const creating = params.has("via") || params.get("record") === "1";
+    const via = params.get("via");
+    const creating =
+      (via !== null && via !== TEMPLATE_VIA) || params.get("record") === "1";
     const defaults = !creating
       ? DEFAULT_STUDIO_PANES
       : hasBlocks

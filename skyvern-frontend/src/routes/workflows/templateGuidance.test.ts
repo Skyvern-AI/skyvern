@@ -6,55 +6,37 @@ import {
 
 type Input = Parameters<typeof buildTemplateGuidanceMessage>[0];
 
-const withParams = (parameters: unknown[], blocks: unknown[] = []) =>
+const withParams = (parameters: unknown[], description: string | null = null) =>
   ({
     title: "Invoice Downloading",
-    description: null,
-    workflow_definition: { parameters, blocks },
+    description,
+    workflow_definition: { parameters, blocks: [] },
   }) as unknown as Input;
 
 describe("buildTemplateGuidanceMessage", () => {
-  it("points at the inputs card only when there are workflow inputs", () => {
-    const withInput = buildTemplateGuidanceMessage(
-      withParams([{ parameter_type: "workflow", key: "website_url" }]),
+  it("is the agent's own description, and says nothing in its place", () => {
+    const does = "Lists every product on a page with its price.";
+    const website = { parameter_type: "workflow", key: "website_url" };
+    expect(buildTemplateGuidanceMessage(withParams([website], does))).toBe(
+      does,
     );
-    expect(withInput).toContain("inputs below");
-    const outputOnly = buildTemplateGuidanceMessage(
-      withParams([{ parameter_type: "output", key: "extracted" }]),
-    );
-    expect(outputOnly).toContain("run it as is");
-    const credentialOnly = buildTemplateGuidanceMessage(
-      withParams([{ parameter_type: "credential", key: "login" }]),
-    );
-    expect(credentialOnly).toContain("inputs below");
-    expect(credentialOnly).toContain("never share a password");
-    expect(credentialOnly).not.toContain("tell me the values");
+    expect(buildTemplateGuidanceMessage(withParams([website]))).toBe("");
   });
 
-  it("summarizes blocks as numbered steps, falling back to the block type", () => {
-    const message = buildTemplateGuidanceMessage(
-      withParams(
-        [],
-        [
-          {
-            block_type: "navigation",
-            navigation_goal: "Open the invoices page. Then click Download.",
-          },
-          { block_type: "goto_url", url: "https://example.com/login" },
-          { block_type: "wait" },
-        ],
-      ),
+  it("speaks of passwords only where there is a chat and a login is missing", () => {
+    const login = { parameter_type: "credential", key: "login" };
+    expect(buildTemplateGuidanceMessage(withParams([login]))).toBe(
+      "Never share a password in chat.",
     );
-    expect(message).toContain("1. Open the invoices page.");
-    expect(message).toContain("2. Open https://example.com/login");
-    expect(message).toMatch(/\n3\. \S/);
-    expect(message).not.toContain("Then click");
-  });
-
-  it("says it can run as is when there are no inputs", () => {
-    expect(buildTemplateGuidanceMessage(withParams([]))).toContain(
-      "run it as is",
-    );
+    expect(
+      buildTemplateGuidanceMessage(withParams([login]), { original: true }),
+    ).toBe("");
+    const sample = {
+      parameter_type: "workflow",
+      key: "website_url",
+      default_value: "https://www.skyvern.com/demo/telecom/simple-portal/",
+    };
+    expect(buildTemplateGuidanceMessage(withParams([sample, login]))).toBe("");
   });
 });
 

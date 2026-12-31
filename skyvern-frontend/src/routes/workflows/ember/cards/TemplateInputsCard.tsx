@@ -1,8 +1,17 @@
-import { MixerVerticalIcon } from "@radix-ui/react-icons";
-import { useState } from "react";
+import {
+  ChevronDownIcon,
+  MixerVerticalIcon,
+  PlayIcon,
+  ReloadIcon,
+} from "@radix-ui/react-icons";
+import { useQueryClient } from "@tanstack/react-query";
+import { usePostHog } from "posthog-js/react";
+import { type ComponentProps, useId, useRef, useState } from "react";
 
+import { type FileInputValue, FileUpload } from "@/components/FileUpload";
 import { Button } from "@/components/ui/button";
 import { Input } from "@/components/ui/input";
+import { Textarea } from "@/components/ui/textarea";
 import { TooltipProvider } from "@/components/ui/tooltip";
 import { useWorkflowHasChangesStore } from "@/store/WorkflowHasChangesStore";
 import { useWorkflowParametersStore } from "@/store/WorkflowParametersStore";
@@ -11,24 +20,92 @@ import {
   selectSaveLockReason,
   useWorkflowYamlEditorStore,
 } from "@/store/WorkflowYamlEditorStore";
+import { cn, isRecord } from "@/util/utils";
 
 import { CredentialsModal } from "@/routes/credentials/CredentialsModal";
+import { useWorkflowPermanentId } from "@/routes/workflows/WorkflowPermanentIdContext";
 
 import { useSaveWorkflow } from "../../editor/hooks/useSaveWorkflow";
+import {
+  placeInHistory,
+  useRunReadyMadeAgent,
+} from "../../hooks/useRunReadyMadeAgent";
 import { ControlTooltip } from "../../studio/ControlTooltip";
 import { CredentialCombobox } from "../../components/CredentialCombobox";
-import { parameterIsSkyvernCredential } from "../../editor/types";
-import { WorkflowParameterValueType } from "../../types/workflowTypes";
+import { validateBitwardenLoginCredential } from "../../editor/panels/util";
+import {
+  parameterIsAzureVaultCredential,
+  parameterIsBitwardenCredential,
+  parameterIsSkyvernCredential,
+  type ParametersState,
+} from "../../editor/types";
+import { nameOfItem, readableName } from "../../readableName";
+import {
+  isNothingYet,
+  isTextList,
+  onSamplePage,
+  sampleCompany,
+} from "../../templateGuidance";
+import {
+  type WorkflowApiResponse,
+  WorkflowParameterValueType,
+} from "../../types/workflowTypes";
+import {
+  parseJsonWorkflowParameterValue,
+  validateJsonWorkflowParameterValue,
+} from "../../utils";
+import { isSecretInput } from "../../workflowRun/secretMarkers";
 import { CardHeader, CardPill, EmberCard } from "./cardChrome";
 
-const TEXT_TYPES: ReadonlySet<string> = new Set([
-  WorkflowParameterValueType.String,
-  WorkflowParameterValueType.Integer,
-  WorkflowParameterValueType.Float,
-  WorkflowParameterValueType.FileURL,
-]);
+type FieldKind =
+  | "login"
+  | "text"
+  | "date"
+  | "list"
+  | "json"
+  | "file"
+  | "elsewhere";
 
-function numericError(dataType: string, value: string): string | null {
+const KINDS: Partial<Record<string, FieldKind>> = {
+  [WorkflowParameterValueType.String]: "text",
+  [WorkflowParameterValueType.Integer]: "text",
+  [WorkflowParameterValueType.Float]: "text",
+  [WorkflowParameterValueType.JSON]: "json",
+  [WorkflowParameterValueType.FileURL]: "file",
+};
+
+const FILL_IN: Partial<Record<FieldKind, string>> = {
+  login: "Choose a login, or add one.",
+  date: "Choose a date.",
+  file: "Add a file first.",
+};
+
+// An agent that says this about an input reads the day first. The browser's own calendar field shows every
+// person the order that they know, so the card turns the date around and nobody has to read the hint.
+const DAY_FIRST_HINT = /^day\/month\/year(, such as [\d/]+)?$/i;
+
+function isDate(description: string | null | undefined, value: string) {
+  return (
+    DAY_FIRST_HINT.test(description ?? "") &&
+    /^(\d{2}\/\d{2}\/\d{4})?$/.test(value)
+  );
+}
+
+function turnAround(date: string, from: string, to: string): string {
+  return date.split(from).reverse().join(to);
+}
+
+function isNumber(dataType?: string): boolean {
+  return (
+    dataType === WorkflowParameterValueType.Integer ||
+    dataType === WorkflowParameterValueType.Float
+  );
+}
+
+function numericError(
+  dataType: string | undefined,
+  value: string,
+): string | null {
   const trimmed = value.trim();
   if (trimmed === "") return null;
   if (dataType === WorkflowParameterValueType.Integer) {
@@ -42,7 +119,264 @@ function numericError(dataType: string, value: string): string | null {
   return null;
 }
 
-function TemplateInputsCard() {
+// The stored value as text for the field, and the typed text as the value that the run takes.
+function toText(stored: unknown): string {
+  if (isTextList(stored)) return stored.join("\n");
+  return typeof stored === "object" && stored !== null
+    ? JSON.stringify(stored, null, 2)
+    : String(stored ?? "");
+}
+
+function fromText(text: string, kind: FieldKind, dataType?: string): unknown {
+  if (kind === "list") return text.split("\n").flatMap((l) => l.trim() || []);
+  if (kind === "json") return parseJsonWorkflowParameterValue(text);
+  return isNumber(dataType) && text.trim() === "" ? null : text;
+}
+
+function addressOf(file: FileInputValue | undefined): string {
+  return typeof file === "string" ? file : (file?.s3uri ?? "");
+}
+
+// A login that stays in Bitwarden or Azure Key Vault has no value here: its settings are on the start block.
+function isVaultLoginSetUp(parameter: ParametersState[number]): boolean {
+  if (parameter.parameterType !== "credential") return false;
+  if (parameterIsBitwardenCredential(parameter)) {
+    return !validateBitwardenLoginCredential(
+      parameter.collectionId,
+      parameter.itemId,
+      parameter.urlParameterKey,
+    );
+  }
+  return (
+    parameterIsAzureVaultCredential(parameter) &&
+    Boolean(
+      parameter.vaultName && parameter.usernameKey && parameter.passwordKey,
+    )
+  );
+}
+
+type Edits = Record<string, string | undefined>;
+
+function toField(
+  parameter: ParametersState[number],
+  edits: Edits,
+  original: boolean,
+) {
+  const login =
+    parameter.parameterType === "credential" &&
+    parameterIsSkyvernCredential(parameter);
+  const isInput = parameter.parameterType === "workflow";
+  const hidden = isInput && isSecretInput(parameter);
+  // A text typed into a hidden input never turns up in one that is less hidden and takes its name later.
+  const editKey = hidden
+    ? `${parameter.key} (${parameter.sensitivity})`
+    : parameter.key;
+  const defaultValue = isInput
+    ? parameter.defaultValue
+    : login
+      ? parameter.credentialId
+      : undefined;
+  const stored = hidden ? undefined : defaultValue;
+  const storedText = toText(stored);
+  const dataType = "dataType" in parameter ? parameter.dataType : undefined;
+  const edit = Object.prototype.hasOwnProperty.call(edits, editKey)
+    ? edits[editKey]
+    : undefined;
+  const typed = edit === storedText ? undefined : edit;
+  const value = typed ?? storedText;
+  const byType: FieldKind = login
+    ? "login"
+    : isInput
+      ? isTextList(stored)
+        ? "list"
+        : (KINDS[parameter.dataType] ?? "elsewhere")
+      : "elsewhere";
+  const kind =
+    !hidden && byType === "text" && isDate(parameter.description, value)
+      ? "date"
+      : byType;
+  return {
+    key: parameter.key,
+    editKey,
+    name: readableName(parameter.key),
+    description: parameter.description,
+    kind,
+    dataType,
+    value,
+    storedText,
+    hidden,
+    edited: typed !== undefined,
+    hasStoredValue:
+      isVaultLoginSetUp(parameter) ||
+      (hidden && !original && defaultValue != null && defaultValue !== ""),
+    // What the run gets: the stored value as it is, unless something was typed. Without a login it gets null:
+    // the server runs an agent without one only if its default is null, not an empty text.
+    sent: login
+      ? value || null
+      : typed === undefined
+        ? stored
+        : fromText(typed, kind, dataType),
+    // An input that may stay empty has an empty text as its value, and so has a login whose default is null: the
+    // server runs the agent without it. A login without a type is part of the agent, which can't run without it.
+    optional:
+      (hidden || kind === "text" || (login && dataType !== undefined)) &&
+      defaultValue === "",
+    error:
+      kind === "json" &&
+      value !== "" &&
+      validateJsonWorkflowParameterValue(value) !== true
+        ? "Not valid yet: check the quotes, commas and brackets."
+        : numericError(dataType, value),
+  };
+}
+
+function toFields(
+  parameters: ParametersState,
+  edits: Edits,
+  original: boolean,
+) {
+  const inputs = parameters
+    .filter(
+      (parameter) =>
+        parameter.parameterType === "workflow" ||
+        parameter.parameterType === "credential",
+    )
+    .map((parameter) => toField(parameter, edits, original));
+  const needsNoLogin = onSamplePage(
+    inputs.filter((field) => !field.hidden).map((field) => field.value),
+  );
+  return inputs.map((field) => {
+    const unneeded =
+      field.kind === "login" && field.dataType !== undefined && needsNoLogin;
+    return {
+      ...field,
+      optional: field.optional || unneeded,
+      hint:
+        field.kind === "login" &&
+        field.optional &&
+        !unneeded &&
+        field.value === ""
+          ? "Choose a login if the website asks you to sign in."
+          : null,
+      // About the example, as long as it stands there.
+      description: unneeded
+        ? "Not needed for the example"
+        : field.hidden
+          ? field.description
+          : (sampleCompany(field.value) ?? field.description),
+    };
+  });
+}
+
+function isMissing(field: ReturnType<typeof toFields>[number]): boolean {
+  return (
+    !field.optional &&
+    !field.hasStoredValue &&
+    (field.kind === "elsewhere"
+      ? field.sent == null
+      : isNothingYet(field.value))
+  );
+}
+
+function isItemList(value: unknown): value is Record<string, unknown>[] {
+  return Array.isArray(value) && value.length > 0 && value.every(isRecord);
+}
+
+const MAX_ITEMS = 5;
+
+// A list of things, such as products, as people read it. Its code opens only to change it.
+function ItemList({ items }: { items: Record<string, unknown>[] }) {
+  return (
+    <ul className="divide-y rounded-md border">
+      {items.slice(0, MAX_ITEMS).map((item, index) => {
+        const name = nameOfItem(item);
+        const about = Object.entries(item)
+          .map(([key, value]) => [key, String(value ?? "")] as const)
+          .filter(
+            ([, text]) => text !== "" && text !== name && !text.includes("://"),
+          );
+        return (
+          <li key={index} className="break-words px-3 py-2 text-sm">
+            {name}
+            <div className="text-[11px] text-muted-foreground">
+              {about
+                .map(([key, text]) => `${readableName(key)} ${text}`)
+                .join(" · ")}
+            </div>
+          </li>
+        );
+      })}
+      {items.length > MAX_ITEMS ? (
+        <li className="px-3 py-2 text-[11px] text-muted-foreground">
+          and {items.length - MAX_ITEMS} more
+        </li>
+      ) : null}
+    </ul>
+  );
+}
+
+function OpenButton({
+  children,
+  onClick,
+}: {
+  children: string;
+  onClick: () => void;
+}) {
+  return (
+    <button
+      type="button"
+      className="flex items-center gap-1 rounded text-xs text-muted-foreground hover:text-foreground focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-ring max-md:min-h-11"
+      onClick={onClick}
+    >
+      <ChevronDownIcon className="size-3.5" aria-hidden="true" />
+      {children}
+    </button>
+  );
+}
+
+// One line would hide most of a long value, and drop its line breaks on the first key. The hidden copy
+// gives the height: a field that measures itself shrinks for a moment, and the chat loses its place.
+function TextInput({
+  value,
+  className,
+  ...props
+}: ComponentProps<typeof Textarea> & { value: string }) {
+  return (
+    <div className="grid">
+      <Textarea
+        rows={1}
+        value={value}
+        className={cn("col-start-1 row-start-1 min-h-0 resize-none", className)}
+        {...props}
+      />
+      <div
+        aria-hidden="true"
+        // Whole lines, the space above them and the border: a longer text never ends in half a line.
+        // Six of them on a phone and in a low window, where twelve push the button out of view.
+        className={cn(
+          "invisible col-start-1 row-start-1 max-h-[calc(12lh+0.75rem)] overflow-hidden whitespace-pre-wrap break-words border px-3 py-2 text-sm max-md:max-h-[calc(6lh+0.75rem)] max-md:text-base [@media(max-height:800px)]:max-h-[calc(6lh+0.75rem)]",
+          className,
+        )}
+      >
+        {`${value} `}
+      </div>
+    </div>
+  );
+}
+
+type Props = {
+  // Starts the run and opens its page. Whatever goes wrong has been said by the time this settles.
+  onRun: (
+    values: Record<string, unknown>,
+    pressedOn: string,
+  ) => Promise<unknown>;
+  // Our original can't be saved: the copy that onRun makes takes the values.
+  original?: boolean;
+};
+
+function TemplateInputsCard({ onRun, original = false }: Props) {
+  const postHog = usePostHog();
+  const workflowPermanentId = useWorkflowPermanentId();
   const { parameters, setParametersFromUser } = useWorkflowParametersStore();
   const setHasChanges = useWorkflowHasChangesStore(
     (state) => state.setHasChanges,
@@ -51,171 +385,385 @@ function TemplateInputsCard() {
   const saveBlockedReason =
     useWorkflowHasChangesStore((state) => state.saveBlockedReason) ||
     saveLockReason;
-  const [edits, setEdits] = useState<Record<string, string>>({});
+  const [edits, setEdits] = useState<Edits>({});
+  // The edits hold the address of an uploaded file; its name is only known here.
+  const [uploads, setUploads] = useState<Record<string, FileInputValue>>({});
   const onSave = useSaveWorkflow();
   const [saved, setSaved] = useState<"saved" | "applied" | null>(null);
   const [saving, setSaving] = useState(false);
+  const [starting, setStarting] = useState(false);
+  const runInFlight = useRef(false);
+  const [pressedRun, setPressedRun] = useState(false);
   const [creatingFor, setCreatingFor] = useState<string | null>(null);
+  const [showsOptional, setShowsOptional] = useState(false);
+  // The list whose code is open.
+  const [openList, setOpenList] = useState<string | null>(null);
+  const cardRef = useRef<HTMLDivElement>(null);
+  const cardId = useId();
 
-  const inputs = parameters.filter(
-    (parameter) =>
-      parameter.parameterType === "workflow" ||
-      parameter.parameterType === "credential",
+  const fields = toFields(parameters, edits, original);
+  const edited = fields.some((field) => field.edited);
+  const savable = fields.filter((field) => field.edited && !field.hidden);
+  const hasInvalidEdit = fields.some((field) => field.error !== null);
+  const hasInvalidDefault = fields.some(
+    (field) => !field.hidden && field.error !== null,
   );
-  if (inputs.length === 0) return null;
+  const missing = fields.filter(isMissing);
+  // What may stay empty would only push the button out of view. A login stays: it shows what the
+  // person's own website will need.
+  const folded = showsOptional
+    ? []
+    : fields.filter(
+        (field) =>
+          field.optional && field.kind !== "login" && !(field.editKey in edits),
+      );
 
-  const hasInvalidEdit = inputs.some(
-    (parameter) =>
-      parameter.parameterType === "workflow" &&
-      parameter.key in edits &&
-      numericError(parameter.dataType, edits[parameter.key] ?? "") !== null,
+  // What a save leaves behind: a hidden input's value goes to the run only.
+  const hiddenEdits = Object.fromEntries(
+    fields
+      .filter((field) => field.hidden && field.editKey in edits)
+      .map((field) => [field.editKey, edits[field.editKey]]),
   );
 
   const setEdit = (key: string, value: string) => {
+    const stored = fields.find((field) => field.editKey === key)?.storedText;
     setSaved(null);
-    setEdits((prev) => ({ ...prev, [key]: value }));
+    // Set back to the stored value is no change, also when that value changes later.
+    setEdits((prev) => ({
+      ...prev,
+      [key]: value === stored ? undefined : value,
+    }));
   };
 
-  const save = () => {
-    if (hasInvalidEdit || refuseMutationDuringYamlCommit()) return;
-    setParametersFromUser(
-      parameters.map((parameter) => {
-        if (!(parameter.key in edits)) return parameter;
-        if (parameter.parameterType === "workflow") {
-          const value = edits[parameter.key] ?? "";
-          const numeric =
-            parameter.dataType === WorkflowParameterValueType.Integer ||
-            parameter.dataType === WorkflowParameterValueType.Float;
-          return {
-            ...parameter,
-            defaultValue: numeric && value.trim() === "" ? null : value,
-          };
-        }
-        if (
-          parameter.parameterType === "credential" &&
-          parameterIsSkyvernCredential(parameter)
-        ) {
-          // A rotation pool would override the primary the user just chose.
-          return {
-            ...parameter,
-            credentialId: edits[parameter.key] ?? "",
-            credentialIds: null,
-            selectionStrategy: null,
-            fallbackCredentialIds: null,
-            fallbackTrigger: null,
-          };
-        }
-        return parameter;
-      }),
-    );
-    setHasChanges(true);
-    setEdits({});
+  const save = async (): Promise<boolean> => {
+    if (hasInvalidDefault || refuseMutationDuringYamlCommit()) return false;
+    const values = new Map(savable.map((field) => [field.key, field.sent]));
+    // Without a change here, writing the inputs would only make an open YAML draft count as outdated.
+    if (values.size > 0) {
+      setParametersFromUser(
+        parameters.map((parameter) => {
+          if (!values.has(parameter.key)) return parameter;
+          if (parameter.parameterType === "workflow") {
+            return { ...parameter, defaultValue: values.get(parameter.key) };
+          }
+          if (
+            parameter.parameterType === "credential" &&
+            parameterIsSkyvernCredential(parameter)
+          ) {
+            // A rotation pool would override the primary the user just chose.
+            return {
+              ...parameter,
+              credentialId: edits[parameter.key] ?? "",
+              credentialIds: null,
+              selectionStrategy: null,
+              fallbackCredentialIds: null,
+              fallbackTrigger: null,
+            };
+          }
+          return parameter;
+        }),
+      );
+      setHasChanges(true);
+    }
+    setEdits(hiddenEdits);
+    setOpenList(null);
     setSaving(true);
     // onSave already toasts a failure; the values stay applied in the editor for a retry via Save.
-    onSave()
-      .then(() => setSaved("saved"))
-      .catch(() => setSaved("applied"))
-      .finally(() => setSaving(false));
+    try {
+      await onSave();
+      setSaved("saved");
+      return true;
+    } catch {
+      setSaved("applied");
+      return false;
+    } finally {
+      setSaving(false);
+    }
   };
 
-  const saveButton = (
-    <Button
-      size="sm"
-      disabled={
-        Object.keys(edits).length === 0 ||
-        saving ||
-        hasInvalidEdit ||
-        Boolean(saveBlockedReason)
+  const run = async () => {
+    if (runInFlight.current) return;
+    // Every press, also one that starts nothing because an input is empty.
+    postHog.capture("studio.template.run_clicked", {
+      workflow_permanent_id: workflowPermanentId,
+      on_original: original,
+      example_values: !edited && saved === null,
+      missing_inputs: missing.length,
+    });
+    setPressedRun(true);
+    const first =
+      missing.find((field) => field.kind !== "elsewhere") ??
+      fields.find((field) => field.error !== null);
+    if (first) {
+      cardRef.current
+        ?.querySelector<HTMLElement>(
+          `[data-input="${CSS.escape(first.key)}"] :is(input, textarea, button)`,
+        )
+        ?.focus();
+    }
+    if (missing.length > 0 || hasInvalidEdit) return;
+    const pressedOn = placeInHistory();
+    runInFlight.current = true;
+    setStarting(true);
+    try {
+      let current = fields;
+      // A run starts from what is saved, so a change made in the editor goes along too.
+      const unsaved =
+        savable.length > 0 || useWorkflowHasChangesStore.getState().hasChanges;
+      if (!original && unsaved) {
+        if (!(await save())) return;
+        const inputs = useWorkflowParametersStore.getState();
+        // Another agent may be open by now, and these are its inputs.
+        if (inputs.parametersWorkflowPermanentId !== workflowPermanentId) {
+          return;
+        }
+        // The YAML that was saved along may have changed what an input is, or whether it's hidden.
+        current = toFields(inputs.parameters, hiddenEdits, original);
+        if (current.some((field) => isMissing(field) || field.error !== null)) {
+          return;
+        }
       }
-      aria-label={saveBlockedReason ? "Save inputs (paused)" : undefined}
-      onClick={save}
-    >
-      Save inputs
-    </Button>
-  );
+      await onRun(
+        Object.fromEntries(current.map((field) => [field.key, field.sent])),
+        pressedOn,
+      );
+    } catch {
+      // Said already, by the copy or by the run.
+    } finally {
+      runInFlight.current = false;
+      setStarting(false);
+    }
+  };
+
+  const heading =
+    missing.length > 0
+      ? `${missing.length} to fill in`
+      : !edited && saved === null && fields.some((field) => field.value !== "")
+        ? "example values"
+        : undefined;
 
   return (
     <EmberCard>
-      <CardHeader
-        icon={<MixerVerticalIcon className="size-3.5" />}
-        title="Inputs"
-        meta="fill in before running"
-        right={
-          saved ? (
-            <CardPill tone={saved === "saved" ? "green" : "amber"}>
-              {saved === "saved" ? "Saved" : "Not saved"}
-            </CardPill>
-          ) : null
-        }
-      />
-      <div className="space-y-3 px-3 pb-3">
-        {inputs.map((parameter) => {
-          const skyvernCredential =
-            parameter.parameterType === "credential" &&
-            parameterIsSkyvernCredential(parameter)
-              ? parameter
-              : null;
-          const isText =
-            parameter.parameterType === "workflow" &&
-            TEXT_TYPES.has(parameter.dataType);
-          const stored =
-            parameter.parameterType === "workflow"
-              ? parameter.defaultValue
-              : skyvernCredential?.credentialId;
-          const current =
-            edits[parameter.key] ??
-            (stored === null || stored === undefined ? "" : String(stored));
-          const error =
-            parameter.parameterType === "workflow"
-              ? numericError(parameter.dataType, current)
-              : null;
-          return (
-            <div key={parameter.key} className="space-y-1">
-              <div className="text-xs font-semibold text-foreground">
-                {parameter.key}
-              </div>
-              {parameter.description ? (
-                <div className="text-[11px] text-muted-foreground">
-                  {parameter.description}
+      <div ref={cardRef}>
+        <CardHeader
+          icon={<MixerVerticalIcon className="size-3.5" />}
+          title={fields.length > 0 ? "Inputs" : "Ready to run"}
+          meta={heading}
+          right={
+            saved ? (
+              <CardPill tone={saved === "saved" ? "green" : "amber"}>
+                {saved === "saved" ? "Saved" : "Not saved"}
+              </CardPill>
+            ) : null
+          }
+        />
+        <div className="space-y-3 px-3 pb-3">
+          {fields.map((field, index) => {
+            if (folded.includes(field)) return null;
+            const pickerId = `${cardId}-${index}`;
+            const labelId = `${pickerId}-label`;
+            const belowId = `${pickerId}-below`;
+            const marked = pressedRun && missing.includes(field);
+            const problem =
+              field.error ??
+              (marked ? (FILL_IN[field.kind] ?? "Fill this in first.") : null);
+            const below = problem ?? field.hint;
+            const inputProps = {
+              "aria-label": field.name,
+              "aria-invalid": problem !== null,
+              value: field.value,
+              placeholder: field.hasStoredValue ? "Saved value" : undefined,
+              className: cn({
+                "border-destructive focus-visible:ring-destructive":
+                  problem !== null,
+                "font-mono": field.kind === "json",
+                // Not flex: that would leave the calendar's icon in the middle of the field.
+                "block [color-scheme:light] dark:[color-scheme:dark]":
+                  field.kind === "date",
+              }),
+            };
+            const note = field.optional
+              ? "optional"
+              : field.kind === "list"
+                ? "one on each line"
+                : null;
+            return (
+              <div
+                // Hidden or open is another field: an upload that's still on its way must not end up in an open one.
+                key={field.editKey}
+                data-input={field.key}
+                className={cn("space-y-1", field.hidden && "ph-no-capture")}
+                data-private={field.hidden || undefined}
+              >
+                <div
+                  id={labelId}
+                  className="text-xs font-semibold text-foreground"
+                  title={field.key}
+                >
+                  {field.name}
+                  {note ? (
+                    <span className="font-normal text-muted-foreground">
+                      {" "}
+                      · {note}
+                    </span>
+                  ) : null}
                 </div>
-              ) : null}
-              {isText ? (
-                <>
+                {field.description && field.kind !== "date" ? (
+                  <div className="text-[11px] text-muted-foreground">
+                    {field.description}
+                  </div>
+                ) : null}
+                {field.kind === "login" ? (
+                  <CredentialCombobox
+                    value={field.value}
+                    selectedCredentialId={field.value || undefined}
+                    onValueChange={(value) => setEdit(field.key, value)}
+                    onAddNew={() => setCreatingFor(field.key)}
+                    triggerProps={{
+                      id: pickerId,
+                      "aria-labelledby": `${labelId} ${pickerId}`,
+                      "aria-describedby": below ? belowId : undefined,
+                      "aria-invalid": problem !== null,
+                    }}
+                  />
+                ) : field.kind === "elsewhere" ? (
+                  <div className="text-[11px] text-muted-foreground">
+                    Set this one from Inputs on the start block.
+                  </div>
+                ) : field.kind === "file" ? (
+                  <FileUpload
+                    // The editor may hold another file than the one that was added here.
+                    value={
+                      addressOf(uploads[field.editKey]) === field.value
+                        ? (uploads[field.editKey] ?? null)
+                        : field.value
+                    }
+                    onChange={(file) => {
+                      setUploads((prev) => ({
+                        ...prev,
+                        [field.editKey]: file,
+                      }));
+                      setEdit(field.editKey, addressOf(file));
+                    }}
+                  />
+                ) : field.hidden &&
+                  field.dataType === WorkflowParameterValueType.String ? (
                   <Input
-                    aria-label={parameter.key}
-                    value={current}
-                    aria-invalid={error !== null}
+                    {...inputProps}
+                    type="password"
+                    autoComplete="new-password"
                     onChange={(event) =>
-                      setEdit(parameter.key, event.target.value)
+                      setEdit(field.editKey, event.target.value)
                     }
                   />
-                  {error ? (
-                    <div className="text-[11px] text-destructive">{error}</div>
-                  ) : null}
-                </>
-              ) : skyvernCredential ? (
-                <CredentialCombobox
-                  value={current}
-                  selectedCredentialId={current || undefined}
-                  onValueChange={(value) => setEdit(parameter.key, value)}
-                  onAddNew={() => setCreatingFor(parameter.key)}
-                />
-              ) : (
-                <div className="text-[11px] text-muted-foreground">
-                  Set this one from Inputs on the start block.
-                </div>
-              )}
+                ) : field.kind === "date" ? (
+                  <Input
+                    {...inputProps}
+                    type="date"
+                    value={turnAround(field.value, "/", "-")}
+                    onChange={(event) =>
+                      setEdit(
+                        field.key,
+                        turnAround(event.target.value, "-", "/"),
+                      )
+                    }
+                  />
+                ) : isNumber(field.dataType) ? (
+                  <Input
+                    {...inputProps}
+                    onChange={(event) =>
+                      setEdit(field.editKey, event.target.value)
+                    }
+                  />
+                ) : isItemList(field.sent) &&
+                  openList !== field.key &&
+                  !(field.editKey in edits) ? (
+                  <>
+                    <ItemList items={field.sent} />
+                    <OpenButton onClick={() => setOpenList(field.key)}>
+                      Change the list
+                    </OpenButton>
+                  </>
+                ) : (
+                  <TextInput
+                    {...inputProps}
+                    autoFocus={openList === field.key}
+                    onChange={(event) =>
+                      setEdit(field.editKey, event.target.value)
+                    }
+                  />
+                )}
+                {below ? (
+                  <div
+                    id={belowId}
+                    className={cn(
+                      "text-[11px]",
+                      problem ? "text-destructive" : "text-muted-foreground",
+                    )}
+                  >
+                    {below}
+                  </div>
+                ) : null}
+              </div>
+            );
+          })}
+          {folded.length > 0 ? (
+            <OpenButton onClick={() => setShowsOptional(true)}>
+              {folded.length === 1
+                ? `${folded[0]!.name} · optional`
+                : `${folded.length} more inputs · optional`}
+            </OpenButton>
+          ) : null}
+          <TooltipProvider>
+            <div className="flex flex-wrap gap-2">
+              <ControlTooltip
+                reason={original ? null : saveBlockedReason}
+                blocked={!original && saveBlockedReason !== null}
+              >
+                <Button
+                  size="sm"
+                  className="aria-disabled:cursor-default aria-disabled:opacity-50 max-md:h-11 max-md:flex-1"
+                  // Off while something is missing: a press then marks what it is and starts nothing.
+                  aria-disabled={missing.length > 0 || hasInvalidEdit}
+                  disabled={
+                    starting ||
+                    saving ||
+                    (!original && Boolean(saveBlockedReason))
+                  }
+                  onClick={() => void run()}
+                >
+                  {starting ? (
+                    <ReloadIcon className="mr-2 size-3.5 animate-spin" />
+                  ) : (
+                    <PlayIcon className="mr-2 size-3.5" />
+                  )}
+                  {starting ? "Starting" : "Run agent"}
+                </Button>
+              </ControlTooltip>
+              {!original && savable.length > 0 && !starting ? (
+                <ControlTooltip
+                  reason={saveBlockedReason}
+                  blocked={saveBlockedReason !== null}
+                >
+                  <Button
+                    size="sm"
+                    variant="ghost"
+                    className="max-md:h-11"
+                    disabled={
+                      saving || hasInvalidDefault || Boolean(saveBlockedReason)
+                    }
+                    aria-label={
+                      saveBlockedReason ? "Save inputs (paused)" : undefined
+                    }
+                    onClick={() => void save()}
+                  >
+                    Save inputs
+                  </Button>
+                </ControlTooltip>
+              ) : null}
             </div>
-          );
-        })}
-        <TooltipProvider>
-          <ControlTooltip
-            reason={saveBlockedReason}
-            blocked={saveBlockedReason !== null}
-          >
-            {saveButton}
-          </ControlTooltip>
-        </TooltipProvider>
+          </TooltipProvider>
+        </div>
       </div>
       <CredentialsModal
         isOpen={creatingFor !== null}
@@ -231,4 +779,23 @@ function TemplateInputsCard() {
   );
 }
 
-export { TemplateInputsCard };
+// In the chat of somebody's own copy: the card runs the agent that is open.
+function CopyInputsCard() {
+  const workflowPermanentId = useWorkflowPermanentId();
+  const queryClient = useQueryClient();
+  const { run } = useRunReadyMadeAgent();
+  return (
+    <TemplateInputsCard
+      onRun={async (values, pressedOn) => {
+        // Read after the save, which may have changed a setting that the run takes.
+        const agent = queryClient.getQueryData<WorkflowApiResponse>([
+          "workflow",
+          workflowPermanentId,
+        ]);
+        if (agent) await run(agent, values, pressedOn);
+      }}
+    />
+  );
+}
+
+export { CopyInputsCard, TemplateInputsCard };
