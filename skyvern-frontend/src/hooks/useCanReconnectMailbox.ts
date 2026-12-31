@@ -1,9 +1,9 @@
 import type { MailboxProvider } from "@/api/types";
 import { useHasCapability } from "@/store/PageSlots";
-import { isTeammatesAccount } from "@/util/isTeammatesAccount";
 import { MICROSOFT_MAIL_REQUIRED_SCOPES } from "@/util/microsoftScopes";
 import {
   googleCredentialHasGmailCapability,
+  isColleaguesGoogleAccount,
   isGoogleOAuthCredentialActive,
   useGoogleOAuthCredentials,
 } from "./useGoogleOAuthCredentials";
@@ -12,6 +12,7 @@ import {
   isMicrosoftOAuthCredentialActive,
   useMicrosoftOAuthCredentials,
 } from "./useMicrosoftOAuthCredentials";
+import { isTeammatesMicrosoftAccount } from "./useMicrosoftReconnectPolicy";
 
 export function useMailboxCredentials(provider: MailboxProvider | null) {
   const isAdmin = useHasCapability(
@@ -26,20 +27,25 @@ export function useMailboxCredentials(provider: MailboxProvider | null) {
     enabled: provider === "outlook" && isAdmin,
   });
   const { credentials, isSuccess } = provider === "outlook" ? outlook : gmail;
-  return { isAdmin, credentials, isSuccess };
+  const isTeammates =
+    provider === "outlook"
+      ? isTeammatesMicrosoftAccount
+      : isColleaguesGoogleAccount;
+  return { isAdmin, credentials, isSuccess, isTeammates };
 }
 
 // A run doesn't say which account it lost, so any lost one that this person can reconnect counts.
 export function useCanReconnectMailbox(
   provider: MailboxProvider | null,
 ): boolean {
-  const { isAdmin, credentials, isSuccess } = useMailboxCredentials(provider);
+  const { isAdmin, credentials, isSuccess, isTeammates } =
+    useMailboxCredentials(provider);
   if (!provider || !isAdmin) return false;
   return (
     !isSuccess ||
     credentials.some(
       (credential) =>
-        !isTeammatesAccount(credential) &&
+        !isTeammates(credential) &&
         (provider === "outlook"
           ? hasMicrosoftOAuthCredentialScopes(
               credential,

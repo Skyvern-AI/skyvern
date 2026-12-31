@@ -1,3 +1,4 @@
+import { parseAccountRefusal } from "./accountRefusal";
 import { describe, expect, test } from "vitest";
 
 import {
@@ -10,6 +11,41 @@ describe("formatFailureReason", () => {
     const raw =
       "login block failed. failure reason: Max retries per step (3) exceeded. " +
       "Possible failure reasons: … website is currently down for maintenance …";
+    const title = "Couldn't use the Google account “Reports”";
+    const cause = "Dana Lee connected it for their own runs only.";
+    const fix =
+      "pick an account that everyone in your organization can use, or ask Dana Lee to share this one.";
+    const refusal =
+      "Couldn't use the Google account.\n" +
+      "Fix: pick one that everyone in your organization can use, or ask its owner to share it, " +
+      "or to save the workflow and run it in the app.\n" +
+      "Account: “Reports”, connected by Dana Lee for their own runs only.\n" +
+      "credential_id 'goac_1' can't be used by this run: this Google account is personal, so only runs started by the person who connected it, on a version of the workflow they saved, can use it. If you connected it, open and save the workflow, then run it again. Runs started with an API key, or by a schedule made with one, need an account shared with the organization: the person who connected it chooses Share with organization on the Integrations page.";
+    for (const reason of [
+      refusal,
+      "google_sheets_write block failed. failure reason: " + refusal,
+      "gmail block terminated. Reason: " + refusal.replace(/\n/g, "\\n"),
+      "Failed to send downloaded file(s) to google_drive: " + refusal,
+      "send_email block failed. failure reason: " +
+        refusal +
+        " Nothing was sent.",
+    ]) {
+      expect(parseAccountRefusal(reason)).toEqual({ title, cause, fix });
+    }
+    expect(parseAccountRefusal(refusal.replace("Rep", "\\new "))?.title).toBe(
+      title.replace("Rep", "\\new "),
+    );
+    expect(
+      parseAccountRefusal(refusal.replace("Dana Lee", "its owner")),
+    ).toEqual({
+      title,
+      cause: "The person who connected it keeps it for their own runs.",
+      fix: fix.replace("Dana Lee", "that person"),
+    });
+    expect(parseAccountRefusal(raw)).toBeNull();
+    expect(
+      parseAccountRefusal(refusal.replace("ask its owner", "wait")),
+    ).toBeNull();
     expect(formatFailureReason(raw)).toEqual({
       headline: "Max retries per step (3) exceeded",
       detail:

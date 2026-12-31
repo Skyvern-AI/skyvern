@@ -375,7 +375,6 @@ function FileDownloadEditorBody({
               value={googleCredentialId ?? ""}
               onChange={(value) => update({ googleCredentialId: value })}
               requiredScopes={GOOGLE_DRIVE_STEP_SCOPES}
-              showEmail
               optional
             />
           </div>
@@ -613,7 +612,6 @@ function FileDownloadEditorBody({
                 value={googleCredentialId ?? ""}
                 onChange={(value) => update({ googleCredentialId: value })}
                 requiredScopes={GOOGLE_DRIVE_STEP_SCOPES}
-                showEmail
               />
             </DestinationField>
             <DestinationField

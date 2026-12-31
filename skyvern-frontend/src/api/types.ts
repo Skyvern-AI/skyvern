@@ -458,6 +458,7 @@ export interface GoogleOAuthCredential {
 }
 
 export interface GoogleOAuthCredentialResponse {
+  is_reconnect?: boolean;
   credential: GoogleOAuthCredential;
   app_origin?: string | null;
 }

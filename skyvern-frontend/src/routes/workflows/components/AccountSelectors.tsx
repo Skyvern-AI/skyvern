@@ -49,7 +49,6 @@ export function GmailAccountSelector(props: GmailAccountSelectorProps) {
         gmailSendOnly={purpose === "send" || purpose === "reply"}
         disabled={props.disabled}
         ariaLabel="Gmail account"
-        showEmail
         savedAccountRetired={retired}
       />
     </div>

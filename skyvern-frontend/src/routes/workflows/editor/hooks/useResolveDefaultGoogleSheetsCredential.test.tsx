@@ -457,7 +457,7 @@ describe("default Sheets credentials during editor locks", () => {
     },
   );
 
-  test.each(["save", "yaml", "copilot"] as const)(
+  test.each(["save", "yaml", "open yaml", "copilot"] as const)(
     "fills and marks dirty after the %s lock releases",
     async (lock) => {
       useRealReactFlow = true;
@@ -494,6 +494,9 @@ describe("default Sheets credentials during editor locks", () => {
           const owner = createYamlCommitOwner("wpid_test");
           expect(beginYamlCommit(owner)).toBe(true);
           releaseLock = () => finishYamlCommit(owner);
+        } else if (lock === "open yaml") {
+          useWorkflowYamlEditorStore.getState().open("title: Edited");
+          releaseLock = () => useWorkflowYamlEditorStore.getState().close();
         } else {
           const token = beginEmberAcceptance();
           expect(token).not.toBeNull();

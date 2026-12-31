@@ -1,3 +1,4 @@
+import { parseAccountRefusal } from "../../workflowRun/accountRefusal";
 import {
   getRunAttempt,
   runIsLogicallyFinal,
@@ -27,6 +28,14 @@ import {
 import { useRunViewStore } from "@/store/RunViewStore";
 import { useStudioBrowserStore } from "@/store/useStudioBrowserStore";
 import { useWorkflowBlockSearchStore } from "@/store/WorkflowBlockSearchStore";
+import {
+  selectEmberComparison,
+  useWorkflowPanelStore,
+} from "@/store/WorkflowPanelStore";
+import {
+  commitYamlDraft,
+  useWorkflowYamlEditorStore,
+} from "@/store/WorkflowYamlEditorStore";
 import { useDocOnScreen } from "../../editor/doc/useDocOnScreen";
 import { useLocateBlockStore } from "../../editor/runValidation/useLocateBlockStore";
 import {
@@ -87,7 +96,10 @@ import {
   SYSTEM_RUN_FOCUS_PARAM,
   toReadableSearch,
 } from "../panes";
-import { useStudioShellContext } from "../StudioShellContext";
+import {
+  useStudioShellContext,
+  useStudioWorkflowDeletedAt,
+} from "../StudioShellContext";
 import { useBrowserPaneView } from "../useBrowserPaneView";
 import { useScrollEdges } from "../useScrollEdges";
 import { useStudioPanes } from "../useStudioPanes";
@@ -260,9 +272,11 @@ export function RunView({
   const autoPinFrame = useRunViewStore((s) => s.autoPinFrame);
   const jumpToLive = useRunViewStore((s) => s.jumpToLive);
   const resetRunView = useRunViewStore((s) => s.reset);
+  const deletedAt = useStudioWorkflowDeletedAt();
   const { panes: studioPanes, openPane, preserveNextEntry } = useStudioPanes();
   const runPaneOpen = studioPanes.includes("overview");
   const docOnScreen = useDocOnScreen();
+  const reviewsEmber = useWorkflowPanelStore(selectEmberComparison);
   const postHog = usePostHog();
   const navigate = useNavigate();
   const location = useLocation();
@@ -1162,9 +1176,42 @@ export function RunView({
     focusCanvasBlock(block);
     postHog.capture("run.block.opened", { block_type: block.block_type });
   };
-  const failureReason = formatFailureReason(
-    workflowRun.failure_reason ?? "The run failed.",
-  );
+  const refusal = parseAccountRefusal(workflowRun.failure_reason);
+  const openAccountPicker = async (label: string) => {
+    openPane("editor", { selectedBlockLabel: label });
+    // A draft that does not commit keeps YAML open, with its error.
+    if (
+      useWorkflowYamlEditorStore.getState().active &&
+      !(await commitYamlDraft(false))
+    )
+      return;
+    const panel = useWorkflowPanelStore.getState();
+    // Two versions side by side leave no step to edit.
+    if (panel.workflowPanelState.data?.showComparison)
+      panel.setWorkflowPanelState({ active: false, content: "history" });
+    // The opened pane, or the view that was under YAML, is on screen in the next frame.
+    requestAnimationFrame(() => {
+      const nodeId = resolveTimelineBlockJumpNodeId({
+        editorOpen: true,
+        targets:
+          useWorkflowBlockSearchStore.getState().handle?.getTargets() ?? [],
+        label,
+      });
+      if (nodeId)
+        useLocateBlockStore
+          .getState()
+          .requestLocate(nodeId, { openSettings: true });
+    });
+  };
+  const failedLabel = failedBlock?.label;
+  // A review of Ember's changes shows no step to edit until the person has answered it.
+  const chooseAccount =
+    !embedded && !deletedAt && !reviewsEmber && failedLabel
+      ? () => void openAccountPicker(failedLabel)
+      : undefined;
+  const failureReason = refusal
+    ? { headline: refusal.title, detail: null }
+    : formatFailureReason(workflowRun.failure_reason ?? "The run failed.");
   const failureHeadline = codeFailure
     ? cardBlockId === codeFailure.workflowRunBlockId && cardView?.failed
       ? cardView.sentence
@@ -1187,12 +1234,13 @@ export function RunView({
   // that would rewrite working code.
   const showFix =
     !lostProvider && (codeFailure === null || codeFailure.recovery !== "retry");
-  const hasFixAction = Boolean(onFix && showFix);
+  const hasFixAction = Boolean(!refusal && onFix && showFix);
   const recovery =
     failed && !embedded ? (
       <>
         <FailureRecoveryActions
           reconnectProvider={canReconnect ? lostProvider : null}
+          secondaryRetry={!!refusal}
           onFix={
             onFix && hasFixAction
               ? () => onFix(failedBlock?.label ?? null)
@@ -1303,6 +1351,8 @@ export function RunView({
             ) : null}
             {failed || runIsRetryWaiting(workflowRun) ? (
               <RunFailureLine
+                refusal={refusal}
+                onChooseAccount={chooseAccount}
                 workflowRun={workflowRun}
                 errorCodes={failureErrorCodes}
                 headline={reasonInPane ? null : failureHeadline}

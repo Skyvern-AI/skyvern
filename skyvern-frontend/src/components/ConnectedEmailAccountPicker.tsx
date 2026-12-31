@@ -1,3 +1,9 @@
+import {
+  PickerIdentity,
+  accountTriggerClass,
+} from "@/components/google-account/AccountIdentity";
+import type { GoogleOAuthCredential } from "@/api/types";
+import { stripBidiIsolates } from "@/util/bidiText";
 import { CodeIcon } from "@radix-ui/react-icons";
 import { useEffect, useRef, useState } from "react";
 
@@ -45,14 +51,22 @@ type EmailOption = {
   id: string;
   emailAddress: string;
   provider: "Gmail" | "Outlook";
+  google?: GoogleOAuthCredential;
   credentialName: string;
 };
 
-function optionHint(option: EmailOption): string {
-  const credentialName = option.credentialName.trim();
-  return credentialName.toLowerCase() === "default"
-    ? option.provider
-    : `${option.provider} · ${credentialName}`;
+function emailIdentity(option: EmailOption, closed = false) {
+  return (
+    <PickerIdentity
+      closed={closed}
+      account={{
+        credential_name: option.credentialName,
+        email_address: option.emailAddress,
+      }}
+      google={option.google}
+      note={option.provider}
+    />
+  );
 }
 
 function initialPickerMode(
@@ -88,7 +102,7 @@ function ConnectedEmailModeToggle({
             aria-pressed={mode === "custom"}
             onClick={onToggle}
             className={cn(
-              "nopan inline-flex size-6 shrink-0 items-center justify-center rounded-md border border-input transition-colors disabled:cursor-not-allowed disabled:opacity-50",
+              "nopan inline-flex size-6 shrink-0 items-center justify-center rounded-md border border-input transition-colors disabled:cursor-not-allowed disabled:opacity-50 max-md:size-10",
               mode === "custom"
                 ? "bg-muted text-foreground dark:bg-slate-700"
                 : "text-muted-foreground hover:text-foreground",
@@ -134,6 +148,7 @@ function ConnectedEmailAccountPicker({
               id: `google:${credential.id}`,
               emailAddress,
               provider: "Gmail" as const,
+              google: credential,
               credentialName: credential.credential_name,
             },
           ]
@@ -155,9 +170,13 @@ function ConnectedEmailAccountPicker({
   ];
   const isLoading = google.isLoading || microsoft.isLoading;
   const hasLoadError = Boolean(google.error || microsoft.error);
-  const valueMatchesOption = options.some(
-    (option) => option.emailAddress === value,
-  );
+  const matches = options.filter((option) => option.emailAddress === value);
+  // Only the address is saved, so with two accounts for it the closed picker cannot name one.
+  const selected =
+    matches.length > 1
+      ? { ...matches[0]!, credentialName: value, google: undefined }
+      : matches[0];
+  const valueMatchesOption = !!selected;
   const optionListKey = JSON.stringify(
     options.map((option) => [option.id, option.emailAddress]),
   );
@@ -244,25 +263,25 @@ function ConnectedEmailAccountPicker({
         >
           <SelectTrigger
             aria-label="Connected email account"
-            className="nopan text-xs"
+            className={cn(
+              "nopan ph-no-capture max-md:min-h-10",
+              selected && accountTriggerClass,
+            )}
+            data-private
           >
-            <SelectValue placeholder="Select a connected account" />
+            <SelectValue placeholder="Choose an account">
+              {selected ? emailIdentity(selected, true) : undefined}
+            </SelectValue>
           </SelectTrigger>
-          <SelectContent>
+          <SelectContent className="w-[var(--radix-select-trigger-width)]">
             {options.map((option) => (
               <CustomSelectItem
                 key={option.id}
                 value={option.emailAddress}
-                className="pr-8"
+                className="[&>span:last-child]:w-full [&>span:last-child]:min-w-0"
+                textValue={stripBidiIsolates(option.credentialName)}
               >
-                <div className="flex min-w-0 flex-1 items-center justify-between gap-3">
-                  <span className="min-w-0 truncate font-medium">
-                    <SelectItemText>{option.emailAddress}</SelectItemText>
-                  </span>
-                  <span className="shrink-0 text-xs text-muted-foreground">
-                    {optionHint(option)}
-                  </span>
-                </div>
+                <SelectItemText>{emailIdentity(option)}</SelectItemText>
               </CustomSelectItem>
             ))}
           </SelectContent>

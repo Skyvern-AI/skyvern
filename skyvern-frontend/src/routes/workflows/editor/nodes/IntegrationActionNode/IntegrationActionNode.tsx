@@ -909,7 +909,6 @@ function StoredInboxAccount({
       }
       disabled={!data.editable || readOnly}
       ariaLabel="Gmail account"
-      showEmail
     />
   ) : (
     <MicrosoftOAuthCredentialSelector
@@ -1050,6 +1049,7 @@ function IntegrationActionEditor({ blockId }: { blockId: string }) {
                 actionKey={`${entry.id}.${data.actionId}`}
                 value={data.connectionId}
                 disabled={!data.editable}
+                replies={!isBlank(stringInput(data.inputs.reply_to_message_id))}
                 onChange={(connectionId) => {
                   const inputs = { ...data.inputs };
                   // A reply target is a message ID from the previous mailbox.

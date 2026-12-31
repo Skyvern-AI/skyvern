@@ -1,4 +1,6 @@
 import { useState } from "react";
+import { AccountAvatar } from "@/components/google-account/AccountAvatar";
+import { AccountIdentity } from "@/components/google-account/AccountIdentity";
 import {
   ExternalLinkIcon,
   ReloadIcon,
@@ -391,19 +393,23 @@ function Integrations() {
                     key={credential.id}
                     className="flex items-center justify-between gap-4 p-4"
                   >
-                    <div className="min-w-0">
-                      <div className="truncate text-sm font-medium">
-                        {credential.credential_name}
-                      </div>
-                      <div
-                        className={
-                          isActive
-                            ? "text-xs text-muted-foreground"
-                            : "text-xs font-medium text-amber-600 dark:text-amber-400"
+                    <div className="flex min-w-0 flex-1 items-center gap-3">
+                      <AccountAvatar
+                        id={credential.id}
+                        name={credential.credential_name}
+                      />
+                      <AccountIdentity
+                        account={credential}
+                        extra={
+                          isActive ? (
+                            "Active"
+                          ) : (
+                            <span className="font-medium text-amber-600 dark:text-amber-400">
+                              Needs reconnect
+                            </span>
+                          )
                         }
-                      >
-                        {isActive ? "Active" : "Needs reconnect"}
-                      </div>
+                      />
                     </div>
                     <div className="flex items-center gap-2">
                       {showGmailPills ? (

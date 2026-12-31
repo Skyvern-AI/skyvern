@@ -1,3 +1,5 @@
+import { PickerIdentity } from "@/components/google-account/AccountIdentity";
+import type { GoogleOAuthCredential } from "@/api/types";
 import type { KeyboardEvent } from "react";
 import { CheckIcon, Link2Icon } from "@radix-ui/react-icons";
 
@@ -13,6 +15,7 @@ import { connectedAccountChoiceLabel } from "./connectedAccountChoiceLabel";
 
 type ConnectedAccountChoiceCardProps = {
   choices: ConnectedAccountChoice[];
+  googleAccounts?: GoogleOAuthCredential[];
   selectedConnectionId: string | null;
   disabled: boolean;
   onSelect: (connectionId: string) => void;
@@ -31,6 +34,7 @@ function withArticle(word: string): string {
 
 export function ConnectedAccountChoiceCard({
   choices,
+  googleAccounts,
   selectedConnectionId,
   disabled,
   onSelect,
@@ -54,7 +58,6 @@ export function ConnectedAccountChoiceCard({
     <div className="p-1">
       {choices.map((choice) => {
         const selected = selectedConnectionId === choice.connection_id;
-        const accountLabel = connectedAccountChoiceLabel(choice, choices);
         const keyIndex = keyed.indexOf(choice);
         const content = (
           <>
@@ -68,14 +71,15 @@ export function ConnectedAccountChoiceCard({
             ) : (
               <Link2Icon className="size-4 flex-none text-muted-foreground" />
             )}
-            <span className="min-w-0 flex-1">
-              <span className="block truncate text-sm font-medium text-foreground">
-                {choice.name}
-              </span>
-              <span className="block truncate text-[11px] text-muted-foreground">
-                {accountLabel}
-              </span>
-            </span>
+            <PickerIdentity
+              account={{
+                credential_name: choice.name,
+                email_address: connectedAccountChoiceLabel(choice, choices),
+              }}
+              google={googleAccounts?.find(
+                (item) => item.id === choice.connection_id,
+              )}
+            />
             <span className="flex flex-none items-center gap-1.5 text-[11px] capitalize text-muted-foreground">
               <span
                 className={`size-1.5 rounded-full ${choice.state === "active" ? "bg-success" : "bg-warning"}`}
