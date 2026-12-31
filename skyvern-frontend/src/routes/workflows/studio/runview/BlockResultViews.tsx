@@ -575,7 +575,7 @@ function PartBody({
                 stacked
                 label={key}
                 value={value}
-                copyable={!dotted || !holdsDots(value)}
+                copyable={!(dotted || part.withSecret) || !holdsDots(value)}
               />
             ))}
           </div>

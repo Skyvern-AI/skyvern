@@ -62,9 +62,9 @@ def matching_label_id(labels: Mapping[str, object], label: str) -> str | None:
     )
 
 
-def received_after_query(received_after: datetime) -> str:
+def received_after_query(received_after: datetime, now: datetime | None = None) -> str:
     """newer_than: in whole days plus after: in epoch seconds; callers still drop by internalDate."""
-    return f"{_newer_than_query(received_after)} after:{int(_as_utc(received_after).timestamp()) - 1}"
+    return f"{_newer_than_query(received_after, now)} after:{int(_as_utc(received_after).timestamp()) - 1}"
 
 
 def raw_message_passes(raw: Mapping[str, Any], *, skip_label_id: str | None, received_after: datetime | None) -> bool:
