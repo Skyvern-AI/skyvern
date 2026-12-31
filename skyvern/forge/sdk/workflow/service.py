@@ -10743,7 +10743,9 @@ class WorkflowService:
                         )
                 run_ended = pre_finally_status.is_final()
                 workflow_run_context.run_status = pre_finally_status if run_ended else WorkflowRunStatus.completed
-                workflow_run_context.run_failure_reason = pre_finally_failure_reason if run_ended else None
+                workflow_run_context.run_failure_reason = (
+                    unstored_run_texts.whole_reason(pre_finally_failure_reason) if run_ended else None
+                )
                 # Temporarily set to running for terminal workflows (for frontend UX)
                 if workflow_run.status in (
                     WorkflowRunStatus.failed,
@@ -10762,12 +10764,14 @@ class WorkflowService:
                         failure_reason=None,
                     )
                 finally_block_started = True
-                finally_block_execution = await self._execute_finally_block_if_configured(
-                    workflow=workflow,
-                    workflow_run=workflow_run,
-                    organization=organization,
-                    browser_session_id=browser_session_id,
-                )
+                # A run that waits for this one reads the reason that ended it after the finally block.
+                with unstored_run_texts.reasons_kept() if run_ended else nullcontext():
+                    finally_block_execution = await self._execute_finally_block_if_configured(
+                        workflow=workflow,
+                        workflow_run=workflow_run,
+                        organization=organization,
+                        browser_session_id=browser_session_id,
+                    )
                 if isinstance(finally_block_execution, WorkflowRunDispatchStopped):
                     workflow_run = finally_block_execution.workflow_run
                     pre_finally_status = workflow_run.status
@@ -13914,7 +13918,7 @@ class WorkflowService:
         block_result: BlockResult,
     ) -> tuple[WorkflowRunStatus | None, str | None, list[dict] | None]:
         output = block_result.output_parameter_value if isinstance(block_result.output_parameter_value, dict) else {}
-        failure_category = output.get("failure_category") or block_result.failure_category
+        failure_category = block_result.failure_category or output.get("failure_category")
 
         if block_result.status == BlockStatus.canceled:
             # Cancellation is never recoverable via continue_on_failure, matching normal block execution.

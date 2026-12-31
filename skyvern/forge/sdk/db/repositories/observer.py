@@ -32,7 +32,7 @@ from skyvern.forge.sdk.db.models import (
     WorkflowRunModel,
 )
 from skyvern.forge.sdk.db.protocols import TaskReader
-from skyvern.forge.sdk.db.unstored_run_texts import remember
+from skyvern.forge.sdk.db.unstored_run_texts import recall, remember
 from skyvern.forge.sdk.db.utils import (
     capped_jsonb_write,
     convert_to_task_v2,
@@ -85,6 +85,11 @@ class BlockRow:
     failure_reason: str | None
     current_index: int | None
     created_at: datetime
+
+
+def _block_row(*columns: Any) -> BlockRow:
+    row = BlockRow(*columns)
+    return dataclasses.replace(row, finish_reason=recall(row.task_id, row.workflow_run_block_id) or row.finish_reason)
 
 
 @dataclasses.dataclass(frozen=True)
@@ -1062,8 +1067,8 @@ class ObserverRepository(BaseRepository):
                     .limit(limit + 1)
                 )
             ).all()
-            own_row = BlockRow(*own[: len(columns)])
-            started = [BlockRow(*row) for row in reversed(newest[:limit])]
+            own_row = _block_row(*own[: len(columns)])
+            started = [_block_row(*row) for row in reversed(newest[:limit])]
             containers = {row.workflow_run_block_id: row for row in started if row.block_type in _CONTAINER_BLOCK_TYPES}
             earlier = [row for row in started if row.workflow_run_block_id not in containers]
             level = [own_row, *started]
@@ -1073,7 +1078,7 @@ class ObserverRepository(BaseRepository):
                         block.organization_id == organization_id, block.workflow_run_block_id.in_(parent_ids)
                     )
                 )
-                level = [BlockRow(*row) for row in rows]
+                level = [_block_row(*row) for row in rows]
                 containers.update({row.workflow_run_block_id: row for row in level})
             oldest = next(iter(started), own_row)
             tasks = (

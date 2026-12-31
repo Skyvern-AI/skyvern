@@ -3039,6 +3039,8 @@ class WorkflowParametersRepository(BaseRepository):
             )
             await session.execute(stmt)
             await session.commit()
+        if action.action_id and values["action_json"] is None:
+            remember(action.task_id, action.action_id, as_stored_json(action_payload))
 
     @db_operation("update_action_reasoning")
     async def update_action_reasoning(

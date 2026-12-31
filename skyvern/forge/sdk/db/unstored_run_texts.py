@@ -8,6 +8,7 @@ from typing import Any
 _VALUES_BY_TASK: dict[str, dict[str, Any]] = {}
 _REMEMBERED_HERE: ContextVar[set[str] | None] = ContextVar("tasks_with_unstored_texts", default=None)
 _WHOLE_OUTPUTS: ContextVar[dict[str, Any] | None] = ContextVar("whole_outputs_of_a_child_run", default=None)
+_WHOLE_REASONS: ContextVar[dict[str, str] | None] = ContextVar("whole_failure_reasons_by_stored_one", default=None)
 
 
 def remember(task_id: str | None, row_id: str, value: Any) -> None:
@@ -32,11 +33,39 @@ def forgotten_at_exit() -> Iterator[None]:
     """Frees what this run attempt remembers, also when it ends before its clean-up."""
     task_ids: set[str] = set()
     token = _REMEMBERED_HERE.set(task_ids)
+    # A run that waits for this one reads its failure reason after this one has ended.
+    reasons = _WHOLE_REASONS.get()
+    reasons_token = _WHOLE_REASONS.set({} if reasons is None else reasons)
     try:
         yield
     finally:
+        _WHOLE_REASONS.reset(reasons_token)
         _REMEMBERED_HERE.reset(token)
         forget(task_ids)
+
+
+def remember_reason(stored: str | None, whole: str | None) -> None:
+    if stored and whole and (reasons := _WHOLE_REASONS.get()) is not None:
+        reasons[stored] = whole
+
+
+def whole_reason(reason: str | None) -> str | None:
+    """The failure reason of a step, or of a loop or run that ends with the step's, as the step gave it."""
+    reasons = _WHOLE_REASONS.get()
+    if not reason or not reasons:
+        return reason
+    stored = max((one for one in reasons if reason.endswith(one)), key=len, default="")
+    return reason.removesuffix(stored) + reasons.get(stored, "")
+
+
+@contextmanager
+def reasons_kept() -> Iterator[None]:
+    """A step inside can fail with the stored words of an earlier one, whose whole reason is still needed later."""
+    token = _WHOLE_REASONS.set(dict(_WHOLE_REASONS.get() or {}))
+    try:
+        yield
+    finally:
+        _WHOLE_REASONS.reset(token)
 
 
 def hand_to_parent(output_parameter_id: str, output: Any, *, row_is_whole: bool) -> None:
