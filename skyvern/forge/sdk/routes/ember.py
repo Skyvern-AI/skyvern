@@ -704,6 +704,13 @@ EMBER_TURN_RUNNING_REFUSED = "Another Copilot turn is still running on this work
 EMBER_SUPERSEDE_REFUSED = (
     "Another member's Copilot turn is still running in this chat. Wait for it to finish, or ask an Admin to stop it."
 )
+EMBER_SWITCHED_OFF = (
+    "Ember is off for your organization, because Ember saves your messages, its answers, and what it does on the pages."
+)
+DEMONSTRATIONS_SWITCHED_OFF = (
+    "Recording a demonstration is off for your organization, because a recording saves what you click and type, and "
+    "the pages that you're on."
+)
 
 
 async def _ember_control_allowed(organization_id: str, starter_user_id: str | None, control: EmberTurnControl) -> bool:
@@ -4235,6 +4242,14 @@ async def _validate_ember_audio_artifact_id(
     return audio_artifact_id
 
 
+# Every route that writes a person's words into a chat takes its organization from here.
+async def _ember_organization(organization: Organization = Depends(org_auth_service.get_current_org)) -> Organization:
+    if not app.AGENT_FUNCTION.may_record_runs(organization.organization_id):
+        # The app and the MCP tools know this refusal by its code.
+        raise SkyvernHTTPException(EMBER_SWITCHED_OFF, status_code=status.HTTP_403_FORBIDDEN, error_code="ember_off")
+    return organization
+
+
 @base_router.post("/ember/chat-audio", include_in_schema=False)
 @base_router.post("/workflow/copilot/chat-audio", include_in_schema=False)
 async def ember_chat_audio(
@@ -4242,7 +4257,7 @@ async def ember_chat_audio(
     workflow_copilot_chat_id: str | None = Form(None),
     ember_chat_id: Annotated[str | None, Form()] = None,
     file: UploadFile = File(...),
-    organization: Organization = Depends(org_auth_service.get_current_org),
+    organization: Organization = Depends(_ember_organization),
 ) -> EmberAudioUploadResponse:
     content_type = (file.content_type or "").split(";", 1)[0].strip().lower()
     if content_type not in ALLOWED_EMBER_AUDIO_CONTENT_TYPES:
@@ -4357,7 +4372,7 @@ def _validated_eval_entrypoint_url(
 async def ember_chat_post(
     request: Request,
     chat_request: EmberChatRequest,
-    organization: Organization = Depends(org_auth_service.get_current_org),
+    organization: Organization = Depends(_ember_organization),
     current_user_id: str | None = Depends(org_auth_service.get_current_user_id_or_none),
 ) -> EventSourceResponse:
     # The client can opt out, but only the server can enable note-aware Copilot behavior.
@@ -4382,7 +4397,7 @@ async def ember_chat_post(
         # Copilot must not offer a demonstration this backend cannot start.
         chat_request.supports_demonstration_offer = False
     if chat_request.product_action == "demonstrate":
-        cache = await _demonstration_cache()
+        cache = await _demonstration_cache(organization.organization_id)
         if not chat_request.demonstration_id:
             raise HTTPException(
                 status_code=status.HTTP_400_BAD_REQUEST,
@@ -5036,7 +5051,7 @@ async def ember_question_response(
     request: Request,
     http_response: Response,
     question_response: EmberQuestionResponseRequest,
-    organization: Organization = Depends(org_auth_service.get_current_org),
+    organization: Organization = Depends(_ember_organization),
 ) -> QuestionInteraction:
     chat = await app.DATABASE.workflow_params.get_ember_chat_by_id(
         organization.organization_id, question_response.workflow_copilot_chat_id
@@ -5368,7 +5383,7 @@ async def ember_steer(
     request: Request,
     http_response: Response,
     steer_request: EmberSteerRequest,
-    organization: Organization = Depends(org_auth_service.get_current_org),
+    organization: Organization = Depends(_ember_organization),
 ) -> EmberSteerMessage:
     """Send a message into a running turn; its loop hands the message to the model at the next model call."""
     # Stamped before screening: screens run concurrently, so their finish order is not the send order.
@@ -5446,7 +5461,7 @@ async def ember_steer(
 @base_router.post("/workflow/copilot/message-feedback", include_in_schema=False)
 async def ember_message_feedback(
     feedback_request: EmberMessageFeedbackRequest,
-    organization: Organization = Depends(org_auth_service.get_current_org),
+    organization: Organization = Depends(_ember_organization),
 ) -> EmberMessageFeedbackResponse:
     """Record whether an assistant turn did what the user asked. A null rating clears it."""
     chat = await app.DATABASE.workflow_params.get_ember_chat_by_id(
@@ -6000,13 +6015,16 @@ async def _change_credential_site(
     return EmberCredentialResponseResult(result="accepted" if connected else "site_changed_not_connected")
 
 
-async def _demonstration_cache() -> BaseCache:
+async def _demonstration_cache(organization_id: str, *, discarding: bool = False) -> BaseCache:
+    # A discard only removes data, so a recording that was open when recordings went off can still be thrown away.
+    if not discarding and not app.AGENT_FUNCTION.may_record_runs(organization_id):
+        raise HTTPException(status_code=status.HTTP_501_NOT_IMPLEMENTED, detail=DEMONSTRATIONS_SWITCHED_OFF)
     cache = demonstration_cache()
     if cache is None:
         # 501, not 403: the server's setup refuses this, not the caller's credentials.
         raise HTTPException(
             status_code=status.HTTP_501_NOT_IMPLEMENTED,
-            detail="Run this server as one process to record demonstrations",
+            detail="Run this server as one process to record demonstrations.",
         )
     return cache
 
@@ -6018,7 +6036,7 @@ async def ember_demonstration_record(
     record_request: EmberDemonstrationRecordRequest,
     organization: Organization = Depends(org_auth_service.get_current_org),
 ) -> EventSourceResponse:
-    cache = await _demonstration_cache()
+    cache = await _demonstration_cache(organization.organization_id)
     api_key = await _resolve_ember_api_key(request, organization.organization_id)
     ember_config = await app.AGENT_FUNCTION.get_ember_config_for_request(
         organization.organization_id,
@@ -6090,7 +6108,7 @@ async def ember_demonstration_control(
     control_request: EmberDemonstrationControlRequest,
     organization: Organization = Depends(org_auth_service.get_current_org),
 ) -> EmberDemonstrationControlResult:
-    cache = await _demonstration_cache()
+    cache = await _demonstration_cache(organization.organization_id, discarding=control_request.action == "cancel")
     if control_request.action == "navigate":
         try:
             parsed = urlparse(control_request.url or "")
@@ -6195,7 +6213,7 @@ async def ember_demonstration_upload(
     file: UploadFile = File(...),
     organization: Organization = Depends(org_auth_service.get_current_org),
 ) -> EmberDemonstrationControlResult:
-    cache = await _demonstration_cache()
+    cache = await _demonstration_cache(organization.organization_id)
     demonstration = await load_demonstration_record(cache, organization.organization_id, demonstration_id)
     if demonstration is None:
         raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Unknown demonstration")
@@ -6260,7 +6278,7 @@ async def ember_demonstration_active(
     browser_session_id: str,
     organization: Organization = Depends(org_auth_service.get_current_org),
 ) -> EmberDemonstrationActiveResult | None:
-    cache = await _demonstration_cache()
+    cache = await _demonstration_cache(organization.organization_id)
     active = await active_demonstration(
         cache,
         organization_id=organization.organization_id,
