@@ -270,7 +270,7 @@ function ClosedPdf({
   const openFile = useRunViewStore((s) => s.openFile);
   return (
     <ClosedFile
-      file={{ name: name ?? "PDF", size: null, note: null, href: null }}
+      file={{ name: name ?? "File", size: null, note: null, href: null }}
       blockId={blockId}
       multiple={false}
       onOpen={() => openFile(fileKey(blockId, 0))}

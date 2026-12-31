@@ -35,7 +35,7 @@ const MASK_EXACT: ReadonlySet<string> = new Set([
   ...REDACTION_MARKERS,
   "[REDACTED]",
 ]);
-const SECRET_ID_PATTERN = /placeholder_[A-Za-z0-9]{4}/;
+export const SECRET_ID_PATTERN = /placeholder_[A-Za-z0-9]{4}/;
 const UNRESOLVED_SECRET_BODY_PREFIX = "<response body redacted";
 // The backend's MIN_SECRET_LENGTH: a shorter input value only counts when it is the whole string.
 const MIN_EMBEDDED_SECRET_LENGTH = 4;
