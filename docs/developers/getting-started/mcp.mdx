@@ -65,7 +65,9 @@ If you set Skyvern up earlier with an `x-api-key` header, run `claude mcp remove
 </Tab>
 <Tab title="Cursor">
 
-[Install Skyvern in Cursor](cursor://anysphere.cursor-deeplink/mcp/install?name=Skyvern&config=eyJ0eXBlIjoic3RyZWFtYWJsZS1odHRwIiwidXJsIjoiaHR0cHM6Ly9hcGkuc2t5dmVybi5jb20vbWNwLyJ9) (Cursor 0.43 or later). Cursor opens and prompts you to sign in.
+Cursor is now the Grok Build desktop app. For Grok Build in the terminal, use the **Grok Build** tab.
+
+[Install Skyvern in Cursor](cursor://anysphere.cursor-deeplink/mcp/install?name=Skyvern&config=eyJ0eXBlIjoic3RyZWFtYWJsZS1odHRwIiwidXJsIjoiaHR0cHM6Ly9hcGkuc2t5dmVybi5jb20vbWNwLyJ9). The app opens and asks you to install the server. Confirm, then sign in when prompted.
 
 Or add the server to `~/.cursor/mcp.json` yourself:
 
@@ -80,7 +82,7 @@ Or add the server to `~/.cursor/mcp.json` yourself:
 }
 ```
 
-Restart Cursor, open MCP settings, and authenticate Skyvern when prompted. If an older entry has a `headers` field with `x-api-key`, delete it so the sign-in can start.
+Restart the app, open **Customize → MCPs** in the sidebar, and sign in to Skyvern when prompted. If an older entry has a `headers` field with `x-api-key`, delete it so the sign-in can start.
 
 </Tab>
 <Tab title="Codex CLI">
@@ -104,6 +106,8 @@ If Skyvern already has an `x-api-key` header, run `codex mcp remove skyvern` fir
 </Tab>
 <Tab title="Grok Build">
 
+These steps are for Grok Build in the terminal. For the desktop app, formerly Cursor, use the **Cursor** tab.
+
 Install the Skyvern plugin from the Grok Build marketplace. In [Grok Build](https://docs.x.ai/build/overview), run `/marketplace`, search for **skyvern** and press `i`. Or from a terminal:
 
 ```bash
@@ -119,17 +123,27 @@ Grok Build also loads MCP servers from `~/.claude.json`, `.cursor/mcp.json` and 
 </Tab>
 <Tab title="ChatGPT">
 
-1. In ChatGPT, open **Settings → Connectors**. Depending on your plan, Connectors may appear under **Integrations** or **Beta features**.
-2. Click **Add connector** and choose the MCP type.
-3. Enter `https://api.skyvern.com/mcp/` as the connector URL.
-4. Follow the browser sign-in prompt with your Skyvern account.
+You need ChatGPT Business, Enterprise or Edu on the web. On Business, only an admin or owner can add Skyvern. On Enterprise and Edu, a member can too, once an admin gives them the **Create plugins with MCPs** permission.
 
-Skyvern tools then appear in ChatGPT's tool panel.
+1. Open [Plugins](https://chatgpt.com/plugins) in ChatGPT, select the plus button, then select **Add custom MCP server**.
+2. Enter a name, such as `Skyvern`. Under **Connection**, enter `https://api.skyvern.com/mcp/`.
+3. For authentication, choose **OAuth**.
+4. Read the risk warning, select **I understand and want to continue**, then select **Create as a plugin**.
+5. Install the plugin. When ChatGPT asks you to sign in, use your Skyvern account.
+
+To use it, start a new conversation, type `@` and select the plugin. An admin or owner can [publish it](https://help.openai.com/en/articles/12584461-connecting-custom-mcp-servers-in-chatgpt) for the whole workspace.
 
 </Tab>
 <Tab title="Claude (custom connector)">
 
-In Claude on the web or in Claude Desktop, add a custom connector with the URL `https://api.skyvern.com/mcp/` and sign in with your Skyvern account when prompted.
+On a Team or Enterprise plan, an Owner adds Skyvern for everyone in [**Organization settings → Connectors**](https://claude.ai/admin-settings/connectors). Each member then opens [Connectors](https://claude.ai/customize/connectors), finds it in the list and clicks **Connect**.
+
+On a Free, Pro, Max or Ultra plan, add it yourself:
+
+1. In Claude on the web or in Claude Desktop, open [Connectors](https://claude.ai/customize/connectors), select **Add**, then select **Add custom connector**.
+2. Enter `https://api.skyvern.com/mcp/` and click **Continue**.
+3. Keep the sign-in settings that Claude selects and click **Add**.
+4. If the connector shows **Connect**, click it. Sign in with your Skyvern account.
 
 This is separate from the Claude Desktop bundle under [Use an API key](#use-an-api-key).
 
@@ -153,11 +167,11 @@ claude mcp add-json skyvern '{"type":"http","url":"https://api.skyvern.com/mcp/"
 **macOS and Windows** (no Node.js needed):
 
 1. Download [`skyvern-claude-desktop.mcpb`](https://github.com/Skyvern-AI/skyvern/raw/main/skyvern/cli/mcpb/releases/skyvern-claude-desktop.mcpb).
-2. Double-click the file. If that is blocked, open Claude Desktop **Settings → Extensions → Install Extension** and select it.
+2. Double-click the file. If that is blocked, open **Settings → Desktop app** in Claude Desktop, select **Manage** next to **Extensions**, and drag the file onto the page. If your Settings menu has an **Extensions** row, select that instead.
 3. Click **Install**, paste your Skyvern API key in **Configure Skyvern**, leave **Skyvern MCP URL** set to `https://api.skyvern.com/mcp/`, and click **Save**.
 4. Ask Claude to "Create a Skyvern browser session". A working setup returns a browser session id.
 
-If Claude says Skyvern needs authorization, the key is missing: open **Settings → Extensions → Skyvern → Configure** and paste it. The bundle does not update itself; download and install it again to upgrade.
+If Claude says Skyvern needs authorization, the key is missing: open the **Extensions** page from step 2, then **Skyvern → Configure**, and paste it. The bundle does not update itself; download and install it again to upgrade.
 
 **Linux** (Node.js 20 or later). Add to `~/.config/Claude/claude_desktop_config.json`:
 
