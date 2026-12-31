@@ -198,7 +198,7 @@ describe("HumanInteractionBlockForm (SKY-9361)", () => {
     expect(
       (
         screen.getByPlaceholderText(
-          "example@gmail.com, example2@gmail.com...",
+          "you@example.com, teammate@example.com...",
         ) as HTMLInputElement
       ).value,
     ).toBe("alice@example.com");
@@ -261,7 +261,7 @@ describe("HumanInteractionBlockForm (SKY-9361)", () => {
     render(<HumanInteractionBlockForm blockId="h1" />);
 
     fireEvent.change(
-      screen.getByPlaceholderText("example@gmail.com, example2@gmail.com..."),
+      screen.getByPlaceholderText("you@example.com, teammate@example.com..."),
       { target: { value: "bob@example.com" } },
     );
 

@@ -17,7 +17,7 @@ const FAILURE_CATEGORY_DISPLAY = {
   PROXY_ERROR: {
     label: "Proxy connection failed",
     description:
-      "The run couldn't connect through its proxy. Retry, or try a different proxy location.",
+      "The run couldn't connect through its proxy. Retry, or set another Proxy Location.",
   },
   BROWSER_ERROR: {
     label: "Browser error",
@@ -32,7 +32,7 @@ const FAILURE_CATEGORY_DISPLAY = {
   NAVIGATION_FAILURE: {
     label: "Couldn't open the page",
     description:
-      "The page didn't load or redirected somewhere unexpected, such as a 404. Check the URL.",
+      "The page didn't load or redirected somewhere unexpected, such as a 404. Check the failure reason and the URL.",
   },
   PAGE_LOAD_TIMEOUT: {
     label: "Page load timed out",

@@ -12,6 +12,7 @@ import hmac
 import json
 import re
 import time
+from collections import defaultdict
 from collections.abc import Collection, Sequence
 from typing import Any, NamedTuple, overload
 
@@ -20,6 +21,7 @@ from cachetools import TTLCache
 from pydantic.deprecated.json import pydantic_encoder
 
 from skyvern.config import settings
+from skyvern.constants import SCRUBBED_VALUE
 from skyvern.exceptions import WorkflowRunContextNotInitialized
 from skyvern.forge import app
 from skyvern.forge.sdk.artifact.models import ArtifactType
@@ -527,6 +529,9 @@ _ERROR_ROW_MACHINE_KEYS: tuple[str, ...] = ("error_type", "error_code")
 # code and confidence. Its `reasoning` can quote the run's failure text.
 _FAILURE_CATEGORY_MACHINE_KEYS: tuple[str, ...] = ("category", "confidence_float", "reason_code")
 
+# Keys of a step's output that hold what the page showed and the model wrote; the others are codes, counts and times.
+_STEP_OUTPUT_CONTENTS: frozenset[str] = frozenset({"action_results", "actions_and_results", "browser_metadata"})
+
 # Block output keys read back by the engine: the terminal outcome copies failure_category onto the run, and the
 # download count subtracts the generated and withdrawn file ids. A withheld output keeps them, less their free text.
 _BLOCK_OUTPUT_WITHHELD_KEPT_KEYS: frozenset[str] = frozenset(
@@ -671,6 +676,14 @@ def scrub_run_json(
         return _withheld_in_shape(json.loads(original), withheld_kept_keys)
 
 
+def _values_kept_in_block_output(workflow_run_id: str | None) -> set[str]:
+    return {
+        # The output is the only place where the customer can read a password that the run made.
+        *skyvern_context.new_account_passwords().values(),
+        *app.WORKFLOW_CONTEXT_MANAGER.readable_usernames_for_run(_resolve_redaction_workflow_run_id(workflow_run_id)),
+    }
+
+
 def scrub_block_output(output: Any, workflow_run_id: str | None = None) -> Any:
     # The script-run path and download-link renewal read the stored output back, and it is the workflow's result.
     return scrub_run_json(
@@ -678,9 +691,56 @@ def scrub_block_output(output: Any, workflow_run_id: str | None = None) -> Any:
         workflow_run_id,
         withheld_kept_keys=_BLOCK_OUTPUT_WITHHELD_KEPT_KEYS,
         redacted_inputs=False,
-        # The output is the only place where the customer can read a password that the run made.
-        kept_values=skyvern_context.new_account_passwords().values(),
+        kept_values=_values_kept_in_block_output(workflow_run_id),
     )
+
+
+async def log_if_scrub_changes_output(output: Any, workflow_run_id: str, block_type: str) -> None:
+    """Count the outputs that a run stores as they are and that `scrub_block_output` would change. The line names no
+    value, only what type each one is."""
+    try:
+        inputs = _text_redaction_inputs(None, workflow_run_id)
+        if inputs is None:
+            return
+        secret_values, placeholder_ids = inputs
+        run_context = app.WORKFLOW_CONTEXT_MANAGER.get_workflow_run_context(workflow_run_id)
+        types_by_value = run_context.types_by_secret_value(
+            app.WORKFLOW_CONTEXT_MANAGER.get_one_time_codes_for_run(workflow_run_id)
+        )
+        values_by_type: defaultdict[str, set[str]] = defaultdict(set)
+        for value in secret_values - _values_kept_in_block_output(workflow_run_id):
+            length = "under_8" if len(value) < MIN_UNANCHORED_SECRET_LENGTH else "8_or_more"
+            # Only a sign-in link and its token are neither among the run's secrets nor a code.
+            for value_type in types_by_value.get(value, {"sign_in_link"}):
+                values_by_type[f"{value_type}:{length}"].add(value)
+        # An output can be tens of MB, so only the run's secrets are read on the event loop.
+        value_types = await asyncio.to_thread(_value_types_in_output, output, values_by_type, placeholder_ids)
+        if value_types:
+            LOG.info(
+                "Stored run output differs from its masked copy",
+                organization_id=run_context.organization_id,
+                workflow_permanent_id=run_context.workflow_permanent_id,
+                block_type=block_type,
+                mask_secrets=run_context.mask_secrets,
+                value_types=value_types,
+            )
+    except Exception as error:
+        LOG.warning("Could not compare a run output with its masked copy", error_type=type(error).__name__)
+
+
+def _value_types_in_output(
+    output: Any, values_by_type: dict[str, set[str]], placeholder_ids: frozenset[str]
+) -> list[str]:
+    data = json.dumps(output, default=pydantic_encoder).encode()
+    value_types = {
+        value_type
+        for value_type, values in values_by_type.items()
+        if redact_secrets_from_json_bytes(data, values, placeholder_ids=placeholder_ids) != data
+    }
+    # A code typed digit by digit is not among the run's secret values.
+    if redact_multi_field_totp_artifact_bytes(data) != data:
+        value_types.add("login_code:under_8")
+    return sorted(value_types)
 
 
 def _scrub_rows_keeping(
@@ -735,6 +795,36 @@ def stored_text_matches(stored: str | None, original: str | None, workflow_run_i
     if stored == _withheld_text(original.encode("utf-8", errors="surrogatepass")):
         return True
     return stored == scrub_run_text(original, workflow_run_id)
+
+
+def stored_run_copy(value: Any, *, organization_id: str | None) -> Any:
+    """`value` as its row holds it: for an organization whose runs are not recorded, a fixed text or nothing."""
+    if not value or app.AGENT_FUNCTION.may_record_runs(organization_id):
+        return value
+    return SCRUBBED_VALUE if isinstance(value, str) else None
+
+
+def stored_step_output(output: dict[str, Any], *, organization_id: str | None) -> dict[str, Any]:
+    """A step's output as its row holds it: for such an organization, without the page's and the model's texts."""
+    if app.AGENT_FUNCTION.may_record_runs(organization_id):
+        return output
+    kept = {key: value for key, value in output.items() if key not in _STEP_OUTPUT_CONTENTS}
+    kept["errors"] = [{**error, "reasoning": SCRUBBED_VALUE} for error in output.get("errors", [])]
+    if still_loading := output.get("page_still_loading"):
+        kept["page_still_loading"] = {**still_loading, "requests": []}
+    return kept
+
+
+def only_decision(answer: Any) -> Any:
+    """What stays of a model's answer on conditions: the number and the result of each, and nothing else it wrote."""
+    if isinstance(answer, list):
+        return [only_decision(entry) for entry in answer]
+    if not isinstance(answer, dict):
+        return answer if isinstance(answer, bool) else None
+    if "evaluations" in answer:
+        return {"evaluations": only_decision(answer["evaluations"])}
+    kept = {"condition_index": int, "result": bool}
+    return {key: answer[key] for key, kind in kept.items() if type(answer.get(key)) is kind}
 
 
 def scrub_run_value(obj: Any, workflow_run_id: str | None = None, *, redacted_inputs: bool = True) -> Any:

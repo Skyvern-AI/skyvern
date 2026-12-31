@@ -14,7 +14,9 @@ from skyvern.utils.env_paths import EnvIntent
 from .commands._output import resolve_inline_or_file, run_tool
 from .lazy import SkyvernTyperGroup
 
-workflow_app = typer.Typer(cls=SkyvernTyperGroup, help="Manage Skyvern workflows.", no_args_is_help=True)
+workflow_app = typer.Typer(
+    cls=SkyvernTyperGroup, help="Create, run, and manage agents (workflows).", no_args_is_help=True
+)
 
 
 async def tool_workflow_list(**kwargs: Any) -> dict[str, Any]:
@@ -87,7 +89,7 @@ def workflow_callback(
     ),
 ) -> None:
     """Load workflow CLI environment and optional API key override."""
-    prepare_cli_runtime(intent=EnvIntent.CLOUD)
+    prepare_cli_runtime(intent=EnvIntent.CLOUD, uses_saved_key=not api_key)
     if api_key:
         from skyvern.config import settings  # noqa: PLC0415
 

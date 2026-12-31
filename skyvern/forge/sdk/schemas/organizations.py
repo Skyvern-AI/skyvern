@@ -335,7 +335,7 @@ class CustomCredentialServiceConfig(BaseModel):
     api_base_url: str = Field(
         ...,
         description="Base URL for the custom credential API",
-        examples=["https://credentials.company.com/api/v1/credentials"],
+        examples=["https://credentials.example.com/api/v1/credentials"],
     )
     api_token: str = Field(
         ...,

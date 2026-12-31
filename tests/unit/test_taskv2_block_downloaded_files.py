@@ -138,7 +138,7 @@ async def test_taskv2_block_uses_pre_run_loop_state_for_download_filtering(
     monkeypatch.setattr(
         TaskV2Block,
         "get_workflow_run_context",
-        lambda self, workflow_run_id: SimpleNamespace(credential_totp_identifiers={}),
+        lambda self, workflow_run_id: SimpleNamespace(credential_totp_identifiers={}, awaited_run_ids=set()),
     )
     monkeypatch.setattr(TaskV2Block, "format_potential_template_parameters", lambda self, _: None)
 

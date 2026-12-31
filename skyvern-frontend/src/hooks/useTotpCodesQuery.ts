@@ -24,6 +24,10 @@ type UseTotpCodesQueryReturn = ReturnType<
   isCredentialAccountMissing: boolean;
 };
 
+function isNotFound(error: unknown): boolean {
+  return isAxiosError(error) && error.response?.status === 404;
+}
+
 function useTotpCodesQuery({
   params,
   enabled = true,
@@ -33,6 +37,7 @@ function useTotpCodesQuery({
 
   const searchParams = useMemo(() => {
     const result = new URLSearchParams();
+    result.set("include_emails_without_code", "true");
     if (params.totp_identifier) {
       result.set("totp_identifier", params.totp_identifier);
     }
@@ -58,12 +63,10 @@ function useTotpCodesQuery({
       });
       return response.data;
     },
-    retry(failureCount, error) {
-      if (isAxiosError(error) && error.response?.status === 404) {
-        return false;
-      }
-      return failureCount < 3;
-    },
+    retry: (failureCount, error) => !isNotFound(error) && failureCount < 3,
+    staleTime: 0,
+    refetchInterval: ({ state }) =>
+      state.data || (state.error && !isNotFound(state.error)) ? 10_000 : false,
     ...queryOptions,
   });
 

@@ -246,6 +246,7 @@ async def test_runtime_input_template_cannot_render_platform_smtp_placeholder(mo
         MagicMock(
             observer=MagicMock(update_workflow_run_block=AsyncMock()),
             workflow_runs=MagicMock(create_or_update_workflow_run_output_parameter=AsyncMock()),
+            tags=MagicMock(get_active_grouped_tags_for_run=AsyncMock(return_value={})),
         ),
     )
     download = AsyncMock(side_effect=AssertionError("download must not run"))
@@ -320,6 +321,7 @@ async def test_platform_placeholder_from_workflow_output_cannot_reach_http(
         MagicMock(
             observer=MagicMock(update_workflow_run_block=AsyncMock()),
             workflow_runs=MagicMock(create_or_update_workflow_run_output_parameter=AsyncMock()),
+            tags=MagicMock(get_active_grouped_tags_for_run=AsyncMock(return_value={})),
         ),
     )
     context = await _initialize_smtp_workflow(
@@ -1880,7 +1882,7 @@ def test_workflow_level_template_registers_a_secret_it_transformed() -> None:
     context.secrets["placeholder_pw"] = "hunter2secret"
     context.values["pw"] = "hunter2secret"
 
-    rendered = context.render_workflow_level_template("Never reveal {{ pw|upper }}.")
+    rendered, _ = context.render_workflow_level_template("Never reveal {{ pw|upper }}.")
 
     assert rendered == "Never reveal HUNTER2SECRET."
     assert context.mask_secrets_in_data(rendered) == "Never reveal *****."

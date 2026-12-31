@@ -14,15 +14,21 @@ the cloud LLM router).
 
 from __future__ import annotations
 
-# LLM key passed to LLMCaller(llm_key=...). Direct LLMConfig (not the
-# GEMINI_3_0_FLASH_WITH_FALLBACK router) because LLMCaller's call path
-# accesses ``self.llm_config.litellm_params`` which only exists on direct
-# LLMConfig — router configs (LLMRouterConfig) lack that attribute and crash.
-# Trade-off: we lose the cross-model fallback the router gives v2's reviewer.
-# Production should either (a) extend LLMCaller to handle router configs, or
-# (b) wrap the call in a try/except that demotes to a backup llm_key on
-# transient failures. Tracked as a follow-up before ramping v3 to >0% traffic.
+from skyvern.forge import app
+from skyvern.forge.sdk.api.llm.config_registry import LLMConfigRegistry
+from skyvern.forge.sdk.api.llm.us_only import run_us_only_llm_key
+
+# A direct config, so without the cross-model fallback that v2's reviewer gets from its router.
+# Adding one is a follow-up before v3 takes more traffic.
 V3_REVIEWER_MODEL = "VERTEX_GEMINI_3.0_FLASH"
 
 
-__all__ = ["V3_REVIEWER_MODEL"]
+def v3_reviewer_llm_key() -> str:
+    """V3_REVIEWER_MODEL, or in a US-only run the organization's own default model at the standard service tier."""
+    us_only_key = run_us_only_llm_key()
+    if not us_only_key or not LLMConfigRegistry.is_registered(us_only_key):
+        return V3_REVIEWER_MODEL
+    return app.AGENT_FUNCTION.get_standard_tier_twin_llm_key(us_only_key) or us_only_key
+
+
+__all__ = ["V3_REVIEWER_MODEL", "v3_reviewer_llm_key"]

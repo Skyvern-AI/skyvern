@@ -371,6 +371,7 @@ async def _bind_browser_run(
     browser_state: BrowserState,
     workflow_run_id: str | None,
     *,
+    organization_id: str | None,
     task_id: str | None = None,
     browser_session_id: str | None = None,
     acquire: bool = True,
@@ -389,7 +390,7 @@ async def _bind_browser_run(
         if context and context.recorded_task_id:
             # A block inside the action gets a browser again, but the action has only one recording.
             browser_state = context.recorded_browser_state = context.recorded_browser_state or browser_state
-        await record_run_in_open_browser(browser_state, run_id)
+        await record_run_in_open_browser(browser_state, run_id, organization_id)
 
 
 async def _on_browser_state_acquired(
@@ -398,6 +399,7 @@ async def _on_browser_state_acquired(
     parent_workflow_run_id: str | None = None,
     live_run_ids: Iterable[str] = (),
     *,
+    organization_id: str | None,
     task_id: str | None = None,
     browser_session_id: str | None = None,
     acquire: bool = True,
@@ -415,7 +417,13 @@ async def _on_browser_state_acquired(
         # The run still bound to this browser owns any loss latched up to here; rebinding would hide it.
         raise_if_browser_connection_lost(browser_state, workflow_run_id=workflow_run_id)
     if acquire:
-        await _bind_browser_run(browser_state, workflow_run_id, task_id=task_id, browser_session_id=browser_session_id)
+        await _bind_browser_run(
+            browser_state,
+            workflow_run_id,
+            organization_id=organization_id,
+            task_id=task_id,
+            browser_session_id=browser_session_id,
+        )
         browser_state.record_browser_acquisition("reuse")
     return browser_state
 
@@ -1684,6 +1692,7 @@ class RealBrowserManager(BrowserManager):
                     task.workflow_run_id,
                     live_run_ids=self._live_run_ids_sharing(browser_state),
                     task_id=task.task_id,
+                    organization_id=task.organization_id,
                     browser_session_id=browser_session_id,
                     manager=self,
                 )
@@ -1783,7 +1792,11 @@ class RealBrowserManager(BrowserManager):
                 page = await browser_state.get_working_page()
                 if page:
                     await _bind_browser_run(
-                        browser_state, task.workflow_run_id, task_id=task.task_id, browser_session_id=browser_session_id
+                        browser_state,
+                        task.workflow_run_id,
+                        task_id=task.task_id,
+                        organization_id=task.organization_id,
+                        browser_session_id=browser_session_id,
                     )
                     if task.url and before_navigation is not None:
                         before_navigation(browser_state)
@@ -1845,7 +1858,11 @@ class RealBrowserManager(BrowserManager):
             )
         self._alias_task(task.task_id, task.workflow_run_id, browser_state)
         await _bind_browser_run(
-            browser_state, task.workflow_run_id, task_id=task.task_id, browser_session_id=browser_session_id
+            browser_state,
+            task.workflow_run_id,
+            task_id=task.task_id,
+            organization_id=task.organization_id,
+            browser_session_id=browser_session_id,
         )
 
         # The URL here is only used when creating a new page, and not when using an existing page.
@@ -1893,6 +1910,7 @@ class RealBrowserManager(BrowserManager):
             task.workflow_run_id,
             live_run_ids=self._live_run_ids_sharing(browser_state),
             task_id=task.task_id,
+            organization_id=task.organization_id,
             browser_session_id=browser_session_id,
             manager=self,
         )
@@ -1961,6 +1979,7 @@ class RealBrowserManager(BrowserManager):
                     workflow_run_id,
                     parent_workflow_run_id,
                     self._live_run_ids_sharing(browser_state),
+                    organization_id=workflow_run.organization_id,
                     browser_session_id=browser_session_id,
                     acquire=acquire,
                     handoff=browser_state.active_run_owner not in (None, workflow_run_id),
@@ -2033,6 +2052,7 @@ class RealBrowserManager(BrowserManager):
                             workflow_run_id,
                             parent_workflow_run_id,
                             self._live_run_ids_sharing(browser_state),
+                            organization_id=workflow_run.organization_id,
                             browser_session_id=browser_session_id,
                             handoff=browser_state.active_run_owner is not None,
                             manager=self,
@@ -2122,7 +2142,11 @@ class RealBrowserManager(BrowserManager):
                 if page:
                     if url and navigate:
                         await _bind_browser_run(
-                            browser_state, workflow_run_id, browser_session_id=browser_session_id, acquire=acquire
+                            browser_state,
+                            workflow_run_id,
+                            organization_id=workflow_run.organization_id,
+                            browser_session_id=browser_session_id,
+                            acquire=acquire,
                         )
                         if before_navigation is not None:
                             before_navigation(browser_state)
@@ -2195,6 +2219,7 @@ class RealBrowserManager(BrowserManager):
                                 await _bind_browser_run(
                                     browser_state,
                                     workflow_run_id,
+                                    organization_id=workflow_run.organization_id,
                                     browser_session_id=browser_session_id,
                                     acquire=acquire,
                                 )
@@ -2298,7 +2323,13 @@ class RealBrowserManager(BrowserManager):
 
         # The URL here is only used when creating a new page, and not when using an existing page.
         # This will make sure browser_state.page is not None.
-        await _bind_browser_run(browser_state, workflow_run_id, browser_session_id=browser_session_id, acquire=acquire)
+        await _bind_browser_run(
+            browser_state,
+            workflow_run_id,
+            organization_id=workflow_run.organization_id,
+            browser_session_id=browser_session_id,
+            acquire=acquire,
+        )
         # When navigate is False, the URL has already been used for proxy selection in
         # _create_browser_state above; we skip navigation so the caller (e.g. a generated
         # script) performs the first goto itself, avoiding a redundant page load.
@@ -2338,6 +2369,7 @@ class RealBrowserManager(BrowserManager):
             workflow_run_id,
             parent_workflow_run_id,
             self._live_run_ids_sharing(browser_state),
+            organization_id=workflow_run.organization_id,
             browser_session_id=browser_session_id,
             acquire=acquire,
             manager=self,
@@ -3080,6 +3112,7 @@ class RealBrowserManager(BrowserManager):
                 workflow_run_id,
                 live_run_ids=self._live_run_ids_sharing(browser_state),
                 task_id=context.task_id if context else None,
+                organization_id=organization_id,
                 browser_session_id=browser_session_id,
                 manager=self,
             )
@@ -3170,6 +3203,7 @@ class RealBrowserManager(BrowserManager):
             workflow_run_id,
             live_run_ids=self._live_run_ids_sharing(browser_state),
             task_id=context.task_id if context else None,
+            organization_id=organization_id,
             browser_session_id=browser_session_id,
             manager=self,
         )

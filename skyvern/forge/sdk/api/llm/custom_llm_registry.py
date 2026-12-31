@@ -77,6 +77,10 @@ def _strip_provider_prefix(model_name: str, prefixes: tuple[str, ...]) -> str:
     return model_name
 
 
+# Every name that _litellm_model_name returns starts with one of these.
+CUSTOM_LLM_LITELLM_PREFIXES = ("openai/", "openrouter/", "gemini/", "ollama/", "ollama_chat/")
+
+
 def _litellm_model_name(config: CustomLLMConfig) -> str:
     if config.provider is CustomLLMProvider.OPENAI_COMPATIBLE:
         return f"openai/{_strip_provider_prefix(config.model_name, ('openai/',))}"

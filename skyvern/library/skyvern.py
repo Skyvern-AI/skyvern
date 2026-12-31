@@ -143,8 +143,9 @@ def _wrong_server_error(saved: str, wanted: str, *, in_code: bool) -> str:
 
 def _address_without_login(address: str) -> str:
     # Without http:// in front, it could be a key that was saved as the address by mistake.
-    parts = re.match(r"(https?://)(?:.*@)?([\w.:/%~\[\]-]*)", address, re.DOTALL | re.IGNORECASE)
-    return "".join(parts.groups()) if parts else ""
+    # An `@` after the first `/` can belong to the path, or to a login with a `/` in its password.
+    parts = re.match(r"(https?://)(?:[^/?#]*@)?((?!.*@)[\w.:/%~\[\]-]*)?", address, re.DOTALL | re.IGNORECASE)
+    return parts[1] + (parts[2] or "...") if parts else ""
 
 
 class Skyvern(AsyncSkyvern):
@@ -802,7 +803,11 @@ class Skyvern(AsyncSkyvern):
         Returns:
             SkyvernBrowser: A browser instance connected to the new cloud session.
         """
+        from skyvern.exceptions import require_local_extra_modules  # noqa: PLC0415
+
         self._ensure_cloud_environment()
+        # The account pays for an open session, so a missing extra has to show before one is created.
+        require_local_extra_modules("skyvern.library.skyvern_browser")
         create_kwargs: dict[str, Any] = {
             "timeout": timeout,
             "proxy_location": proxy_location_to_request(proxy_location),
@@ -829,7 +834,20 @@ class Skyvern(AsyncSkyvern):
             )
         else:
             LOG.info("Launched new cloud browser session", browser_session_id=browser_session.browser_session_id)
-        return await self._connect_to_cloud_browser_session(browser_session)
+        try:
+            return await self._connect_to_cloud_browser_session(browser_session)
+        except BaseException:
+            # The caller never gets this session, so nobody else would close it.
+            try:
+                await self.close_browser_session(browser_session.browser_session_id)
+            except Exception as error:
+                # No traceback here: it prints local variables, and those of the request hold the API key.
+                LOG.warning(
+                    "Could not close the new cloud browser session",
+                    browser_session_id=browser_session.browser_session_id,
+                    error=str(error),
+                )
+            raise
 
     async def use_cloud_browser(
         self,
@@ -862,28 +880,15 @@ class Skyvern(AsyncSkyvern):
         browser_session = max(available_sessions, key=lambda s: s.started_at, default=None)
         if browser_session is None:
             LOG.info("No existing cloud browser session found, launching a new session")
-            browser_session = await self.create_browser_session(
-                timeout=timeout,
-                proxy_location=proxy_location_to_request(proxy_location),
-            )
-            if self._environment == SkyvernEnvironment.CLOUD:
-                LOG.info(
-                    "Launched new cloud browser session",
-                    url=_get_browser_session_url(browser_session),
-                )
-            else:
-                LOG.info("Launched new cloud browser session", browser_session_id=browser_session.browser_session_id)
-        else:
-            if self._environment == SkyvernEnvironment.CLOUD:
-                LOG.info(
-                    "Reusing existing cloud browser session",
-                    url=_get_browser_session_url(browser_session),
-                )
-            else:
-                LOG.info(
-                    "Reusing existing cloud browser session", browser_session_id=browser_session.browser_session_id
-                )
+            return await self.launch_cloud_browser(timeout=timeout, proxy_location=proxy_location)
 
+        if self._environment == SkyvernEnvironment.CLOUD:
+            LOG.info(
+                "Reusing existing cloud browser session",
+                url=_get_browser_session_url(browser_session),
+            )
+        else:
+            LOG.info("Reusing existing cloud browser session", browser_session_id=browser_session.browser_session_id)
         return await self._connect_to_cloud_browser_session(browser_session)
 
     def _ensure_cloud_environment(self) -> None:

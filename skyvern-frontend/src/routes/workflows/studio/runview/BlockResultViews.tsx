@@ -5,18 +5,13 @@ import {
   FileIcon,
   OpenInNewWindowIcon,
 } from "@radix-ui/react-icons";
-import {
-  type ReactNode,
-  useCallback,
-  useEffect,
-  useMemo,
-  useState,
-} from "react";
+import { Fragment, type ReactNode, useEffect, useMemo, useState } from "react";
 import { Link } from "react-router-dom";
 
 import { artifactIdFromContentUrl, freshArtifactUrl } from "@/api/artifactUrls";
 import { Status } from "@/api/types";
 import { ArtifactDownloadLink } from "@/components/ArtifactDownloadLink";
+import { buttonVariants } from "@/components/ui/button-variants";
 import { Button } from "@/components/ui/button";
 import { useCredentialGetter } from "@/hooks/useCredentialGetter";
 import { useVisibleOnce } from "@/hooks/useVisibleOnce";
@@ -28,15 +23,25 @@ import { useRunViewStore } from "@/store/RunViewStore";
 import { cn } from "@/util/utils";
 
 import { getExcelStyleLetter } from "../../editor/nodes/ConditionalNode/branchDisplayUtils";
-import type { WorkflowRunBlock } from "../../types/workflowRunTypes";
+import type { WorkflowBlock } from "../../types/workflowTypes";
+import type {
+  WorkflowRunBlock,
+  WorkflowRunTimelineItem,
+} from "../../types/workflowRunTypes";
 import {
   isRunDownloadFallbackUrl,
   unexpiredRunDownloadUrl,
 } from "../../workflowRun/blockDownloadedFiles";
 import { StatusDot } from "../../workflowRun/StatusDot";
-import { formatFileSize, runValueText } from "../runProjections";
 import {
+  formatFileSize,
+  isEmptyRunValue,
+  runValueText,
+} from "../runProjections";
+import {
+  AMOUNT,
   type BlockView,
+  DATE,
   type PagedFile,
   type ResultEmail,
   type ResultFile,
@@ -44,51 +49,120 @@ import {
   type ResultRow,
   type SheetResult,
 } from "./blockResult";
+import type { ResultFrame } from "./blockViews";
+import { LargeResult } from "./LargeResult";
+import { CutNote, ListEnd } from "./resultRows";
+import { useDrawnRows } from "./useDrawnRows";
+import { FailedScript } from "./ScriptView";
 import { OverviewCodeBlock } from "./OverviewCodeBlock";
 import { marksOn } from "./pageMarks";
 import { RunDataEntry, RunDataHeading } from "./RunDataTable";
 import { type FilePage, useFilePages } from "./useFilePages";
+import { StepFailure } from "./StepFailure";
 
 export type BlockInPane = {
+  children: Array<WorkflowRunTimelineItem>;
+  definition: WorkflowBlock | null;
+  next: Array<WorkflowRunBlock>;
+  firstBrowserStep?: boolean;
+  runStartedAt?: string | null;
   block: WorkflowRunBlock;
+  frame?: ResultFrame;
+  script?: string;
   // Null for a block that still runs, or that was skipped or canceled.
   view: BlockView | null;
   pages: "loading" | "drawn" | "none";
   runOver: boolean;
+  // The agent has an input marked Redacted, whose value an address can hold.
+  hidesAddress: boolean;
+  // The agent has an input marked Redacted or Secret, whose value a file can hold.
+  hidesFiles: boolean;
 };
 
-/** Calls `onReached` when the end of a list scrolls into view. Each new end needs its own key. */
-function ListEnd({ onReached }: { onReached: () => void }) {
-  const { ref, visible } = useVisibleOnce<HTMLDivElement>();
+/** Whether an element is on the screen now, and not scrolled away in a box around it. */
+function useOnScreen() {
+  const [element, setElement] = useState<HTMLElement | null>(null);
+  const [onScreen, setOnScreen] = useState(true);
   useEffect(() => {
-    if (visible) onReached();
-  }, [visible, onReached]);
-  return <div ref={ref} className="h-px" />;
+    if (!element || typeof IntersectionObserver === "undefined") return;
+    const observer = new IntersectionObserver((entries) => {
+      for (const entry of entries) setOnScreen(entry.isIntersecting);
+    });
+    observer.observe(element);
+    return () => observer.disconnect();
+  }, [element]);
+  return { ref: setElement, onScreen };
 }
 
-function CutNote({ shown, total }: { shown: number; total: number }) {
-  if (shown >= total) return null;
+/** Fades a table out on each side where it goes on. A mask on the scroller would fade the buttons around the table, too. */
+function EdgeFades({ small }: { small: boolean }) {
+  const table = useOnScreen();
+  const leftEdge = useOnScreen();
+  const rightEdge = useOnScreen();
+  const fade = cn(
+    "sticky w-10 to-transparent",
+    small ? "from-slate-elevation3" : "from-slate-elevation1",
+    !table.onScreen && "invisible",
+  );
   return (
-    <p className="pt-2 text-xs text-muted-foreground max-md:text-[13px]">
-      The first {shown.toLocaleString("en-US")} of{" "}
-      {total.toLocaleString("en-US")}
-    </p>
+    <div
+      ref={table.ref}
+      aria-hidden
+      className="pointer-events-none absolute inset-0 flex justify-between"
+    >
+      <div ref={leftEdge.ref} className="absolute inset-y-0 left-0 w-0.5" />
+      <div ref={rightEdge.ref} className="absolute inset-y-0 right-0 w-0.5" />
+      <div
+        className={cn(
+          fade,
+          "left-0 bg-gradient-to-r",
+          leftEdge.onScreen && "invisible",
+        )}
+      />
+      <div
+        className={cn(
+          fade,
+          "right-0 bg-gradient-to-l",
+          rightEdge.onScreen && "invisible",
+        )}
+      />
+    </div>
   );
 }
 
-const ROWS_AT_A_TIME = 200;
-const CELLS_AT_A_TIME = 20_000;
+const LONGEST_LINE = 24;
 
-/** How many rows of a long list are drawn. The next ones follow when its end scrolls into view. */
-function useDrawnRows(atATime = ROWS_AT_A_TIME) {
-  const [batches, setBatches] = useState(1);
-  const drawMore = useCallback(() => setBatches((drawn) => drawn + 1), []);
-  return { limit: batches * atATime, drawMore };
+/** A text in a narrow column breaks once at most, between two words, so that no name and no number is cut. */
+function NarrowText({ text }: { text: string }) {
+  const middle = Math.floor(text.length / 2);
+  const before = text.lastIndexOf(" ", middle);
+  const after = text.indexOf(" ", middle);
+  const space =
+    before < 0 || (after >= 0 && after - middle < middle - before)
+      ? after
+      : before;
+  const lines =
+    space < 0 ? [text] : [text.slice(0, space), text.slice(space + 1)];
+  if (lines.some((line) => line.length > LONGEST_LINE)) {
+    return (
+      <span className="line-clamp-2 min-w-[20ch] [overflow-wrap:anywhere]">
+        {text}
+      </span>
+    );
+  }
+  return (
+    <>
+      {lines.map((line, index) => (
+        <Fragment key={index}>
+          {index > 0 ? " " : null}
+          <span className="whitespace-nowrap">{line}</span>
+        </Fragment>
+      ))}
+    </>
+  );
 }
 
-const AMOUNT = /^[-+(]*[$€£¥]?\s?\d[\d.,]*\s?[%€]?\)?$/;
-
-function SheetTable({
+export function SheetTable({
   sheet: {
     added,
     columnCount: width,
@@ -105,38 +179,37 @@ function SheetTable({
   sheet: SheetResult;
   small: boolean;
 }) {
-  const { limit, drawMore } = useDrawnRows(
-    Math.max(1, Math.min(ROWS_AT_A_TIME, Math.floor(CELLS_AT_A_TIME / width))),
-  );
+  const { limit, drawMore } = useDrawnRows(width);
   const indexes = Array.from({ length: width }, (_, index) => index);
   const drawnRows = Array.from(
     { length: Math.min(limit, rowCount) },
     (_, index) => rowAt(index),
   );
-  const cell = "max-w-[280px] truncate border border-border";
+  const cell = small
+    ? "border border-border"
+    : "max-w-[280px] truncate border border-border";
   const edge = cn(
     cell,
     "bg-slate-elevation3 px-1 text-center text-xs font-normal tabular-nums text-muted-foreground max-md:text-[13px]",
   );
-  const numberWidth = small ? 32 : 40;
+  const numberWidth = small ? 24 : 40;
   return (
-    <>
+    // As wide as the table, so ListEnd is also reached after a scroll sideways.
+    <div className="relative min-w-min">
       <table
         className={cn(
           "w-full border-collapse",
           small ? "text-xs max-md:text-[13px]" : "text-sm",
         )}
-        style={{
-          minWidth: numberWidth + width * (small ? 72 : 112),
-          maxWidth: numberWidth + width * 280,
-        }}
+        style={{ maxWidth: numberWidth + width * 280 }}
       >
         <colgroup>
           <col style={{ width: numberWidth }} />
           {/* Equal shares. A column with a longer text takes more. */}
-          {indexes.map((index) => (
-            <col key={index} style={{ width: `${100 / width}%` }} />
-          ))}
+          {!small &&
+            indexes.map((index) => (
+              <col key={index} style={{ width: `${100 / width}%` }} />
+            ))}
         </colgroup>
         <thead>
           <tr>
@@ -152,7 +225,7 @@ function SheetTable({
                   className={cn(edge, "py-1")}
                   title={name}
                 >
-                  {name}
+                  {small ? <NarrowText text={name} /> : name}
                 </th>
               );
             })}
@@ -173,18 +246,21 @@ function SheetTable({
               </th>
               {indexes.map((index) => {
                 const text = runValueText(row[index]) ?? "";
+                const amount = AMOUNT.test(text);
+                const whole = small && (amount || DATE.test(text));
                 return (
                   <td
                     key={index}
                     className={cn(
                       cell,
                       "text-foreground",
-                      small ? "px-2 py-1" : "px-3 py-2",
-                      AMOUNT.test(text) && "text-right tabular-nums",
+                      small ? "px-1 py-1" : "px-3 py-2",
+                      amount && "text-right tabular-nums",
+                      whole && "whitespace-nowrap",
                     )}
                     title={text}
                   >
-                    {text}
+                    {small && !whole ? <NarrowText text={text} /> : text}
                   </td>
                 );
               })}
@@ -197,14 +273,17 @@ function SheetTable({
       ) : (
         <CutNote shown={rowCount - (hasHeader ? 1 : 0)} total={total} />
       )}
-    </>
+      <EdgeFades small={small} />
+    </div>
   );
 }
 
-function Files({
+export function Files({
+  large = false,
   files,
   blockId,
 }: {
+  large?: boolean;
   files: Array<ResultFile>;
   blockId: string;
 }) {
@@ -217,7 +296,13 @@ function Files({
   return (
     <ul className="divide-y divide-border">
       {files.map(({ href, name, note, size }, index) => (
-        <li key={index} className="flex items-center gap-2.5 py-2 text-sm">
+        <li
+          key={index}
+          className={cn(
+            "flex items-center gap-2.5 py-2 text-sm",
+            large && "py-3 text-base",
+          )}
+        >
           <FileIcon className="size-4 shrink-0 text-muted-foreground" />
           <div className="min-w-0 flex-1">
             <div className="truncate text-foreground" title={name}>
@@ -247,9 +332,18 @@ function Files({
               rel="noreferrer"
               aria-label={`Download ${name}`}
               title={`Download ${name}`}
-              className="shrink-0 rounded p-1 text-muted-foreground transition-colors hover:bg-slate-elevation4 hover:text-foreground max-md:p-3"
+              className={
+                large
+                  ? buttonVariants({
+                      variant: "secondary",
+                      size: "sm",
+                      className: "shrink-0 gap-1.5",
+                    })
+                  : "shrink-0 rounded p-1 text-muted-foreground transition-colors hover:bg-slate-elevation4 hover:text-foreground max-md:p-3"
+              }
             >
               <DownloadIcon className="size-4" />
+              {large ? "Download" : null}
             </ArtifactDownloadLink>
           ) : null}
         </li>
@@ -364,7 +458,7 @@ function RowTitle({
         className={cn(
           ROW_TITLE_CLASS,
           ROW_LINK_CLASS,
-          "rounded focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-ring",
+          "block rounded leading-5 focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-ring",
         )}
       >
         {title}
@@ -599,7 +693,13 @@ function PagePicture({
 }
 
 /** The pages of one file. It starts to load when it scrolls into view. */
-function FilePages({ file, named }: { file: PagedFile; named: boolean }) {
+export function FilePages({
+  file,
+  named,
+}: {
+  file: PagedFile;
+  named: boolean;
+}) {
   const { ref, visible } = useVisibleOnce<HTMLDivElement>();
   const {
     data,
@@ -641,7 +741,7 @@ function FilePages({ file, named }: { file: PagedFile; named: boolean }) {
 }
 
 // As high as the place that is left, so that one whole page is in view.
-function PagesColumn({ files }: { files: Array<PagedFile> }) {
+export function PagesColumn({ files }: { files: Array<PagedFile> }) {
   const { data } = useFilePages(files[0]?.path ?? null);
   const first = data?.pages[0]?.pages[0];
   if (!first) return null;
@@ -730,6 +830,57 @@ export function BlockResultPane({ result }: { result: BlockInPane }) {
   if (!view) {
     return (
       <StreamStatusPanel className={STATE_CLASS} diagnostic={stateOf(result)} />
+    );
+  }
+  const { frame, script } = result;
+  if (frame?.empty && (view.failed || "value" in view)) {
+    const files = view.made.flatMap((part) =>
+      part.kind === "files" ? part.files : [],
+    );
+    if (!view.failed && isEmptyRunValue(view.value) && !files.length) {
+      return (
+        <StreamStatusPanel
+          className={STATE_CLASS}
+          diagnostic={{ title: frame.empty }}
+        />
+      );
+    }
+    return (
+      <div
+        className={cn(
+          "flex size-full min-w-0 flex-col overflow-auto p-6",
+          view.failed ? "gap-5" : "gap-7",
+        )}
+      >
+        {view.failed ? (
+          frame.script ? (
+            <FailedScript
+              block={block}
+              sentence={view.sentence}
+              detail={view.detail}
+              script={script}
+            />
+          ) : (
+            <StepFailure
+              status={block.status}
+              reason={view.sentence}
+              detail={view.detail}
+            />
+          )
+        ) : (
+          <LargeResult value={view.value} />
+        )}
+        {files.length ? (
+          <div
+            className={cn(
+              "shrink-0",
+              !view.failed && "[&>ul>li:first-child]:pt-0",
+            )}
+          >
+            <Files large files={files} blockId={blockId} />
+          </div>
+        ) : null}
+      </div>
     );
   }
   const [file] = view.pages;

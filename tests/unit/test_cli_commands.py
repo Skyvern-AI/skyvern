@@ -252,6 +252,7 @@ class TestBrowserCommands:
         from skyvern.cli.commands import browser as browser_cmd
         from skyvern.cli.core import browser_launcher, ports, unified_server
 
+        monkeypatch.setattr(browser_cmd, "questions_off", lambda: False)
         monkeypatch.delenv("SKYVERN_BROWSER_SERVE_API_KEY", raising=False)
         monkeypatch.delenv("SKYVERN_API_KEY", raising=False)
         tunnel_starts: list[dict[str, object]] = []
@@ -1242,7 +1243,7 @@ class TestBrowserGroupBaseUrlGuard:
 
         monkeypatch.delenv("SKYVERN_BASE_URL", raising=False)
         monkeypatch.setattr(_cli_bootstrap, "_CLI_RUNTIME_PREPARED", False)
-        monkeypatch.setattr("skyvern.utils.env_paths.load_backend_env_files", lambda intent: tmp_path / ".env")
+        monkeypatch.setattr("skyvern.utils.env_paths.load_backend_env_files", lambda **_: tmp_path / ".env")
         monkeypatch.setattr(_cli_bootstrap, "configure_cli_runtime_logging", lambda: None)
         monkeypatch.setattr("skyvern.cli.core.session_manager.is_stateless_http_mode", lambda: False)
         monkeypatch.setattr(client_module, "settings", config.Settings(_env_file=None))
@@ -1290,7 +1291,7 @@ class TestCliUserAgent:
         monkeypatch.delenv("SKYVERN_API_KEY", raising=False)
         monkeypatch.setattr(_cli_bootstrap, "_CLI_RUNTIME_PREPARED", False)
         monkeypatch.setattr(_cli_bootstrap, "_CLI_COMMAND_RUNNING", False)
-        monkeypatch.setattr("skyvern.utils.env_paths.load_backend_env_files", lambda intent: tmp_path / ".env")
+        monkeypatch.setattr("skyvern.utils.env_paths.load_backend_env_files", lambda **_: tmp_path / ".env")
         monkeypatch.setattr(_cli_bootstrap, "configure_cli_runtime_logging", lambda: None)
         monkeypatch.setattr("skyvern.cli.core.session_manager.is_stateless_http_mode", lambda: False)
         monkeypatch.setattr(
@@ -1317,7 +1318,7 @@ class TestCliRuntimeFlag:
         from skyvern import _cli_bootstrap
 
         monkeypatch.setattr(_cli_bootstrap, "_CLI_RUNTIME_PREPARED", False)
-        monkeypatch.setattr("skyvern.utils.env_paths.load_backend_env_files", lambda intent: tmp_path / ".env")
+        monkeypatch.setattr("skyvern.utils.env_paths.load_backend_env_files", lambda **_: tmp_path / ".env")
         monkeypatch.setattr(_cli_bootstrap, "configure_cli_runtime_logging", lambda: None)
 
         assert not _cli_bootstrap.is_cli_runtime()

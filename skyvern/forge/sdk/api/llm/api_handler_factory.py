@@ -9,10 +9,12 @@ import time
 import warnings
 from asyncio import CancelledError
 from collections.abc import Awaitable, Callable, Collection
+from contextlib import asynccontextmanager
 from contextvars import ContextVar, Token
 from json import JSONDecodeError
 from types import MappingProxyType
 from typing import Any, AsyncIterator, Literal, Protocol, TypeVar, cast, runtime_checkable
+from urllib.parse import urlsplit
 
 import litellm
 import structlog
@@ -20,6 +22,7 @@ from anthropic import NOT_GIVEN
 from anthropic import APIConnectionError as AnthropicAPIConnectionError
 from anthropic import APIStatusError as AnthropicAPIStatusError
 from anthropic.types.beta.beta_message import BetaMessage as AnthropicMessage
+from litellm.constants import COMPLETION_HTTP_FALLBACK_SECONDS
 from litellm.litellm_core_utils.core_helpers import map_finish_reason
 from litellm.llms.custom_httpx.http_handler import AsyncHTTPHandler
 from litellm.types.router import AllowedFailsPolicy
@@ -41,6 +44,7 @@ from skyvern.forge.sdk.api.llm.api_handler import LLMAPIHandler, dummy_llm_api_h
 from skyvern.forge.sdk.api.llm.config_registry import LLMConfigRegistry
 from skyvern.forge.sdk.api.llm.custom_llm_registry import (
     CUSTOM_LLM_KEY_PREFIX,
+    CUSTOM_LLM_LITELLM_PREFIXES,
     custom_llm_passthrough_parameters,
     is_custom_llm_blocked,
     is_custom_llm_key,
@@ -61,8 +65,8 @@ from skyvern.forge.sdk.api.llm.exceptions import (
     WithheldProviderError,
     withhold_provider_text,
 )
-from skyvern.forge.sdk.api.llm.litellm_pricing import long_prompt_cost_multiplier
-from skyvern.forge.sdk.api.llm.litellm_prompt_cache import carry_openai_prompt_cache_fields
+from skyvern.forge.sdk.api.llm.litellm_pricing import long_prompt_cost_multiplier, regional_pricing
+from skyvern.forge.sdk.api.llm.litellm_prompt_cache import carry_openai_prompt_cache_fields, responses_http_client
 from skyvern.forge.sdk.api.llm.litellm_transport import configure_litellm_transport
 from skyvern.forge.sdk.api.llm.litellm_usage import use_anthropic_reported_thinking_tokens
 from skyvern.forge.sdk.api.llm.model_usage import (
@@ -70,7 +74,12 @@ from skyvern.forge.sdk.api.llm.model_usage import (
     _emit_direct_ember_model_usage,
 )
 from skyvern.forge.sdk.api.llm.ui_tars_response import UITarsResponse
-from skyvern.forge.sdk.api.llm.us_only import require_us_only_route
+from skyvern.forge.sdk.api.llm.us_only import (
+    require_us_only_route,
+    run_us_only_llm_key,
+    us_only_route,
+    us_only_twin,
+)
 from skyvern.forge.sdk.api.llm.utils import (
     is_content_filtered_response,
     is_image_message,
@@ -79,6 +88,7 @@ from skyvern.forge.sdk.api.llm.utils import (
     llm_messages_builder_with_history,
     loads_with_repair,
     parse_api_response,
+    reaches_openai_itself,
     takes_openai_cache_marks,
     uses_only_anthropic_models,
 )
@@ -257,19 +267,58 @@ class _NoRedirectAsyncHTTPHandler(AsyncHTTPHandler):
         return client
 
 
-def _build_custom_llm_http_client(llm_key: str, llm_config: LLMConfig) -> AsyncOpenAI | AsyncHTTPHandler | None:
-    if not is_custom_llm_key(llm_key):
-        return None
+def _custom_llm_client_timeout(timeout: Any) -> float:
+    """The time limit in seconds for a client of ours. A saved model can hold any JSON value as its `timeout`."""
+    try:
+        seconds = float(timeout)
+    except (TypeError, ValueError):
+        seconds = 0
+    # Without a usable value, the default of litellm's own clients. litellm itself refuses text that is not a number.
+    return seconds if seconds > 0 else COMPLETION_HTTP_FALLBACK_SECONDS
+
+
+@asynccontextmanager
+async def _custom_llm_http_client(
+    llm_key: str, llm_config: LLMConfig | LLMRouterConfig, timeout: Any
+) -> AsyncIterator[AsyncOpenAI | AsyncHTTPHandler | None]:
+    """The client for one litellm call to a custom LLM, closed after the call. None lets litellm pick its own."""
+    if not is_custom_llm_key(llm_key) or not isinstance(llm_config, LLMConfig):
+        yield None
+        return
 
     litellm_params = llm_config.litellm_params or {}
-    if llm_config.model_name.startswith("openai/"):
-        return AsyncOpenAI(
-            api_key=litellm_params.get("api_key"),
-            base_url=litellm_params.get("api_base"),
-            http_client=ForgeAsyncHttpxClientWrapper(follow_redirects=False),
-        )
+    needs_openai_client = llm_config.model_name.startswith("openai/")
+    # An SDK user's own LLMConfig has a custom key too. Unlike a saved model, it can name another provider (azure/...),
+    # or leave api_base or api_key to litellm's own settings.
+    if not llm_config.model_name.startswith(CUSTOM_LLM_LITELLM_PREFIXES) or (
+        needs_openai_client and not (litellm_params.get("api_base") and litellm_params.get("api_key"))
+    ):
+        yield None
+        return
 
-    return _NoRedirectAsyncHTTPHandler()
+    # litellm applies ssl_verify, and for Gemini the timeout too, only to a client of its own. Where a model needs a
+    # public address, it needs a valid certificate too.
+    allows_local_servers = SettingsManager.get_settings().ALLOW_CUSTOM_LLM_LOCAL_API_BASES
+    http_handler = _NoRedirectAsyncHTTPHandler(
+        timeout=_custom_llm_client_timeout(timeout),
+        ssl_verify=litellm_params.get("ssl_verify") if allows_local_servers else None,
+    )
+    responses_token = responses_http_client.set(http_handler)
+    try:
+        if needs_openai_client:
+            yield AsyncOpenAI(
+                api_key=litellm_params.get("api_key"),
+                base_url=litellm_params.get("api_base"),
+                http_client=http_handler.client,
+            )
+        else:
+            yield http_handler
+    finally:
+        responses_http_client.reset(responses_token)
+        try:
+            await http_handler.close()
+        except Exception:
+            LOG.warning("Failed to close custom LLM HTTP client", llm_key=llm_key, exc_info=True)
 
 
 # Deduped once per process on purpose: the reasons are a fixed, low-cardinality set, and an
@@ -339,10 +388,10 @@ def _endpoint_cannot_serve_responses_api(model: str | None, api_base: str | None
     """Whether an endpoint is one litellm's chat->responses bridge must not be used against.
 
     An explicit api_base points litellm at somewhere that is not guaranteed to implement
-    /v1/responses, whatever the model is named; only Azure is known to serve it. Shared so the
-    single-config and router-deployment checks cannot drift apart.
+    /v1/responses, whatever the model is named; only OpenAI itself and Azure are known to serve it.
+    Shared so the single-config and router-deployment checks cannot drift apart.
     """
-    return bool(api_base) and not str(model or "").startswith("azure/")
+    return bool(api_base) and not str(model or "").startswith("azure/") and not reaches_openai_itself(api_base)
 
 
 async def _validate_custom_llm_api_base(llm_key: str, llm_config: LLMConfig | LLMRouterConfig) -> None:
@@ -927,6 +976,11 @@ def _response_id_log_fields(response: object) -> dict[str, str]:
     if _LITELLM_SYNTHESIZED_RESPONSE_ID.fullmatch(response_id):
         return {}
     return {"response_id": response_id}
+
+
+def _api_host_log_fields(response: object) -> dict[str, str]:
+    host = urlsplit(_hidden_param(response, "api_base") or "").hostname
+    return {"api_host": host} if host else {}
 
 
 def _response_provider(response: object) -> str | None:
@@ -1695,7 +1749,10 @@ class LLMAPIHandlerFactory:
         # tier recovered out of band selects the *_flex price keys without us pricing anything
         # ourselves. Passed only when recovered, leaving the reported-tier path on litellm's own
         # resolution rather than routing every call through our short-circuit.
-        recovered_tier = _recovered_service_tier(response)
+        pricing: dict[str, Any] = {}
+        if (recovered_tier := _recovered_service_tier(response)) is not None:
+            pricing["service_tier"] = recovered_tier
+        pricing.update(regional_pricing(_response_provider(response), _hidden_param(response, "api_base")))
         hidden_params = getattr(response, "_hidden_params", None)
         requested_model = hidden_params.get("litellm_model_name", "") if isinstance(hidden_params, dict) else ""
         try:
@@ -1704,10 +1761,8 @@ class LLMAPIHandlerFactory:
                 cost = litellm.completion_cost(
                     completion_response=response, base_model=model, custom_llm_provider=provider
                 )
-            elif recovered_tier is not None:
-                cost = litellm.completion_cost(completion_response=response, service_tier=recovered_tier)
             else:
-                cost = litellm.completion_cost(completion_response=response)
+                cost = litellm.completion_cost(completion_response=response, **pricing)
         except Exception as e:
             LOG.debug("Failed to calculate LLM cost", error=str(e), exc_info=True)
             return None
@@ -2109,6 +2164,14 @@ class LLMAPIHandlerFactory:
         return non_flex_key
 
     @staticmethod
+    def us_only_key_for_run(llm_key: str) -> str:
+        """The key of us_only_route, or for a US-only key its flex-free copy when a person started the run."""
+        route = us_only_route(llm_key)
+        if not LLMConfigRegistry.is_us_only(route):
+            return route
+        return LLMAPIHandlerFactory.resolve_non_flex_llm_key_for_manual_run(route) or route
+
+    @staticmethod
     def _maybe_get_non_flex_handler(default: LLMAPIHandler) -> LLMAPIHandler | None:
         """Mirror of `_maybe_get_flex_handler` for the inverse direction: swap a flex
         default for its non-flex twin when `trigger_type` is manual-like."""
@@ -2136,21 +2199,26 @@ class LLMAPIHandlerFactory:
             return None
 
     @staticmethod
-    def wrap_for_flex_routing(handler: LLMAPIHandler) -> LLMAPIHandler:
+    def wrap_for_flex_routing(handler: LLMAPIHandler, *, secondary: bool = False) -> LLMAPIHandler:
         """Wrap a default LLM handler so it applies flex routing when context says so.
 
         Use this for handlers stored on `app.*` that direct callers might invoke without
         going through get_override_llm_api_handler (e.g. task_v2_service uses
         `await app.LLM_API_HANDLER(...)` directly for metadata/summary calls). The
         wrapper preserves .llm_key so other code that introspects handlers still works.
+        A US-only run calls the organization's own default model instead, its secondary one with `secondary`.
         """
 
         async def flex_aware_handler(*args: Any, **kwargs: Any) -> Any:
-            non_flex_handler = LLMAPIHandlerFactory._maybe_get_non_flex_handler(handler)
+            platform_handler = handler
+            us_only_key = run_us_only_llm_key(secondary=secondary)
+            if us_only_key and LLMConfigRegistry.is_registered(us_only_key):
+                platform_handler = LLMAPIHandlerFactory.get_llm_api_handler(us_only_key)
+            non_flex_handler = LLMAPIHandlerFactory._maybe_get_non_flex_handler(platform_handler)
             if non_flex_handler is not None:
                 return await non_flex_handler(*args, **kwargs)
-            flex_handler = LLMAPIHandlerFactory._maybe_get_flex_handler(handler)
-            target = flex_handler if flex_handler is not None else handler
+            flex_handler = LLMAPIHandlerFactory._maybe_get_flex_handler(platform_handler)
+            target = flex_handler if flex_handler is not None else platform_handler
             return await target(*args, **kwargs)
 
         # Preserve .llm_key on the wrapper so introspection (incl. _maybe_get_flex_handler
@@ -2180,7 +2248,7 @@ class LLMAPIHandlerFactory:
             if flex_handler is not None:
                 return flex_handler
             return default
-        require_us_only_route(override_llm_key)
+        override_llm_key = LLMAPIHandlerFactory.us_only_key_for_run(override_llm_key)
         context = skyvern_context.current()
         if context is not None and override_llm_key == context.org_default_llm_key:
             return _resolve_org_default_llm_handler(
@@ -2978,6 +3046,7 @@ class LLMAPIHandlerFactory:
                     llm_screenshots_enabled=llm_screenshots_enabled,
                     **_slim_log_fields(context, prompt_name),
                     **_response_id_log_fields(response),
+                    **_api_host_log_fields(response),
                     **_enrich_tree_log_fields(context, step),
                     **_consume_prompt_breakdown(context),
                     **_recording_correlation_fields(recording_attempt_id, interpretation_session_id),
@@ -3231,7 +3300,6 @@ class LLMAPIHandlerFactory:
             _bundle_response: bytes | None = None
             _bundle_parsed: bytes | None = None
             _bundle_rendered: bytes | None = None
-            custom_http_client: AsyncOpenAI | AsyncHTTPHandler | None = None
             try:
                 if context and context.hashed_href_map and should_persist_llm_artifacts:
                     if _should_bundle:
@@ -3424,21 +3492,23 @@ class LLMAPIHandlerFactory:
                 llm_duration_seconds = 0.0
                 try:
                     await _validate_custom_llm_api_base(llm_key, llm_config)
-                    custom_http_client = _build_custom_llm_http_client(llm_key, llm_config)
-                    if custom_http_client is not None:
-                        active_parameters["client"] = custom_http_client
                     # TODO (kerem): add a retry mechanism to this call (acompletion_with_retries)
                     # TODO (kerem): use litellm fallbacks? https://litellm.vercel.app/docs/tutorials/fallbacks#how-does-completion_with_fallbacks-work
                     # num_retries>0 lets litellm back off + retry transient errors (429/timeout) instead of failing the run.
                     # Only set when configured, so the default direct call stays kwarg-identical to the router variant.
                     if settings.LLM_DIRECT_NUM_RETRIES > 0:
                         active_parameters.setdefault("num_retries", settings.LLM_DIRECT_NUM_RETRIES)
-                    response = await litellm.acompletion(
-                        model=model_name,
-                        messages=active_messages,
-                        drop_params=True,  # Drop unsupported parameters gracefully
-                        **active_parameters,
-                    )
+                    async with _custom_llm_http_client(
+                        llm_key, llm_config, active_parameters["timeout"]
+                    ) as custom_http_client:
+                        if custom_http_client is not None:
+                            active_parameters["client"] = custom_http_client
+                        response = await litellm.acompletion(
+                            model=model_name,
+                            messages=active_messages,
+                            drop_params=True,  # Drop unsupported parameters gracefully
+                            **active_parameters,
+                        )
                     llm_duration_seconds = time.perf_counter() - t_llm_request
                     _emit_ember_model_usage_for_response(
                         response,
@@ -3673,6 +3743,7 @@ class LLMAPIHandlerFactory:
                     llm_screenshots_enabled=llm_screenshots_enabled,
                     **_slim_log_fields(context, prompt_name),
                     **_response_id_log_fields(response),
+                    **_api_host_log_fields(response),
                     **_enrich_tree_log_fields(context, step),
                     **_consume_prompt_breakdown(context),
                     **_recording_correlation_fields(recording_attempt_id, interpretation_session_id),
@@ -3758,11 +3829,6 @@ class LLMAPIHandlerFactory:
 
                 return parsed_response
             finally:
-                if custom_http_client is not None:
-                    try:
-                        await custom_http_client.close()
-                    except Exception:
-                        LOG.warning("Failed to close custom LLM HTTP client", llm_key=llm_key, exc_info=True)
                 # Post-response artifact persistence cluster. bulk_create_artifacts
                 # does the S3 uploads + DB rows for every LLM artifact queued during
                 # this request; the bundled-path archive accumulate is fast in-memory.
@@ -3964,6 +4030,8 @@ def _resolve_org_default_llm_handler(
             return fallback
         if not LLMConfigRegistry.is_registered(llm_key):
             raise InvalidLLMConfigError(llm_key)
+        if LLMConfigRegistry.is_us_only(llm_key):
+            llm_key = LLMAPIHandlerFactory.resolve_non_flex_llm_key_for_manual_run(llm_key) or llm_key
         return LLMAPIHandlerFactory.get_llm_api_handler(llm_key)
     except Exception:
         LOG.warning(
@@ -3981,6 +4049,7 @@ def _get_org_aware_llm_api_handler(
     platform_fallback: LLMAPIHandler,
 ) -> LLMAPIHandler:
     fallback = default or platform_fallback
+    llm_key = llm_key or run_us_only_llm_key()
     if not llm_key:
         return fallback
     return _resolve_org_default_llm_handler(llm_key, organization_id, fallback)
@@ -4010,14 +4079,19 @@ DOCUMENT_READER_MODEL_NAME = "claude-haiku-5-5"
 
 
 def get_org_aware_document_reader_llm_api_handler(default: LLMAPIHandler) -> LLMAPIHandler:
-    """Claude Haiku 5.5 when its route is registered, unless an org default or the run's own model applies."""
+    """Claude Haiku 5.5 when its route is registered, unless an org default or the run's own model applies.
+    A US-only org default keeps Haiku, on its US-only route."""
     context = skyvern_context.current()
+    us_only = run_us_only_llm_key()
     if context is not None and (
-        context.org_default_llm_key or context.org_default_secondary_llm_key or context.run_llm_override_applied
+        context.run_llm_override_applied
+        or (not us_only and (context.org_default_llm_key or context.org_default_secondary_llm_key))
     ):
         return default
     mapping = SettingsManager.get_settings().get_model_name_to_llm_key()
     llm_key = mapping.get(DOCUMENT_READER_MODEL_NAME, {}).get("llm_key")
+    if llm_key and us_only:
+        llm_key = us_only_twin(llm_key)
     if not llm_key or not LLMConfigRegistry.is_registered(llm_key):
         return default
     return LLMAPIHandlerFactory.get_llm_api_handler(llm_key)
@@ -4127,7 +4201,7 @@ class LLMCaller:
             return False
         # Same risk for any built-in openai-provider config with an explicit api_base (e.g. the
         # OPENAI_COMPATIBLE registration, whose key name is configurable): only real OpenAI and
-        # Azure endpoints are known to serve the bridge, and real OpenAI needs no api_base.
+        # Azure endpoints are known to serve the bridge.
         litellm_params = getattr(self.llm_config, "litellm_params", None)
         if isinstance(self.llm_config, LLMConfig) and litellm_params is not None:
             if _endpoint_cannot_serve_responses_api(self.llm_config.model_name, litellm_params.get("api_base")):
@@ -4632,6 +4706,7 @@ class LLMCaller:
                 llm_screenshots_enabled=llm_screenshots_enabled,
                 **_slim_log_fields(context, prompt_name),
                 **_response_id_log_fields(response),
+                **_api_host_log_fields(response),
                 **_enrich_tree_log_fields(context, step),
                 **_consume_prompt_breakdown(context),
                 **_recording_correlation_fields(recording_attempt_id, interpretation_session_id),
@@ -5006,14 +5081,17 @@ class LLMCaller:
         if "ANTHROPIC_API_KEY" in self.llm_config.required_env_vars:
             # LiteLLM finds this key only in the process environment; settings also read it from a .env file.
             active_parameters.setdefault("api_key", settings.ANTHROPIC_API_KEY)
-        return await litellm.acompletion(
-            model=self.llm_config.model_name,
-            messages=messages,
-            tools=tools,
-            timeout=timeout,
-            drop_params=True,  # Drop unsupported parameters gracefully
-            **active_parameters,
-        )
+        async with _custom_llm_http_client(self.original_llm_key, self.llm_config, timeout) as custom_http_client:
+            if custom_http_client is not None:
+                active_parameters["client"] = custom_http_client
+            return await litellm.acompletion(
+                model=self.llm_config.model_name,
+                messages=messages,
+                tools=tools,
+                timeout=timeout,
+                drop_params=True,  # Drop unsupported parameters gracefully
+                **active_parameters,
+            )
 
     async def _call_anthropic(
         self,

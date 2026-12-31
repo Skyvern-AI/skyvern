@@ -82,7 +82,13 @@ def _install_fakes(
     )
     monkeypatch.setattr(app, "DATABASE", database)
     monkeypatch.setattr(
-        app, "AGENT_FUNCTION", SimpleNamespace(on_feedback_submitted=hook, enforce_folder_access=AsyncMock())
+        app,
+        "AGENT_FUNCTION",
+        SimpleNamespace(
+            on_feedback_submitted=hook,
+            enforce_folder_access=AsyncMock(),
+            may_record_runs=lambda _organization_id: True,
+        ),
     )
     return run_feedback
 

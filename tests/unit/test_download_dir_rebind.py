@@ -385,7 +385,7 @@ async def test_connect_creator_skips_run_dir_setdownloadbehavior_for_session_dir
     ctx = SkyvernContext(run_id="run_x", workflow_run_id="wr_y")
 
     with (
-        patch("skyvern.webeye.browser_factory._connect_over_cdp_with_diagnostics", AsyncMock(return_value=browser)),
+        patch("skyvern.webeye.browser_factory.connect_over_checked_cdp_address", AsyncMock(return_value=browser)),
         patch("skyvern.webeye.browser_factory.ensure_context", return_value=ctx),
     ):
         _, artifacts, _ = await _create_headless_chromium(
@@ -408,7 +408,7 @@ async def test_connect_creator_binds_run_dir_setdownloadbehavior_for_run_dir() -
     ctx = SkyvernContext(run_id="run_x", workflow_run_id="wr_y")
 
     with (
-        patch("skyvern.webeye.browser_factory._connect_over_cdp_with_diagnostics", AsyncMock(return_value=browser)),
+        patch("skyvern.webeye.browser_factory.connect_over_checked_cdp_address", AsyncMock(return_value=browser)),
         patch("skyvern.webeye.browser_factory.ensure_context", return_value=ctx),
     ):
         _, artifacts, _ = await _create_headless_chromium(

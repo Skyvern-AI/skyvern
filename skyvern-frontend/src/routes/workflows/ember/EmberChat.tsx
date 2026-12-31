@@ -112,7 +112,11 @@ import {
   WorkflowApiResponse,
   WorkflowSettings,
 } from "@/routes/workflows/types/workflowTypes";
-import { getErrorDetail, getUploadTypeRejection } from "@/util/getErrorDetail";
+import {
+  getErrorCode,
+  getErrorDetail,
+  getUploadTypeRejection,
+} from "@/util/getErrorDetail";
 import { reviewBaselineFromSaveData } from "@/routes/workflows/editor/workflowVersionFromSaveData";
 import { describeRecordedAction } from "@/routes/workflows/workflowBlockUtils";
 import {
@@ -210,6 +214,7 @@ import {
 import { AgentStepCallsLoaderContext } from "./agentStepCallsLoader";
 import { credentialAnchorToolCallId } from "./turnCardPlacement";
 import { EmberMarkdown } from "./EmberMarkdown";
+import { FeedbackRefusedError } from "@/components/feedback/FeedbackRefusedError";
 import { FeedbackThumbs } from "@/components/feedback/FeedbackThumbs";
 import {
   EmberWorkingStatus,
@@ -570,6 +575,8 @@ const isReplaceableInterruptedRow = (
   outcome?.terminal_reason === INTERRUPTED_TERMINAL_REASON &&
   outcome.interrupted_row_final !== true;
 const SEND_FAILED_MESSAGE = "Sorry, I encountered an error. Please try again.";
+// The server refuses Ember with this code; its detail is the sentence for the person.
+const EMBER_OFF_CODE = "ember_off";
 // A severed stream is usually the client losing the network, so recovery reads
 // fail too. Few enough that an offline user gets the plain failure back in
 // seconds; more than one so a single blip does not end a live recovery.
@@ -1862,7 +1869,7 @@ function DemonstrationOfferCard({
   onStart,
 }: {
   disabled: boolean;
-  disabledReason: string;
+  disabledReason: ReactNode;
   onStart: () => void;
 }) {
   const demonstratesComputer = useDemonstratesComputer();
@@ -7230,6 +7237,21 @@ export function EmberChat({
     [credentialGetter],
   );
 
+  const deleteUnsentAttachment = useCallback(
+    async (attached: EmberAttachedFile) => {
+      if (await removeUnsentUpload(attached.file_id)) return;
+      // The upload is still stored, so the chip comes back rather than leaving a
+      // file nothing can reach.
+      reclaimingFiles.current.delete(attached.file_id);
+      returnFilesToTray([attached]);
+      toast({
+        title: "Could not remove file",
+        description: `${attached.filename} is still attached. Try removing it again.`,
+      });
+    },
+    [removeUnsentUpload, returnFilesToTray],
+  );
+
   const removeUnsentUploadRef = useRef(removeUnsentUpload);
   removeUnsentUploadRef.current = removeUnsentUpload;
   const returnFilesToTrayRef = useRef(returnFilesToTray);
@@ -7404,16 +7426,22 @@ export function EmberChat({
         throw new Error("No chat to rate");
       }
       const client = await getClient(credentialGetter, "sans-api-v1");
-      const response = await client.post<EmberMessageFeedbackResponse>(
-        `${EMBER_API_PREFIX}/message-feedback`,
-        {
-          ember_chat_id: chatId,
-          ember_chat_message_id: target.messageId ?? null,
-          turn_id: target.turnId ?? null,
-          rating,
-          reason: reason ?? null,
-        },
-      );
+      const response = await client
+        .post<EmberMessageFeedbackResponse>(
+          `${EMBER_API_PREFIX}/message-feedback`,
+          {
+            ember_chat_id: chatId,
+            ember_chat_message_id: target.messageId ?? null,
+            turn_id: target.turnId ?? null,
+            rating,
+            reason: reason ?? null,
+          },
+        )
+        .catch((error: unknown) => {
+          throw getErrorCode(error) === EMBER_OFF_CODE
+            ? new FeedbackRefusedError(getErrorDetail(error))
+            : error;
+        });
       setMessages((prev) =>
         prev.map((message) =>
           message.id === localMessageId
@@ -7931,7 +7959,9 @@ export function EmberChat({
       setMessages((prev) => prev.filter((message) => message.id !== messageId));
     },
   });
-  const demonstrationUnavailable = demonstrationRecorder.unavailable;
+  const demonstrationUnavailableReason =
+    demonstrationRecorder.unavailableReason;
+  const demonstrationUnavailable = demonstrationUnavailableReason !== undefined;
   const isDemonstrating = demonstrationRecorder.phase !== "idle";
   // Busy without an id is the gap before recording starts. Done's send keeps the
   // id until Ember's turn ends, and Editor should be back for that build.
@@ -8444,7 +8474,10 @@ export function EmberChat({
         if (!report)
           toast({
             title: "Could not send your response",
-            description: "Please check the question and try again.",
+            description:
+              getErrorCode(error) === EMBER_OFF_CODE
+                ? getErrorDetail(error)
+                : "Please check the question and try again.",
             variant: "destructive",
           });
         // A lost response may still have been accepted, so return only once history says what happened.
@@ -10678,6 +10711,15 @@ export function EmberChat({
           returnPossiblySavedFiles();
         }
       } catch (error) {
+        const emberIsOff = getErrorCode(error) === EMBER_OFF_CODE;
+        if (emberIsOff) {
+          // No message will ever carry these files, so they must not stay stored.
+          for (const attached of sentAttachments) {
+            if (postedFileIds.current.has(attached.file_id)) continue;
+            reclaimingFiles.current.set(attached.file_id, attached);
+            void deleteUnsentAttachment(attached);
+          }
+        }
         if (!isEmberTurnCurrent(reservation)) return false;
         // A stream severed before turn_start may still have been saved by the server. An error frame
         // before turn_start is definitive and leaves the files deletable.
@@ -10694,7 +10736,7 @@ export function EmberChat({
             error.status,
           ) ||
             (error.status === 409 && demonstrationAction));
-        returnPossiblySavedFiles();
+        if (!emberIsOff) returnPossiblySavedFiles();
         console.error("Failed to send message:", error);
         logEmberRequestFailure(
           "send_stream",
@@ -10886,6 +10928,7 @@ export function EmberChat({
       stopAllRecordedActionsPolls,
       requiresLiveBrowser,
       resyncProposalFromChatRow,
+      deleteUnsentAttachment,
       returnFilesToTray,
       rollbackPendingTerminalContinuation,
       setPendingProposalMetadata,
@@ -11171,6 +11214,7 @@ export function EmberChat({
         !startOnBrowser
         ? requestStartDemonstration
         : null,
+      demonstrationUnavailableReason,
     );
     return () => setStartDemonstration(null);
   }, [
@@ -11183,6 +11227,7 @@ export function EmberChat({
     queuedPrompt,
     isDemonstrating,
     demonstrationUnavailable,
+    demonstrationUnavailableReason,
     runOwnsBrowser,
     setStartDemonstration,
     workflowPermanentId,
@@ -12721,11 +12766,13 @@ export function EmberChat({
     !onRecordTask || !canRecordTask || demonstrationUnavailable;
   const recordTaskUnavailableReason =
     authoringUnavailableReason ??
-    (demonstrationUnavailable
-      ? "Run this server as one process to record demonstrations."
-      : demonstratesComputer
-        ? "Demonstrate task isn't ready yet"
-        : "Demonstrate task is available when the browser is ready");
+    (demonstrationUnavailableReason ? (
+      <span className="block max-w-sm">{demonstrationUnavailableReason}</span>
+    ) : demonstratesComputer ? (
+      "Demonstrate task isn't ready yet"
+    ) : (
+      "Demonstrate task is available when the browser is ready"
+    ));
   const startRecordTask = () => {
     if (refuseMutationDuringYamlCommit()) return;
     onRecordTask?.();
@@ -13909,20 +13956,7 @@ export function EmberChat({
                     // race it, and the 404 loser would put the chip back for a file that is gone.
                     !reclaimingFiles.current.has(attached.file_id)
                   ) {
-                    void removeUnsentUpload(attached.file_id).then(
-                      (deleted) => {
-                        if (deleted) {
-                          return;
-                        }
-                        // The upload is still stored, so the chip comes back rather than leaving a
-                        // file nothing can reach.
-                        returnFilesToTray([attached]);
-                        toast({
-                          title: "Could not remove file",
-                          description: `${attached.filename} is still attached. Try removing it again.`,
-                        });
-                      },
-                    );
+                    void deleteUnsentAttachment(attached);
                   }
                 }}
               />

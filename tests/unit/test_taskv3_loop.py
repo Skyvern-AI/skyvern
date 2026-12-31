@@ -413,7 +413,7 @@ def test_error_code_guidance_is_the_replay_validated_text() -> None:
     assert hashlib.sha256(guidance.encode()).hexdigest() == _ERROR_CODE_FIELD_GUIDANCE_SHA256
     assert len(guidance) < 700
     spec = make_finish_tool(error_code_mapping={"invalid_credentials": "The site rejected the password."})
-    assert spec.parameters["properties"]["error_code"]["description"] == guidance
+    assert spec.parameters["properties"]["error_code"]["description"].startswith(guidance + "\n")
 
 
 def test_finish_offers_exactly_the_users_codes_plus_none_of_these() -> None:
@@ -421,6 +421,7 @@ def test_finish_offers_exactly_the_users_codes_plus_none_of_these() -> None:
     spec = make_finish_tool(error_code_mapping=mapping)
     error_code = spec.parameters["properties"]["error_code"]
     assert error_code["enum"] == ["account_locked", "invalid_credentials", loop_module.NO_MATCHING_ERROR_CODE]
+    assert "The site rejected the username or password." in error_code["description"]
     assert "error_code" not in spec.parameters["required"]
     assert spec.description == make_finish_tool().description
 

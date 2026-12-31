@@ -28,9 +28,7 @@ from .commands._tty import is_interactive, require_interactive_or_flag
 from .console import console
 from .core.api_key_errors import raise_for_rejected_api_key
 
-credentials_app = typer.Typer(
-    help="Manage stored credentials for secure login. Use `credential` commands for MCP-parity list/get/delete."
-)
+credentials_app = typer.Typer(help="Save a login, a card, or a secret for your agents, and manage them.")
 
 
 @credentials_app.callback()
@@ -50,7 +48,7 @@ def credentials_callback(
 
 def _get_client(api_key: str | None = None, *, action: str = "", json_mode: bool = False) -> Skyvern:
     """Instantiate a Skyvern SDK client using environment variables."""
-    prepare_cli_runtime(intent=EnvIntent.CLOUD)
+    prepare_cli_runtime(intent=EnvIntent.CLOUD, uses_saved_key=not api_key)
     from skyvern.config import settings  # noqa: PLC0415
 
     key = api_key or os.getenv("SKYVERN_API_KEY") or settings.SKYVERN_API_KEY

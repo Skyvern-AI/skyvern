@@ -5,11 +5,12 @@ from typing import Any
 
 from pydantic import BaseModel, ConfigDict, Field, ValidationInfo, field_serializer, field_validator
 
+from skyvern.config import settings
 from skyvern.forge.sdk.api.llm.custom_llm_registry import is_custom_llm_model_name
 from skyvern.forge.sdk.api.llm.us_only import require_us_only_route
 from skyvern.forge.sdk.settings_manager import SettingsManager
 from skyvern.forge.sdk.workflow.models.run_limits import MaxScreenshotScrolls
-from skyvern.schemas.runs import GeoTarget, ProxyLocation, ProxyLocationInput
+from skyvern.schemas.runs import GeoTarget, ProxyLocation, ProxyLocationInput, _validate_browser_address
 from skyvern.utils.header_masking import mask_literal_header_values
 from skyvern.utils.secret_headers import mask_header_values
 from skyvern.utils.url_validators import WebhookUrl, validate_url
@@ -262,6 +263,12 @@ class TaskV2Request(BaseModel):
             return url
 
         return validate_url(url, field_name=info.field_name or "url")
+
+    @field_validator("browser_address")
+    @classmethod
+    def validate_browser_address(cls, browser_address: str | None) -> str | None:
+        # Without the address check, this request has always accepted a malformed address.
+        return _validate_browser_address(browser_address) if settings.ENABLE_URL_VALIDATION else browser_address
 
     @field_validator("proxy_location", mode="before")
     @classmethod

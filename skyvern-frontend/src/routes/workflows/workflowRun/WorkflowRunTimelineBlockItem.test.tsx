@@ -575,10 +575,10 @@ describe("WorkflowRunTimelineBlockItem", () => {
       />,
     );
 
-    const iterations = screen.getAllByText(/iteration \d/i);
+    const iterations = screen.getAllByText(/^(alpha|beta)$/);
     expect(iterations.map((node) => node.textContent)).toEqual([
-      "Iteration 1",
-      "Iteration 2",
+      "alpha",
+      "beta",
     ]);
     expect(screen.queryByText(/'name': 'beta'/)).toBeNull();
     expect(screen.queryByText("No iterations")).toBeNull();

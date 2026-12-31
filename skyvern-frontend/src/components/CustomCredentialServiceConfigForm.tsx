@@ -119,14 +119,14 @@ export function CustomCredentialServiceConfigForm({ onSuccess }: Props = {}) {
                 <FormLabel>API Base URL</FormLabel>
                 <FormDescription>
                   The base URL of your custom credential service API (e.g.,
-                  https://credentials.company.com/api/v1)
+                  https://credentials.example.com/api/v1)
                 </FormDescription>
                 <div className="relative">
                   <FormControl>
                     <Input
                       {...field}
                       type="url"
-                      placeholder="https://credentials.company.com/api/v1"
+                      placeholder="https://credentials.example.com/api/v1"
                       disabled={isLoading || isMutating}
                     />
                   </FormControl>

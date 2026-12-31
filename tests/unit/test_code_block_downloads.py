@@ -271,6 +271,7 @@ def _fake_storage_app(
         ),
         BROWSER_MANAGER=SimpleNamespace(get_for_workflow_run=lambda *_args, **_kwargs: None),
         AGENT_FUNCTION=SimpleNamespace(
+            may_record_runs=lambda _organization_id: True,
             validate_code_block=AsyncMock(),
             validate_block_execution=AsyncMock(),
             # Secure CodeBlock runner gating — match the OSS base no-op so execute() runs legacy.

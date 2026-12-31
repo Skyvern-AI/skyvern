@@ -1239,7 +1239,9 @@ async def test_demonstration_upload_takes_only_the_expected_file_types(
         SimpleNamespace(
             CACHE=cache,
             AGENT_FUNCTION=SimpleNamespace(
-                enforce_folder_access=AsyncMock(), ember_turn_control_allowed=AsyncMock(return_value=True)
+                enforce_folder_access=AsyncMock(),
+                ember_turn_control_allowed=AsyncMock(return_value=True),
+                may_record_runs=lambda _organization_id: True,
             ),
             SETTINGS_MANAGER=SimpleNamespace(MAX_UPLOAD_FILE_SIZE=1024 * 1024),
         ),
@@ -2576,7 +2578,7 @@ async def test_single_process_server_without_shared_cache_records_and_keeps_a_fu
     monkeypatch.setattr(app, "CACHE", LocalCache())
     monkeypatch.setattr(recorder_module, "_PROCESS_DEMONSTRATION_CACHE", ProcessLocalCache(maxsize=25_000))
     monkeypatch.delenv("WEB_CONCURRENCY", raising=False)
-    cache = await ember_routes._demonstration_cache()
+    cache = await ember_routes._demonstration_cache("org-1")
     claim = await claim_demonstration_recording(
         cache,
         organization_id="org-1",

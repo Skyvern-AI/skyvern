@@ -719,7 +719,12 @@ describe("BrowserTab view machine", () => {
     });
   });
 
-  it("gives a failed code block's trailing row its block so the hero can fall back to a block screenshot", () => {
+  it("gives a failed code block's trailing row its block so the hero can fall back to a block screenshot", async () => {
+    mocks.artifactsByUrl = {
+      "workflow_run_block/wrb_1/": [
+        { artifact_id: "art_block", artifact_type: "screenshot_llm" },
+      ],
+    };
     seedRun({ status: Status.Failed });
     mocks.timeline = [
       buildBlockItem(
@@ -741,6 +746,7 @@ describe("BrowserTab view machine", () => {
     ];
     mocks.debugSession = { browser_session_id: "pbs_test" };
     renderBrowserPane(`${STUDIO_PATH}&wr=wr_1&active=act_failed`);
+    selectBrowserTab(await screen.findByRole("tab", { name: "Browser" }));
 
     const shot = screen.getByTestId("hero-screenshot");
     expect(JSON.parse(shot.getAttribute("data-selection") ?? "{}")).toEqual({

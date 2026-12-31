@@ -407,7 +407,7 @@ async def _run_fallback_retry(
         mock_app.DATABASE.organizations.get_organization = AsyncMock(
             return_value=SimpleNamespace(organization_id="org_test")
         )
-        mock_app.DATABASE.tags.get_active_grouped_tags_for_run = AsyncMock(return_value=run_tags)
+        mock_app.DATABASE.tags.get_active_grouped_tags_for_run = AsyncMock(return_value=run_tags or {})
         result = await maybe_start_credential_fallback_retry(workflow_run, "org_test")
         return result, run_workflow_mock, mock_app
 
@@ -855,11 +855,13 @@ async def test_retry_preserves_user_run_metadata() -> None:
     result, run_workflow_mock, _ = await _run_fallback_retry(
         workflow_run=workflow_run,
         parameters=[login],
-        run_tags={"team": "growth", "env": "prod"},
+        run_tags={"team": "growth", "env": "prod", "skyvern.event_inputs": "email"},
     )
 
     assert result == "wr_retry"
-    assert run_workflow_mock.await_args.kwargs["workflow_request"].run_metadata == {"team": "growth", "env": "prod"}
+    sent = run_workflow_mock.await_args.kwargs
+    assert sent["workflow_request"].run_metadata == {"team": "growth", "env": "prod"}
+    assert sent["event_inputs"] == "email"
 
 
 @pytest.mark.asyncio

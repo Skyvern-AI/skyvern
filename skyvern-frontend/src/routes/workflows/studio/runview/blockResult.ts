@@ -15,6 +15,7 @@ import {
   keptItems,
 } from "../../workflowRun/responseValueCaps";
 import { isEmptyRunValue } from "../runProjections";
+import type { RunNetwork } from "./failureTips";
 
 export type SheetResult = {
   rowCount: number;
@@ -85,6 +86,9 @@ export type PagedFile = {
 
 /** What a finished block read or made, the same shape for every kind of block. */
 export type BlockView = {
+  // Keep the original grouping for the large result. The card flattens single fields.
+  value?: unknown;
+  decidedBy?: string | null;
   // The short word on the block's row in the timeline.
   tag: string | null;
   sentence: string;
@@ -114,12 +118,22 @@ export type BlockSource = {
   parameters: ReadonlyArray<{ key: string }>;
   // The run lost the inbox that its login code goes to, so no advice on the code can help.
   mailboxNeedsReconnect: boolean;
+  // How the run went online. Null for a block that is shown without its run.
+  network: RunNetwork | null;
 };
 
 export type BlockReading = Partial<BlockView>;
 export type BlockReader = (source: BlockSource) => BlockReading;
 
 export const TOO_LARGE = "Too large to show";
+
+/** What stands in place of a result when a finished block has nothing to tell. */
+export const NOTHING_TOLD = {
+  done: "The action completed",
+  missing: "No output was saved for this block",
+  removed: "The output was removed by data retention",
+  tooLarge: "The output is too large to show",
+} as const;
 
 /** A block's settings. An App Action keeps the ones of its action among its inputs. */
 export function settingsOf({
@@ -139,6 +153,12 @@ export function counted(count: number, word: string): string {
   const words = count === 1 ? word : `${word}s`;
   return count === 0 ? `No ${words}` : `${numbers.format(count)} ${words}`;
 }
+
+// A currency's code counts only beside decimals: "USD 12.50" is an amount, and "INV 1001" is not.
+export const AMOUNT =
+  /^[-+(]*(?:(?:[A-Z]{0,3}\p{Sc})?\s?\d[\d.,]*\s?[%\p{Sc}]?|[A-Z]{3}\s?\d[\d.,]*[.,]\d\d|\d[\d.,]*[.,]\d\d\s?[A-Z]{3})\)?$/u;
+export const DATE =
+  /^(?:\d{1,4}[-/.]\d{1,2}[-/.]\d{1,4}|(?:[a-z]+ \d{1,2},?|\d{1,2} [a-z]+) \d{4})(?:(?:T|,? )\d[\d:.+Z-]*(?: ?[ap]m)?)?$/i;
 
 export function textOf(value: unknown): string | null {
   return typeof value === "string" && value.trim() ? value : null;

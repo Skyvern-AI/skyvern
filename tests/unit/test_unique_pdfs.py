@@ -2334,6 +2334,7 @@ async def test_real_browser_popup_download_and_late_fallback_save_reach_every_ou
                 should_apply_banked_cookies=AsyncMock(return_value=False),
                 setup_browser_context_extensions=AsyncMock(),
                 browser_context_route_handlers_allowed=AsyncMock(return_value=None),
+                may_record_runs=lambda _organization_id: True,
             )
         ),
     )

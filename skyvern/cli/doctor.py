@@ -554,12 +554,13 @@ def _check_api_key_consistency() -> CheckResult:
     """
     from dotenv import dotenv_values
 
-    from skyvern.utils.env_paths import resolve_backend_env_path
+    from skyvern.utils.env_paths import own_server_url, resolve_backend_env_path
 
     backend_env = resolve_backend_env_path()
     frontend_env = Path("skyvern-frontend/.env")
 
-    backend_key = dotenv_values(backend_env).get("SKYVERN_API_KEY", "") if backend_env.exists() else ""
+    backend = dotenv_values(backend_env, encoding="utf-8-sig")
+    backend_key = backend.get("SKYVERN_API_KEY", "")
     frontend_raw = str(dotenv_values(frontend_env).get("VITE_SKYVERN_API_KEY", "")) if frontend_env.exists() else ""
     frontend_key = "" if is_frontend_api_key_placeholder(frontend_raw) else frontend_raw
     generated_key = _read_generated_credential()
@@ -581,6 +582,9 @@ def _check_api_key_consistency() -> CheckResult:
     mismatches: list[str] = []
     if not backend_key and not generated_key:
         mismatches.append("SKYVERN_API_KEY not set in backend .env")
+    has_local_key = bool(backend_key) and backend_key in (generated_key, legacy_key)
+    if has_local_key and not own_server_url(backend.get("SKYVERN_BASE_URL")):
+        mismatches.append("SKYVERN_BASE_URL in backend .env is missing, or it points to Skyvern Cloud")
     if not frontend_env.exists():
         mismatches.append("skyvern-frontend/.env missing")
     elif not frontend_key and not generated_key:
@@ -608,7 +612,7 @@ def _check_legacy_streamlit_secrets() -> CheckResult:
     from skyvern.utils.env_paths import resolve_backend_env_path
 
     backend_env = resolve_backend_env_path()
-    backend_key = dotenv_values(backend_env).get("SKYVERN_API_KEY", "") if backend_env.exists() else ""
+    backend_key = dotenv_values(backend_env, encoding="utf-8-sig").get("SKYVERN_API_KEY", "")
     legacy_key = _read_legacy_streamlit_credential()
 
     if not legacy_key:
@@ -1326,13 +1330,13 @@ def _fix_start_postgres() -> bool:
 def _fix_api_key_consistency() -> bool:
     from dotenv import dotenv_values, set_key
 
-    from skyvern.utils.env_paths import resolve_backend_env_path
+    from skyvern.utils.env_paths import resolve_backend_env_path, save_local_api_key
 
     backend_env = resolve_backend_env_path()
     frontend_env = Path("skyvern-frontend/.env")
     frontend_example = Path("skyvern-frontend/.env.example")
 
-    backend_key = dotenv_values(backend_env).get("SKYVERN_API_KEY", "") if backend_env.exists() else ""
+    backend_key = dotenv_values(backend_env, encoding="utf-8-sig").get("SKYVERN_API_KEY", "")
     generated_key = _read_generated_credential()
     legacy_key = _read_legacy_streamlit_credential()
 
@@ -1344,7 +1348,8 @@ def _fix_api_key_consistency() -> bool:
     if not backend_env.exists():
         backend_env.touch()
 
-    set_key(str(backend_env), "SKYVERN_API_KEY", canonical, quote_mode="never")
+    if canonical in (generated_key, legacy_key):
+        save_local_api_key(backend_env, canonical)
 
     if not frontend_env.exists() and frontend_example.exists():
         shutil.copy(frontend_example, frontend_env)
@@ -1370,12 +1375,12 @@ def _fix_legacy_streamlit_secrets() -> bool:
     """Best-effort migration for old .streamlit/secrets.toml installs."""
     from dotenv import dotenv_values, set_key
 
-    from skyvern.utils.env_paths import resolve_backend_env_path
+    from skyvern.utils.env_paths import resolve_backend_env_path, save_local_api_key
 
     backend_env = resolve_backend_env_path()
     frontend_env = Path("skyvern-frontend/.env")
     frontend_example = Path("skyvern-frontend/.env.example")
-    backend_key = dotenv_values(backend_env).get("SKYVERN_API_KEY", "") if backend_env.exists() else ""
+    backend_key = dotenv_values(backend_env, encoding="utf-8-sig").get("SKYVERN_API_KEY", "")
     legacy_key = _read_legacy_streamlit_credential()
 
     if not LEGACY_STREAMLIT_CREDENTIALS_FILE.exists():
@@ -1390,7 +1395,7 @@ def _fix_legacy_streamlit_secrets() -> bool:
     if not backend_key and legacy_key:
         if not backend_env.exists():
             backend_env.touch()
-        set_key(str(backend_env), "SKYVERN_API_KEY", legacy_key, quote_mode="never")
+        save_local_api_key(backend_env, legacy_key)
         if not frontend_env.exists() and frontend_example.exists():
             shutil.copy(frontend_example, frontend_env)
         if frontend_env.exists():
@@ -1459,7 +1464,8 @@ def _fix_frontend_runtime_env() -> bool:
             changed = True
 
     backend_env = resolve_backend_env_path()
-    backend_key = dotenv_values(backend_env).get("SKYVERN_API_KEY", "") if backend_env.exists() else ""
+    backend_values = dotenv_values(backend_env, encoding="utf-8-sig") if backend_env.exists() else {}
+    backend_key = backend_values.get("SKYVERN_API_KEY", "")
     generated_key = _read_generated_credential()
     legacy_key = _read_legacy_streamlit_credential()
     canonical_key = str(backend_key or generated_key or legacy_key or "").strip()
@@ -1481,7 +1487,7 @@ def _fix_docker_local_auth() -> bool:
     """Create a fresh local org/token inside Docker Postgres and sync host env files."""
     from dotenv import set_key
 
-    from skyvern.utils.env_paths import resolve_backend_env_path
+    from skyvern.utils.env_paths import resolve_backend_env_path, save_local_api_key
 
     script = r"""
 import asyncio
@@ -1535,7 +1541,7 @@ asyncio.run(main())
         console.print("  [red]skyvern-frontend/.env not found and no .env.example to copy[/red]")
         return False
 
-    set_key(str(backend_env), "SKYVERN_API_KEY", api_key, quote_mode="never")
+    save_local_api_key(backend_env, api_key)
     set_key(str(frontend_env), "VITE_SKYVERN_API_KEY", api_key, quote_mode="never")
     _write_generated_credentials_file(api_key)
     if LEGACY_STREAMLIT_CREDENTIALS_FILE.exists():

@@ -19,7 +19,7 @@ from contextvars import ContextVar, Token
 from dataclasses import dataclass, field
 from enum import StrEnum
 from functools import cache, lru_cache, partial
-from itertools import accumulate, groupby, islice, product
+from itertools import accumulate, groupby, islice, product, zip_longest
 from operator import itemgetter
 from typing import (
     TYPE_CHECKING,
@@ -43,8 +43,10 @@ from pydantic import AnyHttpUrl, TypeAdapter, ValidationError
 
 from skyvern.config import settings
 from skyvern.forge.sdk.core.escaped_secrets import (
+    BEGINNING_LENGTH,
     ESCAPE_MARKERS,
     EscapedSecret,
+    decoding_stages,
     escaped_secret,
     shows_escaped_secret,
 )
@@ -603,7 +605,18 @@ def _echo_window(forms: Iterable[str]) -> int:
     return max((len(form.encode("utf-16-le")) // 2 for form in forms), default=0) + 16
 
 
-def _mask_url_span(raw: str, canonical: dict[str, str], window: int, form_lengths: frozenset[int]) -> str:
+def _uncounted(steps: int) -> None:
+    pass
+
+
+def _steps_to_read(url: str) -> int:
+    """At most how many steps of `hide_parts_from_model` it takes `canonical_url` to read ``url``."""
+    return 20 + len(url) * (1 if url.isascii() else 3)
+
+
+def _mask_url_span(
+    raw: str, canonical: dict[str, str], window: int, form_lengths: frozenset[int], spend: Callable[[int], None]
+) -> str:
     """Rewrite every payload ref inside one URL-shaped span. Iterative and window-bounded, so a page
     that glues thousands of refs with quotes costs linear time and no stack."""
     quotes = [i for i, ch in enumerate(raw) if ch == "'"]
@@ -613,6 +626,7 @@ def _mask_url_span(raw: str, canonical: dict[str, str], window: int, form_length
     while (match := _URL_START.search(raw, pos)) is not None:
         start = match.start()
         out.append(raw[pos:start])
+        spend(20 + len(form_lengths) // 10)
         # Candidate ends, longest first: the window edge and each quote in it (a ref that extends past a
         # quote wins over a ref that is its prefix; a ref whose own path holds many quotes is found from
         # the last few), each with a bounded amount of trailing punctuation trimmed.
@@ -626,6 +640,7 @@ def _mask_url_span(raw: str, canonical: dict[str, str], window: int, form_length
             floor = stop
             while floor > start and (raw[floor - 1] in _URL_TRAILING_PUNCTUATION or raw[floor - 1] <= " "):
                 floor -= 1
+            spend((stop - floor) // 5)
             ends.update((stop, *range(floor, min(stop, floor + _MAX_SPAN_CUTS))))
         token = None
         for stop in sorted(ends, reverse=True):
@@ -637,6 +652,7 @@ def _mask_url_span(raw: str, canonical: dict[str, str], window: int, form_length
             # A span lifted out of HTML carries entity-escaped separators (&amp;); a ref never does, so
             # only the text side is decoded, and only after the raw span failed to match.
             for candidate in dict.fromkeys((span, html.unescape(span) if "&" in span else span)):
+                spend(_steps_to_read(candidate))
                 token = canonical.get(canonical_url(candidate))
                 if token is not None:
                     break
@@ -671,16 +687,19 @@ def _replaced_in_strings(value: Any, replacements: Mapping[str, str]) -> Any:
     return value
 
 
-def mask_opaque_urls_in_text(text: str, refs: dict[str, str], *, cut: bool = False) -> str:
+def mask_opaque_urls_in_text(
+    text: str, refs: dict[str, str], *, cut: bool = False, spend: Callable[[int], None] = _uncounted
+) -> str:
     """Replace every occurrence of a known payload signed-URL in ``text`` with its opaque token — the
     inverse of resolving that token. Masking is by PROVENANCE (membership in ``refs``), never URL
     shape, so a live-page URL the model must reason about is untouched even when it is itself
     signing-shaped (a ``?gclid=``/``?token=`` landing page). ``refs`` maps token -> real URL (the
     OpaqueUrlRefs.refs shape). ``cut`` says the text may have been cut short before it got here: a trailing
-    URL that is the head of a ref is then dropped, since the caller already marks the text as cut. Same
-    object when nothing matches."""
+    URL that is the head of a ref is then dropped, since the caller already marks the text as cut. ``spend`` is
+    told the steps of each loop. Same object when nothing matches."""
     if not refs:
         return text
+    spend(sum(2 + len(url) // 100 for url in refs.values()) + len(refs) * len(text) // 250)
     masked = text
     # Longest URL first so a payload URL that is a prefix of another is not partially rewritten.
     for token, url in sorted(refs.items(), key=lambda item: len(item[1]), reverse=True):
@@ -695,11 +714,12 @@ def mask_opaque_urls_in_text(text: str, refs: dict[str, str], *, cut: bool = Fal
     # URL-shaped span of the text by canonical identity, still membership-only.
     if not URL_IN_TEXT.search(masked):
         return masked
+    spend(sum(map(_steps_to_read, refs.values())))
     canonical = {canonical_url(url): token for token, url in refs.items()}
     forms = [form for url in refs.values() for form in opaque_url_echo_forms(url)]
     window = _echo_window(forms)
     form_lengths = frozenset(len(form) for form in forms)
-    rewritten = URL_IN_TEXT.sub(lambda m: _mask_url_span(m.group(0), canonical, window, form_lengths), masked)
+    rewritten = URL_IN_TEXT.sub(lambda m: _mask_url_span(m.group(0), canonical, window, form_lengths, spend), masked)
     if cut and (tail := _TRAILING_URL.search(rewritten)) is not None:
         # Dropped, not masked: a head cannot say which object it was cut from, and a token would claim one.
         # It can be glued behind another URL (observe's `value|text`), so every start in the span is tried.
@@ -844,9 +864,9 @@ def _without_spaces(text: str) -> str:
 
 def _split_at(whole: str, text: str) -> list[str]:
     """``text`` split wherever it shows ``whole``, with any spaces in it: every second item is a place that shows it."""
-    places = [i for i, char in enumerate(text) if not char.isspace()]
     said, cuts = _without_spaces(text), [0]
     at = said.find(whole)
+    places = [i for i, char in enumerate(text) if not char.isspace()] if at >= 0 else []
     while at >= 0:
         cuts += [places[at], places[at + len(whole) - 1] + 1]
         at = said.find(whole, at + len(whole))
@@ -858,19 +878,20 @@ class _TooMuchToCheck(Exception):
 
 
 def _words_that_spell(
-    words: Iterable[str], holders: Mapping[str, Mapping[str, str]], spend: Callable[[int], None]
+    words: Iterable[str],
+    spelled: Mapping[str, str],
+    holders: Mapping[str, Mapping[str, Sequence[int]]],
+    spend: Callable[[int], None],
 ) -> Iterator[tuple[str, int]]:
     """Each of ``words``, by its number, that can spell a value together with others: in any order if each has two letters
     or more, else in their own, with at most _WORDS_BETWEEN_PARTS other words between two of them. ``holders`` has the
-    values that hold each one to three letters."""
-    places: dict[tuple[str, int], list[tuple[int, int, int]]] = defaultdict(list)
+    values that hold each one to three letters, and where."""
+    places: dict[str, list[tuple[int, int, int]]] = defaultdict(list)
     for k, word in enumerate(words):
-        for value, whole in holders.get(word[:3], {}).items():
-            at = whole.find(word)
-            while at >= 0:
-                spend(5)
-                places[value, len(whole)].append((k, at, at + len(word)))
-                at = whole.find(word, at + 1)
+        for value, held_at in holders.get(word[:3], {}).items():
+            found = [(k, at, at + len(word)) for at in held_at if spelled[value].startswith(word, at)]
+            spend(1 + len(held_at) // 12 + 5 * len(found))
+            places[value] += found
 
     def reached(steps: Iterable[tuple[int, int, int]], start: int) -> Iterator[tuple[int, int, int]]:
         """Each of ``steps``, as (word, from, to), that a chain of them leads to from ``start``."""
@@ -884,7 +905,8 @@ def _words_that_spell(
             last.update((b, k) for k, _, b in on)
             yield from on
 
-    for (value, length), steps in places.items():
+    for value, steps in places.items():
+        length = len(spelled[value])
         ends = {(k, a, b) for k, b, a in reached([(k, b, a) for k, a, b in reversed(steps)], length)}
         yield from {(value, step[0]) for step in reached(steps, 0) if step in ends}
         longer = {(a, b) for _, a, b in steps if b > a + 1}
@@ -901,32 +923,33 @@ def _words_that_spell(
 def _parts_shown(
     said: str,
     edges: Iterable[int],
-    holders: Mapping[str, Mapping[str, str]],
+    spelled: Mapping[str, str],
+    holders: Mapping[str, Mapping[str, Sequence[int]]],
     among: Container[str],
     spend: Callable[[int], None],
 ) -> Iterator[tuple[str, int, int]]:
     """Where ``said`` shows three characters or more that can be a part cut from a value in ``among``: from an edge, or
     from where the value begins, to another edge, or to where it ends; the longest from each. What stands beside a part
-    stands at an edge too. ``holders`` has the values that hold each three characters."""
+    stands at an edge too. ``holders`` has the values that hold each three characters, and where."""
     todo = [*edges]
     known = {*todo}
     for edge in todo:
-        spend(2)
         for step, first in ((1, said[edge : edge + 3]), (-1, said[max(edge - 3, 0) : edge])):
-            for value, whole in holders.get(first, {}).items():
-                is_its_end = whole.endswith if step > 0 else whole.startswith
-                end, far = edge, edge + 3 * step
-                while (
-                    value in among
-                    and 0 <= far <= len(said)
-                    and (part := said[min(edge, far) : max(edge, far)]) in whole
-                ):
-                    spend(1 + len(whole) // 250)
-                    if far in known or is_its_end(part):
+            found = holders.get(first, {}) if len(first) == 3 else {}
+            spend(1 + len(found))
+            for value, starts in found.items():
+                whole, end, far = spelled[value], edge, edge + 3 * step
+                # How far each place in the value that reads like the part so far is from the part's place in the text.
+                shifts = [start - min(edge, far) for start in starts] if value in among else []
+                while shifts and 0 <= far <= len(said):
+                    spend(1 + len(shifts) // 4)
+                    if far in known or (len(whole) if step > 0 else 0) - far in shifts:
                         end = far
                         if far not in known:
                             known.add(far)
                             todo.append(far)
+                    i = far if step > 0 else far - 1
+                    shifts = [shift for shift in shifts if whole[i + shift : i + shift + 1] == said[i : i + 1]]
                     far += step
                 if end != edge:
                     yield value, min(edge, end), max(edge, end)
@@ -1064,8 +1087,10 @@ class SkyvernContext:
     # per task on the assumption blocks run sequentially; a parallel block type must single-flight
     # this like workflow_block_engine_lock or one task's refs stomp another's mid-flight.
     opaque_url_refs: dict[str, str] = field(default_factory=dict)
-    # Placeholder -> the password v3 made for a new account. Kept for the whole run: a later block may sign in with it.
+    # Placeholder -> the password v3 made for an account. Kept for the whole run: a later block may sign in with it.
     new_account_passwords: dict[str, str] = field(default_factory=dict, repr=False)
+    # Of these, the placeholders of passwords for accounts that this run creates.
+    sign_up_passwords: set[str] = field(default_factory=builtins.set, repr=False)
     # Placeholder -> the site where that password was typed first, which is the site of its account.
     new_account_password_sites: dict[str, str] = field(default_factory=dict, repr=False)
     refresh_working_page: bool = False
@@ -1516,8 +1541,7 @@ class SkyvernContext:
         """Each of ``lines``, given as the texts that it is made of, with MODEL_HIDDEN_PART_PLACEHOLDER for the characters
         that can be a part of a model_hidden_values entry: a page can show one over several texts or lines, and then
         `hide_from_model` finds it in none. What that finds stays for it. ``around`` are lists of the page's texts, each
-        in an order in which they can show an entry together. Past _PART_CHECK_STEPS, each line that can hold a part is
-        withheld whole."""
+        in an order in which they can show an entry together. Past _PART_CHECK_STEPS, all lines are withheld whole."""
         values = self.model_hidden_values
         if not values:
             return ["".join(line) for line in lines]
@@ -1526,45 +1550,37 @@ class SkyvernContext:
         steps_left = _PART_CHECK_STEPS
 
         def spend(steps: int) -> None:
+            """Every loop counts its work here, in steps of about half a microsecond."""
             nonlocal steps_left
             steps_left -= steps
             if steps_left < 0:
                 raise _TooMuchToCheck
 
-        ways = []
-        for left_out in _LEFT_OUT:
-            spelled = {value: left_out.sub("", value) for value in values}
-            holders: dict[str, dict[str, str]] = defaultdict(dict)
-            for value, whole in spelled.items():
-                for i, n in product(range(len(whole)), (1, 2, 3)) if len(whole) > 2 else ():
-                    holders[whole[i : i + n]][value] = whole
-            ways.append((cache(partial(left_out.sub, "")), spelled, holders))
+        # Per way: how it reads a text, each value read so, and where in which value each one to three characters stand.
+        ways: list[tuple[Callable[[str], str], dict[str, str], dict[str, dict[str, list[int]]]]] = []
         # Per text, its characters that show a whole value together with other texts: one or two tell nothing alone.
         together: dict[str, builtins.set[tuple[str, int]]] = defaultdict(builtins.set)
         masks = [MODEL_HIDDEN_PLACEHOLDER, MODEL_HIDDEN_PART_PLACEHOLDER, MODEL_HIDDEN_UNCHECKED_PLACEHOLDER]
         masks += [MODEL_WITHHELD_ESCAPED_TEXT, *self.new_account_passwords, *self.opaque_url_refs]
-        masked_before = re.compile("|".join(re.escape(mask) for mask in masks if mask in page) or "(?!)")
         in_full: list[str] = []
 
         def without_wholes(text: str) -> str:
             """``text`` with a \0 for each character that `hide_from_model` masks or has masked."""
             text = masked_before.sub(lambda found: "\0" * len(found[0]), text)
             for whole in in_full:
-                text = "".join("\0" * len(part) if i % 2 else part for i, part in enumerate(_split_at(whole, text)))
+                pieces = _split_at(whole, text)
+                spend(2 + len(text) // (100 if len(pieces) == 1 else 10))
+                text = "".join("\0" * len(piece) if i % 2 else piece for i, piece in enumerate(pieces))
             return text
 
         def kept_for_whole(line: Sequence[str]) -> builtins.set[int]:
             return {i for i, char in enumerate(without_wholes("".join(line).replace("\0", " "))) if char == "\0"}
 
-        def can_show_a_part(line: Sequence[str], among: Collection[str]) -> bool:
-            """Whether ``line`` has three characters in a row of a value in ``among``."""
+        @cache
+        def can_show_a_part(line: tuple[str, ...]) -> bool:
+            """Whether ``line`` has three characters in a row of a value."""
             said = [("".join(map(letters, line)), holders) for letters, _, holders in ways]
-            return bool(among) and any(
-                value in among
-                for some, holders in said
-                for i in range(len(some) - 2)
-                for value in holders.get(some[i : i + 3], ())
-            )
+            return any(some[i : i + 3] in holders for some, holders in said for i in range(len(some) - 2))
 
         @lru_cache(maxsize=1)
         def read(
@@ -1573,7 +1589,7 @@ class SkyvernContext:
             """``line`` in each of the ways: the place of each character, the characters, with a line break for each masked
             one, which no value holds, the edges of the line's texts, and these with the edges of its words."""
             raw, starts, readings = "".join(line), [*accumulate(map(len, line), initial=0)], []
-            spend(len(ways) * len(raw))
+            spend(len(raw))
             for letters, *_ in ways:
                 places = [i for i, char in enumerate(raw) if i in masked or letters(char)]
                 edges = {bisect_left(places, start) for start in starts}
@@ -1588,7 +1604,8 @@ class SkyvernContext:
             """Each part of a value in ``among`` that ``line`` shows outside of ``masked`` between two edges of its texts,
             or also of its words: the value, its letters, the part's letters, and its place in the line."""
             for (places, said, edges, words), (_, spelled, holders) in zip(read(line, frozenset(masked)), ways):
-                for value, start, end in _parts_shown(said, words if at_words else edges, holders, among, spend):
+                at = words if at_words else edges
+                for value, start, end in _parts_shown(said, at, spelled, holders, among, spend):
                     yield value, spelled[value], said[start:end], range(places[start], places[end - 1] + 1)
 
         # The values that the page shows in pieces.
@@ -1597,17 +1614,21 @@ class SkyvernContext:
         def hide(line: tuple[str, ...]) -> str:
             raw = "".join(line)
             texts = [(0, raw), *zip(accumulate(map(len, line), initial=0), line)]
-            owned = {(value, start + i) for start, text in texts for value, i in together.get(text, ())}
-            among = shown | {value for value, _ in owned}
-            if not owned and not can_show_a_part(line, among):
+            showing = [(start, together[text]) for start, text in texts if text in together]
+            spend(2 + len(texts) // 4 + sum(len(places) for _, places in showing))
+            if not showing and not (shown and can_show_a_part(line)):
                 return raw
+            among = shown | {value for _, places in showing for value, _ in places}
+            owned = {start + i for start, places in showing for _, i in places}
+            spend(len(among) + len(raw))
             kept = kept_for_whole(line)
             masked, before = {*kept}, -1
             # What is left is read again until nothing is found in it: a line can spell a value twice.
             while before < len(masked):
                 before = len(masked)
                 parts = [place for *_, place in parts_in(line, masked, among, at_words=True)]
-                masked.update((i for _, i in owned), *parts)
+                spend(sum(map(len, parts)) // 10)
+                masked.update(owned, *parts)
                 shown.update(value for value, *_ in parts_in(line, masked, values, at_words=False))
                 among |= shown
             return "".join(
@@ -1616,30 +1637,45 @@ class SkyvernContext:
             )
 
         try:
-            spend(len(page))
+            for left_out in _LEFT_OUT:
+                spelled = {value: left_out.sub("", value) for value in values}
+                holders: dict[str, dict[str, list[int]]] = defaultdict(dict)
+                for value, whole in spelled.items():
+                    spend(1 + 5 * len(whole))
+                    for i, n in product(range(len(whole)), (1, 2, 3)) if len(whole) > 2 else ():
+                        if i + n <= len(whole):
+                            holders[whole[i : i + n]].setdefault(value, []).append(i)
+                ways.append((cache(partial(left_out.sub, "")), spelled, holders))
+            spend(len(page) + (len(values) + len(masks)) * len(page) // 300)
+            masked_before = re.compile("|".join(re.escape(mask) for mask in masks if mask in page) or "(?!)")
             in_full += (whole for _, whole in self._hidden_values_in(page))
             for texts in (own, *around):
                 for letters, spelled, holders in ways:
                     said = "".join(map(letters, texts))
                     seen = [value for value, whole in spelled.items() if len(whole) > 2 and whole in said]
+                    spend(len(said) * (100 + len(seen)) // 500 if seen else 0)
                     places = (
                         [(text, i) for text in texts for i, char in enumerate(text) if letters(char)] if seen else []
                     )
                     for value in seen:
                         for found in re.finditer(re.escape(spelled[value]), said):
+                            spend(len(found[0]))
                             for text, i in places[found.start() : found.end()]:
                                 together[text].add((value, i))
                 # A line can show one word in two elements, and a word holds no sign, so the values are read without any.
                 whole_texts = map("".join, lines) if texts is own else texts
                 words = [(text, word) for text in whole_texts for word in _WORD.finditer(text)]
-                for value, k in _words_that_spell((word[0] for _, word in words), ways[-1][2], spend):
+                for value, k in _words_that_spell((word[0] for _, word in words), *ways[-1][1:], spend):
                     text, word = words[k]
+                    spend(len(word[0]))
                     together[text].update((value, i) for i in range(*word.span()))
             # Words of several lines can tell a value together, each beside other words.
             told: dict[tuple[str, str], builtins.set[str]] = defaultdict(builtins.set)
             mine = {*map(tuple, lines)}
-            for line in {*mine, *((text,) for texts in around for text in texts)}:
-                if can_show_a_part(line, values):
+            different = {*mine, *((text,) for texts in around for text in texts)}
+            spend(4 * len(different))
+            for line in different:
+                if can_show_a_part(line):
                     kept = kept_for_whole(line)
                     for value, whole, part, _ in parts_in(line, kept, values, at_words=True):
                         told[value, whole].add(part)
@@ -1650,7 +1686,7 @@ class SkyvernContext:
                 for part in parts:
                     at = whole.find(part)
                     while at >= 0:
-                        spend(1 + len(whole) // 250)
+                        spend(1 + len(whole) * len(part) // 1000)
                         left[at : at + len(part)] = b"\1" * len(part)
                         at = whole.find(part, at + 1)
                 if b"\0\0\0" not in left:
@@ -1658,37 +1694,59 @@ class SkyvernContext:
             hidden, before = [], -1
             while before < len(shown):
                 before, hidden = len(shown), [hide(tuple(line)) for line in lines]
-        except _TooMuchToCheck:
-            LOG.info("Withheld each line that can show a part of a hidden value: too much to check", lines=len(lines))
-            return [
-                MODEL_HIDDEN_UNCHECKED_PLACEHOLDER
-                if can_show_a_part(line, values)
-                or any(word[0] in ways[-1][2] for text in line for word in _WORD.finditer(text))
-                else "".join(line)
-                for line in lines
-            ]
-        for k, raw in enumerate(map("".join, lines)):
-            # With a hole in it, `hide_from_model` would not find a signed address or an escaped value, and show the rest.
-            bare = (
-                [without_wholes(raw.replace("\0", gap)).replace("\0", " ") for gap in ("", " ")]
-                if hidden[k] != raw
-                else []
-            )
-            if any(self.hide_from_model(text) != text for text in bare):
-                hidden[k] = MODEL_HIDDEN_PART_PLACEHOLDER
-        return hidden
 
-    def hide_from_model(self, text: str) -> str:
+            def bare(line: Sequence[str], gap: str) -> str:
+                return "\n" + without_wholes("".join(line).replace("\0", gap)).replace("\0", " ")
+
+            # With a hole in it, `hide_from_model` would not find a signed address or an escaped value, and show the rest.
+            # It reads all these lines at once, as nothing that it looks for goes over a \0.
+            cut = [k for k, raw in enumerate(map("".join, lines)) if hidden[k] != raw]
+            if not cut:
+                return hidden
+            for text in {"\0".join(bare(lines[k], gap) for k in cut) for gap in ("", " ")}:
+                self._count_search(text, spend)
+                masked = self.hide_from_model(text, spend)
+                for k, before_it, after_it in zip_longest(cut, text.split("\0"), masked.split("\0")):
+                    if after_it != before_it:
+                        hidden[k] = MODEL_HIDDEN_PART_PLACEHOLDER
+            return hidden
+        except _TooMuchToCheck:
+            LOG.info("Withheld all lines: too much text to check for parts of a hidden value", lines=len(lines))
+            return [MODEL_HIDDEN_UNCHECKED_PLACEHOLDER] * len(lines)
+
+    def _count_search(self, text: str, spend: Callable[[int], None]) -> None:
+        """Tells ``spend`` at most how many steps of `hide_parts_from_model` it takes `hide_from_model` to search ``text``
+        for the values, also for escaped ones: a site can write the beginning of one in it again and again."""
+        values = self.model_hidden_values
+        spend(len(text) + len(values) * (5 + len(text) // 5) + sum(map(len, values)) // 500)
+        if not any(marker in text for marker in ESCAPE_MARKERS):
+            return
+        decoded = []
+        for stage in decoding_stages(text) if self.model_withheld_when_decoded else ():
+            spend(len(stage))
+            decoded.append(stage)
+        for value, secret in self.model_hidden_escaped.items():
+            for read in (text, *decoded) if value in self.model_withheld_when_decoded else (text,):
+                # The search goes further than one character only where the value's first one or an escape stands, and
+                # further than BEGINNING_LENGTH only where these stand.
+                starts = read.count(value[0]) + sum(map(read.count, ESCAPE_MARKERS))
+                spend(len(read) // 50 + starts * (1 + min(len(value), BEGINNING_LENGTH) // 3))
+                at = 0
+                while found := secret.beginning.search(read, at):
+                    spend(1 + len(value) // 3)
+                    at = found.start() + 1
+
+    def hide_from_model(self, text: str, spend: Callable[[int], None] = _uncounted) -> str:
         """Return ``text`` with everything that must not reach the model's view of tool output replaced
         by a model-safe surrogate: first each model_hidden_values entry by MODEL_HIDDEN_PLACEHOLDER, or by its own
         placeholder if v3 made it as a password (longest value first so a substring value can't fragment a longer
         one), whatever spaces and line breaks the text has in it, then each known payload signed-URL by its opaque
-        token (by PROVENANCE, not shape), then each escaped form of a model_hidden_values entry. Same object when
-        nothing matches."""
+        token (by PROVENANCE, not shape), then each escaped form of a model_hidden_values entry. ``spend`` is told the
+        steps that the addresses take. Same object when nothing matches."""
         shown = {password: placeholder for placeholder, password in self.new_account_passwords.items()}
         for value, whole in self._hidden_values_in(text):
             text = shown.get(value, MODEL_HIDDEN_PLACEHOLDER).join(_split_at(whole, text)[::2])
-        text = mask_opaque_urls_in_text(text, self.opaque_url_refs)
+        text = mask_opaque_urls_in_text(text, self.opaque_url_refs, spend=spend)
         if self.model_hidden_escaped and any(marker in text for marker in ESCAPE_MARKERS):
             for value in sorted(self.model_hidden_escaped, key=len, reverse=True):
                 secret = self.model_hidden_escaped[value]
@@ -2218,6 +2276,11 @@ def current() -> SkyvernContext | None:
 def new_account_passwords() -> dict[str, str]:
     context = current()
     return context.new_account_passwords if context is not None else {}
+
+
+def sign_up_passwords() -> builtins.set[str]:
+    context = current()
+    return context.sign_up_passwords if context is not None else builtins.set()
 
 
 def holds_new_account_password(text: str | None) -> bool:

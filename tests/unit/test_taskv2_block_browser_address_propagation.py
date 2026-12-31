@@ -125,7 +125,7 @@ async def test_taskv2_block_forwards_browser_connection_fields_to_child(
     monkeypatch.setattr(
         TaskV2Block,
         "get_workflow_run_context",
-        lambda self, workflow_run_id: SimpleNamespace(credential_totp_identifiers={}),
+        lambda self, workflow_run_id: SimpleNamespace(credential_totp_identifiers={}, awaited_run_ids=set()),
     )
     monkeypatch.setattr(TaskV2Block, "format_potential_template_parameters", lambda self, _: None)
 
@@ -233,7 +233,7 @@ async def test_taskv2_block_reports_a_child_browser_loss_from_the_child_run_entr
     monkeypatch.setattr(
         TaskV2Block,
         "get_workflow_run_context",
-        lambda self, workflow_run_id: SimpleNamespace(credential_totp_identifiers={}),
+        lambda self, workflow_run_id: SimpleNamespace(credential_totp_identifiers={}, awaited_run_ids=set()),
     )
     monkeypatch.setattr(TaskV2Block, "format_potential_template_parameters", lambda self, _: None)
     monkeypatch.setattr(TaskV2Block, "record_output_parameter_value", AsyncMock())
@@ -458,7 +458,7 @@ def _nested_rows(
     monkeypatch.setattr(
         TaskV2Block,
         "get_workflow_run_context",
-        lambda self, workflow_run_id: SimpleNamespace(credential_totp_identifiers={}),
+        lambda self, workflow_run_id: SimpleNamespace(credential_totp_identifiers={}, awaited_run_ids=set()),
     )
     monkeypatch.setattr(TaskV2Block, "format_potential_template_parameters", lambda self, _: None)
 

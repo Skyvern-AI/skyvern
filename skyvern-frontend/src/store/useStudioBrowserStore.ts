@@ -6,6 +6,8 @@ import type { StreamState } from "@/routes/streaming/streamState";
 // pills pin an explicit view until the next timeline selection or run change.
 export type BrowserPaneViewIntent =
   | "auto"
+  | "result"
+  | "code"
   | "live"
   | "recording"
   | "screenshots";

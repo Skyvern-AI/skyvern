@@ -748,7 +748,7 @@ class StepRecords:
                 artifact_type=ArtifactType.LLM_REQUEST,
                 data=self.redact(json.dumps(without_image_data(stored), default=str)).encode(),
             )
-            self.pending_request = (artifact_id, len(messages))
+            self.pending_request = (artifact_id, len(messages)) if artifact_id else None
         with contained_effect("computer use agent model reply", task_id=self.task.task_id):
             await app.ARTIFACT_MANAGER.create_artifact(
                 step=self.step,

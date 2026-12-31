@@ -40,6 +40,7 @@ from skyvern.cli.commands._output import (
 )
 from skyvern.cli.commands._star_line import print_star_line_once
 from skyvern.cli.commands._state import CLIState, clear_state, load_state, save_state
+from skyvern.cli.commands._tty import questions_off
 from skyvern.cli.core.artifacts import save_artifact
 from skyvern.cli.core.browser_ops import (
     do_act,
@@ -84,12 +85,17 @@ from skyvern.cli.mcp_tools._element_state import DEFAULT_ACTION_TIMEOUT_MS
 from skyvern.cli.mcp_tools.browser import skyvern_login as tool_login
 from skyvern.cli.mcp_tools.browser import skyvern_run_task as tool_run_task
 from skyvern.cli.mcp_tools.inspection import skyvern_har_start, skyvern_har_stop
+from skyvern.config import settings
 from skyvern.exceptions import SkyvernPageAnalysisTimeout
 from skyvern.schemas.runs import BrowserType
 from skyvern.utils.env_paths import EnvIntent
 from skyvern.webeye.utils.page import SkyvernFrame
 
-browser_app = typer.Typer(cls=SkyvernTyperGroup, help="Browser automation commands.", no_args_is_help=True)
+browser_app = typer.Typer(
+    cls=SkyvernTyperGroup,
+    help="Open a browser and work in it: run a task, click, type, extract data, take screenshots.",
+    no_args_is_help=True,
+)
 session_app = typer.Typer(cls=SkyvernTyperGroup, help="Manage browser sessions.", no_args_is_help=True)
 frame_app = typer.Typer(cls=SkyvernTyperGroup, help="Manage iframe context.", no_args_is_help=True)
 state_app = typer.Typer(cls=SkyvernTyperGroup, help="Save and load browser auth state.", no_args_is_help=True)
@@ -111,6 +117,10 @@ def browser_callback(ctx: typer.Context) -> None:
     if ctx.invoked_subcommand == "extension-broker-daemon":
         return
     prepare_cli_runtime(intent=EnvIntent.CLOUD)
+    # Importing this module has already built the settings, without the saved sign-in that the line above loads.
+    for name in ("SKYVERN_API_KEY", "SKYVERN_BASE_URL"):
+        if name in os.environ:
+            setattr(settings, name, os.environ[name])
     mark_cli_command()
 
 
@@ -479,6 +489,13 @@ def extension_status() -> None:
         console.print(f"bridge listening on {port}")
 
 
+def _confirm_cancel_pending(cancel_pending: bool) -> None:
+    if not cancel_pending or questions_off():
+        return
+    if not typer.confirm("Cancel the pending broker pairing flow and start a new one?"):
+        raise typer.Exit(code=1)
+
+
 def _extension_pair(cancel_pending: bool) -> None:
     try:
         port = BrowserExtensionRuntime.configured_port()
@@ -486,8 +503,7 @@ def _extension_pair(cancel_pending: bool) -> None:
         console.print("Start your MCP server first: skyvern run mcp --browser-extension")
         raise typer.Exit(code=1) from None
     if broker_mode_enabled():
-        if cancel_pending and not typer.confirm("Cancel the pending broker pairing flow and start a new one?"):
-            raise typer.Exit(code=1)
+        _confirm_cancel_pending(cancel_pending)
         try:
             _begin_broker_pairing(port, cancel_pending=cancel_pending)
         except (BrowserExtensionError, OSError) as exc:
@@ -535,8 +551,7 @@ def extension_broker_pair(
     cancel_pending: bool = typer.Option(False, "--cancel-pending", help="Cancel an existing pairing flow."),
 ) -> None:
     """Start an explicit pairing flow through authenticated broker control."""
-    if cancel_pending and not typer.confirm("Cancel the pending broker pairing flow and start a new one?"):
-        raise typer.Exit(code=1)
+    _confirm_cancel_pending(cancel_pending)
     try:
         _begin_broker_pairing(BrowserExtensionRuntime.configured_port(), cancel_pending=cancel_pending)
     except (BrowserExtensionError, OSError) as exc:
@@ -1240,7 +1255,11 @@ def screenshot(
             mime="image/png",
             session_id=connection.session_id,
         )
-        return {"path": artifact.path, "bytes": artifact.bytes, "full_page": result.full_page}
+        return {
+            "path": artifact.path if artifact else None,
+            "bytes": len(result.data),
+            "full_page": result.full_page,
+        }
 
     try:
         data = asyncio.run(_run())
@@ -2300,6 +2319,8 @@ async def _maybe_start_ngrok_tunnel(
 
     # Ask unless --tunnel was passed
     if not auto:
+        if questions_off():
+            return None
         want = Confirm.ask(
             "\nWould you like to set up an [bold yellow]ngrok tunnel[/bold yellow]?",
             default=False,

@@ -663,6 +663,10 @@ class BaseStorage(ABC):
         """None/True means the frame was uploaded; False means a gate intentionally skipped it,
         so callers must not record a skipped frame as published."""
 
+    async def blank_streaming_file(self, organization_id: str, file_name: str) -> None:
+        """Write an empty file over the last live picture of a run that stores no recordings."""
+        return None
+
     @abstractmethod
     async def get_streaming_file(self, organization_id: str, file_name: str) -> bytes | None:
         pass
@@ -837,8 +841,8 @@ class BaseStorage(ABC):
         date: str | None = None,
         recording_finalized_at: datetime | None = None,
         producer_run_id: str | None = None,
-    ) -> str:
-        pass
+    ) -> str | None:
+        """The stored file's URI, or None when the organization stores no files of this kind."""
 
     @abstractmethod
     async def delete_browser_session_file(

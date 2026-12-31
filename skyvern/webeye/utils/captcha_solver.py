@@ -168,6 +168,8 @@ class ChallengeOutcome:
             receipt["landed_unread"] = "true" if self.landed_on.unread else "false"
         if self.turnstiles:
             receipt["turnstiles"] = turnstile_phrases(self.turnstiles)
+        if self.other_captchas:
+            receipt["other_captchas"] = "; ".join(self.other_captchas)
         return receipt
 
     @property
@@ -1074,23 +1076,34 @@ async def _rendered_frames(page: Page | RecordingPage, log: _SolveLog) -> Challe
 
 
 async def _captchas_beside_cloudflare(page: Page | RecordingPage, log: _SolveLog) -> tuple[str, ...]:
-    """The captchas beside a Cloudflare widget that passed without a click: a checkbox the ladder tried, each reCAPTCHA
-    that is more than a passive badge, with its state, and a vendor's frame that is on screen or was not measured."""
-    found = ["a captcha checkbox"] if any(attempt.startswith("dom_checkbox") for attempt in log.attempts) else []
+    """The captchas beside a Cloudflare widget that has passed: a checkbox in the page that the ladder tried, and the
+    ones in other frames."""
+    found = []
+    if any(attempt.startswith("dom_checkbox") for attempt in log.attempts) and await _has_presented_match(
+        page.locator(_CAPTCHA_CHECKBOX_SELECTOR), None
+    ):
+        found.append("a captcha checkbox")
     frames = _child_frames(page, beside_cloudflare=True)
-    anchors = [
-        frame
-        for frame in frames
-        if _is_trusted_recaptcha_anchor_url(frame.url) and not is_passive_recaptcha_badge(frame.url)
-    ]
-    checked = await asyncio.gather(*(_anchor_checked(anchor.locator("#recaptcha-anchor")) for anchor in anchors))
-    found += [_RECAPTCHA_STATES[state] for state in checked]
-    reading = await challenge_frame_reading([frame for frame in frames if frame not in anchors])
-    if reading.vendor is not None:
-        found.append(f"a captcha frame ('{reading.vendor}')")
-    elif reading.unmeasured:
-        found.append("possibly a captcha frame that could not be measured")
+    in_frames = await asyncio.gather(*(_captcha_in(frame) for frame in frames))
+    # The page can move on after the pass, and its frames go with it.
+    found += [captcha for frame, captcha in zip(frames, in_frames, strict=True) if captcha and not frame.is_detached()]
     return tuple(dict.fromkeys(found))
+
+
+async def _captcha_in(frame: Frame) -> str | None:
+    """A reCAPTCHA that is not hidden and more than a passive badge, with its state, or a vendor's frame that is on
+    screen or was not measured."""
+    if _is_trusted_recaptcha_anchor_url(frame.url) and not is_passive_recaptcha_badge(frame.url):
+        # The on-screen measurement below would also leave out a reCAPTCHA below the fold, which is still open.
+        with contextlib.suppress(Exception):
+            async with asyncio.timeout(1.0):
+                if not await (await frame.frame_element()).is_visible():
+                    return None
+        return _RECAPTCHA_STATES[await _anchor_checked(frame.locator("#recaptcha-anchor"))]
+    reading = await challenge_frame_reading([frame])
+    if reading.vendor is not None:
+        return f"a captcha frame ('{reading.vendor}')"
+    return "possibly a captcha frame that could not be measured" if reading.unmeasured else None
 
 
 async def _click_directly(target: Locator | ElementHandle) -> None:
@@ -1337,15 +1350,16 @@ async def _solve_challenge_ladder_impl(
             if check is None:
                 log.drop("extension")
             elif check.found and check.solved:
+                log.extension_label = check.label
                 another_open = False
-                if check.passed_by_itself:
+                if check.passed_by_itself is not None:
                     log.other_captchas = await _captchas_beside_cloudflare(page, log)
+                if check.passed_by_itself:
                     # A reCAPTCHA can show checked after a click of ours that earned no confirmed token.
                     another_open = log.clicked_checkbox or not {_CHECKED_RECAPTCHA}.issuperset(log.other_captchas)
                 if not another_open:
                     log.end("solved")
                     return "extension", None
-                log.extension_label = check.label
                 log.end("passed_by_itself")
             elif check.unfinished and check.found:
                 log.extension_label = check.label

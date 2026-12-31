@@ -1,4 +1,5 @@
 import { Status } from "@/api/types";
+import { statusIsAFailureType } from "@/routes/tasks/types";
 import {
   buildSpreadsheetUrl,
   columnLettersToIndex,
@@ -18,7 +19,6 @@ import {
   filenameForDownloadedFileUrl,
   getBlockDownloadedFileUrls,
 } from "../../workflowRun/blockDownloadedFiles";
-import { describeCodeBlockFailure } from "../../workflowRun/codeBlockFailure";
 import {
   isTruncationMarker,
   keptFields,
@@ -27,7 +27,7 @@ import {
 import { getConditionalEvaluationError } from "../../workflowRun/workflowTimelineUtils";
 import { isEmptyRunValue } from "../runProjections";
 import { maskAddress, STORAGE_LABEL } from "./blockCardPrompt";
-import { requestedHost } from "./blockFailure";
+import { failureOf, requestedHost } from "./blockFailure";
 import {
   type BlockReader,
   type BlockSource,
@@ -39,6 +39,7 @@ import {
   inWords,
   jsonOf,
   listOf,
+  NOTHING_TOLD,
   type PagedFile,
   pagesPath,
   recordOf,
@@ -57,6 +58,7 @@ import {
 } from "./blockResult";
 import { textsIn } from "./pageMarks";
 import { pruneBlockOutput, type PrunedOutput } from "./pruneBlockOutput";
+import { handsOverAnswer } from "./stepAnswers";
 
 function partsOf(...parts: Array<ResultPart | null>): Array<ResultPart> {
   return parts.flatMap((part) => part ?? []);
@@ -327,6 +329,7 @@ export const readExtraction: BlockReader = (source) => {
     ? ownFile(source, output.export)
     : null;
   return {
+    value: output.extracted_information,
     tag: content?.size ?? null,
     sentence: at(
       `${content?.size ?? "No values"} found`,
@@ -373,9 +376,7 @@ export const readDownload: BlockReader = (source) => {
     tag: files.length > 0 ? size : null,
     sentence: source.block.output ? `${size} downloaded` : undefined,
     made: partsOf(filesPart(files)),
-    // After a failure the big pane keeps the page of the website where the block stopped.
-    pages:
-      source.block.status === Status.Completed ? pagesOf(files, source) : [],
+    pages: pagesOf(files, source),
   };
 };
 
@@ -793,31 +794,16 @@ function savedByCode(source: BlockSource): {
 
 export const readCode: BlockReader = (source) => {
   const { block } = source;
-  const { code, prompt } = settingsOf(source);
+  const { prompt } = settingsOf(source);
   const { files, returned } = savedByCode(source);
   if (block.status !== Status.Completed) {
-    const { line, sourceLine } = describeCodeBlockFailure(block) ?? {};
-    // The server masks each word of the line that also came in as a value, and the agent's own code has it whole.
-    const own = line ? filledIn(code)?.split("\n")[line - 1]?.trim() : null;
-    return {
-      made: partsOf(
-        sourceLine
-          ? {
-              kind: "code",
-              label: line ? `Line ${line}` : undefined,
-              code: own || sourceLine,
-              language: "python",
-              firstLine: line ?? undefined,
-            }
-          : null,
-        filesPart(files),
-      ),
-    };
+    return { made: partsOf(filesPart(files)) };
   }
   const given = partsOf(textPart(filledIn(prompt)));
   const content = contentOf(returned);
   const saved = files.length > 0 ? counted(files.length, "file") : null;
   return {
+    value: returned,
     tag: content?.size ?? saved,
     sentence:
       saved && !content
@@ -867,14 +853,53 @@ export const readHttp: BlockReader = (source) => {
     };
   }
   const status = numberOf(output.status_code);
-  if (status === null) return { given };
+  const failed =
+    block.status !== null && statusIsAFailureType({ status: block.status });
+  const reason =
+    block.status === Status.Completed ? null : textOf(block.failure_reason);
+  // The server writes "HTTP 503 (after 3 tries): the answer" or "Request timed out after 30 seconds (after 3 tries)",
+  // and the pane has its own words for what stands before the tries.
+  const [, tries = "", answer] =
+    /^\s*(?:HTTP\s+\d{3}\b|Request timed out after \d+ seconds)(\s\(after \d+ tries\))?:?\s*([\s\S]*)$/i.exec(
+      reason ?? "",
+    ) ?? [];
+  if (status === null || status === 0) {
+    if (!failed) return { given };
+    const { sentence, detail } = failureOf(source);
+    return {
+      given,
+      sentence: `${sentence}${tries}`,
+      detail: textOf(
+        answer ?? (detail?.trim() === sentence.trim() ? null : detail),
+      ),
+    };
+  }
+  const body = recordOf(output.response_body);
+  const error = recordOf(body.error);
+  const detail = failed
+    ? (textOf(body.message) ??
+      textOf(body.error_description) ??
+      textOf(body.error) ??
+      textOf(error.message) ??
+      textOf(body.detail) ??
+      textOf(body.title))
+    : null;
+  const messageOnly =
+    detail !== null &&
+    Object.keys(body).length === 1 &&
+    (!isRecord(body.error) || Object.keys(error).length === 1);
+  // An old run saved its body under another name, and the server cuts a large one out.
+  const bodyStands =
+    output.response_body !== undefined &&
+    !isTruncationMarker(output.response_body);
   return {
     tag: String(status),
-    sentence: `${httpStatusText(status)} from ${host}`,
+    sentence: `${httpStatusText(status)} from ${host}${tries}`,
     detail:
-      block.status === Status.Completed ? null : textOf(block.failure_reason),
+      detail ??
+      (answer === undefined ? reason : bodyStands ? null : textOf(answer)),
     given,
-    made: partsOf(bodyPart(output.response_body)),
+    made: messageOnly ? [] : partsOf(bodyPart(output.response_body)),
   };
 };
 
@@ -891,14 +916,14 @@ export const readTextPrompt: BlockReader = ({ block, inputs }) => {
 
 export const readAgent: BlockReader = ({ block, inputs }) => {
   const output = recordOf(block.output);
-  const steps =
-    block.tool_calls?.length ??
-    (Array.isArray(output.tool_calls)
-      ? output.tool_calls.length
-      : (numberOf(output.tool_calls) ?? 0));
+  const calls = block.tool_calls ?? output.tool_calls;
+  const steps = Array.isArray(calls)
+    ? calls.filter((call) => !handsOverAnswer(call)).length
+    : (numberOf(calls) ?? 0);
   const content = contentOf(output.output);
   const completed = block.status === Status.Completed;
   return {
+    value: output.output,
     tag: steps > 0 ? counted(steps, "step") : null,
     sentence: completed
       ? `${content ? "Answer" : "No answer"}${steps > 0 ? ` after ${counted(steps, "step")}` : ""}`
@@ -1022,7 +1047,7 @@ export const readValidation: BlockReader = ({ block }) => {
     tag: passed
       ? "Passed"
       : block.status === Status.Terminated
-        ? "Did not pass"
+        ? "Didn't pass"
         : null,
     // The server keeps the newest action first.
     sentence: passed
@@ -1050,6 +1075,7 @@ export const readApproval: BlockReader = ({ block, inputs }) => {
   const yes = textOf(block.positive_descriptor) ?? "Approve";
   const no = textOf(block.negative_descriptor) ?? "Reject";
   return {
+    decidedBy: who,
     tag: approved ? yes : null,
     sentence: approved
       ? who
@@ -1168,7 +1194,7 @@ export const readAppAction: BlockReader = (source) => {
     sentence: completed
       ? action
         ? `${action.name} completed in ${action.app}`
-        : "The action completed"
+        : NOTHING_TOLD.done
       : undefined,
     given,
     made: contentOf(block.output)?.parts ?? [],

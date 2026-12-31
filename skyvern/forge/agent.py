@@ -165,7 +165,7 @@ from skyvern.forge.sdk.api.llm.schema_validator import (
     validate_and_fill_extraction_result,
 )
 from skyvern.forge.sdk.api.llm.ui_tars_llm_caller import UITarsLLMCaller
-from skyvern.forge.sdk.api.llm.us_only import require_us_only_route, run_us_only_llm_key
+from skyvern.forge.sdk.api.llm.us_only import run_us_only_llm_key
 from skyvern.forge.sdk.api.llm.utils import (
     llm_response_log_metadata,
     takes_openai_cache_marks,
@@ -213,6 +213,7 @@ from skyvern.forge.sdk.core.skyvern_context import (
     normalize_multi_field_totp_code,
     redact_multi_field_totp_element_data,
 )
+from skyvern.forge.sdk.db import unstored_run_texts
 from skyvern.forge.sdk.db.datetime_utils import naive_utc_now
 from skyvern.forge.sdk.db.enums import TaskType
 from skyvern.forge.sdk.db.exceptions import NotFoundError
@@ -284,13 +285,18 @@ from skyvern.forge.sdk.workflow.models.block import (
     _is_goto_only,
     _runs_task_v3,
 )
-from skyvern.forge.sdk.workflow.models.credential_release import CredentialReleaseGuard
+from skyvern.forge.sdk.workflow.models.credential_release import ArmedSecret, CredentialReleaseGuard
 from skyvern.forge.sdk.workflow.models.parameter import WorkflowParameter, WorkflowParameterType
 from skyvern.forge.sdk.workflow.models.validators import normalize_blank_totp_identifier
 from skyvern.forge.sdk.workflow.models.workflow import Workflow, WorkflowRun, WorkflowRunStatus
-from skyvern.forge.sdk.workflow.page_derived_templates import NO_RENDER_RECORD, UNVERIFIED_ROOT_CLASSES
+from skyvern.forge.sdk.workflow.page_derived_templates import (
+    NO_RENDER_RECORD,
+    UNVERIFIED_ROOT_CLASSES,
+    PageDerivedRender,
+    owner_render,
+)
 from skyvern.forge.taskv3 import input_dispatch
-from skyvern.forge.taskv3.earlier_blocks import read_block_record
+from skyvern.forge.taskv3.earlier_blocks import read_block_record, true_condition_of
 from skyvern.forge.taskv3.goal_check import (
     BLOCK_COMPLETION_CHECK_PROMPT_NAME,
     GOAL_CHECK_PROMPT_NAME,
@@ -310,7 +316,6 @@ from skyvern.forge.taskv3.loop import (
     UnsavedDownloads,
     UntoldDownloads,
     dialogs_across_contexts,
-    offered_error_codes,
     submissions_across_contexts,
 )
 from skyvern.forge.taskv3.new_account_password import with_new_account_password, with_password_record
@@ -1592,8 +1597,11 @@ def _represent_literals_as_new_placeholders(
         if isinstance(value, str):
             if workflow_run_context.find_secret_placeholder_for_value(value) is None:
                 return value
+            # The page that such text has to match shows no placeholder.
+            if workflow_run_context.is_text_made_from_usernames(value):
+                return value
             if value not in minted:
-                minted[value] = workflow_run_context.register_secret_value(value)
+                minted[value] = workflow_run_context.register_secret_form(value, value)
             return minted[value]
         if isinstance(value, dict):
             return {key: swap(item) for key, item in value.items()}
@@ -1674,26 +1682,32 @@ def recovery_credential_release_guard(
         return None
     workflow_run_context = app.WORKFLOW_CONTEXT_MANAGER.get_workflow_run_context(task.workflow_run_id)
     guard = CredentialReleaseGuard(workflow_run_id=task.workflow_run_id, block_label=task.title)
-    for key in parameter_keys:
-        tested_url = workflow_run_context.credential_tested_urls.get(key)
+
+    def secrets_of(key: str) -> list[Any]:
         fields = workflow_run_context.get_value_or_none(key)
-        secrets = (
-            [
-                workflow_run_context.get_original_secret_value_or_none(placeholder)
-                for field, placeholder in fields.items()
-                if field not in NON_SECRET_CREDENTIAL_FIELDS
-            ]
-            if isinstance(fields, dict)
-            else []
-        )
-        armed = guard.arm_login(
+        if not isinstance(fields, dict):
+            return []
+        return [
+            workflow_run_context.get_original_secret_value_or_none(placeholder)
+            for field, placeholder in fields.items()
+            if field not in NON_SECRET_CREDENTIAL_FIELDS
+        ]
+
+    def arm(key: str, secrets: list[Any]) -> list[ArmedSecret]:
+        return guard.arm_login(
             secrets,
             key,
-            tested_url=tested_url,
+            tested_url=workflow_run_context.credential_tested_urls.get(key),
             vault_sites=workflow_run_context.bitwarden_login_sites.get(key),
             enforce_vault_sites=enforce_vault_sites,
             extra_site_urls=workflow_run_context.credential_extra_site_urls.get(key, ()),
         )
+
+    enforced_values: set[str] = set()
+    for key in parameter_keys:
+        secrets = secrets_of(key)
+        armed = arm(key, secrets)
+        enforced_values.update(entry.secret_value for entry in armed if entry.enforced)
         if not any(entry.enforced for entry in armed):
             if refuse_siteless:
                 for secret in secrets:
@@ -1701,12 +1715,17 @@ def recovery_credential_release_guard(
             LOG.info(
                 "taskv3_credential_release_unarmed",
                 parameter_key=key,
-                has_tested_url=bool(tested_url),
+                has_tested_url=bool(workflow_run_context.credential_tested_urls.get(key)),
                 observed=bool(armed),
                 refused_everywhere=refuse_siteless,
                 task_id=task.task_id,
                 workflow_run_id=task.workflow_run_id,
             )
+    # A value that another credential of the run holds too may also go to that one's sites. Only values already held
+    # to a site are added, so this never refuses more.
+    for key in run_credential_parameter_keys(task.workflow_run_id):
+        if key not in parameter_keys and (shared := [value for value in secrets_of(key) if value in enforced_values]):
+            arm(key, shared)
     if not guard.is_armed:
         return None
     guard.log_armed()
@@ -2063,12 +2082,9 @@ async def _read_task_v3_llm_name_override(
 
 
 async def _resolve_task_v3_llm_key(task: Task) -> tuple[str, RunArm | None]:
-    """Resolve Task V3's LLM key and the route arm applied to it; explicit keys keep their key and no arm."""
-    if explicit_key := task.llm_key:
-        require_us_only_route(explicit_key)
-        return explicit_key, None
-    if default_key := run_us_only_llm_key():
-        return default_key, None
+    """Resolve Task V3's LLM key and the route arm applied to it; explicit keys keep their model and no arm."""
+    if chosen_key := task.llm_key or run_us_only_llm_key():
+        return LLMAPIHandlerFactory.us_only_key_for_run(chosen_key), None
     # get_task builds Task without workflow_permanent_id; the run context is the reliable source.
     context = skyvern_context.current()
     workflow_permanent_id = task.workflow_permanent_id or (context.workflow_permanent_id if context else None)
@@ -3345,6 +3361,7 @@ class ForgeAgent:
             browser_session_id=workflow_run.browser_session_id,
             download_timeout=task_block.download_timeout,
             include_extracted_text=task_block.include_extracted_text,
+            stores_only_decision=task_block._stores_only_decision,
         )
         LOG.info(
             "Created a new task for workflow run",
@@ -3576,6 +3593,7 @@ class ForgeAgent:
         from skyvern.forge.taskv3.goal_composition import (
             GoalDirectives,
             compose_goal,
+            customer_texts,
             goal_sources,
             present_page_derived,
             render_block_context,
@@ -3651,9 +3669,8 @@ class ForgeAgent:
         )
         parameters = coerce_v3_parameters(task.navigation_payload)
         swapped_literal_tokens: frozenset[str] = frozenset()
-        # The model always sees a placeholder for a payload value equal to a secret, as with the step engine. With Mask
-        # Secrets off it is a newly registered token judged as a literal; any token already in the task's text stays a
-        # credential token. Only for tasks that get resolve_typed_text, which turns the placeholder back into the value.
+        # A payload value equal to a secret becomes a placeholder; with Mask Secrets off, that is a new token judged as a
+        # literal, and text made only from a username stays text. Only for tasks that can turn a placeholder back.
         if (task_block is not None or workflow_owned_recovery) and workflow_run_context is not None:
             if app.WORKFLOW_CONTEXT_MANAGER.secret_redaction_enabled_for_run(task.workflow_run_id):
                 parameters = workflow_run_context.represent_plaintext_secrets_as_placeholders(parameters)
@@ -3770,7 +3787,7 @@ class ForgeAgent:
         # A condition check and a page-free validation judge what they are given, and act on no page.
         if task_block is not None and not page_free_validation and not task_block.is_internal_evaluation:
             try:
-                block_record = await read_block_record(task)
+                block_record = await read_block_record(task, true_condition_of(task, task_block, start_page))
             except Exception as exc:
                 # No exc_info: the frames below hold the run's secrets.
                 LOG.warning(
@@ -3807,25 +3824,30 @@ class ForgeAgent:
             # Validation only: that is the task type whose criteria a decision-maker weighs against
             # each other in both engines, and the only one this was measured on (SKY-16193).
             criteria_precedence=task.task_type == TaskType.validation,
-            error_codes=offered_error_codes(task.error_code_mapping),
             framing=framing,
             earlier_blocks=block_record,
             code_progress=recovery_code_progress,
+            branch_check=task_block is not None and task_block.is_branch_check,
         )
         goal = compose_goal(goal_fields["navigation_goal"] or "", directives)
-        # The codes say how the run may end, never what to answer, and nothing records whether a description's template
-        # read a page. The answer audit takes this goal as the owner's instructions, so no check reads the codes.
-        # Nor the earlier blocks' record: it holds page text, and what an earlier block did proves nothing of this one.
-        checks_goal = compose_goal(
-            goal_fields["navigation_goal"] or "", replace(directives, error_codes=None, earlier_blocks=None)
-        )
+        # No check reads the earlier blocks' record: it holds page text, and what an earlier block did proves nothing of
+        # this one.
+        checks_goal = compose_goal(goal_fields["navigation_goal"] or "", replace(directives, earlier_blocks=None))
         block_renders = task_block.page_derived_renders if task_block is not None else {}
+
+        def without_record(text: str) -> PageDerivedRender:
+            # Outside a workflow the caller wrote every field.
+            return NO_RENDER_RECORD if task.workflow_run_id else owner_render(text)
+
         page_derived_renders = {
             # Hidden as in the task row, which a render has to match to be trusted.
-            name: replace(render, segments=skyvern_context.redact_new_account_passwords(render.segments))
+            name: replace(
+                render,
+                segments=skyvern_context.redact_new_account_passwords(render.segments),
+                strict_segments=skyvern_context.redact_new_account_passwords(render.strict_segments),
+            )
             for name, value in goal_fields.items()
-            if value
-            and (render := block_renders.get(name, NO_RENDER_RECORD if task.workflow_run_id else None)) is not None
+            if value and (render := block_renders.get(name) or without_record(value))
         }
         presented_fields = {
             name: shown
@@ -3837,8 +3859,12 @@ class ForgeAgent:
             if workflow_run_context is not None and task.workflow_system_prompt
             else {}
         )
-        # Only the answer audit reads the goal by author. The acting model and the task row keep the raw goal; the
-        # completion judge and the re-ask read `checks_goal`.
+        system_prompt_render = without_record(task.workflow_system_prompt or "")
+        if workflow_run_context is not None and task.workflow_system_prompt:
+            notes_label = (task_block._notes_label or task_block.label) if task_block is not None else None
+            system_prompt_render = workflow_run_context.system_prompt_render(task.workflow_system_prompt, notes_label)
+        # Only the answer audit and the password tool read the goal by author. The acting model and the task row keep the
+        # raw goal; the completion judge and the re-ask read `checks_goal`.
         audit_goal_sources = goal_sources(goal_fields, presented_fields) if presented_fields else None
         if presented_fields or system_prompt_page_roots:
             withheld = {
@@ -3993,6 +4019,12 @@ class ForgeAgent:
 
         staged_downloads: set[str] = _StagedDownloads()
 
+        def _start_url_files() -> set[str]:
+            if start_url_download is None or workflow_download_directory is None:
+                return set()
+            landed = list_files_in_directory(workflow_download_directory, attempt_started_at=attempt_started_at)
+            return {Path(path).name for path in new_downloads(landed, start_url_download.baseline)}
+
         # Frozen before the first action so a provider file an earlier block left is never this block's.
         provider_recovery: ProviderDownloadRecovery | None = None
         provider_source = (
@@ -4012,6 +4044,7 @@ class ForgeAgent:
                     if context is browser_state.browser_context
                     else None
                 ),
+                own_files=_start_url_files,
             )
             # A file that landed while the provider baseline was awaited predates this block's first action,
             # whether or not the baseline read succeeded; a start URL's own download is this block's.
@@ -4309,9 +4342,9 @@ class ForgeAgent:
             async def _download_until(arrived: Callable[[], Awaitable[bool]]) -> None:
                 deadline = time.monotonic() + min(no_signal_seconds, loop_deadline_at - time.monotonic())
                 while not await arrived() and not await _should_cancel():
-                    # A vendor session keeps the file, so no arrival shows here. The browser beginning a download is
-                    # the signal, and download_wait then reads the file back.
-                    if provider_recovery is not None and provider_recovery.download_began():
+                    # A vendor session keeps the file, so no arrival shows here. The browser's download ending without
+                    # a file is the signal, and download_wait then reads the file back.
+                    if provider_recovery is not None and provider_recovery.download_lost():
                         return
                     remaining = deadline - time.monotonic()
                     if remaining <= 0:
@@ -4646,7 +4679,7 @@ class ForgeAgent:
             if pre_submit_ring is None:
                 return
 
-            async def _write(kind: str, data: bytes) -> str:
+            async def _write(kind: str, data: bytes) -> str | None:
                 artifact_type = ArtifactType.HTML_PRE_SUBMIT if kind == "html" else ArtifactType.SCREENSHOT_PRE_SUBMIT
                 return await app.ARTIFACT_MANAGER.create_artifact(step=step, artifact_type=artifact_type, data=data)
 
@@ -4866,6 +4899,9 @@ class ForgeAgent:
                 deadline_at=loop_deadline_at,
                 asks_person=asks_person,
             )
+            if directives.branch_check:
+                # Signing in is a block's work. A check can't type a code, and a link takes it to another page.
+                auth_tools, auth_guidance = [], ""
             # Offered on any page-aware run (a captcha can appear mid-run, so there is no build-time
             # source to gate on); solving routes through the AGENT_FUNCTION seam (OSS no-op, cloud solves).
             # Withheld in page-free mode: like browser_tools, a page-operating tool must not be offered
@@ -4993,6 +5029,7 @@ class ForgeAgent:
                 has_navigation_goal=bool(task.navigation_goal),
                 error_code_mapping=task.error_code_mapping,
                 extraction_requested=extraction_requested,
+                branch_check=directives.branch_check,
                 # Only the customer's own instructions can define what counts as done. Auth and captcha
                 # guidance are how-to, and the judge is told an outcome its instructions allow is no
                 # contradiction.
@@ -5008,6 +5045,10 @@ class ForgeAgent:
                 ),
                 unlisted_reask_instructions_untrusted=bool(system_prompt_page_roots),
                 goal_sources=audit_goal_sources,
+                customer_texts=customer_texts(
+                    {**goal_fields, "workflow_system_prompt": task.workflow_system_prompt},
+                    {**page_derived_renders, "workflow_system_prompt": system_prompt_render},
+                ),
                 checks_goal=checks_goal,
                 terminate_premise_check=not is_custom_llm_key(llm_caller.original_llm_key),
                 # Unfenced across both populations, unlike the settle probe above: that fence exists
@@ -5062,6 +5103,7 @@ class ForgeAgent:
                 uses_cell_downloads=lambda: (
                     browser_state.browser_artifacts.download_binding is DownloadBinding.CELL_SESSION
                 ),
+                download_tally=lambda: download_tally_for_context(browser_state.browser_context),
                 session_downloads=session_downloads,
                 download_settle=download_settle,
                 held_download_copies=provider_recovery,
@@ -11487,6 +11529,8 @@ class ForgeAgent:
                 if task.workflow_run_id is None:
                     cleanup_context.clear_multi_field_totp_state(task.task_id)
                     cleanup_context.clear_multi_field_totp_rejection(task.task_id)
+            if task.workflow_run_id is None:
+                unstored_run_texts.forget([task.task_id])
 
     async def _clean_up_task(
         self,
@@ -12326,6 +12370,8 @@ class ForgeAgent:
             browser_session_id,
             task.organization_id,
         )
+        if browser_state and not app.AGENT_FUNCTION.may_record_runs(task.organization_id):
+            return HarEvidence.unavailable(HarEvidenceAvailability.not_collected)
         if browser_state:
             # Only remux via ffmpeg when the browser was actually closed — otherwise
             # the recording file is still open (persistent/remote sessions) and the

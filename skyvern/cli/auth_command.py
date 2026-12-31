@@ -85,6 +85,13 @@ class _CallbackHandler(http.server.BaseHTTPRequestHandler):
             self.send_error(403, "Invalid state parameter")
             return
 
+        if data.get("cancelled"):
+            # The browser stays on the sign-in page, which says that the sign-in was canceled.
+            self.send_response(204)
+            self.end_headers()
+            self.server.received_event.set()  # type: ignore[attr-defined]
+            return
+
         api_key_values = data.get("api_key", [])
         if not api_key_values or not api_key_values[0]:
             self.send_error(400, "Missing api_key")
@@ -143,7 +150,8 @@ def run_signup(
 
     try:
         expires_at = int(time.time()) + timeout
-        auth_url = f"{base_url.rstrip('/')}/cli-auth?port={port}&state={state}&expires_at={expires_at}"
+        # can_cancel: older versions answer a cancel with an error page and go on waiting.
+        auth_url = f"{base_url.rstrip('/')}/cli-auth?port={port}&state={state}&expires_at={expires_at}&can_cancel=1"
         console.print("Opening your browser to sign in to Skyvern...")
         console.print(
             "This step needs a person: sign in, add a card once to start the 14-day free trial, then click Authorize."
@@ -165,7 +173,7 @@ def run_signup(
         email = result["email"]
 
         if not api_key:
-            console.print(f"[red]The browser sent no API key. Run `{command}` again.[/red]")
+            console.print(f"[red]Sign-in canceled in the browser. To sign in later, run `{command}`.[/red]")
             raise typer.Exit(code=1)
     finally:
         server.shutdown()

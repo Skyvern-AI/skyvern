@@ -1,6 +1,9 @@
 import { Status } from "@/api/types";
 
-import { describeCodeBlockFailure } from "../../workflowRun/codeBlockFailure";
+import {
+  describeCodeBlockFailure,
+  formatCodeBlockErrorCode,
+} from "../../workflowRun/codeBlockFailure";
 import { formatFailureReason } from "../../workflowRun/failureReasonFormat";
 import {
   type BlockSource,
@@ -11,6 +14,8 @@ import {
   settingsOf,
   textOf,
 } from "./blockResult";
+import { codeFailureAdvice } from "./failureTips";
+import { plainCodeError } from "./plainCodeError";
 
 type BlockFailure = { sentence: string; detail: string | null };
 
@@ -87,15 +92,48 @@ function withoutReason(status: Status | null): string {
   return "The block failed and gave no reason";
 }
 
+// The headings of an error in the code that say nothing about its cause.
+const GENERAL_HEADINGS = ["unspecified", "user_code_error"].map(
+  formatCodeBlockErrorCode,
+);
+
+/** The line of the script that failed. Null if this version's script no longer shows it, as after a repair. */
+export function failedLineOf(
+  script: string | null | undefined,
+  line: number | null,
+  sourceLine: string | null,
+): string | null {
+  const text = line && script?.split(/\r\n?|\n/)[line - 1]?.trim();
+  if (!text) return null;
+  // The server keeps 300 characters of the line, and nothing of a line that a value was filled into.
+  const same = sourceLine
+    ? text.slice(0, 300).trim() === sourceLine.trim()
+    : text.includes("{{");
+  return same ? text : null;
+}
+
+/** Why a step failed, in one line. */
+export function failureLine(source: BlockSource): string {
+  const { sentence } = failureOf(source);
+  if (!GENERAL_HEADINGS.includes(sentence)) return sentence;
+  const [, own] =
+    /(?:Reason: |CodeBlock failed with )(.+)/.exec(
+      source.block.failure_reason ?? "",
+    ) ?? [];
+  return own?.replace(/[:\s]+$/, "") || sentence;
+}
+
 export function failureOf(source: BlockSource): BlockFailure {
   const { block } = source;
   const reason =
     textOf(block.failure_reason) ?? textOf(recordOf(block.output).reason);
   const inCode = describeCodeBlockFailure(block);
   if (inCode && !source.mailboxNeedsReconnect) {
+    const script = textOf(settingsOf(source).code);
+    const line = inCode.sourceLine ?? failedLineOf(script, inCode.line, null);
     return {
-      sentence: inCode.title,
-      detail: [reason, inCode.guidance].filter(Boolean).join("\n"),
+      sentence: plainCodeError(inCode, line),
+      detail: codeFailureAdvice(inCode, source.network),
     };
   }
   if (!reason) return { sentence: withoutReason(block.status), detail: null };

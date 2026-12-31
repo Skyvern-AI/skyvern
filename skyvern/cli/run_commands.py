@@ -728,7 +728,8 @@ def run_mcp(
         os.environ.setdefault("BROWSER_TYPE", "extension-connect")
     profile_sweep_thread: threading.Thread | None = None
     env_started_at = time.monotonic()
-    prepare_cli_runtime(intent=EnvIntent.CLOUD)
+    # Over HTTP, each caller sends a key of their own.
+    prepare_cli_runtime(intent=EnvIntent.CLOUD, uses_saved_key=transport == "stdio")
     try:
         from skyvern.library.local_browser_profile import (  # noqa: PLC0415
             sweep_local_browser_profiles_once_in_background,

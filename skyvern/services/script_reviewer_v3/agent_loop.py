@@ -34,6 +34,7 @@ import structlog
 
 from skyvern.forge.sdk.agents.loop_detection import detect_tool_loop
 from skyvern.forge.sdk.api.llm.api_handler_factory import LLMAPIHandlerFactory, LLMCaller
+from skyvern.forge.sdk.api.llm.us_only import run_us_only_llm_key
 from skyvern.services.script_reviewer_v3.budget import Budget, InvocationHandle
 from skyvern.services.script_reviewer_v3.decision import Decision
 from skyvern.services.script_reviewer_v3.redaction import redact_sensitive_value
@@ -188,7 +189,7 @@ async def run_agent_loop(
     ----------
     llm_caller
         A pre-built :class:`LLMCaller`. The caller is responsible for picking
-        the LLM key (currently :data:`V3_REVIEWER_MODEL`).
+        the LLM key (see :func:`v3_reviewer_llm_key`).
     system_prompt
         Static role + instructions injected as the system message.
     user_prompt
@@ -219,6 +220,19 @@ async def run_agent_loop(
     timeline: list[dict[str, Any]] = []
     terminal_names = registry.terminal_names(agent_kind)
     tools = registry.tool_schemas(agent_kind)
+    if run_us_only_llm_key():
+        # The organization's own model can be OpenAI's, which refuses the skills' Anthropic form.
+        tools = [
+            {
+                "type": "function",
+                "function": {
+                    "name": tool["name"],
+                    "description": tool["description"],
+                    "parameters": tool["input_schema"],
+                },
+            }
+            for tool in tools
+        ]
     sensitive_value = getattr(context, "value", None) if getattr(context, "value_is_sensitive", False) else None
     if not isinstance(sensitive_value, str):
         sensitive_value = None

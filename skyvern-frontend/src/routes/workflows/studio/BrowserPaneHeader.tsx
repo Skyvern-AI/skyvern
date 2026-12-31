@@ -1,4 +1,5 @@
 import {
+  CodeIcon,
   DotsHorizontalIcon,
   GlobeIcon,
   ImageIcon,
@@ -318,7 +319,38 @@ export function BrowserPaneViewPills() {
     : finishedRun && showsRunBrowser
       ? FINISHED_RUN_OWN_BROWSER_LABEL
       : undefined;
+  const frame =
+    view !== "live" ||
+    finishedRun ||
+    visuals.scrubbing ||
+    (visuals.running && visuals.blockResult?.frame?.always)
+      ? visuals.blockResult?.frame
+      : undefined;
   const entries = [
+    frame
+      ? {
+          value: "result" as const,
+          label: "Result",
+          title: undefined,
+          icon: <TableIcon className="size-3" />,
+        }
+      : null,
+    frame && visuals.blockResult?.script && !visuals.blockResult.view?.failed
+      ? {
+          value: "code" as const,
+          label: "Code",
+          title: undefined,
+          icon: <CodeIcon className="size-3" />,
+        }
+      : null,
+    frame?.picture && screenshotsAvailable
+      ? {
+          value: "screenshots" as const,
+          label: frame.picture,
+          title: undefined,
+          icon: <ImageIcon className="size-3" />,
+        }
+      : null,
     liveAvailable
       ? {
           value: "live" as const,
@@ -339,7 +371,7 @@ export function BrowserPaneViewPills() {
           icon: <PlayIcon className="h-3 w-3" />,
         }
       : null,
-    screenshotsAvailable
+    screenshotsAvailable && !frame
       ? {
           value: "screenshots" as const,
           label: showsBlockResult ? "Outputs" : "Screenshots",

@@ -119,6 +119,7 @@ async def prepare_workflow(
     block_scoped: bool = False,
     created_by: str | None = None,
     refuse_unusable_parameters_before_create: bool = False,
+    event_inputs: str | None = None,
 ) -> WorkflowRun:
     """
     Prepare a workflow to be run.
@@ -150,6 +151,7 @@ async def prepare_workflow(
         block_scoped=block_scoped,
         created_by=created_by,
         refuse_unusable_parameters_before_create=refuse_unusable_parameters_before_create,
+        event_inputs=event_inputs,
     )
     return workflow_run
 
@@ -182,6 +184,7 @@ async def _prepare_workflow(
     post_dispatch_effects: list[Callable[[], Awaitable[None]]] | None = None,
     integration_platform: str | None = None,
     run_parameter_values: dict[str, dict[str, t.Any]] | None = None,
+    event_inputs: str | None = None,
 ) -> tuple[WorkflowRun, Workflow]:
     if template and workflow_id not in await app.STORAGE.retrieve_global_workflows():
         raise InvalidTemplateWorkflowPermanentId(workflow_permanent_id=workflow_id)
@@ -230,6 +233,7 @@ async def _prepare_workflow(
             workflow=workflow,
             post_dispatch_effects=post_dispatch_effects,
             run_parameter_values=run_parameter_values,
+            event_inputs=event_inputs,
         )
         if workflow_run.otp_request_id is not None:
             strict_run.workflow_run_id = workflow_run.workflow_run_id
@@ -274,6 +278,7 @@ async def run_workflow(
     refuse_unusable_parameters_before_create: bool = False,
     workflow_run_id: str | None = None,
     enroll_child_in_retries: bool = False,
+    event_inputs: str | None = None,
 ) -> WorkflowRun:
     workflow_run, _ = await run_workflow_returning_owned_workflow(
         workflow_id=workflow_id,
@@ -299,6 +304,7 @@ async def run_workflow(
         refuse_unusable_parameters_before_create=refuse_unusable_parameters_before_create,
         workflow_run_id=workflow_run_id,
         enroll_child_in_retries=enroll_child_in_retries,
+        event_inputs=event_inputs,
     )
     return workflow_run
 
@@ -327,6 +333,7 @@ async def run_workflow_returning_owned_workflow(
     refuse_unusable_parameters_before_create: bool = False,
     workflow_run_id: str | None = None,
     enroll_child_in_retries: bool = False,
+    event_inputs: str | None = None,
 ) -> tuple[WorkflowRun, Workflow | None]:
     # Fail fast before the run is prepared/persisted: reject a run-level browser_type this runtime
     # cannot honor with a 4xx, rather than accepting it and failing at launch. No-op when unset or on
@@ -384,6 +391,7 @@ async def run_workflow_returning_owned_workflow(
                 post_dispatch_effects=post_dispatch_effects,
                 run_parameter_values=run_parameter_values,
                 enroll_child_in_retries=enroll_child_in_retries,
+                event_inputs=event_inputs,
             )
             created_run_id = workflow_run.workflow_run_id
             if workflow_run.otp_request_id is not None:

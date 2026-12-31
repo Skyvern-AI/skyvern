@@ -1045,6 +1045,8 @@ class FakeWorkflowRunContext:
     reject_platform_smtp_template_references = WorkflowRunContext.reject_platform_smtp_template_references
     agent_unmasked_platform_secret_ids = staticmethod(set)
     login_identifier_secret_ids: frozenset[str] = frozenset()
+    username_secret_ids: frozenset[str] = frozenset()
+    true_condition = None
 
     def __init__(self, secrets: dict[str, str] | None = None) -> None:
         self.secrets = secrets or {}
@@ -1074,6 +1076,8 @@ class FakeWorkflowRunContext:
 
     def mask_secrets_in_data(self, data, mask="*****"):  # noqa: ANN001, ANN201
         return WorkflowRunContext.mask_secrets_in_data(self, data, mask)  # type: ignore[arg-type]
+
+    mask_secrets_in_output = mask_secrets_in_data
 
     async def register_output_parameter_value_post_execution(self, parameter, value):  # noqa: ANN001, ANN201
         return None

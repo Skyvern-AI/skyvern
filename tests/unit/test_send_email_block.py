@@ -782,6 +782,7 @@ def _paused_run_database() -> MagicMock:
     database.workflow_runs.create_or_update_workflow_run_output_parameter = AsyncMock()
     # An approved run ends the block's wait loop on its first check.
     database.workflow_runs.get_workflow_run = AsyncMock(return_value=MagicMock(status=WorkflowRunStatus.running))
+    database.tags.get_active_grouped_tags_for_run = AsyncMock(return_value={})
     return database
 
 
