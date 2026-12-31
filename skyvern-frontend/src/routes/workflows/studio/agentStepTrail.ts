@@ -93,7 +93,7 @@ export function toolCallTitle(call: AgentStepToolCall): string {
   return agentStepToolTitles[call.tool] ?? call.tool;
 }
 
-function parsedArguments(call: AgentStepToolCall): unknown {
+export function parsedArguments(call: AgentStepToolCall): unknown {
   try {
     return JSON.parse(call.arguments);
   } catch {

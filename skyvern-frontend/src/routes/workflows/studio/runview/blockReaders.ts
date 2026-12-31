@@ -19,7 +19,6 @@ import {
   filenameForDownloadedFileUrl,
   getBlockDownloadedFileUrls,
 } from "../../workflowRun/blockDownloadedFiles";
-import { describeCodeBlockFailure } from "../../workflowRun/codeBlockFailure";
 import {
   isTruncationMarker,
   keptFields,
@@ -40,6 +39,7 @@ import {
   inWords,
   jsonOf,
   listOf,
+  NOTHING_TOLD,
   type PagedFile,
   pagesPath,
   recordOf,
@@ -58,6 +58,7 @@ import {
 } from "./blockResult";
 import { textsIn } from "./pageMarks";
 import { pruneBlockOutput, type PrunedOutput } from "./pruneBlockOutput";
+import { handsOverAnswer } from "./stepAnswers";
 
 function partsOf(...parts: Array<ResultPart | null>): Array<ResultPart> {
   return parts.flatMap((part) => part ?? []);
@@ -328,6 +329,7 @@ export const readExtraction: BlockReader = (source) => {
     ? ownFile(source, output.export)
     : null;
   return {
+    value: output.extracted_information,
     tag: content?.size ?? null,
     sentence: at(
       `${content?.size ?? "No values"} found`,
@@ -374,9 +376,7 @@ export const readDownload: BlockReader = (source) => {
     tag: files.length > 0 ? size : null,
     sentence: source.block.output ? `${size} downloaded` : undefined,
     made: partsOf(filesPart(files)),
-    // After a failure the big pane keeps the page of the website where the block stopped.
-    pages:
-      source.block.status === Status.Completed ? pagesOf(files, source) : [],
+    pages: pagesOf(files, source),
   };
 };
 
@@ -794,31 +794,16 @@ function savedByCode(source: BlockSource): {
 
 export const readCode: BlockReader = (source) => {
   const { block } = source;
-  const { code, prompt } = settingsOf(source);
+  const { prompt } = settingsOf(source);
   const { files, returned } = savedByCode(source);
   if (block.status !== Status.Completed) {
-    const { line, sourceLine } = describeCodeBlockFailure(block) ?? {};
-    // The server masks each word of the line that also came in as a value, and the agent's own code has it whole.
-    const own = line ? filledIn(code)?.split("\n")[line - 1]?.trim() : null;
-    return {
-      made: partsOf(
-        sourceLine
-          ? {
-              kind: "code",
-              label: line ? `Line ${line}` : undefined,
-              code: own || sourceLine,
-              language: "python",
-              firstLine: line ?? undefined,
-            }
-          : null,
-        filesPart(files),
-      ),
-    };
+    return { made: partsOf(filesPart(files)) };
   }
   const given = partsOf(textPart(filledIn(prompt)));
   const content = contentOf(returned);
   const saved = files.length > 0 ? counted(files.length, "file") : null;
   return {
+    value: returned,
     tag: content?.size ?? saved,
     sentence:
       saved && !content
@@ -931,14 +916,14 @@ export const readTextPrompt: BlockReader = ({ block, inputs }) => {
 
 export const readAgent: BlockReader = ({ block, inputs }) => {
   const output = recordOf(block.output);
-  const steps =
-    block.tool_calls?.length ??
-    (Array.isArray(output.tool_calls)
-      ? output.tool_calls.length
-      : (numberOf(output.tool_calls) ?? 0));
+  const calls = block.tool_calls ?? output.tool_calls;
+  const steps = Array.isArray(calls)
+    ? calls.filter((call) => !handsOverAnswer(call)).length
+    : (numberOf(calls) ?? 0);
   const content = contentOf(output.output);
   const completed = block.status === Status.Completed;
   return {
+    value: output.output,
     tag: steps > 0 ? counted(steps, "step") : null,
     sentence: completed
       ? `${content ? "Answer" : "No answer"}${steps > 0 ? ` after ${counted(steps, "step")}` : ""}`
@@ -1062,7 +1047,7 @@ export const readValidation: BlockReader = ({ block }) => {
     tag: passed
       ? "Passed"
       : block.status === Status.Terminated
-        ? "Did not pass"
+        ? "Didn't pass"
         : null,
     // The server keeps the newest action first.
     sentence: passed
@@ -1090,6 +1075,7 @@ export const readApproval: BlockReader = ({ block, inputs }) => {
   const yes = textOf(block.positive_descriptor) ?? "Approve";
   const no = textOf(block.negative_descriptor) ?? "Reject";
   return {
+    decidedBy: who,
     tag: approved ? yes : null,
     sentence: approved
       ? who
@@ -1208,7 +1194,7 @@ export const readAppAction: BlockReader = (source) => {
     sentence: completed
       ? action
         ? `${action.name} completed in ${action.app}`
-        : "The action completed"
+        : NOTHING_TOLD.done
       : undefined,
     given,
     made: contentOf(block.output)?.parts ?? [],

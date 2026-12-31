@@ -109,7 +109,12 @@ export function useBrowserPaneView(): BrowserPaneViewState {
       prev.runId !== runId ||
       manualControlStarted
     ) {
-      if (!recordingDeepLink) {
+      const pickedStep =
+        prev.pinNonce !== pinNonce &&
+        activeParam === useRunViewStore.getState().pinnedFrameId &&
+        prev.activeParam === activeParam &&
+        !useRunViewStore.getState().pinnedAutomatically;
+      if (!recordingDeepLink || pickedStep) {
         setViewIntent("auto");
       }
     }
@@ -219,7 +224,10 @@ export function useBrowserPaneView(): BrowserPaneViewState {
   const { recordingAvailable, screenshotsAvailable } =
     resolveReplayAvailability(visuals);
 
+  const result = visuals.blockResult;
   const resolvedView = resolveBrowserPaneView({
+    resultAvailable: Boolean(result?.frame),
+    codeAvailable: Boolean(result?.script && !result.view?.failed),
     intent,
     recording: userDrivingDebugBrowser,
     scrubbing: visuals.scrubbing,
@@ -252,7 +260,10 @@ export function useBrowserPaneView(): BrowserPaneViewState {
   // only stays when the run ran there, while Ember or the user is working in it, or
   // when there is nothing to replay.
   const replayOffered =
-    recordingAvailable || screenshotsAvailable || visuals.screenshotsPending;
+    Boolean(result?.frame) ||
+    recordingAvailable ||
+    screenshotsAvailable ||
+    visuals.screenshotsPending;
   const hideDebugOnPastRun =
     explicit &&
     visuals.finalized &&
@@ -262,8 +273,9 @@ export function useBrowserPaneView(): BrowserPaneViewState {
     replayOffered &&
     liveSurface === "debug";
   // Same order as resolveBrowserPaneView's replay fallback.
-  const replayView =
-    visuals.recordingUrls.length > 0 && !visuals.failed
+  const replayView = result?.frame
+    ? "result"
+    : visuals.recordingUrls.length > 0 && !visuals.failed
       ? "recording"
       : screenshotsAvailable || visuals.screenshotsPending
         ? "screenshots"
@@ -280,7 +292,10 @@ export function useBrowserPaneView(): BrowserPaneViewState {
     view,
     setView,
     visuals,
-    blockResult: view === "screenshots" ? visuals.blockResult : null,
+    blockResult:
+      view === "result" || (view === "screenshots" && !result?.frame)
+        ? result
+        : null,
     runId,
     inspectingRun: explicit,
     debugBrowserSessionId,

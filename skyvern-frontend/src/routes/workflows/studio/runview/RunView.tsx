@@ -11,6 +11,7 @@ import {
   useParams,
   useSearchParams,
 } from "react-router-dom";
+import { usePostHog } from "posthog-js/react";
 
 import { Status, type DownloadedFileInfo } from "@/api/types";
 import { useActiveOrgId } from "@/store/ActiveOrgContext";
@@ -121,6 +122,7 @@ import {
   RunFailureLine,
 } from "./RunFailurePresentation";
 import { resolveEditorSelectionPin } from "./editorSelectionPin";
+import { frameOf } from "./blockViews";
 import { useBlockView } from "./useBlockView";
 import { resolveTimelineBlockJumpNodeId } from "./timelineBlockJump";
 
@@ -248,6 +250,7 @@ export function RunView({
   const { panes: studioPanes, openPane, preserveNextEntry } = useStudioPanes();
   const runPaneOpen = studioPanes.includes("overview");
   const docOnScreen = useDocOnScreen();
+  const postHog = usePostHog();
   const navigate = useNavigate();
   const location = useLocation();
   const [searchParams] = useSearchParams();
@@ -502,6 +505,12 @@ export function RunView({
       return;
     }
     if (desired) {
+      if (
+        next.get("view") === "recording" &&
+        !useRunViewStore.getState().pinnedAutomatically
+      ) {
+        next.delete("view");
+      }
       next.set("active", desired);
     } else {
       next.delete("active");
@@ -575,7 +584,10 @@ export function RunView({
   const finallyBlockLabel =
     workflowRun?.workflow?.workflow_definition?.finally_block_label ?? null;
   const landingSelectionId = useMemo(
-    () => resolveLandingSelectionId(frames, currentTimeline, finalized),
+    () =>
+      resolveLandingSelectionId(frames, currentTimeline, finalized, (block) =>
+        Boolean(frameOf(block)),
+      ),
     [frames, currentTimeline, finalized],
   );
   const lostProvider = lostMailbox(workflowRun?.failure_category);
@@ -722,7 +734,7 @@ export function RunView({
     blockResult &&
     blockResult.block.workflow_run_block_id === cardBlockId &&
     isPaneOnScreen?.("browser")
-      ? blockResult.pages === "none"
+      ? blockResult.frame?.draw === "file" || blockResult.pages === "none"
         ? "result"
         : "pages"
       : null;
@@ -732,7 +744,9 @@ export function RunView({
     visuals.blockResult.block.workflow_run_block_id === cardBlockId;
   const showPages = () => {
     openPane("browser");
-    setBrowserView("screenshots");
+    setBrowserView(
+      visuals.blockResult?.frame?.draw === "file" ? "result" : "screenshots",
+    );
   };
   const { ref: scrollRef, edges } = useScrollEdges(view);
   if (
@@ -1087,12 +1101,15 @@ export function RunView({
   const selectTimelineBlock = (block: WorkflowRunBlock) => {
     pinFrame(block.workflow_run_block_id);
     focusCanvasBlock(block);
+    postHog.capture("run.block.opened", { block_type: block.block_type });
   };
   const failureReason = formatFailureReason(
     workflowRun.failure_reason ?? "The run failed.",
   );
   const failureHeadline = codeFailure
-    ? codeFailure.title
+    ? cardBlockId === codeFailure.workflowRunBlockId && cardView?.failed
+      ? cardView.sentence
+      : codeFailure.title
     : failureReason.headline;
   const reasonInPane =
     inPane === "result" &&
