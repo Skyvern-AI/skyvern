@@ -1472,6 +1472,7 @@ export type RunFeedbackApiResponse = {
   reason: string | null;
   needs_support: boolean;
   submitted_by: string | null;
+  keeps_reason?: boolean;
   created_at: string;
   modified_at: string;
 };
