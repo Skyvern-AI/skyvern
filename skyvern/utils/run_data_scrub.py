@@ -683,7 +683,12 @@ def scrub_block_output(output: Any, workflow_run_id: str | None = None) -> Any:
         withheld_kept_keys=_BLOCK_OUTPUT_WITHHELD_KEPT_KEYS,
         redacted_inputs=False,
         # The output is the only place where the customer can read a password that the run made.
-        kept_values=skyvern_context.new_account_passwords().values(),
+        kept_values={
+            *skyvern_context.new_account_passwords().values(),
+            *app.WORKFLOW_CONTEXT_MANAGER.readable_usernames_for_run(
+                _resolve_redaction_workflow_run_id(workflow_run_id)
+            ),
+        },
     )
 
 

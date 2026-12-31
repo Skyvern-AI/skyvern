@@ -1598,8 +1598,11 @@ def _represent_literals_as_new_placeholders(
         if isinstance(value, str):
             if workflow_run_context.find_secret_placeholder_for_value(value) is None:
                 return value
+            # The page that such text has to match shows no placeholder.
+            if workflow_run_context.is_text_made_from_usernames(value):
+                return value
             if value not in minted:
-                minted[value] = workflow_run_context.register_secret_value(value)
+                minted[value] = workflow_run_context.register_secret_form(value, value)
             return minted[value]
         if isinstance(value, dict):
             return {key: swap(item) for key, item in value.items()}
@@ -3667,9 +3670,8 @@ class ForgeAgent:
         )
         parameters = coerce_v3_parameters(task.navigation_payload)
         swapped_literal_tokens: frozenset[str] = frozenset()
-        # The model always sees a placeholder for a payload value equal to a secret, as with the step engine. With Mask
-        # Secrets off it is a newly registered token judged as a literal; any token already in the task's text stays a
-        # credential token. Only for tasks that get resolve_typed_text, which turns the placeholder back into the value.
+        # A payload value equal to a secret becomes a placeholder; with Mask Secrets off, that is a new token judged as a
+        # literal, and text made only from a username stays text. Only for tasks that can turn a placeholder back.
         if (task_block is not None or workflow_owned_recovery) and workflow_run_context is not None:
             if app.WORKFLOW_CONTEXT_MANAGER.secret_redaction_enabled_for_run(task.workflow_run_id):
                 parameters = workflow_run_context.represent_plaintext_secrets_as_placeholders(parameters)

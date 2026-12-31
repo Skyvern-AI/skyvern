@@ -308,6 +308,28 @@ class WebSearchBlock(Block):
                 return redact_keys(data)
             return redact_keys(context.mask_secrets_in_data(data), self._registered_secret_values(context))
 
+        def sanitize_output(data: Any) -> Any:
+            if context is None:
+                return redact_keys(data)
+            hidden = [
+                value for value in context.secrets_hidden_in_output().values() if isinstance(value, str) and value
+            ]
+            return redact_keys(context.mask_secrets_in_output(data), hidden)
+
+        def block_output() -> dict[str, Any]:
+            # Failure texts hide login usernames too, so each is sanitized on its own. `errors` already is.
+            return sanitize_output(
+                _block_output(
+                    response,
+                    status,
+                    sanitize(failure_reason),
+                    category,
+                    errors,
+                    sanitize(available_keys),
+                    sanitize(render_failure),
+                )
+            )
+
         def template_failure(exc: Exception) -> None:
             nonlocal failure_reason, category, status, available_keys, render_failure
             if isinstance(exc, WebSearchError):
@@ -430,7 +452,7 @@ class WebSearchBlock(Block):
                                 + "Use an empty array for an array schema; otherwise, use its shape with empty collections "
                                 + "or short statements in its text fields.\n\n"
                                 + json.dumps(
-                                    sanitize(
+                                    sanitize_output(
                                         {"query": response.query, "results": response.results, **response.facts()}
                                     ),
                                     ensure_ascii=False,
@@ -443,7 +465,7 @@ class WebSearchBlock(Block):
                                     workflow_run_id,
                                     organization_id,
                                     workflow_run_block_id=workflow_run_block_id,
-                                    data_sanitizer=sanitize,
+                                    data_sanitizer=sanitize_output,
                                 )
                             except Exception as exc:  # noqa: BLE001
                                 failure_reason = (
@@ -535,17 +557,13 @@ class WebSearchBlock(Block):
             if errors and failure_reason is None:
                 status = BlockStatus.terminated
                 failure_reason = errors[0].reasoning
-            output = sanitize(
-                _block_output(response, status, failure_reason, category, errors, available_keys, render_failure)
-            )
+            output = block_output()
             failure_reason = sanitize(failure_reason)
         except Exception as exc:  # noqa: BLE001
             status = BlockStatus.failed
             failure_reason = f"The Search block stopped on an unexpected error ({type(exc).__name__})."
             category = FailureCategory.INFRASTRUCTURE_ERROR
-            output = sanitize(
-                _block_output(response, status, failure_reason, category, errors, available_keys, render_failure)
-            )
+            output = block_output()
 
         output = skyvern_context.show_new_account_passwords(output)
         if context is None:
