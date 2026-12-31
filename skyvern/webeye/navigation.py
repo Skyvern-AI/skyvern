@@ -40,7 +40,7 @@ from skyvern.utils.url_validators import (
     host_has_no_address_record,
 )
 from skyvern.webeye.internal_address_rules import RefusedNavigation, refused_navigation
-from skyvern.webeye.proxy_refusal_receipts import BROWSER_PROXY_REFUSALS
+from skyvern.webeye.proxy_refusal_receipts import BROWSER_PROXY_REFUSALS, REFUSED_OVER_ISP_TOO
 
 if TYPE_CHECKING:
     from playwright.async_api import BrowserContext, CDPSession, Frame, Locator, Page, Request, Response
@@ -52,9 +52,14 @@ LOG = structlog.get_logger()
 # Both carry no part of the URL, so a redacting caller can re-raise the refusal verbatim.
 _NO_ADDRESS_RECORD_REFUSAL = "refused before dispatch: the resolver reports no address record"
 _UNVERIFIABLE_HOST_REASON = "unverifiable host: the destination could not be resolved for review"
-PROXY_POLICY_REFUSAL_MESSAGE = (
-    "The proxy provider refused this domain. The run could not reach it through the selected proxy."
-)
+# By the status and reason on record. The run page advises United States (ISP) when it finds the first sentence of the
+# first one.
+PROXY_POLICY_REFUSAL_MESSAGES = {
+    (452, "blocked"): "The proxy provider refused this domain. The run could not reach it through the selected proxy.",
+    (452, REFUSED_OVER_ISP_TOO): (
+        "The proxy provider refused this domain, and the run could not reach it over United States (ISP) either."
+    ),
+}
 
 _LoadT = TypeVar("_LoadT")
 NavigateFunc = Callable[[str], Awaitable[object]]
@@ -888,34 +893,35 @@ async def _proxy_unreachable_navigation_host(
 
 async def _proxy_policy_refused_navigation(
     url: str, error_message: str, since_wall: float, browser_context: BrowserContext | None = None
-) -> bool:
+) -> str | None:
+    """What the run says when the proxy provider refused the website of this failed navigation, else None."""
     if driver_nav_error_code(error_message) != "net::ERR_TUNNEL_CONNECTION_FAILED":
-        return False
+        return None
     try:
         host = canonical_navigation_host(url)
     except InvalidUrl:
-        return False
+        return None
     if not host:
-        return False
+        return None
     host_key = to_ascii_host(normalize_host(host.removeprefix("[").removesuffix("]"))).lower()
     local_refusal = (
         BROWSER_PROXY_REFUSALS.get(browser_context, {}).get(host_key) if browser_context is not None else None
     )
     if local_refusal is not None and local_refusal[0] >= since_wall:
-        return local_refusal[1:] == (452, "blocked")
+        return PROXY_POLICY_REFUSAL_MESSAGES.get(local_refusal[1:])
     context = skyvern_context.current()
     if context is None:
-        return False
+        return None
     if not context.browser_session_id:
-        return False
+        return None
     try:
         refusal = await app.AGENT_FUNCTION.proxy_provider_refusal(
             browser_session_id=context.browser_session_id, host=host, since_wall=since_wall
         )
     except Exception:
         LOG.warning("Failed to read a proxy refusal for navigation", exc_info=True)
-        return False
-    return refusal is not None and refusal.status == 452 and refusal.reason == "blocked"
+        return None
+    return PROXY_POLICY_REFUSAL_MESSAGES.get((refusal.status, refusal.reason)) if refusal is not None else None
 
 
 async def reported_nav_error_code(error: BaseException, url: str | None) -> str | None:
@@ -1111,10 +1117,13 @@ async def navigate_with_retry(
                         nav_error_code=driver_nav_error_code(error_str),
                     ) from (None if redacting else error)
 
-                if await _proxy_policy_refused_navigation(url, error_str, start_wall, getattr(page, "context", None)):
+                refusal_message = await _proxy_policy_refused_navigation(
+                    url, error_str, start_wall, getattr(page, "context", None)
+                )
+                if refusal_message is not None:
                     raise FailedToNavigateToUrl(
                         url="<redacted>",
-                        error_message=f"{PROXY_POLICY_REFUSAL_MESSAGE} net::ERR_TUNNEL_CONNECTION_FAILED",
+                        error_message=f"{refusal_message} net::ERR_TUNNEL_CONNECTION_FAILED",
                         nav_error_code="net::ERR_TUNNEL_CONNECTION_FAILED",
                     ) from None
 
