@@ -4,7 +4,14 @@ import {
   CrossCircledIcon,
   ExclamationTriangleIcon,
 } from "@radix-ui/react-icons";
-import { type ReactNode, useEffect, useMemo, useRef, useState } from "react";
+import {
+  type ReactNode,
+  type RefObject,
+  useEffect,
+  useMemo,
+  useRef,
+  useState,
+} from "react";
 
 import {
   type ActionsApiResponse,
@@ -135,9 +142,11 @@ function prefersReducedMotion(): boolean {
   );
 }
 
+const LIST_SELECTOR = "[data-radix-scroll-area-viewport]";
+
 // scrollIntoView would also scroll the pane around the list and push what stands above it out of view.
 function scrollRowIntoList(row: HTMLElement | null) {
-  const list = row?.closest("[data-radix-scroll-area-viewport]");
+  const list = row?.closest(LIST_SELECTOR);
   if (!row || !list) return;
   const rowBox = row.getBoundingClientRect();
   const listBox = list.getBoundingClientRect();
@@ -150,6 +159,49 @@ function scrollRowIntoList(row: HTMLElement | null) {
     top: offset,
     behavior: prefersReducedMotion() ? "auto" : "smooth",
   });
+}
+
+const LIST_MOVES = ["wheel", "touchmove", "pointerdown", "keydown"] as const;
+
+// The card under the list can grow after the list has scrolled, and then the list gets lower and cuts the chosen row off.
+// The row comes back into view, until the person moves the list: from then on it stays where they put it.
+function keepRowInList(row: HTMLElement | null): (() => void) | undefined {
+  const list = row?.closest(LIST_SELECTOR);
+  // The scrollbar stands beside the list, in the same parent.
+  const area = list?.parentElement;
+  if (!list || !area || typeof ResizeObserver === "undefined") return undefined;
+  let height = list.clientHeight;
+  const observer = new ResizeObserver(() => {
+    if (list.clientHeight === height) return;
+    height = list.clientHeight;
+    scrollRowIntoList(row);
+  });
+  const stop = () => {
+    observer.disconnect();
+    LIST_MOVES.forEach((name) => area.removeEventListener(name, stop));
+  };
+  observer.observe(list);
+  LIST_MOVES.forEach((name) =>
+    area.addEventListener(name, stop, { passive: true }),
+  );
+  return stop;
+}
+
+// An ancestor revealing the row animates its height (see
+// animate-collapsible-down-fade, 0.22s in tailwind.config.js), so the row
+// can still be travelling when it is chosen; scrolling now would aim at
+// where it started. ponytail: one settle beats wiring animationend up
+// through every container.
+function showRowInList(row: RefObject<HTMLElement>): () => void {
+  let stop: (() => void) | undefined;
+  const id = window.setTimeout(() => {
+    scrollRowIntoList(row.current);
+    stop = keepRowInList(row.current);
+  }, COLLAPSIBLE_SETTLE_MS);
+  return () => {
+    window.clearTimeout(id);
+    stop?.();
+  };
 }
 
 function IndentRails({ depth }: { depth: number }) {
@@ -1271,15 +1323,7 @@ function WorkflowRunTimelineBlockItem({
     if (!isActiveBlock && !holdsHiddenSelection) {
       return;
     }
-    // An ancestor revealing this row animates its height (see
-    // animate-collapsible-down-fade, 0.22s in tailwind.config.js), so the row
-    // is still travelling when this effect runs; scrolling now would aim at
-    // where it started. ponytail: one settle beats wiring animationend up
-    // through every container.
-    const id = window.setTimeout(() => {
-      scrollRowIntoList(rowRef.current);
-    }, COLLAPSIBLE_SETTLE_MS);
-    return () => window.clearTimeout(id);
+    return showRowInList(rowRef);
   }, [isActiveBlock, holdsHiddenSelection]);
 
   const loopValues = Array.isArray(block.loop_values) ? block.loop_values : [];
@@ -1392,7 +1436,7 @@ function WorkflowRunTimelineBlockItem({
                 finally
               </span>
             )}
-            {hasActions && (
+            {hasActions && !resultTag && (
               <span className="shrink-0 rounded bg-muted px-1 text-[10px] tabular-nums text-muted-foreground">
                 {actionCount} {actionCount === 1 ? "action" : "actions"}
               </span>
@@ -1744,10 +1788,7 @@ function LoopIterationRow({
     if (!holdsHiddenSelection) {
       return;
     }
-    const id = window.setTimeout(() => {
-      scrollRowIntoList(rowRef.current);
-    }, COLLAPSIBLE_SETTLE_MS);
-    return () => window.clearTimeout(id);
+    return showRowInList(rowRef);
   }, [holdsHiddenSelection]);
 
   return (
