@@ -30,11 +30,11 @@ from skyvern.utils.url_validators import redacted_url_origin
 from skyvern.webeye.actions.action_types import ActionType
 from skyvern.webeye.actions.actions import ACTION_TYPE_TO_CLASS, Action, ActionStatus, SelectOption
 from skyvern.webeye.actions.handler_utils import strategy_aware_input
-from skyvern.webeye.browser_driver_errors import is_driver_error, is_driver_timeout_error
+from skyvern.webeye.browser_driver_errors import DRIVER_ERROR_TYPES, is_driver_error, is_driver_timeout_error
 from skyvern.webeye.navigation import driver_nav_error_code, reported_nav_error_code
 from skyvern.webeye.playwright_input import PlaywrightInputDefaults
 from skyvern.webeye.utils.page import (
-    SECRET_VISUAL_MASK_EVERY_BOX_SCRIPT,
+    SECRET_VISUAL_MASK_KEEP_TEXT_SCRIPT,
     apply_secret_visual_mask_to_active_element,
     apply_secret_visual_mask_to_locator,
 )
@@ -906,27 +906,77 @@ def recorded_action_from_payload(raw: dict[str, Any]) -> Action:
     )
 
 
-async def _cover_typed_code(target: Any, name: str, args: tuple[Any, ...], kwargs: dict[str, Any]) -> None:
-    """Keep a one-time code that a person typed in the app out of the step's pictures and its recording."""
+async def _wait_for_field(target: Any, name: str, selector: str | None, kwargs: dict[str, Any]) -> None:
+    """Wait for the field as the typing call would: a failure carries that call's name, and after a long wait the call
+    gets only the rest of its timeout."""
+    timeout, started = kwargs.get("timeout"), time.monotonic()
+    try:
+        if selector is None:
+            await target.wait_for(state="attached", timeout=timeout)
+        else:
+            await target.wait_for_selector(selector, state="attached", timeout=timeout)
+    except DRIVER_ERROR_TYPES as error:
+        text = re.sub(r"^\w+\.\w+: ", f"{type(target).__name__}.{name.partition('.')[2]}: ", str(error))
+        error.args, vars(error)["_message"] = (text,), text
+        raise
+    waited = (time.monotonic() - started) * 1000
+    if isinstance(timeout, int | float) and timeout > 0 and waited > 100:
+        kwargs["timeout"] = max(1, round(timeout - waited))
+
+
+async def _cover_typed_secret(target: Any, name: str, args: tuple[Any, ...], kwargs: dict[str, Any]) -> None:
+    """Cover the field in the step's pictures and its recording, as the other steps do: for a card number, a CVV and a
+    one-time code that a person typed in the app always, for any other secret of the run with Mask Secrets on."""
     value = written_value(name, args, kwargs)
     context = current()
-    if (
-        not settings.ENABLE_SECRET_VISUAL_MASKING
-        or not isinstance(value, str)
-        or context is None
-        or not app.WORKFLOW_CONTEXT_MANAGER.is_typed_code(context.workflow_run_id, value)
+    if not settings.ENABLE_SECRET_VISUAL_MASKING or not isinstance(value, str) or context is None:
+        return
+    manager = app.WORKFLOW_CONTEXT_MANAGER
+    run_id = context.workflow_run_id
+    always = manager.is_card_secret_text(run_id, value)
+    if not always and not (
+        manager.mask_secrets_enabled_for_run(run_id) and manager.is_typed_secret_value(run_id, value)
     ):
         return
     if name.startswith("keyboard."):
-        await apply_secret_visual_mask_to_active_element(target, every_box=True)
+        await apply_secret_visual_mask_to_active_element(
+            target, skip_password_input=not always, every_box=True, keep_text=True
+        )
     elif is_element_handle(target):
         try:
-            await target.evaluate(SECRET_VISUAL_MASK_EVERY_BOX_SCRIPT)
+            await target.evaluate(SECRET_VISUAL_MASK_KEEP_TEXT_SCRIPT)
         except Exception:
             LOG.warning("Failed to apply secret visual mask", exc_info=True)
     else:
-        field = target.locator(kwargs.get("selector", _arg(args, 0))).first if name.startswith("page.") else target
-        await apply_secret_visual_mask_to_locator(field, timeout=kwargs.get("timeout"), every_box=True)
+        field, selector = target, None
+        if name.startswith("page."):
+            selector = kwargs.get("selector", _arg(args, 0))
+            if not isinstance(selector, str):
+                return  # The call names no field: the page object refuses it, or finds the field itself.
+            field = target.locator(selector).first
+        await _wait_for_field(target, name, selector, kwargs)
+        await apply_secret_visual_mask_to_locator(
+            field,
+            timeout=kwargs.get("timeout"),
+            skip_password_input=not always,
+            every_box=True,
+            keep_text=True,
+        )
+
+
+# How `written_value` names a call on an object of the driver that block code holds as it is. A frame names the field
+# with a selector, as a page does.
+_UNRECORDED_CALL_PREFIXES = {"ElementHandle": "locator", "Frame": "page", "Locator": "locator", "Page": "page"}
+
+
+async def cover_unrecorded_typing(target: Any, name: str, args: tuple[Any, ...], kwargs: dict[str, Any]) -> None:
+    """Cover the field before ``target.name(...)`` types, for a call that no recording proxy sees: on a child frame and
+    what it hands out, for example."""
+    if isinstance(target, RecordingFrame):
+        target = target._skyvern_page_operation_argument()
+    prefix = _UNRECORDED_CALL_PREFIXES.get(type(target).__name__)
+    if prefix is not None:
+        await _cover_typed_secret(target, f"{prefix}.{name}", args, kwargs)
 
 
 class _Recorder:
@@ -1028,7 +1078,7 @@ class _Recorder:
     ) -> None:
         if self.credential_release_guard is not None:
             await self.credential_release_guard.enforce(target, name, args, kwargs)
-        await _cover_typed_code(target, name, args, kwargs)
+        await _cover_typed_secret(target, name, args, kwargs)
 
     def begin_failure_operation(self) -> int:
         self.failed_locator_exception = None

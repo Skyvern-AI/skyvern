@@ -190,6 +190,17 @@ SECRET_VISUAL_MASK_ATTRIBUTE = "data-skyvern-secret-mask"
 SECRET_VISUAL_MASK_CSS_RULE = '[data-skyvern-secret-mask="true"] { -webkit-text-security: disc !important; }'
 SECRET_VISUAL_MASK_BLUR_FILTER = "blur(6px)"
 
+# For an editable element whose text the page has to keep: dots change its innerText, which a site can send. A black
+# box at any text size, and transparent text where it sticks out: a clip or a mask would take the clicks there away.
+_SECRET_VISUAL_BOX_ATTRIBUTE = "data-skyvern-secret-box"
+_SECRET_VISUAL_BOX_CSS = (
+    "background: #000 !important; filter: brightness(0) !important; transition: none !important; "
+    "-webkit-text-fill-color: transparent !important; text-shadow: none !important;"
+)
+_SECRET_VISUAL_MASK_STYLESHEET = (
+    f'{SECRET_VISUAL_MASK_CSS_RULE} [{_SECRET_VISUAL_BOX_ATTRIBUTE}="true"] {{ {_SECRET_VISUAL_BOX_CSS} }}'
+)
+
 _SECRET_VISUAL_MASK_BODY = f"""
     const ownerDocument = element.ownerDocument;
     if (!ownerDocument) {{
@@ -208,10 +219,15 @@ _SECRET_VISUAL_MASK_BODY = f"""
             (ownerDocument.head || ownerDocument.documentElement).appendChild(style);
         }}
     }}
-    style.textContent = {json.dumps(SECRET_VISUAL_MASK_CSS_RULE)};
+    style.textContent = {json.dumps(_SECRET_VISUAL_MASK_STYLESHEET)};
 
     const box = 'input[maxlength="1"]';
     for (const field of everyBox && element.matches(box) ? root.querySelectorAll(box) : [element]) {{
+        if (keepText && !field.matches("input, textarea")) {{
+            field.setAttribute({json.dumps(_SECRET_VISUAL_BOX_ATTRIBUTE)}, "true");
+            field.style.cssText += {json.dumps(_SECRET_VISUAL_BOX_CSS)};
+            continue;
+        }}
         field.setAttribute({json.dumps(SECRET_VISUAL_MASK_ATTRIBUTE)}, "true");
 
         const fieldTagName = field.tagName ? field.tagName.toLowerCase() : "";
@@ -225,7 +241,7 @@ _SECRET_VISUAL_MASK_BODY = f"""
 """
 
 SECRET_VISUAL_MASK_SCRIPT = f"""
-    (element, everyBox = false) => {{
+    (element, everyBox = false, keepText = false) => {{
         // Text aimed at a label, or at something inside one, lands in the control the label names.
         if (!element.isContentEditable && !["INPUT", "TEXTAREA", "SELECT"].includes(element.tagName)) {{
             const label = element.closest ? element.closest("label") : null;
@@ -239,6 +255,7 @@ SECRET_VISUAL_MASK_SCRIPT = f"""
 
 # For a whole code that goes into the first box: a page with a box for each character spreads it over all of them.
 SECRET_VISUAL_MASK_EVERY_BOX_SCRIPT = f"(element) => ({SECRET_VISUAL_MASK_SCRIPT})(element, true)"
+SECRET_VISUAL_MASK_KEEP_TEXT_SCRIPT = f"(element) => ({SECRET_VISUAL_MASK_SCRIPT})(element, true, true)"
 
 # A focused element inside an open shadow root leaves only its host active in the document.
 _FOCUSED_ELEMENT_JS = """
@@ -251,7 +268,7 @@ _FOCUSED_ELEMENT_JS = """
 _FOCUSED_ELEMENT_SCRIPT = f"() => {{ {_FOCUSED_ELEMENT_JS} return element; }}"
 
 _SECRET_VISUAL_MASK_ACTIVE_ELEMENT_SCRIPT = f"""
-    ([skipPasswordInput, everyBox] = [true, false]) => {{
+    ([skipPasswordInput, everyBox, keepText] = [true, false, false]) => {{
         {_FOCUSED_ELEMENT_JS}
         if (!element) {{
             return false;
@@ -278,7 +295,7 @@ _SECRET_VISUAL_MASK_ACTIVE_ELEMENT_SCRIPT = f"""
 
 
 async def apply_secret_visual_mask_to_active_element(
-    page: Page, *, skip_password_input: bool = True, every_box: bool = False
+    page: Page, *, skip_password_input: bool = True, every_box: bool = False, keep_text: bool = False
 ) -> None:
     try:
         # A focused field inside a frame leaves only the frame element active in the parent document, so follow
@@ -293,7 +310,9 @@ async def apply_secret_visual_mask_to_active_element(
                 break
             frame = child
         if not await SkyvernFrame.evaluate(
-            frame=frame, expression=_SECRET_VISUAL_MASK_ACTIVE_ELEMENT_SCRIPT, arg=[skip_password_input, every_box]
+            frame=frame,
+            expression=_SECRET_VISUAL_MASK_ACTIVE_ELEMENT_SCRIPT,
+            arg=[skip_password_input, every_box, keep_text],
         ):
             LOG.info("Secret visual mask found no focused field to mask")
     except Exception:
@@ -315,7 +334,12 @@ _IS_PASSWORD_INPUT_SCRIPT = """(el) => {
 
 
 async def apply_secret_visual_mask_to_locator(
-    locator: Locator, *, timeout: float | None, skip_password_input: bool = False, every_box: bool = False
+    locator: Locator,
+    *,
+    timeout: float | None,
+    skip_password_input: bool = False,
+    every_box: bool = False,
+    keep_text: bool = False,
 ) -> None:
     # Waits for the field as long as the write that follows would, so a late render cannot outlast the mask and
     # take the value unmasked; a field that never comes raises here, as the write would have.
@@ -328,6 +352,8 @@ async def apply_secret_visual_mask_to_locator(
     # A field that detaches or re-renders mid-evaluation fails the first attempt; the retry re-resolves the
     # locator to the element the write will also reach. Each attempt is capped, since the field has attached.
     script = SECRET_VISUAL_MASK_EVERY_BOX_SCRIPT if every_box else SECRET_VISUAL_MASK_SCRIPT
+    if keep_text:
+        script = SECRET_VISUAL_MASK_KEEP_TEXT_SCRIPT
     for attempt in range(2):
         try:
             await locator.evaluate(script, timeout=_SECRET_VISUAL_MASK_TIMEOUT_MS)

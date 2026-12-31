@@ -21,7 +21,11 @@ from skyvern.forge.sdk.workflow.code_block_safety import (
     REFUSED_PAGE_OPERATIONS,
     _script_bindings,
 )
-from skyvern.forge.sdk.workflow.models.code_block_recorder import RecordingLocator, RecordingPage
+from skyvern.forge.sdk.workflow.models.code_block_recorder import (
+    RecordingLocator,
+    RecordingPage,
+    cover_unrecorded_typing,
+)
 
 _STAND_INS = ("skyvern.webeye.", RecordingPage.__module__, FirstNavigationGate.__module__)
 # The driver's name for each stand-in of ours whose class has another name.
@@ -214,6 +218,21 @@ def _browser_kind(cls: type) -> str | None:
     return kind
 
 
+_TYPING_METHODS = frozenset({"fill", "press_sequentially", "type"})
+
+
+@functools.cache
+def _covered_method(kind: str, name: str) -> Callable[..., Any]:
+    """The method with a cover for the field in front, for a call that types a secret of the run."""
+
+    async def method(target: Any, /, *args: Any, **kwargs: Any) -> Any:
+        await cover_unrecorded_typing(target, name, args, kwargs)
+        return await getattr(target, name)(*args, **kwargs)
+
+    stock = getattr(getattr(_generated, kind, None), name, None)
+    return functools.update_wrapper(method, stock) if stock else method
+
+
 def read_page_member(target: Any, name: str) -> Any:
     """Read ``target.name`` for block code, which has no other way to reach a member."""
     cls = type(target)
@@ -237,8 +256,11 @@ def read_page_member(target: Any, name: str) -> Any:
         if isinstance(url, str) and not _is_web_address(url):
             raise _refusal(f"{kind}.{name} outside a web page")
     value = getattr(target, name)
+    if not callable(value):
+        return value
+    unrecorded_typing = name in _TYPING_METHODS and cls not in (RecordingLocator, RecordingPage)
     # A bound method, because the driver finds a listener again by its object and name.
-    method = _checked_method(kind, name) if callable(value) else None
+    method = _covered_method(kind, name) if unrecorded_typing else _checked_method(kind, name)
     return MethodType(method, target) if method else value
 
 

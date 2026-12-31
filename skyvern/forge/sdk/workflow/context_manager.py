@@ -372,6 +372,20 @@ _VALUE_TYPE_BY_SAVED_FIELD = {
 CARD_SECRET_FIELD_KEYS = frozenset({"card_number", "card_cvv"})
 
 
+# A card's expiry date as a form takes it in one field: 05/30, 05 / 2030, 0530, 2030-05.
+_EXPIRY_DATE_RE = re.compile(r"(\d{2})\s*(?:[/.-]\s*)?(?:20)?(\d{2})|20(\d{2})-(\d{2})")
+
+
+def _holds_secret_value(text: str, secret: str) -> bool:
+    """Whether typed text holds this secret value; a short one only as the whole text, as in a block's output."""
+    return secret in text if len(secret) >= SECRET_SUBSTRING_MIN_LENGTH else bool(secret) and secret == text
+
+
+def _ungrouped(value: object) -> str:
+    """A card number without the spaces or dashes between its groups."""
+    return re.sub(r"[\s-]", "", str(value or ""))
+
+
 @dataclass
 class _FailureEvidenceCapture:
     workflow_run_block_id: str
@@ -4341,15 +4355,33 @@ class WorkflowContextManager:
         return frozenset(self.workflow_run_contexts[workflow_run_id].login_identifier_secret_ids)
 
     def is_card_secret_text(self, workflow_run_id: str | None, text: str | None) -> bool:
-        """Whether text names a card number or CVV held by this run, alone or among other placeholders, or is a
-        one-time code that a person typed in the app: these are covered on the page whatever Mask Secrets says."""
+        """Whether text holds a card number or CVV of this run, as its placeholder or as the value that a Code step
+        types, or is a one-time code that a person typed in the app: these are covered on the page whatever Mask
+        Secrets says."""
         if workflow_run_id is None or not isinstance(text, str) or not text:
             return False
         context = self.workflow_run_contexts.get(workflow_run_id)
         return context is not None and (
             text in context.typed_code_placeholders
             or any(token in context.card_secret_ids for token in context.find_embedded_placeholder_tokens(text))
+            or any(
+                _holds_secret_value(_ungrouped(text), _ungrouped(context.secrets.get(secret_id)))
+                for secret_id in context.card_secret_ids
+            )
         )
+
+    def is_typed_secret_value(self, workflow_run_id: str | None, text: str) -> bool:
+        """Whether text that a Code step types holds the value of a secret of this run, or a card's expiry date."""
+        context = self.workflow_run_contexts.get(workflow_run_id) if workflow_run_id else None
+        if context is None:
+            return False
+        values = collect_secret_values_at_any_length(context.secrets)
+        expiry = _EXPIRY_DATE_RE.fullmatch(text.strip())
+        if expiry is not None:
+            month, year = expiry[1] or expiry[4], expiry[2] or expiry[3]
+            if not values.isdisjoint({month, month.lstrip("0")}) and not values.isdisjoint({year, f"20{year}"}):
+                return True
+        return any(_holds_secret_value(text, secret) for secret in values)
 
     def is_secret_text(self, workflow_run_id: str | None, text: str | None) -> bool:
         """Whether text names a secret held by this run, alone or among other placeholders."""
