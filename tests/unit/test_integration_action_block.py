@@ -80,7 +80,6 @@ def _run_context(monkeypatch: pytest.MonkeyPatch) -> None:
         "pinned",
         "acts",
         "read_rows",
-        "described",
     ),
     [
         (
@@ -91,7 +90,6 @@ def _run_context(monkeypatch: pytest.MonkeyPatch) -> None:
             None,
             False,
             True,
-            True,
         ),
         (
             "google_sheets",
@@ -101,7 +99,6 @@ def _run_context(monkeypatch: pytest.MonkeyPatch) -> None:
             None,
             True,
             False,
-            True,
         ),
         (
             "gmail",
@@ -110,7 +107,6 @@ def _run_context(monkeypatch: pytest.MonkeyPatch) -> None:
             SendEmailBlock,
             "transport",
             True,
-            False,
             False,
         ),
         (
@@ -121,7 +117,6 @@ def _run_context(monkeypatch: pytest.MonkeyPatch) -> None:
             "transport",
             True,
             False,
-            False,
         ),
         (
             "google_drive",
@@ -131,9 +126,8 @@ def _run_context(monkeypatch: pytest.MonkeyPatch) -> None:
             "storage_type",
             True,
             False,
-            True,
         ),
-        ("gmail", "archive_email", {}, EmailInboxBlock, "email_client", True, False, True),
+        ("gmail", "archive_email", {}, EmailInboxBlock, "email_client", True, False),
         (
             "gmail",
             "archive_email",
@@ -142,7 +136,6 @@ def _run_context(monkeypatch: pytest.MonkeyPatch) -> None:
             "email_client",
             True,
             False,
-            True,
         ),
         (
             "gmail",
@@ -152,9 +145,8 @@ def _run_context(monkeypatch: pytest.MonkeyPatch) -> None:
             "email_client",
             True,
             False,
-            True,
         ),
-        ("outlook", "read_inbox", {}, EmailInboxBlock, "email_client", False, False, True),
+        ("outlook", "read_inbox", {}, EmailInboxBlock, "email_client", False, False),
     ],
     ids=[
         "sheets-read",
@@ -177,7 +169,6 @@ async def test_an_action_runs_the_block_it_wraps_as_the_connected_account(
     pinned: str | None,
     acts: bool,
     read_rows: bool,
-    described: bool,
 ) -> None:
     if integration_id == "outlook" and action_id == "send_email":
         monkeypatch.setattr(SettingsManager.get_settings(), "WORKFLOW_INTEGRATION_UPDATES_ENABLED", True)
@@ -192,10 +183,10 @@ async def test_an_action_runs_the_block_it_wraps_as_the_connected_account(
         return await self.build_block_result(success=False, status=BlockStatus.failed)
 
     monkeypatch.setattr(inner_class, "execute", fail_with_recorded_output)
-    prompts: list[str] = []
+    described: list[dict[str, Any]] = []
 
     def load_prompt(template: str, **kwargs: Any) -> str:
-        prompts.append(template)
+        described.append(kwargs["block"])
         raise RuntimeError("no description in tests")
 
     monkeypatch.setattr(block_module.prompt_engine, "load_prompt", load_prompt)
@@ -238,8 +229,9 @@ async def test_an_action_runs_the_block_it_wraps_as_the_connected_account(
     assert block_module._sheets_read_output_keys(saved) == (  # type: ignore[arg-type]
         {block.output_parameter.key} if read_rows else set()
     )
-    # Gmail message contents never reach the description prompt.
-    assert bool(prompts) is described
+    # Described as the block it runs, and an action's inputs are the caller's own values: none is in the prompt.
+    [prompt_block] = described
+    assert prompt_block["block_type"] == inner.block_type.value and not set(prompt_block) & set(inputs)
 
 
 @pytest.mark.asyncio
