@@ -590,8 +590,10 @@ async def test_a_parent_with_mask_secrets_on_gets_no_readable_username_from_the_
             await _trigger("wr_middle")
         else:
             context = await _start("wr_inner", "wr_middle")
-            context._register_username_id(context.register_secret_value("sam@x.io", suffix="username"))
-            outputs["wr_inner"] = context.mask_secrets_in_output("for sam@x.io")
+            username_id = context.register_secret_value("sam@x.io", suffix="username")
+            context._register_username_id(username_id)
+            returned = context.without_placeholders(f"for sam@x.io, typed {username_id}")
+            outputs["wr_inner"] = context.mask_secrets_in_output(returned)
         return SimpleNamespace(status=WorkflowRunStatus.completed, failure_reason=None, workflow_id="w")
 
     async def _record(self: WorkflowTriggerBlock, context: Any, run_id: str, value: Any = None) -> None:
@@ -614,7 +616,7 @@ async def test_a_parent_with_mask_secrets_on_gets_no_readable_username_from_the_
         await _start("wr_parent", mask_secrets=parent_masks)
         await _trigger("wr_parent")
 
-    assert outputs == {run_id: f"for {shown}" for run_id in ("wr_inner", "wr_middle", "wr_parent")}
+    assert outputs == {run_id: f"for {shown}, typed {shown}" for run_id in ("wr_inner", "wr_middle", "wr_parent")}
 
 
 @pytest.mark.asyncio
