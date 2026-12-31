@@ -375,10 +375,10 @@ from skyvern.services.webhook_delivery import (
     WEBHOOK_DELIVERY_MAX_ATTEMPTS,
     deliver_webhook_with_retries,
     describe_delivery_error,
-    format_http_failure_reason,
     format_http_log_reason,
     format_no_response_failure_reason,
     status_code_from_exception,
+    stored_http_failure_reason,
 )
 from skyvern.utils.contained_effects import contained_effect
 from skyvern.utils.image_resizer import Resolution
@@ -12130,7 +12130,7 @@ class ForgeAgent:
                 resp_text = await aiohttp_helper.decode_response_text_off_loop(
                     resp.headers.get("content-type", ""), resp.content
                 )
-                failure_reason = format_http_failure_reason(resp.status_code, resp_text)
+                failure_reason = stored_http_failure_reason(task.organization_id, resp.status_code, resp_text)
                 LOG.info(
                     "Webhook failed",
                     task_id=task.task_id,
