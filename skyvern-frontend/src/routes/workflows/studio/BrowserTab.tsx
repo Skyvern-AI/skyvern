@@ -16,7 +16,6 @@ import {
   useBrowserStartFailure,
 } from "./browserStartFailure";
 import { ResultDrawing } from "./runview/ResultDrawing";
-import { BlockResultPane } from "./runview/BlockResultViews";
 import { HeroRecording } from "./runview/HeroRecording";
 import { HeroScreenshot } from "./runview/HeroScreenshot";
 import { ScriptView } from "./runview/ScriptView";
@@ -216,13 +215,8 @@ export function BrowserTab() {
             script={visuals.blockResult.script}
           />
         </div>
-      ) : blockResult?.frame?.draw ? (
-        <ResultDrawing
-          key={blockResult.block.workflow_run_block_id}
-          result={blockResult}
-        />
       ) : blockResult ? (
-        <BlockResultPane
+        <ResultDrawing
           key={blockResult.block.workflow_run_block_id}
           result={blockResult}
         />

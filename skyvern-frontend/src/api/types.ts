@@ -1127,6 +1127,7 @@ export type WorkflowRunStatusApiResponse = {
 
 export type WorkflowRunStatusApiResponseWithWorkflow = {
   started_by?: { title: string; detail: string | null } | null;
+  marked_input_above?: boolean;
   workflow_id: string;
   workflow_run_id: string;
   status: Status;
