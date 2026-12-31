@@ -861,7 +861,7 @@ Whoever can start a task chooses the URLs Skyvern fetches. With validation off, 
 | `ARTIFACT_CONTENT_HMAC_KEYRING` | unset | All. JSON keys your server signs its own artifact links with, such as `{"current_kid":"v1","keys":{"v1":{"secret":"<secret>"}}}`. Generate the secret with `openssl rand -base64 32`. With this set, links in run responses point to your server instead of the storage backend, so set `SKYVERN_BASE_URL` to the address your clients use to reach it. The links work without an API key and last 12 hours by default, or 1 hour for screenshots and recordings. |
 | `MAX_UPLOAD_FILE_SIZE` | `31457280` (30 MB) | All. If you raise this, keep [`MAX_API_REQUEST_BODY_SIZE`](#other-server-settings) above it, or larger uploads to the API get `413`. |
 
-Each cloud backend uses four buckets (containers on Azure). The defaults are `skyvern-artifacts`, `skyvern-screenshots`, `skyvern-browser-sessions` and `skyvern-uploads`.
+Each cloud backend uses four buckets (containers on Azure). On S3 and Azure, the defaults are `skyvern-artifacts`, `skyvern-screenshots`, `skyvern-browser-sessions` and `skyvern-uploads`.
 
 | Bucket | Holds |
 |---|---|
@@ -976,7 +976,7 @@ GCS_BUCKET_UPLOADS=acme-skyvern-uploads
 GCS_SIGNER_SA_EMAIL=skyvern@your-gcp-project-id.iam.gserviceaccount.com
 ```
 
-Authentication uses Application Default Credentials: Workload Identity on GKE, or `GOOGLE_APPLICATION_CREDENTIALS` pointing at a service-account key. Create the buckets first. Bucket names are global, so add a unique prefix.
+Authentication uses Application Default Credentials: Workload Identity on GKE, or `GOOGLE_APPLICATION_CREDENTIALS` pointing at a service-account key. Create the buckets first. Bucket names are global, so add a unique prefix. All four names are required: the server doesn't start without them.
 
 ### Move existing local artifacts
 
