@@ -1497,7 +1497,7 @@ def _register_typed_code(otp_value: OTPValue, workflow_run_id: str | None) -> OT
 
 
 async def _code_may_come_by_itself(
-    organization_id: str, totp_identifier: str, email_context: EmailOTPVerificationContext
+    organization_id: str, totp_identifier: str, email_context: EmailOTPVerificationContext, *, or_overwritten: bool
 ) -> bool:
     # The codes counted below came through the inbox that is lost.
     if email_context.lost_mailbox_reported:
@@ -1511,7 +1511,7 @@ async def _code_may_come_by_itself(
         totp_identifier,
         datetime.utcnow() - _OTHER_DELIVERY_WINDOW,
         # Its codes keep their address for one day only, so a login that runs once a week has none left to count.
-        or_overwritten=not app.AGENT_FUNCTION.may_record_runs(organization_id),
+        or_overwritten=or_overwritten and not app.AGENT_FUNCTION.may_record_runs(organization_id),
     )
 
 
@@ -1876,15 +1876,19 @@ async def poll_otp_value(
                 raise MailboxNeedsReconnect(lost_provider, other_inbox_connected=False)
         if person_run_id and totp_identifier and not notice_is_out and not read_at_deadline:
             with contained_effect("show the code notice", workflow_run_id=person_run_id):
-                if show_notice_at is None:
-                    at_once = run_context is not None and totp_identifier in run_context.ask_person_at_once_for
-                    others_first = not at_once and await _code_may_come_by_itself(
-                        organization_id, totp_identifier, email_otp_context
-                    )
-                    show_notice_at = start_datetime + _OTHER_SOURCES_FIRST if others_first else now
                 ends_at = timeout_datetime
                 if person_max_wait_seconds is not None:
                     ends_at = start_datetime + min(longest_wait, timedelta(seconds=person_max_wait_seconds))
+                if show_notice_at is None:
+                    at_once = run_context is not None and totp_identifier in run_context.ask_person_at_once_for
+                    others_first = not at_once and await _code_may_come_by_itself(
+                        organization_id,
+                        totp_identifier,
+                        email_otp_context,
+                        # An overwritten code may be another login's, so it must not use up a whole wait.
+                        or_overwritten=ends_at - start_datetime > _OTHER_SOURCES_FIRST,
+                    )
+                    show_notice_at = start_datetime + _OTHER_SOURCES_FIRST if others_first else now
                 if show_notice_at <= now < ends_at:
                     _code_notice_run_id.set(person_run_id)
                     await app.DATABASE.workflow_runs.update_workflow_run(

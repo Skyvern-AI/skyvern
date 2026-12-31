@@ -11,10 +11,11 @@ import {
   agentStepCallActions,
   agentStepTrail,
   type AgentStepTrailEntry,
+  calledBlock,
 } from "../agentStepTrail";
 import { isEmptyRunValue } from "../runProjections";
 import { useSelectAgentStepCall } from "../useAgentStepTrail";
-import { agentCallWords } from "./agentCallWords";
+import { agentCallWords, fileName } from "./agentCallWords";
 import type { BlockInPane } from "./BlockResultViews";
 import { counted, NOTHING_TOLD, recordOf, textOf } from "./blockResult";
 import { resolveBlockView } from "./blockViews";
@@ -112,14 +113,16 @@ function CallRow({
     .map((action) => words(action.reasoning) ?? words(action.description))
     .filter(Boolean)
     .join(" · ");
+  const definition = calledBlock(call);
+  const address = textOf(recordOf(definition).file_url);
   const view =
     child &&
     resolveBlockView({
       block: child.block,
       children: child.children,
-      definition: null,
+      definition,
       inputs: null,
-      file: null,
+      file: address ? { address, name: fileName(address) } : null,
       action: null,
       runFileUrls: [],
       parameters: [],

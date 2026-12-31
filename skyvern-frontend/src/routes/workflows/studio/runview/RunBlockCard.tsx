@@ -64,6 +64,7 @@ import {
   type BlockCardRow,
 } from "./blockCardPrompt";
 import { collectBlockPrompts, type BlockPromptField } from "./blockPrompts";
+import { nameOf } from "./useBlockView";
 import {
   CONFIGURED_CREDENTIALS_HEADING,
   CONFIGURED_CREDENTIALS_NOTE,
@@ -676,6 +677,7 @@ function RunBlockCard({
       : block.description;
   const limitNote = getLimitNote(block);
   const blockTypeTitle = workflowBlockTitle[block.block_type];
+  const name = nameOf(block, timeline);
   const diagnosticsTaskId = action?.task_id ?? block.task_id;
   const childRunId = triggeredRunId(block);
   const prompt = resolvePrompt(block, definitionBlocks);
@@ -755,17 +757,17 @@ function RunBlockCard({
                 className="size-4 shrink-0 text-tertiary-foreground"
               />
               <span
-                title={block.label ?? blockTypeTitle}
+                title={name}
                 className="min-w-0 truncate text-sm font-semibold text-foreground"
               >
-                {block.label ?? blockTypeTitle}
+                {name}
               </span>
             </div>
-            {block.label ? (
+            {name === blockTypeTitle ? null : (
               <div className="mt-0.5 text-xs text-muted-foreground">
                 {blockTypeTitle}
               </div>
-            ) : null}
+            )}
           </div>
           {childRunId ? (
             <div className={CORNER_ZONE_CLASS}>

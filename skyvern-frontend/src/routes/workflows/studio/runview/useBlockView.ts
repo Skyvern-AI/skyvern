@@ -21,6 +21,7 @@ import {
   findIntegrationAction,
   type IntegrationCatalogEntryWithActions,
 } from "../../editor/nodes/IntegrationActionNode/types";
+import { workflowBlockTitle } from "../../editor/nodes/types";
 import { humanizeKey } from "../../editor/panels/workflowReviewDiff";
 import type {
   WorkflowRunBlock,
@@ -33,7 +34,12 @@ import {
   getRunAttempt,
   resolveTimelineItemAttempt,
 } from "../../workflowRun/runRetryState";
-import { findTimelineBlockItem } from "../../workflowRun/workflowTimelineUtils";
+import {
+  findTimelineBlock,
+  findTimelineBlockItem,
+} from "../../workflowRun/workflowTimelineUtils";
+import { calledBlock } from "../agentStepTrail";
+import { callName } from "./agentCallWords";
 import type { BlockSource, BlockView } from "./blockResult";
 import { resolveBlockView, storesInputs } from "./blockViews";
 import { filesStayClosed } from "./markedInputs";
@@ -139,17 +145,42 @@ function runFilesFor(
     : [];
 }
 
+/** The call of an Agent step that ran this block. The workflow has no such block, so the call keeps its settings. */
+function callThatRan(
+  { label, parent_workflow_run_block_id: callerId }: WorkflowRunBlock,
+  timeline: Array<WorkflowRunTimelineItem> = [],
+) {
+  const caller = label && callerId && findTimelineBlock(timeline, callerId);
+  return caller
+    ? caller.tool_calls?.find((call) => call.label === label)
+    : undefined;
+}
+
+/** A block's name on the run page. The label of a block that an Agent step called is generated, so its call names it. */
+export function nameOf(
+  block: WorkflowRunBlock,
+  timeline: Array<WorkflowRunTimelineItem> | undefined,
+): string {
+  const call = callThatRan(block, timeline);
+  return call
+    ? callName(call)
+    : (block.label ?? workflowBlockTitle[block.block_type]);
+}
+
 /** The block's settings in the agent. A block of another run, such as a retried one, has none on this page. */
 export function definitionOf(
   block: WorkflowRunBlock | null,
   run: WorkflowRun,
+  timeline: Array<WorkflowRunTimelineItem> | undefined,
 ): WorkflowBlock | null {
-  return block?.label && run && block.workflow_run_id === run.workflow_run_id
-    ? findWorkflowBlockByLabel(
-        run.workflow.workflow_definition.blocks,
-        block.label,
-      )
-    : null;
+  if (!block?.label || !run || block.workflow_run_id !== run.workflow_run_id)
+    return null;
+  return (
+    findWorkflowBlockByLabel(
+      run.workflow.workflow_definition.blocks,
+      block.label,
+    ) ?? calledBlock(callThatRan(block, timeline))
+  );
 }
 
 /** What the selected block read or made. Null while it runs, and for a block without a result. */
@@ -158,7 +189,10 @@ export function useBlockView(
   timeline: Array<WorkflowRunTimelineItem> | undefined,
   run: WorkflowRun,
 ): BlockView | null {
-  const definition = useMemo(() => definitionOf(block, run), [block, run]);
+  const definition = useMemo(
+    () => definitionOf(block, run, timeline),
+    [block, run, timeline],
+  );
   const inputs = useBlockInputs(block);
   const action = useActionNames(definition);
   const firstFileOpened = useRunViewStore(

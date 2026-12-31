@@ -21,6 +21,7 @@ import {
 } from "@/components/ui/tooltip";
 import {
   type AgentStepTrailEntry,
+  apiBlockFromYAML,
   toolCallArgumentFields,
   toolCallBlock,
   toolCallTitle,
@@ -35,7 +36,6 @@ import { useRunViewStore } from "@/store/RunViewStore";
 import { useWorkflowPanelStore } from "@/store/WorkflowPanelStore";
 import { cn } from "@/util/utils";
 
-import type { WorkflowBlock } from "../../../types/workflowTypes";
 import type { BlockYAML } from "../../../types/workflowYamlTypes";
 import {
   BLOCK_FORMS,
@@ -100,21 +100,6 @@ const READ_ONLY_HANDLERS = {
     }
   },
 };
-
-// The stored block is workflow YAML parsed from JSON. The form reads the API shape, which always carries the list and
-// JSON fields YAML may omit; API-only fields such as output_parameter are never read by the form, so none are invented.
-const YAML_OMITTED_DEFAULTS = {
-  data_schema: null,
-  json_schema: null,
-  error_code_mapping: null,
-  recipients: [],
-  file_attachments: [],
-};
-
-function apiBlockFromYAML(block: BlockYAML): WorkflowBlock {
-  const parsed: unknown = { ...YAML_OMITTED_DEFAULTS, ...block };
-  return parsed as WorkflowBlock;
-}
 
 function ReadOnlyBlockSettings({ block }: { block: BlockYAML }) {
   const form = useRef<HTMLDivElement>(null);

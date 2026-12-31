@@ -2,11 +2,16 @@ import { Status } from "@/api/types";
 
 import { workflowBlockTitle } from "../../editor/nodes/types";
 import { humanizeKey } from "../../editor/panels/workflowReviewDiff";
-import { filenameForDownloadedFileUrl } from "../../workflowRun/blockDownloadedFiles";
 import { isMaskedValue } from "../../workflowRun/secretMarkers";
-import { type AgentStepTrailEntry, parsedArguments } from "../agentStepTrail";
+import {
+  type AgentStepTrailEntry,
+  parsedArguments,
+  toolCallArgumentFields,
+  toolCallTitle,
+} from "../agentStepTrail";
 import { maskAddress } from "./blockCardPrompt";
 import { filledIn, hostOf, inWords, recordOf, textsOf } from "./blockResult";
+import { nameInAddress } from "./variableRunValue";
 
 type Arguments = Record<string, unknown>;
 type What = string | null | ((given: Arguments) => string | null);
@@ -33,9 +38,12 @@ function withText(what: string, value: unknown): string {
   return text ? `${what}: ${text}` : what;
 }
 
-function fileName(address: unknown): string | null {
+/** The file's name in an address. The key of an input and a masked address have none. */
+export function fileName(address: unknown): string | null {
   const url = filledIn(address);
-  return url && filenameForDownloadedFileUrl(url);
+  return url?.includes("://") && !isMaskedValue(url)
+    ? nameInAddress(url)
+    : null;
 }
 
 const ORDER =
@@ -237,6 +245,18 @@ function actOf({ tool, block_type }: AgentStepTrailEntry["call"]): Act {
   if (tool !== "run_block") return ["Used", "use", `“${humanizeKey(tool)}”`];
   const title = block_type && workflowBlockTitle[block_type];
   return ["Ran", "run", title ? `“${title}”` : "a block"];
+}
+
+/** The name of a call on the run page: "File Parser", "Go to URL", and for an App Action its app, "Google Sheets". */
+export function callName(call: AgentStepTrailEntry["call"]): string {
+  const [app = ""] = call.tool.split("__");
+  return APPS[app] ?? toolCallTitle(call);
+}
+
+/** What the agent gave a call first. An address keeps its secrets: "https://example.com/?item=••••". */
+export function callSummary(call: AgentStepTrailEntry["call"]): string {
+  const [[name, value] = ["", ""]] = toolCallArgumentFields(call);
+  return /url$/.test(name) ? maskAddress(value, { pathTokens: true }) : value;
 }
 
 /** What a call did, for a call that brings no words of its own: "Opened example.com", "Tried to open example.com". */

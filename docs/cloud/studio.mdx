@@ -219,6 +219,7 @@ Some inputs carry personal data the AI model has to read, such as a name, a phon
 - A PDF that the workflow prints from a page is not covered.
 - The run's own inputs and its block outputs are not changed, in the app, the API or webhooks. Anyone who can open the run can read the value there.
 - In a run's **Overview**, a **PDF Fill** block shows `••••` for every filled field until you open the PDF with **Show file**.
+- A PDF that a **File Parser** block read stays closed on the run page until you open it with **Show file**.
 - It works whether **Mask Secrets** is on or off.
 
 Passwords and API keys belong in a [credential input](#credential-inputs), not a redacted one.
