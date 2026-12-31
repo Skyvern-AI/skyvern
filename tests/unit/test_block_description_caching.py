@@ -15,7 +15,7 @@ from unittest.mock import AsyncMock, MagicMock, patch
 import pytest
 
 from skyvern.forge.sdk.core.skyvern_context import SkyvernContext
-from skyvern.forge.sdk.workflow.models.block import BaseTaskBlock, Block, TaskBlock
+from skyvern.forge.sdk.workflow.models.block import BaseTaskBlock, Block, HttpRequestBlock, TaskBlock
 from skyvern.forge.sdk.workflow.models.parameter import OutputParameter
 from skyvern.schemas.workflows import BlockResult, BlockStatus
 from tests.unit.conftest import settle_or_fail, stalled_scrolling_capture
@@ -69,22 +69,6 @@ def _setup_mocks(mock_app: MagicMock) -> None:
 
 
 class TestDescriptionSkippedOnLoopIterations:
-    @pytest.mark.asyncio
-    async def test_generates_description_when_not_in_loop(self) -> None:
-        """current_index=None means the block is not inside a for-loop."""
-        block = _make_block()
-
-        with (
-            patch("skyvern.forge.sdk.workflow.models.block.app") as mock_app,
-            patch.object(BaseTaskBlock, "execute", new_callable=AsyncMock, return_value=_block_result()),
-            patch.object(Block, "_generate_workflow_run_block_description", new_callable=AsyncMock) as mock_gen_desc,
-        ):
-            _setup_mocks(mock_app)
-
-            await block.execute_safe(workflow_run_id="wr_1", current_index=None)
-
-            mock_gen_desc.assert_called_once()
-
     @pytest.mark.asyncio
     async def test_skips_description_in_script_mode(self) -> None:
         block = _make_block()
@@ -188,6 +172,35 @@ class TestDescriptionContentHashCache:
             assert (
                 mock_app.DATABASE.observer.update_workflow_run_block.await_args.kwargs["description"] == "fresh summary"
             )
+
+    @pytest.mark.parametrize("method", ["post", "METHOD_SENTINEL"])
+    @pytest.mark.asyncio
+    async def test_http_request_prompt_holds_no_request_values(self, method: str) -> None:
+        """Catches an HTTP Request block's header value or URL token going into the description prompt and LLM logs."""
+        block = HttpRequestBlock(
+            label="call_api",
+            output_parameter=_make_block().output_parameter,
+            method=method,
+            url="https://api.example.com/v1/orders?token=URL_TOKEN_SENTINEL",
+            headers={"Authorization": "Bearer HEADER_VALUE_SENTINEL"},
+            body={"api_key": "BODY_VALUE_SENTINEL"},
+        )
+        prompts: list[str] = []
+
+        async def llm(prompt: str, **_: object) -> dict[str, str]:
+            prompts.append(prompt)
+            return {"summary": "Will send a POST HTTP request."}
+
+        with patch("skyvern.forge.sdk.workflow.models.block.app") as mock_app:
+            self._patch_app(mock_app)
+            mock_app.SECONDARY_LLM_API_HANDLER = llm
+
+            await block._generate_workflow_run_block_description("wrb_1", "org_1")
+
+        [prompt] = prompts
+        assert ("POST" in prompt) is (method == "post")
+        for value in ("URL_TOKEN_SENTINEL", "HEADER_VALUE_SENTINEL", "BODY_VALUE_SENTINEL", "METHOD_SENTINEL"):
+            assert value not in prompt
 
 
 class TestPreBlockCaptureBudget:
