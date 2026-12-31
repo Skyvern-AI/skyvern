@@ -283,6 +283,12 @@ def _isolate_proxy_observability_renderer(monkeypatch: pytest.MonkeyPatch) -> No
     monkeypatch.setattr(log_redaction, "_proxy_observability_renderer", render_proxy_observability_value)
 
 
+@pytest.fixture(autouse=True)
+def gcs_buckets(monkeypatch: pytest.MonkeyPatch) -> None:
+    for kind in ("ARTIFACTS", "SCREENSHOTS", "BROWSER_SESSIONS", "UPLOADS"):
+        monkeypatch.setattr(settings, f"GCS_BUCKET_{kind}", f"test-{kind.lower()}")
+
+
 def cancel_leftover_tasks(loop: asyncio.AbstractEventLoop) -> None:
     # A task left suspended in a SQLAlchemy session on a closed loop is later finalized by a garbage collection
     # inside another test's session, which fails that test with GeneratorExit and stops all later collections.
