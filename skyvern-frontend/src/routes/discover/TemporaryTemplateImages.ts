@@ -9,6 +9,10 @@ import sampleFormImage from "@/assets/template-form.png";
 import sampleInvoicesImage from "@/assets/template-invoices.png";
 import samplePricesImage from "@/assets/template-prices.png";
 
+// The agent's answer with its example, in front of the sample website.
+import licensesAnswerImage from "@/assets/template-licenses.png";
+import checkoutAnswerImage from "@/assets/template-checkout.png";
+
 // New WPID-named images
 import ss4TemplateImage from "@/assets/wpid_459004674259025010.png";
 import delawareEntityTemplateImage from "@/assets/wpid_459013964273286908.png";
@@ -31,6 +35,8 @@ export const TEMPORARY_TEMPLATE_IMAGES: Record<string, string> = {
   wpid_462707285715519276: sampleInvoicesImage,
   wpid_611439749735000802: sampleFormImage,
   wpid_611440019722553702: samplePricesImage,
+  wpid_614279825643241762: licensesAnswerImage,
+  wpid_614279916586476752: checkoutAnswerImage,
   wpid_459004674259025010: ss4TemplateImage,
   wpid_459013964273286908: delawareEntityTemplateImage,
   wpid_459004536820071490: becbParamTemplateImage,

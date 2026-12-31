@@ -65,6 +65,7 @@ function categorizeTemplate(title: string): TemplateCategory | null {
   )
     return "gov";
   if (/\b(application|contact|forms?)\b/i.test(title)) return "forms";
+  if (/^(check|find|watch|screen)\b/i.test(title)) return "lookup";
   return null;
 }
 

@@ -21,9 +21,10 @@ export const SECRET_PARAMETER_TYPES: ReadonlySet<string> = new Set([
   "azure_secret",
 ]);
 // REDACTED_ARTIFACT and REDACTED_SECRET_PLACEHOLDER on the backend; SCRUBBED_VALUE marks a value retention removed.
+export const REDACTED_SECRET = "[REDACTED_SECRET]";
 export const REDACTION_MARKERS: ReadonlySet<string> = new Set([
   "[redacted]",
-  "[REDACTED_SECRET]",
+  REDACTED_SECRET,
 ]);
 export const SCRUBBED_VALUE = "[removed]";
 
