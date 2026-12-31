@@ -11,7 +11,7 @@ Skyvern signs every webhook and TOTP request with HMAC-SHA256 and one of your or
 
 **Headers sent with every request:**
 - `x-skyvern-signature`: HMAC-SHA256 signature of the raw request body, hex-encoded
-- `x-skyvern-timestamp`: Unix time when Skyvern signed the request. It is not part of the signature, so don't rely on it to detect replayed requests. Within one delivery, Skyvern tries up to 3 times with the same value; a later redelivery or a replay is signed again, with a new timestamp.
+- `x-skyvern-timestamp`: Unix time when Skyvern signed the request. It is not part of the signature, so don't rely on it to detect replayed requests. Within one delivery, Skyvern tries up to 3 times with the same value, except after a `413` on an agent run: the smaller payload it sends next is signed again, with a new timestamp. A later redelivery or a replay is signed again too.
 - `Content-Type: application/json`
 
 Copy the verifier for your language and reject the request whenever it returns false. Each verifier reads one key from `SKYVERN_API_KEY`: set it to the key that signs your webhooks.
@@ -33,7 +33,8 @@ SKYVERN_API_KEY = os.environ["SKYVERN_API_KEY"]
 
 
 def verify_skyvern_signature(raw_body: bytes, signature: str | None) -> bool:
-    if not signature:
+    # Without the key check, an empty key would sign with "" -- a key an attacker also knows.
+    if not signature or not SKYVERN_API_KEY:
         return False
     expected = hmac.new(
         SKYVERN_API_KEY.encode("utf-8"),
