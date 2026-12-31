@@ -321,24 +321,33 @@ export function useRunVisuals(
   );
 
   const blockView = useBlockView(selectedBlock, timeline, workflowRun);
-  const hidesAddress = hasInputMarked(workflowRun, ["redacted"]);
-  const hidesFiles = hasInputMarked(workflowRun, ["redacted", "secret"]);
-  // A file that opens only after a click is not loaded before it.
-  const firstFile =
-    hidesFiles && frame?.draw === "file"
-      ? null
-      : (blockView?.pages[0]?.path ?? null);
+  // The server says whether an agent above this run has a marked input.
+  const markedAbove = ![undefined, false].includes(
+    workflowRun?.marked_input_above,
+  );
+  const hidesAddress = markedAbove || hasInputMarked(workflowRun, ["redacted"]);
+  const hidesFiles =
+    markedAbove || hasInputMarked(workflowRun, ["redacted", "secret"]);
+  const firstPage = blockView?.pages[0]?.path ?? null;
+  // A file that the step made opens only after a click, and is not loaded before it.
+  const closed =
+    hidesFiles &&
+    firstPage !== null &&
+    Boolean(blockView?.made.some(({ kind }) => kind === "files"));
+  const firstFile = closed ? null : firstPage;
   const { data: filePages, isPending: filePagesPending } =
     useFilePages(firstFile);
   const blockResult = useMemo<BlockInPane | null>(() => {
     if (!selectedBlock) return null;
-    const pages = !firstFile
-      ? "none"
-      : filePagesPending
-        ? "loading"
-        : filePages?.pages[0]?.pages.length
-          ? "drawn"
-          : "none";
+    const pages = closed
+      ? "closed"
+      : !firstFile
+        ? "none"
+        : filePagesPending
+          ? "loading"
+          : filePages?.pages[0]?.pages.length
+            ? "drawn"
+            : "none";
     const item = findTimelineBlockItem(
       timeline ?? [],
       selectedBlock.workflow_run_block_id,
@@ -381,6 +390,7 @@ export function useRunVisuals(
     return blockView || pane === "result" ? result : null;
   }, [
     blockView,
+    closed,
     definition,
     timeline,
     workflowRun,

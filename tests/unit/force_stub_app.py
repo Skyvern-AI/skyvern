@@ -52,6 +52,7 @@ def create_forge_stub_app() -> ForgeApp:
     fake_app_module.DATABASE = _LazyNamespace()
     # Auto-mocked, Session.released() and Session.reading() would hand `async with` a coroutine.
     fake_app_module.DATABASE.workflow_runs.Session.released = released_session_stub().released
+    fake_app_module.DATABASE.workflow_runs.has_marked_input_above = AsyncMock(return_value=False)
     fake_app_module.DATABASE.Session = released_session_stub()
     # Same trap on the save path's version/definition transaction: no stub DB has an engine to
     # open one against, and the writes inside the block are mocked anyway.

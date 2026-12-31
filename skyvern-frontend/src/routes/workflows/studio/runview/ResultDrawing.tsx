@@ -1,5 +1,5 @@
 import type { ComponentType } from "react";
-import type { BlockInPane } from "./BlockResultViews";
+import { type BlockInPane, BlockResultPane } from "./BlockResultViews";
 import type { ResultDrawingName } from "./blockViews";
 import { AgentResult } from "./AgentResult";
 import { CheckResult } from "./CheckResult";
@@ -23,7 +23,7 @@ const drawings: Record<
 };
 
 export function ResultDrawing({ result }: { result: BlockInPane }) {
-  if (!result.frame?.draw) return null;
-  const Drawing = drawings[result.frame.draw];
+  const name = result.pages === "closed" ? "file" : result.frame?.draw;
+  const Drawing = name ? drawings[name] : BlockResultPane;
   return <Drawing result={result} />;
 }

@@ -15,6 +15,7 @@ import { cn } from "@/util/utils";
 import {
   isRunDownloadFallbackUrl,
   unexpiredRunDownloadUrl,
+  urlKey,
 } from "../../workflowRun/blockDownloadedFiles";
 import { formatFileSize } from "../runProjections";
 import {
@@ -156,7 +157,7 @@ function PictureFile({ href, ...props }: FileProps & { href: string }) {
   const [failed, setFailed] = useState(false);
   const { ref, visible } = useVisibleOnce<HTMLDivElement>("0px");
   const { data: src, isError } = useQuery({
-    queryKey: ["savedPicture", props.blockId, href],
+    queryKey: ["savedPicture", props.blockId, urlKey(href)],
     queryFn: () => freshArtifactUrl(credentialGetter, href, props.blockId),
     enabled: visible,
     refetchOnWindowFocus: false,
@@ -280,7 +281,8 @@ export function SavedFiles({ result }: { result: BlockInPane }) {
         >
           {files.map((file, index) => (
             <section
-              key={`${index}:${file.href}`}
+              // Each read of the run signs its links again, and an opened file must stay open.
+              key={`${index}:${urlKey(file.href ?? "")}`}
               className={cn(
                 "flex flex-col gap-3",
                 !multiple && "min-h-0 flex-1",

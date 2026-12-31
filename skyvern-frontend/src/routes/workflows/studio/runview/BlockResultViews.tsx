@@ -71,11 +71,11 @@ export type BlockInPane = {
   script?: string;
   // Null for a block that still runs, or that was skipped or canceled.
   view: BlockView | null;
-  pages: "loading" | "drawn" | "none";
+  pages: "loading" | "drawn" | "none" | "closed";
   runOver: boolean;
-  // The agent has an input marked Redacted, whose value an address can hold.
+  // The agent has an input marked Redacted, or one above it has a marked input, whose value an address can hold.
   hidesAddress: boolean;
-  // The agent has an input marked Redacted or Secret, whose value a file can hold.
+  // The agent or one above it has an input marked Redacted or Secret, whose value a file can hold.
   hidesFiles: boolean;
 };
 

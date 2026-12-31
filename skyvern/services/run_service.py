@@ -92,6 +92,7 @@ async def build_workflow_and_run_from_workflow_run_id(
             allow_deleted=True,
             cap_output_values=cap_output_values,
         )
+        marked_input_above = await app.DATABASE.workflow_runs.has_marked_input_above(workflow_run_id, organization_id)
 
     browser_session = await app.DATABASE.browser_sessions.get_persistent_browser_session_by_runnable_id(
         runnable_id=workflow_run_id,
@@ -104,6 +105,7 @@ async def build_workflow_and_run_from_workflow_run_id(
     )
 
     workflow_run_status_api_response["workflow"] = workflow
+    workflow_run_status_api_response["marked_input_above"] = marked_input_above
 
     if settings.WORKFLOW_INTEGRATION_UPDATES_ENABLED:
         workflow_run_status_api_response["started_by"] = await app.AGENT_FUNCTION.workflow_run_started_by(
