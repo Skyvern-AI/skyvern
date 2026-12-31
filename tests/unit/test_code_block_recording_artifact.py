@@ -491,6 +491,8 @@ async def test_at_failure_url_masks_registered_secrets() -> None:
         def mask_secrets_in_data(self, data: Any, mask: str = "*****") -> Any:
             return data.replace("123456", mask) if isinstance(data, str) else data
 
+        mask_secrets_in_output = mask_secrets_in_data
+
     page = SimpleNamespace(url="https://portal.example.com/mfa?token=123456&step=verify")
     fake_block = SimpleNamespace(
         workflow_run_block_id="wrb_1",

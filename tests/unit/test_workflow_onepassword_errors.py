@@ -62,7 +62,7 @@ def _make_parameter(
 
 
 def _make_field(field_id: str, title: str | None, value: str, field_type: ItemFieldType) -> SimpleNamespace:
-    return SimpleNamespace(id=field_id, title=title, value=value, field_type=field_type)
+    return SimpleNamespace(id=field_id, title=title, value=value, field_type=field_type, section_id=None)
 
 
 def _make_organization() -> MagicMock:
@@ -185,23 +185,28 @@ async def test_onepassword_error_includes_resolved_vault_and_item_ids(
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize(
-    "field_type, totp_field_name",
+    "field_type, totp_field_name, category, shown_username",
     [
         # Regression: 1Password's own TOTP field type is still auto-detected with no override set.
-        (ItemFieldType.TOTP, None),
+        (ItemFieldType.TOTP, None, "Login", "op.user"),
         # SKY-14541: a plain field (e.g. a custom field named "digits") isn't tagged as 1Password's
         # native TOTP type, so an external automation that writes the OTP seed there needs
         # totp_field_name to tell Skyvern which field carries it. Matching is case-insensitive.
-        (ItemFieldType.CONCEALED, "DIGITS"),
+        # Only a login's username is ordinary data in an output, not a database's.
+        (ItemFieldType.CONCEALED, "DIGITS", "Database", "*****"),
     ],
 )
 async def test_onepassword_totp_field_is_detected(
-    mocked_app_database, patched_settings_token, field_type, totp_field_name
+    mocked_app_database, patched_settings_token, field_type, totp_field_name, category, shown_username
 ):
     ctx = _make_context()
     forge_app.AGENT_FUNCTION.parse_enterprise_totp_secret = AsyncMock(return_value=None)
     fake_item = SimpleNamespace(
-        fields=[_make_field("digits", "Digits", _TEST_TOTP_SECRET, field_type)],
+        fields=[
+            _make_field("username", "Username", "op.user", ItemFieldType.TEXT),
+            _make_field("digits", "Digits", _TEST_TOTP_SECRET, field_type),
+        ],
+        category=SimpleNamespace(value=category),
         notes=None,
     )
     fake_client = MagicMock()
@@ -217,6 +222,7 @@ async def test_onepassword_totp_field_is_detected(
 
     totp_secret_id = ctx.values["op_cred"]["totp"]
     assert ctx.secrets[ctx.totp_secret_value_key(totp_secret_id)] == _TEST_TOTP_SECRET
+    assert ctx.mask_secrets_in_output(f"op.user {_TEST_TOTP_SECRET}") == f"{shown_username} *****"
 
 
 @pytest.mark.asyncio
@@ -257,6 +263,7 @@ async def test_onepassword_card_fields_under_other_ids_are_card_secrets(mocked_a
             _make_field("number", "Number", "4111111111111111", ItemFieldType.CREDITCARDNUMBER),
             _make_field("securitycode", "Security code", "587", ItemFieldType.CONCEALED),
             _make_field("cardholder", "Cardholder name", "Test Holder", ItemFieldType.TEXT),
+            _make_field("username", "Number", "4222222222222222", ItemFieldType.CREDITCARDNUMBER),
         ],
         notes=None,
     )
@@ -270,7 +277,8 @@ async def test_onepassword_card_fields_under_other_ids_are_card_secrets(mocked_a
         await ctx.register_onepassword_credential_parameter_value(_make_parameter(), _make_organization())
 
     values = ctx.values["op_cred"]
-    assert ctx.card_secret_ids == {values["number"], values["securitycode"]}
+    assert ctx.card_secret_ids == {values["number"], values["securitycode"], values["username"]}
+    assert ctx.mask_secrets_in_output("4222222222222222") == "*****"
 
 
 @pytest.mark.asyncio

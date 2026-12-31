@@ -5276,10 +5276,19 @@ async def test_execute_task_v3_payload_value_equal_to_a_secret_reaches_the_loop_
     run_context = _stub_recovery_run_context(monkeypatch, tested_url=None, mask_secrets=mask_secrets)
     run_context.secrets["placeholder_n"] = "1234"
     run_context.register_runtime_otp_value("837261")
+    run_context._register_username_id("placeholder_u")
+    run_context.parameters["portal_credential"] = WorkflowParameter.model_construct(
+        key="portal_credential", workflow_parameter_type=WorkflowParameterType.CREDENTIAL_ID
+    )
+    # As `{{ code_output | json }}` in an earlier HTTP Request body registers it.
+    option = "Checking - demo_business_user"
+    run_context.register_derived_secret_values([(option, not mask_secrets)])
     tokens_before = set(run_context.secrets)
     extra = {"note": "sign in as placeholder_u"} if shown == "payload_text" else {}
     payload = {
         "email": "demo_business_user",
+        "option": option,
+        "accounts": [{"name": option}],
         "pin": "1234",
         "code": "837261",
         "company": "Example Widgets",
@@ -5301,23 +5310,32 @@ async def test_execute_task_v3_payload_value_equal_to_a_secret_reaches_the_loop_
     )
 
     loop_kwargs = loop_mock.await_args.kwargs
+    if not mask_secrets:
+        # The placeholder for the username must not hide the username in the outputs of later blocks.
+        assert run_context.mask_secrets_in_output("for demo_business_user") == "for demo_business_user"
     email = loop_kwargs["parameters"]["email"]
+    shown_option = loop_kwargs["parameters"]["option"]
     assert loop_kwargs["parameters"] == {
         "email": email,
+        "option": shown_option,
+        "accounts": [{"name": shown_option}],
         "pin": "1234",
         "code": "837261",
         "company": "Example Widgets",
         **extra,
     }
     if arm == "bare":
-        assert email == "demo_business_user"
+        assert (email, shown_option) == ("demo_business_user", option)
         assert loop_kwargs["swapped_literal_tokens"] == frozenset()
         return
     assert loop_kwargs["resolve_typed_text"](email) == "demo_business_user"
     if mask_secrets:
         assert email == "placeholder_u"
+        assert shown_option != option and loop_kwargs["resolve_typed_text"](shown_option) == option
         assert loop_kwargs["swapped_literal_tokens"] == frozenset()
         return
+    # A placeholder could not be matched to the option on the page.
+    assert shown_option == option
     # Mask off: the literal is shown as a token of its own, judged as the literal; every token the run held before,
     # wherever the task's text names it, keeps credential treatment.
     assert email.startswith("placeholder_") and email not in tokens_before

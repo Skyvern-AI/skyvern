@@ -203,6 +203,7 @@ def workflow_context_manager_factory() -> Callable[..., WorkflowContextManager]:
         runtime_otp_values: set[str] | None = None,
         attempt_number: int = 1,
         redacted_values: frozenset[str] = frozenset(),
+        username_secret_ids: frozenset[str] = frozenset(),
     ) -> WorkflowContextManager:
         manager = WorkflowContextManager()
         manager.workflow_run_contexts[workflow_run_id] = SimpleNamespace(
@@ -212,6 +213,7 @@ def workflow_context_manager_factory() -> Callable[..., WorkflowContextManager]:
             typed_code_placeholders={},
             attempt_number=attempt_number,
             redacted_values=redacted_values,
+            username_secret_ids=username_secret_ids,
             started_run_secrets=[],
         )
         return manager
