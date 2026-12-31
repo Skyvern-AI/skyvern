@@ -37,11 +37,11 @@ import time
 import uuid
 import weakref
 import zipfile
-from collections import OrderedDict, deque
-from collections.abc import AsyncIterator, Callable, Coroutine, Iterator, Sequence
+from collections import OrderedDict
+from collections.abc import AsyncIterator, Callable, Collection, Coroutine, Iterator, Sequence
 from contextlib import asynccontextmanager, contextmanager
 from contextvars import ContextVar
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from pathlib import Path
 from typing import IO, TYPE_CHECKING, Any, Literal, NamedTuple
 from urllib.parse import parse_qsl, unquote, urlencode, urlparse, urlsplit, urlunsplit
@@ -185,7 +185,6 @@ MAX_DOWNLOAD_FILES_PER_RUN = _DOWNLOAD_SETTINGS.BROWSER_DOWNLOAD_MAX_FILES_PER_R
 # Browser.downloadWillBegin is fire-and-forget. Bound its admitted queue and serialize processing so
 # a page cannot make the worker buffer many direct-download responses concurrently.
 MAX_PENDING_BROWSER_DOWNLOAD_TASKS = 64
-BLOB_DOWNLOAD_BEGIN_HISTORY = 256
 # ``Browser.downloadWillBegin`` carries the complete URL. A data URL can therefore retain hundreds
 # of MiB before its task reaches the serialized worker. Bound the aggregate queued event text as
 # well as task count; 4x the accepted payload cap admits one worst-case encoded payload while
@@ -284,6 +283,9 @@ class _DownloadAttempt:
     failure_key: str | None = None
     # The admitted Browser.downloadWillBegin event this attempt captures, when it came from one.
     browser_event_generation: int | None = None
+    # The address whose response this attempt captures, when it came from one.
+    response_url: str | None = None
+    began: float = field(default_factory=time.monotonic)
     browser_download_id: str | None = None
 
 
@@ -1160,6 +1162,9 @@ def browser_saved_download_name(filename: str) -> str:
     return normalize_download_filename(filename.replace("%", "%25"))
 
 
+_LAST_DOWNLOAD_NUMBER = re.compile(r" \(\d+\)(?=(\.[^.\s]*)*$)")
+
+
 def monitor_saved_download_name(filename: str, content_type: str = "") -> str:
     """The basename this monitor would save ``filename`` under, or "" when it is not a usable basename.
 
@@ -1169,6 +1174,22 @@ def monitor_saved_download_name(filename: str, content_type: str = "") -> str:
         return _validated_download_basename(filename, content_type)
     except ValueError:
         return ""
+
+
+def bounded_download_name(filename: str) -> str:
+    """The name this monitor would save, cut to what a file name can hold. A page chooses it, and decoding it or taking
+    its numbers off costs the square of its length."""
+    return _truncate_utf8_to_bytes(monitor_saved_download_name(filename[:4096]), _MAX_DOWNLOAD_FILENAME_BYTES)
+
+
+def unnumbered_download_name(filename: str, known: Collection[str] = ()) -> str:
+    """The name this monitor would save, without its " (1)"s, or up to the first name in ``known``. A provider can number
+    the records of one name, and a site its own files, so "a (1).pdf" can be a download of that name or the second one of
+    "a.pdf"."""
+    name = bounded_download_name(filename)
+    while name not in known and (shorter := _LAST_DOWNLOAD_NUMBER.sub("", name)) != name:
+        name = shorter
+    return name
 
 
 def _validated_download_basename(filename: str, content_type: str = "") -> str:
@@ -1411,6 +1432,54 @@ def extract_filename(headers: dict[str, str], url: str) -> str:
     return ""
 
 
+class BrowserDownload(NamedTuple):
+    """A download the browser began. ``name`` is the suggested one as this monitor would save it, and ``file`` the one in
+    the run's folder that holds its bytes."""
+
+    event: int
+    name: str
+    file: str | None
+    began: float
+
+
+class DownloadRepeat(NamedTuple):
+    """A download of a file the run already had, and the ``time.monotonic()`` at which it began."""
+
+    # The file it repeats, or every file that it can be when that is not known. Empty when only ``unread`` is known.
+    files: tuple[str, ...]
+    began: float
+    # False for one seen only as a response, which can be a document that the page just showed again.
+    by_browser: bool
+    # Set when the other channel saw this file last, at that time. It is the same download unless an action came between.
+    pair_began: float | None = None
+    # False while the download can still be another document, which the run does not have.
+    settled: bool = True
+    # Whether a copy that the provider lists under its name could not be read.
+    unread: bool = False
+    # Set while not ``settled``, because no file stands for the download then.
+    name: str = ""
+
+
+class _SavedFile(NamedTuple):
+    """A saved file and what tells it from a later file of the same name, because a finished block renames its files."""
+
+    path: Path
+    inode: int
+    modified: int
+
+    @classmethod
+    def at(cls, path: Path) -> _SavedFile | None:
+        """None when the file is already gone, so that remembering a file never fails its save."""
+        try:
+            stat = path.stat()
+        except OSError:
+            return None
+        return cls(path, stat.st_ino, stat.st_mtime_ns)
+
+    def is_unchanged(self) -> bool:
+        return self == self.at(self.path)
+
+
 class DownloadTally(NamedTuple):
     """Counts since the last accounting reset; a different generation means the counts restarted."""
 
@@ -1423,6 +1492,8 @@ class DownloadTally(NamedTuple):
     # Unlike pending, which is also true while any page response is being inspected, true only while a
     # browser download or a download capture is open. A capture held for a model's verdict is not downloading.
     downloading: bool = False
+    # Oldest first.
+    repeats: tuple[DownloadRepeat, ...] = ()
 
 
 def unsaved_downloads_since(before: DownloadTally | None, now: DownloadTally | None) -> dict[str, int]:
@@ -1535,10 +1606,12 @@ class CDPDownloadInterceptor:
         self._browser_download_task_event_bytes: dict[asyncio.Task[None], int] = {}
         self._pending_browser_download_event_bytes = 0
         self._browser_download_generation = 0
-        # (admitted generation, object URL, suggested filename, artifact scope it was saved in or None).
-        self._blob_download_begins: deque[tuple[int, str, str, int | None]] = deque(maxlen=BLOB_DOWNLOAD_BEGIN_HISTORY)
-        # Admitted blob downloads whose bytes were already saved under the same name (exact-byte dedup).
-        self._deduplicated_blob_downloads: deque[int] = deque(maxlen=BLOB_DOWNLOAD_BEGIN_HISTORY)
+        self._browser_downloads: dict[int, BrowserDownload] = {}
+        # What a blob: or data: address saved, by address and suggested name; its bytes can never change.
+        self._fixed_captures: dict[tuple[str, str], _SavedFile | None] = {}
+        # What the latest response from an address saved. It answers for one browser event only, because the same
+        # address can serve other bytes the next time.
+        self._response_captures: dict[str, _SavedFile | None] = {}
         self._accepting_browser_downloads = False
         self._browser_download_listener: Any | None = None
         self._browser_session: CDPSession | None = None
@@ -1576,6 +1649,9 @@ class CDPDownloadInterceptor:
         self._requested_download_names: dict[int, set[str]] = {}
         self._unsolicited_download_failures: dict[str, int] = {}
         self._artifact_outcome_recorded = False
+        self._repeats: list[DownloadRepeat] = []
+        # Files whose latest download was seen on one channel only: whether that was a response, and when it began.
+        self._unpaired_downloads: dict[str, tuple[bool, float]] = {}
 
     def begin_requested_download(self) -> int:
         self._download_request_counter += 1
@@ -1651,6 +1727,7 @@ class CDPDownloadInterceptor:
                 or self._active_download_attempts.keys()
                 - {candidate.attempt.number for candidate in self._replay_candidates.values()}
             ),
+            repeats=tuple(self._repeats),
         )
 
     def record_artifact_outcome(
@@ -1689,6 +1766,7 @@ class CDPDownloadInterceptor:
         *,
         failure_key: str | None = None,
         browser_event_generation: int | None = None,
+        response_url: str | None = None,
         browser_download_id: str | None = None,
     ) -> _DownloadAttempt | None:
         self._download_attempt_counter += 1
@@ -1699,6 +1777,7 @@ class CDPDownloadInterceptor:
             request_tokens=request_tokens,
             failure_key=failure_key,
             browser_event_generation=browser_event_generation,
+            response_url=response_url,
             browser_download_id=browser_download_id,
         )
         if self._run_download_file_count >= MAX_DOWNLOAD_FILES_PER_RUN:
@@ -1750,6 +1829,7 @@ class CDPDownloadInterceptor:
             self._note_requested_file(attempt, save_path)
         del self._active_download_attempts[attempt.number]
         self._captured_download_count += 1
+        self._record_attempt_file(attempt, save_path, new=True)
         self._resolve_download_failure(attempt)
         self._log_download_attempt(attempt, capture_outcome="saved", artifact_outcome="pending", error=None)
 
@@ -1876,31 +1956,70 @@ class CDPDownloadInterceptor:
     def _discard_duplicate_download(self, attempt: _DownloadAttempt, save_path: Path | None = None) -> None:
         """Release the duplicate's file slot with no capture failure; its bytes stay charged to the run budget so identical replays still hit MAX_RUN_DOWNLOAD_BYTES."""
         if self._release_download_file_slot(attempt):
+            self._record_attempt_file(attempt, save_path, new=False)
             if save_path is not None:
                 self._browser_downloads_by_file.setdefault(save_path, set()).add(attempt.browser_download_id)
                 self._note_requested_file(attempt, save_path)
             self._resolve_download_failure(attempt)
-            generation = attempt.browser_event_generation
-            if generation is not None and any(admitted == generation for admitted, *_ in self._blob_download_begins):
-                self._deduplicated_blob_downloads.append(generation)
 
-    def _record_blob_download_saved(self, generation: int | None, artifact_scope_generation: int) -> None:
-        for index, (admitted, url, name, _) in enumerate(self._blob_download_begins):
-            if admitted == generation:
-                self._blob_download_begins[index] = (admitted, url, name, artifact_scope_generation)
-                return
-
-    def _settle_repeat_of_saved_blob(self, generation: object, artifact_scope_generation: int) -> None:
-        """Settle a repeat of a Blob this scope already saved under the same name; otherwise it stays eligible."""
-        current = next((begin for begin in self._blob_download_begins if begin[0] == generation), None)
-        if current is None:
+    def _record_attempt_file(self, attempt: _DownloadAttempt, save_path: Path | None, *, new: bool) -> None:
+        if save_path is None:
             return
-        admitted, url, name, _ = current
-        if any(
-            earlier < admitted and (earlier_url, earlier_name, saved_scope) == (url, name, artifact_scope_generation)
-            for earlier, earlier_url, earlier_name, saved_scope in self._blob_download_begins
-        ):
-            self._deduplicated_blob_downloads.append(admitted)
+        if attempt.browser_event_generation is not None:
+            self.record_browser_download_file(attempt.browser_event_generation, save_path.name, new=new)
+        elif attempt.response_url is not None:
+            self._response_captures[attempt.response_url] = _SavedFile.at(save_path)
+            self._count_download(save_path.name, attempt.began, from_response=True, new=new)
+
+    def record_browser_download_file(self, event: int, file: str, *, new: bool) -> None:
+        """``file`` in the run's folder holds the bytes of the download that ``event`` began. ``new`` when that download
+        wrote the file, not when an identical one was already there."""
+        download = self._browser_downloads.get(event)
+        if download is not None and download.file != file:
+            self._browser_downloads[event] = download._replace(file=file)
+            self._count_download(file, download.began, from_response=False, new=new)
+
+    def record_unmatched_repeat(
+        self, event: int, files: tuple[str, ...], *, settled: bool, unread: bool = False
+    ) -> None:
+        """The download that ``event`` began holds the bytes of one of ``files``, and it is not known which. Until it is
+        ``settled``, it can also be another document that is still missing, and ``files`` can be empty."""
+        if (download := self._browser_downloads.get(event)) is not None:
+            name = "" if settled else download.name
+            self._repeats.append(
+                DownloadRepeat(files, download.began, by_browser=True, settled=settled, unread=unread, name=name)
+            )
+
+    def _count_download(self, file: str, began: float, *, from_response: bool, new: bool) -> None:
+        if not new:
+            other_channel, pair_began = self._unpaired_downloads.pop(file, (from_response, None))
+            paired = other_channel != from_response
+            if paired:
+                self._repeats = [
+                    repeat._replace(by_browser=True)
+                    if (repeat.files, repeat.began) == ((file,), pair_began)
+                    else repeat
+                    for repeat in self._repeats
+                ]
+            repeat = DownloadRepeat((file,), began, not from_response, pair_began if paired else None)
+            if self._repeats and self._repeats[-1].began == began and self._repeats[-1].settled:
+                # The provider's copy showed that this download repeats a newer file than the one first matched.
+                self._repeats[-1] = repeat
+            else:
+                self._repeats.append(repeat)
+            if paired:
+                return
+        self._unpaired_downloads[file] = (from_response, began)
+
+    def _record_captured_address(self, address: str, event: int | None) -> None:
+        """Give a browser event skipped as already captured the file its address saved, while that file is there."""
+        captured = self._response_captures.pop(address, None)
+        download = self._browser_downloads.get(event) if event is not None else None
+        if download is None:
+            return
+        captured = captured or self._fixed_captures.get((address, download.name))
+        if captured is not None and captured.path.parent == self._output_dir and captured.is_unchanged():
+            self.record_browser_download_file(download.event, captured.path.name, new=False)
 
     def publish_download_bytes(
         self,
@@ -2016,9 +2135,7 @@ class CDPDownloadInterceptor:
         # scope carrying the prior run's identities, where a same-dir retry (dir_changed=False)
         # would never clear them.
         if dir_changed:
-            self._downloaded_urls.clear()
-            self._browser_downloads_by_file.clear()
-            self._numbered_download_names.clear()
+            self._forget_captured_addresses()
             self._reset_download_accounting()
         self._output_dir.mkdir(parents=True, exist_ok=True)
         self._remember_download_directory(self._output_dir)
@@ -2062,9 +2179,7 @@ class CDPDownloadInterceptor:
             self._artifact_scope_valid = True
             self._recovery_marker = uuid.uuid4().hex
             if dir_changed:
-                self._downloaded_urls.clear()
-                self._browser_downloads_by_file.clear()
-                self._numbered_download_names.clear()
+                self._forget_captured_addresses()
             self._reset_download_accounting()
             if self._browser_session is not None and self._browser_download_listener is not None:
                 self._accepting_browser_downloads = True
@@ -2083,6 +2198,14 @@ class CDPDownloadInterceptor:
             task.cancel()
         self._cancel_response_captures()
         LOG.warning("CDP download interceptor run scope invalidated")
+
+    def _forget_captured_addresses(self) -> None:
+        self._downloaded_urls.clear()
+        self._browser_downloads.clear()
+        self._fixed_captures.clear()
+        self._response_captures.clear()
+        self._browser_downloads_by_file.clear()
+        self._numbered_download_names.clear()
 
     def _cancel_response_captures(self) -> None:
         capture = self._browser_response_capture
@@ -2615,15 +2738,9 @@ class CDPDownloadInterceptor:
     def browser_download_event_count(self) -> int:
         return self._browser_download_generation
 
-    def blob_downloads_since(self, generation: int) -> tuple[tuple[str, str], ...] | None:
-        """(object URL, suggested filename) of blob downloads admitted after ``generation``; None once evicted."""
-        begins = self._blob_download_begins
-        if len(begins) == begins.maxlen and begins[0][0] > generation + 1:
-            return None
-        deduplicated = set(self._deduplicated_blob_downloads)
-        return tuple(
-            (url, name) for admitted, url, name, _ in begins if admitted > generation and admitted not in deduplicated
-        )
+    def browser_downloads_since(self, event: int) -> tuple[BrowserDownload, ...]:
+        """The downloads the browser began after ``event``, oldest first."""
+        return tuple(download for number, download in self._browser_downloads.items() if number > event)
 
     async def bind_to_context(
         self,
@@ -2907,9 +3024,7 @@ class CDPDownloadInterceptor:
             if not is_data_url and url in self._downloaded_urls:
                 LOG.debug("URL already captured via Fetch, skipping direct download")
                 self._record_repeated_address(url, browser_download_id)
-                self._settle_repeat_of_saved_blob(
-                    event.get(_BROWSER_DOWNLOAD_GENERATION_EVENT_KEY), artifact_scope_generation
-                )
+                self._record_captured_address(url, event.get(_BROWSER_DOWNLOAD_GENERATION_EVENT_KEY))
                 return
 
             event_generation = event.get(_BROWSER_DOWNLOAD_GENERATION_EVENT_KEY)
@@ -2995,6 +3110,7 @@ class CDPDownloadInterceptor:
                 LOG.debug("Data URL already captured, skipping", identity=download_identity)
                 self._record_repeated_address(download_identity, attempt.browser_download_id)
                 self._release_download_file_slot(attempt)
+                self._record_captured_address(download_identity, attempt.browser_event_generation)
                 return False
             save_path, filename = self._resolve_save_path(suggested_filename, content_type, data=data)
             if not self._reserve_download_bytes(attempt, len(data)):
@@ -3017,6 +3133,8 @@ class CDPDownloadInterceptor:
             # new run's dir (SKY-12769).
             if save_path.parent == self._output_dir:
                 self._downloaded_urls.add(download_identity)
+                name = monitor_saved_download_name(suggested_filename)
+                self._fixed_captures[download_identity, name] = _SavedFile.at(save_path)
         except (ValueError, binascii.Error, OSError, _DownloadScopeInvalidated) as exc:
             LOG.warning("Malformed data URL download, skipping", reason=str(exc))
             reason = "file_size_limit" if "size limit" in str(exc) else "capture_failed"
@@ -3753,7 +3871,7 @@ class CDPDownloadInterceptor:
             admission=admission,
         )
         self._downloaded_urls.add(url)
-        self._record_blob_download_saved(attempt.browser_event_generation, artifact_scope_generation)
+        self._fixed_captures[url, monitor_saved_download_name(suggested_filename)] = _SavedFile.at(save_path)
         LOG.info(
             "CDP download saved (blob)",
             filename_fp=diagnostic_fingerprint(filename),
@@ -3954,16 +4072,11 @@ class CDPDownloadInterceptor:
             self._reject_download_attempt("queue_limit")
             return
         self._browser_download_generation += 1
-        if isinstance(event_url, str) and event_url.startswith("blob:"):
-            suggested_filename = event.get("suggestedFilename")
-            self._blob_download_begins.append(
-                (
-                    self._browser_download_generation,
-                    event_url,
-                    suggested_filename if isinstance(suggested_filename, str) else "",
-                    None,
-                )
-            )
+        suggested_filename = event.get("suggestedFilename")
+        name = bounded_download_name(suggested_filename) if isinstance(suggested_filename, str) else ""
+        self._browser_downloads[self._browser_download_generation] = BrowserDownload(
+            self._browser_download_generation, name, None, time.monotonic()
+        )
         admitted_event = dict(event)
         admitted_event[_ARTIFACT_SCOPE_GENERATION_EVENT_KEY] = self._artifact_scope_generation
         admitted_event[_REPLAY_CANDIDATE_EPOCH_EVENT_KEY] = self._current_candidate_epoch()
@@ -4281,12 +4394,15 @@ class CDPDownloadInterceptor:
 
         # Mark before any cap fast-fail so Browser.downloadWillBegin cannot race to re-fetch the same body.
         self._downloaded_urls.add(url)
+        self._response_captures.pop(url, None)
         registration = self._active_request_interceptors.get(cdp_session)
         if registration is not None:
             self._download_urls_by_page.setdefault(registration[0], []).append(url)
         content_length = _parse_content_length(headers)
         raw_filename = extract_filename(headers, url)
-        attempt = self._new_download_attempt(content_length, failure_key=_download_failure_key(raw_filename, url))
+        attempt = self._new_download_attempt(
+            content_length, failure_key=_download_failure_key(raw_filename, url), response_url=url
+        )
         if attempt is None:
             await self._fail_request(cdp_session, request_id, url=url)
             return

@@ -4022,6 +4022,12 @@ class ForgeAgent:
 
         staged_downloads: set[str] = _StagedDownloads()
 
+        def _start_url_files() -> set[str]:
+            if start_url_download is None or workflow_download_directory is None:
+                return set()
+            landed = list_files_in_directory(workflow_download_directory, attempt_started_at=attempt_started_at)
+            return {Path(path).name for path in new_downloads(landed, start_url_download.baseline)}
+
         # Frozen before the first action so a provider file an earlier block left is never this block's.
         provider_recovery: ProviderDownloadRecovery | None = None
         provider_source = (
@@ -4041,6 +4047,7 @@ class ForgeAgent:
                     if context is browser_state.browser_context
                     else None
                 ),
+                own_files=_start_url_files,
             )
             # A file that landed while the provider baseline was awaited predates this block's first action,
             # whether or not the baseline read succeeded; a start URL's own download is this block's.
@@ -4338,9 +4345,9 @@ class ForgeAgent:
             async def _download_until(arrived: Callable[[], Awaitable[bool]]) -> None:
                 deadline = time.monotonic() + min(no_signal_seconds, loop_deadline_at - time.monotonic())
                 while not await arrived() and not await _should_cancel():
-                    # A vendor session keeps the file, so no arrival shows here. The browser beginning a download is
-                    # the signal, and download_wait then reads the file back.
-                    if provider_recovery is not None and provider_recovery.download_began():
+                    # A vendor session keeps the file, so no arrival shows here. The browser's download ending without
+                    # a file is the signal, and download_wait then reads the file back.
+                    if provider_recovery is not None and provider_recovery.download_lost():
                         return
                     remaining = deadline - time.monotonic()
                     if remaining <= 0:
@@ -5099,6 +5106,7 @@ class ForgeAgent:
                 uses_cell_downloads=lambda: (
                     browser_state.browser_artifacts.download_binding is DownloadBinding.CELL_SESSION
                 ),
+                download_tally=lambda: download_tally_for_context(browser_state.browser_context),
                 session_downloads=session_downloads,
                 download_settle=download_settle,
                 held_download_copies=provider_recovery,

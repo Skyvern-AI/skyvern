@@ -17,6 +17,7 @@ import calendar
 import codecs
 import contextlib
 import dataclasses
+import filecmp
 import functools
 import hashlib
 import hmac
@@ -207,6 +208,7 @@ from skyvern.webeye.browser_driver_errors import is_driver_error, is_driver_time
 from skyvern.webeye.browser_state import BLANK_PAGE_URLS, is_selectable_page_url
 from skyvern.webeye.cdp_download_interceptor import (
     DOWNLOAD_CAPTURE_UNAVAILABLE_REASON,
+    DownloadRepeat,
     DownloadTally,
     begin_replay_candidate_hold,
     download_capture_unavailable,
@@ -215,6 +217,7 @@ from skyvern.webeye.cdp_download_interceptor import (
     replay_candidates_for_context,
     resolve_replay_candidates_for_context,
     set_replay_candidate_mode_for_context,
+    unnumbered_download_name,
 )
 from skyvern.webeye.dialog_handler import DialogHistoryEntry
 from skyvern.webeye.frame_documents import (
@@ -18470,6 +18473,7 @@ def build_browser_tools(
     download_until: DownloadUntil | None = None,
     download_baseline: Collection[str] = (),
     uses_cell_downloads: Callable[[], bool] | None = None,
+    download_tally: Callable[[], DownloadTally | None] | None = None,
     session_downloads: SessionDownloadWatch | None = None,
     recover_page: Callable[[Any], Awaitable[bool | None]] | None = None,
     url_display: UrlDisplay | None = None,
@@ -32037,6 +32041,7 @@ def build_browser_tools(
         download_baseline=download_baseline,
         navigation_watch=navigation_watch,
         uses_cell_downloads=uses_cell_downloads,
+        download_tally=download_tally,
         session_downloads=session_downloads,
         load_refused_pages_again=_load_refused_pages_again,
     )
@@ -32419,6 +32424,7 @@ def apply_blank_page_guard(tools: list[ToolSpec], guard: BlankWorkingPageGuard |
 
 _DOWNLOAD_FAILURE_RESOURCE_TYPES = frozenset({"xhr", "fetch"})
 _DOWNLOAD_FAILURE_SETTLE_SECONDS = 2.5
+_REPEAT_SETTLE_SECONDS = 3.0
 _SESSION_DOWNLOAD_LIST_TIMEOUT_SECONDS = 2.0
 DOWNLOAD_NO_FILE_THIS_ACTION = "No file downloaded during this action."
 DOWNLOAD_NO_SESSION_FILE_YET = "No file has reached the browser session's storage yet."
@@ -32524,6 +32530,34 @@ def _shown_download_name(name: str, suggested_name: str | None = None) -> str:
     saved, suggested = (_DOWNLOAD_NOTICE_SANITIZE_RE.sub("", text) for text in (name, suggested_name or name))
     shown = _model_text(saved, _DOWNLOAD_FAILURE_URL_MAX)
     return shown if suggested == saved else f"{_model_text(suggested, _DOWNLOAD_FAILURE_URL_MAX)}, saved as {shown}"
+
+
+def _repeat_line(repeat: DownloadRepeat, *, by_browser: bool, now: bool) -> str:
+    files = repeat.files
+    shown = "; ".join(_shown_download_name(name) for name in files[:_DOWNLOAD_SIGNAL_MAX_LINES])
+    if (more := len(files) - _DOWNLOAD_SIGNAL_MAX_LINES) > 0:
+        shown += f"; +{more} more"
+    if not repeat.settled:
+        named = f" of {_shown_download_name(repeat.name)}" if repeat.name else ""
+        unmatched = (
+            f"A download{named} that began {'in' if now else 'before'} this action could not be matched to a file. "
+        )
+        if not files:
+            return (
+                f"{unmatched}The browser's provider lists a copy with its name that could not be read, so the "
+                "download's file can be missing."
+            )
+        return (
+            f"{unmatched}The browser's "
+            f"provider lists copies with its name. Those that could be read are identical to files the run already has: "
+            f"{shown}. It is not known whether one of them is this download's or its file is missing."
+            f"{' Another listed copy could not be read.' if repeat.unread else ''}"
+        )
+    file = shown if len(files) == 1 else f"one of {shown} (not known which)"
+    return (
+        f"{'Downloaded again' if by_browser else 'Loaded again by the page'}{'' if now else ' before this action'}: "
+        f"{file}. This run's copy of it is identical to the file the run already has, so it was not saved again."
+    )
 
 
 def _download_file_fact(name: str, size: int | None, head: bytes | None, suggested_name: str | None = None) -> str:
@@ -33602,6 +33636,7 @@ def _apply_download_signal(
     download_baseline: Collection[str] = (),
     navigation_watch: DownloadFailureWatch | None = None,
     uses_cell_downloads: Callable[[], bool] | None = None,
+    download_tally: Callable[[], DownloadTally | None] | None = None,
     session_downloads: SessionDownloadWatch | None = None,
     load_refused_pages_again: Callable[[ToolResult], Awaitable[ToolResult]] | None = None,
 ) -> None:
@@ -33631,6 +33666,29 @@ def _apply_download_signal(
     baseline = {"done": False}
     baseline_lock = asyncio.Lock()
     attempt_started_at: datetime | None = None
+    earlier_block_files = {Path(path).name for path in download_baseline if Path(path).parent == local_dir}
+    # The run's downloads as the last result left them, or as the block's first call found them.
+    told_tally: DownloadTally | None = None
+    # When each billable call of this block started.
+    actions_began: list[float] = []
+
+    def _downloaded_again(
+        tally: DownloadTally | None, begun_after: float = 0.0, *, by_browser: bool = False
+    ) -> list[DownloadRepeat]:
+        """The files that were downloaded again since the last result, by a download begun after that time, and only by
+        one that the browser itself began when ``by_browser``. Each comes once, without its time and channel."""
+        if tally is None or not tally.repeats:
+            return []
+        told = len(told_tally.repeats) if told_tally is not None and told_tally.generation == tally.generation else 0
+        repeated = {
+            repeat._replace(began=0.0, by_browser=False, pair_began=None)
+            for repeat in tally.repeats[told:]
+            if repeat.began >= begun_after
+            and (repeat.by_browser or not by_browser)
+            and (repeat.pair_began is None or any(repeat.pair_began < t <= repeat.began for t in actions_began))
+        }
+        completed = set(_list_split()[0])
+        return sorted(again for again in repeated if completed.issuperset(again.files))
 
     def _list_split() -> tuple[list[str], list[str]]:
         if not downloads_dir:
@@ -33836,6 +33894,14 @@ def _apply_download_signal(
             suggested_name = suggested_download_name(path)
             shown = downloaded_line(name, size, read_download_head(path), suggested_name=suggested_name)
             row_lines[shown] = downloaded_line(name, size, suggested_name=suggested_name)
+            others = set(completed) - {name}
+            twin = unnumbered_download_name(name, others)
+            if twin in others:
+                with contextlib.suppress(OSError):
+                    same = filecmp.cmp(path, os.path.join(downloads_dir or "", twin), shallow=False)
+                    relation = "is identical to" if same else "differs from"
+                    display = _shown_download_name(name, suggested_name)
+                    shown += f"\nThe content of {display} {relation} that of {_shown_download_name(twin)}."
             new_lines.append(shown)
             block_files.append(f"{_shown_download_name(name, suggested_name)}, {_human_download_size(size)}")
             landed_files.append(path)
@@ -33925,7 +33991,7 @@ def _apply_download_signal(
             _tool_name: str = tool_spec.name,
             _billable: bool = tool_spec.billable,
         ) -> ToolResult:
-            nonlocal attempt_started_at, session_baseline_late, session_baselined
+            nonlocal attempt_started_at, session_baseline_late, session_baselined, told_tally
             async with baseline_lock:
                 first_call = not baseline["done"]
                 if first_call:
@@ -33943,6 +34009,7 @@ def _apply_download_signal(
                         seen_started.update(_download_signal_identity(n) for n in in_progress0)
                     except Exception:
                         LOG.warning("taskv3 download signal baseline snapshot failed", tool=_tool_name, exc_info=True)
+                    told_tally = download_tally() if download_tally is not None else None
                     baseline["done"] = True
             downloading = _tool_name == "download"
             page_before = None
@@ -33986,6 +34053,9 @@ def _apply_download_signal(
                         )
                     )
             call = await failure_watch.begin() if failure_watch is not None else 0
+            acted_at = time.monotonic()
+            if _billable:
+                actions_began.append(acted_at)
             try:
                 result = await _handler(args)
             except BaseException:
@@ -34001,11 +34071,18 @@ def _apply_download_signal(
             clicked = result.status == "ok" or bool((result.data or {}).get(CLICK_DISPATCHED_DATA_KEY))
             waited_from = time.monotonic()
             if downloading and kind == "control" and clicked and download_until is not None:
+                repeat_seen_at: float | None = None
 
                 async def arrived() -> bool:
-                    nonlocal result
+                    nonlocal repeat_seen_at, result
                     if load_refused_pages_again is not None:
                         result = await load_refused_pages_again(result)
+                    tally = download_tally() if download_tally is not None else None
+                    if tally is not None and _downloaded_again(tally, acted_at, by_browser=True):
+                        # One click can start several files, so a new one gets a moment to follow the repeat.
+                        repeat_seen_at = repeat_seen_at or time.monotonic()
+                        if not tally.downloading and time.monotonic() - repeat_seen_at >= _REPEAT_SETTLE_SECONDS:
+                            return True
                     return await _download_arrived(
                         page_before,
                         not_shown_before,
@@ -34064,6 +34141,29 @@ def _apply_download_signal(
                 result, reported = _with_file_lines(result, _compactable, session_files or [])
             except Exception:
                 LOG.warning("taskv3 download signal computation failed", tool=_tool_name, exc_info=True)
+            # A file this result reports for the first time is not also called a repeat, nor is an earlier block's file
+            # beside a new one, which can be this block's own copy of it.
+            told_new = {os.path.basename(path) for path in result.download_files_landed}
+            told_new |= earlier_block_files if told_new else set()
+            tally_now = download_tally() if download_tally is not None else None
+            untold = [again for again in _downloaded_again(tally_now) if told_new.isdisjoint(again.files)]
+            now_again = _downloaded_again(tally_now, acted_at)
+            by_browser = _downloaded_again(tally_now, by_browser=True)
+            by_browser_now = _downloaded_again(tally_now, acted_at, by_browser=True)
+            repeated = [again for again in untold if again in by_browser_now]
+            told_tally = tally_now or told_tally
+            if untold:
+                lines = [
+                    _repeat_line(
+                        again,
+                        by_browser=again in by_browser,
+                        now=again in (by_browser_now if again in by_browser else now_again),
+                    )
+                    for again in untold[:_DOWNLOAD_SIGNAL_MAX_LINES]
+                ]
+                if (overflow := len(untold) - _DOWNLOAD_SIGNAL_MAX_LINES) > 0:
+                    lines.append(f"+{overflow} more downloads not shown")
+                result = dataclasses.replace(result, content="\n".join([result.content, *lines]))
             # A page can claim a download that never reached the run, so each look also says what did. Before the
             # failure section, whose text the finish hold quotes. A session listing that was not read, or whose
             # baseline was read only after the block had acted, says nothing: the list could be missing a file.
@@ -34104,12 +34204,14 @@ def _apply_download_signal(
                 # Absence is stated only when it is known, and in a session not beside a line naming a file an earlier
                 # call left there. A frame's undisplayed document is named unless the call is known to have got its file.
                 if reported is not None and got_a_file is not True and kind == "control" and clicked:
-                    absent = got_a_file is False and not (in_session and reported)
+                    absent = got_a_file is False and not repeated and not (in_session and reported)
                     failures.extend(_download_no_file_lines(new_hidden, _masked_path, in_session, state_absence=absent))
                 if kind == "frame":
                     outcome = "file_landed" if result.status == "ok" else "save_failed"
                 elif got_a_file is not True and new_hidden:
                     outcome = "document_not_shown"
+                elif repeated and got_a_file is not True:
+                    outcome = "repeat" if any(again.settled for again in repeated) else "unresolved"
                 elif got_a_file is False:
                     outcome = "no_file"
                 elif len(block_files) > files_before:
