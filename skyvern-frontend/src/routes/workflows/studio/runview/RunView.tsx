@@ -1186,6 +1186,7 @@ export function RunView({
     )
       return;
     const panel = useWorkflowPanelStore.getState();
+    if (selectEmberComparison(panel)) return;
     // Two versions side by side leave no step to edit.
     if (panel.workflowPanelState.data?.showComparison)
       panel.setWorkflowPanelState({ active: false, content: "history" });

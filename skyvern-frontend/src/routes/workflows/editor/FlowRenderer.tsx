@@ -1985,6 +1985,10 @@ function FlowRenderer({
       }
       const getNodes = () =>
         !canFocus() ? [] : (reactFlowInstance.getNodes() as Array<AppNode>);
+      const getBlockElement = (id: string) =>
+        editorElementRef.current?.querySelector<HTMLElement>(
+          `.react-flow__node[data-id="${CSS.escape(id)}"]`,
+        );
       return focusBlockTarget(nodeId, {
         getNodes,
         getInternalNode: (id) => reactFlowInstance.getInternalNode(id),
@@ -1992,6 +1996,20 @@ function FlowRenderer({
           editorElementRef.current?.getBoundingClientRect().width ?? 0,
         getPaneHeight: () =>
           editorElementRef.current?.getBoundingClientRect().height ?? 0,
+        getAccountFieldBounds: (id) => {
+          const node = getBlockElement(id);
+          const field = node?.querySelector("[data-account-field]");
+          if (!node || !field) return null;
+          const rect = node.getBoundingClientRect();
+          const height = node.offsetHeight;
+          const bounds = field.getBoundingClientRect();
+          if (!height || !rect.height || !bounds.height) return null;
+          const scale = rect.height / height;
+          return {
+            top: (bounds.top - rect.top) / scale,
+            bottom: (bounds.bottom - rect.top) / scale,
+          };
+        },
         // Read at landing time, not at click time: the header may be mid
         // collapse/expand transition, and it slides fully off the pane.
         // Queried from the document because Workspace renders the header as a
@@ -2078,7 +2096,14 @@ function FlowRenderer({
             isRelayoutPending: () =>
               collapseRelayoutBeforeDebounceRef.current ||
               isLayoutingRef.current ||
-              debouncedLayoutForDimensions.isPending(),
+              debouncedLayoutForDimensions.isPending() ||
+              // The account field gets its height when its list is there.
+              (framing === "full-width" &&
+                Boolean(
+                  getBlockElement(settleNodeId)?.querySelector(
+                    '[data-account-field="loading"]',
+                  ),
+                )),
           }),
       }).then((revealed) => revealed && canFocus());
     },

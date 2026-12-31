@@ -368,7 +368,8 @@ function OAuthAccountPicker({
       onChange(id);
     },
   });
-  if (oauth.isLoading) return <Skeleton className="h-9 w-full" />;
+  if (oauth.isLoading)
+    return <Skeleton data-account-field="loading" className="h-9 w-full" />;
   const saved = accounts.find((account) => account.id === value);
   const savedHint = saved ? accountHint(saved, actionKey, triggerForm) : null;
   const actionName = entry.actions
@@ -460,7 +461,7 @@ function OAuthAccountPicker({
     });
   };
   return (
-    <div className="ph-no-capture space-y-2" data-private>
+    <div className="ph-no-capture space-y-2" data-private data-account-field>
       {oauth.isError ? (
         <p className="text-xs text-amber-600 dark:text-amber-300">
           Could not load {entry.name} accounts.
