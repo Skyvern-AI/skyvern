@@ -1,6 +1,13 @@
 import { useEffect } from "react";
-import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
+import {
+  type QueryClient,
+  useMutation,
+  useMutationState,
+  useQuery,
+  useQueryClient,
+} from "@tanstack/react-query";
 import { getClient } from "@/api/AxiosClient";
+import { useConnectedAccountStore } from "@/components/google-account/connectedAccountStore";
 import { useCredentialGetter } from "./useCredentialGetter";
 import {
   CreateGoogleOAuthAuthorizeRequest,
@@ -33,9 +40,10 @@ const credentialBroadcastChannel: BroadcastChannel | null =
 // best-effort, so swallow the failure rather than surfacing it.
 export function safePostCredentialsInvalidate(
   channel: Pick<BroadcastChannel, "postMessage"> | null,
+  message: "invalidate" | SharedAccount = "invalidate",
 ): void {
   try {
-    channel?.postMessage("invalidate");
+    channel?.postMessage(message);
   } catch (error) {
     if (error instanceof DOMException && error.name === "InvalidStateError") {
       return;
@@ -46,6 +54,44 @@ export function safePostCredentialsInvalidate(
 
 export function broadcastGoogleOAuthCredentialsChanged() {
   safePostCredentialsInvalidate(credentialBroadcastChannel);
+}
+
+type SharingChange = { credentialId: string; shared: boolean };
+type SharedAccount = { sharedId: string };
+const SHARING_MUTATION_KEY = ["googleOAuthCredentialSharing"];
+const ALL_LISTS = { queryKey: ["googleOAuthCredentials"] };
+
+// A shared account is written into the loaded lists at once, so that no tab calls it personal, even when the reload
+// fails. That it is personal, and what the person may do next, comes only from a loaded list, because the answer to an
+// older choice can come last.
+async function reloadLists(queryClient: QueryClient, sharedId?: string) {
+  if (sharedId) {
+    // The reload below replaces a load that runs, but only for a list on the screen.
+    await queryClient.cancelQueries({ ...ALL_LISTS, type: "inactive" });
+    queryClient.setQueriesData<GoogleOAuthCredential[]>(ALL_LISTS, (accounts) =>
+      accounts?.map((account) =>
+        account.id === sharedId
+          ? {
+              ...account,
+              is_shared: true,
+              can_share: false,
+              can_make_personal: false,
+            }
+          : account,
+      ),
+    );
+  }
+  await queryClient.invalidateQueries(ALL_LISTS);
+}
+
+// One listener for the tab, which stays: a list that is not on the screen must learn of a change as well.
+const listeningClients = new WeakSet<QueryClient>();
+function listenForOtherTabs(queryClient: QueryClient) {
+  if (!credentialBroadcastChannel || listeningClients.has(queryClient)) return;
+  listeningClients.add(queryClient);
+  credentialBroadcastChannel.addEventListener("message", ({ data }) => {
+    void reloadLists(queryClient, (data as Partial<SharedAccount>).sharedId);
+  });
 }
 
 export function normalizeGoogleOAuthScopes(
@@ -116,6 +162,13 @@ export function isGoogleOAuthCredentialActive(
   return credential.valid === true;
 }
 
+// The server lets only the person who connected a shared account rename it or sign in to it again.
+export function isColleaguesGoogleAccount(
+  credential: GoogleOAuthCredential,
+): boolean {
+  return !!credential.shared_by && !credential.connected_by_you;
+}
+
 export function hasGoogleOAuthCredentialScopes(
   credential: GoogleOAuthCredential,
   requiredScopes: readonly string[],
@@ -184,28 +237,28 @@ export function getDefaultGoogleOAuthCredentialId(
   );
 }
 
-type ApiError = { response?: { data?: { detail?: string } } } & Error;
+type ApiError = {
+  response?: { status?: number; data?: { detail?: unknown } };
+} & Error;
 
 export function extractApiErrorMessage(
   error: unknown,
   fallback: string,
 ): string {
   const err = error as ApiError | undefined;
-  return err?.response?.data?.detail || err?.message || fallback;
+  // A refusal by role carries an object here, and a validation error a list, which a toast cannot show.
+  const detail = err?.response?.data?.detail;
+  const message =
+    typeof detail === "object" && detail !== null && "message" in detail
+      ? detail.message
+      : detail;
+  return (typeof message === "string" && message) || err?.message || fallback;
 }
 
-export function googleAccountConnectedToast(shared = false) {
-  return shared
-    ? {
-        title: "Google account connected",
-        description:
-          "Any run in your organization can use it. To change that, go to Integrations.",
-      }
-    : {
-        title: "Success",
-        description: "Google account connected successfully",
-      };
-}
+export const googleReconnectToast = {
+  title: "Success",
+  description: "Google account connected successfully",
+};
 
 export function useGoogleOAuthCredentials({
   enabled = true,
@@ -224,16 +277,7 @@ export function useGoogleOAuthCredentials({
   const canUpdate = useHasCapability("google_oauth.update");
   const canDelete = useHasCapability("google_oauth.delete");
 
-  useEffect(() => {
-    if (!credentialBroadcastChannel) return;
-    const listener = () => {
-      queryClient.invalidateQueries({ queryKey: ["googleOAuthCredentials"] });
-    };
-    credentialBroadcastChannel.addEventListener("message", listener);
-    return () => {
-      credentialBroadcastChannel.removeEventListener("message", listener);
-    };
-  }, [queryClient]);
+  useEffect(() => listenForOtherTabs(queryClient), [queryClient]);
 
   const {
     data: credentials,
@@ -268,6 +312,12 @@ export function useGoogleOAuthCredentials({
   });
 
   const authorizeMutation = useMutation({
+    // Most sign-ins leave this page, so the card of the account before saves its name when it closes, and the
+    // sign-in waits for that. A card that still waits behind a dialog holds no name yet, and stays.
+    onMutate: () => {
+      const { openId, shownId, close } = useConnectedAccountStore.getState();
+      if (openId === shownId) close();
+    },
     mutationFn: async (data: CreateGoogleOAuthAuthorizeRequest) => {
       if (!canAuthorize) {
         throw new Error(
@@ -275,9 +325,9 @@ export function useGoogleOAuthCredentials({
         );
       }
       const client = await getClient(credentialGetter);
-      return await client
-        .post("/google/oauth/authorize", data)
-        .then((response) => response.data as GoogleOAuthAuthorizeResponse);
+      const response = await client.post("/google/oauth/authorize", data);
+      await useConnectedAccountStore.getState().saving;
+      return response.data as GoogleOAuthAuthorizeResponse;
     },
     onError: (error: unknown) => {
       toast({
@@ -303,12 +353,11 @@ export function useGoogleOAuthCredentials({
         .post("/google/oauth/callback", data)
         .then((response) => response.data as GoogleOAuthCredentialResponse);
     },
-    onSuccess: (response) => {
+    onSuccess: () => {
       queryClient.invalidateQueries({
         queryKey: ["googleOAuthCredentials"],
       });
       broadcastGoogleOAuthCredentialsChanged();
-      toast(googleAccountConnectedToast(response.credential.is_shared));
     },
     onError: (error: unknown) => {
       toast({
@@ -326,6 +375,7 @@ export function useGoogleOAuthCredentials({
     mutationFn: async (input: {
       credentialId: string;
       credentialName: string;
+      silent?: boolean;
     }) => {
       if (!canUpdate) {
         throw new Error(
@@ -339,15 +389,16 @@ export function useGoogleOAuthCredentials({
         })
         .then((response) => response.data as GoogleOAuthCredentialResponse);
     },
-    onSuccess: () => {
+    onSuccess: (_, input) => {
       queryClient.invalidateQueries({
         queryKey: ["googleOAuthCredentials"],
       });
       broadcastGoogleOAuthCredentialsChanged();
-      toast({
-        title: "Success",
-        description: "Connection renamed",
-      });
+      if (!input.silent)
+        toast({
+          title: "Success",
+          description: "Connection renamed",
+        });
     },
     onError: (error: unknown) => {
       toast({
@@ -361,49 +412,44 @@ export function useGoogleOAuthCredentials({
     },
   });
 
-  const makePersonalMutation = useMutation({
-    mutationFn: async (credentialId: string) => {
+  const sharingMutation = useMutation({
+    mutationKey: SHARING_MUTATION_KEY,
+    mutationFn: async ({ credentialId, shared }: SharingChange) => {
       const client = await getClient(credentialGetter);
-      return await client.post(
-        `/google/oauth/credentials/${credentialId}/make-personal`,
+      await client.post(
+        `/google/oauth/credentials/${credentialId}/${shared ? "share" : "make-personal"}`,
       );
     },
-    onSuccess: () => {
-      queryClient.invalidateQueries({ queryKey: ["googleOAuthCredentials"] });
-      broadcastGoogleOAuthCredentialsChanged();
-      toast({ title: "Account is personal" });
-    },
-    onError: (error: unknown) => {
+    onError: (error: unknown, { shared }) => {
       toast({
         title: "Error",
         description: extractApiErrorMessage(
           error,
-          "Failed to make account personal",
+          shared
+            ? "Failed to share account"
+            : "Failed to make account personal",
         ),
         variant: "destructive",
       });
     },
-  });
-
-  const shareMutation = useMutation({
-    mutationFn: async (credentialId: string) => {
-      const client = await getClient(credentialGetter);
-      return await client.post(
-        `/google/oauth/credentials/${credentialId}/share`,
+    // Pending until the reload has brought what the person may do next.
+    onSettled: (_, error, { credentialId, shared }) => {
+      const status = (error as ApiError | null)?.response?.status ?? 500;
+      // Without a clear refusal, the server may have shared the account.
+      const sharedId =
+        shared && (!error || status >= 500) ? credentialId : undefined;
+      safePostCredentialsInvalidate(
+        credentialBroadcastChannel,
+        sharedId ? { sharedId } : "invalidate",
       );
+      return reloadLists(queryClient, sharedId);
     },
-    onSuccess: () => {
-      queryClient.invalidateQueries({ queryKey: ["googleOAuthCredentials"] });
-      broadcastGoogleOAuthCredentialsChanged();
-      toast({ title: "Account shared with organization" });
-    },
-    onError: (error: unknown) => {
-      toast({
-        title: "Error",
-        description: extractApiErrorMessage(error, "Failed to share account"),
-        variant: "destructive",
-      });
-    },
+  });
+  // Every control of an account shares this, so that none takes a choice while another one is saved.
+  const savingSharingIds = useMutationState({
+    filters: { mutationKey: SHARING_MUTATION_KEY, status: "pending" },
+    select: (mutation) =>
+      (mutation.state.variables as SharingChange).credentialId,
   });
 
   const deleteCredentialMutation = useMutation({
@@ -445,6 +491,8 @@ export function useGoogleOAuthCredentials({
     isSuccess,
     error,
     refetchCredentials,
+    invalidateCredentials: () =>
+      queryClient.invalidateQueries({ queryKey: ["googleOAuthCredentials"] }),
     startAuthorize: authorizeMutation.mutateAsync,
     isStartingAuthorize: authorizeMutation.isPending,
     submitOAuthCallback: oauthCallbackMutation.mutate,
@@ -455,9 +503,7 @@ export function useGoogleOAuthCredentials({
     isDeletingCredential: deleteCredentialMutation.isPending,
     renameCredentialAsync: renameCredentialMutation.mutateAsync,
     isRenamingCredential: renameCredentialMutation.isPending,
-    makePersonalAsync: makePersonalMutation.mutateAsync,
-    isMakingPersonal: makePersonalMutation.isPending,
-    shareAsync: shareMutation.mutateAsync,
-    isSharing: shareMutation.isPending,
+    setSharingAsync: sharingMutation.mutateAsync,
+    savingSharingIds,
   };
 }

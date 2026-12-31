@@ -75,7 +75,7 @@ Skyvern reads the sender, subject and text of new emails in your inbox. Skyvern'
 
 Archived emails stay in Gmail. The running filter uses Gmail labels to record which emails it checked and which it archived.
 
-Only you can open the filter's page for a mailbox you connected. The account itself is shared with your organization, like every newly connected Google account, so other members' agents can use it, unless your role can't share accounts. To keep it for your own runs, choose [**Make personal**](/cloud/integrations#manage-a-connected-account); the filter keeps working.
+Only you can open the filter's page for a mailbox you connected. The account itself is shared with your organization, like every newly connected Google account, so other members' agents can use it, unless your role can't share accounts. To keep it for your own runs, pick [**Only you**](/cloud/integrations#manage-a-connected-account); the filter keeps working.
 
 ### Google permissions
 
@@ -191,7 +191,7 @@ In an Outlook account, the search uses the permission to read mail (`Mail.Read`)
 While a submission runs, Skyvern looks for a code or a link:
 
 - It reads email only for a directory marked **Email code**.
-- It reads a Gmail or Outlook account only when the account is shared with your organization. A newly connected account is, unless the role of the person who connected it can't share accounts, or it is an Outlook account first connected with permission to send or organize mail. To share a personal account, the person who connected it opens its **...** menu on **Integrations**, clicks **Share with organization**, and confirms. After that, every run in your organization can use the account. See [Manage a connected account](/cloud/integrations#manage-a-connected-account).
+- It reads a Gmail or Outlook account only when the account is shared with your organization. A newly connected account is, unless the role of the person who connected it can't share accounts, or it is an Outlook account first connected with permission to send or organize mail. To share a personal account, the person who connected it opens **Integrations**. For a Gmail account, they click **Only you** on the account's row and pick **Everyone in** your organization. For an Outlook account, they open its **...** menu, click **Share with organization**, and confirm. After that, every run in your organization can use the account. See [Manage a connected account](/cloud/integrations#manage-a-connected-account).
 - With an account that is not shared, Skyvern leaves out the directories that confirm by email.
 - The search covers every Gmail and Outlook account that is shared with your organization, not only the account that you picked.
 - The search looks for recent emails that were sent to the directory's tagged address, for example `name+directory.code@yourcompany.com`. Skyvern reads each of these emails, in any language.

@@ -1,7 +1,9 @@
+import { useConnectedAccountStore } from "@/components/google-account/connectedAccountStore";
 import { useEffect, useRef, useState } from "react";
 import { useNavigate, useSearchParams } from "react-router-dom";
 import { useQueryClient } from "@tanstack/react-query";
 import {
+  googleReconnectToast,
   broadcastGoogleOAuthCredentialsChanged,
   extractApiErrorMessage,
   useGoogleOAuthCredentials,
@@ -33,6 +35,11 @@ function GoogleOAuthCallback() {
     const { state, popup } = googleOAuthPopupState(searchParams.get("state"));
     const closePopup = () => closeGoogleOAuthPopupIfMarked(window, popup);
     const bouncedCredentialId = searchParams.get("credential_id");
+    const isNew = searchParams.get("is_new") === "1";
+    const showResult = (id: string, created: boolean) => {
+      if (created) useConnectedAccountStore.getState().open(id);
+      else toast(googleReconnectToast);
+    };
     const bouncedSuccess = searchParams.get("success") === "1";
     const storedIntegrationId = state
       ? getStoredGoogleOAuthIntegrationIdForState(state)
@@ -51,14 +58,9 @@ function GoogleOAuthCallback() {
       }
       queryClient.invalidateQueries({ queryKey: ["googleOAuthCredentials"] });
       broadcastGoogleOAuthCredentialsChanged();
-      if (state) broadcastGooglePopupResult(state, bouncedCredentialId);
-      if (storedIntegrationId) {
-        toast({
-          title: "Success",
-          description: "Google account connected successfully",
-        });
-      }
+      if (state) broadcastGooglePopupResult(state, bouncedCredentialId, isNew);
       if (!closePopup()) {
+        showResult(bouncedCredentialId, isNew);
         navigate("/integrations", { replace: true });
       }
       return;
@@ -95,11 +97,12 @@ function GoogleOAuthCallback() {
       try {
         const response = await submitOAuthCallbackAsync({ code, state });
         queryClient.invalidateQueries({ queryKey: ["googleOAuthCredentials"] });
+        if (!popup) showResult(response.credential.id, !response.is_reconnect);
         if (storedIntegrationId || popup)
           broadcastGooglePopupResult(
             state,
             response.credential.id,
-            response.credential.is_shared,
+            !response.is_reconnect,
           );
       } catch (error) {
         // The callback mutation's onError already reports the failure.

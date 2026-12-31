@@ -3,7 +3,6 @@ import type {
   MicrosoftOAuthScopeProfile,
 } from "@/api/types";
 import { useHasCapability, usePageSlots } from "@/store/PageSlots";
-import { isTeammatesAccount } from "@/util/isTeammatesAccount";
 import { hasMicrosoftOAuthCredentialScopes } from "./useMicrosoftOAuthCredentials";
 
 export type AddedMailPermission = "send" | "organize" | "send_organize";
@@ -34,6 +33,13 @@ export function addedMailPermission(
   return send ? "send" : organize ? "organize" : null;
 }
 
+// Only the person who connected an account may reconnect it, or anyone while a shared one has no recorded owner.
+export function isTeammatesMicrosoftAccount(
+  credential: MicrosoftOAuthCredential,
+): boolean {
+  return credential.connected_by_you === false && Boolean(credential.shared_by);
+}
+
 // False in a personal workspace and in the open-source app, which have nobody to share an account with.
 export function useSharesMicrosoftAccounts(): boolean {
   const { permissions } = usePageSlots();
@@ -52,7 +58,7 @@ export function useMicrosoftReconnectPolicy() {
     credential: MicrosoftOAuthCredential,
     scopeProfile: MicrosoftOAuthScopeProfile,
   ): MicrosoftReconnectPolicy => {
-    if (isTeammatesAccount(credential)) return "not_yours";
+    if (isTeammatesMicrosoftAccount(credential)) return "not_yours";
     if (
       !sharesAccounts ||
       !credential.is_shared ||

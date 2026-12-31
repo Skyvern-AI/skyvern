@@ -89,7 +89,11 @@ class BlockRow:
 
 def _block_row(*columns: Any) -> BlockRow:
     row = BlockRow(*columns)
-    return dataclasses.replace(row, finish_reason=recall(row.task_id, row.workflow_run_block_id) or row.finish_reason)
+    return dataclasses.replace(
+        row,
+        finish_reason=recall(row.task_id, row.workflow_run_block_id) or row.finish_reason,
+        failure_reason=recall(row.workflow_run_block_id, row.failure_reason or "") or row.failure_reason,
+    )
 
 
 @dataclasses.dataclass(frozen=True)
@@ -744,6 +748,7 @@ class ObserverRepository(BaseRepository):
         executed_branch_result: bool | None = None,
         executed_branch_next_block: str | None = None,
         outcome_authority_for_run: Callable[[str], BlockOutcomeAuthority | None] | None = None,
+        short_failure_reason: str | None = None,
     ) -> WorkflowRunBlock:
         # Read before truncation: the jsonb storage guard strips downloaded_files from
         # oversized payloads, which would zero out an otherwise-real count.
@@ -779,6 +784,7 @@ class ObserverRepository(BaseRepository):
                     context={"workflow_run_block_id": workflow_run_block_id},
                 )
             failure_reason = scrub_run_text(failure_reason, run_id)
+            short_failure_reason = scrub_run_text(short_failure_reason, run_id)
             loop_values = scrub_run_json(loop_values, run_id)
             current_value = scrub_run_text(current_value, run_id)
             prompt = scrub_run_text(prompt, run_id)
@@ -849,6 +855,9 @@ class ObserverRepository(BaseRepository):
                     workflow_run_block.task_id = task_id
                 if failure_reason:
                     workflow_run_block.failure_reason = failure_reason
+                    if short_failure_reason:
+                        # Stands for this text of this row only: a reason that the row gets later is read whole.
+                        remember(workflow_run_block_id, failure_reason, short_failure_reason)
                 if final_url:
                     workflow_run_block.final_url = final_url
                 if finish_reason is not None:

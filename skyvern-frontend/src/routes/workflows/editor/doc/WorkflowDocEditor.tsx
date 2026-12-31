@@ -1009,6 +1009,8 @@ export function WorkflowDocEditor({
   // The run-blocking panel's Locate lands here while the canvas is covered.
   const goToRef = useRef(goTo);
   goToRef.current = goTo;
+  const openStepSettingsRef = useRef(openStepSettings);
+  openStepSettingsRef.current = openStepSettings;
   useEffect(() => {
     if (!locateRequest) return;
     if (
@@ -1019,6 +1021,8 @@ export function WorkflowDocEditor({
     )
       return;
     goToRef.current(locateRequest.nodeId);
+    if (locateRequest.openSettings)
+      openStepSettingsRef.current(locateRequest.nodeId);
     clearLocate();
   }, [locateRequest, clearLocate, tree]);
   const openAgentSettings = () => {

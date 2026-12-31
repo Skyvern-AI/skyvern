@@ -44,7 +44,9 @@ import { useRunPaneViewStore } from "@/store/useRunPaneViewStore";
 import { useRunViewStore } from "@/store/RunViewStore";
 import { useStudioBrowserStore } from "@/store/useStudioBrowserStore";
 import { useWorkflowBlockSearchStore } from "@/store/WorkflowBlockSearchStore";
+import { useWorkflowPanelStore } from "@/store/WorkflowPanelStore";
 import { useWorkflowPresentationStore } from "@/store/WorkflowPresentationStore";
+import { useWorkflowYamlEditorStore } from "@/store/WorkflowYamlEditorStore";
 import { useLocateBlockStore } from "../../editor/runValidation/useLocateBlockStore";
 import type {
   WorkflowRunBlock,
@@ -2036,7 +2038,7 @@ describe("RunView failure presentation", () => {
     expect(line.queryByText(/code sandbox was unreachable/)).toBeNull();
   });
 
-  test("hides the failure line outside the Timeline view", () => {
+  test("hides the failure line outside the Timeline view", async () => {
     seedCompletedRun({
       status: Status.Failed,
       failure_reason: "Login page rejected the credentials",
@@ -2051,6 +2053,89 @@ describe("RunView failure presentation", () => {
     selectRunTab("Outputs", scope);
     expect(queryByTestId("run-failure-line")).toBeNull();
     expect(scope.queryByText("Login page rejected the credentials")).toBeNull();
+
+    cleanup();
+    const reason =
+      "Couldn't use the Google account.\nFix: pick one that everyone in your organization can use, or ask its owner to share it, or to save the workflow and run it in the app.\nAccount: “Reports”, connected by Dana Lee for their own runs only.\n" +
+      "credential_id 'goac_1' can't be used by this run: this Google account is personal, so only runs started by the person who connected it, on a version of the workflow they saved, can use it. If you connected it, open and save the workflow, then run it again. Runs started with an API key, or by a schedule made with one, need an account shared with the organization: the person who connected it chooses Share with organization on the Integrations page.";
+    seedCompletedRun({
+      status: Status.Failed,
+      failure_reason:
+        "google_sheets_write block failed. failure reason: " + reason,
+    });
+    mocks.timeline = [
+      buildBlockItem(
+        buildBlock({
+          label: "write_report",
+          status: Status.Failed,
+          failure_reason: reason,
+        }),
+      ),
+    ];
+    renderRunView(
+      { onFix: vi.fn(), onRetry: vi.fn() },
+      "/?wr=wr_1",
+      false,
+      undefined,
+      { useOrganizationName: () => "Acme Health" },
+    );
+    const failure = within(screen.getByTestId("run-failure-line"));
+    expect(failure.getByText(/everyone in Acme Health/)).toBeTruthy();
+    expect(failure.queryByText("Fix with Ember")).toBeNull();
+    expect(failure.getByRole("button", { name: "Retry" })).toBeTruthy();
+    useWorkflowBlockSearchStore.getState().registerHandle({
+      getTargets: () => [
+        { nodeId: "node-write", label: "write_report", blockType: null },
+      ],
+      focusBlock: () => {},
+    });
+    let committed = false;
+    useWorkflowYamlEditorStore.setState({
+      active: true,
+      draft: "edited",
+      commit: async () => committed,
+    });
+    onTestFinished(() => {
+      useWorkflowBlockSearchStore.getState().registerHandle(null);
+      useWorkflowYamlEditorStore.setState(
+        useWorkflowYamlEditorStore.getInitialState(),
+      );
+      useLocateBlockStore.getState().clearLocate();
+    });
+    const { setWorkflowPanelState } = useWorkflowPanelStore.getState();
+    act(() =>
+      setWorkflowPanelState({
+        active: false,
+        content: "history",
+        data: { showComparison: true, mode: "ember" },
+      }),
+    );
+    expect(failure.queryByText("Choose account")).toBeNull();
+    act(() => setWorkflowPanelState({ active: false, content: "history" }));
+    const choose = failure.getByRole("button", { name: "Choose account" });
+    fireEvent.click(choose);
+    expect(screen.getByTestId("location-search").textContent).toContain(
+      "selected-block=write_report",
+    );
+    expect(screen.getByTestId("runtime-panes").textContent).toContain("editor");
+    // A YAML draft with an error stays on screen.
+    await act(() => new Promise((resolve) => setTimeout(resolve, 50)));
+    expect(useLocateBlockStore.getState().request).toBeNull();
+    committed = true;
+    setWorkflowPanelState({
+      active: true,
+      content: "history",
+      data: { showComparison: true, mode: "history" },
+    });
+    fireEvent.click(choose);
+    await waitFor(() =>
+      expect(useLocateBlockStore.getState().request).toMatchObject({
+        nodeId: "node-write",
+        openSettings: true,
+      }),
+    );
+    const { workflowPanelState } = useWorkflowPanelStore.getState();
+    expect(workflowPanelState.data?.showComparison).toBeFalsy();
   });
 
   test("an unlabeled failed block remains the deep-link and strip recovery target", () => {

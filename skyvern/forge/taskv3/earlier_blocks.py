@@ -27,6 +27,7 @@ from skyvern.forge.taskv3.goal_composition import (
     BlockRecord,
     LoopPass,
     RecordedBlock,
+    RecordedError,
     listed_in_prompt,
     quote_page_value,
 )
@@ -174,18 +175,32 @@ def _record_of(
         recorded = tuple(words for task_id in tries for words in by_task[task_id])
         return recorded if with_details or not recorded else (*recorded, DETAILS_WITHHELD)
 
-    def report_of(row: BlockRow) -> str | None:
+    def report_of(row: BlockRow, said: str | None) -> str | None:
         tries = found.task_ids.get(row.workflow_run_block_id, [])
-        report = (row.finish_reason or row.failure_reason or "").strip()
+        said = (said or "").strip()
         # The failure text of any other block was not written for a model: an HTTP request's holds the site's answer.
-        if not report or not tries or row.block_type == BlockType.CODE:
+        if not said or not tries or row.block_type == BlockType.CODE:
             return None
         # A report can tell a secret in words of its own, and an agent step's rows don't name each secret that it used.
         may_tell = bool(secrets) and (row.block_type == BlockType.AGENT_STEP or used_a_secret.intersection(tries))
         if may_tell or not with_details:
             return REPORT_WITHHELD
         own = {text for task_id in tries for text in typed[task_id]}
-        return _shown(report, cover, REPORT_MAX_CHARS, typed=own) or REPORT_WITHHELD
+        return _shown(said, cover, REPORT_MAX_CHARS, typed=own) or REPORT_WITHHELD
+
+    reports = [report_of(row, row.finish_reason or row.failure_reason) for row in found.earlier]
+    # A block can fail after its browser part ended well, as when a download can't be sent on.
+    failed_with: defaultdict[tuple[str, str], list[BlockRow]] = defaultdict(list)
+    untold: set[tuple[str, str]] = set()
+    for row, report in zip(reversed(found.earlier), reversed(reports), strict=True):
+        if row.status in (BlockStatus.completed, BlockStatus.running):
+            continue
+        if error := report_of(row, row.failure_reason):
+            # A failure can quote a field of the block, so a secret of one or two characters counts here too.
+            key = (_label(row, cover), REPORT_WITHHELD if shows_a_secret(error, "") else error)
+            failed_with[key].append(row)
+            if error not in (report or ""):
+                untold.add(key)
 
     record = BlockRecord(
         label=_label(found.own, cover),
@@ -204,10 +219,10 @@ def _record_of(
                 passes=_loop_passes(row, found.containers, cover),
                 actions=recorded,
                 status=row.status,
-                report=report_of(row),
+                report=report,
                 ran_a_workflow=row.block_workflow_run_id is not None,
             )
-            for row in found.earlier
+            for row, report in zip(found.earlier, reports, strict=True)
             # The agent step that this block runs in has not ended: it counts only for what it did itself.
             if (recorded := actions_of(row)) or row.status != BlockStatus.running
         ),
@@ -215,6 +230,18 @@ def _record_of(
         own_actions=actions_of(found.own),
         true_condition=cover(condition.text) if condition and with_details else None,
         checked_by=(cover(condition.checked_by) if condition else None) or "condition",
+        errors=tuple(
+            RecordedError(
+                label=label,
+                passes=_loop_passes(rows[0], found.containers, cover),
+                status=rows[0].status,
+                text=error,
+                times=len(rows),
+                at_least=found.older_left_out,
+            )
+            for (label, error), rows in failed_with.items()
+            if (label, error) in untold
+        ),
     )
     # A long run has more on record than the check gets through.
     record = listed_in_prompt(record)
@@ -306,21 +333,34 @@ def _without_parts(record: BlockRecord, numbers: set[str]) -> BlockRecord | None
     """A number can stand in the record in parts, such as a birth date that a block picked from three lists. No single
     text shows it then. None when the check for them gives up."""
     context = skyvern_context.SkyvernContext(model_hidden_values=numbers)
+
+    def checked(texts: Sequence[str]) -> list[str]:
+        lines = [_NUMBERS_IN_TEXT_RE.split(_plain_digits(text)) for text in texts]
+        # Read without the words between them: the check looks only so many words ahead, and a selector can be long.
+        numbers_alone = [number for line in lines for number in line[1::2]]
+        return context.hide_parts_from_model(lines, numbers_alone)
+
     texts = [text for block in record.earlier for text in (*block.actions, *filter(None, [block.report]))]
     texts.extend(filter(None, [record.true_condition]))
-    lines = [_NUMBERS_IN_TEXT_RE.split(_plain_digits(text)) for text in (*texts, *record.own_actions)]
-    # Read without the words between them, because the check looks only so many words ahead and a selector can be long.
-    numbers_alone = [number for line in lines for number in line[1::2]]
-    checked = context.hide_parts_from_model(lines, numbers_alone)
-    if skyvern_context.MODEL_HIDDEN_UNCHECKED_PLACEHOLDER in checked:
+    texts += record.own_actions
+    blocks = checked(texts)
+    if skyvern_context.MODEL_HIDDEN_UNCHECKED_PLACEHOLDER in blocks:
         return None
-    shown = map(context.hide_from_model, checked)
+    shown = map(context.hide_from_model, blocks)
     earlier = [
         replace(block, actions=tuple(islice(shown, len(block.actions))), report=next(shown) if block.report else None)
         for block in record.earlier
     ]
     condition = next(shown) if record.true_condition else None
-    return replace(record, earlier=tuple(earlier), true_condition=condition, own_actions=tuple(shown))
+    record = replace(record, earlier=tuple(earlier), true_condition=condition, own_actions=tuple(shown))
+    if not record.errors:
+        return record
+    # A second pass reads the errors together with the blocks, so that an error costs the blocks no detail.
+    errors = checked([*texts, *(error.text for error in record.errors)])[len(texts) :]
+    shown = map(context.hide_from_model, errors)
+    return replace(
+        record, errors=tuple(replace(error, text=text) for error, text in zip(record.errors, shown, strict=True))
+    )
 
 
 def _shown(text: str | None, cover: _Cover, limit: int, *, typed: Collection[str] = ()) -> str | None:

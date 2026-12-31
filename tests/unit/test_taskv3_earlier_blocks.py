@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import datetime
 from base64 import b64encode
+from dataclasses import replace
 from typing import Any
 from unittest.mock import AsyncMock, MagicMock
 
@@ -14,6 +15,7 @@ from skyvern.forge import app
 from skyvern.forge.agent import _taskv3_action_for_tool_call
 from skyvern.forge.sdk.core import skyvern_context
 from skyvern.forge.sdk.core.skyvern_context import action_for_multi_field_totp_persistence
+from skyvern.forge.sdk.db import unstored_run_texts
 from skyvern.forge.sdk.db.agent_db import AgentDB
 from skyvern.forge.sdk.db.models import TaskModel, WorkflowRunBlockModel
 from skyvern.forge.sdk.workflow.context_manager import TrueCondition, WorkflowContextManager, WorkflowRunContext
@@ -23,7 +25,9 @@ from skyvern.forge.taskv3.goal_composition import (
     REPORT_WITHHELD,
     GoalDirectives,
     LoopPass,
+    RecordedError,
     compose_goal,
+    earlier_block_rows,
 )
 from skyvern.utils.secret_redaction import REDACTED_SECRET_PLACEHOLDER
 from skyvern.webeye.actions.actions import TASK_V3_ACTION_DESCRIPTION_PREFIX, ActionStatus
@@ -40,8 +44,10 @@ async def test_a_block_is_told_its_own_attempts_blocks_by_loop_pass_and_no_secre
 ) -> None:
     """Catches a secret, a typed text, or an API's answer in a later block's prompt, a missing submit of a try, of a
     code block's AI fallback, or of an agent step, an old attempt's submit, a wrong pass, the actions of one block told
-    as another's beside the condition that led to this block, a condition told unchecked, or a list without any action
-    because a long run has more on record than the check for parts of a number gets through."""
+    as another's beside the condition that led to this block, a condition told unchecked, a failure that the block's own
+    closing words hide, words for customers' programs that take the room of another failure, a failure cut because it
+    quotes such words, a submit that long errors push out, so that a later block sends it again, or a list without any
+    action because a long run has more on record than the check for parts of a number gets through."""
     ids: dict[str, Any] = {"organization_id": "o_1", "workflow_run_id": "wr_1"}
     database = AgentDB("sqlite+aiosqlite://", db_engine=sqlite_engine)
     monkeypatch.setattr(app, "DATABASE", database)
@@ -55,7 +61,7 @@ async def test_a_block_is_told_its_own_attempts_blocks_by_loop_pass_and_no_secre
     )
     context.secrets |= {_PLACEHOLDER: _SECRET, "placeholder_cd34": _PIN, "placeholder_ef56_password": "Winter2026!"}
     context.secrets |= {"placeholder_gh78_cvv": "605", "placeholder_ij90": "AB12-CD56"}
-    context.runtime_otp_values.add(_ONE_TIME_CODE)
+    context.runtime_otp_values |= {_ONE_TIME_CODE, "QX74"}
     context.started_run_secrets.append(({"placeholder_kl12": "5093"}, set()))
     coded, coded_by_started_run = (b64encode(f"user:{code}".encode()).decode() for code in (_PIN, "5093"))
     wrapped = f"{coded[:8]}\n{coded[8:]}"
@@ -107,9 +113,14 @@ async def test_a_block_is_told_its_own_attempts_blocks_by_loop_pass_and_no_secre
         ("save_all", "agent_step", 2, None, None, None, []),
         ("each_row", "for_loop", 2, "wrb_7", None, None, []),
         ("save_row", "navigation", 2, "wrb_8", 0, "Saved north.", [[typed[0], save], [confirm]]),
+        ("send_row", "file_download", 2, "wrb_8", 0, "Sent to QX.", [[]]),
         ("sign_out", "navigation", 2, None, None, None, [[typed[1]]]),
         ("save_row", "navigation", 2, "wrb_8", 1, None, [[]]),
     ]
+    # The report of the first one tells its failure. The other two failed after their browser part had ended well: the
+    # newer one, then the older one, show the PIN, and the older one the end of a code that starts in a report.
+    for_programs = "Customers' programs look for this sentence."
+    failure = {5: "Looked.", 9: f"Door 1 or 74 is closed. {for_programs}", 10: "Door 4 or 8 or 2 is closed."}
     for number, (label, block_type, attempt, parent, index, report, tries) in enumerate(blocks):
         at = datetime.datetime(2026, 12, 29, 8, number)
         async with database.Session() as session:
@@ -121,8 +132,9 @@ async def test_a_block_is_told_its_own_attempts_blocks_by_loop_pass_and_no_secre
                     task_id=f"tsk_{number}_{len(tries)}" if tries else None,
                     label=label,
                     block_type=block_type,
-                    status="completed" if report else "running",
+                    status="failed" if number in failure else "completed" if report else "running",
                     finish_reason=report,
+                    failure_reason=failure.get(number),
                     attempt_number=attempt,
                     current_index=index,
                     created_at=at,
@@ -166,8 +178,14 @@ async def test_a_block_is_told_its_own_attempts_blocks_by_loop_pass_and_no_secre
                 await database.workflow_params.create_action(
                     action=action_for_multi_field_totp_persistence(action, [_ONE_TIME_CODE])
                 )
+    monkeypatch.setattr(unstored_run_texts, "_VALUES_BY_TASK", {})
+    whole = f"{failure[10]} {' '.join([for_programs] * 20)}"
+    row = await database.observer.update_workflow_run_block(
+        "wrb_10", "o_1", failure_reason=whole, short_failure_reason=failure[10]
+    )
+    assert row.failure_reason == whole
 
-    task = await database.tasks.get_task("tsk_11_1", organization_id="o_1")
+    task = await database.tasks.get_task("tsk_12_1", organization_id="o_1")
     assert task is not None
     condition = TrueCondition("route", "save_row", "Rows are left", MagicMock(), "https://a.test")
     record = await read_block_record(task, condition)
@@ -182,6 +200,7 @@ async def test_a_block_is_told_its_own_attempts_blocks_by_loop_pass_and_no_secre
         ("look", (), 2, REPORT_WITHHELD),
         ("call", (), 0, None),
         ("save_row", (LoopPass("each_row", 1),), 3, "Saved [typed text]."),
+        ("send_row", (LoopPass("each_row", 1),), 0, "Sent to QX."),
         ("sign_out", (), 1, None),
     ]
     prompt = compose_goal("Save the row.", GoalDirectives(earlier_blocks=record))
@@ -200,9 +219,18 @@ async def test_a_block_is_told_its_own_attempts_blocks_by_loop_pass_and_no_secre
         "2026-05-06",
         "Saved [typed text].",
         'whether this is true: "Rows are left"',
+        "is closed.",
         REPORT_WITHHELD,
     ]
     assert not [value for value in shown if value not in prompt]
+
+    # With few actions on record, the older error has room too.
+    few_actions = ("skyvern.forge.taskv3.earlier_blocks.MAX_ACTIONS_PER_TASK", 5)
+    with monkeypatch.context() as patched:
+        patched.setattr(*few_actions)
+        prompt = compose_goal("Save the row.", GoalDirectives(earlier_blocks=await read_block_record(task)))
+    assert prompt.count("is closed.") == 2
+    assert not [value for value in (*hidden, "Door 4", "or 8", "or 2", "Door 1", "or 74") if value in prompt]
 
     monkeypatch.setattr(skyvern_context, "_PART_CHECK_STEPS", 0)
     prompt = compose_goal("Save the row.", GoalDirectives(earlier_blocks=await read_block_record(task, condition)))
@@ -222,5 +250,22 @@ async def test_a_block_is_told_its_own_attempts_blocks_by_loop_pass_and_no_secre
         ("look", "Looked."),
         ("call", None),
         ("save_row", "Saved [typed text]."),
+        ("send_row", "Sent to QX."),
         ("sign_out", None),
     ]
+    monkeypatch.setattr(*few_actions)
+    record = await read_block_record(task)
+    first_pass = (LoopPass("each_row", 1),)
+    assert record is not None and record.errors == (
+        RecordedError("send_row", first_pass, "failed", failure[10], 1),
+        RecordedError("save_row", first_pass, "failed", failure[9], 1),
+    )
+    for token_budget in (250, 1_500):
+        blocks_alone = earlier_block_rows(replace(record, errors=()), token_budget)
+        rows = earlier_block_rows(replace(record, errors=record.errors * 50), token_budget)
+        after = rows[len(blocks_alone) :]
+        assert rows[: len(blocks_alone)] == blocks_alone and failure[10] in after[1] and len(after) < 100
+
+    context.secrets["placeholder_mn34"] = "is"
+    record = await read_block_record(task)
+    assert record is not None and [error.text for error in record.errors] == [REPORT_WITHHELD] * 2

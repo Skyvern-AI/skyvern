@@ -13,6 +13,7 @@ import { isConditionalNode } from "@/routes/workflows/editor/nodes/ConditionalNo
 import {
   START_ANCHOR_MAX_ZOOM,
   START_ANCHOR_TOP_PX,
+  startAnchoredViewport,
 } from "@/routes/workflows/editor/paneFit";
 import { type WorkflowBlockType } from "@/routes/workflows/types/workflowTypes";
 
@@ -204,13 +205,14 @@ export function waitForNodeSettle(
 // "centered" centers the block in the pane and zooms in, which is what Locate
 // needs on the legacy canvas: its header floats *over* the canvas, so a
 // top-anchored target lands underneath it.
-export type FocusFraming = "top-anchored" | "centered";
+// "full-width" shows the block in its whole width from its top edge, where its first fields are, also on a phone.
+export type FocusFraming = "top-anchored" | "centered" | "full-width";
 
 export type FocusBlockDeps = {
   getNodes: () => Array<AppNode>;
   getInternalNode: (nodeId: string) => InternalNodeLike | undefined;
   getPaneWidth: () => number;
-  // Required for "centered"; a pane of unknown height falls back to top-anchored.
+  // Required for the other framings; a pane of unknown height falls back to top-anchored.
   getPaneHeight?: () => number;
   // Pixels of the pane's top edge covered by chrome floating over the canvas.
   // Measured per call, never assumed: the legacy header collapses, expands, and
@@ -264,6 +266,29 @@ function centeredViewport(
   };
 }
 
+function fullWidthViewport(
+  node: AppNode,
+  deps: FocusBlockDeps,
+  position: { x: number; y: number },
+  width: number,
+): { x: number; y: number; zoom: number } | null {
+  const internal = deps.getInternalNode(node.id);
+  const viewport = startAnchoredViewport({
+    pane: { width: deps.getPaneWidth(), height: deps.getPaneHeight?.() ?? 0 },
+    bounds: {
+      ...position,
+      width,
+      height: internal?.measured?.height ?? node.measured?.height ?? 0,
+    },
+  });
+  return (
+    viewport && {
+      ...viewport,
+      y: viewport.y + Math.max(deps.getPaneTopInset?.() ?? 0, 0),
+    }
+  );
+}
+
 // Horizontally centers the block but anchors its TOP edge at the
 // start-anchored-fit offset below the pane top, at the current zoom: a tall
 // container lands on its header instead of vertically centering on its
@@ -277,12 +302,14 @@ function anchorViewportToNode(
   const position = internal?.internals.positionAbsolute ?? node.position;
   const width = internal?.measured?.width ?? node.measured?.width ?? 0;
   const zoom = deps.viewportZoom;
-  const centered =
+  const framed =
     framing === "centered"
       ? centeredViewport(node, deps, position, width)
-      : null;
+      : framing === "full-width"
+        ? fullWidthViewport(node, deps, position, width)
+        : null;
   deps.setViewport(
-    centered ?? {
+    framed ?? {
       x: deps.getPaneWidth() / 2 - (position.x + width / 2) * zoom,
       y: START_ANCHOR_TOP_PX - position.y * zoom,
       zoom,
@@ -408,7 +435,7 @@ export async function focusBlockTarget(
   // expansion above commits — measuring in the same tick centers the collapsed
   // box and leaves an expanded block hanging below the middle. The top anchor
   // reads only position and width, so it is unaffected and skips the wait.
-  if (deps.framing === "centered") {
+  if (deps.framing && deps.framing !== "top-anchored") {
     await deps.waitForSettle(nodeId);
   }
   // Only the final landing honours the caller's framing; the intermediate

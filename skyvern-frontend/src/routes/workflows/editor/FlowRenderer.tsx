@@ -2137,7 +2137,8 @@ function FlowRenderer({
       clearLocate();
       return;
     }
-    void focusBlockForSearch(nodeId, undefined, "centered").then((revealed) => {
+    const framing = locateRequest.openSettings ? "full-width" : "centered";
+    void focusBlockForSearch(nodeId, undefined, framing).then((revealed) => {
       // focusBlockForSearch folds in the supersession guard, so a newer Locate
       // resolves this to false: skip the glow and leave the newer request
       // untouched. Clearing here — not in a cleanup that the clear itself would

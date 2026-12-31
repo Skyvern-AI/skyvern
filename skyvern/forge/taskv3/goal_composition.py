@@ -353,6 +353,20 @@ class RecordedBlock:
 
 
 @dataclass(frozen=True)
+class RecordedError:
+    """Why blocks of one label did not complete, if the report of one of them doesn't tell. ``times`` counts them among
+    the blocks that were read, and older ones can add to it if ``at_least``; the passes and the status are those of the
+    newest."""
+
+    label: str
+    passes: tuple[LoopPass, ...]
+    status: str
+    text: str
+    times: int
+    at_least: bool = False
+
+
+@dataclass(frozen=True)
 class BlockRecord:
     """A block's place in its run, and what the run recorded before the block's task started."""
 
@@ -367,12 +381,15 @@ class BlockRecord:
     # The condition whose answer led straight to this block, and the label of the block that checked it.
     true_condition: str | None = None
     checked_by: str = ""
+    # Newest first. They are checked for a secret in parts in this order, so the section shows them in it.
+    errors: tuple[RecordedError, ...] = ()
+    older_errors_left_out: bool = False
 
 
 EARLIER_BLOCKS_TOKEN_BUDGET = 1_500
 # What a block's closing report shows for a text that the block typed.
 TYPED_TEXT = "[typed text]"
-# Stands for a closing report that could tell a secret.
+# Stands for a closing report, or for an error, that could tell a secret.
 REPORT_WITHHELD = "[report withheld for secret screening]"
 # Follows actions that are told by their kind alone, because the check of what they name gave up.
 DETAILS_WITHHELD = "[details withheld for secret screening]"
@@ -393,6 +410,15 @@ def _how_it_ended(block: RecordedBlock) -> str:
         return "It has not ended."
     report = f" and reported: {quote_page_value(block.report)}" if block.report else ""
     return f'It ended "{block.status}"{report}.'
+
+
+def _error_row(error: RecordedError) -> str:
+    at = f", {_in_loop(error.passes)}," if error.passes else ""
+    times = f", {'at least ' * error.at_least}{error.times} times so far" if error.times > 1 else ""
+    return (
+        f'- Block {quote_page_value(error.label)}{at} ended "{error.status}" with this error{times}: '
+        f"{quote_page_value(error.text)}"
+    )
 
 
 def _row_that_fits(start: str, actions: tuple[str, ...], end: str, budget: int) -> tuple[str, tuple[str, ...]] | None:
@@ -416,7 +442,8 @@ def _row_that_fits(start: str, actions: tuple[str, ...], end: str, budget: int) 
 
 
 def earlier_block_rows(record: BlockRecord, token_budget: int = EARLIER_BLOCKS_TOKEN_BUDGET) -> list[str]:
-    """The newest blocks, oldest first, as many as fit `token_budget` together with the header."""
+    """The newest blocks, oldest first, as many as fit `token_budget` together with the header, then the errors that
+    their reports leave out."""
     return _rows_and_what_they_list(record, token_budget)[0]
 
 
@@ -461,12 +488,34 @@ def _rows_and_what_they_list(record: BlockRecord, token_budget: int) -> tuple[li
     if true_condition:
         listed.pop(0)
     earlier = [replace(block, actions=actions) for block, actions in zip(reversed(record.earlier), listed)]
-    return rows[::-1], replace(
+    record = replace(
         record,
         earlier=tuple(earlier[::-1]),
         older_left_out=older_left_out,
         own_actions=own_actions,
         true_condition=true_condition,
+    )
+    return _with_errors_that_fit(rows[::-1], record, budget)
+
+
+def _with_errors_that_fit(rows: list[str], record: BlockRecord, budget: int) -> tuple[list[str], BlockRecord]:
+    """``rows`` with the errors after them. The newest one always stands, because it can say what a person has to do.
+    Others get only the room that the blocks leave, because a later block could do again what is not listed."""
+    if not record.errors:
+        return rows, record
+    header, older = "Errors that some of these reports leave out, newest first:", "- Earlier errors not listed"
+    budget -= count_tokens(f"\n{header}\n{older}")
+    error_rows: list[str] = []
+    for error in record.errors:
+        row = _error_row(error)
+        budget -= count_tokens(f"\n{row}")
+        if budget < 0 and error_rows:
+            break
+        error_rows.append(row)
+    errors = record.errors[: len(error_rows)]
+    older_left_out = record.older_errors_left_out or len(errors) < len(record.errors)
+    return [*rows, header, *error_rows, *[older] * older_left_out], replace(
+        record, errors=errors, older_errors_left_out=older_left_out
     )
 
 

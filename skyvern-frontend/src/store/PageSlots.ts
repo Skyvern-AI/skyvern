@@ -152,6 +152,7 @@ export type StartRunOnMachine = (
 ) => Promise<string>;
 
 export type PageSlots = {
+  useOrganizationName?: () => string | null;
   credentialConsistentIp?: React.ComponentType<CredentialConsistentIpSlotProps>;
   powerBIDatasetPicker?: React.ComponentType<
     Readonly<{

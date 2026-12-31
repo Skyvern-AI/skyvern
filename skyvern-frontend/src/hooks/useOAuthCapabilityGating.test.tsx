@@ -48,6 +48,7 @@ import {
 import { GoogleOAuthCredentialSelector } from "@/routes/workflows/components/GoogleOAuthCredentialSelector";
 import { MicrosoftOAuthCredentialSelector } from "@/routes/workflows/components/MicrosoftOAuthCredentialSelector";
 import { PageSlotsProvider, type PermissionsState } from "@/store/PageSlots";
+import { useConnectedAccountStore } from "@/components/google-account/connectedAccountStore";
 
 const memberPermissions: PermissionsState = {
   status: "ready",
@@ -115,8 +116,84 @@ it.each([
       ]),
     );
 
-    if (_provider !== "Microsoft") return;
     unmount();
+    if (_provider === "Google") {
+      getMock.mockResolvedValue({
+        data: {
+          credentials: [{ id: "own", is_shared: false, can_share: true }],
+        },
+      });
+      const { result: google } = renderHook(() => useGoogleOAuthCredentials(), {
+        wrapper: makeWrapper(),
+      });
+      await waitFor(() =>
+        expect(google.current.credentials).toMatchObject([
+          { is_shared: false },
+        ]),
+      );
+      getMock.mockRejectedValue(new Error("The list did not load"));
+      postMock.mockResolvedValue({ data: { success: true } });
+      await act(() =>
+        google.current.setSharingAsync({ credentialId: "own", shared: true }),
+      );
+      await waitFor(() => expect(google.current.error).toBeTruthy());
+      expect(google.current.credentials).toMatchObject([
+        { is_shared: true, can_share: false, can_make_personal: false },
+      ]);
+      const shows = (is_shared: boolean) =>
+        waitFor(() =>
+          expect(google.current.credentials).toMatchObject([{ is_shared }]),
+        );
+      const otherTab = new BroadcastChannel("skyvern:google-oauth-credentials");
+      const loadPersonal = async () => {
+        getMock.mockResolvedValueOnce({
+          data: { credentials: [{ id: "own", is_shared: false }] },
+        });
+        otherTab.postMessage("invalidate");
+        await shows(false);
+      };
+      await loadPersonal();
+      postMock.mockRejectedValueOnce(new Error("The answer was lost"));
+      await act(() =>
+        google.current
+          .setSharingAsync({ credentialId: "own", shared: true })
+          .catch(() => undefined),
+      );
+      await shows(true);
+      // Another tab shares the account before the answer to an older choice is here.
+      await loadPersonal();
+      let answer!: (value: object) => void;
+      postMock.mockReturnValueOnce(
+        new Promise((resolve) => {
+          answer = resolve;
+        }),
+      );
+      const personal = google.current.setSharingAsync({
+        credentialId: "own",
+        shared: false,
+      });
+      otherTab.postMessage({ sharedId: "own" });
+      await shows(true);
+      answer({});
+      await act(() => personal);
+      await waitFor(() => expect(google.current.savingSharingIds).toEqual([]));
+      await shows(true);
+      // A load that a sign-in waits for ends with the new list.
+      getMock.mockReturnValueOnce(new Promise(() => {}));
+      getMock.mockResolvedValue({
+        data: { credentials: [{ id: "own" }, { id: "new" }] },
+      });
+      const reload = google.current.refetchCredentials();
+      otherTab.postMessage({ sharedId: "own" });
+      await act(async () =>
+        expect((await reload).data).toMatchObject([
+          { id: "own" },
+          { id: "new" },
+        ]),
+      );
+      otherTab.close();
+      return;
+    }
     const channels = new Set<TestChannel>();
     class TestChannel {
       onmessage: ((event: MessageEvent<unknown>) => void) | null = null;
@@ -293,7 +370,11 @@ it.each([
 );
 
 it.each([
-  ["Google", GoogleOAuthCredentialSelector, "/google/oauth/credentials"],
+  [
+    "Google",
+    GoogleOAuthCredentialSelector,
+    "/google/oauth/credentials?include_email=true",
+  ],
   [
     "Microsoft",
     MicrosoftOAuthCredentialSelector,
@@ -319,7 +400,10 @@ it.each([
     expect(
       screen
         .getByRole("option", {
-          name: "Connect new account (admin required)",
+          name:
+            _provider === "Google"
+              ? "Connect a Google account (admin required)"
+              : "Connect new account (admin required)",
         })
         .getAttribute("aria-disabled"),
     ).toBe("true");
@@ -353,9 +437,12 @@ it.each([
     const { result } = renderHook(() => useHook(), { wrapper: makeWrapper() });
 
     await waitFor(() => expect(getMock).toHaveBeenCalledWith(listPath));
+    // The card of a new account that waits behind a dialog survives the start of another sign-in.
+    useConnectedAccountStore.getState().open("goac_waits");
     await expect(result.current.startAuthorize({} as never)).rejects.toThrow(
       "Organization admin access is required",
     );
+    expect(useConnectedAccountStore.getState().openId).toBe("goac_waits");
     await expect(
       result.current.submitOAuthCallbackAsync({ code: "code", state: "state" }),
     ).rejects.toThrow("Organization admin access is required");

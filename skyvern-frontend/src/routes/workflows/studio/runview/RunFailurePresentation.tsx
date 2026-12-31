@@ -1,3 +1,5 @@
+import type { AccountRefusal } from "../../workflowRun/accountRefusal";
+import { useAccountOrganization } from "@/components/google-account/useAccountSharing";
 import {
   type ReactNode,
   useId,
@@ -20,10 +22,12 @@ import { type RunErrorCode } from "../runProjections";
 // Reconnect or Fix leads when it is offered; Retry is the primary only when it stands alone.
 export function FailureRecoveryActions({
   reconnectProvider,
+  secondaryRetry = false,
   onFix,
   onRetry,
 }: {
   reconnectProvider: MailboxProvider | null;
+  secondaryRetry?: boolean;
   onFix?: () => void;
   onRetry?: () => void;
 }) {
@@ -53,7 +57,11 @@ export function FailureRecoveryActions({
       {onRetry ? (
         <Button
           size="sm"
-          variant={reconnectProvider || onFix ? "secondary" : "default"}
+          variant={
+            reconnectProvider || secondaryRetry || onFix
+              ? "secondary"
+              : "default"
+          }
           onClick={onRetry}
         >
           <ReloadIcon className="mr-1.5 h-3.5 w-3.5" aria-hidden="true" />
@@ -79,11 +87,43 @@ export function FailureTips({ tips }: { tips: Array<string> }) {
   );
 }
 
+function RefusalBox({
+  refusal,
+  onChoose,
+}: {
+  refusal: AccountRefusal;
+  onChoose?: () => void;
+}) {
+  const { organizationName } = useAccountOrganization();
+  return (
+    <div
+      className="ph-no-capture rounded-lg border border-destructive/30 bg-destructive/5 p-4 text-sm [overflow-wrap:anywhere]"
+      data-private
+    >
+      <p className="text-[15px] font-semibold">{refusal.title}</p>
+      <p className="mt-2 text-muted-foreground">{refusal.cause}</p>
+      <div className="mt-4 flex items-center justify-between gap-4 border-t border-destructive/20 pt-4 max-md:flex-col max-md:items-start">
+        <p>
+          <span className="font-semibold">Fix:</span>{" "}
+          {refusal.fix.replace("your organization", () => organizationName)}
+        </p>
+        {onChoose && (
+          <Button size="sm" className="shrink-0 max-md:h-11" onClick={onChoose}>
+            Choose account
+          </Button>
+        )}
+      </div>
+    </div>
+  );
+}
+
 const MAX_FAILURE_LINE_ERROR_CODES = 3;
 
 // Codes stay verbatim because customers match on them; the full reason rides
 // the headline's title.
 export function RunFailureLine({
+  refusal,
+  onChooseAccount,
   workflowRun,
   errorCodes,
   headline,
@@ -91,6 +131,8 @@ export function RunFailureLine({
   tips,
   children,
 }: {
+  refusal?: AccountRefusal | null;
+  onChooseAccount?: () => void;
   workflowRun?: WorkflowRunStatusApiResponseWithWorkflow;
   errorCodes: Array<RunErrorCode>;
   // Null while the big pane states the reason.
@@ -136,7 +178,9 @@ export function RunFailureLine({
   const hiddenCodes = errorCodes.length - shownCodes.length;
   return (
     <div data-testid="run-failure-line" className="flex flex-col gap-1.5">
-      {headline ? (
+      {refusal ? (
+        <RefusalBox refusal={refusal} onChoose={onChooseAccount} />
+      ) : headline ? (
         <div className="flex flex-col items-start gap-0.5">
           <p
             ref={headlineRef}

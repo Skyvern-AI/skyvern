@@ -1,3 +1,4 @@
+import { GoogleAccountConnectedCard } from "@/components/google-account/GoogleAccountConnectedCard";
 import { Toaster } from "@/components/ui/toaster";
 import { useSidebarStore } from "@/store/SidebarStore";
 import { cn } from "@/util/utils";
@@ -39,6 +40,7 @@ function RootLayout() {
           <Outlet />
         </main>
       </div>
+      <GoogleAccountConnectedCard />
       <Toaster />
     </>
   );

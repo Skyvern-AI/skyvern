@@ -212,7 +212,9 @@ export function createDocEditApi({
       parentId &&
       nodes.some((node) => node.id === parentId && node.type === "loop")
     )
-      useLocateBlockStore.getState().requestLocate(id, parentId);
+      useLocateBlockStore
+        .getState()
+        .requestLocate(id, { expectedParentId: parentId });
     return true;
   };
   const noteKey = (placement: DocNoteRef["placement"]) =>

@@ -138,7 +138,7 @@ it.each([false, true])(
       expect(screen.getByRole("alert").textContent).toMatch(
         /organization is unavailable/i,
       );
-      fireEvent.click(screen.getByRole("combobox", { name: "Gmail account" }));
+      fireEvent.click(screen.getByRole("combobox", { name: /Gmail account/ }));
       expect(screen.queryByText("Modify account")).toBeNull();
       expect(screen.queryByText("Full mail account")).toBeNull();
       expect(changes).toEqual([]);
@@ -184,7 +184,7 @@ it.each([
     }
     render(<Selector />);
     expect(screen.getByTestId("saved-account").textContent).toBe(savedId);
-    fireEvent.click(screen.getByRole("combobox", { name: "Gmail account" }));
+    fireEvent.click(screen.getByRole("combobox", { name: /Gmail account/ }));
     expect(Boolean(screen.queryByText("SYNTHETIC_SEND_ONLY"))).toBe(
       purpose === "send",
     );
@@ -244,13 +244,15 @@ it.each([false, true])(
     );
     expect(screen.getByRole("status").textContent).toContain("unavailable");
     expect(document.body.textContent).not.toMatch(/nango/i);
-    const picker = screen.getByRole("combobox", { name: "Gmail account" });
+    const picker = screen.getByRole("combobox", { name: /Gmail account/ });
     expect((picker as HTMLButtonElement).disabled).toBe(disabled);
     expect(onChange).not.toHaveBeenCalled();
     if (!disabled) {
       fireEvent.click(picker);
       fireEvent.click(
-        screen.getByText("Synthetic account (SYNTHETIC_EMAIL_LABEL)"),
+        screen.getByRole("option", {
+          name: /Synthetic account.*SYNTHETIC_EMAIL_LABEL/,
+        }),
       );
       expect(onChange).toHaveBeenCalledExactlyOnceWith("goac_synthetic");
     }

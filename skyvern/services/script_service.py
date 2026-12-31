@@ -32,6 +32,7 @@ from skyvern.exceptions import (
     BROWSER_CONNECTION_LOST_ERROR_CODE,
     CachedDownloadError,
     DownloadSaveIncompleteError,
+    FailureWithShortReason,
     IllegitCompleteScriptTermination,
     InProcessScriptExecutionDenied,
     MissingBrowserState,
@@ -969,6 +970,7 @@ async def _update_workflow_block(
     ai_fallback_triggered: bool | None = None,
     user_defined_errors: list[UserDefinedError] | None = None,
     error_codes: list[str] | None = None,
+    short_failure_reason: str | None = None,
 ) -> None:
     """Update workflow_run_block status, optionally setting `script_run`.
 
@@ -1115,6 +1117,7 @@ async def _update_workflow_block(
                     )
                     status = BlockStatus.failed
                     failure_reason = "Cached step billing failed."
+                    short_failure_reason = None
                     final_output = None
         else:
             # Non-task blocks (conditionals, etc.) — preserve the output as-is.
@@ -1144,6 +1147,7 @@ async def _update_workflow_block(
             ai_fallback_triggered=ai_fallback_triggered,
             error_codes=[BROWSER_CONNECTION_LOST_ERROR_CODE] if browser_connection_lost else None,
             outcome_authority_for_run=block_outcome_authority,
+            short_failure_reason=short_failure_reason,
         )
 
         # The row carries the block label even when the caller passed none (a cached wait block).
@@ -3149,6 +3153,7 @@ async def download(
                         step_status=StepStatus.failed,
                         label=cache_key,
                         failure_reason=str(e),
+                        short_failure_reason=e.short if isinstance(e, FailureWithShortReason) else None,
                     )
                 raise
 
@@ -3224,6 +3229,9 @@ async def download(
                             step_status=StepStatus.failed,
                             label=cache_key,
                             failure_reason=str(dispatch_error),
+                            short_failure_reason=(
+                                dispatch_error.short if isinstance(dispatch_error, FailureWithShortReason) else None
+                            ),
                             ai_fallback_triggered=True,
                         )
                     raise

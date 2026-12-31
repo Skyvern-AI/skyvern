@@ -6,14 +6,13 @@ import { ToastAction } from "@/components/ui/toast";
 import { useMailboxCredentials } from "@/hooks/useCanReconnectMailbox";
 import { useGoogleConnectInPlace } from "@/hooks/useGoogleConnectInPlace";
 import { useMicrosoftConnectInPlace } from "@/hooks/useMicrosoftConnectInPlace";
-import { isTeammatesAccount } from "@/util/isTeammatesAccount";
 
 function useReconnect({ provider, connection_id }: AccountToReconnect) {
-  const { isAdmin, credentials } = useMailboxCredentials(provider);
+  const { isAdmin, credentials, isTeammates } = useMailboxCredentials(provider);
   const connection = credentials.find(({ id }) => id === connection_id);
   const refusal = !isAdmin
     ? adminOnlyReason("reconnect an account")
-    : connection && isTeammatesAccount(connection)
+    : connection && isTeammates(connection)
       ? "Only the person who connected this account can reconnect it."
       : null;
   return { connection, refusal };

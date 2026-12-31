@@ -1,3 +1,6 @@
+import { useToast } from "@/components/ui/use-toast";
+import { useConnectedAccountStore } from "@/components/google-account/connectedAccountStore";
+import { PickerIdentity } from "@/components/google-account/AccountIdentity";
 import { useEffect, useRef, useState } from "react";
 import { usePostHog } from "posthog-js/react";
 
@@ -6,12 +9,11 @@ import type {
   MicrosoftOAuthCredential,
 } from "@/api/types";
 import { ConfirmDialog } from "@/components/ui/confirm-dialog";
-import { useToast } from "@/components/ui/use-toast";
 import { SharedMailboxPermissionDialog } from "@/components/SharedMailboxPermissionDialog";
 import { useMicrosoftConnectInPlace } from "@/hooks/useMicrosoftConnectInPlace";
 import { useMicrosoftReconnectPolicy } from "@/hooks/useMicrosoftReconnectPolicy";
 import {
-  googleAccountConnectedToast,
+  googleReconnectToast,
   hasGoogleOAuthCredentialScopes,
   isGoogleOAuthCredentialActive,
   useGoogleOAuthCredentials,
@@ -31,7 +33,7 @@ import {
 import { markGoogleOAuthPopup } from "@/routes/integrations/googleOAuthPopup";
 import { useCurrentOrgId } from "@/hooks/useCurrentOrgId";
 import { stripBidiIsolates } from "@/util/bidiText";
-import { useHasCapability, usePageSlots } from "@/store/PageSlots";
+import { useHasCapability } from "@/store/PageSlots";
 import { parseServerStamp } from "@/util/utils";
 
 import {
@@ -46,6 +48,7 @@ import {
 } from "./googleConnectionOutcome";
 
 const POPUP_POLL_MS = 500;
+const RELOAD_RETRY_MS = 2000;
 
 const ATTEMPT_STATES = [
   "idle",
@@ -139,7 +142,8 @@ function OutlookWriteConnect({
       {upgrades.map((credential) => (
         <div
           key={credential.id}
-          className="mt-2 flex items-center justify-between gap-2 text-xs text-muted-foreground"
+          data-private
+          className="ph-no-capture mt-2 flex items-center justify-between gap-2 text-xs text-muted-foreground"
         >
           <span className="min-w-0 truncate">
             {scopeProfile === "outlook_mail_send" &&
@@ -246,15 +250,11 @@ function ConnectionCardBody({
   const postHog = usePostHog();
   const orgId = useCurrentOrgId();
   const { toast } = useToast();
-  const { permissions } = usePageSlots();
-  const personalWorkspaceRef = useRef(false);
-  personalWorkspaceRef.current =
-    permissions?.status === "unavailable" &&
-    permissions.personalWorkspaceOwner === true;
   const isGoogle = card.provider === "google";
   const accountKind = isGoogle ? "Google" : card.integrationName;
   const google = useGoogleOAuthCredentials({
     enabled: isGoogle,
+    includeEmail: true,
     refetchOnMount: "always",
   });
   const outlookBoth = card.scopeProfile === "outlook_mail_send_organize";
@@ -323,44 +323,43 @@ function ConnectionCardBody({
   useEffect(() => {
     if (attempt !== "open") return;
     let cancelled = false;
-    const timer = window.setInterval(() => {
-      if (!popupRef.current?.closed) return;
-      window.clearInterval(timer);
+    let timer = 0;
+    const checkLater = (delay: number) => {
+      timer = window.setTimeout(() => void check(), delay);
+    };
+    const check = async () => {
+      if (!popupRef.current?.closed) return checkLater(POPUP_POLL_MS);
+      const { data, isError } = await refetchGoogle();
+      if (cancelled) return;
+      // A list that did not load does not show how the sign-in ended.
+      if (isError) return checkLater(RELOAD_RETRY_MS);
       popupRef.current = null;
-      void refetchGoogle()
-        .catch(() => ({ data: undefined }))
-        .then(({ data }) => {
-          if (cancelled) return;
-          const result = googleConnectionOutcome(
-            snapshotRef.current,
-            data ?? [],
-            attemptRef.current,
-            requiredScopesKey.split(" ").filter(Boolean),
-          );
-          if (
-            "connectionId" in result &&
-            !personalWorkspaceRef.current &&
-            !attemptRef.current?.reconnect &&
-            data?.find((row) => row.id === result.connectionId)?.is_shared
-          ) {
-            toast(googleAccountConnectedToast(true));
-          }
-          if (result.kind === "connected") pickRef.current(result.connectionId);
-          settleRef.current(
-            result.kind === "connected" || result.kind === "unattributed"
-              ? IDLE
-              : result.kind === "partial"
-                ? {
-                    attempt: "partial",
-                    partialConnectionId: result.connectionId,
-                  }
-                : { attempt: "not_completed", partialConnectionId },
-          );
-        });
-    }, POPUP_POLL_MS);
+      const result = googleConnectionOutcome(
+        snapshotRef.current,
+        data ?? [],
+        attemptRef.current,
+        requiredScopesKey.split(" ").filter(Boolean),
+      );
+      if ("connectionId" in result) {
+        if (attemptRef.current?.reconnect) toast(googleReconnectToast);
+        else useConnectedAccountStore.getState().open(result.connectionId);
+      }
+      if (result.kind === "connected") pickRef.current(result.connectionId);
+      settleRef.current(
+        result.kind === "connected" || result.kind === "unattributed"
+          ? IDLE
+          : result.kind === "partial"
+            ? {
+                attempt: "partial",
+                partialConnectionId: result.connectionId,
+              }
+            : { attempt: "not_completed", partialConnectionId },
+      );
+    };
+    checkLater(POPUP_POLL_MS);
     return () => {
       cancelled = true;
-      window.clearInterval(timer);
+      window.clearTimeout(timer);
     };
   }, [
     attempt,
@@ -539,15 +538,26 @@ function ConnectionCardBody({
         <div className="rounded-lg border border-success/40 bg-success/10 p-3 text-sm">
           <div className="font-medium">Connected</div>
           <div className="mt-1 text-xs text-muted-foreground">
-            <bdi>{stripBidiIsolates(connected.name)}</bdi>
-            {connected.email_address ? ` (${connected.email_address})` : ""} can
-            use {card.integrationName}.
+            <PickerIdentity
+              account={{
+                credential_name: connected.name,
+                email_address: connected.email_address,
+              }}
+              google={
+                isGoogle
+                  ? google.credentials.find(
+                      (item) => item.id === connected.connection_id,
+                    )
+                  : undefined
+              }
+            />
           </div>
         </div>
         {choices.length === 1 &&
         choices[0]?.connection_id === selectedConnectionId ? null : (
           <ConnectedAccountChoiceCard
             choices={choices}
+            googleAccounts={isGoogle ? google.credentials : undefined}
             accountKind={accountKind}
             selectedConnectionId={selectedConnectionId}
             disabled={disabled || !onSelect}
@@ -651,6 +661,7 @@ function ConnectionCardBody({
       {choices.length > 0 ? (
         <ConnectedAccountChoiceCard
           choices={choices}
+          googleAccounts={isGoogle ? google.credentials : undefined}
           accountKind={accountKind}
           selectedConnectionId={selectedConnectionId}
           disabled={disabled || !onSelect}

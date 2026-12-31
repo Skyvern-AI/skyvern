@@ -139,6 +139,7 @@ from skyvern.exceptions import (
     DownloadSaveIncompleteError,
     FailedToGetTOTPVerificationCode,
     FailedToNavigateToUrl,
+    FailureWithShortReason,
     InvalidUrl,
     MailboxNeedsReconnect,
     MalformedBranchEvaluationError,
@@ -1882,6 +1883,7 @@ class Block(BaseModel, abc.ABC):
         is_synthetic_loop_failure: bool = False,
         can_continue_after_failure: bool | None = None,
         codeblock_failure_kind: CodeBlockFailureKind | None = None,
+        short_failure_reason: str | None = None,
     ) -> BlockResult:
         if can_continue_after_failure is None:
             can_continue_after_failure = success or self.FAILURE_IS_CONTINUABLE
@@ -1907,6 +1909,7 @@ class Block(BaseModel, abc.ABC):
                 executed_branch_next_block=executed_branch_next_block,
                 error_codes=error_codes,
                 outcome_authority_for_run=block_outcome_authority,
+                short_failure_reason=_redact_run_secrets(short_failure_reason),
             )
         return BlockResult(
             success=success,
@@ -14874,10 +14877,8 @@ class FileDestinationBlock(Block):
                     org_id, google_credential_id, list(google_oauth_service.GOOGLE_DRIVE_STEP_SCOPES), api="google"
                 )
                 if not drive_access:
-                    raise ValueError(
-                        await google_oauth_service.describe_credential_failure(
-                            org_id, google_credential_id, visible_reason=_DRIVE_CREDENTIAL_UNAVAILABLE_REASON
-                        )
+                    raise await google_oauth_service.credential_failure(
+                        org_id, google_credential_id, visible_reason=_DRIVE_CREDENTIAL_UNAVAILABLE_REASON
                     )
                 google_access_token = drive_access
 
@@ -20517,13 +20518,15 @@ class FileDownloadBlock(BaseTaskBlock, FileDestinationBlock):
                 storage_type=storage_type,
             )
             await self.record_output_parameter_value(workflow_run_context, workflow_run_id, None)
+            failed = f"Failed to send downloaded file(s) to {storage_type}"
             return await self.build_block_result(
                 success=False,
-                failure_reason=f"Failed to send downloaded file(s) to {storage_type}: {e}",
+                failure_reason=f"{failed}: {e}",
                 output_parameter_value=None,
                 status=BlockStatus.failed,
                 workflow_run_block_id=workflow_run_block_id,
                 organization_id=organization_id,
+                short_failure_reason=f"{failed}: {e.short}" if isinstance(e, FailureWithShortReason) else None,
             )
 
         LOG.info(
