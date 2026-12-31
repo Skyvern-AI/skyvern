@@ -549,12 +549,12 @@ class Settings(BaseSettings):
     AZURE_STORAGE_CONTAINER_BROWSER_SESSIONS: str = "skyvern-browser-sessions"
     AZURE_STORAGE_CONTAINER_UPLOADS: str = "skyvern-uploads"
 
-    # Google Cloud Storage settings (bucket names are globally unique — override per deployment)
+    # Google Cloud Storage settings (bucket names are globally unique, so there is no default)
     GCS_PROJECT_ID: str | None = None
-    GCS_BUCKET_ARTIFACTS: str = "skyvern-artifacts"
-    GCS_BUCKET_SCREENSHOTS: str = "skyvern-screenshots"
-    GCS_BUCKET_BROWSER_SESSIONS: str = "skyvern-browser-sessions"
-    GCS_BUCKET_UPLOADS: str = "skyvern-uploads"
+    GCS_BUCKET_ARTIFACTS: str = ""
+    GCS_BUCKET_SCREENSHOTS: str = ""
+    GCS_BUCKET_BROWSER_SESSIONS: str = ""
+    GCS_BUCKET_UPLOADS: str = ""
     # GSA email used to sign V4 URLs when running under Workload Identity (no local private key).
     GCS_SIGNER_SA_EMAIL: str | None = None
 
@@ -1332,6 +1332,19 @@ class Settings(BaseSettings):
             raise RuntimeError("AWS_S3_SSE_KMS_KEY_ID requires AWS_S3_PRESIGN_SIGV4=true")
         if self.AWS_S3_PRESIGN_SIGV4 and self.PRESIGNED_URL_EXPIRATION > 7 * 24 * 60 * 60:
             raise RuntimeError("SigV4 presigned URLs last at most 7 days; lower PRESIGNED_URL_EXPIRATION")
+        return self
+
+    @model_validator(mode="after")
+    def _validate_gcs_buckets(self) -> "Settings":
+        buckets = {
+            "GCS_BUCKET_ARTIFACTS": self.GCS_BUCKET_ARTIFACTS,
+            "GCS_BUCKET_SCREENSHOTS": self.GCS_BUCKET_SCREENSHOTS,
+            "GCS_BUCKET_BROWSER_SESSIONS": self.GCS_BUCKET_BROWSER_SESSIONS,
+            "GCS_BUCKET_UPLOADS": self.GCS_BUCKET_UPLOADS,
+        }
+        missing = [name for name, bucket in buckets.items() if not bucket]
+        if self.SKYVERN_STORAGE_TYPE == "gcs" and missing:
+            raise RuntimeError(f"SKYVERN_STORAGE_TYPE=gcs requires {', '.join(missing)}")
         return self
 
     @model_validator(mode="after")
