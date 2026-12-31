@@ -26,6 +26,7 @@ from skyvern.forge.sdk.ember.workflow_yaml import (
     effective_completion_contract,
     inherited_header_settings,
     merge_private_workflow_settings,
+    workflow_setting_inherits,
 )
 from skyvern.forge.sdk.schemas.ember import (
     EMBER_PROPOSAL_METADATA_KEY,
@@ -110,7 +111,9 @@ async def _resolve_proposal_for_accept(
         for parameter in yaml_request.workflow_definition.parameters:
             if isinstance(parameter, WorkflowParameterYAML) and parameter.sensitivity is None:
                 parameter.sensitivity = offered_sensitivity.get(parameter.key)
-        resolved.update(yaml_request.model_dump(exclude_unset=True))
+        authored = yaml_request.model_dump(exclude_unset=True)
+        # A null can mean "inherit", and the offer already holds the inherited value.
+        resolved.update({k: v for k, v in authored.items() if not workflow_setting_inherits(yaml_request, k)})
         if "cdp_connect_headers" in yaml_request.model_fields_set:
             resolved["cdp_connect_headers"] = yaml_request.cdp_connect_headers
         if "extra_http_headers" in yaml_request.model_fields_set:

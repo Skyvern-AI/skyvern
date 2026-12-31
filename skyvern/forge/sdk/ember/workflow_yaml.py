@@ -93,6 +93,7 @@ _WORKFLOW_SETTINGS_FIELDS = tuple(
     if field_name in Workflow.model_fields
     and field_name not in {"title", "workflow_definition", "folder_id", *_WORKFLOW_SETTINGS_WITH_RESOLVERS}
 )
+INHERITED_WORKFLOW_SETTINGS_FIELDS = {*_WORKFLOW_SETTINGS_FIELDS, *_SETTINGS_NULL_INHERITS}
 
 
 def workflow_setting_inherits(request: WorkflowCreateYAMLRequest, key: str) -> bool:
@@ -104,7 +105,7 @@ def workflow_setting_inherits(request: WorkflowCreateYAMLRequest, key: str) -> b
 
 def inherited_workflow_settings(workflow: Workflow) -> dict[str, object]:
     """The non-private root settings a saved draft takes from ``workflow`` where it omits them."""
-    settings = workflow.model_dump(include={*_WORKFLOW_SETTINGS_FIELDS, *_SETTINGS_NULL_INHERITS})
+    settings = workflow.model_dump(include=INHERITED_WORKFLOW_SETTINGS_FIELDS)
     # Stored workflows allow legacy nulls; YAML requests require a boolean.
     settings["run_sequentially"] = settings["run_sequentially"] or False
     return settings
