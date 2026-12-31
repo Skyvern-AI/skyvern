@@ -200,6 +200,8 @@ Every session, and every run with a live browser, streams its screen. Click **Ta
 
 A single-choice dropdown you click opens its option list over the stream. Pick an option with the mouse, or move through the list with the arrow keys or by typing the first letters of an option and press **Enter**. **Escape** closes the list without picking.
 
+When a session's stream loses its connection to the browser, or can't connect to it, the stream reads **We can't reach this browser** and keeps trying once a second. If the browser answers again, the picture and your clicks come back on their own. After 20 seconds the stream gives up and tells you to refresh the page or start a new browser session.
+
 ### Connect your own CDP client
 
 A running session's `browser_address` is a Chrome DevTools Protocol address of the form
