@@ -311,7 +311,7 @@ ZIP inputs are unzipped, and the block outputs the extracted file list as `file_
 
 For a CSV, Skyvern picks the delimiter from comma, tab, semicolon, pipe and colon. When none of them fits, it uses comma, or tab for a `.tsv` file. A one-column file stays one column, and a space-separated file parses as one column. The exception is a file whose lines, up to the first five, all hold the same number of colons, at least one, such as a list of URLs or times with no header row. Skyvern splits that file at the colons. A header row with no colon in it keeps the file in one column. A UTF-8 byte order mark is dropped, so the first column's name is the header the file shows.
 
-Very large files can exceed the parser's time budget and fail the block. A CSV or Excel file also fails when it passes a parse limit, which by default is 250,000 rows, 5,000,000 cells, or 200 MiB of data once decoded. A worksheet's cells are counted from A1 to its last filled cell, and a zipped workbook (`.xlsx`, `.xlsm`, `.xlsb`, `.ods`) counts its uncompressed size. The message names the limit the file passed, so split the file into smaller files, or remove unused rows and columns, and run it again. When a File Parser sits inside a loop, set **On block failure** (Advanced Settings) to *Skip to next iteration* so files that cannot be parsed are skipped and the rest of the list still runs.
+Very large files can exceed the parser's time budget and fail the block. A file over 512 MiB fails the block before it is parsed. A CSV or Excel file also fails when it passes a parse limit, which by default is 250,000 rows, 5,000,000 cells, or 200 MiB of data once decoded. A worksheet's cells are counted from A1 to its last filled cell, and a zipped workbook (`.xlsx`, `.xlsm`, `.xlsb`, `.ods`) counts its uncompressed size. The message names the limit the file passed, so split the file into smaller files, or remove unused rows and columns, and run it again. When a File Parser sits inside a loop, set **On block failure** (Advanced Settings) to *Skip to next iteration* so files that cannot be parsed are skipped and the rest of the list still runs.
 
 Skyvern reads large scanned pages in overlapping parts, so text near an edge can appear twice, once whole and once cut off. If the block can read only some of the pages, it still completes and names the missing pages on the first line of text and in the run's `errors` under `PAGES_NOT_READ`. With a **Data Schema**, only `errors` names those pages.
 
@@ -773,7 +773,7 @@ Fill in a PDF form from a prompt and a JSON payload, and save the filled PDF as 
 | **Payload** | JSON | The data to fill in (default: `{}`). Supports [parameter references](/cloud/studio#inputs). |
 | **Model** | selector | Which LLM model maps the payload to the fields |
 
-The block works best on fillable PDFs with form fields. A scanned or flat PDF is filled best-effort by placing text on the page, and fails if it has more than 25 pages. `fill_mode` in the output is `acroform` for a fillable form and `flat_overlay` for a flat one.
+The block works best on fillable PDFs with form fields. A source PDF over 512 MiB fails the block before it is read. A scanned or flat PDF is filled best-effort by placing text on the page, and fails if it has more than 25 pages. `fill_mode` in the output is `acroform` for a fillable form and `flat_overlay` for a flat one.
 
 The output also includes `fields`, `skipped_fields`, `file_path`, `file_name`, `artifact_url` and `downloaded_files`.
 
@@ -787,7 +787,7 @@ Split one PDF into several PDFs, following a prompt that says where each documen
 | **Prompt** | text | How to split the PDF, e.g. "Split the PDF into one file per document." Supports [parameter references](/cloud/studio#inputs). |
 | **Model** | selector | Which LLM model plans the split |
 
-The block reads at most 1000 pages. A longer PDF fails with a message to split the source PDF into smaller files first.
+The block reads at most 1000 pages. A longer PDF fails with a message to split the source PDF into smaller files first. A source PDF over 512 MiB fails the block before it is read.
 
 The output holds `documents`, one entry per new PDF with its `name`, `folder`, `page_range`, `page_count`, `file_path`, `file_name` and `artifact_url`. It also includes `document_count`, `skipped`, `source_page_count` and `downloaded_files`.
 
@@ -811,7 +811,7 @@ Send an email notification, optionally with file attachments from previous block
 | **Body** | text | Email body. Supports [parameter references](/cloud/studio#inputs). |
 | **Format** | select | `Text` (default) sends the body exactly as written. `HTML` renders the body as a formatted email and adds a plain-text version for clients that cannot show HTML; `<script>`, `<iframe>`, `<object>`, `<embed>`, `<svg>`, `<math>`, meta refresh directives, event-handler attributes and links whose scheme is not `http`, `https`, `mailto`, `tel` or `cid` (inline `data:image` sources are kept) are removed before sending. Mail clients strip inline SVG anyway, so use a raster image instead. `{{ }}` and `{% %}` are parameter syntax, so wrap literal braces in `{% raw %}…{% endraw %}`. |
 | **Attach files this run downloaded** | switch | Attaches every file earlier blocks downloaded in this run. On by default for a new Send Email block, off for a new Gmail or Outlook **Send email** step. |
-| **Other files** | text | Comma-separated files or folders from this run, uploaded files or file URLs. All attachments together can be up to 25 MB with Gmail and Outlook. For Outlook, more than 2 MB needs [email organization turned on](/cloud/integrations#outlook) for the account. |
+| **Other files** | text | Comma-separated files or folders from this run, uploaded files or file URLs. An uploaded file or a file URL over 512 MiB fails the block. All attachments together can be up to 25 MB with Gmail and Outlook. For Outlook, more than 2 MB needs [email organization turned on](/cloud/integrations#outlook) for the account. |
 
 The output holds `success`, `transport` (**Sent through**), `outcome` and, once the message was built, the rendered `to`, `subject` and attachment names in `attachments`; Gmail and Outlook add `cc` and `bcc`, `error_code` and `replayed`. The body is never in the output.
 
@@ -839,7 +839,7 @@ Make an API call to an external service. Click **Import cURL**, above the **Meth
 | **URL** | text | Request URL. Supports parameter references. |
 | **Headers** | JSON | HTTP headers. Use **Quick Headers** to add common headers. |
 | **Body** | JSON | Request body. Hidden for GET, HEAD and DELETE. |
-| **Files** | JSON | File uploads. Hidden for GET, HEAD and DELETE. |
+| **Files** | JSON | File uploads. Hidden for GET, HEAD and DELETE. A file given as a URL or a storage URI fails the block above 512 MiB. |
 
 Additional fields in **Advanced Settings:**
 
