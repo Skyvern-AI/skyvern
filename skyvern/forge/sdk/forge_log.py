@@ -1373,7 +1373,7 @@ _KEPT_TEXT_LOG_KEYS = re.compile(
     r"|(?:error|reason|status)_codes?|fp|fingerprint)"
     r"|.+_category|(?:prompt|model|feature|activity|pod|node|tool)_name|(?:llm|feature|cache)_key|parameter_keys?"
     r"|block_labels?|tool|proxy_location|task_queue|namespace|(?:plan_)?tier|cache_scope|(?:desired_)?state|stage"
-    r"|method)"
+    r"|method|api_host|served_model_group)"
 )
 # A request's path holds our routes, ids, and names of settings. Any other path is a file, named by a person or a page.
 _API_PATH = re.compile(r"/(?:api/)?v\d+/[\w/-]+", re.ASCII)

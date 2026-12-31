@@ -140,6 +140,53 @@ def redacted_url_origin(url: str) -> str:
         return "<redacted>"
 
 
+# JSON can write a slash as "\/".
+_WEB_ADDRESS = r"[a-z][a-z0-9+.-]{0,20}:(?:\\*/){2}"
+_DATA_ADDRESS = r"data:(?:text|image|application|audio|video|font)/"
+# A masked value can stand for the beginning of an address, with its host.
+_MASKED_ADDRESS = r"(?:\[redacted(?:_secret)?\]|\*{5})(?=[.:@]?(?:[\w/?#%&=+~$-]|\\+/))"
+_ADDRESS = rf"(?:{_WEB_ADDRESS}|{_DATA_ADDRESS}|{_MASKED_ADDRESS})"
+
+
+def _address_in_quotes(quote: str, closing: str) -> str:
+    # An address that the code put together can hold quoted words of its own, so not every quote ends it.
+    inner = rf"(?<=[\s{{\[(,:=]){quote}(?!{closing})[^{quote}\n]*{quote}?"
+    return rf"(?P<before>{quote} ?)(?P<address>{_ADDRESS}(?:\\.|[^{quote}\n]|{inner}|{quote}(?!{closing}))*)"
+
+
+_ADDRESSES_IN_A_MESSAGE = tuple(
+    re.compile(pattern, re.IGNORECASE | re.MULTILINE)
+    for pattern in (
+        # The driver and our own refusals repeat an address as the code wrote it: only their next words end it.
+        r"""(?P<before>navigat(?:ing|ion) to ")(?P<address>(?s:(?:(?!navigat(?:ing|ion) to ").)*?))"""
+        r"""(?="(?:, waiting until "| until ["']| is interrupted by another navigation))""",
+        r"(?P<before>net::ERR_\w+ at )(?P<address>(?s:.*?)(?=\s*Call log:)|.*)",
+        rf"(?P<before>navigation to )(?P<address>{_ADDRESS}(?s:.*?))(?= failed: )",
+        r"(?P<before>navigation destination: |\d redirects: |waiting for re(?:quest|sponse) |"
+        r"  - location: |parse URL from )(?P<address>\S*/.*?)(?=={9}|$)",
+        r"""(?P<before>(?:relative URL |non-web \w+: |http\(s\) URL, not |URL has no host \()(?P<quote>["']))"""
+        r"(?P<address>(?:\\.|(?!(?P=quote)).)*)",
+        # Any other address, in quotes or without.
+        _address_in_quotes('"', r"(?:[\s,.;:!?)\]}>]|/>|Call log:|$)"),
+        _address_in_quotes("'", r"""(?:[,.;:!?)\]}]*(?:[\s"]|$)|/?>)"""),
+        rf"""(?P<before>)(?P<address>{_DATA_ADDRESS}.*|(?:{_WEB_ADDRESS}[^\s"<>/?#@\\]*[/?#@\\]|{_MASKED_ADDRESS})"""
+        r"""(?:[^\s"<>{]|\{[^{}\n]*\}?|(?<=[\[(,:=])"[^"\n]*"?)*"""
+        r"""(?:(?:(?!://)[^"<>\n])*&[\w.$%\[\]-]+=[^\s"<>]*)?)""",
+    )
+)
+
+
+def only_hosts(text: str) -> str:
+    """Cut each address in a failure message down to its scheme, host, and port."""
+
+    def cut(found: re.Match[str]) -> str:
+        return found["before"] + redacted_url_origin(re.sub(r"\\+/?", "/", found["address"]))
+
+    for addresses in _ADDRESSES_IN_A_MESSAGE:
+        text = addresses.sub(cut, text)
+    return text
+
+
 def collapse_duplicate_www_prefix(url: str) -> str:
     try:
         parts = urlsplit(url)

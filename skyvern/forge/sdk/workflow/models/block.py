@@ -544,8 +544,10 @@ from skyvern.utils.templating import (
 )
 from skyvern.utils.token_counter import count_tokens, decode_tokens, encode_tokens
 from skyvern.utils.url_validators import (
+    only_hosts,
     prepend_scheme_and_validate_url,
     redact_url_for_display,
+    redacted_url_origin,
     resolve_fetch_host_ips,
     validate_fetch_url,
 )
@@ -1536,8 +1538,8 @@ class Block(BaseModel, abc.ABC):
     # Names the parent agent step resolves before the run's files, so its code child's read_run_file hides them too.
     _run_file_reserved_names: frozenset[str] = PrivateAttr(default=frozenset())
     # Set, for an organization without recordings, on a block that decides a condition, on a loop, on an agent step, on
-    # a block that runs another workflow, and on a block whose template fails: its rows get `_stored_output`, without
-    # what a model wrote, and only the running workflow has the whole output.
+    # a code step, on a block that runs another workflow, and on a block whose template fails: its rows get
+    # `_stored_output` and `_stored_failure_reason`, and only the running workflow has the whole ones.
     _stores_only_decision: bool = PrivateAttr(default=False)
 
     # Fields this class renders as Jinja. Declared per class; the effective set is the
@@ -1779,14 +1781,22 @@ class Block(BaseModel, abc.ABC):
         """The copy of this block's output that the database keeps; the running workflow keeps the whole one."""
         return without_explanations(self, output) if self._stores_only_decision else output
 
+    def _stored_failure_reason(self, failure_reason: str | None) -> str | None:
+        return failure_reason
+
+    def _result_as_stored(self, result: BlockResult) -> BlockResult:
+        """`result` for the readers that write its failure into further rows, such as the run's."""
+        return result
+
     async def _write_output_row(self, workflow_run_id: str, output: Any) -> None:
+        stored_output = self._stored_output(output)
         await app.DATABASE.workflow_runs.create_or_update_workflow_run_output_parameter(
             workflow_run_id=workflow_run_id,
             output_parameter_id=self.output_parameter.output_parameter_id,
-            value=self._stored_output(output),
+            value=stored_output,
         )
         unstored_run_texts.hand_to_parent(
-            self.output_parameter.output_parameter_id, output, row_is_whole=not self._stores_only_decision
+            self.output_parameter.output_parameter_id, output, row_is_whole=stored_output is output
         )
 
     async def record_output_parameter_value(
@@ -1887,7 +1897,7 @@ class Block(BaseModel, abc.ABC):
                 workflow_run_block_id=workflow_run_block_id,
                 output=self._stored_output(output_parameter_value),
                 status=status,
-                failure_reason=failure_reason,
+                failure_reason=self._stored_failure_reason(failure_reason),
                 organization_id=organization_id,
                 executed_branch_id=executed_branch_id,
                 executed_branch_expression=executed_branch_expression,
@@ -2530,6 +2540,7 @@ class Block(BaseModel, abc.ABC):
             self._true_condition = None
             if context is not None:
                 context.typing_block = previous_typing_block
+        result = self._result_as_stored(result)
         self.record_result_outcome(workflow_run_id, result)
         return result
 
@@ -2548,7 +2559,10 @@ class Block(BaseModel, abc.ABC):
             return
         try:
             workflow_run_context.record_block_outcome(
-                self.label, result.status, result.error_codes, result.failure_reason
+                self.label,
+                result.status,
+                result.error_codes,
+                unstored_run_texts.whole_reason(result.failure_reason),
             )
         except Exception:
             LOG.warning("Failed to record block outcome", block_label=self.label, exc_info=True)
@@ -7121,16 +7135,20 @@ def _redact_codeblock_error_codes(
 
 
 def _redact_codeblock_result(
-    result: BlockResult, parameters: dict[str, Any], reason_fallback: str = CODE_BLOCK_GENERIC_FAILURE_REASON
+    result: BlockResult,
+    parameters: dict[str, Any],
+    reason_fallback: str = CODE_BLOCK_GENERIC_FAILURE_REASON,
+    keep_names: bool = False,
 ) -> BlockResult:
+    output = result.output_parameter_value
+    if not result.success and keep_names and isinstance(output, dict) and _is_failed_step(output):
+        output = _redact_failed_step(output, parameters)
+    elif not result.success:
+        output = app.AGENT_FUNCTION.redact_codeblock_parameter_values(output, parameters)
     return replace(
         result,
         failure_reason=_redact_codeblock_failure_text(result.failure_reason, parameters, reason_fallback),
-        output_parameter_value=(
-            app.AGENT_FUNCTION.redact_codeblock_parameter_values(result.output_parameter_value, parameters)
-            if not result.success
-            else result.output_parameter_value
-        ),
+        output_parameter_value=output,
         error_codes=_redact_codeblock_error_codes(result.error_codes, parameters, _declared_error_code_of(result)),
     )
 
@@ -10019,7 +10037,7 @@ async def wrapper({default_args}):
                 organization_id=organization_id,
                 status=status,
                 output={"limit_reached": limit_reached.model_dump()} if limit_reached is not None else None,
-                failure_reason=failure_reason,
+                failure_reason=self._stored_failure_reason(failure_reason),
                 error_codes=error_codes,
                 outcome_authority_for_run=block_outcome_authority,
             )
@@ -11136,6 +11154,7 @@ async def wrapper({default_args}):
         dialogs_since: float | None = None,
     ) -> BlockResult:
         resolved_redaction_parameters = redaction_parameters or {}
+        keep_names = self._stores_only_decision
         staged_frame: _StagedFrame | None = None
         staged_failure_url: str | None = None
         capture_publisher: RecoveryCapturePublisher | None = None
@@ -11214,7 +11233,7 @@ async def wrapper({default_args}):
             # A healed block can still come out failed here: a download that landed with nothing
             # registered fails the binding check exactly as it would on the normal success exit.
             if result is not None:
-                result = _redact_codeblock_result(result, resolved_redaction_parameters)
+                result = _redact_codeblock_result(result, resolved_redaction_parameters, keep_names=keep_names)
                 stamp_capture = False
                 if result.success:
                     # A healed block is still a block whose download must be accountable: the raise
@@ -11326,7 +11345,7 @@ async def wrapper({default_args}):
                             can_continue_after_failure=result.can_continue_after_failure,
                         )
                     result = with_failure_kind(result)
-                result = _redact_codeblock_result(result, resolved_redaction_parameters)
+                result = _redact_codeblock_result(result, resolved_redaction_parameters, keep_names=keep_names)
                 output_obligation = self._output_obligation_for_heal_result(result)
                 # Record output before finalizing so a failed write fails closed, never leaving a
                 # completed block without the output downstream consumers require.
@@ -11381,7 +11400,7 @@ async def wrapper({default_args}):
                 if code_failure_reason and result.failure_reason == code_failure_reason:
                     # The caller has scrubbed this text already, so a pass that empties it must not replace it.
                     reason_fallback = code_failure_reason
-                result = _redact_codeblock_result(result, resolved_redaction_parameters, reason_fallback)
+                result = _redact_codeblock_result(result, resolved_redaction_parameters, reason_fallback, keep_names)
                 if scrubbed_note:
                     result = replace(
                         result, failure_reason=_with_fallback_note(result.failure_reason or "", scrubbed_note)
@@ -11653,6 +11672,19 @@ async def wrapper({default_args}):
                 finally:
                     await capture_publisher.aclose()
 
+    def _stored_failure_reason(self, failure_reason: str | None) -> str | None:
+        return _with_only_hosts(failure_reason) if self._stores_only_decision else failure_reason
+
+    def _result_as_stored(self, result: BlockResult) -> BlockResult:
+        if result.success or not self._stores_only_decision:
+            return result
+        failure_reason = self._stored_failure_reason(result.failure_reason)
+        unstored_run_texts.remember_reason(failure_reason, result.failure_reason)
+        stored = self._stored_output(result.output_parameter_value)
+        category = stored.get("failure_category") if isinstance(stored, dict) else None
+        # Its output goes on as a whole: an agent step and saved code read it, and each writer of a row cuts it.
+        return replace(result, failure_reason=failure_reason, failure_category=category or result.failure_category)
+
     async def execute(
         self,
         workflow_run_id: str,
@@ -11661,6 +11693,7 @@ async def wrapper({default_args}):
         browser_session_id: str | None = None,
         **kwargs: dict,
     ) -> BlockResult:
+        self._stores_only_decision = not app.AGENT_FUNCTION.may_record_runs(organization_id)
         propagated_error: BaseException
         try:
             result = await self._execute(
@@ -11970,7 +12003,10 @@ async def wrapper({default_args}):
             def scrub_failed_block_result(result: BlockResult) -> BlockResult:
                 # The engine has scrubbed this reason already, so a pass that empties it must not replace it.
                 return _redact_codeblock_result(
-                    result, secret_values, result.failure_reason or CODE_BLOCK_GENERIC_FAILURE_REASON
+                    result,
+                    secret_values,
+                    result.failure_reason or CODE_BLOCK_GENERIC_FAILURE_REASON,
+                    self._stores_only_decision,
                 )
 
             LOG.info(
@@ -23512,8 +23548,72 @@ def _trim_branch_evaluations(branch_evaluations: list[dict] | None) -> list[dict
     return trimmed
 
 
+# An address in a failure message never goes on into the next of our own labels.
+_FAILURE_MESSAGE_PART = re.compile(
+    r"(?=\n(?:Final URL|Page title|Covering element|Failed on opened page|AI fallback): )"
+)
+_PAGE_TITLE_LINE = re.compile(r"\nPage title: [^\n]*")
+_PAGE_ADDRESS_LINE = re.compile(r"(\n(?:Final URL|Failed on opened page): )([^\n]*)")
+_PAGE_ADDRESSES = frozenset({"final_url", "receiver_url"})
+_FAILURE_TEXTS = frozenset(
+    {"failure_reason", "errors", "reasoning", "failure_category", "code_failure", "failure_page_state"}
+)
+_FAILED_STEP_FIELDS = frozenset({"status", "failure_reason", "errors"})
+# A run that another one waited for, and one of the errors of a step.
+_OTHER_FAILURE_FIELDS = (
+    frozenset({"workflow_run_id", "status", "failure_reason"}),
+    frozenset({"error_code", "reasoning", "confidence_float"}),
+)
+_FAILURE_NAMES = _FAILURE_TEXTS.union(_FAILED_STEP_FIELDS, *_OTHER_FAILURE_FIELDS, _PAGE_ADDRESSES, {"page_title"})
+
+
+def _renamed(item: Any, name: Callable[[Any], Any]) -> Any:
+    if isinstance(item, dict):
+        return {name(key): _renamed(one, name) for key, one in item.items()}
+    return [_renamed(one, name) for one in item] if isinstance(item, list) else item
+
+
+def _redact_failed_step(output: dict[str, Any], parameters: dict[str, Any]) -> Any:
+    """`output` with its values masked, but with the names and the status that `without_explanations` goes by."""
+    # The masking leaves bytes as they are.
+    named = _renamed(output, lambda key: key.encode() if key in _FAILURE_NAMES else key)
+    masked = app.AGENT_FUNCTION.redact_codeblock_parameter_values(named, parameters)
+    masked = _renamed(masked, lambda key: key.decode() if isinstance(key, bytes) else key)
+    if isinstance(masked, dict) and output.get("status") in (BlockStatus.failed, BlockStatus.terminated):
+        masked["status"] = output["status"]
+    return masked
+
+
+def _with_only_hosts(value: Any) -> Any:
+    """A text or fact of a failed code step without the page's title, and of each address only the host."""
+    if isinstance(value, str):
+        value = _PAGE_TITLE_LINE.sub("", value)
+        value = _PAGE_ADDRESS_LINE.sub(lambda line: line[1] + redacted_url_origin(line[2]), value)
+        return "".join(only_hosts(part) for part in _FAILURE_MESSAGE_PART.split(value))
+    if isinstance(value, list):
+        return [_with_only_hosts(one) for one in value]
+    if isinstance(value, dict):
+        return {
+            key: redacted_url_origin(one) if key in _PAGE_ADDRESSES and isinstance(one, str) else _with_only_hosts(one)
+            for key, one in value.items()
+            if key != "page_title"
+        }
+    return value
+
+
+def _is_failed_step(output: dict[str, Any]) -> bool:
+    return has_render_failure_record(output) or (
+        _FAILED_STEP_FIELDS <= output.keys() and output["status"] in (BlockStatus.failed, BlockStatus.terminated)
+    )
+
+
+def _failure_with_only_hosts(output: dict[str, Any]) -> dict[str, Any]:
+    return {key: _with_only_hosts(one) if key in _FAILURE_TEXTS else one for key, one in output.items()}
+
+
 def _value_without_explanations(value: Any) -> Any:
-    """A loop's value, or an output of no known block, as a row keeps it: the outputs in it lose the model's words."""
+    """A loop's value, or an output of no known block, as a row keeps it: the outputs in it lose the model's words, and
+    the failures in it the title and the address of a page."""
     if isinstance(value, (list, tuple)):
         return [_value_without_explanations(one) for one in value]
     if not isinstance(value, dict):
@@ -23525,6 +23625,8 @@ def _value_without_explanations(value: Any) -> Any:
         left_out = frozenset({"tool_calls"})
     elif has_render_failure_record(value):
         left_out = frozenset({"available_keys"})
+    if _is_failed_step(value) or any(fields <= value.keys() for fields in _OTHER_FAILURE_FIELDS):
+        value = _failure_with_only_hosts(value)
     return {key: None if key in left_out else _value_without_explanations(one) for key, one in value.items()}
 
 
@@ -23532,6 +23634,8 @@ def without_explanations(block: Block | None, output: Any) -> Any:
     """`output` of `block` with each decision in it, but not with what a model wrote about the decision."""
     if block is None:
         return _value_without_explanations(output)
+    if isinstance(block, CodeBlock) and isinstance(output, dict) and _is_failed_step(output):
+        output = _failure_with_only_hosts(output)
     if has_render_failure_record(output):
         # The names that a failed template could have used can be a model's own words. The rounds come from a while loop
         # of saved code whose condition has a wrong name.
@@ -23569,9 +23673,10 @@ def without_explanations(block: Block | None, output: Any) -> Any:
         ours = ("tool", "block_type", "label", "status")
         calls = [{key: call[key] for key in ours if key in call} for call in output["tool_calls"]]
         return {**output, "tool_calls": calls}
-    if isinstance(block, WorkflowTriggerBlock) and isinstance(output, dict) and "outputs" in output:
-        # As the child's own rows hold them.
-        return {**output, "outputs": unstored_run_texts.recall(output.get("workflow_run_id"), "outputs")}
+    if isinstance(block, WorkflowTriggerBlock) and isinstance(output, dict):
+        # The child's outputs and failure reason as its own rows hold them.
+        stored_output = unstored_run_texts.recall(output.get("workflow_run_id"), "stored_output") or {"outputs": None}
+        return output | {key: value for key, value in stored_output.items() if key in output}
     return output
 
 
@@ -24777,8 +24882,11 @@ class WorkflowTriggerBlock(Block):
                             "workflow_run_id": triggered_run_id,
                             "workflow_permanent_id": resolved_workflow_permanent_id,
                             "status": str(final_run.status),
-                            "failure_reason": final_run.failure_reason,
+                            "failure_reason": unstored_run_texts.whole_reason(final_run.failure_reason),
                         }
+                        stored_output: dict[str, Any] = {"failure_reason": final_run.failure_reason}
+                        if self._stores_only_decision:
+                            unstored_run_texts.remember(triggered_run_id, "stored_output", stored_output)
                         # Include the child workflow's output parameters so downstream
                         # blocks can reference them (e.g. block_3_output.outputs.block_2_output)
                         try:
@@ -24791,9 +24899,8 @@ class WorkflowTriggerBlock(Block):
                             child_outputs: dict[str, Any] = {}
                             for output_param, run_output_param in child_output_params:
                                 child_outputs[output_param.key] = run_output_param.value
-                            output_data["outputs"] = child_outputs
+                            output_data["outputs"] = stored_output["outputs"] = child_outputs
                             if self._stores_only_decision:
-                                unstored_run_texts.remember(triggered_run_id, "outputs", child_outputs)
                                 output_data["outputs"] = child_outputs | {
                                     output_param.key: whole_outputs[output_param.output_parameter_id]
                                     for output_param, _ in child_output_params
@@ -24941,7 +25048,7 @@ class WorkflowTriggerBlock(Block):
 
         return await self.build_block_result(
             success=success,
-            failure_reason=output_data.get("failure_reason") if not success else None,
+            failure_reason=self._stored_output(output_data).get("failure_reason") if not success else None,
             output_parameter_value=output_data,
             status=BlockStatus.completed if success else BlockStatus.failed,
             workflow_run_block_id=workflow_run_block_id,
