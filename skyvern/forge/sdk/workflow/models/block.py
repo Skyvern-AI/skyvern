@@ -21915,7 +21915,7 @@ class HttpRequestBlock(Block):
             else:
                 # Only this block holds the request and response, so nothing changes them during the masking.
                 response_data = await workflow_run_context.mask_secrets_in_data_off_loop(
-                    response_data, excluded_secret_ids=workflow_run_context.username_secret_ids
+                    response_data, usernames_readable=True
                 )
 
             LOG.info(

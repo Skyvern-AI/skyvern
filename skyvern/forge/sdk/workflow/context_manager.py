@@ -493,13 +493,25 @@ def _held_only_by_login_identifiers(
     return value in collect_redactable_secret_values(login) and value not in collect_redactable_secret_values(other)
 
 
-def _username_only_values(secrets: Mapping[str, Any], username_secret_ids: Collection[str]) -> set[str]:
+def _readable_username_ids(secrets: Mapping[str, Any], username_secret_ids: Collection[str]) -> set[str]:
+    """The ids of the login usernames that an output shows. One that is also a hidden value, or has one inside it,
+    stays hidden: a mask inside it would show which part of it is the hidden value."""
     if not username_secret_ids:
         return set()
-    usernames = {secret for key, secret in secrets.items() if key in username_secret_ids and isinstance(secret, str)}
-    return usernames - {
-        secret for key, secret in secrets.items() if key not in username_secret_ids and isinstance(secret, str)
+    hidden = _secret_values_to_mask(secrets, username_secret_ids)
+    hidden_parts = _maskable_substrings(hidden)
+    return {
+        key
+        for key, value in secrets.items()
+        if key in username_secret_ids
+        and isinstance(value, str)
+        and value not in hidden
+        and not any(part in value for part in hidden_parts)
     }
+
+
+def _username_only_values(secrets: Mapping[str, Any], username_secret_ids: Collection[str]) -> set[str]:
+    return {secrets[key] for key in _readable_username_ids(secrets, username_secret_ids)}
 
 
 def _secrets_below_redaction_floor(secrets: Mapping[str, Any], username_secret_ids: Collection[str]) -> set[str]:
@@ -797,7 +809,8 @@ def _register_secret_value(
     when another secret yields it too, so it stays hidden wherever usernames are readable."""
     if not is_redactable_secret_value(value, secrets):
         return False
-    if any(held == value and (from_username or key not in username_secret_ids) for key, held in secrets.items()):
+    holders = {key for key, held in secrets.items() if held == value}
+    if holders and (from_username or holders - _readable_username_ids(secrets, username_secret_ids)):
         return True
     secret_id = WorkflowRunContext.generate_random_secret_id()
     while secret_id in secrets:
@@ -808,7 +821,7 @@ def _register_secret_value(
     return True
 
 
-def _secret_values_to_mask(secrets: Mapping[str, Any], excluded_secret_ids: set[str] | None = None) -> set[str]:
+def _secret_values_to_mask(secrets: Mapping[str, Any], excluded_secret_ids: Collection[str] | None = None) -> set[str]:
     return {
         value
         for key, value in secrets.items()
@@ -1231,7 +1244,7 @@ class WorkflowRunContext:
         # Usernames of logins saved with a password, read by Task V3; narrower than `username_secret_ids`.
         self.login_identifier_secret_ids: set[str] = set()
         # Ids that a run output leaves readable: a login's username, with or without a password, and text derived from
-        # usernames alone. A value that another id holds too stays hidden.
+        # usernames alone. `_readable_username_ids` leaves out the ones that stay hidden.
         self.username_secret_ids: set[str] = set()
         # Secret ids minted for a card number or CVV, recorded where the vault field is known rather
         # than re-derived from the id, so the visual mask does not depend on parsing the id back.
@@ -2040,21 +2053,25 @@ class WorkflowRunContext:
         return _mask_values(data, lambda _hidden: mask, secret_values, _maskable_substrings(secret_values))
 
     def secrets_hidden_in_output(self) -> dict[str, Any]:
-        """The registered secrets that stay hidden in a run output, which is all of them except login usernames."""
-        return {key: value for key, value in self.secrets.items() if key not in self.username_secret_ids}
+        """The registered secrets that stay hidden in a run output: all of them except readable login usernames."""
+        readable = _readable_username_ids(self.secrets, self.username_secret_ids)
+        return {key: value for key, value in self.secrets.items() if key not in readable}
 
     def mask_secrets_in_output(self, data: Any) -> Any:
         """`mask_secrets_in_data` for a block's output, where a login's username is ordinary data."""
-        return self.mask_secrets_in_data(data, excluded_secret_ids=self.username_secret_ids)
+        readable = _readable_username_ids(self.secrets, self.username_secret_ids)
+        return self.mask_secrets_in_data(data, excluded_secret_ids=readable)
 
     def mask_secrets_in_goal(self, text: str, preferred_parameter_keys: Collection[str]) -> str:
         """`text` for an agent that can type placeholders: a hidden credential field shows as its placeholder, any
-        other secret as a mask, and login usernames stay readable. When `hides_usernames`, every secret is a mask."""
-        if self.hides_usernames:
+        other secret as a mask, and readable login usernames as they are. With Mask Secrets on, every secret is a
+        mask."""
+        if self.mask_secrets:
             return self.mask_secrets_in_data(text)
         placeholders: dict[str, str] = {}
         preferred: dict[str, str] = {}
-        for secret_id, value in self.secrets_hidden_in_output().items():
+        hidden_secrets = self.secrets_hidden_in_output()
+        for secret_id, value in hidden_secrets.items():
             if not isinstance(value, str) or value in self.runtime_otp_values or is_totp_sentinel(value):
                 continue
             parameter_key = self.find_credential_parameter_key_for_secret(secret_id)
@@ -2065,7 +2082,7 @@ class WorkflowRunContext:
             if parameter_key in preferred_parameter_keys:
                 preferred.setdefault(value, secret_id)
         placeholders |= preferred
-        secret_values = _secret_values_to_mask(self.secrets, self.username_secret_ids)
+        secret_values = _secret_values_to_mask(hidden_secrets)
         return _mask_values(
             text,
             lambda hidden: placeholders.get(hidden, "*****"),
@@ -2074,9 +2091,9 @@ class WorkflowRunContext:
         )
 
     def without_placeholders(self, data: Any) -> Any:
-        """`data` an agent returned, with each placeholder of a login username turned into the username and any other
-        into a mask, because a later HTTP Request block would turn a placeholder into the real value."""
-        if self.hides_usernames:
+        """`data` an agent returned, with each placeholder of a readable login username turned into the username and
+        any other into a mask, because a later HTTP Request block would turn a placeholder into the real value."""
+        if self.mask_secrets:
             return data
         placeholders = {secret_id for secret_id in self.secrets if secret_id.startswith(RANDOM_SECRET_ID_PREFIX)}
         usernames = _username_only_values(self.secrets, self.username_secret_ids)
@@ -2093,20 +2110,24 @@ class WorkflowRunContext:
         *,
         redacted_inputs: bool = False,
         shortest_secret: int = SECRET_SUBSTRING_MIN_LENGTH,
-        excluded_secret_ids: set[str] | None = None,
+        usernames_readable: bool = False,
     ) -> Any:
-        """`mask_secrets_in_data` in a worker thread, for data that only the caller holds. `excluded_secret_ids` is
-        read again after the work, so pass the run's live set."""
+        """`mask_secrets_in_data`, or with `usernames_readable` `mask_secrets_in_output`, in a worker thread, for data
+        that only the caller holds."""
         inputs = self.redacted_values - {""} if redacted_inputs else frozenset()
+
+        def values_to_mask() -> set[str]:
+            return _secret_values_to_mask(self.secrets_hidden_in_output() if usernames_readable else self.secrets)
+
         while True:
-            secret_values = _secret_values_to_mask(self.secrets, excluded_secret_ids)
+            secret_values = values_to_mask()
             values = secret_values | inputs
             if not values:
                 return data
             substrings = _maskable_substrings(secret_values, inputs, shortest_secret)
             masked = await asyncio.to_thread(_mask_values, data, lambda _hidden: "*****", values, substrings)
             # Another block of the run can register a secret in the meantime.
-            if _secret_values_to_mask(self.secrets, excluded_secret_ids) == secret_values:
+            if values_to_mask() == secret_values:
                 return masked
 
     def build_workflow_run_summary(self) -> dict[str, Any]:
@@ -2257,7 +2278,7 @@ class WorkflowRunContext:
         secret_ids = {secret_id for secret_id, held in self.secrets.items() if held == value}
         return (
             bool(secret_ids)
-            and secret_ids <= self.username_secret_ids
+            and secret_ids <= _readable_username_ids(self.secrets, self.username_secret_ids)
             and not any(self.find_credential_parameter_key_for_secret(secret_id) for secret_id in secret_ids)
         )
 

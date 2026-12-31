@@ -253,8 +253,9 @@ async def test_password_less_credential_username_is_not_recorded_as_identifier(
 @pytest.mark.asyncio
 @pytest.mark.parametrize("mask_secrets", [True, False])
 @pytest.mark.parametrize("totp_identifier", ["user@example.com", "+15550100"])
+@pytest.mark.parametrize("code", ["user@example.com", "example"])
 async def test_only_a_logins_username_slot_is_recorded_as_an_identifier(
-    monkeypatch: pytest.MonkeyPatch, totp_identifier: str, mask_secrets: bool
+    monkeypatch: pytest.MonkeyPatch, code: str, totp_identifier: str, mask_secrets: bool
 ) -> None:
     # A customer-named metadata field, a card, or a response path called `username` also mints a token
     # ending in `_username`; none of them is a login identifier, so the re-submit budget must still bind them.
@@ -277,7 +278,7 @@ async def test_only_a_logins_username_slot_is_recorded_as_an_identifier(
     masked_code_phone = "+15550100" if totp_identifier == "user@example.com" else "*****"
     shown_username = "*****" if mask_secrets else "user@example.com"
     assert context.mask_secrets_in_output(output) == [f"for {shown_username}", masked_code_phone, *["*****"] * 3]
-    context.register_runtime_otp_value("user@example.com")
+    context.register_runtime_otp_value(code)
     assert context.mask_secrets_in_output(output[0]) == "for *****"
 
     card_context, _ = await _register(monkeypatch, mask_secrets=mask_secrets)
