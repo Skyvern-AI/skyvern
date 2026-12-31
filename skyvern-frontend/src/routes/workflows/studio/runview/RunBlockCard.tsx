@@ -57,6 +57,7 @@ import type { BlockView } from "./blockResult";
 import { ResultLink, ResultParts } from "./BlockResultViews";
 import { OverviewCodeBlock } from "./OverviewCodeBlock";
 import { resolveCardSelection } from "./cardSelection";
+import { ShowValues } from "./ShowValues";
 import { openedTitle, pageAddress, STOP_TITLE, waitTitle } from "./stepAnswers";
 import {
   definitionCardPrompt,
@@ -357,6 +358,7 @@ function VariablePill({
     timeline: sources?.timeline ?? [],
     outputSections: sources?.outputSections,
     runOutputs: sources?.runOutputs,
+    hidesValuesOf: sources?.hidesValuesOf,
     inputs: runParameters,
     selectedBlock: sources
       ? (resolveCardSelection(sources.activeItem, sources.timeline)?.block ??
@@ -852,12 +854,21 @@ function RunBlockCard({
             {!shortVerdict && view.detail ? (
               <ClampedText resetKey={view.detail}>{view.detail}</ClampedText>
             ) : null}
+            {inPane !== "result" && view.dotted && view.pages.length === 0 ? (
+              <div
+                // A file's row brings this room along, and a name doesn't.
+                className={cn(view.made[0]?.label && "pb-3 max-md:pb-[18px]")}
+              >
+                <ShowValues blockId={block.workflow_run_block_id} />
+              </div>
+            ) : null}
             {inPane !== "result" && view.made.length > 0 ? (
               // On a phone the whole pane scrolls, and not a box inside it.
               <div className="overflow-auto md:max-h-[30vh]">
                 <ResultParts
                   small
                   parts={view.made}
+                  dotted={view.dotted}
                   blockId={block.workflow_run_block_id}
                 />
               </div>

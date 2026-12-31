@@ -12,7 +12,7 @@ import { useCredentialGetter } from "@/hooks/useCredentialGetter";
 import { integrationCatalogQueryOptions } from "@/hooks/useIntegrationCatalogQuery";
 import { statusIsFinalized } from "@/routes/tasks/types";
 import { useActiveOrgId } from "@/store/ActiveOrgContext";
-import { fileKey, useRunViewStore } from "@/store/RunViewStore";
+import { useRunViewStore } from "@/store/RunViewStore";
 import { apiPathPrefix } from "@/util/env";
 import { lostMailbox } from "@/util/failureCategoryDisplay";
 import { isRecord } from "@/util/utils";
@@ -42,7 +42,7 @@ import { calledBlock } from "../agentStepTrail";
 import { callName } from "./agentCallWords";
 import type { BlockSource, BlockView } from "./blockResult";
 import { resolveBlockView, storesInputs } from "./blockViews";
-import { filesStayClosed } from "./markedInputs";
+import { valuesStayClosed } from "./markedInputs";
 import { resolveRunFile } from "./variableRunValue";
 
 type WorkflowRun = WorkflowRunStatusApiResponseWithWorkflow | undefined;
@@ -195,12 +195,11 @@ export function useBlockView(
   );
   const inputs = useBlockInputs(block);
   const action = useActionNames(definition);
-  const firstFileOpened = useRunViewStore(
+  const hidesValues = useRunViewStore(
     (s) =>
       block !== null &&
-      s.openedFiles.includes(fileKey(block.workflow_run_block_id, 0)),
+      valuesStayClosed(run, s.openedFiles, block.workflow_run_block_id),
   );
-  const hidesValues = filesStayClosed(run) && !firstFileOpened;
   return useMemo(() => {
     if (!block) return null;
     const item = findTimelineBlockItem(

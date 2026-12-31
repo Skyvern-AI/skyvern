@@ -19,6 +19,7 @@ import {
   TooltipProvider,
   TooltipTrigger,
 } from "@/components/ui/tooltip";
+import { useWorkflowRunWithWorkflowQuery } from "@/routes/workflows/hooks/useWorkflowRunWithWorkflowQuery";
 import {
   type AgentStepTrailEntry,
   apiBlockFromYAML,
@@ -27,9 +28,16 @@ import {
   toolCallTitle,
 } from "@/routes/workflows/studio/agentStepTrail";
 import {
+  holdsDots,
+  withDots,
+} from "@/routes/workflows/studio/runview/filledPdf";
+import { valuesStayClosed } from "@/routes/workflows/studio/runview/markedInputs";
+import { ShowValues } from "@/routes/workflows/studio/runview/ShowValues";
+import {
   useAgentStepTrail,
   useSelectedAgentStepCall,
 } from "@/routes/workflows/studio/useAgentStepTrail";
+import { useStudioRunId } from "@/routes/workflows/studio/useStudioRunId";
 import { StatusDot } from "@/routes/workflows/workflowRun/StatusDot";
 import { useLogging } from "@/hooks/useLogging";
 import { useRunViewStore } from "@/store/RunViewStore";
@@ -174,6 +182,14 @@ function ArgumentFields({ entry }: { entry: AgentStepTrailEntry }) {
 
 function CallOutput({ entry }: { entry: AgentStepTrailEntry }) {
   const child = entry.child?.block;
+  const { data: run } = useWorkflowRunWithWorkflowQuery({
+    workflowRunId: useStudioRunId(),
+  });
+  const hidesValues = useRunViewStore(
+    (s) =>
+      child !== undefined &&
+      valuesStayClosed(run, s.openedFiles, child.workflow_run_block_id),
+  );
   if (!child) {
     const status = entry.running
       ? "running"
@@ -188,20 +204,26 @@ function CallOutput({ entry }: { entry: AgentStepTrailEntry }) {
     );
   }
   const failed = child.output == null && Boolean(child.failure_reason);
-  const output = failed ? child.failure_reason : (child.output ?? null);
+  const result = failed ? child.failure_reason : (child.output ?? null);
+  const output = hidesValues ? withDots(result) : result;
   return (
-    <pre
-      className={cn(
-        "whitespace-pre-wrap break-words rounded-md bg-slate-elevation5 p-3 text-xs",
-        failed && "text-destructive",
-      )}
-    >
-      {output === null || output === undefined
-        ? "No output yet."
-        : typeof output === "string"
-          ? output
-          : JSON.stringify(output, null, 2)}
-    </pre>
+    <div className="space-y-3">
+      {hidesValues && holdsDots(output) ? (
+        <ShowValues blockId={child.workflow_run_block_id} />
+      ) : null}
+      <pre
+        className={cn(
+          "whitespace-pre-wrap break-words rounded-md bg-slate-elevation5 p-3 text-xs",
+          failed && "text-destructive",
+        )}
+      >
+        {output === null || output === undefined
+          ? "No output yet."
+          : typeof output === "string"
+            ? output
+            : JSON.stringify(output, null, 2)}
+      </pre>
+    </div>
   );
 }
 

@@ -26,6 +26,8 @@ import {
   sensitiveValueLeaves,
 } from "../../workflowRun/secretMarkers";
 import type { WorkflowRunOverviewActiveElement } from "../../workflowRun/WorkflowRunOverview";
+import { MASK } from "./blockCardPrompt";
+import { closeIfPdf, withDots } from "./filledPdf";
 
 type RunParameterEntry = [string, unknown, WorkflowParameter?];
 
@@ -49,6 +51,8 @@ type RunValueSources = {
   // Labels of the block sections the Outputs tab renders.
   outputSections?: ReadonlySet<string>;
   runOutputs?: Record<string, unknown> | null;
+  // Whether dots stand in place of what this step wrote into its file.
+  hidesValuesOf?: (workflowRunBlockId: string) => boolean;
   showValue?: (target: PillTarget) => void;
 };
 
@@ -125,17 +129,22 @@ function parseReference(reference: string): {
 
 const ABSENT = Symbol("absent");
 
-function valueAtPath(value: unknown, path: Array<PathSegment>): unknown {
-  let current = value;
+function valueAtPath(
+  value: unknown,
+  path: Array<PathSegment>,
+  // What stands in place of each part on the way.
+  shown: (part: unknown) => unknown = (part) => part,
+): unknown {
+  let current = shown(value);
   for (const segment of path) {
     if (typeof segment === "number" && Array.isArray(current)) {
       if (segment >= current.length) return ABSENT;
-      current = current[segment];
+      current = shown(current[segment]);
     } else if (
       isRecord(current) &&
       Object.prototype.hasOwnProperty.call(current, String(segment))
     ) {
-      current = current[String(segment)];
+      current = shown(current[String(segment)]);
     } else {
       return ABSENT;
     }
@@ -388,7 +397,18 @@ function resolveBlockOutput(
   if (asReference && isRecord(output) && "extracted_information" in output) {
     output = { ...output, output: output.extracted_information };
   }
-  return shownValue(valueAtPath(output, path), scope, { files: true });
+  const shown = shownValue(valueAtPath(output, path), scope, { files: true });
+  if (
+    shown.kind !== "value" ||
+    !scope.hidesValuesOf?.(row.workflow_run_block_id)
+  ) {
+    return shown;
+  }
+  const closed = valueAtPath(output, path, closeIfPdf);
+  // A closed PDF without form fields has other names for them.
+  return shownValue(closed === ABSENT ? MASK : withDots(closed), scope, {
+    files: true,
+  });
 }
 
 function loopItem(scope: RunValueScope): unknown {

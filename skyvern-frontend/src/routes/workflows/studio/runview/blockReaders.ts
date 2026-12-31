@@ -26,7 +26,7 @@ import {
 } from "../../workflowRun/responseValueCaps";
 import { getConditionalEvaluationError } from "../../workflowRun/workflowTimelineUtils";
 import { isEmptyRunValue } from "../runProjections";
-import { MASK, maskAddress, STORAGE_LABEL } from "./blockCardPrompt";
+import { maskAddress, STORAGE_LABEL } from "./blockCardPrompt";
 import { failureOf, requestedHost } from "./blockFailure";
 import {
   type BlockReader,
@@ -56,6 +56,7 @@ import {
   TOO_LARGE,
   wordsIn,
 } from "./blockResult";
+import { closedPdf, holdsDots, withDots } from "./filledPdf";
 import { textsIn } from "./pageMarks";
 import {
   pruneBlockOutput,
@@ -407,13 +408,29 @@ export const readExport: BlockReader = (source) => {
 };
 
 export const readFilledPdf: BlockReader = (source) => {
-  const output = recordOf(source.block.output);
+  const { block, hidesValues } = source;
+  const filled = recordOf(block.output);
+  const output = hidesValues ? closedPdf(filled) : filled;
   const { entries, total } = keptFields(recordOf(output.fields));
   const skipped = listOf(output.skipped_fields).filter(isRecord);
   const file = ownFile(source);
   const name = file?.name ?? source.file?.name ?? "the PDF";
-  const dotted = (value: unknown) =>
-    source.hidesValues && !isEmptyRunValue(value) ? MASK : value;
+  const made = partsOf(
+    file && filesPart([file]),
+    valuesPart(entries, total),
+    rowsPart(
+      skipped.map((field) => ({
+        title:
+          textOf(field.field_name) ??
+          textOf(field.value) ??
+          (typeof field.anchor_id === "number"
+            ? `Anchor ${field.anchor_id}`
+            : "A field without a name"),
+        text: textOf(field.reason),
+      })),
+      { label: "Not filled in" },
+    ),
+  );
   return {
     tag: file && counted(1, "file"),
     sentence: `${counted(total, "field")} filled in ${name}`,
@@ -421,25 +438,8 @@ export const readFilledPdf: BlockReader = (source) => {
       skipped.length > 0
         ? `${counted(skipped.length, "value")} ${skipped.length === 1 ? "was" : "were"} not filled in`
         : null,
-    made: partsOf(
-      file && filesPart([file]),
-      valuesPart(
-        entries.map(([key, value]) => [key, dotted(value)]),
-        total,
-      ),
-      rowsPart(
-        skipped.map((field) => ({
-          title:
-            textOf(field.field_name) ??
-            textOf(dotted(field.value)) ??
-            (typeof field.anchor_id === "number"
-              ? `Anchor ${field.anchor_id}`
-              : "A field without a name"),
-          text: textOf(field.reason),
-        })),
-        { label: "Not filled in" },
-      ),
-    ),
+    made,
+    dotted: hidesValues && holdsDots(made),
     pages: pagesOf([file], source),
   };
 };
@@ -1127,22 +1127,27 @@ function prunedParts(
   ];
 }
 
-function childOutputs(output: Record<string, unknown>): Array<ResultPart> {
+function childOutputs(
+  output: Record<string, unknown>,
+  hidesValues: boolean,
+): Array<ResultPart> {
   if (isTruncationMarker(output.outputs)) {
     return partsOf(textPart(TOO_LARGE));
   }
   const { entries } = keptFields(recordOf(output.outputs));
+  const outputs = Object.fromEntries(entries);
   return prunedParts(
     pruneBlockOutput("workflow_trigger", {
       ...output,
-      outputs: Object.fromEntries(entries),
+      outputs: hidesValues ? withDots(outputs) : outputs,
     }),
   );
 }
 
-export const readStartedAgent: BlockReader = ({ block }) => {
+export const readStartedAgent: BlockReader = ({ block, hidesValues }) => {
   const output = recordOf(block.output);
   const runId = textOf(output.workflow_run_id);
+  const made = childOutputs(output, hidesValues);
   return {
     sentence:
       block.status === Status.Completed
@@ -1151,7 +1156,8 @@ export const readStartedAgent: BlockReader = ({ block }) => {
           : "The agent was started"
         : undefined,
     link: runId ? { label: "Open the run", href: `/runs/${runId}` } : null,
-    made: childOutputs(output),
+    made,
+    dotted: hidesValues && holdsDots(made),
   };
 };
 

@@ -1,4 +1,5 @@
 import type { WorkflowRunStatusApiResponseWithWorkflow } from "@/api/types";
+import { fileKey } from "@/store/RunViewStore";
 
 import type { WorkflowParameterSensitivity } from "../../types/workflowTypes";
 
@@ -29,4 +30,16 @@ export function hasInputMarked(
 /** Whether the files of the run, and what was written into them, wait for a click. */
 export function filesStayClosed(run: WorkflowRun): boolean {
   return isMarkedAbove(run) || hasInputMarked(run, ["redacted", "secret"]);
+}
+
+/** The same for one step's values. The click that opens its first file shows them, too. */
+export function valuesStayClosed(
+  run: WorkflowRun,
+  openedFiles: ReadonlyArray<string>,
+  workflowRunBlockId: string,
+): boolean {
+  return (
+    filesStayClosed(run) &&
+    !openedFiles.includes(fileKey(workflowRunBlockId, 0))
+  );
 }

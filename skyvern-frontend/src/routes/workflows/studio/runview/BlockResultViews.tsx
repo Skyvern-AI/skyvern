@@ -38,7 +38,6 @@ import {
   isEmptyRunValue,
   runValueText,
 } from "../runProjections";
-import { MASK } from "./blockCardPrompt";
 import {
   AMOUNT,
   type BlockView,
@@ -51,13 +50,15 @@ import {
   type SheetResult,
 } from "./blockResult";
 import type { ResultFrame } from "./blockViews";
+import { holdsDots } from "./filledPdf";
 import { LargeResult } from "./LargeResult";
 import { CutNote, ListEnd } from "./resultRows";
 import { useDrawnRows } from "./useDrawnRows";
 import { FailedScript } from "./ScriptView";
 import { OverviewCodeBlock } from "./OverviewCodeBlock";
 import { marksOn } from "./pageMarks";
-import { RunDataEntry, RunDataHeading, RunDataRow } from "./RunDataTable";
+import { RunDataEntry, RunDataHeading } from "./RunDataTable";
+import { ShowValues } from "./ShowValues";
 import { type FilePage, useFilePages } from "./useFilePages";
 import { StepFailure } from "./StepFailure";
 
@@ -555,10 +556,12 @@ function Rows({
 function PartBody({
   part,
   small,
+  dotted,
   blockId,
 }: {
   part: ResultPart;
   small: boolean;
+  dotted: boolean;
   blockId: string;
 }) {
   switch (part.kind) {
@@ -566,15 +569,15 @@ function PartBody({
       return (
         <>
           <div className="divide-y divide-border">
-            {part.values.map(([key, value]) =>
-              value === MASK ? (
-                <RunDataRow key={key} stacked label={key}>
-                  {MASK}
-                </RunDataRow>
-              ) : (
-                <RunDataEntry key={key} stacked label={key} value={value} />
-              ),
-            )}
+            {part.values.map(([key, value]) => (
+              <RunDataEntry
+                key={key}
+                stacked
+                label={key}
+                value={value}
+                copyable={!dotted || !holdsDots(value)}
+              />
+            ))}
           </div>
           <CutNote shown={part.values.length} total={part.total} />
         </>
@@ -609,10 +612,12 @@ export function ResultParts({
   parts,
   blockId,
   small = false,
+  dotted = false,
 }: {
   parts: Array<ResultPart>;
   blockId: string;
   small?: boolean;
+  dotted?: boolean;
 }) {
   return (
     <div className="space-y-4">
@@ -623,7 +628,12 @@ export function ResultParts({
               {part.label}
             </h4>
           ) : null}
-          <PartBody part={part} small={small} blockId={blockId} />
+          <PartBody
+            part={part}
+            small={small}
+            dotted={dotted}
+            blockId={blockId}
+          />
         </section>
       ))}
     </div>
@@ -911,7 +921,7 @@ export function BlockResultPane({ result }: { result: BlockInPane }) {
     );
   }
   const link = view.link ? <ResultLink link={view.link} /> : null;
-  const { detail, failed, given, made, name, sentence } = view;
+  const { detail, dotted, failed, given, made, name, sentence } = view;
   if (!failed && given.length + made.length === 0) {
     return (
       <StreamStatusPanel
@@ -923,14 +933,22 @@ export function BlockResultPane({ result }: { result: BlockInPane }) {
     );
   }
   const both = given.length > 0 && made.length > 0;
+  const buttons = dotted ? (
+    <>
+      <ShowValues blockId={blockId} />
+      {link}
+    </>
+  ) : (
+    link
+  );
   return (
     <div className="flex size-full min-w-0 flex-col gap-3 px-6 pb-5 pt-3">
       {failed ? (
         <ReasonLine status={block.status} sentence={sentence}>
-          {link}
+          {buttons}
         </ReasonLine>
       ) : (
-        <TopLine text={name}>{link}</TopLine>
+        <TopLine text={name}>{buttons}</TopLine>
       )}
       <div className="min-h-0 flex-1 space-y-4 overflow-auto">
         {failed && detail ? (
@@ -947,7 +965,7 @@ export function BlockResultPane({ result }: { result: BlockInPane }) {
         {made.length > 0 ? (
           <div className="space-y-1">
             {both ? <RunDataHeading title="What came out" /> : null}
-            <ResultParts parts={made} blockId={blockId} />
+            <ResultParts parts={made} dotted={dotted} blockId={blockId} />
           </div>
         ) : null}
       </div>
