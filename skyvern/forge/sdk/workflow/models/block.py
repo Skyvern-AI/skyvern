@@ -524,7 +524,7 @@ from skyvern.services.error_detection_service import detect_user_defined_errors_
 from skyvern.utils.contained_effects import contained_effect
 from skyvern.utils.parquet_export import ParquetExportError, export_parquet_records
 from skyvern.utils.prompt_engine import PROMPT_HARD_CEILING_TOKENS
-from skyvern.utils.run_data_scrub import only_decision
+from skyvern.utils.run_data_scrub import log_if_scrub_changes_output, only_decision
 from skyvern.utils.secret_redaction import (
     MIN_NUMERIC_SECRET_LENGTH,
     MIN_SECRET_LENGTH,
@@ -1787,7 +1787,7 @@ class Block(BaseModel, abc.ABC):
         """`result` for the readers that write its failure into further rows, such as the run's."""
         return result
 
-    async def _write_output_row(self, workflow_run_id: str, output: Any) -> None:
+    async def _write_output_row(self, workflow_run_id: str, output: Any) -> Any:
         stored_output = self._stored_output(output)
         await app.DATABASE.workflow_runs.create_or_update_workflow_run_output_parameter(
             workflow_run_id=workflow_run_id,
@@ -1797,6 +1797,7 @@ class Block(BaseModel, abc.ABC):
         unstored_run_texts.hand_to_parent(
             self.output_parameter.output_parameter_id, output, row_is_whole=stored_output is output
         )
+        return stored_output
 
     async def record_output_parameter_value(
         self,
@@ -1811,7 +1812,8 @@ class Block(BaseModel, abc.ABC):
         self._output_recorded_this_execution = True
         if run_lease_tasks_enabled() and await run_lease_lost(workflow_run_id):
             return
-        await self._write_output_row(workflow_run_id, value)
+        stored_output = await self._write_output_row(workflow_run_id, value)
+        await log_if_scrub_changes_output(stored_output, workflow_run_id, self.block_type)
         LOG.info(
             "Registered output parameter value",
             sampling=True,

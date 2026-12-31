@@ -12,6 +12,7 @@ import hmac
 import json
 import re
 import time
+from collections import defaultdict
 from collections.abc import Collection, Sequence
 from typing import Any, NamedTuple, overload
 
@@ -675,6 +676,14 @@ def scrub_run_json(
         return _withheld_in_shape(json.loads(original), withheld_kept_keys)
 
 
+def _values_kept_in_block_output(workflow_run_id: str | None) -> set[str]:
+    return {
+        # The output is the only place where the customer can read a password that the run made.
+        *skyvern_context.new_account_passwords().values(),
+        *app.WORKFLOW_CONTEXT_MANAGER.readable_usernames_for_run(_resolve_redaction_workflow_run_id(workflow_run_id)),
+    }
+
+
 def scrub_block_output(output: Any, workflow_run_id: str | None = None) -> Any:
     # The script-run path and download-link renewal read the stored output back, and it is the workflow's result.
     return scrub_run_json(
@@ -682,14 +691,56 @@ def scrub_block_output(output: Any, workflow_run_id: str | None = None) -> Any:
         workflow_run_id,
         withheld_kept_keys=_BLOCK_OUTPUT_WITHHELD_KEPT_KEYS,
         redacted_inputs=False,
-        # The output is the only place where the customer can read a password that the run made.
-        kept_values={
-            *skyvern_context.new_account_passwords().values(),
-            *app.WORKFLOW_CONTEXT_MANAGER.readable_usernames_for_run(
-                _resolve_redaction_workflow_run_id(workflow_run_id)
-            ),
-        },
+        kept_values=_values_kept_in_block_output(workflow_run_id),
     )
+
+
+async def log_if_scrub_changes_output(output: Any, workflow_run_id: str, block_type: str) -> None:
+    """Count the outputs that a run stores as they are and that `scrub_block_output` would change. The line names no
+    value, only what type each one is."""
+    try:
+        inputs = _text_redaction_inputs(None, workflow_run_id)
+        if inputs is None:
+            return
+        secret_values, placeholder_ids = inputs
+        run_context = app.WORKFLOW_CONTEXT_MANAGER.get_workflow_run_context(workflow_run_id)
+        types_by_value = run_context.types_by_secret_value(
+            app.WORKFLOW_CONTEXT_MANAGER.get_one_time_codes_for_run(workflow_run_id)
+        )
+        values_by_type: defaultdict[str, set[str]] = defaultdict(set)
+        for value in secret_values - _values_kept_in_block_output(workflow_run_id):
+            length = "under_8" if len(value) < MIN_UNANCHORED_SECRET_LENGTH else "8_or_more"
+            # Only a sign-in link and its token are neither among the run's secrets nor a code.
+            for value_type in types_by_value.get(value, {"sign_in_link"}):
+                values_by_type[f"{value_type}:{length}"].add(value)
+        # An output can be tens of MB, so only the run's secrets are read on the event loop.
+        value_types = await asyncio.to_thread(_value_types_in_output, output, values_by_type, placeholder_ids)
+        if value_types:
+            LOG.info(
+                "Stored run output differs from its masked copy",
+                organization_id=run_context.organization_id,
+                workflow_permanent_id=run_context.workflow_permanent_id,
+                block_type=block_type,
+                mask_secrets=run_context.mask_secrets,
+                value_types=value_types,
+            )
+    except Exception as error:
+        LOG.warning("Could not compare a run output with its masked copy", error_type=type(error).__name__)
+
+
+def _value_types_in_output(
+    output: Any, values_by_type: dict[str, set[str]], placeholder_ids: frozenset[str]
+) -> list[str]:
+    data = json.dumps(output, default=pydantic_encoder).encode()
+    value_types = {
+        value_type
+        for value_type, values in values_by_type.items()
+        if redact_secrets_from_json_bytes(data, values, placeholder_ids=placeholder_ids) != data
+    }
+    # A code typed digit by digit is not among the run's secret values.
+    if redact_multi_field_totp_artifact_bytes(data) != data:
+        value_types.add("login_code:under_8")
+    return sorted(value_types)
 
 
 def _scrub_rows_keeping(
