@@ -815,3 +815,5 @@ class WorkflowRunStartedBy(BaseModel):
 class WorkflowRunWithWorkflowResponse(WorkflowRunResponseBase):
     workflow: Workflow
     started_by: WorkflowRunStartedBy | None = Field(default=None, exclude_if=lambda value: value is None)
+    # An agent above this run has an input marked redacted or secret, or it is not known whether one has.
+    marked_input_above: bool = True

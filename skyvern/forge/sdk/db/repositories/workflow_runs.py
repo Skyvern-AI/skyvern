@@ -4865,6 +4865,39 @@ class WorkflowRunsRepository(BaseRepository):
                 )
             return results
 
+    @db_operation("has_marked_input_above")
+    async def has_marked_input_above(self, workflow_run_id: str, organization_id: str) -> bool:
+        """Whether an agent above this run has an input marked redacted or secret. A marked input that was removed
+        after its agent ran counts, and so does a run above that is not found."""
+        columns = (
+            WorkflowRunModel.workflow_run_id,
+            WorkflowRunModel.workflow_id,
+            WorkflowRunModel.parent_workflow_run_id,
+            WorkflowRunModel.created_at,
+        )
+        runs = (
+            select(*columns)
+            .where(
+                WorkflowRunModel.workflow_run_id == workflow_run_id,
+                WorkflowRunModel.organization_id == organization_id,
+            )
+            .cte("run_and_runs_above", recursive=True)
+        )
+        runs = runs.union(
+            select(*columns)
+            .join(runs, WorkflowRunModel.workflow_run_id == runs.c.parent_workflow_run_id)
+            .where(WorkflowRunModel.organization_id == organization_id)
+        )
+        marked = exists().where(
+            WorkflowParameterModel.workflow_id == runs.c.workflow_id,
+            WorkflowParameterModel.sensitivity != WorkflowParameterSensitivity.PERMISSIVE.value,
+            or_(WorkflowParameterModel.deleted_at.is_(None), WorkflowParameterModel.deleted_at > runs.c.created_at),
+            runs.c.workflow_run_id != workflow_run_id,
+        )
+        first_run_found = exists().where(runs.c.parent_workflow_run_id.is_(None))
+        async with self.Session() as session:
+            return bool(await session.scalar(select(or_(marked, ~first_run_found))))
+
     @db_operation("get_artifacts_for_attempt")
     async def get_artifacts_for_attempt(
         self,
