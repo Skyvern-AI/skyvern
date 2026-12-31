@@ -1338,8 +1338,9 @@ async def redacted_input_values_for_stored_run(
 async def log_if_mask_changes_step_address(
     timeline: Sequence[WorkflowRunTimeline], values: frozenset[str], organization_id: str, workflow_run_id: str
 ) -> None:
-    """Count the runs whose timeline returns a step's `url` or `final_url` that the mask would change, without naming a
-    value or an address. The steps of a nested run are counted when its own timeline is built."""
+    """Count the runs whose timeline returns a step's `url` or `final_url`, or an action's `page_url`, that the mask
+    would change, without naming a value or an address. The steps of a nested run are counted when its own timeline is
+    built."""
 
     def own_steps(items: Iterable[WorkflowRunTimeline]) -> Iterator[WorkflowRunBlock]:
         for item in items:
@@ -1347,6 +1348,12 @@ async def log_if_mask_changes_step_address(
                 if block is not None and block.workflow_run_id == workflow_run_id:
                     yield block
             yield from own_steps(item.children)
+
+    def addresses(block: WorkflowRunBlock) -> Iterator[str | None]:
+        yield from (block.url, block.final_url)
+        for action in block.actions:
+            if isinstance(action.skyvern_element_data, dict):
+                yield action.skyvern_element_data.get("page_url")
 
     def changed_block_types(masked_values: frozenset[str]) -> list[BlockType]:
         scrub = redacted_value_text_scrubber(masked_values)
@@ -1356,7 +1363,7 @@ async def log_if_mask_changes_step_address(
             {
                 block.block_type
                 for block in own_steps(timeline)
-                for address in (block.url, block.final_url)
+                for address in addresses(block)
                 if address and scrub(address) != address
             }
         )

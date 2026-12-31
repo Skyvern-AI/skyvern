@@ -97,6 +97,9 @@ class TurnRecords:
     async def reply(self, request: dict[str, Any], message: Any) -> None:
         self.requests.append(request)
 
+    def summarized(self, before: RequestSize, after: RequestSize) -> None:
+        return None
+
     async def close_turn(self, calls: list[ToolCall]) -> None:
         self.turns.append([(call.member, call.succeeded) for call in calls])
 
@@ -268,9 +271,41 @@ CASES = [
     ),
     pytest.param(
         Case(
-            replies=[([act("screenshot")], "tool_use"), ([end("finish", answer="")], "tool_use")],
+            replies=[
+                ([act("left_click", coordinate=[10, 20])], "tool_use"),
+                ([{"type": "compaction", "content": "The invoice is open.", "signature": "signed"}], "compaction"),
+                ([end("finish", answer="paid")], "tool_use"),
+            ],
+            ending=Ending("completed", answer="paid"),
+            requests=3,
+            turns=[[("left_click", True)], [("finish", True)]],
+            sent=[("click", 10, 20, "left", 1)],
+            last_framed=[True],
+            route=RouteLimits("the test route", CLAUDE_API_LIMITS.request_bytes, 1, MAX_EDGE),
+        ),
+        id="a-run-over-the-routes-limit-goes-on-from-a-summary",
+    ),
+    pytest.param(
+        Case(
+            replies=[
+                ([act("left_click", coordinate=[10, 20])], "tool_use"),
+                ([{"type": "compaction", "content": "The invoice is open.", "signature": "signed"}], "compaction"),
+                ([end("finish", answer="paid")], "tool_use"),
+            ],
+            ending=Ending("canceled"),
+            requests=2,
+            turns=[[("left_click", True)]],
+            sent=[("click", 10, 20, "left", 1)],
+            cancel_after_turns=2,
+            route=RouteLimits("the test route", CLAUDE_API_LIMITS.request_bytes, 1, MAX_EDGE),
+        ),
+        id="a-run-canceled-during-its-summary-takes-no-further-turn",
+    ),
+    pytest.param(
+        Case(
+            replies=[([act("screenshot")], "tool_use"), ([end("finish", answer="no summary")], "tool_use")],
             ending=Ending("failed"),
-            requests=1,
+            requests=2,
             turns=[[("screenshot", True)]],
             route=RouteLimits("the test route", CLAUDE_API_LIMITS.request_bytes, 1, MAX_EDGE),
             names="hold 2 images, over the test route's limit of 1 images",
@@ -390,7 +425,8 @@ async def test_computer_use_agent_loop_ends_runs_as_the_model_and_screen_did(
 ) -> None:
     # A wrong ending here is a run that reads completed when the model never finished, or input sent after the run
     # ended or the screen stopped it; the secret case is a card number typed onto a screen that cannot mask it. Only a
-    # turn's last input that went through comes back with the screen, so a short-lived notice is not missed.
+    # turn's last input that went through comes back with the screen, so a short-lived notice is not missed. A run over
+    # its route's limit goes on without sending an input twice or losing the task's own words.
     script = json.loads(json.dumps(case.replies).replace("<card_number>", card_secret_run["card_number"]))
     requests: list[dict[str, Any]] = []
     sizes: list[int] = []
@@ -484,9 +520,12 @@ async def test_computer_use_agent_loop_ends_runs_as_the_model_and_screen_did(
     assert [request.get("output_config") for request in records.requests] == sent_config[: len(records.requests)]
     sent_text = json.dumps(requests)
     assert CARD_NUMBER not in sent_text
-    if case.requests:
-        assert card_secret_run["card_number"] in sent_text
+    for (content, stop_reason), request in zip(script, requests[1:]):
+        if stop_reason == "compaction":
+            assert content[0].items() <= request["messages"][0]["content"][0].items()
     for request in requests:
+        assert card_secret_run["card_number"] in json.dumps(request)
+        assert len(image_blocks(request["messages"])) <= case.route.images
         for message in request["messages"]:
             for image in image_blocks(message["content"]):
                 width, height = Image.open(io.BytesIO(base64.b64decode(image["source"]["data"]))).size

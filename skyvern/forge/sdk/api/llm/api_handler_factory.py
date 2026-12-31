@@ -5230,21 +5230,22 @@ class LLMCaller:
 
         if isinstance(response, AnthropicMessage):
             usage = response.usage
-            cached_tokens = usage.cache_read_input_tokens or 0
-            cache_creation_tokens = usage.cache_creation_input_tokens or 0
+            # Anthropic's totals leave out the tokens of a summary; its `compaction` entry holds them.
+            billed = [usage, *(entry for entry in usage.iterations or [] if entry.type == "compaction")]
+            input_tokens = sum(entry.input_tokens for entry in billed)
+            output_tokens = sum(entry.output_tokens for entry in billed)
+            cached_tokens = sum(entry.cache_read_input_tokens or 0 for entry in billed)
+            cache_creation_tokens = sum(entry.cache_creation_input_tokens or 0 for entry in billed)
             # Anthropic's input_tokens leaves out cache reads and writes; LiteLLM's prompt_tokens, which every other
             # step records, includes both.
-            prompt_tokens = usage.input_tokens + cached_tokens + cache_creation_tokens
+            prompt_tokens = input_tokens + cached_tokens + cache_creation_tokens
             requested_model = self.llm_config.model_name if isinstance(self.llm_config, LLMConfig) else None
             model, provider = LLMAPIHandlerFactory._get_cost_model_override(requested_model) or (
                 response.model,
                 "bedrock" if "anthropic." in response.model else "anthropic",
             )
             llm_cost = (
-                3.0 * usage.input_tokens
-                + 15.0 * usage.output_tokens
-                + 0.3 * cached_tokens
-                + 3.75 * cache_creation_tokens
+                3.0 * input_tokens + 15.0 * output_tokens + 0.3 * cached_tokens + 3.75 * cache_creation_tokens
             ) / 1000000
             llm_cost_available = True
             try:
@@ -5256,7 +5257,7 @@ class LLMCaller:
                         model=model,
                         custom_llm_provider=provider,
                         prompt_tokens=prompt_tokens,
-                        completion_tokens=usage.output_tokens,
+                        completion_tokens=output_tokens,
                         cache_read_input_tokens=cached_tokens,
                         cache_creation_input_tokens=cache_creation_tokens,
                     )
@@ -5275,7 +5276,7 @@ class LLMCaller:
                 llm_cost=llm_cost,
                 llm_cost_available=llm_cost_available,
                 input_tokens=prompt_tokens,
-                output_tokens=usage.output_tokens,
+                output_tokens=output_tokens,
                 cached_tokens=cached_tokens,
                 reasoning_tokens=usage.output_tokens_details.thinking_tokens if usage.output_tokens_details else 0,
             )

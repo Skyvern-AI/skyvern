@@ -563,6 +563,14 @@ Use inputs as variables in the code. A `{{ }}` reference in the code can fill in
 plain value only, such as text or a number. The block fails before it runs when the
 reference adds code.
 
+On Skyvern Cloud, the code and everything its `{{ }}` references fill in are limited to
+6 MiB together. Above that the block fails before it runs, and the failure reason reads
+**The data that is filled into this code step is too large (over 6 MB). Give it to the
+step as an input instead.** Code under the limit can still run out of memory; from 1 MiB
+of code on, that failure reads **The data that is filled into this code step is too
+large for its memory. Give it to the step as an input instead.** Pass a large table or a
+long text to the block as an input rather than through a reference in the code.
+
 For one-time codes, use `await login_credential.otp()`, the supported pattern
 across both execution paths. Do not rely on `.totp` or the top-level `otp(...)`
 helper, whose behavior differs between paths. If no OTP source is configured,
