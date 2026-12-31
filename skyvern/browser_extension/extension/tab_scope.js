@@ -139,6 +139,7 @@ export class TabScope {
     });
     chrome.tabs.onRemoved.addListener((tabId) => {
       this.debuggerRouter?.closeWatchers?.get(tabId)?.disarm();
+      this.activeCloses.get(tabId)?.resolveGone?.(true);
       this.activeCloses.delete(tabId);
       this.observeCreation({ tabId, removed: true });
       this.cancelTabOperations(
@@ -938,6 +939,8 @@ export class TabScope {
     const values = requireArgs(args);
     const tabId = requireTabId(values.tabId);
     const release = this.beginRelease(tabId);
+    const generation = this.operationGeneration;
+    const close = { watcher: null, gone: null };
     try {
       return await this.runTabOperation(tabId, async (lease) => {
         const created = this.createdTabIds.has(tabId);
@@ -956,7 +959,6 @@ export class TabScope {
           );
         }
         lease.assertCurrent();
-        const close = { watcher: null, nativeStarted: false };
         this.activeCloses.set(tabId, close);
         const endQuarantine = () => {
           if (this.activeCloses.get(tabId) !== close) return;
@@ -965,7 +967,7 @@ export class TabScope {
         };
         lease.onCancel(() => {
           close.watcher?.disarm();
-          if (!close.nativeStarted) endQuarantine();
+          if (!close.gone) endQuarantine();
         });
         let previousActiveTab = null;
         if (this.debuggerRouter?.attachedTabs.has(tabId)) {
@@ -994,15 +996,20 @@ export class TabScope {
         this.quarantinedTabIds.add(tabId);
         let removePromise;
         try {
-          close.nativeStarted = true;
+          close.gone = new Promise((resolve) => {
+            close.resolveGone = resolve;
+          });
           removePromise = chrome.tabs.remove(tabId);
         } catch (error) {
+          close.gone = null;
           close.watcher?.disarm();
           endQuarantine();
           throw error;
         }
-        const trackedRemove =
-          Promise.resolve(removePromise).finally(endQuarantine);
+        const trackedRemove = Promise.resolve(removePromise).finally(() => {
+          close.resolveGone(false);
+          endQuarantine();
+        });
         void trackedRemove.catch(() => undefined);
         let kept = false;
         try {
@@ -1071,9 +1078,30 @@ export class TabScope {
         }
         return {};
       });
+    } catch (error) {
+      if (!close.gone || !isScopeRevocation(error)) throw error;
+      // Chrome can ungroup or remove a closing tab before it answers.
+      return this.resolveClose(tabId, close.gone, generation, error);
     } finally {
       this.endRelease(tabId, release);
     }
+  }
+
+  async resolveClose(tabId, gone, generation, error) {
+    const current = () => generation === this.operationGeneration;
+    const closed = await this.debuggerRouter
+      ?.withTimeout(async () => {
+        if (!(await gone)) {
+          const tabs = await chrome.tabs.query({});
+          if (tabs.some((tab) => tab.id === tabId)) return false;
+        }
+        if (!current()) return false;
+        await this.handleTabRemoved(tabId);
+        return true;
+      }, CLOSE_CLEANUP_TIMEOUT_MS)
+      .catch(() => false);
+    if (!closed || !current()) throw error;
+    return {};
   }
 
   async handBackKeptTab(tabId, previousActiveTab, lease) {
@@ -1294,6 +1322,11 @@ export class TabScope {
             this.assertAdoptionCurrent(adoption);
             // Let the initial URL update arrive before scope makes it cancel admission.
             await this.persistScope(lease);
+            if (!this.isScoped(tab.id) && this.scopeAdmission(tab.id) > 0) {
+              // It was handed back. Keep the adoption record for its late move event.
+              admitted = true;
+              return;
+            }
             const scopedTab = await this.addToScopeLocked(
               tab,
               lease,
@@ -1390,6 +1423,13 @@ export class TabScope {
             await this.removeFromScopeLocked(tabId, "closed", false, lease);
           } else if (ownershipChanged) {
             await this.persistScope(lease);
+          }
+          if (this.debuggerRouter?.attachedTabs.has(tabId)) {
+            this.debuggerRouter.clearDetachedState(
+              tabId,
+              null,
+              "target_closed",
+            );
           }
         },
         this.operationGeneration,
@@ -1666,6 +1706,14 @@ export class TabScope {
     if (!this.scopedTabIds.delete(tabId)) {
       return;
     }
+    let announced = false;
+    const announce = () => {
+      if (announced) return;
+      announced = true;
+      this.sendEvent(EVENTS.SCOPE_TAB_REMOVED, { tabId, reason });
+    };
+    // The broker needs this event to release the tab, also when cleanup stops.
+    lease?.onCancel(announce);
     this.notifyScopeChange(tabId, false);
     // Hand the tab back to the operator. A later reset must not close it.
     this.createdTabIds.delete(tabId);
@@ -1685,7 +1733,7 @@ export class TabScope {
         lease?.assertCurrent();
         await this.ungroupTabLocked(tabId, scopedGroupId);
         lease?.assertCurrent();
-        this.sendEvent(EVENTS.SCOPE_TAB_REMOVED, { tabId, reason });
+        announce();
       }
     }
   }
