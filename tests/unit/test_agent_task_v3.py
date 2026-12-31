@@ -6603,7 +6603,7 @@ async def test_execute_task_v3_a_completion_gate_termination_keeps_the_gates_rea
 
 
 @pytest.mark.asyncio
-async def test_execute_task_v3_gives_the_codes_to_the_finish_tool_and_the_goal(
+async def test_execute_task_v3_gives_the_codes_to_the_finish_tool_not_the_goal(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     mapping = {"COVERAGE_NOT_ACTIVE": "The member has no active plan today."}
@@ -6619,10 +6619,8 @@ async def test_execute_task_v3_gives_the_codes_to_the_finish_tool_and_the_goal(
     )
     sent = loop_mock.await_args.kwargs
     assert sent["error_code_mapping"] == mapping
-    codes = "\n\nThe task's error codes:\n- COVERAGE_NOT_ACTIVE: The member has no active plan today.\n\n"
-    assert codes in sent["goal"]
-    # The answer audit takes its goal as the owner's instructions, and a description can hold page text.
-    assert sent["checks_goal"] == sent["goal"].replace(codes, "\n\n")
+    assert "COVERAGE_NOT_ACTIVE" not in sent["goal"]
+    assert "The member has no active plan today." not in sent["goal"]
 
 
 @pytest.mark.asyncio
