@@ -418,6 +418,7 @@ function viewOf(
     name: reading.name ?? null,
     given: reading.given ?? [],
     made: reading.made ?? [],
+    dotted: reading.dotted ?? false,
     pages: reading.pages ?? [],
     link: reading.link ?? null,
   };

@@ -198,13 +198,16 @@ export function RunDataEntry({
   value,
   focusPath = null,
   stacked = false,
+  copyable = true,
 }: {
   label: string;
   value: unknown;
   focusPath?: RunDataFocusPath | null;
   stacked?: boolean;
+  copyable?: boolean;
 }) {
   const [open, setOpen] = useState(false);
+  const copyValue = copyable ? runValueText(value) : null;
   const children = childEntries(value);
   const [segment, ...rest] = focusPath ?? [];
   const focusedChild =
@@ -219,7 +222,7 @@ export function RunDataEntry({
     return (
       <RunDataRow
         label={label}
-        copyValue={runValueText(value)}
+        copyValue={copyValue}
         focused={focused}
         stacked={stacked}
       >
@@ -232,7 +235,7 @@ export function RunDataEntry({
     <div>
       <RunDataRow
         label={label}
-        copyValue={runValueText(value)}
+        copyValue={copyValue}
         focused={focused}
         stacked={stacked}
       >
@@ -266,6 +269,7 @@ export function RunDataEntry({
               value={child}
               focusPath={key === focusedChild ? rest : null}
               stacked={stacked}
+              copyable={copyable}
             />
           ))}
         </div>

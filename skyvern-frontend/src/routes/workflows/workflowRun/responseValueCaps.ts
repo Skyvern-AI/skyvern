@@ -2,7 +2,7 @@ import { isRecord } from "@/util/utils";
 
 // Mirrors skyvern/forge/sdk/workflow/response_value_caps.py.
 const TRUNCATION_REASON = "exceeded_max_run_response_value_size";
-const TRUNCATION_MARKER_KEY = "_truncated";
+export const TRUNCATION_MARKER_KEY = "_truncated";
 // The backend trims at most four levels deep, so a marker sits within a few levels of the root.
 const MAX_CAP_SEARCH_DEPTH = 8;
 

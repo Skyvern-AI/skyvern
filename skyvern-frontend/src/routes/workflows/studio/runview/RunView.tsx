@@ -126,6 +126,7 @@ import {
 } from "./RunFailurePresentation";
 import { resolveEditorSelectionPin } from "./editorSelectionPin";
 import { frameOf } from "./blockViews";
+import { valuesStayClosed } from "./markedInputs";
 import { definitionOf, useBlockView } from "./useBlockView";
 import { resolveTimelineBlockJumpNodeId } from "./timelineBlockJump";
 
@@ -254,6 +255,7 @@ export function RunView({
       : currentTimeline) ?? [];
   const pinnedAutomatically = useRunViewStore((s) => s.pinnedAutomatically);
   const activeIteration = useRunViewStore((s) => s.activeIteration);
+  const openedFiles = useRunViewStore((s) => s.openedFiles);
   const pinFrame = useRunViewStore((s) => s.pinFrame);
   const autoPinFrame = useRunViewStore((s) => s.autoPinFrame);
   const jumpToLive = useRunViewStore((s) => s.jumpToLive);
@@ -1364,6 +1366,8 @@ export function RunView({
               activeItem,
               outputSections,
               runOutputs: workflowRun.outputs,
+              hidesValuesOf: (workflowRunBlockId) =>
+                valuesStayClosed(workflowRun, openedFiles, workflowRunBlockId),
               showValue: showVariableValue,
             }}
           >

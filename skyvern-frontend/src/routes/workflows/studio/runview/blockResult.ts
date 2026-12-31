@@ -98,6 +98,8 @@ export type BlockView = {
   name: string | null;
   given: Array<ResultPart>;
   made: Array<ResultPart>;
+  // Dots stand in `made` for values that a click shows.
+  dotted: boolean;
   pages: Array<PagedFile>;
   link: { label: string; href: string } | null;
 };
@@ -120,7 +122,7 @@ export type BlockSource = {
   mailboxNeedsReconnect: boolean;
   // How the run went online. Null for a block that is shown without its run.
   network: RunNetwork | null;
-  // Dots stand in place of what was written into the block's file, as long as that file is closed.
+  // Dots stand in place of what was written into a PDF, until someone opens it.
   hidesValues: boolean;
 };
 
