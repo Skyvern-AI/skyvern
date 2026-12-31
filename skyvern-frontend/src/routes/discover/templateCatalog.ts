@@ -44,19 +44,21 @@ const CATEGORY_ORDER: Array<TemplateCategory> = [
   "forms",
 ];
 
-// Most clicked first, per home.template_clicked in PostHog (Sept 2026). Each
-// entry lists the same template's ids across production and staging.
-const POPULAR_TEMPLATE_IDS: ReadonlyArray<ReadonlyArray<string>> = [
-  ["wpid_462707285715519276", "wpid_369161749055928862"],
-  ["wpid_459009284178448812"],
-  ["wpid_459004551041605070"],
-  ["wpid_459013964273286908"],
-  ["wpid_459004674259025010"],
+// The six that stand first, in this order: the most used one, then five that gave a right result with their own
+// example (December 2026). Each entry lists the same template's ids across production and staging.
+const FIRST_TEMPLATE_IDS: ReadonlyArray<ReadonlyArray<string>> = [
+  ["wpid_462707285715519276", "wpid_369161749055928862"], // Download invoices
+  ["wpid_611439749735000802"], // Fill out a form
+  ["wpid_611440019722553702"], // Collect product prices
+  ["wpid_459013964273286908"], // Look up a company
+  ["wpid_459004755863403666"], // Look up a person
+  ["wpid_357290139535158898"], // Fill a shopping cart
 ];
 
 function categorizeTemplate(title: string): TemplateCategory | null {
   if (/\binvoices?\b/i.test(title)) return "finance";
-  if (/\b(purchas\w*|checkout|orders?)\b/i.test(title)) return "purchasing";
+  if (/\b(purchas\w*|checkout|orders?|cart|prices?)\b/i.test(title))
+    return "purchasing";
   if (/\b(look\s?-?up|search|verif\w*)\b/i.test(title)) return "lookup";
   if (
     /\b(filings?|registration|annual report|renewal|form DE 1|statement of information)\b/i.test(
@@ -82,18 +84,23 @@ function splitTemplateTitle(title: string): {
   return { name, publisher };
 }
 
-function popularityRank(workflowPermanentId: string): number {
-  const rank = POPULAR_TEMPLATE_IDS.findIndex((ids) =>
+function firstSentence(text: string): string {
+  return /^[\s\S]+?[.!?](?=\s+[^\sa-z]|\s*$)/.exec(text)?.[0] ?? text;
+}
+
+function templateRank(workflowPermanentId: string): number {
+  const rank = FIRST_TEMPLATE_IDS.findIndex((ids) =>
     ids.includes(workflowPermanentId),
   );
-  return rank === -1 ? POPULAR_TEMPLATE_IDS.length : rank;
+  return rank === -1 ? FIRST_TEMPLATE_IDS.length : rank;
 }
 
 export {
   CATEGORY_ORDER,
   TEMPLATE_CATEGORIES,
   categorizeTemplate,
-  popularityRank,
+  firstSentence,
   splitTemplateTitle,
+  templateRank,
 };
 export type { TemplateCategory };

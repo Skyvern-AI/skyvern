@@ -2,10 +2,11 @@ import { useQueryClient } from "@tanstack/react-query";
 import { nanoid } from "nanoid";
 import { usePostHog } from "posthog-js/react";
 import { useRef } from "react";
-import { useNavigate } from "react-router-dom";
+import { Link, useNavigate } from "react-router-dom";
 
 import { getClient } from "@/api/AxiosClient";
 import { ProxyLocation, type WorkflowRunApiResponse } from "@/api/types";
+import { ToastAction } from "@/components/ui/toast";
 import { toast } from "@/components/ui/use-toast";
 import { useCredentialGetter } from "@/hooks/useCredentialGetter";
 import { useWorkflowStudioEnabled } from "@/hooks/useWorkflowStudioEnabled";
@@ -157,11 +158,22 @@ export function useRunReadyMadeAgent() {
     void queryClient.invalidateQueries({ queryKey: ["workflows"] });
     void queryClient.invalidateQueries({ queryKey: ["workflowRuns"] });
     void queryClient.invalidateQueries({ queryKey: ["runs"] });
-    if (placeInHistory() === pressedOn) {
-      // "Back" from the run opens the copy with its card. A router navigation right before the next one
-      // would be cancelled.
-      window.history.replaceState(window.history.state, "", cardPath(agent));
+    if (placeInHistory() !== pressedOn) {
+      toast({
+        variant: "success",
+        title: "Agent run started",
+        description: "The agent run has been started successfully",
+        action: (
+          <ToastAction altText="View run" asChild>
+            <Link to={`/runs/${runId}`}>View run</Link>
+          </ToastAction>
+        ),
+      });
+      return;
     }
+    // "Back" from the run opens the copy with its card. A router navigation right before the next one
+    // would be cancelled.
+    window.history.replaceState(window.history.state, "", cardPath(agent));
     navigate(`/runs/${runId}`);
   };
 
@@ -217,9 +229,9 @@ export function useRunReadyMadeAgent() {
             copy,
             { updatedAt: 0 },
           );
-          navigate(cardPath(copy), {
-            replace: placeInHistory() === pressedOn,
-          });
+          if (placeInHistory() === pressedOn) {
+            navigate(cardPath(copy), { replace: true });
+          }
         }
         return null;
       },
