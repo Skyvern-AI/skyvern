@@ -182,8 +182,8 @@ class _TabState:
         self.documents: dict[str | None, int] = {}
 
 
-class _CommandSuperseded(ExtensionRequestError):
-    """The tab can disappear while a queued child is still pending."""
+class _CommandTargetGone(ExtensionRequestError):
+    """The tab, frame, or connection ended before Chrome received the command."""
 
 
 class _ExtensionRelay(Protocol):
@@ -628,7 +628,7 @@ class ExtensionCdpAdapter:
         async with line:
             while True:
                 if not setup_is_current():
-                    raise _CommandSuperseded("CDP_ERROR", "The command target is no longer available.")
+                    raise _CommandTargetGone("CDP_ERROR", "The command target is no longer available.")
                 waited = tab.frame_timed_out_at - arrived_at
                 # A queued resume must not outlive its frame's initialization script.
                 if session_id and arrived_at < tab.silent_frames.get(session_id, 0.0):
@@ -1431,7 +1431,7 @@ class ExtensionCdpAdapter:
             )
             try:
                 await self._discard_buffered_child_events(tab_id, child_session_id)
-                if not isinstance(exc, _CommandSuperseded):
+                if not isinstance(exc, _CommandTargetGone):
                     await self._resume_and_detach_unserviceable_child(
                         tab_id, child_session_id, resume=event_params.get("waitingForDebugger") is not False
                     )
@@ -1565,7 +1565,7 @@ class ExtensionCdpAdapter:
                     generation=self._active_scope_generation(tab_id),
                     retry_is_current=lambda: child_session_id in self._pending_child_sessions,
                 )
-            except _CommandSuperseded:
+            except _CommandTargetGone:
                 return
             except Exception as exc:
                 LOG.debug(
