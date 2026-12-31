@@ -37,9 +37,10 @@ from skyvern.forge.sdk.schemas.ember import (
 from skyvern.forge.sdk.schemas.organizations import Organization
 from skyvern.forge.sdk.services.request_principal import get_request_principal
 from skyvern.forge.sdk.workflow.exceptions import WorkflowVersionConflict
+from skyvern.forge.sdk.workflow.models.parameter import WorkflowParameter
 from skyvern.forge.sdk.workflow.models.workflow import Workflow
 from skyvern.forge.sdk.workflow.private_settings import strip_private_workflow_settings
-from skyvern.schemas.workflows import WorkflowCreateYAMLRequest
+from skyvern.schemas.workflows import WorkflowCreateYAMLRequest, WorkflowParameterYAML
 from skyvern.utils.yaml_loader import safe_load_no_dates
 
 LOG = structlog.get_logger()
@@ -79,7 +80,8 @@ async def _resolve_proposal_for_accept(
     yaml_request = _normalize_ember_yaml(dump_workflow_yaml(data))
     if "workflow_definition" in proposal:
         # Header snapshots can be masked or stale; only authored YAML overrides saved headers.
-        resolved = Workflow.model_validate(proposal).model_dump(mode="json")
+        offered = Workflow.model_validate(proposal)
+        resolved = offered.model_dump(mode="json")
         if (
             "max_elapsed_time_minutes" not in yaml_request.model_fields_set
             and resolved["max_elapsed_time_minutes"] is None
@@ -98,6 +100,16 @@ async def _resolve_proposal_for_accept(
             resolved.pop("totp_verification_url")
         if "webhook_callback_url" not in yaml_request.model_fields_set:
             resolved.pop("webhook_callback_url")
+        # The save fills a sensitivity that the YAML leaves out from the saved workflow, not from the offer.
+        # An offer stored before the field existed shows none, so there the save still fills it.
+        offered_sensitivity = {
+            parameter.key: parameter.sensitivity
+            for parameter in offered.workflow_definition.parameters
+            if isinstance(parameter, WorkflowParameter) and "sensitivity" in parameter.model_fields_set
+        }
+        for parameter in yaml_request.workflow_definition.parameters:
+            if isinstance(parameter, WorkflowParameterYAML) and parameter.sensitivity is None:
+                parameter.sensitivity = offered_sensitivity.get(parameter.key)
         resolved.update(yaml_request.model_dump(exclude_unset=True))
         if "cdp_connect_headers" in yaml_request.model_fields_set:
             resolved["cdp_connect_headers"] = yaml_request.cdp_connect_headers
