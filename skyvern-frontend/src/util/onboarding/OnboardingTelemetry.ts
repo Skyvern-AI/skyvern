@@ -112,6 +112,23 @@ function cardStepReturned(
   });
 }
 
+// The card form inside the card step, up to the saved card. Never any card data.
+function cardForm(
+  step: "form_loaded" | "form_not_loaded" | "form_shown" | "card_not_saved",
+  organizationId?: string,
+  properties: Properties = {},
+): void {
+  capture(`billing.card_step.${step}`, {
+    ...properties,
+    ...(organizationId
+      ? {
+          organization_id: organizationId,
+          $groups: { organization: organizationId },
+        }
+      : {}),
+  });
+}
+
 function cardStepRefusalShown(reason: string, organizationId?: string): void {
   capture("billing.card_step.refusal_shown", {
     reason,
@@ -302,6 +319,7 @@ export const OnboardingTelemetry = {
   cardStepViewed,
   cardStepReturned,
   cardStepRefusalShown,
+  cardForm,
   tourStarted,
   tourStepViewed,
   tourCompleted,
