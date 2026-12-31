@@ -605,6 +605,8 @@ def _is_fully_generated(key: str, value: "_GeneratedLogValue") -> bool:
 
 
 def _is_kept_codeblock_log_field(key: str, value: object) -> bool:
+    if key in _CODEBLOCK_FAIL_CLOSED_RESULT_KEYS:
+        return _is_platform_codeblock_log_value(key, value, {}, None)
     if isinstance(value, (_GeneratedLogInt, _GeneratedLogFloat)):
         value = _plain_generated_log_value(value)
     if type(value) is _GeneratedLogValue:
@@ -860,9 +862,16 @@ _CODEBLOCK_FAIL_CLOSED_KEPT_LOG_KEYS = frozenset(
 # other key is judged as its plain string.
 _CODEBLOCK_FAIL_CLOSED_GENERATED_LOG_KEYS = frozenset({"timestamp", *SEARCHABLE_LOG_ID_KEYS, "file"})
 _CODEBLOCK_FAIL_CLOSED_ID_KEYS = _GENERATED_CONTEXT_ID_KEYS | {"workflow_run_block_id"}
+# How a run ended: a fixed code and two counts. Only the worker marks them as generated; any other value is blanked.
+_CODEBLOCK_FAIL_CLOSED_RESULT_KEYS = frozenset(
+    {"runner_error_code", "runner_page_operation_count", "runner_billable_page_operation_count"}
+)
 # Field names the platform writes; any other name may be built from caller data and is redacted like a value.
 _CODEBLOCK_TRUSTED_LOG_KEYS = (
-    _CODEBLOCK_FAIL_CLOSED_KEPT_LOG_KEYS | _CODEBLOCK_FAIL_CLOSED_GENERATED_LOG_KEYS | {"", "event", "msg"}
+    _CODEBLOCK_FAIL_CLOSED_KEPT_LOG_KEYS
+    | _CODEBLOCK_FAIL_CLOSED_GENERATED_LOG_KEYS
+    | _CODEBLOCK_FAIL_CLOSED_RESULT_KEYS
+    | {"", "event", "msg"}
 )
 _GENERATED_CONTEXT_LOG_KEYS = _GENERATED_CONTEXT_ID_KEYS | {"codeblock_execution_path"}
 
