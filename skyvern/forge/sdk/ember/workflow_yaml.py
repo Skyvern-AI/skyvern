@@ -32,6 +32,8 @@ from skyvern.forge.sdk.workflow.code_block_steps import (
     derive_code_block_steps_in_yaml,
     is_code_block_type,
 )
+from skyvern.forge.sdk.workflow.exceptions import InvalidWorkflowDefinition
+from skyvern.forge.sdk.workflow.models.block import build_workflow_graph, strip_finally_block_references
 from skyvern.forge.sdk.workflow.models.parameter import ParameterType
 from skyvern.forge.sdk.workflow.models.workflow import Workflow, WorkflowDefinition
 from skyvern.forge.sdk.workflow.private_settings import (
@@ -57,6 +59,7 @@ from skyvern.schemas.runs import ProxyLocation, RunEngine
 from skyvern.schemas.workflows import (
     BlockType,
     BlockYAML,
+    BranchConditionYAML,
     ConditionalBlockYAML,
     FileUploadBlockYAML,
     ForLoopBlockYAML,
@@ -484,40 +487,88 @@ def _drop_unknown_next_block_labels(blocks: list[BlockYAML]) -> list[tuple[Block
         if isinstance(block, ConditionalBlockYAML):
             for index, branch in enumerate(block.branch_conditions):
                 if branch.next_block_label is not None and branch.next_block_label not in labels:
-                    dropped.append((block, index, branch.next_block_label))
+                    # An empty text means that no step follows, so there is no link to replace.
+                    if branch.next_block_label:
+                        dropped.append((block, index, branch.next_block_label))
                     branch.next_block_label = None
     for block, branch_index, target in dropped:
         LOG.warning("Ember dropped link to unknown block", block=block.label, target=target, branch_index=branch_index)
     return dropped
 
 
-def _repair_next_block_label_chain(blocks: list[BlockYAML], *, list_ordered: bool = False) -> list[dict[str, Any]]:
-    """Null links to labels missing from the same list, then stitch blocks into one acyclic chain in place, recursing
-    into loops; branch targets keep their places. A list_ordered (version 1) top level runs in list order and may not
-    route, so only its loop bodies are stitched. Returns each dropped link with the label it points to now."""
+def _save_takes_links(blocks: Sequence[BlockYAML], finally_block_label: str | None, loop_label: str | None) -> bool:
+    if finally_block_label:
+        blocks = strip_finally_block_references(blocks, finally_block_label)
+    try:
+        if blocks:
+            build_workflow_graph(blocks, skip_sequential_defaulting=True, loop_label=loop_label)
+    except InvalidWorkflowDefinition:
+        return False
+    return True
+
+
+def _link_dropped_branches(dropped: Sequence[tuple[BlockYAML, int | None, str]]) -> None:
+    for block, index, _ in dropped:
+        if index is not None:
+            assert isinstance(block, ConditionalBlockYAML)
+            # A missing branch edge can leave the conditional's merge block unreachable.
+            block.branch_conditions[index].next_block_label = block.next_block_label
+
+
+def _repair_next_block_label_chain(
+    blocks: list[BlockYAML],
+    *,
+    list_ordered: bool = False,
+    finally_block_label: str | None = None,
+    loop_label: str | None = None,
+) -> list[dict[str, Any]]:
+    """Null links to labels missing from the same list, then stitch blocks whose links the save refuses into one acyclic
+    chain in place, recursing into loops. Links the save takes, or that stitching cannot mend, stay as written. A
+    list_ordered (version 1) top level runs in list order and may not route, so only its loop bodies are stitched, by
+    the rules of version 2. Returns each dropped link with the label it points to now."""
+    conditionals = [block for block in blocks if isinstance(block, ConditionalBlockYAML)]
+    written: list[tuple[BlockYAML | BranchConditionYAML, str | None]] = [
+        *((block, block.next_block_label) for block in blocks if block.label != finally_block_label),
+        *((branch, branch.next_block_label) for block in conditionals for branch in block.branch_conditions),
+    ]
     dropped = _drop_unknown_next_block_labels(blocks)
-    dropped_in_loops = _stitch_next_block_label_chain(blocks, list_ordered=list_ordered)
+    dropped_in_loops: list[dict[str, Any]] = []
+    for block in blocks:
+        if block.label == finally_block_label:
+            # It runs after everything else, so its own link is never followed, and the save refuses one.
+            block.next_block_label = None
+        if isinstance(block, (ForLoopBlockYAML, WhileLoopBlockYAML)) and block.loop_blocks:
+            dropped_in_loops += _repair_next_block_label_chain(block.loop_blocks, loop_label=block.label)
+    _link_dropped_branches(dropped)
+    if not list_ordered and not _save_takes_links(blocks, finally_block_label, loop_label):
+        _stitch_next_block_label_chain([block for block in blocks if block.label != finally_block_label])
+        _link_dropped_branches(dropped)
+        for conditional in conditionals:
+            if loop_label is None and not any(branch.next_block_label for branch in conditional.branch_conditions):
+                # From an empty branch a run follows the conditional's own link, but the save does not count it. In a
+                # loop's body an empty branch ends the round instead.
+                for branch in conditional.branch_conditions:
+                    branch.next_block_label = conditional.next_block_label
+        if not _save_takes_links(blocks, finally_block_label, loop_label):
+            # Put back, also a link to a missing step, so that the save's error names what the model wrote.
+            for holder, target in written:
+                holder.next_block_label = target
+            dropped = []
+
     links: list[dict[str, Any]] = []
     for block, index, target in dropped:
         if index is None:
             now = block.next_block_label
         else:
             assert isinstance(block, ConditionalBlockYAML)
-            # The engine graph draws a conditional's edges only from its branches, so a None branch can leave its merge
-            # block unreachable. Copied after stitching so the branch gets the conditional's final, cycle-free next block.
-            now = block.branch_conditions[index].next_block_label = block.next_block_label
+            now = block.branch_conditions[index].next_block_label
         links.append({"block": block.label, "branch_index": index, "target": target, "now": now})
     return links + dropped_in_loops
 
 
-def _stitch_next_block_label_chain(blocks: list[BlockYAML], *, list_ordered: bool) -> list[dict[str, Any]]:
-    dropped_in_loops: list[dict[str, Any]] = []
-    for block in blocks:
-        if isinstance(block, (ForLoopBlockYAML, WhileLoopBlockYAML)) and block.loop_blocks:
-            dropped_in_loops += _repair_next_block_label_chain(block.loop_blocks)
-
-    if list_ordered or len(blocks) <= 1:
-        return dropped_in_loops
+def _stitch_next_block_label_chain(blocks: list[BlockYAML]) -> None:
+    if len(blocks) <= 1:
+        return
 
     # Warn on duplicate labels — the dict comprehension silently keeps the last
     # occurrence, so earlier blocks with the same label become invisible.
@@ -562,7 +613,6 @@ def _stitch_next_block_label_chain(blocks: list[BlockYAML], *, list_ordered: boo
 
         if terminal_label and ordered_orphan_labels:
             label_to_block[terminal_label].next_block_label = ordered_orphan_labels[0]
-    return dropped_in_loops
 
 
 def _normalize_ember_yaml(workflow_yaml: str) -> WorkflowCreateYAMLRequest:
@@ -599,7 +649,9 @@ def _normalize_ember_yaml_with_dropped_links(
     ]
 
     dropped_links = _repair_next_block_label_chain(
-        workflow_yaml_request.workflow_definition.blocks, list_ordered=list_ordered
+        workflow_yaml_request.workflow_definition.blocks,
+        list_ordered=list_ordered,
+        finally_block_label=workflow_yaml_request.workflow_definition.finally_block_label,
     )
 
     return workflow_yaml_request, dropped_links
@@ -910,7 +962,9 @@ async def _process_workflow_yaml(
     settings_fallback_workflow: Workflow | None = None,
     private_workflow_settings: dict[str, Any] | None = None,
     prefer_live_title: bool = False,
+    for_offer: bool = False,
 ) -> Workflow:
+    """A draft that is about to be offered (for_offer) raises what the save would refuse."""
     workflow_yaml_request = _ember_yaml_request(workflow_yaml)
 
     enable_self_healing = workflow_yaml_request.enable_self_healing
@@ -1038,7 +1092,7 @@ async def _process_workflow_yaml(
     workflow_settings["run_sequentially"] = workflow_settings["run_sequentially"] or False
 
     now = datetime.now(timezone.utc)
-    return Workflow(
+    workflow = Workflow(
         workflow_id=workflow_id,
         organization_id=organization_id,
         title=title,
@@ -1066,6 +1120,9 @@ async def _process_workflow_yaml(
         modified_at=now,
         **workflow_settings,
     )
+    if for_offer:
+        app.WORKFLOW_SERVICE.validate_definition_for_save(workflow, workflow.workflow_definition)
+    return workflow
 
 
 class BlockEditError(Exception):

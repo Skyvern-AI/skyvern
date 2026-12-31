@@ -3899,7 +3899,7 @@ def _normalized_canvas_for_proposal_restore(
         definition.blocks = chain + [
             block for block in definition.blocks if block.label == definition.finally_block_label
         ]
-        _repair_next_block_label_chain(definition.blocks)
+        _repair_next_block_label_chain(definition.blocks, finally_block_label=definition.finally_block_label)
 
     def normalize_blocks(blocks: Sequence[BLOCK_YAML_SUBCLASSES]) -> None:
         for block in blocks:
@@ -4995,6 +4995,7 @@ async def _update_workflow(
             settings_fallback_workflow=prior_workflow,
             private_workflow_settings=ctx.private_workflow_settings if isinstance(ctx, EmberContext) else None,
             prefer_live_title=isinstance(ctx, EmberContext) and ctx.agent_named_title is not None,
+            for_offer=True,
         )
         webhook_callback_url = workflow.webhook_callback_url
         if (
@@ -5210,11 +5211,7 @@ async def _update_workflow(
     except (yaml.YAMLError, ValidationError, SkyvernHTTPException, BaseWorkflowHTTPException) as e:
         return _tool_error(
             f"{INTERNAL_VALIDATION_FAILURE_PREFIX}{scrub_secrets_from_text(ctx, str(e))}",
-            user_facing_summary=(
-                _code_seam_rejection_user_summary(metadata_rejected=False, code_rejected=True)
-                if _ember_authoring_capability(ctx).code_blocks
-                else None
-            ),
+            user_facing_summary="This change can't be saved yet, so I'm fixing it before I offer it.",
         )
 
 

@@ -6691,7 +6691,11 @@ async def ember_convert_yaml_to_blocks(
         parsed_yaml = safe_load_no_dates(request.workflow_definition_yaml)
         workflow_definition_yaml = WorkflowDefinitionYAML.model_validate(parsed_yaml)
 
-        _repair_next_block_label_chain(workflow_definition_yaml.blocks, list_ordered=runs_in_list_order(parsed_yaml))
+        _repair_next_block_label_chain(
+            workflow_definition_yaml.blocks,
+            list_ordered=runs_in_list_order(parsed_yaml),
+            finally_block_label=workflow_definition_yaml.finally_block_label,
+        )
 
         # The editor stores this result as its canvas, so an input the YAML lists without a sensitivity
         # must come back at the saved level, not as an explicit permissive the next save would keep.
