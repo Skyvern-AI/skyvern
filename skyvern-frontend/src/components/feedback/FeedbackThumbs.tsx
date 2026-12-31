@@ -28,6 +28,8 @@ interface FeedbackThumbsProps {
   // Hidden until the enclosing `group/turn` is hovered or the control has focus, except
   // while a save is in flight, the reason box is open, or a status is showing.
   subtle?: boolean;
+  // False replaces the text field with a line that says why there is none.
+  keepsReason?: boolean;
   // When set, the reason panel also offers a checkbox that flags the rating for human follow-up.
   supportOption?: { label: string };
   // When set, a thumbs down offers these optional choices instead of free text; the chosen value is the reason.
@@ -66,6 +68,7 @@ export function FeedbackThumbs({
   onRate,
   prompt,
   subtle = false,
+  keepsReason = true,
   supportOption,
   reasonOptions,
   variant = "thumbs",
@@ -255,6 +258,18 @@ export function FeedbackThumbs({
                 </div>
               ))}
             </RadioGroup>
+          ) : !keepsReason ? (
+            <p className="max-w-52 text-muted-foreground">
+              Written feedback is off for your organization, because we&apos;d
+              save what you write. For help, write to{" "}
+              <a
+                href="mailto:support@skyvern.com"
+                className="text-foreground underline"
+              >
+                support@skyvern.com
+              </a>
+              .
+            </p>
           ) : (
             <Textarea
               value={reason}
@@ -288,7 +303,7 @@ export function FeedbackThumbs({
             <button
               type="button"
               disabled={pending}
-              onClick={() => submit("down", reason.trim())}
+              onClick={() => submit("down", keepsReason ? reason.trim() : "")}
               className="rounded-md border border-white/15 px-2.5 py-1 text-xs text-foreground hover:bg-accent disabled:opacity-60"
             >
               Send
