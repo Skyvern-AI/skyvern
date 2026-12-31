@@ -173,6 +173,14 @@ function WorkflowPage() {
   // only an agent without any runs (ignoring filters) gets the 404 page.
   const workflowNotFound =
     isAxiosError(workflowError) && workflowError.response?.status === 404;
+  // Without the list of ready-made agents, one of them also 404s, and the list may come later than that answer.
+  const { data: readyMadeAgents, isUnavailable: isListUnavailable } =
+    useGlobalWorkflowsQuery();
+  const mayBeReadyMade =
+    isListUnavailable ||
+    readyMadeAgents?.some(
+      (agent) => agent.workflow_permanent_id === workflowPermanentId,
+    );
   const { data: latestRuns, isLoading: latestRunsIsLoading } =
     useWorkflowRunsQuery({
       workflowPermanentId,
@@ -304,11 +312,10 @@ function WorkflowPage() {
   if (workflowNotFound && latestRunsIsLoading) {
     return null;
   }
-  const deletedWorkflowTitle = (latestRuns ?? workflowRuns)?.[0]
-    ?.workflow_title;
-  const agentTitle = workflowNotFound
-    ? deletedWorkflowTitle && `${deletedWorkflowTitle} (deleted)`
-    : workflow?.title;
+  const titleInRuns = (latestRuns ?? workflowRuns)?.[0]?.workflow_title;
+  const deletedTitle = titleInRuns && `${titleInRuns} (deleted)`;
+  const titleWithoutAgent = mayBeReadyMade ? titleInRuns : deletedTitle;
+  const agentTitle = workflowNotFound ? titleWithoutAgent : workflow?.title;
   const analyticsPath = isCloud
     ? buildWorkflowAnalyticsPath(workflowPermanentId)
     : undefined;

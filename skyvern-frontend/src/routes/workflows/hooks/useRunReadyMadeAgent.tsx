@@ -15,15 +15,23 @@ import { getErrorDetail } from "@/util/getErrorDetail";
 import { convert } from "../editor/workflowEditorUtils";
 import { workflowEditorPath } from "../studioNavigation";
 import { TEMPLATE_VIA } from "../templateGuidance";
-import type { WorkflowApiResponse } from "../types/workflowTypes";
+import type {
+  WorkflowApiResponse,
+  WorkflowParameterSensitivity,
+} from "../types/workflowTypes";
 import { isSecretInput } from "../workflowRun/secretMarkers";
 import { useCreateWorkflowMutation } from "./useCreateWorkflowMutation";
 
 type Values = Record<string, unknown>;
+// How hidden each input was on the page when "Run agent" was pressed.
+export type Marks = Record<string, WorkflowParameterSensitivity | undefined>;
 
+// What was typed into a hidden input is never stored and stays as hidden as it was, whatever the agent has made of that
+// input since.
 function withValues(
   agent: WorkflowApiResponse,
   values: Values,
+  marks: Marks,
 ): WorkflowApiResponse {
   return {
     ...agent,
@@ -31,13 +39,18 @@ function withValues(
       ...agent.workflow_definition,
       parameters: agent.workflow_definition.parameters.map((parameter) => {
         const value = values[parameter.key];
-        if (parameter.parameter_type === "credential" && value) {
+        const mark = marks[parameter.key];
+        const wasHidden = isSecretInput({ sensitivity: mark });
+        if (parameter.parameter_type === "credential" && value && !wasHidden) {
           return { ...parameter, credential_id: String(value) };
         }
         if (parameter.parameter_type !== "workflow") return parameter;
-        if (isSecretInput(parameter)) {
+        if (isSecretInput(parameter) || wasHidden) {
           return {
             ...parameter,
+            sensitivity: [parameter.sensitivity, mark].includes("secret")
+              ? "secret"
+              : "redacted",
             default_value: parameter.default_value === "" ? "" : null,
           };
         }
@@ -200,9 +213,10 @@ export function useRunReadyMadeAgent() {
     original: WorkflowApiResponse,
     values: Values,
     pressedOn: string,
+    marks: Marks,
   ) => {
     await createCopy({
-      ...convert(withValues(original, values), { asNewWorkflow: true }),
+      ...convert(withValues(original, values, marks), { asNewWorkflow: true }),
       mask_secrets: true,
       _save: async (yaml) => {
         const client = await getClient(credentialGetter, "sans-api-v1");

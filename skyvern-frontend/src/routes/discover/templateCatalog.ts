@@ -1,3 +1,5 @@
+import { WorkflowParameterValueType } from "../workflows/types/workflowTypes";
+
 type TemplateCategory = "gov" | "lookup" | "finance" | "purchasing" | "forms";
 
 const TEMPLATE_CATEGORIES: Record<
@@ -55,6 +57,23 @@ const FIRST_TEMPLATE_IDS: ReadonlyArray<ReadonlyArray<string>> = [
   ["wpid_357290139535158898"], // Fill a shopping cart
 ];
 
+// Nobody can read what a Redacted input of ours holds, so its made-up example stands here.
+const REDACTED_EXAMPLES: Readonly<
+  Record<string, Readonly<Record<string, string | string[]>>>
+> = {
+  // Check many licenses
+  wpid_614279825643241762: {
+    licenses: [
+      "Morgan Cloudhollow, S-20773, 02/17/1991",
+      "Robin Windleheath, N-24508, 09/30/1979",
+      "Casey Honeyfen, T-30894, 11/05/1999",
+      "Dana Brightgrove, N-20417, 03/14/1988",
+      "Rowan Juniperbell, A-11830, 07/22/1985",
+    ],
+  },
+  wpid_614300810853449952: { member: "Maria Ortega" }, // Check eligibility
+};
+
 function categorizeTemplate(title: string): TemplateCategory | null {
   if (/\binvoices?\b/i.test(title)) return "finance";
   if (/\b(purchas\w*|checkout|orders?|cart|prices?)\b/i.test(title))
@@ -95,11 +114,25 @@ function templateRank(workflowPermanentId: string): number {
   return rank === -1 ? FIRST_TEMPLATE_IDS.length : rank;
 }
 
+/** Only if it fits the type that the input has now: a text input would send a list as one text. */
+function redactedExample(
+  workflowPermanentId: string | undefined,
+  key: string,
+  type: string | undefined,
+): string | string[] | undefined {
+  const example = REDACTED_EXAMPLES[workflowPermanentId ?? ""]?.[key];
+  const fits = Array.isArray(example)
+    ? WorkflowParameterValueType.JSON
+    : WorkflowParameterValueType.String;
+  return type === fits ? example : undefined;
+}
+
 export {
   CATEGORY_ORDER,
   TEMPLATE_CATEGORIES,
   categorizeTemplate,
   firstSentence,
+  redactedExample,
   splitTemplateTitle,
   templateRank,
 };
