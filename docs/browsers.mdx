@@ -562,7 +562,7 @@ curl -X POST "https://api.skyvern.com/v1/run/tasks" \
   -H "Content-Type: application/json" \
   -d '{
     "prompt": "Download the latest invoice from my account",
-    "browser_address": "wss://abc123.ngrok-free.dev/devtools/browser/<id>",
+    "browser_address": "wss://<your-tunnel>.ngrok-free.dev/devtools/browser/<id>",
     "cdp_connect_headers": {"x-api-key": "'"$SKYVERN_API_KEY"'"}
   }'
 ```

@@ -968,15 +968,15 @@ Use an Azure lifecycle management policy to expire old blobs.
 ```bash .env
 SKYVERN_STORAGE_TYPE=gcs
 GCS_PROJECT_ID=your-gcp-project-id
-GCS_BUCKET_ARTIFACTS=skyvern-artifacts
-GCS_BUCKET_SCREENSHOTS=skyvern-screenshots
-GCS_BUCKET_BROWSER_SESSIONS=skyvern-browser-sessions
-GCS_BUCKET_UPLOADS=skyvern-uploads
+GCS_BUCKET_ARTIFACTS=acme-skyvern-artifacts
+GCS_BUCKET_SCREENSHOTS=acme-skyvern-screenshots
+GCS_BUCKET_BROWSER_SESSIONS=acme-skyvern-browser-sessions
+GCS_BUCKET_UPLOADS=acme-skyvern-uploads
 # Only under Workload Identity, where the runtime service account has no signing key
 GCS_SIGNER_SA_EMAIL=skyvern@your-gcp-project-id.iam.gserviceaccount.com
 ```
 
-Authentication uses Application Default Credentials: Workload Identity on GKE, or `GOOGLE_APPLICATION_CREDENTIALS` pointing at a service-account key. Create the buckets first.
+Authentication uses Application Default Credentials: Workload Identity on GKE, or `GOOGLE_APPLICATION_CREDENTIALS` pointing at a service-account key. Create the buckets first. Bucket names are global, so add a unique prefix.
 
 ### Move existing local artifacts
 
