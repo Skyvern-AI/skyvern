@@ -774,7 +774,8 @@ export function RunView({
       : null;
   const pagesOutOfSight =
     inPane === null &&
-    visuals.blockResult?.pages === "drawn" &&
+    (visuals.blockResult?.pages === "drawn" ||
+      visuals.blockResult?.pages === "closed") &&
     visuals.blockResult.block.workflow_run_block_id === cardBlockId;
   const showPages = () => {
     openPane("browser");

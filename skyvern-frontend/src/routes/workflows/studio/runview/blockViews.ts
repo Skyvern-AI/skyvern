@@ -510,6 +510,7 @@ export function blockTag(block: WorkflowRunBlock): string | null {
     parameters: [],
     mailboxNeedsReconnect: false,
     network: null,
+    hidesValues: true,
   });
   return view?.tag ?? null;
 }

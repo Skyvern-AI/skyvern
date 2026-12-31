@@ -10,6 +10,7 @@ import { buttonVariants } from "@/components/ui/button-variants";
 import { Skeleton } from "@/components/ui/skeleton";
 import { useCredentialGetter } from "@/hooks/useCredentialGetter";
 import { useVisibleOnce } from "@/hooks/useVisibleOnce";
+import { fileKey, useRunViewStore } from "@/store/RunViewStore";
 import { cn } from "@/util/utils";
 
 import {
@@ -242,12 +243,18 @@ function contentOfFile(result: BlockInPane, props: FileProps) {
   );
 }
 
-function SavedFile({ result, ...props }: FileProps & { result: BlockInPane }) {
-  const [asked, setAsked] = useState(false);
+function SavedFile({
+  result,
+  index,
+  ...props
+}: FileProps & { result: BlockInPane; index: number }) {
+  const key = fileKey(props.blockId, index);
+  const opened = useRunViewStore((s) => s.openedFiles.includes(key));
+  const openFile = useRunViewStore((s) => s.openFile);
   const content = contentOfFile(result, props);
   if (!content) return <FileFrame {...props} />;
-  if (result.hidesFiles && !asked) {
-    return <ClosedFile {...props} onOpen={() => setAsked(true)} />;
+  if (result.hidesFiles && !opened) {
+    return <ClosedFile {...props} onOpen={() => openFile(key)} />;
   }
   return content;
 }
@@ -290,6 +297,7 @@ export function SavedFiles({ result }: { result: BlockInPane }) {
             >
               <SavedFile
                 result={result}
+                index={index}
                 blockId={block.workflow_run_block_id}
                 file={file}
                 multiple={multiple}

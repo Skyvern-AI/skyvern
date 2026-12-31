@@ -31,6 +31,7 @@ function hasResult(block: WorkflowRunBlock) {
     parameters: [],
     mailboxNeedsReconnect: false,
     network: null,
+    hidesValues: true,
   });
   return (
     view &&

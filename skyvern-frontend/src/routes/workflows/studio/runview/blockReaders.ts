@@ -26,7 +26,7 @@ import {
 } from "../../workflowRun/responseValueCaps";
 import { getConditionalEvaluationError } from "../../workflowRun/workflowTimelineUtils";
 import { isEmptyRunValue } from "../runProjections";
-import { maskAddress, STORAGE_LABEL } from "./blockCardPrompt";
+import { MASK, maskAddress, STORAGE_LABEL } from "./blockCardPrompt";
 import { failureOf, requestedHost } from "./blockFailure";
 import {
   type BlockReader,
@@ -412,6 +412,8 @@ export const readFilledPdf: BlockReader = (source) => {
   const skipped = listOf(output.skipped_fields).filter(isRecord);
   const file = ownFile(source);
   const name = file?.name ?? source.file?.name ?? "the PDF";
+  const dotted = (value: unknown) =>
+    source.hidesValues && !isEmptyRunValue(value) ? MASK : value;
   return {
     tag: file && counted(1, "file"),
     sentence: `${counted(total, "field")} filled in ${name}`,
@@ -421,12 +423,15 @@ export const readFilledPdf: BlockReader = (source) => {
         : null,
     made: partsOf(
       file && filesPart([file]),
-      valuesPart(entries, total),
+      valuesPart(
+        entries.map(([key, value]) => [key, dotted(value)]),
+        total,
+      ),
       rowsPart(
         skipped.map((field) => ({
           title:
             textOf(field.field_name) ??
-            textOf(field.value) ??
+            textOf(dotted(field.value)) ??
             (typeof field.anchor_id === "number"
               ? `Anchor ${field.anchor_id}`
               : "A field without a name"),
