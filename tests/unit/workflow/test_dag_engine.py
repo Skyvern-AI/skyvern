@@ -69,6 +69,7 @@ class DummyContext:
     reject_platform_smtp_template_references = WorkflowRunContext.reject_platform_smtp_template_references
     agent_unmasked_platform_secret_ids = staticmethod(set)
     login_identifier_secret_ids: frozenset[str] = frozenset()
+    username_secret_ids: frozenset[str] = frozenset()
 
     def __init__(self, workflow_run_id: str) -> None:
         self.blocks_metadata: dict[str, dict] = {}
@@ -93,6 +94,8 @@ class DummyContext:
 
     def mask_secrets_in_data(self, data: object, mask: str = "*****") -> object:
         return data
+
+    mask_secrets_in_output = mask_secrets_in_data
 
     async def register_output_parameter_value_post_execution(self, parameter: OutputParameter, value: object) -> None:  # noqa: ARG002
         return None

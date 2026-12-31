@@ -567,7 +567,7 @@ class SplitPdfBlock(Block):
                     "downloaded_file_urls": [fi.url for fi in downloaded_files],
                     "downloaded_file_artifact_ids": [fi.artifact_id for fi in downloaded_files if fi.artifact_id],
                 }
-                output = workflow_run_context.mask_secrets_in_data(output)
+                output = workflow_run_context.mask_secrets_in_output(output)
                 await self.record_output_parameter_value(workflow_run_context, workflow_run_id, output)
                 return await self.build_block_result(
                     success=True,

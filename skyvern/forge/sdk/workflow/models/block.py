@@ -2185,6 +2185,7 @@ class Block(BaseModel, abc.ABC):
             template_data,
             rendered,
             excluded_secret_ids=workflow_run_context.agent_unmasked_platform_secret_ids(),
+            username_secret_ids=workflow_run_context.username_secret_ids,
             login_identifier_secret_ids=workflow_run_context.login_identifier_secret_ids,
         )
         if page_derived_capture is not None:
@@ -9603,13 +9604,17 @@ async def wrapper({default_args}):
     def _compose_heal_goal(self, *, workflow_run_context: WorkflowRunContext) -> str:
         return self._mask_secrets_in_goal(self.prompt or "", workflow_run_context)
 
-    @classmethod
-    def _secret_screen_forms(cls, workflow_run_context: WorkflowRunContext) -> set[str]:
+    @staticmethod
+    def _secret_screen_forms(workflow_run_context: WorkflowRunContext, *, usernames_readable: bool = False) -> set[str]:
         """Every form a registered secret or placeholder id can take in text. Unfloored, so a short secret such as a
         PIN fails closed; the JSON-escaped forms catch a secret inside a value that is itself a JSON string."""
+        secrets = (
+            workflow_run_context.secrets_hidden_in_output() if usernames_readable else workflow_run_context.secrets
+        )
+        values = {value for value in secrets.values() if isinstance(value, str) and value}
         encoded = {
             variant
-            for secret in (*cls._registered_secret_values(workflow_run_context), *workflow_run_context.secrets)
+            for secret in (*values, *workflow_run_context.secrets)
             for variant in (*expand_secret_encodings(secret), repr(secret)[1:-1])
             if variant
         }
@@ -9939,7 +9944,7 @@ async def wrapper({default_args}):
             include_workflow_run_summary="workflow_run_summary" in roots,
             include_credential_entries=False,
         )
-        escaped_secrets = self._secret_screen_forms(workflow_run_context)
+        escaped_secrets = self._secret_screen_forms(workflow_run_context, usernames_readable=True)
         values: dict[str, Any] = {}
         budget = self._REFERENCED_FALLBACK_TOTAL_MAX_CHARS
         over_budget: list[str] = []
@@ -10101,7 +10106,7 @@ async def wrapper({default_args}):
             # A data_schema that is itself a list or string declares nothing the evals accept, so only
             # a mapping is read; an object root names keys, an array root names the list.
             masked_schema: dict[str, Any] | None = (
-                workflow_run_context.mask_secrets_in_data(self.data_schema)
+                workflow_run_context.mask_secrets_in_output(self.data_schema)
                 if isinstance(self.data_schema, dict)
                 else None
             )
@@ -10337,8 +10342,8 @@ async def wrapper({default_args}):
                 # The block's value is what its own return would have been; downloads are bound by
                 # the recorder (_finalize_heal_result), the same as the inline success exit.
                 output_parameter_value = without_generated_file_stamp(
-                    workflow_run_context.mask_secrets_in_data(
-                        workflow_run_context.mask_placeholders(updated_task.extracted_information)
+                    workflow_run_context.mask_secrets_in_output(
+                        workflow_run_context.without_placeholders(updated_task.extracted_information)
                     )
                 )
                 if record_output_parameter:
@@ -13015,7 +13020,7 @@ async def wrapper({default_args}):
             # Mask resolved secrets (OTP codes, passwords) a user assigned to a local before they
             # reach captured locals, the persisted output, or the logged value. Mirrors
             # HttpRequestBlock and is stronger than the name-based excluded_parameter_keys filter.
-            result = without_generated_file_stamp(workflow_run_context.mask_secrets_in_data(result))
+            result = without_generated_file_stamp(workflow_run_context.mask_secrets_in_output(result))
 
             try:
                 downloaded_files, skipped_file_names = await self._register_downloaded_files(
@@ -20806,6 +20811,8 @@ class TaskV2Block(Block):
             # a raise here still returns the shared page, and a continue_on_failure parent can start
             # its next browser block while the child's capture would otherwise still be scrolling.
             initialized_child = task_v2
+            if task_v2.workflow_run_id:
+                workflow_run_context.awaited_run_ids.add(task_v2.workflow_run_id)
             started = False
             try:
                 with _child_on_desktop(run_desktop, organization_id, workflow_run_id, task_v2.workflow_run_id):
@@ -21235,7 +21242,11 @@ class HttpRequestBlock(Block):
 
         error = await asyncio.get_running_loop().run_in_executor(_LARGE_RENDER_EXECUTOR, copy_context().run, render)
         workflow_run_context.register_derived_secret_values(
-            [value for secret_id, value in snapshot.secrets.items() if secret_id not in known_secret_ids]
+            [
+                (value, secret_id in snapshot.username_secret_ids)
+                for secret_id, value in snapshot.secrets.items()
+                if secret_id not in known_secret_ids
+            ]
         )
         for field in self.TEMPLATABLE_FIELDS:
             setattr(self, field, getattr(worker, field))
@@ -21902,6 +21913,7 @@ class HttpRequestBlock(Block):
             success = 200 <= status_code < 300
             failure_reason = None
             invalid_secret_response_paths: list[str] = []
+            response_body_size_bytes = self._payload_size_bytes(response_body)
             if self.secret_response_paths:
                 # Extract on every status so a secret echoed in an error body never reaches outputs or logs.
                 invalid_secret_response_paths = _apply_secret_response_paths(
@@ -21915,6 +21927,8 @@ class HttpRequestBlock(Block):
                         "secret_response_paths did not resolve to a non-empty string: "
                         f"{', '.join(invalid_secret_response_paths)}"
                     )
+                if invalid_secret_response_paths:
+                    response_body = SECRET_RESPONSE_BODY_REDACTED
 
             response_data = {
                 "status_code": status_code,
@@ -21931,15 +21945,13 @@ class HttpRequestBlock(Block):
             if self.max_retries:
                 response_data["attempts"] = attempt
 
-            if invalid_secret_response_paths:
-                response_data["response_body"] = SECRET_RESPONSE_BODY_REDACTED
-                response_data["body"] = SECRET_RESPONSE_BODY_REDACTED
-
             if _data_size(response_data, _OFF_LOOP_DATA_CHARS) < _OFF_LOOP_DATA_CHARS:
-                response_data = workflow_run_context.mask_secrets_in_data(response_data)
+                response_data = workflow_run_context.mask_secrets_in_output(response_data)
             else:
                 # Only this block holds the request and response, so nothing changes them during the masking.
-                response_data = await workflow_run_context.mask_secrets_in_data_off_loop(response_data)
+                response_data = await workflow_run_context.mask_secrets_in_data_off_loop(
+                    response_data, excluded_secret_ids=workflow_run_context.username_secret_ids
+                )
 
             LOG.info(
                 "HTTP request completed",
@@ -21954,14 +21966,16 @@ class HttpRequestBlock(Block):
                     )
                 ),
                 request_body_size_bytes=self._payload_size_bytes(self.body),
-                response_body_size_bytes=self._payload_size_bytes(response_body),
+                response_body_size_bytes=response_body_size_bytes,
                 files_count=len(self.files or {}),
                 attempts=attempt,
             )
 
             if failure_reason is None and not success:
                 tries_note = f" (after {attempt} tries)" if attempt > 1 else ""
-                failure_reason = f"HTTP {status_code}{tries_note}: {response_data.get('response_body', '')}"
+                # A failure reason hides login usernames too, so it cannot reuse the body of the output.
+                reason_body = await workflow_run_context.mask_secrets_in_data_off_loop(response_body)
+                failure_reason = f"HTTP {status_code}{tries_note}: {reason_body}"
 
             await self.record_output_parameter_value(workflow_run_context, workflow_run_id, response_data)
 
@@ -22661,7 +22675,7 @@ class BranchEvaluationContext:
                 snapshot["current_item"] = block_metadata["current_item"]
 
         # Mask any real secret values that may have leaked into values
-        snapshot = ctx.mask_secrets_in_data(snapshot)
+        snapshot = ctx.mask_secrets_in_output(snapshot)
 
         # Stored block outputs can carry raw `{{...}}` expressions; a live delimiter here would
         # inject into any later Jinja render of a prompt that embeds this snapshot.
@@ -24154,13 +24168,13 @@ class ConditionalBlock(Block):
             "evaluations": _trim_branch_evaluations(branch_evaluations_list) if branch_evaluations_list else None,
             # Raw LLM response for debugging prompt-based evaluations (masked for secrets, capped)
             "llm_response": _cap_debug_field(
-                workflow_run_context.mask_secrets_in_data(prompt_llm_response)
+                workflow_run_context.mask_secrets_in_output(prompt_llm_response)
                 if workflow_run_context and prompt_llm_response
                 else prompt_llm_response
             ),
             # The exact prompt sent to LLM for debugging (masked for secrets, capped)
             "llm_prompt": _cap_debug_field(
-                workflow_run_context.mask_secrets_in_data(prompt_extraction_goal)
+                workflow_run_context.mask_secrets_in_output(prompt_extraction_goal)
                 if workflow_run_context and prompt_extraction_goal
                 else prompt_extraction_goal
             ),
@@ -24688,6 +24702,7 @@ class WorkflowTriggerBlock(Block):
                         return await _fail(f"Failed to setup triggered workflow run: {error_msg}")
 
                     triggered_run_id = triggered_workflow_run.workflow_run_id
+                    workflow_run_context.awaited_run_ids.add(triggered_run_id)
 
                     # A synchronous child runs inline via execute_workflow below: it never queues, never
                     # gets a queued_at, and never reaches the Temporal V2 serialization gate. setup stamped

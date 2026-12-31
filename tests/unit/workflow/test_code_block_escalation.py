@@ -3833,7 +3833,7 @@ async def test_escalation_runs_its_own_task(
 @pytest.mark.parametrize(
     ("mask_secrets", "shown_username", "shown_address", "release_keys"),
     [
-        (False, "placeholder_login_username", "placeholder_card_address", ["login", "card", "site", "desk"]),
+        (False, "jdoe.smith", "placeholder_card_address", ["card", "site", "desk"]),
         (True, "*****", "*****", ["site", "desk"]),
     ],
 )
@@ -3853,7 +3853,10 @@ async def test_secret_value_never_leaks_into_goal_or_task(
         steps=[CodeBlockStep(description=f"submit token {SECRET_VALUE}", line_start=1, line_end=1)],
         prompt=f"Sign in with {SECRET_VALUE} as jdoe.smith, enter {address}, get the code at +15550100 and download "
         "with placeholder_site_pin",
-        data_schema={"type": "object", "properties": {f"receipt_{SECRET_VALUE}": {"type": "string"}}},
+        data_schema={
+            "type": "object",
+            "properties": {f"receipt_{SECRET_VALUE}": {"type": "string", "description": "for jdoe.smith"}},
+        },
         error_code_mapping={"LOCKED": "account placeholder_desk_username is locked"},
     )
     exc = RuntimeError("rotted selector")
@@ -3871,6 +3874,7 @@ async def test_secret_value_never_leaks_into_goal_or_task(
             key=key, workflow_parameter_type=WorkflowParameterType.CREDENTIAL_ID
         )
     context.mask_secrets = mask_secrets
+    context._register_username_id("placeholder_login_username")
 
     result = await _heal(block, context, exc, _recording_page(exc))
 
@@ -3880,7 +3884,8 @@ async def test_secret_value_never_leaks_into_goal_or_task(
         f"Sign in with ***** as {shown_username}, enter {shown_address}, get the code at ***** and download "
         "with placeholder_site_pin"
     )
-    # The block declares none of these credentials, so the goal's placeholders are what bring their saved-site checks along.
+    assert f"for {shown_username}" in _string_values(state["create_task_kwargs"]["extracted_information_schema"])
+    # The block declares none of these credentials, so their placeholders are what bring their saved-site checks along.
     assert sorted(state["execute_step_kwargs"]["recovery_release_parameter_keys"]) == sorted(release_keys)
     assert state["execute_step_kwargs"]["recovery_code_progress"].failed_step == "submit token *****"
     assert _string_values(state["create_task_kwargs"]["extracted_information_schema"])
@@ -3900,20 +3905,25 @@ async def test_completed_heal_masks_secret_in_recorded_output(
     _install_db_fakes(
         monkeypatch,
         final_status=TaskStatus.completed,
-        extracted_information={"token": SECRET_VALUE, "card": "CVV placeholder_card_cvv"},
+        extracted_information={
+            "token": SECRET_VALUE,
+            "card": "CVV placeholder_card_cvv",
+            "account": "Checking - placeholder_user",
+        },
     )
     block = _make_code_block(steps=[CodeBlockStep(description="read the token", line_start=1, line_end=1)])
     exc = RuntimeError("rotted selector")
     context = _make_context(with_secret=True)
-    context.secrets["placeholder_card_cvv"] = "123"
+    context.secrets |= {"placeholder_card_cvv": "123", "placeholder_user": "1832244"}
     context.mask_secrets = False
+    context._register_username_id("placeholder_user")
 
     result = await _heal(block, context, exc, _recording_page(exc))
 
     assert result is not None
     recorded = record.await_args.args[2]
     # A placeholder left in the output would be turned into the card's code by a later HTTP Request block.
-    assert recorded == {"token": "*****", "card": "CVV *****"}
+    assert recorded == {"token": "*****", "card": "CVV *****", "account": "Checking - 1832244"}
     assert SECRET_VALUE not in str(recorded)
     assert SECRET_VALUE not in str(result.output_parameter_value)
 

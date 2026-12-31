@@ -3870,7 +3870,7 @@ def _secret_readback_result(actual_value: str | None) -> SecretReadbackResult:
     return "changed_value" if actual_value else "stayed_empty"
 
 
-def _register_displayed_secret_best_effort(displayed_value: str) -> None:
+def _register_displayed_secret_best_effort(typed_value: str, displayed_value: str) -> None:
     # Redaction matches a secret's exact text, and the scraper reads the punctuated form back from the page.
     context = skyvern_context.current()
     if context is None or not context.workflow_run_id:
@@ -3878,7 +3878,7 @@ def _register_displayed_secret_best_effort(displayed_value: str) -> None:
     try:
         run_context = app.WORKFLOW_CONTEXT_MANAGER.get_workflow_run_context(context.workflow_run_id)
         if displayed_value not in run_context.secrets.values():
-            run_context.register_secret_value(displayed_value)
+            run_context.register_secret_form(typed_value, displayed_value)
     except Exception as exc:
         LOG.warning(
             "Failed to register a displayed credential for redaction",
@@ -4077,7 +4077,7 @@ async def _fill_secret_with_readback(
             return False
         if not _secret_readback_matches(readback_expected, _SECRET_MASK_SEPARATORS.sub("", value)):
             return False
-        _register_displayed_secret_best_effort(value)
+        _register_displayed_secret_best_effort(readback_expected, value)
         return True
 
     actual_value, navigated = await _read_back()

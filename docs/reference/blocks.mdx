@@ -577,7 +577,10 @@ await page.fill("#otp", await login_credential.otp())
 The sandbox does not reject code that prints, returns, or transforms credential
 values. Before string values in a successful block output or a surfaced failure
 reason are persisted, Skyvern masks exact registered-secret matches; registered
-secrets of at least five characters are also masked inside larger strings. Derived
+secrets of at least five characters are also masked inside larger strings. When
+**Mask Secrets** is off, in this agent and in any that starts it and waits for it, a
+login's username is the exception: it stays readable in a block's output, so that later
+blocks can use it, and is masked in a failure reason. Derived
 or transformed values may no longer match. Do not expose credentials through output
 or errors.
 
