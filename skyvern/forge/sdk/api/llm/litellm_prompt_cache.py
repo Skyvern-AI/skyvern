@@ -31,11 +31,20 @@ class _PromptCacheBridge(LiteLLMResponsesTransformationHandler):
         ]
 
     def transform_request(
-        self, model: str, messages: list[AllMessageValues], optional_params: dict, *args: Any, **kwargs: Any
+        self,
+        model: str,
+        messages: list[AllMessageValues],
+        optional_params: dict,
+        litellm_params: dict,
+        *args: Any,
+        **kwargs: Any,
     ) -> dict:
         # Read first: the base method takes extra_body out of optional_params.
         cache_options = (optional_params.get("extra_body") or {}).get("prompt_cache_options")
-        request = super().transform_request(model, messages, optional_params, *args, **kwargs)
+        request = super().transform_request(model, messages, optional_params, litellm_params, *args, **kwargs)
+        # These two keep the prompt and the answer for 30 days by default; litellm rejects the field for some others.
+        if litellm_params.get("custom_llm_provider") in ("openai", "azure"):
+            request.setdefault("store", False)
         if cache_options:
             request["extra_body"] = {"prompt_cache_options": cache_options}
         if http_client := responses_http_client.get():
@@ -67,5 +76,5 @@ class _PromptCacheBridge(LiteLLMResponsesTransformationHandler):
 
 def carry_openai_prompt_cache_fields() -> None:
     # litellm < 1.106: its chat-to-Responses bridge drops OpenAI's cache marks, cache options and cache-write count.
-    # Once litellm >= 1.106 is pinned, only responses_http_client is still needed here.
+    # Once litellm >= 1.106 is pinned, only responses_http_client and store are still needed here.
     responses_api_bridge.transformation_handler = _PromptCacheBridge()

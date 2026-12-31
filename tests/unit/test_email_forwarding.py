@@ -2262,11 +2262,13 @@ def test_all_management_and_inbox_routes_use_credential_auth_dependency() -> Non
         b"To: " + b'"' * 12000,
         b"To: " + b'"' * 6000 + b"\r\n " + b'"' * 6000,
         (b"X-Extra: " + b"a" * 3000 + b"\r\n") * 24,
+        b"From: " + b", ".join(b"u%d@example.com" % index for index in range(101)),
+        b"From: a@example.com\r\nX-Original-Sender: " + b", ".join(b"u%d@example.com" % index for index in range(101)),
     ],
-    ids=["large-address", "folded-address", "total-headers"],
+    ids=["large-address", "folded-address", "total-headers", "unreadable-from", "unreadable-original-sender"],
 )
 def test_raw_mime_rejects_oversized_headers(headers: bytes) -> None:
-    with pytest.raises(ValueError, match="header"):
+    with pytest.raises(email_forwarding.InboundEmailLimitExceeded):
         email_forwarding.parse_raw_email(headers + b"\r\n\r\nVerification code 123456")
 
 

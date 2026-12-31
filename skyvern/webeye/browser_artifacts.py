@@ -54,8 +54,7 @@ class ActionDownloadObservation(Protocol):
     ``deadline`` is a ``time.monotonic()`` value: the same monotonic budget the ActionHandler uses
     for its own download wait bounds every provider list and file transfer, so no single call gets a
     fresh full timeout. Materialization lands only baseline-new completed files into ``destination_dir``.
-    A caller that tracks its own downloads may pass ``is_new_output`` (which local file names it still counts as
-    new output) and ``after_event`` (the monitor event count it has already settled); both default to no limit.
+    A caller that tracks its own downloads may narrow that with ``accepts``, ``already_saved`` and ``on_saved``.
     Adapters that detect a payload/name mismatch may offer a staged copy to ``hold_mismatched``. Anchor discards it
     when no owner accepts it.
     """
@@ -65,12 +64,17 @@ class ActionDownloadObservation(Protocol):
         *,
         destination_dir: Path,
         deadline: float,
-        is_new_output: Callable[[str], bool] | None = None,
-        after_event: int = 0,
         hold_mismatched: Callable[[HeldDownloadCopy], bool] | None = None,
         accepts: Callable[[str], bool] | None = None,
+        reads_first: Callable[[str], bool] | None = None,
+        on_listed: Callable[[list[str]], None] | None = None,
+        already_saved: Callable[[str, Path], bool] | None = None,
+        on_saved: Callable[[str, Path], None] | None = None,
     ) -> None:
-        """``accepts`` names the only stored files this caller will take; the rest stay with the provider."""
+        """``accepts`` names the only stored files this caller will take; the rest stay with the provider.
+        ``reads_first`` names the ones to read before the others. ``on_listed`` gets the names of a complete listing.
+        ``already_saved`` gets a stored file's name and a fetched copy, which is not published when the caller has it;
+        ``on_saved`` gets that name and the published file."""
 
 
 class ActionDownloadSource(Protocol):

@@ -26,6 +26,7 @@ from skyvern.forge.sdk.api.llm.us_only import hold_context_to_us_only
 from skyvern.forge.sdk.artifact.models import ArtifactType
 from skyvern.forge.sdk.core import skyvern_context
 from skyvern.forge.sdk.core.skyvern_context import SkyvernContext
+from skyvern.forge.sdk.db import unstored_run_texts
 from skyvern.forge.sdk.db.enums import TaskType, WorkflowRunTriggerType
 from skyvern.forge.sdk.models import Step
 from skyvern.forge.sdk.routes.routers import base_router
@@ -130,7 +131,8 @@ async def run_sdk_action(
             await app.AGENT_FUNCTION.validate_task_execution(organization_id=organization.organization_id)
         except TaskTerminationError:
             raise HTTPException(status_code=status.HTTP_402_PAYMENT_REQUIRED, detail="Not enough credit balance.")
-        return await _run_sdk_action(action_request, organization, created_by=user_id)
+        with unstored_run_texts.forgotten_at_exit():
+            return await _run_sdk_action(action_request, organization, created_by=user_id)
 
 
 async def _run_sdk_action(

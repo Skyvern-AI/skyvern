@@ -77,7 +77,7 @@ def test_setup_hermes_local_fails_without_base_url(hermes_home: Path, monkeypatc
     monkeypatch.delenv("SKYVERN_BASE_URL", raising=False)
     monkeypatch.setenv("SKYVERN_API_KEY", "test-key-1234567890")
     # Prevent dotenv from providing a base URL
-    monkeypatch.setattr("skyvern.cli.setup_commands._get_local_env_credentials", lambda: ("test-key", ""))
+    monkeypatch.setattr("skyvern.cli.setup_commands._get_local_env_credentials", lambda **_: ("test-key", ""))
 
     result = runner.invoke(setup_app, ["hermes", "--local", "--yes"])
     assert result.exit_code == 1

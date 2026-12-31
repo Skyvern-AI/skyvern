@@ -16,6 +16,7 @@ from unittest.mock import AsyncMock, MagicMock, patch
 import pytest
 
 from skyvern.config import settings
+from skyvern.forge.agent_functions import AgentFunction
 from skyvern.forge.sdk.artifact import manager as artifact_manager_module
 from skyvern.forge.sdk.artifact.manager import ArtifactManager, _bundling_enabled
 from skyvern.forge.sdk.artifact.models import Artifact, ArtifactType
@@ -238,6 +239,7 @@ class TestFlushStepArchiveUnbundled:
             ),
         )
         app = SimpleNamespace(
+            AGENT_FUNCTION=AgentFunction(),
             DATABASE=database,
             STORAGE=storage,
             ARTIFACT_MANAGER=manager,
@@ -251,7 +253,7 @@ class TestFlushStepArchiveUnbundled:
         )
         task = SimpleNamespace(task_id=step.task_id, organization_id=step.organization_id)
         workflow = SimpleNamespace(workflow_id="wf_self_hosted")
-        workflow_run = SimpleNamespace(workflow_run_id="wr_self_hosted")
+        workflow_run = SimpleNamespace(workflow_run_id="wr_self_hosted", organization_id=step.organization_id)
         browser_state = MagicMock(browser_context=None, browser_artifacts=SimpleNamespace(traces_dir=None))
 
         with (

@@ -27,6 +27,7 @@ LOG = structlog.get_logger()
 # ponytail: lifecycle I/O is rare; use per-key locks only if start/stop contention becomes measurable.
 _ARTIFACT_OWNERS_LOCK = threading.Lock()
 _ARTIFACT_OWNERS: dict[tuple[str, str], object] = {}
+_blanking_tasks: set[asyncio.Task[None]] = set()
 
 
 DEFAULT_CAPTURE_INTERVAL_SECONDS: float = 1.0
@@ -183,12 +184,14 @@ class CDPFramePublisher:
                 pass
         await self._detach_cdp_session()
         self._last_published_digest = None
-        await asyncio.to_thread(
+        owned = await asyncio.to_thread(
             _remove_owned_artifacts,
             self._organization_id,
             self._stream_key,
             self._artifact_owner,
         )
+        if owned:
+            await blank_last_frame(self._organization_id, self._stream_key)
         LOG.info(
             "CDP frame publisher stopped",
             stream_key=self._stream_key,
@@ -208,6 +211,7 @@ class CDPFramePublisher:
                         organization_id=self._organization_id,
                     )
                     self._stopped.set()
+                    await blank_last_frame(self._organization_id, self._stream_key)
                     break
 
                 try:
@@ -439,7 +443,36 @@ class HeldFrameSink:
         return await app.STORAGE.save_streaming_file(self._organization_id, self._stream_key) is not False
 
     def close(self) -> None:
-        _remove_owned_artifacts(self._organization_id, self._stream_key, self._owner)
+        if _remove_owned_artifacts(self._organization_id, self._stream_key, self._owner):
+            _start_blanking(self._organization_id, self._stream_key)
+
+
+async def blank_last_frame(organization_id: str, stream_key: str) -> None:
+    """Call it when a run's last writer has stopped: where no recording is stored, the last live picture goes too."""
+    blanking = _start_blanking(organization_id, stream_key)
+    if blanking is not None:
+        await asyncio.shield(blanking)  # A worker can cancel a run again while the run ends.
+
+
+def _start_blanking(organization_id: str, stream_key: str) -> asyncio.Task[None] | None:
+    if app.AGENT_FUNCTION.may_record_runs(organization_id):
+        return None
+    task = asyncio.create_task(_blank(organization_id, stream_key))
+    _blanking_tasks.add(task)
+    task.add_done_callback(_blanking_tasks.discard)
+    return task
+
+
+async def _blank(organization_id: str, stream_key: str) -> None:
+    try:
+        await app.STORAGE.blank_streaming_file(organization_id, stream_key)
+    except Exception:
+        LOG.warning(
+            "Could not blank the last live picture",
+            stream_key=stream_key,
+            organization_id=organization_id,
+            exc_info=True,
+        )
 
 
 REMOTE_BROWSER_SENTINEL_SUFFIX = ".remote"
@@ -462,11 +495,12 @@ def _claim_remote_browser_artifacts(organization_id: str, stream_key: str, owner
         _touch_remote_browser_sentinel(organization_id, stream_key)
 
 
-def _remove_owned_artifacts(organization_id: str, stream_key: str, owner: object) -> None:
+def _remove_owned_artifacts(organization_id: str, stream_key: str, owner: object) -> bool:
+    """Whether ``owner`` still held the key, so that nobody else feeds it now."""
     with _ARTIFACT_OWNERS_LOCK:
         owner_key = (organization_id, stream_key)
         if _ARTIFACT_OWNERS.get(owner_key) is not owner:
-            return
+            return False
         _ARTIFACT_OWNERS.pop(owner_key)
         artifact_dir = Path(get_skyvern_temp_dir()) / organization_id
         owned_artifact_paths = (
@@ -484,6 +518,7 @@ def _remove_owned_artifacts(organization_id: str, stream_key: str, owner: object
                     organization_id=organization_id,
                     exc_info=True,
                 )
+        return True
 
 
 def stream_key_for_workflow_run(workflow_run_id: str) -> str:

@@ -159,6 +159,7 @@ from skyvern.forge.sdk.cache.factory import CacheFactory
 from skyvern.forge.sdk.core import aiohttp_helper, skyvern_context
 from skyvern.forge.sdk.core.security import generate_skyvern_webhook_signature
 from skyvern.forge.sdk.core.skyvern_context import SkyvernContext
+from skyvern.forge.sdk.db import unstored_run_texts
 from skyvern.forge.sdk.db._sentinels import _UNSET
 from skyvern.forge.sdk.db.datetime_utils import naive_utc_now, to_naive_utc
 from skyvern.forge.sdk.db.enums import (
@@ -350,12 +351,12 @@ from skyvern.forge.sdk.workflow.models.block import (
     WhileLoopBlock,
     WorkflowTriggerBlock,
     _pins_v1,
+    build_workflow_graph,
     codeblock_lost_browser,
     compute_conditional_scopes,
     get_all_blocks,
     labels_only_on_untaken_branches,
     pinned_v1_block_count,
-    resolve_conditional_merge_edges,
     running_after_browser_loss,
     strip_finally_block_references,
     takes_default_engine,
@@ -390,6 +391,7 @@ from skyvern.forge.sdk.workflow.models.run_limits import (
     get_effective_workflow_run_max_elapsed_time_minutes,
 )
 from skyvern.forge.sdk.workflow.models.tags import (
+    EVENT_INPUTS_RUN_TAG_KEY,
     INTEGRATION_PLATFORM_RUN_TAG_KEY,
     CallerType,
     TagSource,
@@ -1304,7 +1306,13 @@ REDACTED_INPUT_THOUGHT_FIELDS = ("user_input", "observation", "thought", "answer
 _ModelT = TypeVar("_ModelT", bound=BaseModel)
 
 
-async def redacted_input_values_for_stored_run(workflow_run_id: str | None) -> frozenset[str]:
+async def redacted_input_values_for_stored_run(
+    workflow_run_id: str | None,
+    sensitivities: Collection[WorkflowParameterSensitivity] = (
+        WorkflowParameterSensitivity.REDACTED,
+        WorkflowParameterSensitivity.SECRET,
+    ),
+) -> frozenset[str]:
     """The values of the inputs marked redacted or secret on a stored run and the runs above it: a reader has no run context,
     and the run a Task V2 block starts has no inputs of its own."""
     if not settings.ENABLE_SECRET_ARTIFACT_REDACTION:
@@ -1319,12 +1327,59 @@ async def redacted_input_values_for_stored_run(workflow_run_id: str | None) -> f
             for parameter, run_parameter in await app.DATABASE.workflow_runs.get_workflow_run_parameters(
                 workflow_run_id
             )
-            if parameter.sensitivity in (WorkflowParameterSensitivity.REDACTED, WorkflowParameterSensitivity.SECRET)
+            if parameter.sensitivity in sensitivities
             for leaf in redacted_value_leaves(run_parameter.value)
         )
         run = await app.DATABASE.workflow_runs.get_workflow_run(workflow_run_id)
         workflow_run_id = run.parent_workflow_run_id if run else None
     return longest_redacted_values(values - {SCRUBBED_VALUE})
+
+
+async def log_if_mask_changes_step_address(
+    timeline: Sequence[WorkflowRunTimeline], values: frozenset[str], organization_id: str, workflow_run_id: str
+) -> None:
+    """Count the runs whose timeline returns a step's `url` or `final_url` that the mask would change, without naming a
+    value or an address. The steps of a nested run are counted when its own timeline is built."""
+
+    def own_steps(items: Iterable[WorkflowRunTimeline]) -> Iterator[WorkflowRunBlock]:
+        for item in items:
+            for block in (item.block, *(item.task_v2_blocks or ())):
+                if block is not None and block.workflow_run_id == workflow_run_id:
+                    yield block
+            yield from own_steps(item.children)
+
+    def changed_block_types(masked_values: frozenset[str]) -> list[BlockType]:
+        scrub = redacted_value_text_scrubber(masked_values)
+        if scrub is None:
+            return []
+        return sorted(
+            {
+                block.block_type
+                for block in own_steps(timeline)
+                for address in (block.url, block.final_url)
+                if address and scrub(address) != address
+            }
+        )
+
+    with contained_effect("count of step addresses with a marked input", workflow_run_id=workflow_run_id):
+        block_types = changed_block_types(values)
+        if not block_types:
+            return
+        principal = get_request_principal()
+        LOG.info(
+            "Step address in the run timeline differs from its masked copy",
+            organization_id=organization_id,
+            workflow_run_id=workflow_run_id,
+            block_types=block_types,
+            sensitivity_types=[
+                sensitivity
+                for sensitivity in (WorkflowParameterSensitivity.REDACTED, WorkflowParameterSensitivity.SECRET)
+                if changed_block_types(
+                    values & await redacted_input_values_for_stored_run(workflow_run_id, (sensitivity,))
+                )
+            ],
+            auth_kind=principal.auth_kind if principal else None,
+        )
 
 
 def _without_redacted_inputs(model: _ModelT, fields: Iterable[str], scrub: Callable[[str], str]) -> _ModelT:
@@ -5768,6 +5823,7 @@ class WorkflowService:
         post_dispatch_effects: list[Callable[[], Awaitable[None]]] | None = None,
         integration_platform: str | None = None,
         run_parameter_values: dict[str, dict[str, Any]] | None = None,
+        event_inputs: str | None = None,
     ) -> WorkflowRun:
         """
         Create a workflow run and its parameters. Validate the workflow and the organization. If there are missing
@@ -5787,6 +5843,7 @@ class WorkflowService:
         :param run_parameter_values: When given, the run's parameter values are put here under its id, as a read of
             them would return them. Left unset when the batch insert fell back to per-row inserts or a stored value
             does not convert.
+        :param event_inputs: The tag that names the inputs that an event filled; ``event_inputs_tag`` makes it.
         :return: The created workflow run.
         """
         async with (
@@ -6250,6 +6307,15 @@ class WorkflowService:
                         keys[run_parameter.workflow_parameter_id]: run_parameter.value
                         for run_parameter in created_run_parameters
                     }
+                # Not best effort: without this tag, a repeated run would take the event's text for the customer's.
+                if event_inputs is not None:
+                    await app.DATABASE.tags.apply_system_run_tag_changes(
+                        workflow_run_id=workflow_run.workflow_run_id,
+                        organization_id=organization.organization_id,
+                        sets={EVENT_INPUTS_RUN_TAG_KEY: event_inputs},
+                        caller_id=CREATION_RUN_TAG_CALLER_ID,
+                        known_run=workflow_run,
+                    )
                 apply_creation_tags = partial(
                     self._apply_creation_run_tags_best_effort,
                     workflow=workflow,
@@ -9657,7 +9723,7 @@ class WorkflowService:
     ) -> WorkflowRun:
         if on_execution_authority is not None:
             on_execution_authority(attempt_number, dispatch_claim_started_at)
-        with track_run(workflow_run_id, "workflow_run", attempt_number):
+        with track_run(workflow_run_id, "workflow_run", attempt_number), unstored_run_texts.forgotten_at_exit():
             if not await acquire_run_lease(workflow_run_id):
                 if on_finalization_denied is not None:
                     on_finalization_denied()
@@ -10270,6 +10336,7 @@ class WorkflowService:
                 attempt_number=attempt_number,
                 parent_workflow_run_id=workflow_run.parent_workflow_run_id,
                 requested_by=getattr(workflow_run, "requested_by", None),
+                trigger_type=getattr(workflow_run, "trigger_type", None),
             )
         except WorkflowAttemptDispatchSuperseded:
             raise
@@ -10729,7 +10796,9 @@ class WorkflowService:
                         )
                 run_ended = pre_finally_status.is_final()
                 workflow_run_context.run_status = pre_finally_status if run_ended else WorkflowRunStatus.completed
-                workflow_run_context.run_failure_reason = pre_finally_failure_reason if run_ended else None
+                workflow_run_context.run_failure_reason = (
+                    unstored_run_texts.whole_reason(pre_finally_failure_reason) if run_ended else None
+                )
                 # Temporarily set to running for terminal workflows (for frontend UX)
                 if workflow_run.status in (
                     WorkflowRunStatus.failed,
@@ -10748,12 +10817,14 @@ class WorkflowService:
                         failure_reason=None,
                     )
                 finally_block_started = True
-                finally_block_execution = await self._execute_finally_block_if_configured(
-                    workflow=workflow,
-                    workflow_run=workflow_run,
-                    organization=organization,
-                    browser_session_id=browser_session_id,
-                )
+                # A run that waits for this one reads the reason that ended it after the finally block.
+                with unstored_run_texts.reasons_kept() if run_ended else nullcontext():
+                    finally_block_execution = await self._execute_finally_block_if_configured(
+                        workflow=workflow,
+                        workflow_run=workflow_run,
+                        organization=organization,
+                        browser_session_id=browser_session_id,
+                    )
                 if isinstance(finally_block_execution, WorkflowRunDispatchStopped):
                     workflow_run = finally_block_execution.workflow_run
                     pre_finally_status = workflow_run.status
@@ -12854,6 +12925,9 @@ class WorkflowService:
                 block_type=block.block_type,
                 agent_reason=agent_reason,
             )
+            if attempt.valid_to_run_code:
+                # The script may have changed the page that the condition before this block was checked on.
+                app.WORKFLOW_CONTEXT_MANAGER.get_workflow_run_context(workflow_run_id).true_condition = None
             agent_execution = await self._dispatch_workflow_run_block(
                 workflow_run_id,
                 lambda: block.execute_safe(
@@ -13897,7 +13971,7 @@ class WorkflowService:
         block_result: BlockResult,
     ) -> tuple[WorkflowRunStatus | None, str | None, list[dict] | None]:
         output = block_result.output_parameter_value if isinstance(block_result.output_parameter_value, dict) else {}
-        failure_category = output.get("failure_category") or block_result.failure_category
+        failure_category = block_result.failure_category or output.get("failure_category")
 
         if block_result.status == BlockStatus.canceled:
             # Cancellation is never recoverable via continue_on_failure, matching normal block execution.
@@ -14071,91 +14145,7 @@ class WorkflowService:
         blocks: list[BlockTypeVar],
         skip_sequential_defaulting: bool = False,
     ) -> tuple[str, dict[str, BlockTypeVar], dict[str, str | None]]:
-        all_blocks = blocks
-        label_to_block: dict[str, BlockTypeVar] = {}
-        default_next_map: dict[str, str | None] = {}
-
-        for block in all_blocks:
-            if block.label in label_to_block:
-                raise InvalidWorkflowDefinition(f"Duplicate block label detected: {block.label}")
-            label_to_block[block.label] = block
-            default_next_map[block.label] = block.next_block_label
-
-        # Only apply sequential defaulting if there are no conditional blocks
-        # Conditional blocks break sequential ordering since they have multiple branches
-        if not skip_sequential_defaulting:
-            has_conditional_blocks = any(isinstance(block, ConditionalBlock) for block in all_blocks)
-            if not has_conditional_blocks:
-                for idx, block in enumerate(blocks[:-1]):
-                    if default_next_map.get(block.label) is None:
-                        default_next_map[block.label] = blocks[idx + 1].label
-
-        # connect conditional branch terminals to the conditional's merge-point successor.
-        skipped_merge_link = resolve_conditional_merge_edges(all_blocks, label_to_block, default_next_map)
-
-        adjacency: dict[str, set[str]] = {label: set() for label in label_to_block}
-        incoming: dict[str, int] = {label: 0 for label in label_to_block}
-
-        def _add_edge(source: str, target: str | None) -> None:
-            if not target:
-                return
-            if target not in label_to_block:
-                raise InvalidWorkflowDefinition(f"Block {source} references unknown next_block_label {target}")
-            # Only increment incoming count if this is a new edge
-            # (multiple branches of a conditional block may point to the same target)
-            if target not in adjacency[source]:
-                adjacency[source].add(target)
-                incoming[target] += 1
-
-        for label, block in label_to_block.items():
-            if isinstance(block, ConditionalBlock):
-                for branch in block.ordered_branches:
-                    _add_edge(label, branch.next_block_label)
-                # A skipped merge link can hide a loop closed by the run falling back to the conditional's own next, which
-                # it does on an empty branch or a continued failure. Without a skipped link the edge is left out.
-                if skipped_merge_link and (
-                    block.continue_on_failure or any(not branch.next_block_label for branch in block.ordered_branches)
-                ):
-                    _add_edge(label, default_next_map.get(label))
-            else:
-                _add_edge(label, default_next_map.get(label))
-
-        roots = [label for label, count in incoming.items() if count == 0]
-        if not roots:
-            raise InvalidWorkflowDefinition(
-                "Circular reference detected: every block is the target of another block's next_block_label,"
-                " so there is no starting block."
-                " At least one block must not be the target of any next_block_label or branch condition."
-            )
-        if len(roots) > 1:
-            raise InvalidWorkflowDefinition(
-                f"Disconnected blocks detected: blocks ({', '.join(sorted(roots))}) are not reachable from any"
-                " other block. Every block must be reachable from the first block through next_block_label or"
-                " conditional branch references."
-                " Either connect them by setting another block's next_block_label to point to them, or remove them."
-            )
-
-        # Kahn's algorithm for cycle detection
-        queue: deque[str] = deque([roots[0]])
-        visited_count = 0
-        in_degree = dict(incoming)
-        while queue:
-            node = queue.popleft()
-            visited_count += 1
-            for neighbor in adjacency[node]:
-                in_degree[neighbor] -= 1
-                if in_degree[neighbor] == 0:
-                    queue.append(neighbor)
-
-        if visited_count != len(label_to_block):
-            raise InvalidWorkflowDefinition(
-                "Circular reference detected: some blocks form a loop through their next_block_label references,"
-                " causing an infinite cycle."
-                " Ensure that following next_block_label from any block eventually reaches a block"
-                " with next_block_label set to null."
-            )
-
-        return roots[0], label_to_block, default_next_map
+        return build_workflow_graph(blocks, skip_sequential_defaulting)
 
     def validate_workflow_block_graph(self, workflow_definition: WorkflowDefinition) -> None:
         """Validate the block graph before persisting.
@@ -14221,6 +14211,18 @@ class WorkflowService:
         for block in get_all_blocks(workflow_definition.blocks):
             if isinstance(block, CodeBlock):
                 block.validate_code_template()
+
+    def validate_definition_for_save(
+        self, stored_keys: WorkflowCreateYAMLRequest | Workflow, workflow_definition: WorkflowDefinition
+    ) -> None:
+        """A save's own checks of the converted definition, so that a draft can be checked before it is offered."""
+        _reject_mcp_truncation_markers(workflow_definition)
+        self._reject_stored_keys_reading_secret_inputs(stored_keys, workflow_definition)
+        self.validate_workflow_block_graph(workflow_definition)
+        workflow_definition.validate()
+        self._validate_payload_templates(workflow_definition)
+        self._validate_block_engines(workflow_definition)
+        _validate_integration_action_inputs(workflow_definition)
 
     @staticmethod
     def _validate_new_code_block_safety(
@@ -21089,6 +21091,8 @@ class WorkflowService:
         workflow_run: WorkflowRun,
         close_browser_on_completion: bool = True,
     ) -> None:
+        if not app.AGENT_FUNCTION.may_record_runs(workflow_run.organization_id):
+            return
         # Only remux via ffmpeg when the browser was actually closed — otherwise
         # the recording file is still open (persistent sessions, shared browser,
         # remote address) and the remux would fail on the partial container.
@@ -21218,6 +21222,8 @@ class WorkflowService:
         browser_session_id: str | None = None,
         attempt_number: int | None = None,
     ) -> HarEvidence:
+        if not app.AGENT_FUNCTION.may_record_runs(workflow_run.organization_id):
+            return HarEvidence.unavailable(HarEvidenceAvailability.not_collected)
         last_step = await self._get_step_for_run_files(last_task.task_id, last_task.organization_id)
         if not last_step:
             return HarEvidence.unavailable(HarEvidenceAvailability.not_collected)
@@ -21482,7 +21488,7 @@ class WorkflowService:
 
     @staticmethod
     def _reject_stored_keys_reading_secret_inputs(
-        request: WorkflowCreateYAMLRequest, definition: WorkflowDefinition
+        request: WorkflowCreateYAMLRequest | Workflow, definition: WorkflowDefinition
     ) -> None:
         # After conversion, so an input that inherited secret from the previous version is checked too.
         secret_keys = {parameter.key for parameter in definition.parameters if is_secret_input_parameter(parameter)}
@@ -21609,8 +21615,7 @@ class WorkflowService:
             workflow_id=workflow_id,
         )
         preserve_workflow_definition_secrets(workflow_definition, None, request.workflow_definition)
-        self._reject_stored_keys_reading_secret_inputs(request, workflow_definition)
-        workflow_definition.validate()
+        self.validate_definition_for_save(request, workflow_definition)
         await _validate_powerbi_workflow_save(
             organization_id, workflow_definition, workflow_permanent_id=workflow_permanent_id
         )
@@ -21623,9 +21628,6 @@ class WorkflowService:
 
         await _validate_agent_step_workflow_save(organization_id, workflow_definition, previous_definition)
         await _validate_engine_pick_save(organization_id, workflow_definition, previous_definition, build_source)
-        _validate_integration_action_inputs(workflow_definition)
-        self.validate_workflow_block_graph(workflow_definition)
-        self._validate_payload_templates(workflow_definition)
         self._validate_new_code_block_safety(workflow_definition, None)
         await encrypt_workflow_definition_secrets(workflow_definition, organization_id)
         cdp_connect_headers = merge_masked_headers(request.cdp_connect_headers, None)
@@ -21940,14 +21942,7 @@ class WorkflowService:
                     existing_latest_workflow.workflow_definition if existing_latest_workflow is not None else None,
                     request.workflow_definition,
                 )
-                self._reject_stored_keys_reading_secret_inputs(request, built_definition)
-
-                # Validate the block graph before persisting (detects orphans, cycles, dangling references)
-                self.validate_workflow_block_graph(built_definition)
-                built_definition.validate()
-
-                # Reject workflow_trigger.payload entries with malformed Jinja2 (matches runtime PayloadTemplateRenderError)
-                self._validate_payload_templates(built_definition)
+                self.validate_definition_for_save(request, built_definition)
                 if validate_code_block_templates:
                     self._validate_new_code_block_safety(
                         built_definition,

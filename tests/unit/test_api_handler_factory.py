@@ -1366,10 +1366,12 @@ async def test_us_only_routes_check_the_current_run_at_dispatch(monkeypatch: pyt
 
     monkeypatch.setattr(httpx.AsyncClient, "send", send)
     registry = api_handler_factory.LLMConfigRegistry
-    monkeypatch.setitem(registry._configs, "STANDARD", _custom_llm_config("openai/gpt-4o"))
-    monkeypatch.setitem(
-        registry._configs, "US", dataclasses.replace(_custom_llm_config("openai/gpt-4.1"), us_only=True)
-    )
+    for key in ("STANDARD", "MODEL_WITH_FALLBACK"):
+        monkeypatch.setitem(registry._configs, key, _custom_llm_config("openai/gpt-4o"))
+    for key in ("US", "MODEL_US_ONLY"):
+        monkeypatch.setitem(
+            registry._configs, key, dataclasses.replace(_custom_llm_config("openai/gpt-4.1"), us_only=True)
+        )
     standard = LLMAPIHandlerFactory.get_llm_api_handler("STANDARD")
     caller = LLMCaller("STANDARD")
     with api_handler_factory.skyvern_context.scoped(
@@ -1381,8 +1383,10 @@ async def test_us_only_routes_check_the_current_run_at_dispatch(monkeypatch: pyt
             with pytest.raises(USOnlyModelRequiredError, match="Clear the model"):
                 await call(prompt="test", prompt_name="text-prompt")
         assert requests == []
-        marked = LLMAPIHandlerFactory.get_override_llm_api_handler("US", default=standard)
-        await marked(prompt="test", prompt_name="text-prompt")
+        for key in ("US", "MODEL_WITH_FALLBACK"):
+            marked = LLMAPIHandlerFactory.get_override_llm_api_handler(key, default=standard)
+            await marked(prompt="test", prompt_name="text-prompt")
+        await LLMAPIHandlerFactory.wrap_for_flex_routing(standard)(prompt="test", prompt_name="text-prompt")
         await LLMCaller("US").call(prompt="test", prompt_name="text-prompt")
     with api_handler_factory.skyvern_context.scoped(SkyvernContext(org_default_secondary_llm_key="MISSING_BUILTIN")):
         fallback = get_org_aware_secondary_llm_api_handler(default=standard)
@@ -1392,7 +1396,9 @@ async def test_us_only_routes_check_the_current_run_at_dispatch(monkeypatch: pyt
         with api_handler_factory.skyvern_context.scoped(SkyvernContext(org_default_llm_key=default)):
             await standard(prompt="test", prompt_name="text-prompt")
             await caller.call(prompt="test", prompt_name="text-prompt")
-    assert requests == ["gpt-4.1"] * 2 + ["gpt-4o"] * 6
+            chosen = LLMAPIHandlerFactory.get_override_llm_api_handler("MODEL_WITH_FALLBACK", default=standard)
+            await chosen(prompt="test", prompt_name="text-prompt")
+    assert requests == ["gpt-4.1"] * 4 + ["gpt-4o"] * 9
 
 
 @pytest.mark.asyncio
@@ -2314,6 +2320,7 @@ def tier_priced_model() -> Any:
                 **{f"{key}_flex": value / 2 for key, value in _TIER_TEST_STANDARD.items()},
                 **_TIER_TEST_LONG_CONTEXT,
                 **{f"{key}_flex": value / 2 for key, value in _TIER_TEST_LONG_CONTEXT.items()},
+                "regional_processing_uplift_multiplier_us": 1.1,
             }
         }
     )
@@ -2430,14 +2437,18 @@ def test_bridge_flex_call_is_costed_at_the_flex_rate_and_fallback_at_the_standar
     router = _TieredRouter()
     flex = _bridge_response(model_id="id:flex-leg")
     fallback = _bridge_response(model_id="id:fallback-leg")
+    us_address = _bridge_response(model_id="id:flex-leg")
+    us_address._hidden_params["api_base"] = "https://us.api.openai.com/v1"
 
     LLMAPIHandlerFactory._record_served_service_tier(router, flex)
     LLMAPIHandlerFactory._record_served_service_tier(router, fallback)
+    LLMAPIHandlerFactory._record_served_service_tier(router, us_address)
 
     flex_cost = LLMAPIHandlerFactory.completion_cost_or_none(flex)
     fallback_cost = LLMAPIHandlerFactory.completion_cost_or_none(fallback)
     assert fallback_cost == pytest.approx(0.0007)
     assert flex_cost == pytest.approx(0.00035)
+    assert LLMAPIHandlerFactory.completion_cost_or_none(us_address) == pytest.approx(0.00035 * 1.1)
 
 
 def test_a_tier_litellm_cannot_price_is_not_recorded(tier_priced_model: str) -> None:

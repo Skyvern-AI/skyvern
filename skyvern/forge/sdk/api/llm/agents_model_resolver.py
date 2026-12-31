@@ -107,7 +107,7 @@ def _router_fallback_models(config: LLMRouterConfig) -> list[dict[str, Any]]:
         hop["base_url"] = params.get("api_base")
         if (drop_params := params.get("additional_drop_params")) is not None:
             hop["additional_drop_params"] = drop_params
-        if config.us_only:
+        if any(d.litellm_params.get("inference_geo") for d in config.model_list):
             hop["inference_geo"] = params.get("inference_geo")
         hop["timeout"] = params.get("timeout", settings.LLM_CONFIG_TIMEOUT)
         fallbacks.append(hop)

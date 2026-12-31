@@ -77,6 +77,7 @@ from skyvern.forge.sdk.ember.workflow_credential_utils import (
     workflow_blocks,
     workflow_connection_refs,
 )
+from skyvern.forge.sdk.ember.workflow_yaml import named_input_sensitivities
 from skyvern.forge.sdk.schemas.credentials import Credential
 from skyvern.forge.sdk.schemas.ember import (
     EmberChat,
@@ -1645,6 +1646,7 @@ def _point_ctx_at_saved(ctx: EmberContext, saved: Workflow) -> None:
     ctx.last_good_workflow_yaml = None
     ctx.workflow_id = saved.workflow_id
     ctx.workflow_yaml = workflow_to_authoring_yaml(saved)
+    ctx.input_sensitivities.update(named_input_sensitivities(saved.model_dump(mode="json")))
     ctx.authored_private_workflow_settings = {}
     ctx.private_workflow_settings = {}
 

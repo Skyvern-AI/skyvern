@@ -3,7 +3,7 @@ import type { BrowserPaneViewIntent } from "@/store/useStudioBrowserStore";
 
 import type { RunVisuals } from "./useRunVisuals";
 
-export type BrowserPaneView = "live" | "recording" | "screenshots";
+export type BrowserPaneView = Exclude<BrowserPaneViewIntent, "auto">;
 
 export type LiveSurface = "debug" | "run" | "selected" | "starting";
 
@@ -25,6 +25,8 @@ export function runStarting(computer: boolean) {
 
 type ResolveBrowserPaneViewArgs = {
   intent: BrowserPaneViewIntent;
+  resultAvailable?: boolean;
+  codeAvailable?: boolean;
   // A browser recording is in progress — the user is driving the live debug
   // browser, so the pane must surface it over any replay.
   recording: boolean;
@@ -135,6 +137,8 @@ export function resolveLiveSurface({
  */
 export function resolveBrowserPaneView({
   intent,
+  resultAvailable,
+  codeAvailable,
   recording,
   scrubbing,
   inspectingRun,
@@ -168,6 +172,10 @@ export function resolveBrowserPaneView({
   if (intent === "screenshots" && screenshotsAvailable) {
     return "screenshots";
   }
+  if (resultAvailable) {
+    if (intent === "code" && codeAvailable) return "code";
+    if (intent === "result" || scrubbing) return "result";
+  }
   if (scrubbing && screenshotsAvailable) {
     return "screenshots";
   }
@@ -184,6 +192,9 @@ export function resolveBrowserPaneView({
   }
   if (running) {
     return "live";
+  }
+  if (resultAvailable) {
+    return "result";
   }
   if (hasRecording && !failed) {
     return "recording";

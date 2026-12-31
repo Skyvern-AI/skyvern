@@ -64,10 +64,10 @@ When an agent run ends in `failed`, `terminated`, or `timed_out`, Skyvern classi
 | Code | Label | Cause | Fix |
 |---|---|---|---|
 | `ANTI_BOT_DETECTION` | Blocked by bot protection | A CAPTCHA or bot check the run couldn't pass. | See [Anti-bot and CAPTCHA](/developers/production#anti-bot-and-captcha). |
-| `PROXY_ERROR` | Proxy connection failed | The run couldn't connect through its proxy. | Retry, or use another `proxy_location`. |
+| `PROXY_ERROR` | Proxy connection failed | The run couldn't connect through its proxy. | Retry, or use another `proxy_location`. If the failure reason shows `ERR_TUNNEL_CONNECTION_FAILED`, the proxy provider may refuse the website. Use `RESIDENTIAL_ISP`. |
 | `BROWSER_ERROR` | Browser error | The browser crashed or the page closed. | Retry. |
 | `BROWSER_SESSION_EXPIRED` | Browser session expired | The browser session had already timed out, so the run never started. | Create a new browser session, or run without one. Retrying with the same session fails the same way. |
-| `NAVIGATION_FAILURE` | Couldn't open the page | The page didn't load or redirected, for example to a 404. | Check the URL. |
+| `NAVIGATION_FAILURE` | Couldn't open the page | The page didn't load or redirected, for example to a 404. | Check the URL. If the failure reason shows `ERR_TUNNEL_CONNECTION_FAILED`, the proxy provider may refuse the website. Use `RESIDENTIAL_ISP`. |
 | `PAGE_LOAD_TIMEOUT` | Page load timed out | The page didn't finish loading in time. | Check the URL, or retry if the site is slow. |
 | `ELEMENT_STATE_TIMEOUT` | Element never became ready | An element never became visible or clickable. | Describe the element better, or add a wait. |
 | `AUTH_FAILURE` | Login failed | The site rejected the login or a 2FA step. | See [Login and 2FA](#login-and-2fa). |

@@ -62,7 +62,8 @@ type Props = {
    * Pass a stable (e.g. module-level) reference to avoid editor churn.
    */
   extraExtensions?: Extension[];
-} & Pick<React.HTMLAttributes<HTMLDivElement>, "aria-required">;
+} & Pick<React.ComponentProps<typeof CodeMirror>, "basicSetup"> &
+  Pick<React.HTMLAttributes<HTMLDivElement>, "aria-required">;
 
 const fullHeightExtension = EditorView.theme({
   "&": { height: "100%" },

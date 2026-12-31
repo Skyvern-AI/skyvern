@@ -45,6 +45,7 @@ from skyvern.forge.sdk.db.models import (
     WorkflowRunParameterModel,
     WorkflowScheduleModel,
 )
+from skyvern.forge.sdk.db.unstored_run_texts import recall
 from skyvern.forge.sdk.ember.context import TurnNarrativePayload
 from skyvern.forge.sdk.encrypt import encryptor
 from skyvern.forge.sdk.encrypt.base import EncryptMethod, TokenDecryptionError
@@ -448,6 +449,8 @@ def convert_to_task(
         # The final recording match's claim is row bookkeeping, read only by the task repository's guarded writers.
         failure_category=without_final_har_user_match(task_obj.failure_category),
     )
+    if unstored := recall(task_obj.task_id, task_obj.task_id):
+        task = task.model_copy(update=unstored)
     return task
 
 
@@ -464,6 +467,7 @@ def convert_to_task_v2(task_v2_model: TaskV2Model, debug_enabled: bool = False) 
     task_v2_data["webhook_callback_url"] = _unless_removed(task_v2_model.webhook_callback_url)
     #  Deserialize proxy_location FIRST (string → GeoTarget), otherwise model_validate will fail for city/state proxy selections
     task_v2_data["proxy_location"] = deserialize_proxy_location(task_v2_model.proxy_location)
+    task_v2_data |= recall(task_v2_model.observer_cruise_id, task_v2_model.observer_cruise_id) or {}
     return TaskV2.model_validate(task_v2_data)
 
 
@@ -552,7 +556,7 @@ def convert_to_step(step_model: StepModel, debug_enabled: bool = False) -> Step:
         created_at=step_model.created_at,
         modified_at=step_model.modified_at,
         status=StepStatus(step_model.status),
-        output=step_model.output,
+        output=recall(step_model.task_id, step_model.step_id) or step_model.output,
         order=step_model.order,
         is_last=step_model.is_last,
         retry_index=step_model.retry_index,
@@ -1155,7 +1159,8 @@ def convert_to_workflow_run_block(
         continue_on_failure=workflow_run_block_model.continue_on_failure,
         failure_reason=workflow_run_block_model.failure_reason,
         final_url=workflow_run_block_model.final_url,
-        finish_reason=workflow_run_block_model.finish_reason,
+        finish_reason=recall(workflow_run_block_model.task_id, workflow_run_block_model.workflow_run_block_id)
+        or workflow_run_block_model.finish_reason,
         error_codes=workflow_run_block_model.error_codes or [],
         engine=workflow_run_block_model.engine,
         task_id=workflow_run_block_model.task_id,
@@ -1285,8 +1290,8 @@ def hydrate_action(action_model: ActionModel, empty_element_id: bool = False) ->
     }
 
     model_timestamp_fields = _MODEL_TIMESTAMP_FIELDS
-    if action_model.action_json:
-        for key, value in action_model.action_json.items():
+    if action_json := recall(action_model.task_id, action_model.action_id) or action_model.action_json:
+        for key, value in action_json.items():
             if value is not None and key not in model_timestamp_fields:
                 action_data[key] = value
 

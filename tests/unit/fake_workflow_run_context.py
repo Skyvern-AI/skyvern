@@ -9,7 +9,7 @@ from __future__ import annotations
 
 from typing import Any
 
-from skyvern.forge.sdk.workflow.context_manager import BlockOutcome, WorkflowRunContext
+from skyvern.forge.sdk.workflow.context_manager import BlockOutcome, TrueCondition, WorkflowRunContext
 
 
 class FakeWorkflowRunContext:
@@ -25,6 +25,7 @@ class FakeWorkflowRunContext:
         self.values = dict(values)
         self.secrets = secrets or {}
         self.login_identifier_secret_ids: set[str] = set()
+        self.username_secret_ids: set[str] = set()
         self._platform_smtp_secret_ids: dict[str, str] = {}
         self.include_secrets_in_templates = include_secrets_in_templates
         self.blocks_metadata: dict[str, dict[str, Any]] = {
@@ -39,6 +40,7 @@ class FakeWorkflowRunContext:
         self.browser_session_id: str | None = None
         self.workflow_run_outputs: dict[str, Any] = dict(workflow_run_outputs or {})
         self.block_outcomes: dict[str, BlockOutcome] = {}
+        self.true_condition: TrueCondition | None = None
         self.carried_block_labels: set[str] = set()
         self.succeeded_code_block_labels: set[str] = set()
         self.parameters: dict[str, Any] = {}
@@ -98,3 +100,5 @@ class FakeWorkflowRunContext:
     record_block_outcome = WorkflowRunContext.record_block_outcome
     get_block_outcome = WorkflowRunContext.get_block_outcome
     mask_secrets_in_data = WorkflowRunContext.mask_secrets_in_data
+    mask_secrets_in_output = WorkflowRunContext.mask_secrets_in_output
+    secrets_hidden_in_output = WorkflowRunContext.secrets_hidden_in_output

@@ -1754,6 +1754,8 @@ async def skyvern_screenshot(
         mime="image/png",
         session_id=ctx.session_id,
     )
+    path = artifact.path if artifact else None
+    artifacts = [artifact] if artifact else None
 
     viewport = (
         {"viewport": {"width": result.viewport_css_px[0], "height": result.viewport_css_px[1]}}
@@ -1766,7 +1768,7 @@ async def skyvern_screenshot(
             "skyvern_screenshot",
             browser_context=ctx,
             data={
-                "path": artifact.path,
+                "path": path,
                 "inline": True,
                 "data": data_b64,
                 "mime": "image/png",
@@ -1774,7 +1776,7 @@ async def skyvern_screenshot(
                 "sdk_equivalent": "await page.screenshot()",
                 **viewport,
             },
-            artifacts=[artifact],
+            artifacts=artifacts,
             timing_ms=timer.timing_ms,
             warnings=["Inline mode increases token usage"],
         )
@@ -1782,9 +1784,12 @@ async def skyvern_screenshot(
     return action_result(
         "skyvern_screenshot",
         browser_context=ctx,
-        data={"path": artifact.path, "sdk_equivalent": "await page.screenshot(path='screenshot.png')", **viewport},
-        artifacts=[artifact],
+        data={"path": path, "sdk_equivalent": "await page.screenshot(path='screenshot.png')", **viewport},
+        artifacts=artifacts,
         timing_ms=timer.timing_ms,
+        warnings=None
+        if artifact
+        else ["Skyvern stores no screenshots for this organization. Set inline=true to get the image."],
     )
 
 

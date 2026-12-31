@@ -16,7 +16,7 @@ from skyvern.forge.sdk.core import skyvern_context
 from skyvern.forge.sdk.core.skyvern_context import action_for_multi_field_totp_persistence
 from skyvern.forge.sdk.db.agent_db import AgentDB
 from skyvern.forge.sdk.db.models import TaskModel, WorkflowRunBlockModel
-from skyvern.forge.sdk.workflow.context_manager import WorkflowContextManager, WorkflowRunContext
+from skyvern.forge.sdk.workflow.context_manager import TrueCondition, WorkflowContextManager, WorkflowRunContext
 from skyvern.forge.taskv3.earlier_blocks import read_block_record
 from skyvern.forge.taskv3.goal_composition import (
     DETAILS_WITHHELD,
@@ -39,7 +39,8 @@ async def test_a_block_is_told_its_own_attempts_blocks_by_loop_pass_and_no_secre
     sqlite_engine: AsyncEngine, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     """Catches a secret, a typed text, or an API's answer in a later block's prompt, a missing submit of a try, of a
-    code block's AI fallback, or of an agent step, an old attempt's submit, a wrong pass, or a list without any action
+    code block's AI fallback, or of an agent step, an old attempt's submit, a wrong pass, the actions of one block told
+    as another's beside the condition that led to this block, a condition told unchecked, or a list without any action
     because a long run has more on record than the check for parts of a number gets through."""
     ids: dict[str, Any] = {"organization_id": "o_1", "workflow_run_id": "wr_1"}
     database = AgentDB("sqlite+aiosqlite://", db_engine=sqlite_engine)
@@ -168,7 +169,8 @@ async def test_a_block_is_told_its_own_attempts_blocks_by_loop_pass_and_no_secre
 
     task = await database.tasks.get_task("tsk_11_1", organization_id="o_1")
     assert task is not None
-    record = await read_block_record(task)
+    condition = TrueCondition("route", "save_row", "Rows are left", MagicMock(), "https://a.test")
+    record = await read_block_record(task, condition)
 
     assert record is not None
     assert record.passes == (LoopPass("each_row", 2),)
@@ -197,12 +199,13 @@ async def test_a_block_is_told_its_own_attempts_blocks_by_loop_pass_and_no_secre
         "#floor",
         "2026-05-06",
         "Saved [typed text].",
+        'whether this is true: "Rows are left"',
         REPORT_WITHHELD,
     ]
     assert not [value for value in shown if value not in prompt]
 
     monkeypatch.setattr(skyvern_context, "_PART_CHECK_STEPS", 0)
-    prompt = compose_goal("Save the row.", GoalDirectives(earlier_blocks=await read_block_record(task)))
+    prompt = compose_goal("Save the row.", GoalDirectives(earlier_blocks=await read_block_record(task, condition)))
     assert not [value for value in hidden + reports + keys + shown[:-1] if value in prompt]
     assert f"Typed into a text field; Clicked an element; Clicked an element; {DETAILS_WITHHELD}. It ended" in prompt
 

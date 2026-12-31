@@ -99,6 +99,7 @@ from skyvern.webeye.cdp_download_interceptor import (
     browser_saved_download_name,
     monitor_saved_download_name,
 )
+from skyvern.webeye.cdp_retry import connect_over_checked_cdp_address
 from skyvern.webeye.dialog_handler import set_dialog_handler
 from skyvern.webeye.display_recorder import (
     DisplayRecorderAcquisition,
@@ -326,7 +327,11 @@ async def _capture_seed_profile_state(
         browser_artifacts.mark_seed_capture_failed()
 
 
-def set_browser_console_log(browser_context: BrowserContext, browser_artifacts: BrowserArtifacts) -> None:
+def set_browser_console_log(
+    browser_context: BrowserContext, browser_artifacts: BrowserArtifacts, organization_id: str | None = None
+) -> None:
+    if not BrowserContextFactory.may_record(organization_id):
+        return
     if browser_artifacts.browser_console_log_path is None:
         log_folder = get_current_run_dir(settings.LOG_PATH) or f"{settings.LOG_PATH}/{datetime.utcnow():%Y-%m-%d}"
         log_path = f"{log_folder}/{uuid.uuid4()}.log"
@@ -905,7 +910,14 @@ class BrowserContextFactory:
         return str(uuid.uuid4())
 
     @staticmethod
-    def records_har() -> bool:
+    def may_record(organization_id: str | None = None) -> bool:
+        context = current()
+        return app.AGENT_FUNCTION.may_record_runs(organization_id or (context.organization_id if context else None))
+
+    @staticmethod
+    def records_har(organization_id: str | None = None) -> bool:
+        if not BrowserContextFactory.may_record(organization_id):
+            return False
         if settings.BROWSER_HAR_RECORDING_ENABLED:
             return True
         context = current()
@@ -937,12 +949,18 @@ class BrowserContextFactory:
         cdp_port: int | None = None,
         extra_http_headers: dict[str, str] | None = None,
         timezone_id: str | None = None,
+        organization_id: str | None = None,
+        may_record: bool | None = None,
     ) -> dict[str, Any]:
+        if may_record is None:
+            may_record = BrowserContextFactory.may_record(organization_id)
         # Inside a run, its recordings and HAR go in <root>/<org>/<run>, which the run's teardown deletes.
         today = datetime.utcnow().strftime("%Y-%m-%d")
-        video_dir = get_current_run_dir(settings.VIDEO_PATH) or f"{settings.VIDEO_PATH}/{today}"
+        video_dir: str | None = None
+        if may_record:
+            video_dir = get_current_run_dir(settings.VIDEO_PATH) or f"{settings.VIDEO_PATH}/{today}"
         har_dir: str | None = None
-        if BrowserContextFactory.records_har():
+        if may_record and BrowserContextFactory.records_har(organization_id):
             har_folder = get_current_run_dir(settings.HAR_PATH) or f"{settings.HAR_PATH}/{today}"
             har_dir = f"{har_folder}/{BrowserContextFactory.get_subdir()}.har"
 
@@ -987,7 +1005,7 @@ class BrowserContextFactory:
             },
             "extra_http_headers": sanitize_browser_headers(extra_http_headers),
         }
-        if settings.BROWSER_RECORDING_WIDTH and settings.BROWSER_RECORDING_HEIGHT:
+        if may_record and settings.BROWSER_RECORDING_WIDTH and settings.BROWSER_RECORDING_HEIGHT:
             args["record_video_size"] = {
                 "width": settings.BROWSER_RECORDING_WIDTH,
                 "height": settings.BROWSER_RECORDING_HEIGHT,
@@ -1125,7 +1143,11 @@ class BrowserContextFactory:
                     )
                     await _capture_seed_profile_state(browser_context, browser_artifacts, kwargs)
             if settings.BROWSER_LOGS_ENABLED:
-                set_browser_console_log(browser_context=browser_context, browser_artifacts=browser_artifacts)
+                set_browser_console_log(
+                    browser_context=browser_context,
+                    browser_artifacts=browser_artifacts,
+                    organization_id=profile_org_id,
+                )
             # Playwright popup/page video is the ONLY producer of video_artifacts here, so register it whenever no
             # whole-display recorder was acquired (an eligible-but-refused acquisition must still fall back). Gate
             # on the attach-only WORKER mode, not BROWSER_TYPE (Playwright records a connect_over_cdp context it
@@ -1524,6 +1546,7 @@ async def _create_headless_chromium(
             apply_download_behaviour=True,
             validate_browser_address=True,
             download_binding=_resolve_download_binding(kwargs),
+            organization_id=cast(str | None, kwargs.get("organization_id")),
         )
 
     # Check for browser_profile_id and load from storage if available
@@ -1567,6 +1590,7 @@ async def _create_headless_chromium(
         cdp_port=cdp_port,
         extra_http_headers=extra_http_headers,
         timezone_id=cast(str | None, kwargs.get("timezone_id")),
+        organization_id=organization_id_for_profile,
     )
     browser_args.update(
         {
@@ -1654,6 +1678,7 @@ async def _create_headful_chromium(
             apply_download_behaviour=True,
             validate_browser_address=True,
             download_binding=_resolve_download_binding(kwargs),
+            organization_id=cast(str | None, kwargs.get("organization_id")),
         )
 
     # Check for browser_profile_id and load from storage if available
@@ -1697,6 +1722,7 @@ async def _create_headful_chromium(
         cdp_port=cdp_port,
         extra_http_headers=extra_http_headers,
         timezone_id=cast(str | None, kwargs.get("timezone_id")),
+        organization_id=organization_id_for_profile,
     )
     browser_args.update(
         {
@@ -1831,6 +1857,7 @@ async def _create_cdp_connection_browser(
             apply_download_behaviour=True,
             validate_browser_address=not kwargs.get("browser_address_is_local_proxy"),
             download_binding=_resolve_download_binding(kwargs),
+            organization_id=cast(str | None, kwargs.get("organization_id")),
         )
 
     # Default with no per-run address: attach to an already-running or configured remote CDP endpoint
@@ -1896,6 +1923,7 @@ async def _create_cdp_connection_browser(
         extra_http_headers=extra_http_headers,
         cdp_connect_headers=cdp_connect_headers,
         validate_browser_address=False,
+        organization_id=cast(str | None, kwargs.get("organization_id")),
     )
     # Only a Chrome started here and dialed at its own debugging endpoint is this invocation's browser.
     if spawn_args is not None and _dials_spawned_chrome(settings.BROWSER_REMOTE_DEBUGGING_URL):
@@ -1923,11 +1951,13 @@ async def _connect_to_cdp_browser(
     apply_download_behaviour: bool = False,
     validate_browser_address: bool = True,
     download_binding: DownloadBinding = DownloadBinding.RUN_DIR,
+    organization_id: str | None = None,
 ) -> tuple[BrowserContext, BrowserArtifacts, BrowserCleanupFunc]:
     parsed_headers = parse_extra_headers(extra_http_headers)
 
     browser_args = BrowserContextFactory.build_browser_args(
-        extra_http_headers=parsed_headers.headers if parsed_headers.headers else None
+        extra_http_headers=parsed_headers.headers if parsed_headers.headers else None,
+        organization_id=organization_id,
     )
 
     browser_artifacts = BrowserContextFactory.build_browser_artifacts(
@@ -1946,13 +1976,21 @@ async def _connect_to_cdp_browser(
         per_row_headers=cdp_connect_headers,
         managed_host_header=build_cdp_connect_headers(settings.BROWSER_REMOTE_DEBUGGING_HOST_HEADER) or {},
     )
-    browser = await _connect_over_cdp_with_diagnostics(
-        playwright,
-        remote_browser_url,
-        headers=cdp_headers or None,
-        timeout_ms=settings.BROWSER_CDP_CONNECT_TIMEOUT_MS,
-        validate_browser_address=validate_browser_address,
-    )
+    if validate_browser_address and settings.ENABLE_URL_VALIDATION:
+        browser = await connect_over_checked_cdp_address(
+            playwright,
+            remote_browser_url,
+            headers=cdp_headers or None,
+            timeout_ms=settings.BROWSER_CDP_CONNECT_TIMEOUT_MS,
+        )
+    else:
+        browser = await _connect_over_cdp_with_diagnostics(
+            playwright,
+            remote_browser_url,
+            headers=cdp_headers or None,
+            timeout_ms=settings.BROWSER_CDP_CONNECT_TIMEOUT_MS,
+            validate_browser_address=validate_browser_address,
+        )
 
     if apply_download_behaviour and DownloadBinding.is_session_owned(download_binding):
         # Provider-owned remote binding: preserve the provider-selected destination. Re-sending a

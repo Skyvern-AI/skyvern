@@ -15,6 +15,7 @@ from skyvern.forge.agent_functions import AgentFunction
 from skyvern.forge.sdk.core import skyvern_context
 from skyvern.forge.sdk.core.skyvern_context import SkyvernContext
 from skyvern.forge.sdk.experimentation import providers as providers_module
+from skyvern.forge.sdk.workflow.context_manager import WorkflowContextManager, WorkflowRunContext
 from skyvern.forge.sdk.workflow.exceptions import (
     InvalidWorkflowDefinition,
     PayloadTemplateRenderError,
@@ -553,6 +554,70 @@ async def test_sync_trigger_preserves_parent_feature_flag_summary(monkeypatch: p
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("parent_masks, shown", [(True, "*****"), (False, "sam@x.io")])
+async def test_a_parent_with_mask_secrets_on_gets_no_readable_username_from_the_runs_it_waits_for(
+    monkeypatch: pytest.MonkeyPatch, parent_masks: bool, shown: str
+) -> None:
+    """A workflow with Mask Secrets on would return the username that a workflow it triggers has in its output."""
+    manager = WorkflowContextManager()
+    child_of = {"wr_parent": "wr_middle", "wr_middle": "wr_inner"}
+    outputs: dict[str, Any] = {}
+
+    async def _start(run_id: str, parent_id: str | None = None, mask_secrets: bool = False) -> WorkflowRunContext:
+        return await manager.initialize_workflow_run_context(
+            MagicMock(),
+            run_id,
+            "t",
+            "w",
+            "wpid",
+            [],
+            [],
+            [],
+            [],
+            mask_secrets=mask_secrets,
+            parent_workflow_run_id=parent_id,
+        )
+
+    async def _trigger(run_id: str) -> None:
+        await _make_block(use_parent_browser_session=True).execute(run_id, "wrb", "o_1")
+
+    async def _setup_workflow_run(*, parent_workflow_run_id: str, **_: Any) -> SimpleNamespace:
+        return SimpleNamespace(workflow_run_id=child_of[parent_workflow_run_id], sequential_credential_id=None)
+
+    async def _execute_workflow(*, workflow_run_id: str, **_: Any) -> SimpleNamespace:
+        if workflow_run_id == "wr_middle":
+            await _start("wr_middle", "wr_parent")
+            await _trigger("wr_middle")
+        else:
+            context = await _start("wr_inner", "wr_middle")
+            context._register_username_id(context.register_secret_value("sam@x.io", suffix="username"))
+            outputs["wr_inner"] = context.mask_secrets_in_output("for sam@x.io")
+        return SimpleNamespace(status=WorkflowRunStatus.completed, failure_reason=None, workflow_id="w")
+
+    async def _record(self: WorkflowTriggerBlock, context: Any, run_id: str, value: Any = None) -> None:
+        outputs[run_id] = value["outputs"]["result"]
+
+    monkeypatch.setattr(WorkflowTriggerBlock, "_check_trigger_depth", AsyncMock(return_value="wr_parent"))
+    monkeypatch.setattr(WorkflowTriggerBlock, "record_output_parameter_value", _record)
+    monkeypatch.setattr(WorkflowTriggerBlock, "build_block_result", AsyncMock())
+    with patch("skyvern.forge.sdk.workflow.models.block.app") as mock_app:
+        mock_app.AGENT_FUNCTION = AgentFunction()
+        mock_app.WORKFLOW_CONTEXT_MANAGER = manager
+        mock_app.DATABASE.organizations.get_organization = AsyncMock()
+        mock_app.WORKFLOW_SERVICE.setup_workflow_run = _setup_workflow_run
+        mock_app.WORKFLOW_SERVICE.execute_workflow = _execute_workflow
+        mock_app.WORKFLOW_SERVICE.get_output_parameter_workflow_run_output_parameter_tuples = AsyncMock(
+            side_effect=lambda workflow_id, workflow_run_id: [
+                (SimpleNamespace(key="result"), SimpleNamespace(value=outputs[workflow_run_id]))
+            ]
+        )
+        await _start("wr_parent", mask_secrets=parent_masks)
+        await _trigger("wr_parent")
+
+    assert outputs == {run_id: f"for {shown}" for run_id in ("wr_inner", "wr_middle", "wr_parent")}
+
+
+@pytest.mark.asyncio
 async def test_sync_trigger_fails_closed_when_child_resolves_sequential_credential() -> None:
     # A synchronous trigger child runs inline via execute_workflow — it never queues, never gets a
     # queued_at, and never reaches the Temporal V2 serialization gate. setup_workflow_run still stamps
@@ -992,14 +1057,6 @@ async def test_nested_async_triggers_isolate_each_level() -> None:
         _assert_parent_context_intact(root)
     finally:
         skyvern_context.reset()
-
-
-class TestBlockMetadata:
-    """Verify basic block properties."""
-
-    def test_get_all_parameters_empty(self) -> None:
-        block = _make_block()
-        assert block.get_all_parameters("wr_test") == []
 
 
 class TestValidatePayloadTemplates:

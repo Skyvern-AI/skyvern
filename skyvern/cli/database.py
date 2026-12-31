@@ -4,14 +4,23 @@ import subprocess
 import time
 from pathlib import Path
 from typing import Any, Optional
+from urllib.parse import urlparse
 
+from dotenv import dotenv_values
 from rich.panel import Panel
 from rich.progress import Progress, SpinnerColumn, TextColumn
 from rich.prompt import Confirm
 
+from skyvern.utils.env_paths import BACKEND_ENV_BASENAMES, EnvIntent, resolve_backend_env_path
+
+from .commands._output import output_error
+from .commands._tty import own_env_values, questions_off
 from .console import console
 from .docs import DOCS_URL
 from .llm_setup import DEFAULT_POSTGRES_DATABASE_STRING, update_or_add_env_var
+
+# `.env.example` names the same database without the port.
+_LOCAL_DATABASE_STRINGS = (DEFAULT_POSTGRES_DATABASE_STRING, "postgresql+psycopg://skyvern@localhost/skyvern")
 
 
 def capture_setup_event(
@@ -63,14 +72,19 @@ def is_postgres_running() -> bool:
     return False
 
 
+def _no_password_prompt(command: str) -> str:
+    """PostgreSQL's commands ask for a password on the terminal themselves, unless they get --no-password."""
+    return command.replace(" ", " --no-password ", 1) if questions_off() else command
+
+
 def role_and_database_ready(user: str, dbname: str) -> bool:
-    _, code = run_command(f'psql {dbname} -U {user} -c "\\q"', check=False)
+    _, code = run_command(_no_password_prompt(f'psql {dbname} -U {user} -c "\\q"'), check=False)
     return code == 0
 
 
 def _role_exists_via_catalog(user: str) -> bool:
     output, code = run_command(
-        f"psql postgres -tAc \"SELECT 1 FROM pg_roles WHERE rolname='{user}'\"",
+        _no_password_prompt(f"psql postgres -tAc \"SELECT 1 FROM pg_roles WHERE rolname='{user}'\""),
         check=False,
     )
     return code == 0 and output is not None and "1" in output
@@ -78,7 +92,7 @@ def _role_exists_via_catalog(user: str) -> bool:
 
 def _database_exists_via_catalog(dbname: str) -> bool:
     output, code = run_command(
-        f"psql postgres -tAc \"SELECT 1 FROM pg_database WHERE datname='{dbname}'\"",
+        _no_password_prompt(f"psql postgres -tAc \"SELECT 1 FROM pg_database WHERE datname='{dbname}'\""),
         check=False,
     )
     return code == 0 and output is not None and "1" in output
@@ -92,7 +106,7 @@ def create_database_and_user() -> None:
     else:
         console.print("  Creating role 'skyvern'...")
         result = subprocess.run(
-            ["createuser", "skyvern"],
+            _no_password_prompt("createuser skyvern").split(),
             check=False,
             capture_output=True,
             text=True,
@@ -115,7 +129,7 @@ def create_database_and_user() -> None:
     else:
         console.print("  Creating database 'skyvern'...")
         result = subprocess.run(
-            ["createdb", "skyvern", "-O", "skyvern"],
+            _no_password_prompt("createdb skyvern -O skyvern").split(),
             check=False,
             capture_output=True,
             text=True,
@@ -170,10 +184,34 @@ def _notice_open_container() -> None:
         )
 
 
+def _stop_at_database_of_another_file(env_path: Path) -> None:
+    """The migration reads these files too, and nobody is there to see which database it would change."""
+    for basename in reversed(BACKEND_ENV_BASENAMES[1:]):
+        other = env_path.with_name(basename)
+        # The settings read a name in any letter case.
+        values = {name.upper(): value for name, value in dotenv_values(other).items()}
+        if database_string := values.get("DATABASE_STRING"):
+            host = urlparse(database_string).hostname or "this computer"
+            output_error(
+                f"{other} names a database on {host}. It isn't used while questions are turned off.",
+                hint=f"Pass the database with --database-string, or set DATABASE_STRING in {env_path}",
+            )
+
+
 def setup_postgresql(no_postgres: bool = False, *, env_path: Path | str | None = None) -> None:
     """Set up PostgreSQL database for Skyvern."""
     console.print(Panel("[bold cyan]PostgreSQL Setup[/bold cyan]", border_style="blue"))
     capture_setup_event("database-start")
+
+    env_path = Path(env_path or resolve_backend_env_path(intent=EnvIntent.SERVER))
+    own_database = own_env_values(env_path).get("DATABASE_STRING") if questions_off() else None
+    if own_database:
+        # Without this, the migration follows .env.staging and .env.prod before the chosen file.
+        os.environ["DATABASE_STRING"] = own_database
+    if own_database and own_database not in _LOCAL_DATABASE_STRINGS:
+        console.print("✅ [green]Using the DATABASE_STRING from your environment or .env file.[/green]")
+        capture_setup_event("database-complete", success=True, extra_data={"source": "existing"})
+        return
 
     if command_exists("psql") and is_postgres_running():
         console.print("✨ [green]PostgreSQL is already running locally.[/green]")
@@ -186,6 +224,9 @@ def setup_postgresql(no_postgres: bool = False, *, env_path: Path | str | None =
         capture_setup_event("database-complete", success=True, extra_data={"source": "local"})
         _notice_open_container()
         return
+
+    if questions_off() and not own_database:
+        _stop_at_database_of_another_file(env_path)
 
     if no_postgres:
         console.print("[yellow]Skipping PostgreSQL container setup as requested.[/yellow]")

@@ -87,6 +87,8 @@ from skyvern.forge.sdk.ember.build_test_outcome import (
     MISSED_FIXED_IP,
     OBSERVED_BLOCK_END_URLS_UNREPORTABLE,
     OBSERVED_BLOCK_END_URLS_WITHHELD,
+    SCREENSHOT_OMITTED_NOT_KEPT,
+    SCREENSHOTS_NOT_KEPT,
     SOLVER_ATTEMPT_KEY,
     UPSTREAM_OUTPUTS_NOT_SUPPLIED_KEY,
     BuildTestEvidencePacket,
@@ -354,6 +356,7 @@ from skyvern.forge.sdk.workflow.models.parameter import (
     WorkflowParameterType,
     is_sensitive_workflow_parameter,
 )
+from skyvern.forge.sdk.workflow.models.tags import event_inputs_tag
 from skyvern.forge.sdk.workflow.models.workflow import (
     EMBER_TEST_WORKFLOW_CREATOR,
     Workflow,
@@ -429,11 +432,13 @@ from .frontier import (
     _workflow_with_runtime_block_goal_context,
     _workflow_with_runtime_frontier_anchor,
     _workflow_with_runtime_frontier_starter_url_seed,
+    can_open_a_page,
     first_steps_on_the_page,
     plan_restored_request,
     recheck_suffix_outputs,
     refused_verified_source,
     resumes_with_other_inputs,
+    run_state_used,
     upstream_outputs_not_supplied,
     whole_request_outputs,
 )
@@ -1200,12 +1205,15 @@ async def _attach_failed_block_screenshots(
     screenshots = await asyncio.gather(
         *(_fetch_failed_block_screenshot_b64(block, organization_id) for block, _ in failed),
     )
+    keeps_screenshots = app.AGENT_FUNCTION.may_record_runs(organization_id)
     for (block, block_result), b64 in zip(failed, screenshots):
         if b64 is not None:
             block_result["screenshot_b64"] = b64
         if block.final_url:
             block_result["final_url"] = block.final_url
-        if b64 is None and not block.final_url:
+        if b64 is None and not keeps_screenshots:
+            block_result["at_failure_evidence"] = SCREENSHOTS_NOT_KEPT
+        elif b64 is None and not block.final_url:
             # "not available" rather than "not persisted": a retrieval failure leaves the same empty
             # hand as a block that never captured anything, and asserting the stronger claim told the
             # model the page was unobservable when its frame was sitting in the artifact store.
@@ -2526,6 +2534,8 @@ class _RunExecution:
     saved_profile_not_loaded: SavedProfileNotLoaded | None = None
     workflow_proxy_not_used: SavedProfileNotLoaded | None = None
     earlier_steps_not_run: str | None = None
+    state_used_by: list[str] = dataclass_field(default_factory=list)
+    browser_used_by: list[str] = dataclass_field(default_factory=list)
     proposal_owner_turn_id: str | None = None
     proposal_revision: int | None = None
     outcome: RecordedRunOutcome | None = None
@@ -2615,7 +2625,10 @@ class _ExecutionResult(dict[str, Any]):
             data["browser_start"] = {
                 **data.get("browser_start", {}),
                 "earlier_steps_not_run": execution.earlier_steps_not_run,
+                "state_used_by": execution.state_used_by,
             }
+        if execution.saved_profile_not_loaded or execution.workflow_proxy_not_used or execution.missed_fixed_ip:
+            data["browser_start"] = {**data.get("browser_start", {}), "browser_used_by": execution.browser_used_by}
 
 
 def _record_completed_run_outputs(
@@ -3899,7 +3912,7 @@ async def _bind_origin_run_redaction_registry(
         parameters=dict(serialized),
         contains_sensitive_values=bool(sensitive_parameter_keys or credential_ids),
         contains_all_sensitive_values=not awaiting_runtime_secret_values,
-        # A password that the run makes for a new account is known only from the handoff.
+        # A password that the run makes for an account is known only from the handoff.
         awaiting_runtime_secret_values=awaiting_runtime_secret_values or can_make_password,
         artifact_parameters=dict(serialized_artifact_parameters),
         secret_field_values=tuple(dict.fromkeys(secret_field_values)),
@@ -3938,7 +3951,7 @@ async def _complete_origin_run_redaction_registry_from_runtime(
         parameters["copilot_run_runtime_secret_values"] = tuple(sorted(runtime_secret_values))
         artifact_parameters["copilot_run_runtime_secret_values"] = tuple(sorted(runtime_secret_values))
         if registry.browser_session_id:
-            # A run that got no secret carries one all the same once it made a password for a new account.
+            # A run that got no secret carries one all the same once it made a password for an account.
             ctx.secret_run_browser_session_ids.add(registry.browser_session_id)
     for value in registry.secret_field_values:
         register_secret_field_value(ctx, value, session_id=registry.browser_session_id)
@@ -5512,6 +5525,8 @@ async def _run_blocks_with_minted_browser_claim(
             parameter_values=data,
         )
     profile_not_loaded = saved_profile.not_loaded
+    if explicit_blank and not loads_saved_profile and profile_not_loaded == SavedProfileNotLoaded.LOOKUP_FAILED:
+        profile_not_loaded = SavedProfileNotLoaded.BLANK_BROWSER_REQUESTED
     run_proxy_location: ProxyLocationInput = snapshot.workflow.proxy_location
     if run_proxy_location is None and settings.RUNTIME_PROXY_DEFAULT_NONE_ENABLED:
         run_proxy_location = runtime_proxy_location(None)
@@ -5525,6 +5540,20 @@ async def _run_blocks_with_minted_browser_claim(
             and not await _chat_browser_matches(ctx, snapshot.workflow, seed_profile_id, fixed_ip)
         )
     )
+    left_out_blocks = get_all_blocks(
+        [
+            block
+            for block in get_all_blocks(top_level_blocks)
+            if block.label in block_labels and block.label not in labels_to_execute
+        ]
+    )
+    left_out_state = {run_state_used(block, snapshot.workflow) for block in left_out_blocks} - {None}
+    state_used = {
+        block.label: used
+        for block in get_all_blocks(executing_blocks)
+        if (used := run_state_used(block, snapshot.workflow))
+    }
+    execution.browser_used_by = [label for label, used in state_used.items() if used == "browser"]
     page_expected: bool | None = None
     page_steps: dict[str, bool] = {}
     if not starts_at_workflow_head:
@@ -5614,6 +5643,18 @@ async def _run_blocks_with_minted_browser_claim(
         if not _run_starts_at_workflow_head(
             block_labels[0], _executable_workflow_block_labels(workflow.workflow_definition)
         ):
+            if (
+                refused_resume_outputs is None
+                and not planner_needs_whole_request
+                and not runs_on_chat_page
+                and not any(map(can_open_a_page, left_out_blocks))
+                # A step that opens its own page can still need a file that one of them leaves.
+                and (page_expected or "files" not in left_out_state)
+            ):
+                # They would repeat their effects without giving the later steps a page.
+                return _WholeRequestRefusal(
+                    "page_left_out", "it starts on an empty page and none of the steps left out opens another."
+                )
             return []
         # A test from the first step does not start without the workflow's profile and fixed IP.
         profile = saved_profile
@@ -5653,6 +5694,8 @@ async def _run_blocks_with_minted_browser_claim(
         left_out = ", ".join(label for label in block_labels if label not in labels_to_execute)
         reason = whole.text.rstrip(".")
         execution.earlier_steps_not_run = f"The whole request could not start: {reason}. Steps left out: {left_out}"
+        if left_out_state:
+            execution.state_used_by = list(state_used)
         # What passes without the steps before it proves nothing about the whole workflow.
         start_provenance = "unanchored"
         lacks = whole.browser_lacks
@@ -6069,6 +6112,7 @@ async def _run_blocks_with_minted_browser_claim(
         )
 
         current_context = skyvern_context.current()
+        event_inputs = [key for key in reused_origin_input_keys if key in ctx.repair_origin_event_inputs]
 
         def prepare_run(workflow_run_id: str | None = None) -> Awaitable[WorkflowRun]:
             return workflow_service.prepare_workflow(
@@ -6089,6 +6133,7 @@ async def _run_blocks_with_minted_browser_claim(
                 created_by=EMBER_RUN_CREATOR,
                 requested_by=requesting_user_id(ctx.organization_id),
                 workflow_run_id=workflow_run_id,
+                event_inputs=event_inputs_tag(event_inputs) if event_inputs else None,
             )
 
         try:
@@ -6360,7 +6405,7 @@ async def _run_blocks_with_minted_browser_claim(
             origin_registry.contains_sensitive_values or origin_registry.awaiting_runtime_secret_values
         ):
             # A parallel tool call on this browser waits for the run: its one-time codes, worker-resolved
-            # secrets, and passwords for new accounts reach the scrubber only when it ends.
+            # secrets, and the passwords that it makes reach the scrubber only when it ends.
             run_session_lock = browser_session_lock(ctx, session_id=run_session_id)
             await run_session_lock.acquire()
             secret_run_session_lock = run_session_lock
@@ -9917,7 +9962,11 @@ def build_test_evidence_packet(
             screenshot_present = True
             screenshot_provenance = "data.blocks[].screenshot_b64"
     if not screenshot_present:
-        omission_notices.append("screenshot omitted: no final or failed-block screenshot was recorded.")
+        omission_notices.append(
+            SCREENSHOT_OMITTED_NOT_KEPT
+            if any(row.get("at_failure_evidence") == SCREENSHOTS_NOT_KEPT for row in block_rows)
+            else "screenshot omitted: no final or failed-block screenshot was recorded."
+        )
 
     unfinished_items = _packet_unfinished_items(
         ember_ctx,

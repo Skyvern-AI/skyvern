@@ -46,6 +46,7 @@ class RunFeedback(BaseModel):
     reason: str | None = None
     needs_support: bool = False
     submitted_by: str | None = None
+    keeps_reason: bool = Field(True, description="False when no typed reason is stored for the organization")
     created_at: datetime
     modified_at: datetime
 

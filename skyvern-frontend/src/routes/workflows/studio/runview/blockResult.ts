@@ -15,6 +15,7 @@ import {
   keptItems,
 } from "../../workflowRun/responseValueCaps";
 import { isEmptyRunValue } from "../runProjections";
+import type { RunNetwork } from "./failureTips";
 
 export type SheetResult = {
   rowCount: number;
@@ -85,6 +86,9 @@ export type PagedFile = {
 
 /** What a finished block read or made, the same shape for every kind of block. */
 export type BlockView = {
+  // Keep the original grouping for the large result. The card flattens single fields.
+  value?: unknown;
+  decidedBy?: string | null;
   // The short word on the block's row in the timeline.
   tag: string | null;
   sentence: string;
@@ -114,12 +118,22 @@ export type BlockSource = {
   parameters: ReadonlyArray<{ key: string }>;
   // The run lost the inbox that its login code goes to, so no advice on the code can help.
   mailboxNeedsReconnect: boolean;
+  // How the run went online. Null for a block that is shown without its run.
+  network: RunNetwork | null;
 };
 
 export type BlockReading = Partial<BlockView>;
 export type BlockReader = (source: BlockSource) => BlockReading;
 
 export const TOO_LARGE = "Too large to show";
+
+/** What stands in place of a result when a finished block has nothing to tell. */
+export const NOTHING_TOLD = {
+  done: "The action completed",
+  missing: "No output was saved for this block",
+  removed: "The output was removed by data retention",
+  tooLarge: "The output is too large to show",
+} as const;
 
 /** A block's settings. An App Action keeps the ones of its action among its inputs. */
 export function settingsOf({

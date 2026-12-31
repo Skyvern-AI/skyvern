@@ -49,7 +49,7 @@ async def test_connect_to_cdp_browser_stamps_marker(monkeypatch: pytest.MonkeyPa
 
     monkeypatch.setattr(
         factory_module,
-        "_connect_over_cdp_with_diagnostics",
+        "connect_over_checked_cdp_address",
         AsyncMock(return_value=fake_browser),
     )
 

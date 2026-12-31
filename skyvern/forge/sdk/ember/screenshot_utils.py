@@ -369,9 +369,14 @@ def _release_lease_held_by(ctx: CarriesPendingFrames, entry: ScreenshotEntry) ->
 
 def consume_screenshot_artifact(result: dict[str, Any]) -> bytes | None:
     data = result.get("data")
-    path = data.get("path") if isinstance(data, dict) else None
-    if not isinstance(path, str) or not path:
+    if not isinstance(data, dict):
         return None
+    path, inline = data.get("path"), data.get("data")
+    if not isinstance(path, str) or not path:
+        try:
+            return base64.b64decode(inline, validate=True) if isinstance(inline, str) and inline else None
+        except ValueError:
+            return None
     artifact = Path(path)
     try:
         return artifact.read_bytes()

@@ -1534,6 +1534,9 @@ function Workspace({
   const startDemonstration = useRecordingLauncherStore(
     (s) => s.startDemonstration,
   );
+  const demonstrationUnavailableReason = useRecordingLauncherStore(
+    (s) => s.demonstrationUnavailableReason,
+  );
   const getAppendInsertionPoint = useCallback(() => {
     return resolveAppendInsertionPoint(
       getNodes() as Array<AppNode>,
@@ -1581,6 +1584,15 @@ function Workspace({
   );
   const startRecordingAtEnd = useCallback(() => {
     if (!authoringActionAvailability.canRecordTask) return;
+    if (demonstrationUnavailableReason) {
+      toast({
+        title: "Could not start the demonstration",
+        description: demonstrationUnavailableReason,
+        duration: 10_000,
+      });
+      if (autoRecordRequested) requestAutoRecord(false);
+      return;
+    }
     if (!startDemonstration) {
       // The chat is still loading; the effect below starts the recording once it can.
       if (!autoRecordRequested) requestAutoRecord(true);
@@ -1599,6 +1611,7 @@ function Workspace({
     autoRecordRequested,
     requestAutoRecord,
     startDemonstration,
+    demonstrationUnavailableReason,
     getNodes,
   ]);
   // `/discover`'s "Demonstrate task" lands here with ?record=1; start once the browser is ready.

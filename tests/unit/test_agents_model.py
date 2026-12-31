@@ -44,6 +44,7 @@ from skyvern.forge.sdk.api.llm.agents_model import (
     model_attempt_telemetry_scope,
 )
 from skyvern.forge.sdk.api.llm.config_registry import LLMConfigRegistry
+from skyvern.forge.sdk.api.llm.model_input_capture import ModelCallObserver, ModelCallRecord
 from skyvern.forge.sdk.api.llm.prompt_cache_envelope import CacheableSystemInstructions
 from skyvern.forge.sdk.core.pending_operation import (
     _turn_operations,
@@ -2145,12 +2146,14 @@ async def test_a_failed_azure_primary_reaches_the_openai_hop_with_its_credential
 ) -> None:
     monkeypatch.setenv("OPENAI_BASE_URL", f"{responses_stub.base}/openai/v1")
     model_settings = _gpt_route_settings(primary, [_router_hop(hop_model)])
+    records: list[ModelCallRecord] = []
     with capture_logs() as logs:
         await _ember_model(
             model=primary,
             base_url=f"{responses_stub.base}/fail",
             api_key="azure-key",
             next_model_call_index=lambda: 1,
+            observer=ModelCallObserver(records.append, 1 << 20),
         ).get_response(
             system_instructions=_CACHED_PROMPT,
             input=_GPT_TOOL_HISTORY,
@@ -2172,6 +2175,15 @@ async def test_a_failed_azure_primary_reaches_the_openai_hop_with_its_credential
     assert azure_body["input"] == hop_body["input"]
     (usage,) = (entry for entry in logs if entry.get("log_code") == "model_usage")
     assert usage["gen_ai.provider.name"] == "openai"
+
+    await litellm.acompletion(
+        model="azure/responses/gpt-6.1-sol",
+        api_base=responses_stub.base,
+        api_key="azure-key",
+        messages=[{"role": "user", "content": "no cache markers"}],
+    )
+    assert [body.get("store") for *_, body in responses_stub.requests] == [False, False, False]
+    assert json.loads(records[0].attempts[0].envelope_json or "{}").get("store") is False
 
 
 @pytest.mark.asyncio

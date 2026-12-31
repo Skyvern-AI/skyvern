@@ -22,6 +22,8 @@ from rich.table import Table
 
 from skyvern.utils.env_paths import EnvIntent, read_backend_env_value
 
+from .commands._output import output_error
+from .commands._tty import questions_off
 from .console import console
 from .lazy import SkyvernTyperGroup
 from .setup_commands import (
@@ -59,7 +61,9 @@ profile_app = typer.Typer(cls=SkyvernTyperGroup, help="Manage saved Skyvern MCP 
 mcp_app.add_typer(profile_app, name="profile")
 LOG = structlog.get_logger(__name__)
 
+_ENV_SOURCE = "env/.env"
 _MANUAL_SOURCE_NAME = "Manual entry"
+_CLAUDE_CODE_PROJECT = "Claude Code (project)"
 _CLAUDE_DESKTOP = "Claude Desktop"
 _CODEX = "Codex"
 _OPENCODE = "OpenCode"
@@ -348,7 +352,7 @@ def _hermes_config_path() -> Path:
 def _switch_target_specs() -> list[SwitchTargetSpec]:
     specs = [
         SwitchTargetSpec("Claude Code (global)", _claude_code_global_config_path),
-        SwitchTargetSpec("Claude Code (project)", _claude_code_project_config_path),
+        SwitchTargetSpec(_CLAUDE_CODE_PROJECT, _claude_code_project_config_path),
         SwitchTargetSpec(_CLAUDE_DESKTOP, _claude_desktop_config_path),
         SwitchTargetSpec("Cursor", _cursor_config_path),
         SwitchTargetSpec("Windsurf", _windsurf_config_path),
@@ -454,7 +458,7 @@ def _new_entry_command(target: SwitchTarget) -> str:
         return f"openclaw mcp unset {target.entry_key} && skyvern setup openclaw"
     app = {
         "Claude Code (global)": "claude-code --global",
-        "Claude Code (project)": "claude-code --project",
+        _CLAUDE_CODE_PROJECT: "claude-code --project",
         _CLAUDE_DESKTOP: "claude",
     }.get(target.name, target.name.split(" ")[0].lower())
     return f"skyvern setup {app}"
@@ -508,7 +512,7 @@ def _collect_profile_choices(discovered: list[SwitchTarget]) -> list[ProfileChoi
             choices_by_key,
             label="Current environment",
             profile=env_profile,
-            source="env/.env",
+            source=_ENV_SOURCE,
         )
 
     for saved_profile in _list_profiles():
@@ -569,6 +573,18 @@ def _select_profile(profile_name: str | None, discovered: list[SwitchTarget]) ->
 
     console.print("\n[bold]Available switch sources[/bold]")
     console.print(table)
+
+    if questions_off():
+        # The entry of an app can come from a file of the current folder, and nobody is there to look at its address.
+        own = [choice.profile for choice in choices if choice.saved_name or _ENV_SOURCE in choice.sources]
+        if len(choices) != 1 or not own:
+            # With questions on, `profile save` takes the key and the address from the files of the current folder.
+            output_error(
+                "skyvern mcp switch needs to know which key to use, and questions are turned off.",
+                hint="Pass --profile NAME. To save the key of `skyvern login` under a name first, "
+                "run this in your home folder: skyvern mcp profile save NAME",
+            )
+        return own[0]
 
     selected = _ask_choice(
         "Choose a source number for the Skyvern API key/base URL",
@@ -695,6 +711,22 @@ def _print_discovery_results(discovered: list[SwitchTarget], missing: list[tuple
         console.print(f"[dim]Config not found: {missing_names}[/dim]")
 
 
+def _without_project_config(discovered: list[SwitchTarget]) -> list[SwitchTarget]:
+    """While questions are off, a config file of the current folder gets no key and offers none."""
+    project = next((target for target in discovered if target.name == _CLAUDE_CODE_PROJECT), None)
+    others = [target for target in discovered if target is not project]
+    if project and _entry_kind(project.entry, project.name) != "unsupported":
+        console.print(
+            f"{project.name}: {project.config_path} stays as it is while questions are turned off. "
+            "To change it, unset SKYVERN_NON_INTERACTIVE and CI, and run the command again.",
+            markup=False,
+            soft_wrap=True,
+        )
+        if all(_entry_kind(target.entry, target.name) == "unsupported" for target in others):
+            raise typer.Exit(code=1)
+    return others
+
+
 def _select_targets(discovered: list[SwitchTarget]) -> list[SwitchTarget]:
     selectable = [target for target in discovered if _entry_kind(target.entry, target.name) != "unsupported"]
     if not selectable:
@@ -704,7 +736,7 @@ def _select_targets(discovered: list[SwitchTarget]) -> list[SwitchTarget]:
         )
         raise typer.Exit(code=1)
 
-    if len(selectable) == 1:
+    if len(selectable) == 1 or questions_off():
         return selectable
 
     table = Table(show_header=True, header_style="bold")
@@ -894,6 +926,8 @@ def save_profile_command(
 ) -> None:
     env_key, env_base_url = _get_env_credentials(uses_saved_key=not api_key)
     resolved_api_key = api_key or env_key
+    if not resolved_api_key and questions_off():
+        output_error("No API key found.", hint="Use --api-key to provide one, or run `skyvern login` first.")
     if not resolved_api_key:
         resolved_api_key = _prompt_text("Skyvern API key", password=True)
 
@@ -901,6 +935,7 @@ def save_profile_command(
     profile = _build_profile(name, resolved_api_key, resolved_base_url)
     path = _save_profile(profile, overwrite=overwrite)
     console.print(f"[green]Saved MCP profile '{profile.name}' at {path}[/green]")
+    console.print(f"[dim]Base URL:[/dim] {escape(profile.base_url)}")
     console.print(f"[dim]Saved MCP profiles store API keys in plaintext JSON under {path.parent}[/dim]")
 
 
@@ -946,6 +981,8 @@ def switch_command(
         raise typer.Exit(code=1)
 
     _print_discovery_results(discovered, missing)
+    if questions_off():
+        discovered = _without_project_config(discovered)
 
     selected_targets = _select_targets(discovered)
     profile = _select_profile(profile_name, discovered)
@@ -959,8 +996,9 @@ def switch_command(
     )
 
     target_names = ", ".join(target.name for target in selected_targets)
-    if not dry_run and not Confirm.ask(f"Update {target_names} to use '{profile.name}'?", default=True):
-        raise typer.Abort()
+    if not dry_run and not questions_off():
+        if not Confirm.ask(f"Update {target_names} to use '{profile.name}'?", default=True):
+            raise typer.Abort()
 
     updated: list[str] = []
     unchanged: list[str] = []

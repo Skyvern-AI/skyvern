@@ -1,7 +1,12 @@
-from skyvern._cli_bootstrap import configure_cli_bootstrap_logging, raise_unless_missing_optional_dependency
+from skyvern._cli_bootstrap import (
+    configure_cli_bootstrap_logging,
+    keep_environment_at_start,
+    raise_unless_missing_optional_dependency,
+)
 
 
 def main() -> None:
+    keep_environment_at_start()
     configure_cli_bootstrap_logging()
     from . import cli_app  # noqa: PLC0415
 

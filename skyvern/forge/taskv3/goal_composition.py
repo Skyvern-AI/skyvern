@@ -10,7 +10,7 @@ from __future__ import annotations
 import itertools
 import json
 import re
-from bisect import bisect_left
+from bisect import bisect_left, bisect_right
 from collections.abc import Collection
 from dataclasses import dataclass, field, replace
 from typing import TYPE_CHECKING, Any, Awaitable, Callable
@@ -22,6 +22,7 @@ from skyvern.forge.sdk.workflow.page_derived_templates import (
     UNVERIFIED_ROOT_CLASSES,
     PageDerivedRender,
 )
+from skyvern.forge.taskv3.customer_text import LEFT_OUT
 from skyvern.forge.taskv3.opaque_refs import is_signed_url, url_spans_in_text
 from skyvern.schemas.workflows import BlockStatus, BlockType
 from skyvern.utils.token_counter import count_tokens
@@ -101,11 +102,11 @@ def _join_crossing_signed_urls(segments: tuple[tuple[bool, str], ...]) -> tuple[
     page = [is_page for is_page, part in segments for _ in part]
     # Every boundary that touches a page span, so two adjacent page values that together spell one URL are joined too.
     ends = list(itertools.accumulate(len(part) for _, part in segments))
-    edges = {ends[i] for i in range(len(segments) - 1) if segments[i][0] or segments[i + 1][0]}
+    edges = [ends[i] for i in range(len(segments) - 1) if segments[i][0] or segments[i + 1][0]]
     crossing = [
         (start, end)
         for start, end in url_spans_in_text(text)
-        if any(start < edge < end for edge in edges) and is_signed_url(text[start:end])
+        if bisect_right(edges, start) < bisect_left(edges, end) and is_signed_url(text[start:end])
     ]
     if not crossing:
         return segments
@@ -189,6 +190,21 @@ def goal_sources(fields: dict[str, str | None], presented: dict[str, PresentedFi
         if page_parts:
             page[name] = page_parts
     return GoalSources(owner, page)
+
+
+def customer_texts(fields: dict[str, str | None], renders: dict[str, PageDerivedRender]) -> dict[str, str]:
+    """What the customer surely wrote in each field, with ``LEFT_OUT`` where a page's or an event's value stands, also
+    an empty one. It stands for all of a field without a record of its own text: its source isn't known."""
+    texts: dict[str, str] = {}
+    for name, value in fields.items():
+        if not value:
+            continue
+        segments = renders.get(name, NO_RENDER_RECORD).strict_segments or ()
+        if "".join(part for _, part in segments) != value:
+            segments = ((True, value),)
+        segments = _join_crossing_signed_urls(segments)
+        texts[name] = "".join(LEFT_OUT if is_page else part for is_page, part in segments)
+    return texts
 
 
 @dataclass(frozen=True)
@@ -348,6 +364,9 @@ class BlockRecord:
     older_left_out: bool = False
     # Page actions that the block itself already has on record: a cached script's, or an earlier try's.
     own_actions: tuple[str, ...] = ()
+    # The condition whose answer led straight to this block, and the label of the block that checked it.
+    true_condition: str | None = None
+    checked_by: str = ""
 
 
 EARLIER_BLOCKS_TOKEN_BUDGET = 1_500
@@ -410,6 +429,12 @@ def _rows_and_what_they_list(record: BlockRecord, token_budget: int) -> tuple[li
     newest_first: list[tuple[str, tuple[str, ...], str]] = []
     if record.own_actions:
         newest_first.append(("- This block, before this attempt: ", record.own_actions, ""))
+    if record.true_condition:
+        checked = (
+            f"- Block {quote_page_value(record.checked_by)} checked, with this page open, whether this is true: "
+            f"{quote_page_value(record.true_condition)}"
+        )
+        newest_first.append((checked, (), " It was true, and that is why this block runs."))
     for block in reversed(record.earlier):
         start = f"- Block {quote_page_value(block.label)}{f', {_in_loop(block.passes)}' if block.passes else ''}: "
         if block.ran_a_workflow:
@@ -432,14 +457,17 @@ def _rows_and_what_they_list(record: BlockRecord, token_budget: int) -> tuple[li
     if older_left_out:
         rows.append(older)
     own_actions = listed.pop(0) if record.own_actions and listed else ()
+    true_condition = record.true_condition if listed else None
+    if true_condition:
+        listed.pop(0)
     earlier = [replace(block, actions=actions) for block, actions in zip(reversed(record.earlier), listed)]
     return rows[::-1], replace(
-        record, earlier=tuple(earlier[::-1]), older_left_out=older_left_out, own_actions=own_actions
+        record,
+        earlier=tuple(earlier[::-1]),
+        older_left_out=older_left_out,
+        own_actions=own_actions,
+        true_condition=true_condition,
     )
-
-
-# Each customer description is cut here; `finish`'s enum always carries every code.
-_ERROR_CODE_DESCRIPTION_MAX_CHARS = 1000
 
 
 @dataclass(frozen=True)
@@ -460,23 +488,24 @@ class GoalDirectives:
     # all, so "which wins" is not the difference there and a rule written for one population would be
     # shipping ahead of its evidence.
     criteria_precedence: bool = False
-    # The codes `finish` offers. Customers write in a description when to stop, so the model has to read it
-    # before it picks a status.
-    error_codes: dict[str, str] | None = None
     framing: str = ""
     earlier_blocks: BlockRecord | None = None
     code_progress: CodeProgressRecord | None = None
+    # The extraction goal is a branch condition, which is judged and not brought about.
+    branch_check: bool = False
 
 
 def compose_goal(navigation_goal: str, directives: GoalDirectives) -> str:
     """Build the goal the model is given, appending each directive in a fixed order.
 
     Order is part of the contract: the model reads the extraction instruction before the schema it
-    must conform to, the error codes follow the criteria, and the framing and code-outline sections
-    land last so run-shaped context never separates a criterion from the goal it qualifies.
+    must conform to, and the framing and code-outline sections land last so run-shaped context
+    never separates a criterion from the goal it qualifies.
     """
     goal = navigation_goal
-    if directives.data_extraction_goal:
+    if directives.data_extraction_goal and directives.branch_check:
+        goal = f"{goal}\n\n{directives.data_extraction_goal}".strip()
+    elif directives.data_extraction_goal:
         goal = (
             f"{goal}\n\nWhen the page goal is met, extract the requested data and return it as the "
             f"`extracted_output` argument to finish. Data to extract: {directives.data_extraction_goal}"
@@ -521,12 +550,6 @@ def compose_goal(navigation_goal: str, directives: GoalDirectives) -> str:
             f"{goal}\n\nIf the completion criterion and the termination criterion both hold at once, "
             "the completion criterion wins: finish with status=completed."
         ).strip()
-    if directives.error_codes:
-        codes = "\n".join(
-            f"- {code}: {str(description)[:_ERROR_CODE_DESCRIPTION_MAX_CHARS]}"
-            for code, description in sorted(directives.error_codes.items())
-        )
-        goal = f"{goal}\n\nThe task's error codes:\n{codes}".strip()
     if directives.framing:
         goal = f"{goal}\n\n{directives.framing}".strip()
     if directives.earlier_blocks is not None and (rows := earlier_block_rows(directives.earlier_blocks)):
@@ -559,7 +582,13 @@ def render_block_context(
     page_free_validation: bool = False,
     start_url_download: StartUrlDownload | None = None,
 ) -> str:
-    """The block-kind framing (mid-flow / page-free validation / validation / action); ``""`` for a bare task."""
+    """The block-kind framing (mid-flow / page-free validation / validation / action).
+
+    ``""`` for a bare task or a branch check.
+    """
+    if task_block is not None and task_block.is_branch_check:
+        # The engine's branch-check system prompt says all of it: a check has no goal to reach on the page.
+        return ""
     pieces: list[str] = []
     if task_block is not None and not page_free_validation and not task_block.is_internal_evaluation:
         pieces.append(

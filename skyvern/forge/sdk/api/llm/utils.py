@@ -64,9 +64,10 @@ def gpt_cache_model(model: str) -> str | None:
     return normalized
 
 
-def _reaches_openai_itself(api_base: str | None) -> bool:
+def reaches_openai_itself(api_base: str | None) -> bool:
     # A gateway may refuse the marks, and litellm also takes its address from OPENAI_BASE_URL or OPENAI_API_BASE.
-    return urlsplit(OpenAIGPTConfig.get_api_base(api_base) or "").hostname == "api.openai.com"
+    host = urlsplit(OpenAIGPTConfig.get_api_base(api_base) or "").hostname
+    return host in ("api.openai.com", "us.api.openai.com")
 
 
 def _caches_up_to_a_mark(model: str, params: Mapping[str, Any], model_info: Mapping[str, Any]) -> bool:
@@ -75,7 +76,7 @@ def _caches_up_to_a_mark(model: str, params: Mapping[str, Any], model_info: Mapp
         served = model_info.get("model_name") or model_info.get("base_model") or ""
         # Behind Azure's chat API, the GPT-5.6 deployments have not been tried with the marks.
         return model.startswith("azure/responses/") and gpt_cache_model(served) is not None
-    return gpt_cache_model(model) is not None and _reaches_openai_itself(params.get("api_base"))
+    return gpt_cache_model(model) is not None and reaches_openai_itself(params.get("api_base"))
 
 
 def takes_openai_cache_marks(llm_config: LLMConfig | LLMRouterConfig) -> bool:
