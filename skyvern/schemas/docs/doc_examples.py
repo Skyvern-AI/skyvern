@@ -20,7 +20,7 @@ TOTP_IDENTIFIER_EXAMPLES = [
 ]
 
 TOTP_URL_EXAMPLES = [
-    "https://my-totp-service.com/totp",
+    "https://your-server.example.com/totp",
 ]
 
 BROWSER_SESSION_ID_EXAMPLES = [

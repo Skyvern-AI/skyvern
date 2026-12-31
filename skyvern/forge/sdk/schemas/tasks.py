@@ -44,7 +44,7 @@ class TaskBase(BaseModel):
     webhook_callback_url: str | None = Field(
         default=None,
         description="The URL to call when the task is completed.",
-        examples=["https://my-webhook.com"],
+        examples=["https://your-server.example.com/webhook"],
     )
     webhook_failure_reason: str | None = Field(
         default=None,
@@ -178,7 +178,7 @@ class TaskRequest(TaskBase):
     webhook_callback_url: WebhookUrl | None = Field(
         default=None,
         description="The URL to call when the task is completed.",
-        examples=["https://my-webhook.com"],
+        examples=["https://your-server.example.com/webhook"],
     )
     totp_verification_url: str | None = None
     browser_session_id: str | None = None
