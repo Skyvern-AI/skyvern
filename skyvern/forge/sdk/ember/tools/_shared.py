@@ -78,7 +78,7 @@ from skyvern.utils.raw_secret_redaction import redact_raw_secrets_for_prompt
 from skyvern.utils.url_validators import canonical_navigation_host
 from skyvern.utils.yaml_loader import safe_load_no_dates
 from skyvern.webeye.browser_errors import BrowserAutomationError
-from skyvern.webeye.navigation import PROXY_POLICY_REFUSAL_MESSAGE
+from skyvern.webeye.navigation import PROXY_POLICY_REFUSAL_MESSAGES
 
 LOG = structlog.get_logger()
 
@@ -726,11 +726,10 @@ async def provider_refusal_fact(*, browser_session_id: str, url: str | None, sin
     )
     if refusal is None:
         return None
-    if refusal.status == 452 and refusal.reason == "blocked":
-        return PROXY_POLICY_REFUSAL_MESSAGE
-    return (
+    return PROXY_POLICY_REFUSAL_MESSAGES.get(
+        (refusal.status, refusal.reason),
         f"The proxy provider recently refused this browser's connection to {host} "
-        f"(status {refusal.status}, reason {refusal.reason})."
+        f"(status {refusal.status}, reason {refusal.reason}).",
     )
 
 
