@@ -37,7 +37,7 @@ from agents.run_config import RunConfig
 from openai.types.responses import ResponseFunctionToolCall
 from pydantic import JsonValue, TypeAdapter, ValidationError
 
-from skyvern.exceptions import NO_ADDRESS_RECORD_NAV_ERROR_MARKER
+from skyvern.exceptions import NO_ADDRESS_RECORD_NAV_ERROR_MARKER, SkyvernHTTPException
 from skyvern.forge import app
 from skyvern.forge.prompts import prompt_engine
 from skyvern.forge.sdk.agents.skills import (
@@ -309,6 +309,7 @@ from skyvern.forge.sdk.ember.tools.scouting import (
     read_page_state_on_page,
 )
 from skyvern.forge.sdk.ember.tools.skills import load_skill
+from skyvern.forge.sdk.ember.tools.workflow_copy import copy_refusal
 from skyvern.forge.sdk.ember.tools.workflow_update import (
     CANONICAL_WORKFLOW_UNAVAILABLE_ERROR,
     EmberCanonicalWorkflowUnavailableError,
@@ -407,7 +408,6 @@ from skyvern.forge.sdk.workflow.code_block_steps import (
     carry_user_owned_goals_in_yaml,
     derive_code_block_steps_in_yaml,
 )
-from skyvern.forge.sdk.workflow.exceptions import BaseWorkflowHTTPException
 from skyvern.forge.sdk.workflow.models.workflow import Workflow
 from skyvern.utils.raw_secret_redaction import redact_raw_secrets_for_structured_prompt
 from skyvern.utils.strings import escape_code_fences
@@ -4086,6 +4086,8 @@ async def _translate_to_agent_result(
 
     last_workflow = ctx.last_workflow
     last_workflow_yaml = ctx.last_workflow_yaml
+    last_test_ok = ctx.last_test_ok
+    model_reply = user_response
     dropped_notes_note: str | None = None
 
     if resp_type == "REPLACE_WORKFLOW" and ctx.eval_mode == EmberEvalMode.BROWSER_ABLATION:
@@ -4227,17 +4229,31 @@ async def _translate_to_agent_result(
                     settings_fallback_yaml=ctx.last_workflow_yaml or ctx.workflow_yaml,
                     private_workflow_settings=ctx.private_workflow_settings,
                     prefer_live_title=ctx.agent_named_title is not None,
+                    for_offer=True,
                 )
                 last_workflow_yaml = workflow_yaml
                 if ember_sees_notes(ctx):
                     record_kept_note_texts(ctx, kept_note_labels, workflow_yaml)
-            except (yaml.YAMLError, ValidationError, BaseWorkflowHTTPException) as e:
+            except yaml.YAMLError as e:
                 LOG.warning("Failed to process final workflow YAML", error=str(e))
                 user_response = (
                     f"{user_response}\n\n"
                     f"(Note: The proposed workflow had a validation error: {str(e)[:200]}. "
                     f"Please ask me to fix it.)"
                 )
+            except (ValidationError, SkyvernHTTPException) as e:
+                # The error's message can hold a step's texts, so only its type is logged.
+                LOG.warning("Failed to process final workflow YAML", error_type=type(e).__name__)
+                refusal = scrub_secrets_from_text(ctx, copy_refusal(e) or str(e))
+                # Notes added on the way here describe the change as if it were offered, so only this one stays.
+                user_response = _with_inline_reject_note(
+                    model_reply,
+                    "I haven't offered this change because it can't be saved yet. "
+                    f"{_sentence_end(_normalize_failure_reason(refusal))} Ask me to fix it.",
+                )
+                # As a reply, the turn keeps its earlier draft and that draft's test result.
+                resp_type = "REPLY"
+                ctx.last_test_ok = last_test_ok
 
     # Inline REPLACE_WORKFLOW bypasses _update_workflow, so ctx.last_workflow
     # is whatever the tool layer last saw. Write the REPLACE candidate onto

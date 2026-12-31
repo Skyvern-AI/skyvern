@@ -1,4 +1,5 @@
 import contextlib
+import traceback
 import uuid
 from datetime import UTC, datetime
 from typing import Any, cast
@@ -9,7 +10,7 @@ from fastapi import HTTPException, status
 from pydantic import ValidationError
 
 from skyvern.constants import DEFAULT_WORKFLOW_TITLES, EMBER_RUN_CREATOR
-from skyvern.exceptions import WorkflowNotFound
+from skyvern.exceptions import SkyvernHTTPException, WorkflowNotFound
 from skyvern.forge import app
 from skyvern.forge.sdk.db.enums import WorkflowBuildSource
 from skyvern.forge.sdk.db.exceptions import EmberProposalConflictError
@@ -233,11 +234,11 @@ async def accept_ember_proposal(
             )
             yaml_request.title = live_title
 
-        # The proposal can name another workflow's seed profile or session, so it is checked like a direct save.
-        await app.AGENT_FUNCTION.enforce_folder_access_for_references(
-            get_request_principal(), "workflow.run", yaml_request.model_dump(exclude={"folder_id"})
-        )
         try:
+            # The proposal can name another workflow's seed profile or session, so it is checked like a direct save.
+            await app.AGENT_FUNCTION.enforce_folder_access_for_references(
+                get_request_principal(), "workflow.run", yaml_request.model_dump(exclude={"folder_id"})
+            )
             new_workflow, changed_fields = await app.WORKFLOW_SERVICE.create_workflow_from_request(
                 organization=organization,
                 request=yaml_request,
@@ -252,6 +253,19 @@ async def accept_ember_proposal(
             # A save or delete landed after the claim; this is the refusal the client reads as "nothing written".
             workflow_changed = True
             raise refused(status.HTTP_409_CONFLICT, "Workflow changed after this proposal") from e
+        except (HTTPException, SkyvernHTTPException) as e:
+            # The message can name blocks, so only the kind of check is logged.
+            LOG.info(
+                "Ember proposal accept refused",
+                organization_id=organization.organization_id,
+                workflow_permanent_id=chat.workflow_permanent_id,
+                workflow_copilot_chat_id=chat.workflow_copilot_chat_id,
+                status_code=e.status_code,
+                error_type=type(e).__name__,
+                error_code=e.error_code if isinstance(e, SkyvernHTTPException) else None,
+                check=traceback.extract_tb(e.__traceback__)[-1].name,
+            )
+            raise
     except Exception:
         with contextlib.suppress(Exception):
             # A failed release must not replace the refusal the caller needs to see.
