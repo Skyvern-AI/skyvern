@@ -13,12 +13,12 @@ export function useIsGlobalWorkflow(): boolean {
 // whose owner opened it for editing, read as not global.
 export function useGlobalWorkflowStatus(): boolean | undefined {
   const workflowPermanentId = useWorkflowPermanentId();
-  const { data: globalWorkflows, isPending } = useGlobalWorkflowsQuery();
+  const { data: globalWorkflows } = useGlobalWorkflowsQuery();
   const editedTemplateId = useTemplateEditStore((s) => s.workflowPermanentId);
-  if (isPending) return undefined;
+  if (!globalWorkflows) return undefined;
   return Boolean(
     workflowPermanentId !== editedTemplateId &&
-    globalWorkflows?.some(
+    globalWorkflows.some(
       (w) => w.workflow_permanent_id === workflowPermanentId,
     ),
   );

@@ -169,8 +169,6 @@ function WorkflowPage() {
   } = useWorkflowQuery({
     workflowPermanentId,
   });
-  // useWorkflowQuery stays disabled (never loading, never errored) when this one fails.
-  const { isError: globalWorkflowsIsError } = useGlobalWorkflowsQuery();
   // A soft-deleted agent also 404s, but its run history is still listed, so
   // only an agent without any runs (ignoring filters) gets the 404 page.
   const workflowNotFound =
@@ -320,8 +318,7 @@ function WorkflowPage() {
       ? workflow
       : undefined;
   // A disabled or placeholder workflow query is not loading, but its data is not this agent's yet.
-  const analyticsWorkflowIsLoading =
-    !analyticsWorkflow && !workflowIsError && !globalWorkflowsIsError;
+  const analyticsWorkflowIsLoading = !analyticsWorkflow && !workflowIsError;
 
   const runRows = workflowRuns?.map((workflowRun) => {
     const workflowRunId = workflowRun.workflow_run_id ?? "";
