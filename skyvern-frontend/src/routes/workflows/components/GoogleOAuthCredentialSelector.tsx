@@ -316,11 +316,11 @@ function GoogleOAuthCredentialSelector({
     </button>
   );
   if (isLoading) {
-    return <Skeleton className="h-9 w-full" />;
+    return <Skeleton data-account-field="loading" className="h-9 w-full" />;
   }
 
   return (
-    <div className="space-y-2">
+    <div data-account-field className="space-y-2">
       {useAdvanced ? (
         <>
           <WorkflowBlockInputTextarea

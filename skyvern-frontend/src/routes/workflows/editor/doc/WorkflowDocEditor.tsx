@@ -287,6 +287,7 @@ export function WorkflowDocEditor({
   const learnButtonRef = useRef<HTMLButtonElement>(null);
   const [panelOpen, setPanelOpen] = useState(false);
   const [panelTab, setPanelTab] = useState("learn");
+  const [accountRequest, setAccountRequest] = useState<object | null>(null);
   const [selectedStepId, setSelectedStepId] = useState<string | null>(null);
   const [learn, setLearn] = useState<DocLearnContent>(docLearnContent[0]!);
   const [branches, setBranches] = useState<Record<string, string>>({});
@@ -548,11 +549,12 @@ export function WorkflowDocEditor({
     },
     [],
   );
-  const openStepSettings = (id: string) => {
+  const openStepSettings = (id: string, request: object | null = null) => {
     panelOpener.current = document.activeElement as HTMLElement;
     panelStepId.current = id;
     setSelectedStepId(id);
     setPanelTab("settings");
+    setAccountRequest(request);
     setPanelOpen(true);
   };
   const baseEdit =
@@ -956,7 +958,11 @@ export function WorkflowDocEditor({
       learnButtonRef.current
     )?.focus();
   };
-  const goTo = (id: string, details?: DocGoToDetails) => {
+  const goTo = (
+    id: string,
+    details?: DocGoToDetails,
+    behavior: ScrollBehavior = "smooth",
+  ) => {
     setStepsOpen(true);
     const path = revealPath(tree.items, id);
     if (path?.branches.length)
@@ -989,7 +995,7 @@ export function WorkflowDocEditor({
       const target = scrollRef.current?.querySelector<HTMLElement>(
         `[data-doc-node-id="${CSS.escape(id)}"]`,
       );
-      target?.scrollIntoView({ block: "center", behavior: "smooth" });
+      target?.scrollIntoView({ block: "center", behavior });
       if (!window.matchMedia?.("(prefers-reduced-motion: reduce)").matches)
         target?.animate?.(
           [
@@ -1020,9 +1026,14 @@ export function WorkflowDocEditor({
       )
     )
       return;
-    goToRef.current(locateRequest.nodeId);
+    // The panel then scrolls to the account field, which would stop a smooth scroll of the text halfway.
+    goToRef.current(
+      locateRequest.nodeId,
+      undefined,
+      locateRequest.openSettings ? "instant" : "smooth",
+    );
     if (locateRequest.openSettings)
-      openStepSettingsRef.current(locateRequest.nodeId);
+      openStepSettingsRef.current(locateRequest.nodeId, locateRequest);
     clearLocate();
   }, [locateRequest, clearLocate, tree]);
   const openAgentSettings = () => {
@@ -1664,6 +1675,7 @@ export function WorkflowDocEditor({
           <DocSidePanel
             tab={panelTab}
             onTabChange={setPanelTab}
+            accountRequest={accountRequest}
             selectedStep={selectedStepId ? byId.get(selectedStepId) : undefined}
             editable={editable}
             settingsReadable={!proposal}
