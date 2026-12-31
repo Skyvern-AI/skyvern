@@ -569,12 +569,12 @@ from skyvern.services.webhook_delivery import (
     classify_exhausted_webhook_delivery,
     deliver_webhook_with_retries,
     describe_delivery_error,
-    format_http_failure_reason,
     format_http_log_reason,
     format_no_response_failure_reason,
     log_workflow_webhook_delivery_finalized,
     refine_exhausted_webhook_delivery,
     status_code_from_exception,
+    stored_http_failure_reason,
     workflow_webhook_payload_reducer,
 )
 from skyvern.services.workflow_schedule_service import pause_schedule_after_credits_exhausted
@@ -20854,7 +20854,7 @@ class WorkflowService:
             resp_text = await aiohttp_helper.decode_response_text_off_loop(
                 resp.headers.get("content-type", ""), resp.content
             )
-            failure_reason = format_http_failure_reason(resp.status_code, resp_text)
+            failure_reason = stored_http_failure_reason(webhook.organization_id, resp.status_code, resp_text)
             exhausted_outcome = refine_exhausted_webhook_delivery(exhausted_projection, status_code=resp.status_code)
             log_final_outcome(exhausted_outcome, resp.status_code)
             LOG.info(

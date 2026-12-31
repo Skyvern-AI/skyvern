@@ -240,6 +240,13 @@ def format_http_log_reason(status_code: int) -> str:
     return f"Webhook failed with status code {status_code}"
 
 
+def stored_http_failure_reason(organization_id: str | None, status_code: int, body: str) -> str:
+    # A receiver can repeat in its answer what the webhook sent it.
+    if app.AGENT_FUNCTION.may_record_runs(organization_id):
+        return format_http_failure_reason(status_code, body)
+    return format_http_log_reason(status_code)
+
+
 def http_status_class(status_code: int | None) -> str:
     if status_code is None:
         return "no_response"
