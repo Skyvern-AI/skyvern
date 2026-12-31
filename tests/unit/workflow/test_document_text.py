@@ -6,6 +6,7 @@ import hashlib
 import threading
 from collections.abc import Awaitable, Callable
 from concurrent.futures import ThreadPoolExecutor
+from dataclasses import replace
 from functools import partial
 from pathlib import Path
 from types import SimpleNamespace
@@ -21,6 +22,7 @@ from skyvern.forge.sdk.workflow.code_block_authorized_files import (
     MaterializedAuthorizedFile,
     RegisteredDownloadSource,
     capture_authorized_file,
+    run_directory_entry_identities,
 )
 from skyvern.forge.sdk.workflow.document_text import (
     READ_DOCUMENT_TEXT_MAX_BYTES,
@@ -28,6 +30,7 @@ from skyvern.forge.sdk.workflow.document_text import (
     READ_DOCUMENT_TEXT_MAX_FILE_BYTES,
     ClaimedDocuments,
     DocumentTextReader,
+    DocumentUnavailable,
 )
 from skyvern.forge.sdk.workflow.exceptions import FileParseTimeout
 from skyvern.forge.sdk.workflow.models.block import (
@@ -37,6 +40,8 @@ from skyvern.forge.sdk.workflow.models.block import (
     read_pdf_text_layer,
 )
 from skyvern.webeye.browser_artifacts import DownloadBinding
+from tests.unit.conftest import make_claimed_download_mock
+from tests.unit.test_code_block_authorized_files import _browser_download_log
 from tests.unit.workflow.test_file_parser_block import _INVOICE_LINES, _build_pdf
 
 RUN_ID = "wr_document_text"
@@ -50,14 +55,13 @@ def _loader(content: bytes) -> Callable[[int], Awaitable[bytes]]:
     return load
 
 
-def _claimed_documents(download_root: Path) -> ClaimedDocuments:
+def _claimed_documents(download_root: Path, download_log: BlockDownloadLog | None = None) -> ClaimedDocuments:
     return ClaimedDocuments(
         read_pdf_text_layer,
         download_root=download_root,
         download_run_id=RUN_ID,
         organization_id=ORG_ID,
-        inherited_files=frozenset(),
-        download_log=BlockDownloadLog(None),
+        download_log=download_log or BlockDownloadLog(None),
     )
 
 
@@ -262,45 +266,95 @@ async def test_two_reads_of_one_download_claim_capture_it_once(tmp_path: Path, m
 
 @pytest.mark.asyncio
 async def test_two_claims_returning_one_name_are_refused_rather_than_guessed(tmp_path: Path) -> None:
-    documents = _claimed_documents(tmp_path)
+    """Catches a read that returns an earlier claim's file for a later claim of the same name."""
+    log, started = _browser_download_log()
+    documents = _claimed_documents(tmp_path, log)
     documents.record("bill.txt", _materialize(tmp_path, "bill.txt", b"first"), outcome="returned_proven")
-    documents.record("bill.txt", _materialize(tmp_path, "bill (1).txt", b"second"), outcome="returned_proven")
+    assert await documents.read_bytes("bill.txt", 1024) == b"first"
+    documents.record("bill.txt", _materialize(tmp_path, "bill.txt", b"second"), outcome="returned_proven")
+    assert (await documents.read("bill.txt"))["text"] == "second"  # type: ignore[typeddict-item]
 
-    result = await documents.read("bill.txt")
+    # The file on disk is still the one from before the third click, as when that download never lands.
+    missing = started(
+        make_claimed_download_mock(path=None, path_error=RuntimeError("remote"), suggested_filename="bill.txt")
+    )
+    before_click = run_directory_entry_identities(tmp_path, RUN_ID)
+    documents.record("bill.txt", missing, outcome="returned_proven", inherited_files=before_click)
+    with pytest.raises(DocumentUnavailable, match=document_text._CLAIM_UNAVAILABLE_ERROR):
+        await documents.read_bytes("bill.txt", 1024)
 
-    assert result == {"error": document_text._AMBIGUOUS_CLAIM_ERROR}
+    documents.record("bill.txt", _materialize(tmp_path, "bill.txt", b"fourth"), outcome="returned_proven")
+    with pytest.raises(DocumentUnavailable, match=document_text._AMBIGUOUS_CLAIM_ERROR):
+        await documents.read_bytes("bill.txt", 1024)
+    assert await documents.read("bill.txt") == {"error": document_text._AMBIGUOUS_CLAIM_ERROR}
 
 
 @pytest.mark.asyncio
-async def test_a_claim_with_no_download_event_reads_the_file_registered_under_its_name(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+@pytest.mark.parametrize("fires_event", [False, True])
+async def test_a_claim_in_a_remote_browser_reads_the_file_registered_under_its_name(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, fires_event: bool
 ) -> None:
+    """Catches a claim that reads another file of its name, such as one this block published before the click."""
     content = b"name,amount\nAcme,77.00\n"
-    earlier = FileInfo(url="s3://earlier", filename="other.csv", checksum="0" * 64, file_size=3, artifact_id="a_0")
+    earlier = FileInfo(url="s3://earlier", filename="statement.csv", checksum="0" * 64, file_size=3, artifact_id="a_0")
     claimed = FileInfo(
         url="s3://claimed",
-        filename="statement.csv",
+        filename="statement (2).csv",
         checksum=hashlib.sha256(content).hexdigest(),
         file_size=len(content),
         artifact_id="a_1",
     )
+    # A session registers a file again, under a numbered name, when the file changes on its disk.
+    rows = [earlier, earlier.model_copy(update={"filename": "statement (1).csv"}), claimed]
 
     async def probe() -> tuple[list[FileInfo] | None, set[str]]:
-        return [earlier, claimed], set()
+        return rows, set()
+
+    contents = {"a_1": content, "a_4": b"second", "a_6": b"third"}
 
     async def fetch(self: RegisteredDownloadSource, artifact_id: str) -> bytes | None:
-        return content if artifact_id == "a_1" else None
+        return contents.get(artifact_id)
 
     monkeypatch.setattr(RegisteredDownloadSource, "fetch", fetch)
     registered = RegisteredDownloadSource(
-        probe=probe, organization_id=ORG_ID, run_id=RUN_ID, baseline={(earlier.filename, earlier.checksum): "other.csv"}
+        probe=probe,
+        organization_id=ORG_ID,
+        run_id=RUN_ID,
+        baseline={(earlier.filename, earlier.checksum): "statement.csv"},
     )
-    documents = _claimed_documents(tmp_path)
-    documents.record("statement.csv", None, outcome="returned_proven", registered=registered)
+    log, started = _browser_download_log()
+    documents = _claimed_documents(tmp_path, log)
+    _materialize(tmp_path, "statement.csv", b"published by this block")
 
-    result = await documents.read("statement.csv")
+    async def claim(source_rows: RegisteredDownloadSource) -> str:
+        source, name = None, "statement.csv"
+        if fires_event:
+            source = started(
+                make_claimed_download_mock(path=None, path_error=RuntimeError("remote"), suggested_filename=name)
+            )
+        else:
+            name = await block_module._newly_registered_download_name(probe, source_rows.baseline) or ""
+        documents.record(name, source, outcome="returned_proven", registered=source_rows)
+        return name
 
-    assert result["text"] == content.decode()  # type: ignore[typeddict-item]
+    name = await claim(registered)
+    assert (await documents.read(name))["text"] == content.decode()  # type: ignore[typeddict-item]
+
+    for number in (4, 6):
+        before_click = {(row.filename, row.checksum): row.filename or "" for row in rows}
+        rows.append(rows[-1].model_copy(update={"filename": f"statement ({number - 1}).csv"}))
+        file = contents[f"a_{number}"]
+        rows.append(
+            FileInfo(
+                url="s3://later",
+                filename=f"statement ({number}).csv",
+                checksum=hashlib.sha256(file).hexdigest(),
+                file_size=len(file),
+                artifact_id=f"a_{number}",
+            )
+        )
+        name = await claim(replace(registered, baseline=before_click))
+        assert await documents.read_bytes(name, 1024) == file
 
 
 @pytest.mark.asyncio
