@@ -688,10 +688,15 @@ def agent_model(llm_key: str, client: AsyncAnthropic | AsyncAnthropicBedrock) ->
     )
 
 
-def redact_for_run(task: Task, text: str) -> str:
+def redact_for_run(task: Task, text: str, *, match_after_escapes: bool = False) -> str:
     run_id, manager = task.workflow_run_id, app.WORKFLOW_CONTEXT_MANAGER
     secrets = manager.get_secret_values_for_run(run_id, respect_artifact_redaction_flag=False)
-    return redact_secrets_from_text(text, secrets, placeholder_ids=manager.registered_placeholder_ids_for_run(run_id))
+    return redact_secrets_from_text(
+        text,
+        secrets,
+        placeholder_ids=manager.registered_placeholder_ids_for_run(run_id),
+        match_after_escapes=match_after_escapes,
+    )
 
 
 def task_text(task: Task) -> str:
@@ -707,7 +712,7 @@ def task_text(task: Task) -> str:
     if task.terminate_criterion:
         parts.append(f"The task cannot be completed when: {task.terminate_criterion}")
     # Placeholders replace whole values only, so a secret inside a longer value or in the goal is redacted here.
-    return redact_for_run(task, "\n\n".join(part for part in parts if part))
+    return redact_for_run(task, "\n\n".join(part for part in parts if part), match_after_escapes=True)
 
 
 def with_operating_system(text: str, os_name: str | None) -> str:

@@ -1027,7 +1027,9 @@ def _masked_text(report: dict[str, Any], run_context: WorkflowRunContext) -> str
     )
     # A lone surrogate can't be encoded as UTF-8 and would fail the model request, so it stays escaped.
     return redact_secrets_from_text(
-        text.encode("utf-8", "backslashreplace").decode(), run_context.agent_redactable_secret_values()
+        text.encode("utf-8", "backslashreplace").decode(),
+        run_context.agent_redactable_secret_values(),
+        match_after_escapes=True,
     ).translate(_INVISIBLE_ESCAPES)
 
 

@@ -2389,7 +2389,7 @@ def _task_v3_goal_check_redactor(task: Task, context: SkyvernContext | None) -> 
     placeholder_ids = app.WORKFLOW_CONTEXT_MANAGER.registered_placeholder_ids_for_run(task.workflow_run_id)
 
     def _redact(text: str) -> str:
-        return redact_secrets_from_text(text, secrets, placeholder_ids=placeholder_ids)
+        return redact_secrets_from_text(text, secrets, placeholder_ids=placeholder_ids, match_after_escapes=True)
 
     return _redact
 
@@ -4961,7 +4961,7 @@ class ForgeAgent:
                 new_dialogs=dialogs_across_contexts(
                     dialog_history, lambda: browser_state.browser_context, dialogs_since
                 ),
-                redact_dialog_text=functools.partial(redact_for_run, task),
+                redact_dialog_text=functools.partial(redact_for_run, task, match_after_escapes=True),
                 resolve_typed_text=resolve_typed_text,
                 credential_release_guard=release_guard,
                 resolve_totp_placeholder=verification_state.resolve_totp_placeholder,
@@ -10870,6 +10870,7 @@ class ForgeAgent:
                         placeholder_ids=app.WORKFLOW_CONTEXT_MANAGER.registered_placeholder_ids_for_run(
                             task.workflow_run_id
                         ),
+                        match_after_escapes=True,
                     )
 
                 # Store static prompt for caching and continue sending it alongside the dynamic section.
