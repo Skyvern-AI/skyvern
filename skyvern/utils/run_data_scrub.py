@@ -36,9 +36,11 @@ from skyvern.utils.redacted_input_values import (
     redacted_value_address_finder,
     redacted_value_finder,
     scrub_redacted_values_from_bytes,
+    scrub_redacted_values_from_har,
     scrub_text_bytes,
     unique_json_keys,
 )
+from skyvern.utils.redacted_value_parts import with_value_parts
 from skyvern.utils.secret_redaction import (
     MIN_UNANCHORED_SECRET_LENGTH,
     REDACTED_SECRET_PLACEHOLDER,
@@ -181,6 +183,18 @@ class _HarRedactionInputs(NamedTuple):
     secret_values: set[str]
     saved_values: set[str] | None
     placeholder_ids: frozenset[str]
+    value_parts: frozenset[str] = frozenset()
+
+
+def _har_value_parts(workflow_run_id: str | None) -> frozenset[str]:
+    """The redacted values with their parts, or nothing if none of them holds several. Only the stored recording loses
+    the parts: what a run reports about its requests is read from it before, and there the whole value counts."""
+    if not settings.ENABLE_SECRET_ARTIFACT_REDACTION:
+        return frozenset()
+    values_by_run = app.WORKFLOW_CONTEXT_MANAGER.redacted_values_for_run_browsers(workflow_run_id)
+    values = frozenset[str]().union(*values_by_run)
+    with_parts = values.union(*map(with_value_parts, values_by_run))
+    return with_parts if with_parts != values else frozenset()
 
 
 def _har_redaction_inputs(workflow_run_id: str | None, data: bytes) -> _HarRedactionInputs | None:
@@ -217,6 +231,7 @@ def _har_redaction_inputs(workflow_run_id: str | None, data: bytes) -> _HarRedac
                 and not skyvern_context.multi_field_totp_masking_task_ids()
             ):
                 return None
+        value_parts = _har_value_parts(workflow_run_id)
     except Exception:
         if not settings.ENABLE_SECRET_ARTIFACT_REDACTION:
             return None
@@ -228,7 +243,7 @@ def _har_redaction_inputs(workflow_run_id: str | None, data: bytes) -> _HarRedac
             workflow_run_id=workflow_run_id,
         )
         return _HarRedactionInputs(set(), None, frozenset())
-    return _HarRedactionInputs(secret_values, saved_values, _placeholder_ids_for_run(workflow_run_id))
+    return _HarRedactionInputs(secret_values, saved_values, _placeholder_ids_for_run(workflow_run_id), value_parts)
 
 
 def _scrub_har(data: bytes, inputs: _HarRedactionInputs | None) -> bytes:
@@ -240,13 +255,14 @@ def _scrub_har(data: bytes, inputs: _HarRedactionInputs | None) -> bytes:
         return REDACTION_FAILED_STUB
     started = time.thread_time()
     try:
-        return redact_har_bytes(
+        data = redact_har_bytes(
             data,
             inputs.secret_values,
             saved_values=inputs.saved_values,
             multi_field_totp=False,
             placeholder_ids=inputs.placeholder_ids,
         )
+        return scrub_redacted_values_from_har(data, inputs.value_parts) if inputs.value_parts else data
     except Exception:
         # Redaction was required and did not complete, so the HAR is withheld rather than stored raw.
         _log_withheld("HAR scrub failed; withholding artifact data", ArtifactType.HAR, data, started)
@@ -314,9 +330,9 @@ def stored_copy_scrub(kind: ArtifactType, workflow_run_id: str | None) -> Stored
         saved_values = _saved_value_scrub_inputs(run_id)
     except Exception:
         LOG.warning("Saved credential lookup failed", artifact_type=kind, exc_info=True)
-    return StoredCopyScrub(
-        kind, redacted_value_scrub_inputs(kind, run_id), saved_values, _placeholder_ids_for_run(run_id)
-    )
+    # Not for a run text column: that is part of what the API returns, and there only the whole value counts.
+    redacted_values = with_value_parts(redacted_value_scrub_inputs(kind, run_id))
+    return StoredCopyScrub(kind, redacted_values, saved_values, _placeholder_ids_for_run(run_id))
 
 
 def _scrub_stored_copy(data: bytes, scrub: StoredCopyScrub) -> bytes:
@@ -328,6 +344,7 @@ def _scrub_stored_copy(data: bytes, scrub: StoredCopyScrub) -> bytes:
     try:
         if scrub.saved_values is None:
             raise _WithholdData
+        find = redacted_value_finder(scrub.redacted_values)
         # A redacted input or a saved value can be a part of a credential that nobody saved: replaced first, it would
         # hide the rest from the scan.
         if settings.ENABLE_ARTIFACT_CREDENTIAL_SHAPE_SCRUB:
@@ -336,7 +353,7 @@ def _scrub_stored_copy(data: bytes, scrub: StoredCopyScrub) -> bytes:
                 json_document=json_document,
                 placeholder_ids=scrub.placeholder_ids,
                 saved_values=scrub.saved_values,
-                input_spans=redacted_value_finder(scrub.redacted_values),
+                input_spans=find,
             )
         # Before the saved values: an address has to be whole to match, and a short saved number can be part of it.
         if scrub.redacted_values:
@@ -346,6 +363,7 @@ def _scrub_stored_copy(data: bytes, scrub: StoredCopyScrub) -> bytes:
                 json_document=json_document,
                 html_document=html_document,
                 saved_values=scrub.saved_values,
+                find=find,
             )
         # The known-value scrub before this one has not seen those of the runs that this run started.
         if long_values := {value for value in scrub.saved_values if len(value) >= MIN_UNANCHORED_SECRET_LENGTH}:
@@ -474,6 +492,7 @@ def scrub_shared_console_log(
 ) -> bytes:
     """For a log that all runs of a browser wrote into; the storing run's own scrub comes later. Each run's inputs get
     their own pattern, so a new run compiles only its own."""
+    inputs_by_run = [with_value_parts(values) for values in inputs_by_run]
     text = redact_multi_field_totp_artifact_bytes(data).decode("utf-8", errors="replace")
     finders = filter(None, map(redacted_value_finder, inputs_by_run))
     inputs = (span for find in finders for span in find(text))

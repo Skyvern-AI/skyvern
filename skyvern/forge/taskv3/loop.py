@@ -62,14 +62,7 @@ from skyvern.forge.sdk.core.skyvern_context import NEW_ACCOUNT_PASSWORD_PLACEHOL
 from skyvern.forge.sdk.workflow.context_manager import RANDOM_SECRET_ID_PREFIX
 from skyvern.forge.sdk.workflow.models.run_limits import LimitReached
 from skyvern.forge.taskv3 import press_landing
-from skyvern.forge.taskv3.goal_check import (
-    REPORTED_URL_KEY_DATA_KEY,
-    GoalVerdict,
-    NonCompletedStatus,
-    ToolTrail,
-    TrailEntry,
-    UnlistedReask,
-)
+from skyvern.forge.taskv3.goal_check import GoalVerdict, NonCompletedStatus, ToolTrail, TrailEntry
 from skyvern.forge.taskv3.intercepted_submission import InterceptedSubmission, SubmissionOutcome
 from skyvern.schemas.steps import StepToolCall
 from skyvern.schemas.workflows import ERROR_CODE_MAPPING_MAX_ENTRIES, ERROR_CODE_MAPPING_MAX_UTF8_BYTES
@@ -87,7 +80,6 @@ LOG = structlog.get_logger()
 
 ToolStatus = Literal["ok", "error"]
 FinishStatus = Literal["completed", "failed", "terminated"]
-UnlistedReaskCheck = Callable[[NonCompletedStatus, str], Awaitable[UnlistedReask]]
 # (reason, earlier checks this run); logs its own verdict and never raises.
 TerminatePremiseCheck = Callable[[str, int], Awaitable[None]]
 # The loop only holds weak references to its tasks, so a shadow nobody awaits is kept here until it ends.
@@ -994,8 +986,6 @@ COMPLETION_GATE_REFUSAL = (
     "finish the step and call finish again. If you already submitted, do not submit again: wait for or look "
     "for the confirmation, then call finish."
 )
-# The status a re-ask conversion asks the verification gate about: a completion the model never claimed.
-CONVERSION_VERIFICATION_STATUS = "converted"
 # Its own budget, not the settle check's: bare tasks run with settle deferrals off, and the hold must still apply there.
 STALE_READ_MAX_HOLDS = 2
 DOWNLOAD_NO_FILE_FACT = "No new file has landed in this block."
@@ -1282,11 +1272,6 @@ class LoopOutcome:
     # The None default only covers an outcome built by someone else; the caller still writes its
     # record and simply carries no progress fields on it.
     telemetry: TerminalTelemetry | None = None
-    # Set when the unlisted-outcome re-ask turned the model's failed/terminated finish into completed; a
-    # post-loop veto of that completion restores this status and reason instead of failing the task.
-    converted_from: NonCompletedStatus | None = None
-    converted_from_reason: str = ""
-    unlisted_reask: dict[str, Any] | None = None
     # The finish tool's completion gate approved this verdict, or had already refused one this run, so the caller must
     # not consult it again.
     gate_passed: bool = False
@@ -2043,13 +2028,6 @@ def _credential_placeholders(args: dict[str, Any]) -> set[str]:
                 yield from walk(nested)
 
     return set(walk(args))
-
-
-def _trail_url_before(result: ToolResult, ctx: SkyvernContext | None) -> str | None:
-    url_before = (result.data or {}).get("url_before")
-    if not isinstance(url_before, str) or not url_before:
-        return None
-    return ctx.hide_from_model(url_before) if ctx is not None else url_before
 
 
 def entered_values(tool_name: str, args: dict[str, Any]) -> tuple[str, ...]:
@@ -3153,8 +3131,6 @@ def make_finish_tool(
     download_wait: DownloadWait | None = None,
     staged_downloads: set[str] | None = None,
     verification_blocker: VerificationBlocker | None = None,
-    unlisted_reask: UnlistedReaskCheck | None = None,
-    document_identity: Callable[[], Awaitable[str | None]] | None = None,
     completion_gate: CompletionGate | None = None,
     unseen_text: UnseenPageText | None = None,
     terminate_premise: TerminatePremiseCheck | None = None,
@@ -3204,12 +3180,6 @@ def make_finish_tool(
     probe that fails reports nothing, and nothing is not evidence of pending, so it accepts rather
     than holding a run on probe flakiness.
 
-    `unlisted_reask` asks once per run whether a failed or terminated verdict that is about to stand only
-    missed a screen the site skipped. A grounded yes becomes completed unless a completed-side gate vetoes it;
-    it never gives a turn back, and a completed verdict cannot reach it. Its settle gate samples as many times as
-    the completed path would defer. When `document_identity` is wired, it is read before the judge and again after
-    the settle window, and a conversion whose identity changed or could not be read is refused, settled or not.
-
     `completion_gate` runs after every other completed-side gate, and only while the run has the turns and
     action steps to act on a refusal; without them, or when the gate errors, the caller's post-loop check
     decides. It refuses at most once per run, and a completed verdict the model sends after that stands.
@@ -3246,7 +3216,6 @@ def make_finish_tool(
     stop_news_held = False
     failure_deferrals = 0
     premise_checks = 0
-    reask_asked = False
     submission_holds: set[int] = set()
     # Held while the interceptor still held them: the hold spent waiting on the request, not on its response, so a
     # response released later is held for once more; while still held they are neither waited on nor held again.
@@ -3375,115 +3344,6 @@ def make_finish_tool(
             return False  # defer: the loop's cancellation check ends the run before another turn
         return first == await _bounded_fingerprint()
 
-    async def _conversion_veto(result: UnlistedReask, identity_before: str | None) -> str | None:
-        """The completed-side gates, as vetoes only: the model never claimed completion, so none may hold."""
-        try:
-            if should_cancel is not None and await should_cancel():
-                return "canceled"
-        except Exception:
-            return "canceled"
-        if pending_marker is not None and submit_watch is not None and submit_watch.selector:
-            timeout = _PAGE_PROBE_TIMEOUT_SECONDS
-            if deadline_at is not None:
-                timeout = min(timeout, deadline_at - time.monotonic())
-            if timeout <= 0:
-                return "deadline"
-            try:
-                if await _bounded_probe(pending_marker(submit_watch.selector), timeout=timeout):
-                    return "pending_marker"
-            except Exception:
-                return "pending_marker"
-        if verification_blocker is not None:
-            try:
-                if await verification_blocker(CONVERSION_VERIFICATION_STATUS):
-                    return "verification_blocker"
-            except Exception:
-                return "verification_blocker"
-        if page_fingerprint is not None:
-            if document_identity is not None and identity_before is None:
-                return "identity_unreadable"
-            settled = False
-            for _ in range(max_settle_deferrals + 1):
-                result.settle_rounds += 1
-                try:
-                    settled = await _settled()
-                except Exception:
-                    pass  # as on the completed path: an unreadable sample is an unsettled one
-                result.settled = settled
-                if settled:
-                    break
-                try:
-                    if should_cancel is not None and await should_cancel():
-                        return "canceled"
-                except Exception:
-                    return "canceled"
-                if deadline_at is not None and deadline_at - time.monotonic() <= 0:
-                    return "deadline"
-            if deadline_at is not None and deadline_at - time.monotonic() <= 0:
-                return "deadline"
-            if document_identity is not None:
-                identity_after = await _sample_probe(document_identity, deadline_at=deadline_at)
-                if identity_after is None:
-                    return "identity_unreadable"
-                if identity_before != identity_after:
-                    return "navigating"
-            elif not settled:
-                return "unsettled"
-        return None
-
-    async def _reask(original: NonCompletedStatus, args: dict[str, Any]) -> ToolResult | None:
-        assert unlisted_reask is not None
-        reason = args.get("reason") or ""
-        # Before the judge: a navigation that commits while it runs must not become the baseline.
-        identity_before = (
-            await _sample_probe(document_identity, deadline_at=deadline_at)
-            if document_identity is not None and page_fingerprint is not None
-            else None
-        )
-        try:
-            result: UnlistedReask | None = await unlisted_reask(original, reason)
-        except Exception:
-            LOG.warning("taskv3 unlisted reask failed; keeping the verdict", exc_info=True)
-            result = None
-        if result is not None and result.converts:
-            result.veto = await _conversion_veto(result, identity_before)
-            result.converted = result.veto is None
-        LOG.info(
-            "taskv3 finish unlisted reask",
-            original_status=original,
-            verdict=result.verdict if result is not None else None,
-            terminate_criterion_holds=result.terminate_criterion_holds if result is not None else None,
-            converts=result.converts if result is not None else False,
-            converted=result.converted if result is not None else False,
-            veto=result.veto if result is not None else None,
-            settled=result.settled if result is not None else None,
-            settle_rounds=result.settle_rounds if result is not None else 0,
-            llm_key=result.llm_key if result is not None else None,
-            reask_llm_key=result.reask_llm_key if result is not None else None,
-            skipped_reason=result.skipped_reason if result is not None else "reask_error",
-            # Never the quote itself: it is page text, possibly customer data.
-            quote_chars=result.quote_chars if result is not None else 0,
-            latency_s=result.latency_s if result is not None else None,
-            turn=activity.turn if activity is not None else None,
-        )
-        if result is None or not result.converted:
-            return None
-        # The original verdict's code: a post-loop veto of this conversion restores that verdict.
-        error_code, error_code_declined = _finish_error_code(original, args.get("error_code"), error_code_mapping)
-        return ToolResult.ok(
-            content="Task attempt ended. No further actions are permitted.",
-            data={
-                "status": "completed",
-                "reason": result.reason,
-                "extracted_output": args.get("extracted_output"),
-                "converted_from": original,
-                "converted_from_reason": reason,
-                "error_code": error_code,
-                "error_code_declined": error_code_declined,
-                "error_code_required": error_code_required,
-            },
-        )
-
     async def _submission_hold(status: str) -> ToolResult | None:
         nonlocal failure_deferrals, submission_hold_turn, submission_hold_message, retry_granted_on
         if status not in ("failed", "terminated") or intercepted_submissions is None or activity is None:
@@ -3582,7 +3442,7 @@ def make_finish_tool(
         )
 
     async def handler(args: dict[str, Any]) -> ToolResult:
-        nonlocal deferrals, stale_holds, failure_deferrals, reask_asked, premise_checks
+        nonlocal deferrals, stale_holds, failure_deferrals, premise_checks
         nonlocal stop_news_held, gate_refused
         nonlocal submission_hold_turn, submission_hold_message
         nonlocal retry_offered, retry_would_offer, retry_granted_on
@@ -4060,30 +3920,6 @@ def make_finish_tool(
             premise_checks += 1
             # One yield, so the check renders its prompt from the trail this verdict saw before anything else runs.
             await asyncio.sleep(0)
-        if original is not None and unlisted_reask is not None and not reask_asked:
-            reask_asked = True
-            try:
-                converted = await _reask(original, args)
-            except BaseException:
-                if premise is not None:
-                    premise.cancel()
-                raise
-            try:
-                canceled_during_reask = should_cancel is not None and await should_cancel()
-            except Exception:
-                canceled_during_reask = False
-            if canceled_during_reask:
-                if premise is not None:
-                    premise.cancel()
-                # Defer: the loop's cancellation check persists `canceled` before another turn.
-                return ToolResult.error(
-                    "the run was canceled while the verdict was being checked.", error_class="canceled_during_finish"
-                )
-            if converted is not None:
-                return converted
-            # A submission the page sent while the re-ask ran postdates the check above.
-            if (hold := await _submission_hold(status)) is not None:
-                return hold
         candidates = download_facts if status == "completed" and download_settle is not None else None
         if candidates is not None and (candidates.held_candidates is None or candidates.resolve_candidates is None):
             candidates = None
@@ -5000,7 +4836,6 @@ async def run_agent_tool_loop(
                     content=masked,
                     perception=True,
                     page_changing=False,
-                    reported_url_key=(read.data or {}).get(REPORTED_URL_KEY_DATA_KEY),
                 )
             )
             tool_trail.record_dialogs((read.data or {}).get(REQUEST_RECORD_DIALOGS_KEY))
@@ -7017,10 +6852,6 @@ async def run_agent_tool_loop(
                         perception=spec.compactable,
                         page_changing=spec.touches_page and (result.touched_page or not result.refused),
                         secret_entered=call_entered_secret,
-                        entered=entered_values(tool_name, args),
-                        # Masked like the content, so an unchanged URL compares equal to the one observe prints.
-                        url_before=_trail_url_before(result, skyvern_ctx),
-                        reported_url_key=(result.data or {}).get(REPORTED_URL_KEY_DATA_KEY),
                     )
                 )
             if tool_trail is not None and spec is not None and not spec.terminal:
@@ -7213,8 +7044,6 @@ async def run_agent_tool_loop(
                     status=data.get("status", "completed"),
                     reason=data.get("reason", ""),
                     extracted_output=data.get("extracted_output"),
-                    converted_from=_non_completed(data.get("converted_from")),
-                    converted_from_reason=data.get("converted_from_reason", ""),
                     gate_passed=bool(data.get("gate_passed")),
                     error_code=data.get("error_code"),
                     error_code_declined=bool(data.get("error_code_declined")),

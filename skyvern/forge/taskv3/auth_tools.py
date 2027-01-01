@@ -42,7 +42,6 @@ from skyvern.forge.sdk.schemas.totp_codes import OTPType, RawTOTPCode, TOTPCode
 from skyvern.forge.sdk.services.credentials import wait_for_fresh_totp_window
 from skyvern.forge.taskv3.loop import (
     CODE_DELIVERED_DATA_KEY,
-    CONVERSION_VERIFICATION_STATUS,
     REQUEST_RECORD_PAGE_TEXT_HEADER,
     ToolRefusal,
     ToolResult,
@@ -471,9 +470,6 @@ class VerificationState:
         default_factory=lambda: settings.VERIFICATION_CODE_POLLING_TIMEOUT_MINS * 60.0, init=False
     )
     polling_spent_seconds: float = field(default=0.0, init=False)
-    # Set by the link tool's retryable answers and cleared when the source produces a value, so a re-ask
-    # conversion can tell a sign-in link screen that may still be waiting from one the site skipped.
-    awaiting_link_since: float | None = field(default=None, init=False)
     _armings: list[tuple[VerificationFailure, str]] = field(default_factory=list, init=False, repr=False)
 
     @property
@@ -580,14 +576,13 @@ class VerificationState:
         return code
 
     async def block_finish(self, status: str) -> str | None:
-        """Refuses a completed claim once the sign-in link source terminally failed, and a re-ask conversion
-        also while a sign-in link is still awaited; a value delivered at any point lifts both. Any other
-        verdict is a give-up, held while a sign-in link is still awaited."""
-        if status not in ("completed", CONVERSION_VERIFICATION_STATUS):
+        """Refuse a completed claim if the sign-in link source failed and no value was delivered.
+        Hold a give-up while a sign-in link is still awaited."""
+        if status != "completed":
             return self._hold_link_giveup(status)
         if self.values_delivered:
             return None
-        if self.link_failed or (status == CONVERSION_VERIFICATION_STATUS and self.awaiting_link_since is not None):
+        if self.link_failed:
             return _COMPLETION_BLOCKED
         return None
 
@@ -880,7 +875,7 @@ def build_auth_tools(
                 _code_not_yet(remaining, webhook_answers, _sources_checked(expected_otp_type), _earlier_code(skipped)),
                 arm=VerificationFailure.BUDGET_EXHAUSTED if spent_out else None,
             )
-        state.awaiting_link_since = state.link_wait_since = time.monotonic()
+        state.link_wait_since = time.monotonic()
         if spent_out:
             return _failed(
                 f"no sign-in link available yet ({detail}), and the polling budget is now spent. Do not "
@@ -904,7 +899,7 @@ def build_auth_tools(
         empty_answer_streak += 1
         if empty_answer_streak > 1:
             return _failed(terminal, reason=reason, tool=_LINK_TOOL)
-        state.awaiting_link_since = state.link_wait_since = time.monotonic()
+        state.link_wait_since = time.monotonic()
         return ToolResult.error(once)
 
     def _mailbox_lost(
@@ -919,10 +914,8 @@ def build_auth_tools(
         """The run's reason tells a person to reconnect; the model hears what can still bring the value in this run."""
         spent = _budget_spent(time_left)
         is_code = expected_otp_type == OTPType.TOTP
-        if not is_code:
-            # Not armed: the agent may still sign in another way, and only it can see whether that worked.
-            state.awaiting_link_since = time.monotonic()
-        elif spent or not other_inbox_connected:
+        # A link isn't armed: the agent may still sign in another way, and only it can see whether that worked.
+        if is_code and (spent or not other_inbox_connected):
             state.arm(VerificationFailure.MAILBOX_NEEDS_RECONNECT, _CODE_TOOL)
         reason = state.last_status = MAILBOX_NEEDS_RECONNECT_REASONS[provider]
         if spent:
@@ -1014,10 +1007,6 @@ def build_auth_tools(
                 return _empty_answer(_NO_LINK_ONCE, _NO_LINK_AVAILABLE, reason=VerificationFailure.NO_LINK_TWICE)
             delivered_row = raw_context.delivered_row
             empty_answer_streak = 0
-            # Cleared here, not at delivery: several paths reach a value that is never handed to the
-            # model -- a link when a code was asked for, a code when a link was, a link the browser
-            # could not open -- and on all of them the run has stopped waiting on the SOURCE.
-            state.awaiting_link_since = None
             # A slice that delivered says nothing about why a later request came up empty.
             last_poll_contexts = None
             return otp_value

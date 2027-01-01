@@ -2,9 +2,10 @@ from __future__ import annotations
 
 from collections.abc import AsyncIterator, Collection, Sequence
 from contextlib import asynccontextmanager
+from datetime import datetime, timedelta
 from typing import Any, Literal, NamedTuple
 
-from sqlalchemy import ColumnElement, Select, exists, func, inspect, or_, select, tuple_, update
+from sqlalchemy import ColumnElement, Select, Update, exists, func, inspect, or_, select, tuple_, update
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from skyvern.forge.sdk.db._error_handling import db_operation
@@ -20,7 +21,9 @@ from skyvern.forge.sdk.db.models import (
     WorkflowRunModel,
     WorkflowRunParameterModel,
 )
+from skyvern.forge.sdk.employees.budget import Month, is_used_up, next_budget_at, this_month
 from skyvern.forge.sdk.schemas.employees import (
+    SKYVERN,
     CaseKind,
     CaseState,
     EmployeeCase,
@@ -103,6 +106,11 @@ def _in_case(case: EmployeeCase) -> tuple[ColumnElement[bool], ...]:
     )
 
 
+def _or_waiting(case: EmployeeCaseModel, state: CaseState) -> CaseState:
+    """Only a run that opens the case ends its wait for the budget. Else nobody would start it again."""
+    return "waiting" if case.waiting_for == "budget" else state
+
+
 async def _locked(session: AsyncSession, organization_id: str, employee_id: str) -> EmployeeModel:
     return (
         await session.scalars(
@@ -112,6 +120,53 @@ async def _locked(session: AsyncSession, organization_id: str, employee_id: str)
             .execution_options(populate_existing=True)
         )
     ).one()
+
+
+def _unread_case(employee: StoredEmployee, case_id: str) -> tuple[ColumnElement[bool], ...]:
+    """The case, only while something in it is unread. After that, the run that read it decides."""
+    return (
+        EmployeeCaseModel.organization_id == employee.organization_id,
+        EmployeeCaseModel.case_id == case_id,
+        exists().where(
+            EmployeeRunHistoryModel.organization_id == employee.organization_id,
+            EmployeeRunHistoryModel.case_id == case_id,
+            EmployeeRunHistoryModel.read_by_run_id.is_(None),
+        ),
+    )
+
+
+def _has_opened(workflow_run_id: ColumnElement[str] | str, case_id: str) -> ColumnElement[bool]:
+    """A run reads a case once, when it opens it."""
+    return exists().where(
+        EmployeeRunHistoryModel.case_id == case_id, EmployeeRunHistoryModel.read_by_run_id == workflow_run_id
+    )
+
+
+def _plan(*cases: ColumnElement[bool]) -> Update:
+    """For what only plans the next run of a case. The scrubber ages a case by `modified_at`, so that stays as it is."""
+    return update(EmployeeCaseModel).where(*cases).values(modified_at=EmployeeCaseModel.modified_at)
+
+
+async def _credits_used(
+    session: AsyncSession, organization_id: str, agents: Collection[str | None], since: datetime
+) -> dict[str, int]:
+    """By agent. One without a run since then is left out."""
+    sums = await session.execute(
+        select(
+            WorkflowRunModel.workflow_permanent_id,
+            # `topup_credits_used` is a part of these two.
+            func.sum(
+                func.coalesce(WorkflowRunModel.credits_used, 0) + func.coalesce(WorkflowRunModel.cached_credits_used, 0)
+            ),
+        )
+        .where(
+            WorkflowRunModel.organization_id == organization_id,
+            WorkflowRunModel.workflow_permanent_id.in_(agents),
+            WorkflowRunModel.created_at >= since,
+        )
+        .group_by(WorkflowRunModel.workflow_permanent_id)
+    )
+    return {agent: credits for agent, credits in sums}
 
 
 async def _last_reader(session: AsyncSession, case: EmployeeCase) -> str | None:
@@ -126,6 +181,17 @@ async def _last_reader(session: AsyncSession, case: EmployeeCase) -> str | None:
         .order_by(EmployeeRunHistoryModel.created_at.desc(), EmployeeRunHistoryModel.entry_id.desc())
         .limit(1)
     )
+
+
+async def _failed_last(session: AsyncSession, case: EmployeeCase) -> bool:
+    """Whether the talk already says that a run failed, and nothing has come in since."""
+    newest = await session.scalar(
+        select(EmployeeRunHistoryModel)
+        .where(*_in_case(case))
+        .order_by(EmployeeRunHistoryModel.created_at.desc(), EmployeeRunHistoryModel.entry_id.desc())
+        .limit(1)
+    )
+    return newest is not None and newest.kind == "message" and newest.written_by == SKYVERN
 
 
 class EmployeesRepository(BaseRepository):
@@ -191,8 +257,27 @@ class EmployeesRepository(BaseRepository):
             row = rows.one_or_none()
             return _stored(*row) if row else None
 
+    @read_retry()
+    @db_operation("sum_employee_credits", log_errors=False)
+    async def credits_used_this_month(
+        self, organization_id: str, employees: Sequence[StoredEmployee]
+    ) -> dict[str, int]:
+        """By employee. An employee without an agent is left out."""
+        agents_by_start: dict[datetime, dict[str, str]] = {}
+        for employee in employees:
+            if employee.workflow_permanent_id:
+                agents = agents_by_start.setdefault(this_month(employee.time_zone).start, {})
+                agents[employee.workflow_permanent_id] = employee.employee_id
+        used: dict[str, int] = {}
+        async with self.Session() as session:
+            for start, agents in agents_by_start.items():
+                sums = await _credits_used(session, organization_id, agents, start)
+                used |= {employee_id: sums.get(agent, 0) for agent, employee_id in agents.items()}
+        return used
+
     @db_operation("change_employee")
     async def change_employee(self, employee: StoredEmployee, changes: dict[str, Any]) -> None:
+        """After a change of the budget or the time zone, the cases that wait for the budget are due."""
         async with self.Session() as session:
             await session.execute(
                 update(EmployeeModel)
@@ -202,6 +287,14 @@ class EmployeesRepository(BaseRepository):
                 )
                 .values(**changes)
             )
+            if changes.keys() & {"monthly_budget_credits", "time_zone"}:
+                await session.execute(
+                    _plan(
+                        EmployeeCaseModel.organization_id == employee.organization_id,
+                        EmployeeCaseModel.employee_id == employee.employee_id,
+                        EmployeeCaseModel.waiting_for == "budget",
+                    ).values(wake_at=naive_utc_now())
+                )
             await session.commit()
 
     @db_operation("set_employee_status")
@@ -294,7 +387,7 @@ class EmployeesRepository(BaseRepository):
                 )
                 session.add(case)
                 await session.flush()
-            case.state = "open"
+            case.state = _or_waiting(case, "open")
             entry = EmployeeRunHistoryModel(
                 organization_id=organization_id,
                 employee_id=employee_id,
@@ -311,25 +404,84 @@ class EmployeesRepository(BaseRepository):
             await session.commit()
             return added
 
-    @db_operation("set_employee_case_state")
-    async def set_case_state(self, employee: StoredEmployee, case_id: str, state: CaseState) -> None:
-        """Only while something in the case is unread. After that, the run that read it decides."""
+    @db_operation("set_employee_case_working")
+    async def set_case_working(self, employee: StoredEmployee, case_id: str, workflow_run_id: str) -> None:
+        """For a run that has just been taken. If it has opened the case or ended by now, it has decided the state."""
         async with self.Session() as session:
             await _locked(session, employee.organization_id, employee.employee_id)
+            run_is_open = exists().where(
+                WorkflowRunModel.workflow_run_id == workflow_run_id, WorkflowRunModel.status.in_(_OPEN_RUN_STATUSES)
+            )
+            has_opened = _has_opened(workflow_run_id, case_id)
             await session.execute(
-                update(EmployeeCaseModel)
-                .where(
-                    EmployeeCaseModel.organization_id == employee.organization_id,
-                    EmployeeCaseModel.case_id == case_id,
-                    exists().where(
-                        EmployeeRunHistoryModel.organization_id == employee.organization_id,
-                        EmployeeRunHistoryModel.case_id == case_id,
-                        EmployeeRunHistoryModel.read_by_run_id.is_(None),
-                    ),
-                )
-                .values(state=state)
+                _plan(*_unread_case(employee, case_id), run_is_open, ~has_opened).values(state="working")
             )
             await session.commit()
+
+    @db_operation("set_employee_case_failed")
+    async def set_case_failed(self, employee: StoredEmployee, case_id: str) -> None:
+        """For a run that couldn't start. A case that waits for the budget stays as it is, and is tried again."""
+        async with self.Session() as session:
+            await _locked(session, employee.organization_id, employee.employee_id)
+            doesnt_wait = EmployeeCaseModel.waiting_for.is_distinct_from("budget")
+            await session.execute(_plan(*_unread_case(employee, case_id), doesnt_wait).values(state="error"))
+            await session.commit()
+
+    @db_operation("wait_for_employee_budget")
+    async def wait_for_budget(self, employee: StoredEmployee, case_id: str) -> Month | None:
+        """The month whose budget is used up, or None. What's unread in the case then waits for a new month or a higher
+        budget."""
+        async with self.Session() as session:
+            # The employee that the caller holds may be older than the last change of the budget.
+            row = await _locked(session, employee.organization_id, employee.employee_id)
+            month = this_month(row.time_zone)
+            used = await _credits_used(session, row.organization_id, [row.workflow_permanent_id], month.start)
+            if not is_used_up(sum(used.values()), row.monthly_budget_credits):
+                return None
+            await session.execute(
+                _plan(*_unread_case(employee, case_id)).values(
+                    state="waiting",
+                    waiting_for="budget",
+                    wake_at=next_budget_at(row.monthly_budget_credits, month),
+                )
+            )
+            await session.commit()
+            return month
+
+    @db_operation("take_due_employee_cases")
+    async def take_due_cases(self, employee: StoredEmployee | None = None) -> list[EmployeeCase]:
+        """At most 100 cases that waited for the budget and are due, the longest wait first. Two callers never get the
+        same one, which is due again ten minutes later unless a run has opened it or failed."""
+        now = naive_utc_now()
+        due = (
+            select(EmployeeCaseModel)
+            .where(
+                EmployeeCaseModel.state == "waiting",
+                EmployeeCaseModel.waiting_for == "budget",
+                EmployeeCaseModel.wake_at <= now,
+                exists().where(
+                    EmployeeModel.employee_id == EmployeeCaseModel.employee_id, EmployeeModel.status == "active"
+                ),
+                exists().where(
+                    EmployeeRunHistoryModel.case_id == EmployeeCaseModel.case_id,
+                    EmployeeRunHistoryModel.read_by_run_id.is_(None),
+                ),
+            )
+            .order_by(EmployeeCaseModel.wake_at)
+            .limit(100)
+            .with_for_update(skip_locked=True)
+        )
+        if employee:
+            due = due.where(
+                EmployeeCaseModel.organization_id == employee.organization_id,
+                EmployeeCaseModel.employee_id == employee.employee_id,
+            )
+        async with self.Session() as session:
+            cases = [EmployeeCase.model_validate(row) for row in await session.scalars(due)]
+            taken = EmployeeCaseModel.case_id.in_([case.case_id for case in cases])
+            await session.execute(_plan(taken).values(wake_at=now + timedelta(minutes=10)))
+            await session.commit()
+            return cases
 
     @read_retry()
     @db_operation("list_employee_cases_with_news", log_errors=False)
@@ -363,14 +515,7 @@ class EmployeesRepository(BaseRepository):
         if case_id is not None:
             query = query.join(
                 WorkflowRunParameterModel, WorkflowRunParameterModel.workflow_run_id == WorkflowRunModel.workflow_run_id
-            ).where(
-                WorkflowRunParameterModel.value == case_id,
-                # A run reads a case once, when it opens it.
-                ~exists().where(
-                    EmployeeRunHistoryModel.case_id == case_id,
-                    EmployeeRunHistoryModel.read_by_run_id == WorkflowRunModel.workflow_run_id,
-                ),
-            )
+            ).where(WorkflowRunParameterModel.value == case_id, ~_has_opened(WorkflowRunModel.workflow_run_id, case_id))
         async with self.Session() as session:
             return list(await session.scalars(query))
 
@@ -432,7 +577,7 @@ class EmployeesRepository(BaseRepository):
                     EmployeeCaseModel.organization_id == case.organization_id,
                     EmployeeCaseModel.case_id == case.case_id,
                 )
-                .values(state="working")
+                .values(state="working", waiting_for=None, wake_at=None)
             )
             entries = _entries(case.organization_id, case.employee_id).where(
                 EmployeeRunHistoryModel.case_id == case.case_id
@@ -481,10 +626,18 @@ class EmployeesRepository(BaseRepository):
             ).one()
             if outcome is None or employee.status == "archived":
                 if unread:
-                    row.state = "open"
+                    row.state = _or_waiting(row, "open")
                 await session.commit()
                 return
-            if outcome.text:
+            failed_waiting = (
+                outcome.state == "error"
+                and row.waiting_for == "budget"
+                and not await session.scalar(select(_has_opened(workflow_run_id, case.case_id)))
+            )
+            if failed_waiting:
+                # The next try would fail too, unless there's a new month, a change of the budget, or a new message.
+                row.wake_at = next_budget_at(employee.monthly_budget_credits, this_month(employee.time_zone))
+            if outcome.text and not (failed_waiting and await _failed_last(session, case)):
                 session.add(
                     EmployeeRunHistoryModel(
                         organization_id=case.organization_id,
@@ -499,7 +652,7 @@ class EmployeesRepository(BaseRepository):
                     )
                 )
             if outcome.state == "error":
-                row.state = "error"
+                row.state = _or_waiting(row, "error")
             # A run that said nothing leaves no entry, so a second call could come after a later run.
             elif await _last_reader(session, case) == workflow_run_id:
                 row.notes = sanitize_postgres_text(scrub_run_text(outcome.notes, workflow_run_id)) or None

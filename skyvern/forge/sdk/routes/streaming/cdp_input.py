@@ -68,6 +68,7 @@ from skyvern.forge.sdk.streaming.user_control import mark_user_control, release_
 from skyvern.forge.sdk.workflow.models.workflow import WorkflowRunStatus
 from skyvern.utils.contained_effects import contained_effect
 from skyvern.utils.url_validators import prepend_scheme_and_validate_url
+from skyvern.webeye.browser_driver_errors import DRIVER_TIMEOUT_ERROR_TYPES
 from skyvern.webeye.browser_errors import is_context_lost_message
 from skyvern.webeye.browser_state import BrowserState
 
@@ -818,12 +819,15 @@ async def _dispatch_navigate_event(
 
     # Python and Chromium can find different hosts in a URL with a backslash or userinfo, so refuse those.
     parts = urlsplit(url)
-    if allowed_browsing_hosts and (
-        "\\" in url or "@" in parts.netloc or not is_browsing_host_allowed(parts.hostname, allowed_browsing_hosts)
-    ):
-        LOG.info("CDP input: navigate refused by embed policy", **{log_id_key: log_id_value})
-        await websocket.send_json({"kind": "navigate-error", "reason": "blocked"})
-        return
+    if allowed_browsing_hosts:
+        refusal = {"kind": "navigate-error", "reason": "blocked"}
+        off_policy = not is_browsing_host_allowed(parts.hostname, allowed_browsing_hosts)
+        if off_policy:
+            refusal["host"] = parts.hostname or ""
+        if off_policy or "\\" in url or "@" in parts.netloc:
+            LOG.info("CDP input: navigate refused by embed policy", **{log_id_key: log_id_value})
+            await websocket.send_json(refusal)
+            return
 
     try:
         await open_address(page, url)  # type: ignore[arg-type]
@@ -1581,6 +1585,7 @@ async def _install_embed_browsing_guard(
     allowed_hosts: list[str],
     browser_session_id: str,
     on_breach: t.Callable[[], t.Awaitable[None]],
+    on_left: t.Callable[[str], t.Awaitable[None]],
 ) -> t.Callable[[], t.Awaitable[None]]:
     """Keep top-level pages on hosts inside the embed policy for as long as this input channel is open."""
     context = browser_state.browser_context
@@ -1591,25 +1596,34 @@ async def _install_embed_browsing_guard(
         parts = urlsplit(url)
         return parts.scheme in ("http", "https") and not is_browsing_host_allowed(parts.hostname, allowed_hosts)
 
-    async def leave(page: Page) -> bool:
+    async def leave(page: Page, url: str) -> bool:
         LOG.info("CDP input: embed page left an off-policy host", browser_session_id=browser_session_id)
         try:
-            await page.goto("about:blank")
-            return True
+            # Chromium sometimes blanks a new tab without telling Playwright, and page.url stays. A second try helps.
+            with contextlib.suppress(*DRIVER_TIMEOUT_ERROR_TYPES):
+                await page.goto("about:blank", timeout=2000)
+            if off_policy(page.url):
+                await page.goto("about:blank")
         except Exception:
             if page.is_closed():
                 return True
-            LOG.warning(
-                "CDP input: could not move an embed page off an off-policy host",
-                browser_session_id=browser_session_id,
-                exc_info=True,
-            )
-            return False
+            # A late first try can land during the second one, and the driver calls that an error.
+            if off_policy(page.url):
+                LOG.warning(
+                    "CDP input: could not move an embed page off an off-policy host",
+                    browser_session_id=browser_session_id,
+                    exc_info=True,
+                )
+                return False
+        # A viewer who reads no messages must not hold up the check of the other tabs.
+        with contextlib.suppress(Exception):
+            await asyncio.wait_for(on_left(urlsplit(url).hostname or ""), 1)
+        return True
 
     # This is an observer connection, so it must not arm request interception on a browser a run is driving;
     # committed top-level navigations are checked instead.
     async def on_frame_navigated(frame: Frame) -> None:
-        if frame.parent_frame is None and off_policy(frame.url) and not await leave(frame.page):
+        if frame.parent_frame is None and off_policy(frame.url) and not await leave(frame.page, frame.url):
             await on_breach()
 
     watched: list[Page] = []
@@ -1622,7 +1636,7 @@ async def _install_embed_browsing_guard(
     # The context's page event fires after a new tab's first navigation has committed.
     async def on_page(page: Page) -> None:
         watch(page)
-        if off_policy(page.url) and not await leave(page):
+        if off_policy(page.url) and not await leave(page, page.url):
             await on_breach()
 
     async def remove() -> None:
@@ -1636,7 +1650,7 @@ async def _install_embed_browsing_guard(
         context.on("page", on_page)
         for page in list(context.pages):
             watch(page)
-            if off_policy(page.url) and not await leave(page):
+            if off_policy(page.url) and not await leave(page, page.url):
                 raise RuntimeError("an open tab could not be moved off an off-policy host")
     except BaseException:
         await asyncio.shield(remove())
@@ -2006,12 +2020,17 @@ async def cdp_input_browser_session_stream(
             return
 
         if embed_policy is not None and embed_policy.allowed_browsing_hosts:
+
+            async def on_left(host: str) -> None:
+                await websocket.send_json({"kind": "host-blocked", "host": host})
+
             try:
                 remove_browsing_guard = await _install_embed_browsing_guard(
                     browser_state,
                     embed_policy.allowed_browsing_hosts,
                     browser_session_id,
                     lambda: _close_ws_safely(websocket, 1011, "embed-policy-unavailable"),
+                    on_left,
                 )
             except Exception:
                 LOG.warning(

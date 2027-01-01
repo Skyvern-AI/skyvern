@@ -11,7 +11,7 @@ import re
 import secrets
 import urllib.parse
 import weakref
-from collections.abc import AsyncIterator, Hashable, Iterable
+from collections.abc import AsyncIterator, Hashable, Iterable, Iterator
 from typing import cast
 
 import structlog
@@ -22,7 +22,12 @@ from skyvern.forge import app
 from skyvern.forge.sdk.core import skyvern_context
 from skyvern.forge.sdk.credential_site_policy import origin_of, site_of
 from skyvern.utils.contained_effects import contained_effect
-from skyvern.utils.redacted_input_values import redacted_value_pattern_source, redacted_values_sent
+from skyvern.utils.redacted_input_values import (
+    WHOLE_TEXT_MARK,
+    redacted_value_pattern_source,
+    redacted_values_sent,
+)
+from skyvern.utils.redacted_value_parts import with_value_parts
 from skyvern.webeye.browser_object_predicates import is_page_like
 from skyvern.webeye.utils.page import (
     SECRET_VISUAL_MASK_SCRIPT,
@@ -34,6 +39,15 @@ LOG = structlog.get_logger()
 
 _INSTALL_TIMEOUT_SECONDS = 5
 _WORLD_NAME = "redacted_cover"
+# Chromium refuses a regex with too many pieces in a row ("Stack overflow"), and the site would then get no cover at
+# all. The shortest one that it refused had 56,000 signs, for a text of single letters.
+_LONGEST_REGEX = 30_000
+# Where a very long text can be cut: at a space, between two signs, or else at a single sign, which stays readable.
+_GAP_RES = (
+    re.compile(r"\s+"),
+    re.compile(r"(?<=[^A-Za-z0-9])(?=[^A-Za-z0-9])"),
+    re.compile(r"[^A-Za-z0-9_]"),
+)
 
 
 def _site(url: str | None) -> Hashable | None:
@@ -46,6 +60,15 @@ def _site(url: str | None) -> Hashable | None:
         return site_of(url) or origin_of(url)
     except Exception:
         return None
+
+
+def _halves(text: str) -> list[str]:
+    """A very long text in two. Cut where no word or number touches the other half, both halves are found. Not near an
+    end of the text: a half such as "Name:" stands all over a page."""
+    for gaps in _GAP_RES:
+        for gap in gaps.finditer(text, len(text) // 3, len(text) * 2 // 3):
+            return [text[: gap.start()], text[gap.end() :]]
+    return [text]
 
 
 @dataclasses.dataclass
@@ -67,7 +90,27 @@ class _Cover:
         return True
 
     def source(self, url: str | None) -> str | None:
-        texts = {text for value, text in self.given.get(_site(url), ()) if value in self.values}
+        """One regex a line, several when the run typed a long list into the site."""
+        texts = {
+            text + WHOLE_TEXT_MARK if value.endswith(WHOLE_TEXT_MARK) else text
+            for value, text in self.given.get(_site(url), ())
+            if value in self.values
+        }
+        return "\n".join(self._regexes(sorted(texts))) or None
+
+    def _regexes(self, texts: list[str]) -> Iterator[str]:
+        source = self._regex(set(texts))
+        if not source:
+            return
+        if len(source) > _LONGEST_REGEX:
+            texts = texts if len(texts) > 1 else _halves(*texts)
+            if middle := len(texts) // 2:
+                yield from self._regexes(texts[:middle])
+                yield from self._regexes(texts[middle:])
+                return
+        yield source
+
+    def _regex(self, texts: set[str]) -> str | None:
         source = redacted_value_pattern_source(texts)
         made = "|".join(map(re.escape, sorted(texts & self.made, key=len, reverse=True)))
         if not source or not made:
@@ -82,14 +125,18 @@ _covers: weakref.WeakKeyDictionary[BrowserContext, _Cover] = weakref.WeakKeyDict
 # script world of its own, so the values and the pattern never enter the world the page's scripts run in.
 _BARS_SCRIPT = """
 (config) => {
-  // A document already running this takes the new values here, so it is set up only once.
-  if (globalThis.cover) return globalThis.cover(config);
+  if (globalThis.cover) {
+    // A document already running this takes the new values here, so it is set up only once.
+    if (globalThis.cover.readsLines) return globalThis.cover(config);
+    // An earlier release left its cover here, which reads all lines as one regex. It is switched off.
+    globalThis.cover({ name: config.name, source: null });
+  }
   if (!config.source || !window.CSS || !CSS.highlights || !("adoptedStyleSheets" in document)) return;
   const name = config.name;
   // Screen only, so a page printed to PDF is left as the page made it.
   const css = `@media screen { ::highlight(${name}) { color: #000; background-color: #000; } }`;
   let source;
-  let pattern;
+  let patterns;
   // Skyvern puts this attribute on a field it is about to type a value into. It follows the newest name, since a
   // later connection to the same browser marks fields with a name of its own.
   let held;
@@ -100,17 +147,19 @@ _BARS_SCRIPT = """
     if (held && held !== `data-${next.name}`) {
       for (const field of fields) {
         field.removeAttribute(held);
+        begun.delete(field);
         hide(field, false);
       }
     }
     source = next.source;
-    pattern = new RegExp(source || "(?!)", "gi");
+    patterns = (source || "(?!)").split("\\n").map((line) => new RegExp(line, "gi"));
     held = `data-${next.name}`;
   };
-  globalThis.cover = (next) => {
+  const cover = (next) => {
     configure(next);
     scan();
   };
+  globalThis.cover = Object.assign(cover, { readsLines: true });
   const print = (on) => (event) => {
     if (!event.isTrusted) return;
     printing = on;
@@ -125,6 +174,8 @@ _BARS_SCRIPT = """
   const sheets = new Map();
   const hidden = new WeakMap();
   const before = new WeakMap();
+  // The text that took the mark off a field. While more is typed there, it can be the beginning of a longer value.
+  const begun = new WeakMap();
   let quietUntil = 0;
   let waiting = false;
 
@@ -192,6 +243,13 @@ _BARS_SCRIPT = """
       hidden.delete(field);
     }
   };
+  // Letters and digits only: a site can put signs between them while somebody types.
+  const letters = (text) => text.replace(/[^\\p{L}\\p{N}]/gu, "");
+  const grew = (earlier, now) => {
+    let same = 0;
+    while (same < earlier.length && earlier[same] === now[same]) same++;
+    return now.length >= earlier.length && now.endsWith(earlier.slice(same));
+  };
   const check = (field) => {
     const control = ["INPUT", "TEXTAREA", "SELECT"].includes(field.nodeName);
     let shown = control ? field.value : field.textContent;
@@ -201,7 +259,7 @@ _BARS_SCRIPT = """
       // An option's label attribute is shown in place of its text.
       shown = Array.from(options, (option) => option.label).join("\\n");
     }
-    const match = shown.search(pattern) >= 0;
+    const match = patterns.some((pattern) => shown.search(pattern) >= 0);
     if (field.hasAttribute(held)) {
       // The mark is for text still being typed, so it stays until the text has changed from what was there when it
       // went on: a match before that is the old text, which the write may clear first.
@@ -212,9 +270,15 @@ _BARS_SCRIPT = """
       if (control && match && before.get(field) === null) {
         field.removeAttribute(held);
         before.delete(field);
+        begun.set(field, shown);
       }
     }
-    hide(field, !printing && ((control && match) || (source && field.hasAttribute(held))));
+    if (begun.has(field)) {
+      const focused = field.getRootNode().activeElement === field;
+      if (!focused || !grew(letters(begun.get(field)), letters(shown))) begun.delete(field);
+    }
+    const marked = source && (begun.has(field) || field.hasAttribute(held));
+    hide(field, !printing && ((control && match) || marked));
   };
 
   // ponytail: every change rescans the whole document, held back to a fifth of the time when scans are slow;
@@ -243,8 +307,9 @@ _BARS_SCRIPT = """
         starts.push(text.length);
         text += node.data;
       });
+      const matches = patterns.flatMap((pattern) => [...text.matchAll(pattern)]);
       let first = 0;
-      for (const match of text.matchAll(pattern)) {
+      for (const match of matches.sort((one, other) => one.index - other.index)) {
         const end = match.index + Math.max(...match.slice(1).map((value) => (value || "").length));
         while (first + 1 < nodes.length && starts[first + 1] <= match.index) first++;
         let last = first;
@@ -477,7 +542,7 @@ async def mask_redacted_values_on_screen(
         if context is not None:
             run_ids = (*run_ids, context.workflow_run_id, context.root_workflow_run_id)
         values = frozenset[str]().union(
-            *(app.WORKFLOW_CONTEXT_MANAGER.redacted_values_for_run(run_id) for run_id in run_ids)
+            *(with_value_parts(app.WORKFLOW_CONTEXT_MANAGER.redacted_values_for_run(run_id)) for run_id in run_ids)
         )
         await _cover(browser_context, values, keep_previous)
     except Exception:

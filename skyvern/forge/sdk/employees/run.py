@@ -59,7 +59,12 @@ async def refusal_of_employee_run(workflow: Workflow, workflow_run: WorkflowRun)
     if last_run_id and last_run_id != workflow_run_id:
         # That run may have ended just now, and its reply must be in the case before this one reads it.
         await settle_employee_run(last_run_id, workflow.organization_id)
-    return None if await employees.has_news(case, workflow_run_id) else "Nothing new in this case."
+    if not await employees.has_news(case, workflow_run_id):
+        return "Nothing new in this case."
+    # A run that has opened its case before goes on, whatever the budget is now.
+    if last_run_id != workflow_run_id and (month := await employees.wait_for_budget(employee, case.case_id)):
+        return f"{name}'s budget for {month.name} is used up."
+    return None
 
 
 async def open_employee_case(workflow_run_id: str, organization_id: str | None) -> EmployeePrompt | None:
@@ -108,6 +113,11 @@ async def _outcome(run: WorkflowRun, employee_id: str) -> RunOutcome | None:
         answer = _Output.model_validate(output.value).output
         return RunOutcome("done", written_by=EMPLOYEE, text=answer.said.strip(), notes=answer.notes.strip())
     employee = await app.DATABASE.employees.get_employee(run.organization_id, employee_id)
-    reason = _STEP_FAILED.sub("", run.failure_reason or "").removeprefix("The model called fail: ")
-    name = employee.first_name if employee else "Your employee"
-    return RunOutcome("error", written_by=SKYVERN, text=f"{name} couldn't finish this. {reason}".strip())
+    if employee is None:
+        return None
+    name = employee.first_name
+    reason = _STEP_FAILED.sub("", run.failure_reason or "").removeprefix("The model called fail: ").strip()
+    if reason and not reason.endswith((".", "!", "?")):
+        reason += "."
+    sentences = f"{name} couldn't finish this.", reason, f"You can ask {name} to try again."
+    return RunOutcome("error", written_by=SKYVERN, text=" ".join(filter(None, sentences)))

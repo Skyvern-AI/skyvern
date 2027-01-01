@@ -23,6 +23,7 @@ from skyvern.schemas.browser_embeds import (
     CreateBrowserEmbedRequest,
     RenewBrowserEmbedRequest,
     StartBrowserEmbedRequest,
+    UpdateBrowserEmbedRequest,
 )
 
 _SCRIPT = """const frame = document.querySelector("iframe");
@@ -88,6 +89,23 @@ async def create_browser_embed(
 @base_router.get("/browser_embeds", include_in_schema=False)
 async def list_browser_embeds(org: Annotated[str, Depends(_admin)]) -> list[BrowserEmbed]:
     return await app.DATABASE.browser_embeds.list_active(org)
+
+
+@base_router.patch("/browser_embeds/{browser_embed_id}", include_in_schema=False)
+async def update_browser_embed(
+    browser_embed_id: str, settings: UpdateBrowserEmbedRequest, org: Annotated[str, Depends(_admin)]
+) -> BrowserEmbed:
+    embed = await app.DATABASE.browser_embeds.change_settings(org, browser_embed_id, settings)
+    if embed is None:
+        raise HTTPException(404, "Browser embed not found")
+    await record_request_audit_event(
+        org,
+        "browser_embed.update",
+        "browser_embed",
+        browser_embed_id,
+        changed_fields=tuple(sorted(settings.model_fields_set)),
+    )
+    return embed
 
 
 @base_router.post("/browser_embeds/{browser_embed_id}/turn_off", include_in_schema=False)

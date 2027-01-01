@@ -4604,10 +4604,20 @@ class WorkflowRunsRepository(BaseRepository):
         async with self.Session() as session:
             model = WorkflowRunOutputParameterModel
             try:
-                rows = await session.stream(
-                    select(model.output_parameter_id, model.created_at, cast(model.value, Text))
+                # Sort stored JSON so PostgreSQL can carry TOAST pointers until the text cast.
+                ordered_outputs = (
+                    select(model.output_parameter_id, model.created_at, model.value)
                     .where(model.workflow_run_id == workflow_run_id)
                     .order_by(model.created_at)
+                    .subquery()
+                )
+                rows = await session.stream(
+                    select(
+                        ordered_outputs.c.output_parameter_id,
+                        ordered_outputs.c.created_at,
+                        cast(ordered_outputs.c.value, Text),
+                    )
+                    .order_by(ordered_outputs.c.created_at)
                     .execution_options(yield_per=1)
                 )
                 async for output_parameter_id, created_at, text in rows:

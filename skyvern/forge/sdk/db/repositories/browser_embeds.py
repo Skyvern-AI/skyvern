@@ -1,6 +1,6 @@
 from datetime import datetime, timedelta
 
-from sqlalchemy import Select, and_, or_, select
+from sqlalchemy import Select, and_, or_, select, update
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from skyvern.forge.sdk.db._error_handling import db_operation, register_passthrough_exception
@@ -11,7 +11,12 @@ from skyvern.forge.sdk.db.models import PersistentBrowserSessionModel as Browser
 from skyvern.forge.sdk.db.repositories.browser_sessions import _take_advisory_xact_lock
 from skyvern.forge.sdk.schemas.persistent_browser_sessions import is_final_status
 from skyvern.forge.sdk.services.stream_embed_token import DEFAULT_EMBED_TOKEN_TTL, BrowserEmbedClaims, EmbedPolicy
-from skyvern.schemas.browser_embeds import BrowserEmbed, CreateBrowserEmbedRequest, StoredBrowserEmbed
+from skyvern.schemas.browser_embeds import (
+    BrowserEmbed,
+    CreateBrowserEmbedRequest,
+    StoredBrowserEmbed,
+    UpdateBrowserEmbedRequest,
+)
 from skyvern.schemas.browser_session_close import BrowserSessionCloseReason
 from skyvern.schemas.browser_session_timeouts import MAX_EXTENDED_TIMEOUT
 
@@ -105,6 +110,24 @@ class BrowserEmbedsRepository(BaseRepository):
             row = await session.get(Embed, embed_id)
             return StoredBrowserEmbed.model_validate(row) if row else None
 
+    @db_operation("change_browser_embed_settings")
+    async def change_settings(
+        self, org: str, embed_id: str, settings: UpdateBrowserEmbedRequest
+    ) -> BrowserEmbed | None:
+        async with self.Session() as session:
+            # A setting that is not sent keeps its value, so two admins don't undo each other's change.
+            row = await session.scalar(
+                update(Embed)
+                .where(Embed.browser_embed_id == embed_id, Embed.organization_id == org, Embed.turned_off_at.is_(None))
+                .values(**settings.model_dump(exclude_unset=True))
+                .returning(Embed)
+            )
+            if row is None:
+                return None
+            result = BrowserEmbed.model_validate(row)
+            await session.commit()
+            return result
+
     @db_operation("turn_off_browser_embed")
     async def turn_off(self, org: str, embed_id: str, actor: str | None) -> tuple[BrowserEmbed | None, bool]:
         async with self.Session() as session:
@@ -125,13 +148,14 @@ class BrowserEmbedsRepository(BaseRepository):
     async def _check_room(self, session: AsyncSession, embed: StoredBrowserEmbed, replacing: str | None) -> None:
         embed_id = embed.browser_embed_id
         await _take_advisory_xact_lock(session, f"browser_embed:{embed_id}")
-        if not await session.scalar(
-            select(Embed.browser_embed_id).where(
+        places = await session.scalar(
+            select(Embed.max_open_browsers).where(
                 Embed.browser_embed_id == embed_id,
                 Embed.organization_id == embed.organization_id,
                 Embed.turned_off_at.is_(None),
             )
-        ):
+        )
+        if places is None:
             raise EmbedTurnedOff
         now = naive_utc_now()
         since = now - START_WINDOW
@@ -147,7 +171,6 @@ class BrowserEmbedsRepository(BaseRepository):
         in_use = sum(_in_use(row, now) and row.persistent_browser_session_id != replacing for row in browsers)
         running = sum(_open(row) for row in browsers)
         started = sum(row.created_at > since for row in browsers)
-        places = embed.max_open_browsers
         # A replaced browser runs until it is closed, so there is room for one beside each browser in use.
         # The limit on starts stops a program that replaces its browser again and again.
         if in_use >= places or running >= 2 * places or started >= 10 + 5 * places:

@@ -104,7 +104,7 @@ from skyvern.forge.taskv3.field_commit import (
     unconfirmed_ok,
     with_tier_note,
 )
-from skyvern.forge.taskv3.goal_check import REPORTED_URL_KEY_DATA_KEY, URL_COMPARE_MAX_CHARS, ToolTrail
+from skyvern.forge.taskv3.goal_check import ToolTrail
 from skyvern.forge.taskv3.goal_composition import WITHHELD_QUERY_LABEL
 from skyvern.forge.taskv3.loop import (
     _RESOLVE_SECONDS,
@@ -293,6 +293,8 @@ InertTargetDiagnosis = Callable[[str, Exception], Awaitable["ToolResult | None"]
 # Cap on the page URL observe() echoes. Callers that register a secret URL for exact-match redaction
 # must register this prefix too, or the truncated echo survives the scrub.
 OBSERVE_URL_MAX_CHARS = 300
+# A tool result's run-local key for the address it reports, which its content may show without the query.
+REPORTED_URL_KEY_DATA_KEY = "reported_url_key"
 
 _OBSERVE_DESCRIPTION_BASE = (
     "Snapshot the page's visible interactive elements (raw DOM) with a handle, label, type, value, and "
@@ -861,10 +863,11 @@ _REFUSAL_JS = r"""((el) => {
   } catch (e) { return ''; }
 })"""
 # The object whose methods see into `root`: its prototype, as a page can put its own on the root or replace a global
-# such as `Document`. For a synthetic shadow root (@lwc/synthetic-shadow) it is the root itself: to the browser that is
-# an empty fragment which, unlike a real shadow root, it agrees to clone.
+# such as `Document`. For an imitated shadow root it is the root itself: to the browser that is no node (ShadyDOM), or
+# an empty fragment which, unlike a real shadow root, it agrees to clone (@lwc/synthetic-shadow).
 _ROOT_METHODS_JS = r"""((root) => {
-  const type = Object.getOwnPropertyDescriptor(Node.prototype, 'nodeType').get.call(root);
+  let type;
+  try { type = Object.getOwnPropertyDescriptor(Node.prototype, 'nodeType').get.call(root); } catch (e) { return root; }
   if (type === 1) return Element.prototype;
   if (type === 11 && !Node.prototype.hasChildNodes.call(root)) {
     try { Node.prototype.cloneNode.call(root); return root; } catch (e) { /* a real shadow root */ }
@@ -17279,8 +17282,7 @@ _TEXT_DELTA_TEXT_MAX_CHARS = 2_000_000
 # The nonce is the one the loop's page probe keys on; [seed, limit] arrive as an argument, never as source.
 # Unlike `_realm_document_id` the nonce is page-forgeable. That is acceptable: it saves a CDP call per action.
 # The page probe compares it for change, so a page that pre-seeds or forges the nonce can hide a reload from
-# that probe. The re-ask conversion's identity pairs it with `_realm_document_id`'s loaderId instead, which the
-# page cannot forge.
+# that probe.
 _TEXT_DELTA_READ_JS = (
     r"""(args) => {
   let nonce = window.__skyvern_doc_nonce;
@@ -19488,13 +19490,13 @@ def build_browser_tools(
     # missed is never adopted as if they had been seen. Run-owned and released by `_close_provenance`.
     _provenance: weakref.WeakKeyDictionary[Any, _DocumentProvenance] = weakref.WeakKeyDictionary()
     _provenance_failed: weakref.WeakKeyDictionary[Any, float] = weakref.WeakKeyDictionary()
-    # Keys URL comparisons for this run only, so the trail compares submitted URLs without holding them.
+    # Keys address comparisons for this run only, so a result's data never holds the address itself.
     _url_key_secret = secrets.token_bytes(32)
 
     def _url_key(url: str | None) -> str | None:
         if not url:
             return None
-        digest = hmac.new(_url_key_secret, url[:URL_COMPARE_MAX_CHARS].encode("utf-8", "replace"), hashlib.sha256)
+        digest = hmac.new(_url_key_secret, url.encode("utf-8", "replace"), hashlib.sha256)
         return f"urlkey:{digest.hexdigest()[:32]}"
 
     def _live_tap(page: Any) -> _DocumentProvenance | None:
@@ -23121,7 +23123,7 @@ def build_browser_tools(
         click_urls: tuple[str, str, str | None, bool] | None = None
         # Set once a dispatch classifies the click as a GET form submission, even if that dispatch then raises.
         get_form_route: list[bool] = []
-        # The address the result reports, for the trail's private comparison key; never shown as such.
+        # The address the result reports, for its private comparison key; never shown as such.
         reported_url: str | None = None
         if error is not None:
             return error
@@ -23650,9 +23652,6 @@ def build_browser_tools(
         landing = await input_dispatch.read_press_landed()
         transition_data: dict[str, Any] = {
             "page_transitioned": bool(page_url_before and page_url_after and page_url_after != page_url_before),
-            # The re-ask's URL rule reads where this click started: its result reports only where it landed. Both are
-            # run-local keys, so a query the result does not show still tells two addresses apart.
-            "url_before": _url_key(page_url_before),
             REPORTED_URL_KEY_DATA_KEY: _url_key(reported_url),
             CLICK_DISPATCHED_DATA_KEY: True,
         }
@@ -26914,7 +26913,6 @@ def build_browser_tools(
         secret: bool,
         mask: bool,
         press_enter: bool,
-        url_before: str | None,
     ) -> ToolResult:
         record_typed_login(page, text)
         n = len(text)
@@ -27040,7 +27038,7 @@ def build_browser_tools(
             if not press_enter:
                 return ToolResult.ok(filled)
             await input_dispatch.press(page, f'[data-tv3-codebox="{n - 1}"]', "Enter")
-            return ToolResult.ok(f"{filled}, then pressed Enter", data={"url_before": url_before})
+            return ToolResult.ok(f"{filled}, then pressed Enter")
         kept = sum(bool(box_state.get("value")) for box_state in state)
         if remounted:
             outcome("reset", n)
@@ -27162,9 +27160,6 @@ def build_browser_tools(
             text = await _part_to_type(page, selector, text, args, secret=resolved_secret)
         press_enter = args.get("press_enter")
         without_click = args.get("without_click") is True
-        # The tab's URL, like click's: the re-ask's URL rule reads where an Enter submission started.
-        # A run-local key, compared with the keys tool results carry: see click's url_before.
-        url_before = _url_key(await _url(_current_page())) if press_enter else None
         if clear and not press_enter:
             cell_result = await _type_into_grid_cell(page, selector, text, echo=not typed_secret)
             if cell_result is not None:
@@ -27308,7 +27303,6 @@ def build_browser_tools(
                     secret=resolved_secret,
                     mask=typed_secret and _masks_typed_secrets(text),
                     press_enter=bool(press_enter),
-                    url_before=url_before,
                 )
         if asks_person and maxlength is not None and len(text) > maxlength and _is_hidden_code(text):
             # The page may move on while the code is typed, so the rest of it goes into the inputs after this one.
@@ -27554,7 +27548,6 @@ def build_browser_tools(
             record_entry_enter_withheld()
         elif press_enter:
             await input_dispatch.press(page, selector, "Enter")
-            entry.data = {**(entry.data or {}), "url_before": url_before}
         return entry
 
     async def _field_evaluate(field: Any, js: str) -> Any:
@@ -30430,8 +30423,6 @@ def build_browser_tools(
         selector = args.get("selector")
         if _holds_given_secrets():
             await _refuse_on_unverified_connection(page)
-        # The tab's URL, like click's: the re-ask's URL rule reads where a key press that may submit started.
-        url_before = _url_key(await _url(_current_page()))
         if selector:
             await _require_single_target(page, selector)
             await input_dispatch.press(page, selector, key)
@@ -30441,7 +30432,7 @@ def build_browser_tools(
             # selector, so the realm is the page today -- written through _current_page() so it stays
             # correct if that ever stops being true.
             await input_dispatch.press(_current_page(), None, key)
-        return ToolResult.ok(f"pressed {key}", data={"url_before": url_before})
+        return ToolResult.ok(f"pressed {key}")
 
     async def scroll(args: dict[str, Any]) -> ToolResult:
         page, error = await _resolve_page()
