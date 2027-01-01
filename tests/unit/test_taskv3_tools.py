@@ -27446,6 +27446,45 @@ async def test_a_truncated_header_url_says_so() -> None:
         assert "url truncated" not in r.content.splitlines()[0]
 
 
+# Shadow roots as @lwc/synthetic-shadow makes them: the browser keeps the content under the host, the
+# root is an empty fragment, and its getElementById throws or, with a setting of the library, is undefined.
+_SYNTHETIC_SHADOW_JS = """
+  const roots = new WeakMap(), hosts = new WeakMap();
+  const getter = (proto, name) => Object.getOwnPropertyDescriptor(proto, name).get;
+  const parentNodeOf = getter(Node.prototype, 'parentNode'), rootNodeOf = Node.prototype.getRootNode;
+  const inHost = Element.prototype.querySelectorAll, inDocument = Document.prototype.querySelectorAll;
+  const ownerOf = (n) => {
+    for (let p = parentNodeOf.call(n); p; p = parentNodeOf.call(p)) if (roots.has(p)) return roots.get(p);
+    return null;
+  };
+  function SyntheticShadowRoot() {}
+  SyntheticShadowRoot.prototype = Object.create(DocumentFragment.prototype, {
+    host: { get() { return hosts.get(this); } },
+    innerHTML: { set(html) { hosts.get(this).innerHTML = html; } },
+    getElementById: { get() { return GET_ELEMENT_BY_ID; } },
+    querySelectorAll: { value(sel) { return [...inHost.call(hosts.get(this), sel)].filter((e) => ownerOf(e) === this); } },
+    querySelector: { value(sel) { return this.querySelectorAll(sel)[0] || null; } },
+  });
+  window.ShadowRoot = SyntheticShadowRoot;
+  Element.prototype.attachShadow = function () {
+    const root = Object.setPrototypeOf(document.createDocumentFragment(), SyntheticShadowRoot.prototype);
+    roots.set(this, root);
+    hosts.set(root, this);
+    return root;
+  };
+  Object.defineProperty(Element.prototype, 'shadowRoot', { get() { return roots.get(this) || null; } });
+  Node.prototype.getRootNode = function () { return ownerOf(this) || rootNodeOf.call(this); };
+  Document.prototype.querySelectorAll = function (sel) {
+    return [...inDocument.call(this, sel)].filter((e) => !ownerOf(e));
+  };
+  const byId = Document.prototype.getElementById;
+  Document.prototype.getElementById = function (id) {
+    const e = byId.call(this, id);
+    return e && ownerOf(e) ? null : e;
+  };
+"""
+
+
 # The seam between the styled-proxy retention above and the open-shadow-root walk: neither mechanism
 # was ever exercised against the other. A zero-size native inside a component reaches the retention
 # block only because the walk enumerates it, and it keeps its name only if the label lookup is scoped
@@ -27463,24 +27502,60 @@ _HIDDEN_NATIVE_IN_SHADOW_HTML = """
       '<option value="">Pick</option><option value="us">United States</option>' +
       '<option value="ca">Canada</option></select>' +
       '<div role="listbox" id="sr-country-proxy" style="width:200px;height:30px">Pick</div>';
-    c.getElementById('sr-country').addEventListener('change', function (e) {
+    c.querySelector('#sr-country').addEventListener('change', function (e) {
       window.__srChanged = e.target.value;
-      c.getElementById('sr-country-proxy').textContent = e.target.selectedOptions[0].text;
+      c.querySelector('#sr-country-proxy').textContent = e.target.selectedOptions[0].text;
     });
     var t = document.getElementById('terms-host').attachShadow({mode: 'open'});
     t.innerHTML =
       '<span id="sr-terms-label" style="display:inline-block;width:200px;height:24px">Accept Terms</span>' +
       '<input id="sr-terms" type="checkbox" aria-labelledby="sr-terms-label" ' +
-      'style="position:absolute;width:0;height:0;opacity:0">';
+      'style="position:absolute;width:0;height:0;opacity:0">' +
+      '<label for="sr-code">*</label><input id="sr-code" value="A-17" disabled aria-describedby="sr-code-help">' +
+      '<div id="sr-code-help">Referral code</div>' +
+      '<div style="cursor:pointer;width:200px;height:24px">Read the terms</div>';
   </script>
 </body></html>
 """
 
 
+# A picker in the imitated root names, by id, a popup without roles in the page body.
+_IMITATED_ROOT_PICKER_JS = """(rows) => {
+  const root = document.getElementById('terms-host').shadowRoot;
+  root.innerHTML = '<div id="sr-delivery" role="combobox" aria-haspopup="listbox" aria-controls="delivery-rows" '
+    + 'aria-expanded="false" tabindex="0" style="width:200px;height:24px">Pick</div>';
+  const field = root.querySelector('#sr-delivery'), popup = document.createElement('div');
+  popup.id = 'delivery-rows';
+  popup.hidden = true;
+  rows.forEach((text, i) => {
+    const row = popup.appendChild(document.createElement('div'));
+    row.textContent = text;
+    row.style.cursor = 'pointer';
+    row.addEventListener('click', () => {
+      window.__delivery = i;
+      field.textContent = text;
+      popup.hidden = true;
+      field.setAttribute('aria-expanded', 'false');
+    });
+  });
+  document.body.appendChild(popup);
+  field.addEventListener('click', () => { popup.hidden = false; field.setAttribute('aria-expanded', 'true'); });
+}"""
+
+
+def _hidden_native_in_shadow_html(get_element_by_id: str) -> str:
+    if get_element_by_id == "native":
+        return _HIDDEN_NATIVE_IN_SHADOW_HTML
+    synthetic = _SYNTHETIC_SHADOW_JS.replace("GET_ELEMENT_BY_ID", get_element_by_id)
+    return _HIDDEN_NATIVE_IN_SHADOW_HTML.replace("<script>", f"<script>{synthetic}", 1)
+
+
 @_skip_no_browser
 @pytest.mark.asyncio
-async def test_observe_lists_hidden_natives_inside_open_shadow_roots_by_either_label_route() -> None:
-    async with _content_page(_HIDDEN_NATIVE_IN_SHADOW_HTML) as page:
+@pytest.mark.parametrize("get_element_by_id", ["native", "() => { throw new Error('Disallowed'); }", "undefined"])
+async def test_observe_lists_what_open_shadow_roots_hold(get_element_by_id: str) -> None:
+    """A lookup the root does not answer drops the control or its name from the reading, with no error."""
+    async with _content_page(_hidden_native_in_shadow_html(get_element_by_id)) as page:
         tools = build_browser_tools(_fixed_page_provider(page))
         r = await _tool(tools, "observe").handler({})
         assert r.status == "ok"
@@ -27493,12 +27568,17 @@ async def test_observe_lists_hidden_natives_inside_open_shadow_roots_by_either_l
         # and counted as no omission.
         assert any("Accept Terms" in ln for ln in tagged), tagged
         assert "note: 2 native control(s) hidden behind styled proxies" in r.content
+        assert "could not be described" not in r.content
+        assert "input/text '*' value='A-17' *disabled group='Referral code'" in r.content
+        assert "div 'Read the terms'" in r.content
 
 
 @_skip_no_browser
 @pytest.mark.asyncio
-async def test_select_option_drives_a_hidden_native_select_inside_an_open_shadow_root() -> None:
-    async with _content_page(_HIDDEN_NATIVE_IN_SHADOW_HTML) as page:
+@pytest.mark.parametrize("get_element_by_id", ["native", "() => { throw new Error('Disallowed'); }", "undefined"])
+async def test_select_option_drives_a_hidden_native_select_inside_an_open_shadow_root(get_element_by_id: str) -> None:
+    """In a root that only imitates a shadow root, a dropdown whose rows are in the page body reads as having no options."""
+    async with _content_page(_hidden_native_in_shadow_html(get_element_by_id)) as page:
         tools = build_browser_tools(_fixed_page_provider(page))
         start = time.monotonic()
         r = await _tool(tools, "select_option").handler({"selector": "#sr-country", "label": "Canada"})
@@ -27509,10 +27589,18 @@ async def test_select_option_drives_a_hidden_native_select_inside_an_open_shadow
         assert (
             await page.evaluate(
                 "() => document.getElementById('country-host').shadowRoot"
-                ".getElementById('sr-country-proxy').textContent"
+                ".querySelector('#sr-country-proxy').textContent"
             )
             == "Canada"
         )
+        if get_element_by_id == "native":
+            return
+        # Rows too long for a menu that the field does not name.
+        rows = ["Leave the parcel with a neighbour " * 5, "Hold the parcel at the nearest branch " * 5]
+        await page.evaluate(_IMITATED_ROOT_PICKER_JS, [row.strip() for row in rows])
+        r = await _tool(tools, "select_combobox").handler({"selector": "#sr-delivery", "value": rows[1].strip()})
+        assert r.status == "ok" and not r.entry_unconfirmed, r.content
+        assert await page.evaluate("window.__delivery") == 1
 
 
 # Dropzones of one component that reuse an internal id. The note must count what it listed, not
@@ -38791,6 +38879,12 @@ def _generated_commit_state_widget_html(shape: dict[str, str]) -> str:
     # copies each keystroke into a hidden input beside the field. `held_open` holds the value with the
     # field's list already open, and `controlled_chip_popup` opens it before the call as a roleless list the field
     # names in aria-controls (`_bare`: names nowhere), each row shaped like a chip with its own dismiss control.
+    # The `lbl_` extras show the clicked row only in the label. `lbl_preview*` commits nothing and `lbl_saved*` commits it;
+    # both keep the list open, except `lbl_preview_closed`, which clears the box and closes the list,
+    # `lbl_saved_id`, which does that and saves an id in a hidden input, `lbl_saved_typed`, which closes the list and
+    # keeps the picked text in the box too, and `lbl_saved_padded`, which empties the list and leaves its padded box,
+    # on a page where another open menu still has the tag of an earlier call. `_star` puts a
+    # required mark after the value, and `_pill` shows the value in a pill.
     # `disabled_exact` greys out the exact row beside a longer one, `toggle_async` deselects a held chip a beat after the click, and
     # `short_open_text` / `short_misroute` show only a leading clause that several options share.
     # The widget's committed truth is body[data-committed].
@@ -38901,6 +38995,24 @@ def _generated_commit_state_widget_html(shape: dict[str, str]) -> str:
     window.__rowClicks++;
     if (DEAD_POPUP) {{
       setTimeout(function () {{ if (list) {{ list.remove(); list = null; render(field.value.trim().toLowerCase()); }} }}, 50);
+      return;
+    }}
+    if (S.extra.indexOf('lbl_') === 0) {{
+      if (S.extra.indexOf('lbl_saved') === 0) truth = [name];
+      sync();
+      lblVal.textContent = name;
+      if (S.extra === 'lbl_preview_pill') lblVal.className = 'pill';
+      if (S.extra.slice(-5) === '_star') lblVal.insertAdjacentHTML('afterend', '<span>*</span>');
+      if (S.extra === 'lbl_preview_closed' || S.extra === 'lbl_saved_id') {{ field.value = ''; close(); }}
+      if (S.extra === 'lbl_saved_id') {{
+        document.getElementById('dep').innerHTML = '<input type="hidden" name="country_id" value="id-7">';
+      }}
+      if (S.extra === 'lbl_saved_typed') {{ lblVal.innerHTML = '<b>' + name + '</b>'; close(); }}
+      if (S.extra === 'lbl_saved_padded') {{
+        list.innerHTML = '';
+        list.style.padding = '6px';
+        if (EXP) field.setAttribute('aria-expanded', 'false');
+      }}
       return;
     }}
     if (S.extra.indexOf('short_open_text') === 0) {{ close(); return; }}
@@ -39038,6 +39150,9 @@ def _generated_commit_state_widget_html(shape: dict[str, str]) -> str:
       + '</button></span><button type="button">Add</button>';
     grp.insertBefore(other, grp.firstChild);
   }}
+  if (S.extra === 'lbl_saved_padded') {{
+    document.getElementById('sib').insertAdjacentHTML('beforeend', '<div role="menuitem" data-tv3-menu="1">Section</div>');
+  }}
   paint();
   if (TYPE) {{
     field.addEventListener('input', function () {{
@@ -39166,6 +39281,22 @@ def _generated_commit_state_shapes() -> list[dict[str, str]]:
     # An open list whose anchor previews the highlighted row, and a commit that writes the row's text plus a
     # code while its list stays on screen.
     shapes += [shape("click", "anchor", a, d, "preview_open") for a in arias for d in ("yes", "no")]
+    shapes += [
+        shape("typeahead", "label", a, d, x, tool=tool)
+        for tool in ("select_combobox", "type")
+        for x in (
+            "lbl_preview",
+            "lbl_preview_star",
+            "lbl_preview_pill",
+            "lbl_preview_closed",
+            "lbl_saved_star",
+            "lbl_saved_padded",
+            "lbl_saved_id",
+            "lbl_saved_typed",
+        )
+        for a in arias
+        for d in ("yes", "no")
+    ]
     shapes += [shape("typeahead", "value", a, "yes", "decorated_open") for a in arias]
     shapes += [
         shape("typeahead", "value", "none", "no", x) for x in ("controlled_chip_popup", "controlled_chip_popup_bare")
@@ -39200,6 +39331,18 @@ async def _run_generated_commit_state_shape(browser: Any, shape: dict[str, str])
     finally:
         await context.close()
     held = [v for v in state["committed"].split("|") if v]
+    if shape["extra"].startswith("lbl_"):
+        saved = [target] if shape["extra"].startswith("lbl_saved") else []
+        told = r.entry_unconfirmed and "labels the field now shows 'Canada'" in r.content
+        closed = "no longer sees its list open" in r.content
+        right = told and closed == (shape["extra"] in ("lbl_preview_closed", "lbl_saved_padded", "lbl_saved_id"))
+        if shape["extra"] == "lbl_preview_closed":
+            right = right and "own value is now empty. No hidden input" in r.content
+        if shape["extra"] == "lbl_saved_id":
+            right = right and "took a new value: 'country_id'" in r.content
+        if shape["extra"] == "lbl_saved_typed":
+            right = not r.entry_unconfirmed and "committed value: 'Canada'" in r.content
+        return [] if r.status == "ok" and right and held == saved else [f"{shape}: (m) {held!r} -- {r.content[:300]}"]
     before = {
         "held": [target],
         "held_open": [target],
@@ -39358,7 +39501,8 @@ async def test_select_combobox_popup_filter_property_over_generated_widget_shape
     The commit-state shapes judge a commit by what the field itself holds. Beyond (a)-(c): (f) re-picking a
     chip a toggle field holds with its list known closed neither types nor clicks, while (l) a single-value field re-picks;
     (g) nothing the field held before is removed; (h) an empty-state row echoing the query is never clicked; (i) an
-    ok leaves the field's own list closed.
+    ok leaves the field's own list closed; (m) a pick that only the label shows is told as unconfirmed,
+    with whether the list is still open and whether a hidden input took a new value.
     """
     from playwright.async_api import async_playwright  # noqa: PLC0415
 

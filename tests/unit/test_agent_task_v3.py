@@ -125,6 +125,7 @@ from skyvern.forge.taskv3.loop import (
 from skyvern.forge.taskv3.run_arms import (
     ANSWER_AUDIT_LOG_ONLY_FLAG,
     APPLICATION_CONTEXT_FLAG,
+    CAPTCHA_LIMITS_OFF_FLAG,
     CHOICE_GROUP_READBACK_FLAG,
     DATE_SEGMENT_AIM_FLAG,
     GPT6_MIGRATION_FLAG,
@@ -501,6 +502,7 @@ async def test_execute_task_v3_buckets_the_date_segment_aim_arm_per_run(monkeypa
         ANSWER_AUDIT_LOG_ONLY_FLAG,
         GPT6_MIGRATION_FLAG,
         INVISIBLE_CAPTCHA_ABSENT_FLAG,
+        CAPTCHA_LIMITS_OFF_FLAG,
         UPLOAD_READBACK_FLAG,
         CHOICE_GROUP_READBACK_FLAG,
     ):

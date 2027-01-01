@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import functools
+from contextlib import AbstractContextManager
 from dataclasses import replace
 from types import SimpleNamespace
 from typing import Any
@@ -16,11 +17,12 @@ from skyvern.config import settings
 from skyvern.forge import app
 from skyvern.forge.agent_functions import AgentFunction
 from skyvern.forge.sdk.core import skyvern_context
-from skyvern.forge.sdk.core.skyvern_context import SkyvernContext
+from skyvern.forge.sdk.core.skyvern_context import RunArm, SkyvernContext
 from skyvern.forge.taskv3 import captcha_tools, input_dispatch
 from skyvern.forge.taskv3.engine import _passive_page_read
 from skyvern.forge.taskv3.goal_check import ToolTrail
 from skyvern.forge.taskv3.loop import ActivityRecency, ToolResult, ToolSpec, make_finish_tool, run_agent_tool_loop
+from skyvern.forge.taskv3.run_arms import CAPTCHA_LIMITS_OFF_FLAG
 from skyvern.forge.taskv3.tools import RequestRecord, apply_request_record, reading_passively
 from skyvern.webeye.utils import captcha_solver as captcha_solver_module
 from skyvern.webeye.utils.captcha_solver import ChallengeOutcome, ChallengeStatus
@@ -60,6 +62,36 @@ def _provider(page: Any) -> Any:
         return page
 
     return _get_page
+
+
+def _limits_arm(arm: RunArm | None) -> AbstractContextManager[SkyvernContext]:
+    context = SkyvernContext(task_id="tsk_1")
+    if arm is not None:
+        context.run_arms = {CAPTCHA_LIMITS_OFF_FLAG: ("wr_1", arm)}
+    return skyvern_context.scoped(context)
+
+
+async def _play_solve_replies(tools: list[ToolSpec], replies: list[list[dict[str, Any]]]) -> list[dict[str, Any]]:
+    """Plays one model reply per list of solve_captcha arguments through the real loop and returns its log lines."""
+    calls = [[("solve_captcha", args) for args in reply] for reply in replies]
+    with capture_logs() as logs:
+        await run_agent_tool_loop(
+            llm_caller=_ScriptedCaller([*calls, [("finish", {"status": "terminated", "reason": "blocked"})]]),
+            system_prompt="sys",
+            user_prompt="goal",
+            tools=[*tools, make_finish_tool()],
+            max_turns=20,
+            max_tool_calls=40,
+        )
+    return logs
+
+
+def _past_limit_lines(logs: list[dict[str, Any]]) -> list[tuple[str, int, bool]]:
+    return [
+        (line["captcha_limit"], line["count"], line["refused"])
+        for line in logs
+        if line["event"] == "taskv3 captcha call past limit"
+    ]
 
 
 def test_build_captcha_tools_always_offered() -> None:
@@ -450,16 +482,41 @@ async def test_solve_captcha_unsolved_is_error(monkeypatch: pytest.MonkeyPatch, 
 
 
 @pytest.mark.asyncio
-async def test_solve_captcha_hang_is_bounded_to_error(monkeypatch: pytest.MonkeyPatch) -> None:
-    async def _never_returns(*_a: object, **_k: object) -> bool:
-        await asyncio.Event().wait()
-        raise AssertionError("should be cancelled")
+@pytest.mark.parametrize(
+    ("failure", "error_class"),
+    [
+        (None, "solve_timed_out"),
+        (RuntimeError("fixture"), "solve_raised"),
+        (ChallengeOutcome(ChallengeStatus.UNSUPPORTED, "arkose", page_state="challenged"), "challenge_unsupported"),
+        (_UNSOLVED, "challenge_unsolved"),
+        (ChallengeOutcome(ChallengeStatus.UNSOLVED, "captcha", page_state="challenged"), "challenge_not_attempted"),
+    ],
+    ids=["hang", "raise", "unsupported", "unsolved", "not_attempted"],
+)
+async def test_a_failed_solve_is_bounded_and_ends_the_rest_of_the_reply(
+    monkeypatch: pytest.MonkeyPatch, failure: ChallengeOutcome | Exception | None, error_class: str
+) -> None:
+    """Catches one model reply running several failing solves in a row, and a hung solve that never returns."""
+    solves = 0
 
-    monkeypatch.setattr(captcha_tools, "solve_challenge", AsyncMock(side_effect=_never_returns))
-    monkeypatch.setattr(captcha_tools, "_SOLVE_CAPTCHA_CEILING_SECONDS", 0.01)
+    async def solve(*_args: Any, **_kwargs: Any) -> ChallengeOutcome:
+        nonlocal solves
+        solves += 1
+        if failure is None:
+            await asyncio.Event().wait()
+            raise AssertionError("should be cancelled")
+        if isinstance(failure, Exception):
+            raise failure
+        return failure
+
+    monkeypatch.setattr(captcha_tools, "solve_challenge", solve)
+    monkeypatch.setattr(captcha_tools, "_SOLVE_CAPTCHA_CEILING_SECONDS", 0.01 if failure is None else 5)
     tools, _ = captcha_tools.build_captcha_tools(_task(), _provider(object()), organization_id="o_1")
-    result = await asyncio.wait_for(tools[0].handler({}), timeout=5)
-    assert result.status == "error"
+    logs = await asyncio.wait_for(_play_solve_replies(tools, [[{}, {}, {}]]), timeout=5)
+
+    assert solves == 1
+    [skipped] = [line for line in logs if line["event"] == "taskv3 batch calls skipped"]
+    assert (skipped["skipped"], skipped["after_error_class"]) == (2, error_class)
 
 
 @pytest.mark.asyncio
@@ -485,24 +542,40 @@ async def test_solve_captcha_threads_ids(monkeypatch: pytest.MonkeyPatch) -> Non
         "browser_session_id": "bs_9",
         "probe_child_frames": True,
         "report_no_target": True,
-        "describe_no_target": True,
     }
 
 
 @pytest.mark.asyncio
-async def test_solve_captcha_attempt_guard_stops_calling_ladder(monkeypatch: pytest.MonkeyPatch) -> None:
-    # A pathological loop must not run the solver forever: after the cap, the tool short-circuits with a
-    # steer-away result and never invokes the ladder again.
-    ladder = AsyncMock(return_value=_UNSOLVED)
-    monkeypatch.setattr(captcha_tools, "solve_challenge", ladder)
+@pytest.mark.parametrize("arm", [None, "control", "treatment"])
+async def test_solve_captcha_attempt_guard_stops_calling_ladder(
+    monkeypatch: pytest.MonkeyPatch, arm: RunArm | None
+) -> None:
+    """Catches the failure cap refusing a solve on the limits-off arm, or running one past the cap on the others."""
+    solves = 0
+
+    async def solve(*_args: Any, **_kwargs: Any) -> ChallengeOutcome:
+        nonlocal solves
+        solves += 1
+        return _UNSOLVED
+
+    monkeypatch.setattr(captcha_tools, "solve_challenge", solve)
+    monkeypatch.setattr(captcha_tools, "current_tool_call_seq", lambda: 7)
     tools, _ = captcha_tools.build_captcha_tools(_task(), _provider(object()), organization_id="o_1")
-    handler = tools[0].handler
-    for _ in range(captcha_tools._MAX_SOLVE_ATTEMPTS):
-        await handler({})
-    assert ladder.await_count == captcha_tools._MAX_SOLVE_ATTEMPTS
-    result = await handler({})
-    assert ladder.await_count == captcha_tools._MAX_SOLVE_ATTEMPTS  # not called again
-    assert result.status in {"ok", "error"}
+    cap = captcha_tools._MAX_SOLVE_ATTEMPTS
+    with _limits_arm(arm), capture_logs() as logs:
+        results = [await tools[0].handler({}) for _ in range(cap + 1)]
+
+    runs = arm == "treatment"
+    assert solves == cap + runs
+    assert all(result.error_class == "challenge_unsolved" for result in results[:cap])
+    if runs:
+        assert results[-1] == results[0]
+    else:
+        assert (results[-1].status, results[-1].ok_class) == ("ok", "attempts_exhausted")
+    before = [line["failed_solves_before"] for line in logs if line["event"] == "taskv3 captcha solve outcome"]
+    assert before == list(range(cap + runs))
+    assert _past_limit_lines(logs) == [("failed_solves", cap, not runs)]
+    assert {line["tool_call_seq"] for line in logs if line["event"] == "taskv3 captcha call past limit"} == {7}
 
 
 @pytest.mark.asyncio
@@ -641,21 +714,24 @@ class _SwitchableExtensionAgentFunction(ScopeRecordingAgentFunction):
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize(
-    ("target_on_screen", "no_target_reports"),
-    [(None, 0), (True, 0), (False, 2)],
-    ids=["unrecorded", "on_screen", "no_target"],
+    ("target_on_screen", "no_target_reports", "arm"),
+    [(None, 0, None), (True, 0, None), (False, 2, None), (False, 2, "treatment")],
+    ids=["unrecorded", "on_screen", "no_target", "no_target_limits_off"],
 )
 async def test_capped_solve_never_enters_lifecycle_scope(
-    monkeypatch: pytest.MonkeyPatch, target_on_screen: bool | None, no_target_reports: int
+    monkeypatch: pytest.MonkeyPatch, target_on_screen: bool | None, no_target_reports: int, arm: RunArm | None
 ) -> None:
-    # Each real solve opens the shared lifecycle scope once; once the failure cap trips, the tool
-    # fast-fails BEFORE the ladder, so the vendor lifecycle is never entered again.
+    # Each real solve opens the shared lifecycle scope once; once the failure cap trips, the tool fast-fails BEFORE
+    # the ladder, so the vendor lifecycle is never entered again, unless the run's arm switches the cap off.
     agent_function = _SwitchableExtensionAgentFunction()
     monkeypatch.setattr(app, "AGENT_FUNCTION", agent_function)
     monkeypatch.setattr(settings, "TASK_V3_GPT6_MIGRATION", True)
     page = _MarkerOnlyPage()
     tools, _ = captcha_tools.build_captcha_tools(_task(), _provider(page), organization_id="o_1")
-    handler = tools[0].handler
+
+    async def handler(args: dict[str, Any]) -> ToolResult:
+        with _limits_arm(arm):
+            return await tools[0].handler(args)
 
     # The presence check found the marker but no solver applied: the text claims only that nothing a solver could
     # act on was found, and the no-op call spends no cap.
@@ -704,8 +780,7 @@ async def test_capped_solve_never_enters_lifecycle_scope(
         assert fact in result.content
     page.frames = []
     agent_function.second_look, agent_function.challenge_leaves = _CHECK_GONE, False
-    # A check with nothing on screen is no act, at most twice per task; after that it is a failed solve that spends
-    # the cap.
+    # A check with nothing on screen is no failed solve, at most twice per task; after that it spends the cap.
     no_target_content = None
     for call in range(no_target_reports + captcha_tools._MAX_SOLVE_ATTEMPTS):
         agent_function.check = SolverExtensionCheck(
@@ -715,13 +790,12 @@ async def test_capped_solve_never_enters_lifecycle_scope(
             result = await handler({})
         assert result.status == "error"
         [line] = [e for e in logs if e["event"] == "taskv3 captcha solve outcome"]
-        if call < no_target_reports:
+        assert line["failed_solves_before"] == max(0, call - no_target_reports)
+        if no_target_reports:
+            # Past the allowance the call spends the cap but tells the agent exactly what a free no-target call did.
             assert line["solve_attempts"] == "extension:no_target"
             assert "often passes on its own" not in result.content
-            no_target_content = result.content
-        elif no_target_reports:
-            # Past the allowance the call spends the cap but tells the agent exactly what a free no-target call did.
-            assert line["solve_attempts"] == "extension:no_target_spent"
+            no_target_content = no_target_content or result.content
             assert result.content == no_target_content
         else:
             assert line["solve_attempts"] == "extension:not_solved"
@@ -756,8 +830,12 @@ async def test_capped_solve_never_enters_lifecycle_scope(
 
     events_at_cap = list(agent_function.events)
     result = await handler({})
-    assert result.status == "ok"  # steer-away, not another solver run
-    assert agent_function.events == events_at_cap  # no further enter/exit
+    if arm == "treatment":
+        assert result.content == no_target_content
+        assert agent_function.events == [*events_at_cap, "enter", "exit"]
+    else:
+        assert result.status == "ok"  # steer-away, not another solver run
+        assert agent_function.events == events_at_cap  # no further enter/exit
 
 
 @pytest.mark.asyncio
