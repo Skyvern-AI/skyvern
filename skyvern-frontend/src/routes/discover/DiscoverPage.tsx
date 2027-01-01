@@ -1,5 +1,6 @@
 import { useEffect, useRef } from "react";
 import { HomeTelemetry } from "@/util/homeTelemetry";
+import { keptSentence } from "@/util/keptSentence";
 import { useOnboardingStateOptional } from "@/store/onboarding/useOnboardingState";
 import {
   PromptBox,
@@ -44,6 +45,7 @@ function DiscoverPage({ revamp = false, onRevampComplete }: Props = {}) {
   const createInFlight = useRef(false);
   const promptBoxRef = useRef<PromptBoxHandle>(null);
   const handledFocus = useRef(false);
+  const filledSentence = useRef(false);
   const onboarding = useOnboardingStateOptional();
   const exposureRecorded = useRef(false);
 
@@ -91,13 +93,20 @@ function DiscoverPage({ revamp = false, onRevampComplete }: Props = {}) {
       ? locationState.prefillPrompt
       : null;
   useEffect(() => {
+    // A sentence from our website comes before any example. The card step leads here without `focus`.
+    const promptBox = promptBoxRef.current;
+    const sentence = promptBox && !filledSentence.current && keptSentence();
+    if (sentence) {
+      filledSentence.current = true;
+      handledFocus.current = true;
+      promptBox.focusAndPrefillPrompt(sentence);
+    }
     if (!focusPrompt) {
       handledFocus.current = false;
       return;
     }
     if (onboarding?.isLoading) return;
     if (!handledFocus.current) {
-      const promptBox = promptBoxRef.current;
       if (!promptBox) return;
       handledFocus.current = true;
       if (prefillPrompt) {
