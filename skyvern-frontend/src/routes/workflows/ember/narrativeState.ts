@@ -6,6 +6,7 @@
 import { parseServerDate } from "@/util/timeFormat";
 import { formatElapsedSeconds } from "@/util/utils";
 import { buildRevealOffsets } from "./actionReveal";
+import { parseNextStep, type NextStep } from "./nextStep";
 import {
   type ActivityBucket,
   BudgetExpiryOutcome,
@@ -530,6 +531,7 @@ export interface TurnNarrativeState {
   connectionCards: ConnectionCard[];
   demonstrationOffer: boolean;
   createdTriggers: CreatedTrigger[];
+  nextStep: NextStep | null;
   canonicalWorkflowUnavailable: CanonicalWorkflowUnavailable | null;
   review: ReviewProjection | null;
   turnFacts: TurnFacts | null;
@@ -612,6 +614,7 @@ export const EMPTY_NARRATIVE: TurnNarrativeState = Object.freeze({
   connectionCards: [],
   demonstrationOffer: false,
   createdTriggers: [],
+  nextStep: null,
   canonicalWorkflowUnavailable: null,
   review: null,
   turnFacts: null,
@@ -2422,6 +2425,7 @@ export function hydrateNarrativeFromPayload(
     connectionCards: parseConnectionCards(payload.connectionCards),
     demonstrationOffer: payload.demonstrationOffer === true,
     createdTriggers: parseCreatedTriggers(payload.createdTriggers),
+    nextStep: parseNextStep(payload.nextStep),
     canonicalWorkflowUnavailable: parseCanonicalWorkflowUnavailable(
       payload.canonicalWorkflowUnavailable,
     ),

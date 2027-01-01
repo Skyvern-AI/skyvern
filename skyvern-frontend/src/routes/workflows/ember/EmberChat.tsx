@@ -309,9 +309,12 @@ import {
 } from "../editor/nodes/CodeBlockNode/useCodeBlockWarnings";
 import { CardFooter, CardHeader, EmberCard } from "./cards/cardChrome";
 import { type AttentionTrayPresentation } from "./cards/AttentionTray";
-import { TestRunOutputCard } from "./cards/TestRunOutputCard";
+import { showsRunOutput, TestRunOutputCard } from "./cards/TestRunOutputCard";
 import { ConnectionCard } from "./cards/ConnectionCard";
 import { TriggerCreatedCard } from "./cards/TriggerCreatedCard";
+import { LiveNextStepCard } from "./cards/LiveNextStepCard";
+import { useNextStepStore } from "./nextStepStore";
+import { useNextStepTurn } from "./useNextStepTurn";
 import {
   type EmberSkillPicker,
   noAuthoringMachine,
@@ -366,6 +369,7 @@ import {
   useSwitchStudioRun,
 } from "@/routes/workflows/studio/runSwitchNavigation";
 import { searchWithSystemBlockFocus } from "@/routes/workflows/editor/hooks/useSelectedBlockUrlSync";
+import { getLocalTimezone } from "@/routes/workflows/editor/panels/schedulePanel/cronUtils";
 import { studioPanelId } from "@/routes/workflows/studio/constants";
 import {
   liveLocationState,
@@ -2180,7 +2184,8 @@ export function EmberChat({
   // Counts Accept applies that settled, so a recovery-poll or chat-row resync read that started
   // before one cannot restore the proposal, or re-arm the claim, that the apply replaced.
   const acceptApplies = useRef(0);
-  // Bumped when a question answer starts sending; a history read that began before it is stale for cards.
+  // Bumped when a question answer starts sending or a rating is saved; a history read that began before it is
+  // stale for cards.
   const answerEpochRef = useRef(0);
   // Accepts still running, per chat. Each apply writes its chat's auto_accept when it lands, so that chat's
   // Turn off must go after it; another chat's Accept cannot write it and must not hold it back.
@@ -2668,6 +2673,15 @@ export function EmberChat({
       });
     },
     [captureProductEvent, organizationId, workflowPermanentId],
+  );
+  const nextStepTurn = useNextStepTurn({
+    messages,
+    acceptedTurnIds,
+    chatId: emberChatId,
+    workflowPermanentId,
+  });
+  const [nextStepShownTurnId, setNextStepShownTurnId] = useState<string | null>(
+    null,
   );
   // A new applyHistoryResponse restarts the startup history load, so it reads this function from a ref.
   const captureEmberEventRef = useRef(captureEmberEvent);
@@ -4044,6 +4058,7 @@ export function EmberChat({
         isLoadingHistory,
         queuedPrompt,
         Boolean(proposedWorkflow),
+        nextStepShownTurnId,
       ),
     [
       messages,
@@ -4052,6 +4067,7 @@ export function EmberChat({
       isLoadingHistory,
       queuedPrompt,
       proposedWorkflow,
+      nextStepShownTurnId,
     ],
   );
   const { scrollRef, isPinned, jumpToLatest, repin } =
@@ -4286,13 +4302,15 @@ export function EmberChat({
               message.sender === "user" &&
               message.content === initialHandoff.content,
           );
-        // A reread of the chat on screen keeps each row's id, so rows are not remounted and keep their own state.
+        // A reread keeps each row's id and local state. A streamed answer
+        // has no message id yet, so its turn names it.
         const priorIds = new Map<string, string>(
-          sameHydratedChat
-            ? prev.flatMap((message) =>
-                message.messageId ? [[message.messageId, message.id]] : [],
-              )
-            : [],
+          prev.flatMap<[string, string]>((message) => {
+            const key =
+              (sameHydratedChat && message.messageId) ||
+              message.narrative?.turnId;
+            return key ? [[key, message.id]] : [];
+          }),
         );
         const nextMessages: ChatMessage[] = [
           ...(carryForwardLifecycle
@@ -4306,10 +4324,14 @@ export function EmberChat({
             ? [initialHandoff]
             : []),
           ...historyMessages.map((message) => {
-            const priorId = message.messageId
-              ? priorIds.get(message.messageId)
-              : undefined;
-            return priorId ? { ...message, id: priorId } : message;
+            if (!message.messageId) return message;
+            const key = [message.messageId, message.narrative?.turnId].find(
+              (id) => id && priorIds.has(id),
+            );
+            const priorId = key && priorIds.get(key);
+            if (!key || !priorId) return message;
+            priorIds.delete(key);
+            return { ...message, id: priorId };
           }),
           ...(carryForwardLifecycle
             ? prev.filter((message) => message.kind === "run_lifecycle")
@@ -5769,10 +5791,13 @@ export function EmberChat({
           chatSelectionEpochRef.current !== selectionAtStart ||
           (idleRefresh &&
             (sendEpoch.current !== sendEpochAtStart ||
-              acceptApplies.current !== acceptAppliesAtRead ||
-              answerEpochRef.current !== answerEpochAtRead))
+              acceptApplies.current !== acceptAppliesAtRead))
         ) {
           return;
+        }
+        // A rating or an answer sent meanwhile made this read too old to apply.
+        if (idleRefresh && answerEpochRef.current !== answerEpochAtRead) {
+          return "outdated";
         }
         // Hydration bumps only when it replaces a chat that had an id, so a chat getting its first
         // id is not navigation. A user's selection always is, even from a chat with no id.
@@ -5814,6 +5839,7 @@ export function EmberChat({
 
   // A turn the server opens writes rows while no stream is open, so an idle chat rereads them when shown again.
   const idleRefreshInFlight = useRef(false);
+  const refreshIdleChat = useRef(() => {});
   useEffect(() => {
     const refresh = () => {
       const chatId = emberChatIdRef.current;
@@ -5824,15 +5850,20 @@ export function EmberChat({
         inFlightRef.current ||
         isLoading ||
         recoveryPolls.current.size > 0 ||
-        queuedPrompt !== null ||
+        queuedPromptRef.current !== null ||
         acceptUnresolved
       )
         return;
       idleRefreshInFlight.current = true;
-      void loadChatInPlace(chatId, false, true).finally(() => {
-        idleRefreshInFlight.current = false;
-      });
+      void loadChatInPlace(chatId, false, true)
+        .finally(() => {
+          idleRefreshInFlight.current = false;
+        })
+        .then((read) => {
+          if (read === "outdated") refreshIdleChat.current();
+        });
     };
+    refreshIdleChat.current = refresh;
     window.addEventListener("focus", refresh);
     document.addEventListener("visibilitychange", refresh);
     // A focused chat gets no focus event, so it also rereads at the server's check-back sweep pace.
@@ -5840,11 +5871,12 @@ export function EmberChat({
       if (chatShowsRunGroup(queryClient)) refresh();
     }, CHECK_BACK_REREAD_MS);
     return () => {
+      refreshIdleChat.current = () => {};
       window.removeEventListener("focus", refresh);
       document.removeEventListener("visibilitychange", refresh);
       window.clearInterval(poll);
     };
-  }, [loadChatInPlace, isLoading, queuedPrompt, acceptUnresolved]);
+  }, [loadChatInPlace, isLoading, acceptUnresolved]);
 
   recoverCredentialTurn.current = (chatId, turnId) =>
     Boolean(startRecoveryPoll(chatId, turnId, undefined, undefined, true));
@@ -6707,16 +6739,24 @@ export function EmberChat({
     [],
   );
 
+  const { isPaneOnScreen } = useStudioShellContext();
+  const chatOnScreen =
+    isOpen &&
+    (!docked || (Boolean(portalTarget) && isPaneOnScreen?.("ember") !== false));
+
   // Records the accepted turn (for the "Applied changes" relabel) before
   // clearing the pending-gate handle.
   // Takes an explicit owner when the caller held one: the `saved` gate survives a hydration
   // that clears pendingProposalTurnId, and without its own copy a confirmed save would clear
   // the gate with no turn to mark - a save that landed, reported as nothing.
-  const handleAcceptWorkflow = (alwaysAccept: boolean = false) => {
+  const handleAcceptWorkflow = (
+    alwaysAccept: boolean = false,
+    besideResult: boolean = true,
+  ) => {
     const chatKey = emberChatIdRef.current?.trim() ?? "";
     const workflow = proposedWorkflow;
     if (!workflow || acceptUnresolved) return;
-    const accepting = acceptWorkflow(workflow, alwaysAccept);
+    const accepting = acceptWorkflow(workflow, alwaysAccept, besideResult);
     // A refused duplicate must not replace the pending accept that Turn off needs to wait for.
     acceptsInFlight.current.set(
       chatKey,
@@ -6731,6 +6771,7 @@ export function EmberChat({
   const acceptWorkflow = async (
     workflow: WorkflowApiResponse,
     alwaysAccept: boolean,
+    besideResult: boolean,
   ) => {
     if (!workflowPermanentId) return;
     const acceptance = reserveEmberTurn("accept");
@@ -6755,6 +6796,24 @@ export function EmberChat({
               disposition: "review_untested" as const,
             }
           : null;
+      // The test's output stands right above the chat's own Accept. Whoever accepts elsewhere confirms the result too
+      // while that place is in view: the chat is on the screen at its end, and no later turn stands below the output.
+      const outputInView =
+        chatOnScreen &&
+        isPinned &&
+        messages[findLastTurnIndex(messages)]?.narrative?.turnId ===
+          pendingProposalTurnId;
+      if (
+        (besideResult || outputInView) &&
+        pendingProposalRun &&
+        pendingProposalRun.workflow_run_id ===
+          pendingProposalMetadata?.workflow_run_id &&
+        showsRunOutput(pendingProposalRun)
+      ) {
+        useNextStepStore
+          .getState()
+          .confirmRun(pendingProposalRun.workflow_run_id);
+      }
       const preservedSettings =
         structuredClone(saveData?.settings) ??
         (proposalPreservedSettings.current?.workflow === workflow
@@ -7446,6 +7505,7 @@ export function EmberChat({
             ? new FeedbackRefusedError(getErrorDetail(error))
             : error;
         });
+      answerEpochRef.current += 1;
       setMessages((prev) =>
         prev.map((message) =>
           message.id === localMessageId
@@ -7709,7 +7769,7 @@ export function EmberChat({
       if (refuseMutationDuringYamlCommit()) {
         return false;
       }
-      live.handleAcceptWorkflow();
+      live.handleAcceptWorkflow(false, false);
       return true;
     };
   };
@@ -8370,6 +8430,15 @@ export function EmberChat({
         return;
       }
       if (isDemonstrating || credentialModalOpen) return;
+      // A focused list or dialog gets the first Escape. A tooltip also consumes
+      // Escape but never takes focus, so it must not block stopping the turn.
+      if (
+        event.defaultPrevented &&
+        event.target instanceof Element &&
+        event.target.closest("[role=listbox], [role=menu], [role=dialog]")
+      ) {
+        return;
+      }
       // Dismissing an IME conversion candidate fires Escape with isComposing
       // set; the user is editing text, not stopping their turn.
       if (event.isComposing || stopBlockedByDeletionRef.current) {
@@ -9056,11 +9125,7 @@ export function EmberChat({
     headerAttention === null &&
     // While the first history load runs, only a new agent is known to have no messages.
     (startupPending && !startupFailed ? isNewAgent : !isLoadingHistory);
-  const { isPaneOnScreen } = useStudioShellContext();
-  const emptyChatShown =
-    emptyChat &&
-    isOpen &&
-    (!docked || (Boolean(portalTarget) && isPaneOnScreen?.("ember") !== false));
+  const emptyChatShown = emptyChat && chatOnScreen;
   const emptyChatReportedForRef = useRef<string | null | undefined>(null);
   useEffect(() => {
     if (!emptyChatShown) {
@@ -10430,6 +10495,8 @@ export function EmberChat({
             supports_skill_write_card: true,
             supports_workflow_copy_card: true,
             supports_connection_card: true,
+            supports_next_step_card: true,
+            browser_timezone: getLocalTimezone(),
             supports_demonstration_offer:
               Boolean(onRecordTask) &&
               !authoringUnavailableReason &&
@@ -13007,7 +13074,9 @@ export function EmberChat({
                       reason={message.feedback?.reason ?? null}
                       subtle={index !== latestRatableIndex}
                       prompt={
-                        message.narrative?.turnFacts?.runId
+                        message.narrative?.turnFacts?.runId &&
+                        (!nextStepShownTurnId ||
+                          feedbackTurnId !== nextStepShownTurnId)
                           ? "Did this do what you asked?"
                           : undefined
                       }
@@ -13499,6 +13568,19 @@ export function EmberChat({
                         />
                       ) : null}
                       {credentialCardMidTurn ? null : credentialCard}
+                      {nextStepTurn &&
+                      nextStepTurn.turnId === turnId &&
+                      workflowPermanentId &&
+                      emberChatId ? (
+                        <LiveNextStepCard
+                          key={turnId}
+                          turn={nextStepTurn}
+                          workflowPermanentId={workflowPermanentId}
+                          chatId={emberChatId}
+                          captureEvent={captureEmberEvent}
+                          onShown={setNextStepShownTurnId}
+                        />
+                      ) : null}
                       {message.narrative.terminal ? feedbackControl : null}
                     </div>
                   );

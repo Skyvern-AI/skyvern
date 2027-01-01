@@ -6,9 +6,10 @@ import { useGlobalWorkflowsQuery } from "./useGlobalWorkflowsQuery";
 
 type Props = {
   workflowPermanentId?: string;
+  staleTime?: number;
 };
 
-function useWorkflowQuery({ workflowPermanentId }: Props) {
+function useWorkflowQuery({ workflowPermanentId, staleTime }: Props) {
   const {
     data: globalWorkflows,
     isUnavailable: isListUnavailable,
@@ -46,6 +47,7 @@ function useWorkflowQuery({ workflowPermanentId }: Props) {
       return lookUp(globalWorkflows);
     },
     enabled: !!globalWorkflows && !!workflowPermanentId,
+    ...(staleTime === undefined ? {} : { staleTime }),
     // Keep showing stale data during refetch to prevent flash of empty content
     placeholderData: (previousData) => previousData,
   });

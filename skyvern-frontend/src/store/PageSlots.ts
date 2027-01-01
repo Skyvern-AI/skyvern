@@ -1,6 +1,8 @@
 import type { CredentialGetter } from "@/api/AxiosClient";
 import type { RowActionItem } from "@/components/RowActions";
+import type { WorkflowRunStatusApiResponseWithWorkflow } from "@/api/types";
 import type { CreatedTrigger } from "@/routes/workflows/ember/narrativeState";
+import type { NextStep } from "@/routes/workflows/ember/nextStep";
 import type { WorkflowReliability } from "@/routes/workflows/types/reliabilityTypes";
 import { createContext, useContext, type ReactNode } from "react";
 import type { WorkflowApiResponse } from "@/routes/workflows/types/workflowTypes";
@@ -40,6 +42,17 @@ export type AgentStartsBadgeProps = Readonly<{ workflowPermanentId: string }>;
 export type TriggerCreatedCardSlotProps = Readonly<{
   trigger: CreatedTrigger;
   onOpen?: () => void;
+}>;
+// One way to start the agent in Ember's next-step card.
+export type NextStepWayProps = Readonly<{
+  workflowPermanentId: string;
+  // The button of the way that the person named, for example "Fetch it every month"; null for a way they did not name.
+  mainLabel: string | null;
+  step: NextStep;
+  // The test run that worked, with the saved agent as it is now.
+  run: WorkflowRunStatusApiResponseWithWorkflow;
+  // The person pressed the way's first button.
+  onChosen: () => void;
 }>;
 export type WorkflowRunMilestoneCardProps = Readonly<{
   workflowRunId: string;
@@ -244,6 +257,22 @@ export type PageSlots = {
   useEmberSkillPicker?: (args: EmberSkillPickerArgs) => EmberSkillPicker;
   // The Ember trigger card with the trigger's live state and a Turn on switch.
   triggerCreatedCard?: React.ComponentType<TriggerCreatedCardSlotProps>;
+  // Ember waits for a fresh trigger count before showing the card for the
+  // first time. An open card can use cached data while the list refreshes.
+  useNextStepTriggers?: (workflowPermanentId: string) =>
+    | Readonly<{
+        count: number;
+        hasEmailTrigger: boolean;
+        canAddEmail: boolean;
+        fresh: boolean;
+      }>
+    | undefined;
+  nextStepEmailWay?: React.ComponentType<NextStepWayProps>;
+  // Says in the next-step card why a start was refused. Its children are the button that tries it again; at a plan's
+  // limit the next plan stands in their place.
+  nextStepRefusal?: React.ComponentType<
+    Readonly<{ error: unknown; children?: React.ReactNode }>
+  >;
   workflowRunsFilterControls?: React.ComponentType;
   workflowRunMilestoneCard?: React.ComponentType<WorkflowRunMilestoneCardProps>;
   firstRunWaitCard?: React.ComponentType<FirstRunWaitCardProps>;
