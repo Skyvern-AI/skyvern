@@ -702,26 +702,30 @@ function Workspace({
   const restoreLiveEditorState = (snapshot: EditorStateSnapshot) => {
     // First, because the restore clears the unsaved mark of a pending edit.
     captureEmberUpdate();
-    return restoreEditorState(snapshot, {
-      workflowPermanentId: workflow.workflow_permanent_id,
-      setNodes: (nodes) => setNodes(nodes, false),
-      setEdges: (edges) => setEdges(edges, false),
-      parametersStore: useWorkflowParametersStore.getState(),
-      titleStore: useWorkflowTitleStore.getState(),
-      changesStore: useWorkflowHasChangesStore.getState(),
-      collapseStore: useNodeCollapseStore.getState(),
-      restoreOwnership: (workflowPermanentId) => {
-        useWorkflowParametersStore.setState({
-          parametersWorkflowPermanentId: workflowPermanentId,
-        });
-        useWorkflowTitleStore.setState({
-          titleWorkflowPermanentId: workflowPermanentId,
-          descriptionWorkflowPermanentId: workflowPermanentId,
-        });
-      },
-      scheduleLayout: () => setRestoreApplyTrigger((value) => value + 1),
-      isLockedByOther,
-    });
+    // Rendered at once, or the canvas that opens when the review closes still gets
+    // Ember's steps, and its first layout writes them back.
+    return flushSync(() =>
+      restoreEditorState(snapshot, {
+        workflowPermanentId: workflow.workflow_permanent_id,
+        setNodes: (nodes) => setNodes(nodes, false),
+        setEdges: (edges) => setEdges(edges, false),
+        parametersStore: useWorkflowParametersStore.getState(),
+        titleStore: useWorkflowTitleStore.getState(),
+        changesStore: useWorkflowHasChangesStore.getState(),
+        collapseStore: useNodeCollapseStore.getState(),
+        restoreOwnership: (workflowPermanentId) => {
+          useWorkflowParametersStore.setState({
+            parametersWorkflowPermanentId: workflowPermanentId,
+          });
+          useWorkflowTitleStore.setState({
+            titleWorkflowPermanentId: workflowPermanentId,
+            descriptionWorkflowPermanentId: workflowPermanentId,
+          });
+        },
+        scheduleLayout: () => setRestoreApplyTrigger((value) => value + 1),
+        isLockedByOther,
+      }),
+    );
   };
   const undoWorkflowEdit = useCallback(() => {
     if (refuseMutationDuringYamlCommit()) return;
@@ -2387,11 +2391,8 @@ function Workspace({
         !isYamlCommitRevisionCurrent(revision, persist)
       )
         return false;
-      // A non-persisting commit is a user edit that lands async (the convert
-      // round-trip outruns the canvas gesture window), so mark it — otherwise
-      // the baseline absorbs it as post-load materialization and the save
-      // confirmation sees nothing to confirm. A persisting commit already moved
-      // the baseline the only other way it may move: a successful save.
+      // A non-persisting commit is a user edit that lands async, so mark it, or
+      // the baseline absorbs it and the save confirmation sees nothing to confirm.
       // Rendered at once, or the stores render before the steps do and the old
       // steps read as "back to saved".
       flushSync(() => {

@@ -4362,6 +4362,7 @@ PAGE_TEXT_PLACES = {
     "boxAbove": "further up in a box that scrolls",
     "boxBeside": "to the side in a box that scrolls",
     "locked": "outside the screen while the page does not scroll",
+    "unknown": "in a frame whose screen position is unknown",
 }
 PAGE_TEXT_LINES = {at: f"text {where}: " for at, where in PAGE_TEXT_PLACES.items()}
 EARLIER_PAGE_TEXTS_LINE = "note: the page also showed texts that an earlier observe listed"
