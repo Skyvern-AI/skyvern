@@ -1,8 +1,8 @@
 from datetime import datetime
-from typing import Annotated, Any, Literal
+from typing import Annotated, Any, Literal, Self
 from uuid import UUID
 
-from pydantic import AfterValidator, BaseModel, ConfigDict, Field
+from pydantic import AfterValidator, BaseModel, ConfigDict, Field, model_validator
 
 from skyvern.forge.sdk.workflow.schedules import as_utc
 
@@ -180,6 +180,43 @@ class ChangeEmployeeRequest(BaseModel):
 class SaveResponsibilitiesRequest(BaseModel):
     lines: list[EditedLine]
     expected_version: int
+
+
+class TalkEntry(BaseModel):
+    by: Literal["person", "employee"]
+    text: str
+
+
+class LastChange(BaseModel):
+    """The employee's last change to a line. `line` is None if they took it out, `was` is None if they added it."""
+
+    line: int | None
+    was: NewLine | None
+
+
+class SuggestRequest(BaseModel):
+    text: str
+    lines: list[NewLine]
+    talk: list[TalkEntry]
+    last: list[LastChange]
+
+    @model_validator(mode="after")
+    def check_last(self) -> Self:
+        for change in self.last:
+            if change.line is not None and not 0 <= change.line < len(self.lines):
+                raise ValueError("The last change refers to a line that isn't there.")
+        return self
+
+
+class LineChange(BaseModel):
+    line: int | None
+    heading: LineHeading
+    text: str | None
+
+
+class Suggestion(BaseModel):
+    changes: list[LineChange]
+    said: str
 
 
 class MessageRequest(BaseModel):

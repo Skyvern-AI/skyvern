@@ -167,6 +167,7 @@ export {
   parseServerDate,
   basicLocalTimeFormat,
   compactLocalDateTime,
+  compactTimeFormat,
   basicTimeFormat,
   timeFormatWithShortDate,
   localTimeFormatWithShortDate,

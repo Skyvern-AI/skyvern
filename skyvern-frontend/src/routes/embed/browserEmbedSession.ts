@@ -169,9 +169,10 @@ export function connectBrowserEmbed(display: (state: VisitorState) => void) {
   let initialUrl: string | undefined;
   let restarting = false;
   let pass: Pass | null = null;
-  let expiresAt = 0;
   let endsAt = 0;
   let renewing = false;
+  let failedAt = 0;
+  let failingSince = 0;
   let queued = false;
   let stopped = false;
   let gaveUp = false;
@@ -199,13 +200,7 @@ export function connectBrowserEmbed(display: (state: VisitorState) => void) {
     window.clearTimeout(clockTimer);
     if (!pass) return;
     const now = Date.now();
-    if (now >= Math.min(endsAt, expiresAt)) {
-      // Until the browser ends, a renewal that is still on its way decides whether it goes on.
-      if (renewing && now < endsAt)
-        clockTimer = window.setTimeout(tick, endsAt - now);
-      else finish("closed");
-      return;
-    }
+    if (now >= endsAt) return finish("closed");
     const minutes = Math.ceil((endsAt - now) / minute);
     display(
       asking
@@ -218,17 +213,18 @@ export function connectBrowserEmbed(display: (state: VisitorState) => void) {
           },
     );
     const next = endsAt - Math.min(5, minutes - 1) * minute;
-    clockTimer = window.setTimeout(tick, Math.min(next, expiresAt) - now);
+    clockTimer = window.setTimeout(tick, next - now);
   }
 
   function accept(next: Pass) {
     pass = next;
+    failedAt = 0;
     resumeToken = next.resume_token;
     setEmbedStreamToken(next.token);
     // Both timestamps use the server clock. Only the interval transfers to the visitor's clock.
-    expiresAt = Date.now() + passLifetime;
     endsAt =
-      expiresAt +
+      Date.now() +
+      passLifetime +
       (Date.parse(next.browser_ends_at) - Date.parse(next.expires_at));
     tick();
   }
@@ -239,7 +235,7 @@ export function connectBrowserEmbed(display: (state: VisitorState) => void) {
       queued = true;
       return;
     }
-    if (Date.now() >= Math.min(endsAt, expiresAt)) return finish("closed");
+    if (Date.now() >= endsAt) return finish("closed");
     window.clearTimeout(retryTimer);
     renewing = true;
     const wasStopped = stopped;
@@ -248,6 +244,12 @@ export function connectBrowserEmbed(display: (state: VisitorState) => void) {
     if (signal.aborted) return;
     if (result === "off" || result === "closed") return finish(result);
     if (typeof result === "string") {
+      const now = Date.now();
+      // An awake page asks again within seconds. After a longer gap it has slept, and its time starts again.
+      if (now - failedAt > minute) failingSince = now;
+      failedAt = now;
+      // The server closes a browser that it has not seen for five minutes.
+      if (now - failingSince >= passLifetime) return finish("closed");
       retryTimer = window.setTimeout(renew, 5000);
     } else if (wasStopped && gaveUp) {
       // The same browser had one more try. Now only a new one can help.

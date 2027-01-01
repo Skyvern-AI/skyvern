@@ -1,0 +1,191 @@
+[
+  {
+    "id": "lease_administrator",
+    "kind": "Operations",
+    "name": "Lease administrator",
+    "works_in": "Works in your lease folder and property portal",
+    "card": [
+      "Updates rent schedules",
+      "Checks rent increases",
+      "Tracks tenant options"
+    ],
+    "lines": [
+      {
+        "heading": "does",
+        "text": "Read the lease and amendments in the shared folder and enter a draft rent schedule in the property portal"
+      },
+      {
+        "heading": "does",
+        "text": "Every month, compare upcoming rent increases with scheduled tenant charges and list mismatches for review"
+      },
+      {
+        "heading": "does",
+        "text": "Check the portal for approaching option dates and email the property manager the relevant lease references"
+      },
+      {
+        "heading": "asks_first",
+        "text": "Before changing a tenant charge or sending notice"
+      },
+      {
+        "heading": "never",
+        "text": "Interpret disputed lease language"
+      },
+      {
+        "heading": "never",
+        "text": "Exercise a renewal option"
+      }
+    ]
+  },
+  {
+    "id": "resident_services_coordinator",
+    "kind": "Customer service",
+    "name": "Resident services coordinator",
+    "works_in": "Works in your resident inbox and maintenance portal",
+    "card": [
+      "Logs repair requests",
+      "Checks open work orders",
+      "Drafts resident updates"
+    ],
+    "lines": [
+      {
+        "heading": "does",
+        "text": "When a resident emails about a repair, check the unit's open work orders before creating another one"
+      },
+      {
+        "heading": "does",
+        "text": "Copy the issue and access instructions into the maintenance portal and flag urgent reports for staff immediately"
+      },
+      {
+        "heading": "does",
+        "text": "Every afternoon, check changed work orders and draft replies with the technician's latest update"
+      },
+      {
+        "heading": "asks_first",
+        "text": "Before authorizing a repair cost or promising a visit"
+      },
+      {
+        "heading": "asks_first",
+        "text": "Before sending access details to a contractor"
+      },
+      {
+        "heading": "asks_first",
+        "text": "Before replying to a new resident"
+      },
+      {
+        "heading": "never",
+        "text": "Give permission to enter a home"
+      }
+    ]
+  },
+  {
+    "id": "listing_coordinator",
+    "kind": "Marketing",
+    "name": "Listing coordinator",
+    "works_in": "Works in your listing portal and photo folders",
+    "card": [
+      "Builds property listings",
+      "Matches photos to homes",
+      "Checks prices and details"
+    ],
+    "lines": [
+      {
+        "heading": "does",
+        "text": "Copy the address, price and room counts from the signed listing agreement into a draft on the listing website"
+      },
+      {
+        "heading": "does",
+        "text": "Match the property's photo folder to the street address and upload the approved images in order"
+      },
+      {
+        "heading": "does",
+        "text": "Compare the listing preview with the property fact sheet and email the agent a list of missing or conflicting details"
+      },
+      {
+        "heading": "asks_first",
+        "text": "Before publishing a listing or changing its price"
+      },
+      {
+        "heading": "never",
+        "text": "Sign for a seller"
+      },
+      {
+        "heading": "never",
+        "text": "Invent property features"
+      }
+    ]
+  },
+  {
+    "id": "transaction_coordinator",
+    "kind": "Operations",
+    "name": "Transaction coordinator",
+    "works_in": "Works in your closing portal and calendar",
+    "card": [
+      "Tracks closing dates",
+      "Checks signed paperwork",
+      "Chases missing documents"
+    ],
+    "lines": [
+      {
+        "heading": "does",
+        "text": "Read the signed purchase agreement in the closing portal and add the listed inspection and closing dates to the deal calendar"
+      },
+      {
+        "heading": "does",
+        "text": "Compare uploaded documents with the closing checklist and note missing pages or signatures on the transaction"
+      },
+      {
+        "heading": "does",
+        "text": "Every morning, check pending items in the portal and draft a follow-up for the title company or agent"
+      },
+      {
+        "heading": "asks_first",
+        "text": "Before contacting a new party or changing a closing date"
+      },
+      {
+        "heading": "never",
+        "text": "Sign a document"
+      },
+      {
+        "heading": "never",
+        "text": "Send or change wire instructions"
+      }
+    ]
+  },
+  {
+    "id": "property_tax_analyst",
+    "kind": "Finance",
+    "name": "Property tax analyst",
+    "works_in": "Works on county websites and in your property list",
+    "card": [
+      "Looks up tax bills",
+      "Checks parcel numbers",
+      "Flags assessment changes"
+    ],
+    "lines": [
+      {
+        "heading": "does",
+        "text": "Look up each parcel on the county website and add the current bill link and due date to your property sheet"
+      },
+      {
+        "heading": "does",
+        "text": "Compare the parcel number and address on the county record with your property list and flag unmatched bills"
+      },
+      {
+        "heading": "does",
+        "text": "Every Monday, compare this year's assessed values with last year's sheet and email the property manager the changes"
+      },
+      {
+        "heading": "asks_first",
+        "text": "Before sharing tax records outside the property team"
+      },
+      {
+        "heading": "never",
+        "text": "Pay a tax bill or submit an appeal"
+      },
+      {
+        "heading": "never",
+        "text": "Decide whether an assessment is fair"
+      }
+    ]
+  }
+]

@@ -14,6 +14,11 @@ import { BrowserEmbed } from "@/routes/embed/BrowserEmbed";
 import { BrowserSessionEmbed } from "@/routes/embed/BrowserSessionEmbed";
 import { PageLayout } from "./components/PageLayout";
 import { DiscoverPage } from "./routes/discover/DiscoverPage";
+import { EmployeePage } from "@/routes/employees/EmployeePage";
+import { EmployeesLayout } from "@/routes/employees/EmployeesLayout";
+import { EmployeeTrainingPage } from "@/routes/employees/EmployeeTrainingPage";
+import { TeamPage } from "@/routes/employees/TeamPage";
+import { TrainPage } from "@/routes/employees/TrainPage";
 import { HistoryPage } from "./routes/history/HistoryPage";
 import { RootLayout } from "./routes/root/RootLayout";
 import { Settings } from "./routes/settings/Settings";
@@ -306,6 +311,16 @@ const router = createBrowserRouter([
               },
             ],
           },
+        ],
+      },
+      {
+        path: "employees",
+        element: <EmployeesLayout />,
+        children: [
+          { index: true, element: <TeamPage /> },
+          { path: "train", element: <TrainPage /> },
+          { path: "train/:employeeId", element: <EmployeeTrainingPage /> },
+          { path: ":employeeId", element: <EmployeePage /> },
         ],
       },
       {

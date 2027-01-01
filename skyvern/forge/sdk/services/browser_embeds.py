@@ -58,10 +58,10 @@ def _off() -> HTTPException:
 
 
 async def _verify(
-    token: str, kind: BrowserEmbedTokenType, caller: Request | None = None
+    token: str, kind: BrowserEmbedTokenType, caller: Request | None = None, *, allow_expired: bool = False
 ) -> tuple[BrowserEmbedClaims, StoredBrowserEmbed]:
     try:
-        claims = verify_browser_embed_token(token, kind)
+        claims = verify_browser_embed_token(token, kind, allow_expired=allow_expired)
     except InvalidEmbedToken as exc:
         raise invalid_token() from exc
     key = claims.browser_session_id or claims.browser_embed_id
@@ -90,7 +90,9 @@ def _access(claims: BrowserEmbedClaims, ends_at: datetime, *, resumed: bool) -> 
 
 
 async def renew(token: str) -> BrowserEmbedAccess:
-    claims, _ = await _verify(token, BrowserEmbedTokenType.access)
+    # A page that slept in a background tab comes back with an old pass. Its age does not matter: `touch` refuses a
+    # browser that was not seen in the last five minutes.
+    claims, _ = await _verify(token, BrowserEmbedTokenType.access, allow_expired=True)
     ends_at = await app.DATABASE.browser_embeds.touch(claims)
     if ends_at is None:
         raise _error(410, "browser_ended", "This browser has closed.")

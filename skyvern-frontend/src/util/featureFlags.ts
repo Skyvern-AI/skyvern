@@ -58,3 +58,7 @@ export const WORKFLOW_INTEGRATION_UPDATES_ENABLED_FLAG =
 // Server-evaluated per org, as the desktop machine routes evaluate it: off ⇒ no Machines page, Run on picker or Computer
 // assist, and the API refuses the desktop machine routes.
 export const DESKTOP_MACHINES_FLAG = "DESKTOP_MACHINES";
+
+// The server checks this flag per org. When it's off, the app hides Employees
+// and the API returns 404 for employee routes.
+export const AI_EMPLOYEES_FLAG = "AI_EMPLOYEES";

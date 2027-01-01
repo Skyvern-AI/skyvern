@@ -140,10 +140,13 @@ def browser_embed_pass(credentials: StreamCredentials, session_id: str) -> Brows
     return claims if claims.browser_session_id == session_id else None
 
 
-async def browser_embed_open(claims: BrowserEmbedClaims) -> bool:
+async def browser_embed_open(claims: BrowserEmbedClaims, *, connected: bool = False) -> bool:
     # Watching keeps a browser in use, so a ban must end the picture before the browser can close.
     if await app.AGENT_FUNCTION.is_organization_closed(claims.organization_id):
         return False
+    if connected:
+        # A page that sleeps in a background tab sends no renewal, so its open connection counts as seen.
+        return await app.DATABASE.browser_embeds.touch(claims) is not None
     return await app.DATABASE.browser_embeds.stream_policy(claims) is not None
 
 

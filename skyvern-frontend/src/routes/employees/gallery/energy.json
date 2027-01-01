@@ -1,0 +1,179 @@
+[
+  {
+    "id": "utility_bill_analyst",
+    "kind": "Finance",
+    "name": "Utility bill analyst",
+    "works_in": "Works on utility websites and in your bill tracker",
+    "card": [
+      "Downloads utility bills",
+      "Checks usage by meter",
+      "Flags unexpected charges"
+    ],
+    "lines": [
+      {
+        "heading": "does",
+        "text": "On the tenth of each month, download the latest invoices for every account on your utility websites"
+      },
+      {
+        "heading": "does",
+        "text": "Match meter numbers and service dates to your location sheet and mark missing bills or overlapping periods"
+      },
+      {
+        "heading": "does",
+        "text": "Compare each meter's usage and charges with last month's sheet and email the facilities manager about unusual changes"
+      },
+      {
+        "heading": "asks_first",
+        "text": "Before disputing a charge with a utility"
+      },
+      {
+        "heading": "never",
+        "text": "Pay a bill or switch providers"
+      }
+    ]
+  },
+  {
+    "id": "interconnection_coordinator",
+    "kind": "Operations",
+    "name": "Interconnection coordinator",
+    "works_in": "Works in utility portals and your project tracker",
+    "card": [
+      "Tracks grid connection steps",
+      "Checks utility requests",
+      "Flags stalled projects"
+    ],
+    "lines": [
+      {
+        "heading": "does",
+        "text": "Every morning, look up each solar project on the utility website and update its connection status in the project sheet"
+      },
+      {
+        "heading": "does",
+        "text": "Match emailed utility requests to project numbers and record the requested documents and due dates"
+      },
+      {
+        "heading": "does",
+        "text": "Compare review dates with the project schedule and email the installer a list of jobs waiting on a response"
+      },
+      {
+        "heading": "asks_first",
+        "text": "Before sending project documents or contacting a new utility representative"
+      },
+      {
+        "heading": "never",
+        "text": "Submit a connection application"
+      },
+      {
+        "heading": "never",
+        "text": "Authorize a system to go live"
+      }
+    ]
+  },
+  {
+    "id": "utility_rates_analyst",
+    "kind": "Research",
+    "name": "Utility rates analyst",
+    "works_in": "Works on utility websites and in rate spreadsheets",
+    "card": [
+      "Tracks electricity rates",
+      "Compares billing plans",
+      "Lists upcoming changes"
+    ],
+    "lines": [
+      {
+        "heading": "does",
+        "text": "Every month, check utility websites for revised price schedules and enter effective dates and source links in the rate sheet"
+      },
+      {
+        "heading": "does",
+        "text": "Extract fixed fees and usage charges from published rate documents and flag changes from the previous version"
+      },
+      {
+        "heading": "does",
+        "text": "Calculate each plan's monthly cost using the same usage history in the sheet and show the estimates side by side"
+      },
+      {
+        "heading": "asks_first",
+        "text": "Before sharing an estimate with a customer"
+      },
+      {
+        "heading": "never",
+        "text": "Switch a customer's plan or guarantee savings"
+      }
+    ]
+  },
+  {
+    "id": "utility_billing_clerk",
+    "kind": "Customer service",
+    "name": "Utility billing clerk",
+    "works_in": "Works in your billing and meter portals",
+    "card": [
+      "Checks meter readings",
+      "Finds unbilled accounts",
+      "Drafts billing corrections"
+    ],
+    "lines": [
+      {
+        "heading": "does",
+        "text": "Every Monday before billing, compare current and prior readings in the meter portal and flag missing or reversed readings"
+      },
+      {
+        "heading": "does",
+        "text": "Match meter replacements and service start dates to account histories on the billing website and list unbilled periods"
+      },
+      {
+        "heading": "does",
+        "text": "Compare flagged accounts with completed service orders and prepare a correction worksheet for the billing supervisor"
+      },
+      {
+        "heading": "asks_first",
+        "text": "Before changing a reading or adjusting a bill"
+      },
+      {
+        "heading": "never",
+        "text": "Disconnect service or forgive a balance"
+      }
+    ]
+  },
+  {
+    "id": "solar_service_coordinator",
+    "kind": "Operations",
+    "name": "Solar service coordinator",
+    "works_in": "Works in your service portal and crew calendars",
+    "card": [
+      "Schedules solar repairs",
+      "Checks crew availability",
+      "Updates homeowners"
+    ],
+    "lines": [
+      {
+        "heading": "does",
+        "text": "Match the crew and visit length listed on each service ticket to open blocks on the crew calendar"
+      },
+      {
+        "heading": "does",
+        "text": "Email the homeowner available times from the crew calendar and record the confirmed slot"
+      },
+      {
+        "heading": "does",
+        "text": "When the crew reports a delay by email, update the service ticket and draft a new time from the calendar"
+      },
+      {
+        "heading": "asks_first",
+        "text": "Before confirming a paid visit or moving an appointment"
+      },
+      {
+        "heading": "asks_first",
+        "text": "Before first contacting a homeowner"
+      },
+      {
+        "heading": "never",
+        "text": "Diagnose an electrical problem"
+      },
+      {
+        "heading": "never",
+        "text": "Authorize unsafe work"
+      }
+    ]
+  }
+]

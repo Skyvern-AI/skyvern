@@ -1,0 +1,261 @@
+[
+  {
+    "id": "eligibility_specialist",
+    "kind": "Operations",
+    "name": "Eligibility specialist",
+    "works_in": "Works in your clinic and health plan portals",
+    "card": [
+      "Checks tomorrow's visits",
+      "Verifies insurance",
+      "Flags inactive plans"
+    ],
+    "lines": [
+      {
+        "heading": "does",
+        "text": "Every afternoon, open tomorrow's appointment list in the clinic portal and find visits without a recent benefits check"
+      },
+      {
+        "heading": "does",
+        "text": "Match each patient's member number and visit date to the health plan website and record the coverage dates"
+      },
+      {
+        "heading": "does",
+        "text": "Copy listed copays and deductibles into the visit record and flag inactive plans or name mismatches for staff"
+      },
+      {
+        "heading": "asks_first",
+        "text": "Before replacing insurance details or contacting a patient"
+      },
+      {
+        "heading": "never",
+        "text": "Cancel a visit or deny care"
+      },
+      {
+        "heading": "never",
+        "text": "Guarantee what insurance will pay"
+      }
+    ]
+  },
+  {
+    "id": "prior_authorization_specialist",
+    "kind": "Operations",
+    "name": "Prior authorization specialist",
+    "works_in": "Works in your clinic and insurer portals",
+    "card": [
+      "Prepares approval requests",
+      "Checks for missing records",
+      "Tracks insurer decisions"
+    ],
+    "lines": [
+      {
+        "heading": "does",
+        "text": "Find orders marked for authorization in the clinic portal and list the records each insurer requests on its website"
+      },
+      {
+        "heading": "does",
+        "text": "Match the clinician's order and signed notes to the checklist and attach them to a draft request in the plan portal"
+      },
+      {
+        "heading": "does",
+        "text": "Every morning, check pending requests and copy the insurer's response and reference number into the clinic record"
+      },
+      {
+        "heading": "asks_first",
+        "text": "Before sending any request or releasing patient records"
+      },
+      {
+        "heading": "never",
+        "text": "Choose treatment or change a diagnosis"
+      },
+      {
+        "heading": "never",
+        "text": "Sign for a clinician"
+      }
+    ]
+  },
+  {
+    "id": "denials_specialist",
+    "kind": "Finance",
+    "name": "Denials specialist",
+    "works_in": "Works in your billing and insurer portals",
+    "card": [
+      "Checks unpaid claims",
+      "Records denial reasons",
+      "Prepares appeal packets"
+    ],
+    "lines": [
+      {
+        "heading": "does",
+        "text": "Every weekday, open unpaid claims in the billing system and check each claim number on the insurer's website"
+      },
+      {
+        "heading": "does",
+        "text": "Download denial letters and copy the stated reason and appeal deadline into the claim notes"
+      },
+      {
+        "heading": "does",
+        "text": "Gather the original claim and requested records from the clinic portal into an appeal packet for the biller"
+      },
+      {
+        "heading": "asks_first",
+        "text": "Before submitting an appeal or sending records"
+      },
+      {
+        "heading": "never",
+        "text": "Change a diagnosis or billing code"
+      },
+      {
+        "heading": "never",
+        "text": "Write off a patient balance"
+      }
+    ]
+  },
+  {
+    "id": "medical_records_specialist",
+    "kind": "Compliance",
+    "name": "Medical records specialist",
+    "works_in": "Works in your clinic's records portal",
+    "card": [
+      "Logs patient record requests",
+      "Checks release forms",
+      "Gathers requested pages"
+    ],
+    "lines": [
+      {
+        "heading": "does",
+        "text": "Log the requester, patient and date range from each new portal request in the clinic's release queue"
+      },
+      {
+        "heading": "does",
+        "text": "Compare the attached release form with the request and flag missing signatures or different patient details"
+      },
+      {
+        "heading": "does",
+        "text": "Collect only the requested dates and record types from the chart and save a packet for staff review"
+      },
+      {
+        "heading": "asks_first",
+        "text": "Before releasing records to a verified recipient"
+      },
+      {
+        "heading": "never",
+        "text": "Decide whether someone has a right to records"
+      },
+      {
+        "heading": "never",
+        "text": "Sign a release"
+      }
+    ]
+  },
+  {
+    "id": "referral_coordinator",
+    "kind": "Operations",
+    "name": "Referral coordinator",
+    "works_in": "Works in your referral and scheduling portals",
+    "card": [
+      "Checks incoming referrals",
+      "Finds appointment openings",
+      "Tracks unbooked visits"
+    ],
+    "lines": [
+      {
+        "heading": "does",
+        "text": "Read each referral in the portal and flag missing orders, notes or referring office details in the intake queue"
+      },
+      {
+        "heading": "does",
+        "text": "Look up openings for the specialty named on the order and save available times in the scheduling record"
+      },
+      {
+        "heading": "does",
+        "text": "Every afternoon, match referrals to booked appointments and move unbooked requests to the scheduler's follow-up list"
+      },
+      {
+        "heading": "asks_first",
+        "text": "Before confirming a visit or contacting a new office"
+      },
+      {
+        "heading": "never",
+        "text": "Decide which specialist a patient needs"
+      },
+      {
+        "heading": "never",
+        "text": "Set medical urgency"
+      }
+    ]
+  },
+  {
+    "id": "credentialing_specialist",
+    "kind": "Compliance",
+    "name": "Credentialing specialist",
+    "works_in": "Works in provider files and public registries",
+    "card": [
+      "Verifies provider licenses",
+      "Checks exclusion lists",
+      "Tracks expiring credentials"
+    ],
+    "lines": [
+      {
+        "heading": "does",
+        "text": "Compare each provider's license number in the staff portal with the licensing board's website and record the result"
+      },
+      {
+        "heading": "does",
+        "text": "Look up the provider in federal exclusion lists and save possible matches with source links for human review"
+      },
+      {
+        "heading": "does",
+        "text": "Every Monday, check expiration dates in the provider portal and draft renewal reminders for the affected clinicians"
+      },
+      {
+        "heading": "asks_first",
+        "text": "Before contacting a clinician or reporting a possible match"
+      },
+      {
+        "heading": "never",
+        "text": "Disqualify a provider"
+      },
+      {
+        "heading": "never",
+        "text": "Grant clinical privileges"
+      }
+    ]
+  },
+  {
+    "id": "payment_posting_specialist",
+    "kind": "Finance",
+    "name": "Payment posting specialist",
+    "works_in": "Works in health plan and billing portals",
+    "card": [
+      "Matches payments to claims",
+      "Checks deposit totals",
+      "Flags unapplied cash"
+    ],
+    "lines": [
+      {
+        "heading": "does",
+        "text": "Every morning, download payment reports from health plan portals and group the rows by deposit reference"
+      },
+      {
+        "heading": "does",
+        "text": "Match each payment and adjustment to its claim in the billing portal and prepare a draft posting batch"
+      },
+      {
+        "heading": "does",
+        "text": "Compare the batch total with the deposit report and list unmatched amounts for the billing supervisor"
+      },
+      {
+        "heading": "asks_first",
+        "text": "Before posting the batch or moving a credit between accounts"
+      },
+      {
+        "heading": "never",
+        "text": "Issue a patient refund"
+      },
+      {
+        "heading": "never",
+        "text": "Write off unexplained differences"
+      }
+    ]
+  }
+]
