@@ -1,4 +1,6 @@
+from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
+from datetime import UTC, datetime
 from typing import Annotated, Literal
 
 from fastapi import Depends, HTTPException, Query, Response
@@ -16,6 +18,7 @@ from skyvern.forge.sdk.schemas.employees import (
     EmployeesResponse,
     EntriesResponse,
     EntryResponse,
+    FollowedAgent,
     MessageRequest,
     SaveResponsibilitiesRequest,
     StoredEmployee,
@@ -31,6 +34,7 @@ from skyvern.forge.sdk.services.request_principal import (
     get_request_principal,
     interactive_human_user_id,
 )
+from skyvern.utils.contained_effects import contained_effect
 
 
 @dataclass(frozen=True)
@@ -81,7 +85,9 @@ def _too_late(question: StoredQuestion, first_name: str) -> str:
     return "Somebody has already answered this."
 
 
-def _activity(employee: StoredEmployee, credits_used: int, *, asks: bool, can_answer: bool) -> EmployeeActivity:
+def _activity(
+    employee: StoredEmployee, credits_used: int, *, asks: bool, can_answer: bool, next_start: datetime | None
+) -> EmployeeActivity:
     if employee.status == "training":
         return EmployeeActivity(state="training")
     if employee.working:
@@ -96,7 +102,27 @@ def _activity(employee: StoredEmployee, credits_used: int, *, asks: bool, can_an
         )
     if asks:
         return EmployeeActivity(state="waiting", text=None if can_answer else "Waiting for an answer")
-    return EmployeeActivity(state="asleep")
+    return EmployeeActivity(state="asleep", until=next_start)
+
+
+async def _next_starts(
+    organization_id: str, followed: Mapping[str, Sequence[FollowedAgent]]
+) -> dict[str, datetime | None]:
+    """For each employee, when the first of the agents that it follows starts by itself again."""
+    now = datetime.now(UTC)
+    starts: dict[str, datetime | None] = {}
+    for employee_id, agents in followed.items():
+        runs: list[datetime] = []
+        for agent in agents:
+            for schedule in await app.DATABASE.schedules.get_workflow_schedules(
+                agent.workflow_permanent_id, organization_id
+            ):
+                if schedule.enabled:
+                    # One broken schedule doesn't take the page of all employees with it.
+                    with contained_effect("next start of a followed agent", schedule_id=schedule.workflow_schedule_id):
+                        runs += [run for run in schedule.next_runs(count=1) if run > now]
+        starts[employee_id] = min(runs, default=None)
+    return starts
 
 
 async def _shown(person: _Person, employees: list[StoredEmployee]) -> EmployeesResponse:
@@ -109,6 +135,8 @@ async def _shown(person: _Person, employees: list[StoredEmployee]) -> EmployeesR
     questions = await app.DATABASE.employees.open_questions(
         person.organization_id, [employee.employee_id for employee in employees]
     )
+    followed = await app.AGENT_FUNCTION.followed_agents(person.organization_id, employees)
+    next_starts = await _next_starts(person.organization_id, followed)
     asking = {question.employee_id for question in questions}
     may_answer = {employee.employee_id for employee in employees if can_change[employee.created_by]}
     return EmployeesResponse(
@@ -120,8 +148,10 @@ async def _shown(person: _Person, employees: list[StoredEmployee]) -> EmployeesR
                     credits_used.get(employee.employee_id, 0),
                     asks=employee.employee_id in asking,
                     can_answer=employee.employee_id in may_answer,
+                    next_start=next_starts.get(employee.employee_id),
                 ),
                 needs=[],
+                followed_agents=followed.get(employee.employee_id, []),
                 credits_used_this_month=credits_used.get(employee.employee_id),
                 company_name=person.company_name,
                 can_change=can_change[employee.created_by],
@@ -204,6 +234,18 @@ async def resume_employee(employee_id: str, person: Person) -> Employee:
 @base_router.post("/employees/{employee_id}/archive", include_in_schema=False)
 async def archive_employee(employee_id: str, person: Person) -> Employee:
     await service.archive(await _to_change(person, employee_id), person.principal)
+    return await _newest(person, employee_id)
+
+
+@base_router.put("/employees/{employee_id}/followed-agents/{workflow_permanent_id}", include_in_schema=False)
+async def follow_agent(employee_id: str, workflow_permanent_id: str, person: Person) -> Employee:
+    await service.follow_agent(await _to_change(person, employee_id), person.principal, workflow_permanent_id)
+    return await _newest(person, employee_id)
+
+
+@base_router.delete("/employees/{employee_id}/followed-agents/{workflow_permanent_id}", include_in_schema=False)
+async def unfollow_agent(employee_id: str, workflow_permanent_id: str, person: Person) -> Employee:
+    await app.AGENT_FUNCTION.unfollow_agents(await _to_change(person, employee_id), workflow_permanent_id)
     return await _newest(person, employee_id)
 
 

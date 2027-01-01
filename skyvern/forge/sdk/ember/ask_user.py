@@ -1077,7 +1077,10 @@ async def ask_user(ctx: EmberContext, arguments: AskUserArguments, tool_call_id:
     recorded = await wait_for_interaction(ctx, interaction)
     unapproved: list[dict[str, str]] = []
     if ctx.request_policy is not None:
+        before = len(ctx.request_policy.canonical_user_message.strip())
         ctx.request_policy.project_question_response(recorded)
+        after = len(ctx.request_policy.canonical_user_message.strip())
+        ctx.answered_questions.append((before, after, recorded))
         unapproved = await approve_account_picks(ctx.request_policy, ctx.organization_id, recorded)
     if recorded.response is not None and not recorded.response.skipped:
         ctx.credential_recovery_armed = True

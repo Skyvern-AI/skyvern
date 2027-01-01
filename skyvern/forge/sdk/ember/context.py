@@ -14,7 +14,7 @@ from datetime import datetime
 from typing import TYPE_CHECKING, Any, Literal, get_args
 
 import structlog
-from pydantic import AliasChoices, BaseModel, ConfigDict, Field, ValidationError, field_validator
+from pydantic import AliasChoices, BaseModel, ConfigDict, Field, JsonValue, ValidationError, field_validator
 from typing_extensions import NotRequired, TypedDict
 
 from skyvern.constants import EMBER_TEST_RUN_UNSUPPORTED_CODE
@@ -390,6 +390,25 @@ class NarrativeCreatedTrigger(TypedDict):
     connectionId: str | None
 
 
+NextStepJob = Literal["Fetch it", "Check it", "Submit it", "Send it", "Update it", "Book it", "Order it", "Run it"]
+NextStepWay = Literal["schedule", "email", "api", "batch"]
+
+
+class NarrativeNextStep(TypedDict):
+    # False when the small model's call failed, came too late, came back empty or never started. `way` is then None
+    # even if the user named one.
+    chatRead: bool
+    job: NextStepJob | None
+    brings: str | None
+    way: NextStepWay | None
+    cron: str | None
+    timezone: str | None
+    emailFrom: str | None
+    emailSubject: str | None
+    # The turn that owns the tested draft, or None when the saved workflow itself ran.
+    draftTurnId: str | None
+
+
 class CanonicalWorkflowUnavailableFacts(TypedDict):
     workflow_permanent_id: str
     candidate_published: NotRequired[Literal[False]]
@@ -423,6 +442,7 @@ class TurnNarrativePayload(TypedDict):
     connectionCards: NotRequired[list[ConnectionCardPayload]]
     demonstrationOffer: NotRequired[bool]
     createdTriggers: NotRequired[list[NarrativeCreatedTrigger]]
+    nextStep: NotRequired[NarrativeNextStep]
     canonicalWorkflowUnavailable: NotRequired[CanonicalWorkflowUnavailableFacts]
     designStarted: bool
     designEnded: bool
@@ -456,6 +476,7 @@ class LiveTurnNarrative(TurnNarrativePayload):
 if TYPE_CHECKING:
     from agents.items import ModelResponse
 
+    from skyvern.forge.sdk.ember.ask_user import QuestionInteraction
     from skyvern.forge.sdk.ember.blocker_signal import EmberToolBlockerSignal
     from skyvern.forge.sdk.ember.build_test_outcome import (
         RecordedBuildTestOutcome,
@@ -470,7 +491,7 @@ if TYPE_CHECKING:
     from skyvern.forge.sdk.ember.run_outcome import RecordedRunOutcome
     from skyvern.forge.sdk.ember.turn_context import TurnContextPacket
     from skyvern.forge.sdk.ember.turn_halt import TurnHalt
-    from skyvern.forge.sdk.schemas.ember import EmberChatSender
+    from skyvern.forge.sdk.schemas.ember import EmberChatHistoryMessage, EmberChatSender
     from skyvern.forge.sdk.schemas.ember_turn_outcome import (
         ConnectedAccountChoice,
         DeliveredOutputFile,
@@ -1498,6 +1519,15 @@ class EmberContext(AgentContext):
     demonstration_insertion: dict[str, str | None] | None = None
     demonstration_items: list[str] = field(default_factory=list)
     demonstration_offered: bool = False
+    client_supports_next_step_card: bool = False
+    # Every row of this chat before the turn, with secrets redacted.
+    prior_user_messages: Sequence[EmberChatHistoryMessage] = field(default=(), repr=False)
+    # Each question answered this turn, and from where to where its typed answers stand in the turn's message.
+    answered_questions: list[tuple[int, int, QuestionInteraction]] = field(default_factory=list, repr=False)
+    # The user's words, and the background call that reads from them what the next-step card starts with.
+    next_step_reading: tuple[list[str], asyncio.Task[dict[str, JsonValue] | None]] | None = field(
+        init=False, default=None, repr=False
+    )
     # Each trigger created this turn gets a card that opens it, switched off, among the agent's triggers.
     created_triggers: list[NarrativeCreatedTrigger] = field(default_factory=list)
     # Set while a ``request_credential`` ask is open, so tool calls issued alongside it in the same

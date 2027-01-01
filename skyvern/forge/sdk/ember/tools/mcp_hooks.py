@@ -2981,8 +2981,19 @@ def _build_skyvern_mcp_overlays(
     capability: AuthoringCapability | BlockAuthoringPolicy | str | None = None,
     *,
     notes_visible: bool = False,
+    browser_timezone_known: bool = False,
 ) -> dict[str, SchemaOverlay]:
     normalized_capability = _normalized_authoring_capability(capability)
+    if browser_timezone_known:
+        schedule_timing = (
+            "Cadence must come from the user, never from an assumption. The IANA timezone is the one that the user "
+            "named, or else the one of the browser that they are chatting from."
+        )
+    else:
+        schedule_timing = (
+            "Cadence and IANA timezone must come from the user; if either is missing, ask rather than assume UTC or "
+            "local time."
+        )
     overlays = {
         "get_workflow_knowledge": SchemaOverlay(
             description=_workflow_knowledge_description(normalized_capability),
@@ -3305,8 +3316,7 @@ def _build_skyvern_mcp_overlays(
             mutates=False,
         ),
         "create_workflow_schedule": _workflow_schedule_overlay(
-            "Schedule the saved workflow open in this chat. Cadence and IANA timezone must come from the user; "
-            "if either is missing, ask rather than assume UTC or local time. Leave name unset unless the user "
+            f"Schedule the saved workflow open in this chat. {schedule_timing} Leave name unset unless the user "
             "gave one. Ask before duplicating a listed schedule. Cadence is a cron expression, interval_seconds, "
             "which runs a fixed elapsed interval counted from first_fire_at (cron cannot express an elapsed interval), "
             "or run_at to run once at the user's instant, given as ISO 8601 with the "

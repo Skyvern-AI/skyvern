@@ -4386,7 +4386,7 @@ def _steer_message_url_texts(steer: EmberSteerMessage) -> list[_SiteURLText]:
     return [_SiteURLText(text=steer.text, source=SteerMessageSiteURLSource(steer_id=steer.steer_id))]
 
 
-def _persisted_steer_message_url_texts(raw_steer: dict[str, Any]) -> list[_SiteURLText]:
+def persisted_steer_message_texts(raw_steer: dict[str, Any]) -> list[_SiteURLText]:
     try:
         return _steer_message_url_texts(EmberSteerMessage.model_validate(raw_steer))
     except ValidationError:
@@ -4494,7 +4494,7 @@ def _ground_user_provided_sites(
         for raw_interaction in message.narrative_payload.get("questionInteractions", []):
             url_texts.extend(_persisted_question_response_url_texts(raw_interaction))
         for raw_steer in message.narrative_payload.get("steerMessages", []):
-            url_texts.extend(_persisted_steer_message_url_texts(raw_steer))
+            url_texts.extend(persisted_steer_message_texts(raw_steer))
     if user_message:
         url_texts.append(
             _SiteURLText(

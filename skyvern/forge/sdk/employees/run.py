@@ -12,7 +12,7 @@ from skyvern.forge import app
 from skyvern.forge.sdk.db.enums import WorkflowRunStatus, WorkflowRunTriggerType
 from skyvern.forge.sdk.db.repositories.employees import RunOutcome
 from skyvern.forge.sdk.employees.budget import Month
-from skyvern.forge.sdk.employees.prompt import MAX_ENTRIES, EmployeePrompt, employee_prompt
+from skyvern.forge.sdk.employees.prompt import MAX_ENTRIES, MAX_NEW_RESULTS, EmployeePrompt, employee_prompt
 from skyvern.forge.sdk.schemas.employees import EMPLOYEE, SKYVERN, NewQuestion, StoredEmployee
 from skyvern.schemas.workflows import WorkflowStatus
 from skyvern.utils.contained_effects import contained_effect
@@ -24,10 +24,9 @@ if TYPE_CHECKING:
 EMPLOYEE_INPUT = "employee_id"
 CASE_INPUT = "case_id"
 
-# The run page leaves this part out too (failureReasonFormat.ts): it only says which step failed.
-_STEP_FAILED = re.compile(
-    r"^.{0,120}?\bblock (?:failed|terminated|timed out)[.:]\s*(?:failure )?reason:\s*", re.IGNORECASE
-)
+# The run page leaves this part out too (failureReasonFormat.ts): it only says which step failed. It stands there once
+# more for each agent that another one has started.
+_STEP_FAILED = re.compile(r"^(?:\w+ block (?:failed|terminated|timed out)\.\s*(?:failure )?reason:\s*)+", re.IGNORECASE)
 
 
 class _Answer(BaseModel):
@@ -40,6 +39,11 @@ class _Answer(BaseModel):
 
 class _Output(BaseModel):
     output: _Answer
+
+
+def why_failed(failure_reason: str | None) -> str:
+    """Why a run has failed, without the words that Skyvern puts in front."""
+    return _STEP_FAILED.sub("", failure_reason or "").removeprefix("The model called fail: ").strip()
 
 
 async def refusal_of_employee_run(workflow: Workflow, workflow_run: WorkflowRun) -> str | None:
@@ -96,14 +100,15 @@ async def open_employee_case(workflow_run_id: str, organization_id: str | None) 
     organization = await app.DATABASE.organizations.get_organization(run.organization_id)
     if employee is None or case is None or organization is None or case.employee_id != employee.employee_id:
         raise ValueError("The case of this run doesn't belong to the employee who runs it.")
-    earlier, new, questions = await employees.open_case(case, workflow_run_id, earlier=MAX_ENTRIES)
+    opened = await employees.open_case(case, workflow_run_id, earlier=MAX_ENTRIES, results=MAX_NEW_RESULTS)
     return employee_prompt(
         employee,
         company=organization.organization_name,
         notes=case.notes,
-        earlier=earlier,
-        new=new,
-        questions=questions,
+        earlier=opened.earlier,
+        new=opened.new,
+        older_results=opened.older_results,
+        questions=opened.questions,
         now=datetime.now(UTC),
     )
 
@@ -140,7 +145,7 @@ async def _outcome(run: WorkflowRun, employee_id: str) -> RunOutcome | None:
     if employee is None:
         return None
     name = employee.first_name
-    reason = _STEP_FAILED.sub("", run.failure_reason or "").removeprefix("The model called fail: ").strip()
+    reason = why_failed(run.failure_reason)
     if reason and not reason.endswith((".", "!", "?")):
         reason += "."
     sentences = f"{name} couldn't finish this.", reason, f"You can ask {name} to try again."

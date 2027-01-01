@@ -76,10 +76,12 @@ class RunOutcome(NamedTuple):
 
 
 class OpenedCase(NamedTuple):
-    """All three have the oldest first."""
+    """All three lists have the oldest first."""
 
     earlier: list[EmployeeEntry]
     new: list[EmployeeEntry]
+    # How many results of agents are new and too old to be in `new`.
+    older_results: int
     questions: list[StoredQuestion]
 
 
@@ -874,9 +876,9 @@ class EmployeesRepository(BaseRepository):
             )
 
     @db_operation("open_employee_case")
-    async def open_case(self, case: EmployeeCase, workflow_run_id: str, *, earlier: int) -> OpenedCase:
+    async def open_case(self, case: EmployeeCase, workflow_run_id: str, *, earlier: int, results: int) -> OpenedCase:
         """Mark what's unread as read by this run. Of the entries from before, up to `earlier` of the newest ones come
-        along, and questions only as `questions`."""
+        along, of the new results of agents up to `results`, and questions only as `questions`."""
         async with self.Session() as session:
             await _locked(session, case.organization_id, case.employee_id)
             # For the same run again, after its worker died in a step.
@@ -897,14 +899,19 @@ class EmployeesRepository(BaseRepository):
             entries = _entries(case.organization_id, case.employee_id).where(
                 EmployeeRunHistoryModel.case_id == case.case_id, EmployeeRunHistoryModel.kind != "question"
             )
-            new = await session.execute(
-                entries.where(EmployeeRunHistoryModel.read_by_run_id == workflow_run_id).order_by(
-                    EmployeeRunHistoryModel.created_at, EmployeeRunHistoryModel.entry_id
-                )
-            )
+            newest_first = EmployeeRunHistoryModel.created_at.desc(), EmployeeRunHistoryModel.entry_id.desc()
+            is_new = EmployeeRunHistoryModel.read_by_run_id == workflow_run_id
+            is_result = EmployeeRunHistoryModel.kind == "agent_finished"
+            # After a long pause there can be thousands, each with up to 12,000 characters.
+            newest_results = (
+                await session.execute(entries.where(is_new, is_result).order_by(*newest_first).limit(results))
+            ).all()
+            all_results = await session.scalar(select(func.count()).where(*_in_case(case), is_new, is_result)) or 0
+            others = await session.execute(entries.where(is_new, ~is_result))
+            new = [_entry(*row) for row in [*others, *newest_results]]
             before = await session.execute(
                 entries.where(EmployeeRunHistoryModel.read_by_run_id != workflow_run_id)
-                .order_by(EmployeeRunHistoryModel.created_at.desc(), EmployeeRunHistoryModel.entry_id.desc())
+                .order_by(*newest_first)
                 .limit(earlier)
             )
             questions = await session.scalars(
@@ -914,7 +921,8 @@ class EmployeesRepository(BaseRepository):
             )
             opened = OpenedCase(
                 earlier=[_entry(*row) for row in before][::-1],
-                new=[_entry(*row) for row in new],
+                new=sorted(new, key=lambda entry: (entry.created_at, entry.entry_id)),
+                older_results=all_results - len(newest_results),
                 questions=[_question(row) for row in questions],
             )
             await session.commit()

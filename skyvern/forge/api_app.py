@@ -228,6 +228,7 @@ def add_credentialed_cors_middleware(fastapi_app: FastAPI) -> None:
                 "X-Total-Count",
                 "X-Total-Count-Capped",
                 "X-Evidence-Omitted-Count",
+                "X-Schedule-Limit",
             ],
         ),
     )

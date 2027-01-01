@@ -177,6 +177,7 @@ from skyvern.forge.sdk.ember.llm_errors import EmberEmptyCompletionError
 from skyvern.forge.sdk.ember.llm_errors import is_retriable_llm_error as _is_retriable_llm_error
 from skyvern.forge.sdk.ember.model_resolver import ember_token_budget
 from skyvern.forge.sdk.ember.narration import NarratorState
+from skyvern.forge.sdk.ember.next_step import attach_next_step
 from skyvern.forge.sdk.ember.outcome_verification_trace import (
     finalize_outcome_verification_trace,
     record_criteria_lifecycle,
@@ -1140,16 +1141,20 @@ _RECORDED_PAGE_TEXT_SECURITY_BOUNDARY = (
 
 
 _CURRENT_TIME_FACT_PREFIX = "Current UTC datetime (ISO 8601): "
+_BROWSER_TIMEZONE_FACT_PREFIX = "Time zone of the browser that the user is chatting from: "
 
 
 def _build_system_prompt(
     tool_usage_guide: str,
     config: EmberConfig | None = None,
     security_rules: str | None = None,
+    browser_timezone: str | None = None,
 ) -> str:
     ember_config = config or EmberConfig(security_rules=security_rules or "")
     template = ember_config.prompt_template.removesuffix(".j2")
     current_datetime = datetime.now(UTC).isoformat()
+    if browser_timezone is not None:
+        current_datetime = f"{current_datetime}\n{_BROWSER_TIMEZONE_FACT_PREFIX}{browser_timezone}"
     datetime_boundary = "__SKYVERN_COPILOT_DYNAMIC_DATETIME_BOUNDARY__"
     prompt_with_boundary = prompt_engine.load_prompt(
         template=template,
@@ -1740,8 +1745,11 @@ def _build_dynamic_system_prompt(
     *,
     include_runtime_verification_evidence: bool = True,
     include_recorded_build_test_outcome: bool = True,
+    browser_timezone: str | None = None,
 ) -> Callable[[object, object], str]:
-    base_system_prompt = _build_system_prompt(tool_usage_guide=tool_usage_guide, config=config)
+    base_system_prompt = _build_system_prompt(
+        tool_usage_guide=tool_usage_guide, config=config, browser_timezone=browser_timezone
+    )
 
     def instructions(context: object, _agent: object) -> str:
         if not isinstance(context, _AgentInstructionsContext):
@@ -4486,6 +4494,8 @@ async def _translate_to_agent_result(
             narrative_summary=ctx.narrative_summary,
         ),
     )
+    if resp_type == "REPLY" and not blocker_active and ctx.client_supports_next_step_card:
+        attach_next_step(ctx, translated_result, is_saved_workflow=_is_saved_workflow(ctx, ctx.last_workflow))
     if budget_drain:
         return translated_result
     return _finalize_result_with_blocker_override(ctx, translated_result, exit_site="translate_to_agent_result")
@@ -5701,6 +5711,8 @@ async def _run_ember_turn_impl(
         client_supports_account_question_part=chat_request.supports_account_question_part,
         client_supports_credential_generation=chat_request.supports_credential_generation,
         client_supports_credential_email_setup=chat_request.supports_credential_email_setup,
+        client_supports_next_step_card=chat_request.supports_next_step_card,
+        prior_user_messages=safe_prior_user_messages,
         credential_recovery_armed=chat_request.client_detached,
         credential_recovery_token_digest=credential_recovery_token_digest(
             chat_request.credential_recovery_token.get_secret_value()
@@ -6164,7 +6176,9 @@ async def _run_ember_turn_impl(
 
     full_alias_map = alias_map = get_skyvern_mcp_alias_map()
     full_overlays = overlays = _build_skyvern_mcp_overlays(
-        ember_config.authoring_capability, notes_visible=ember_sees_notes(ctx)
+        ember_config.authoring_capability,
+        notes_visible=ember_sees_notes(ctx),
+        browser_timezone_known=chat_request.browser_timezone is not None,
     )
     registered_mcp_tools = (
         await skyvern_mcp.list_tools(run_middleware=False) if eval_mode == EmberEvalMode.BROWSER_ABLATION else None
@@ -6228,6 +6242,7 @@ async def _run_ember_turn_impl(
         config=ember_config,
         include_runtime_verification_evidence=direct_test_handoff is None,
         include_recorded_build_test_outcome=direct_test_handoff is None,
+        browser_timezone=chat_request.browser_timezone,
     )
 
     user_workflow_change_summary = ""

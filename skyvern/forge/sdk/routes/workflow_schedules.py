@@ -29,8 +29,6 @@ from skyvern.forge.sdk.schemas.workflow_schedules import (
 from skyvern.forge.sdk.services import org_auth_service
 from skyvern.forge.sdk.workflow.models.workflow import Workflow
 from skyvern.forge.sdk.workflow.schedules import (
-    NEXT_RUNS_COUNT,
-    calculate_next_runs,
     default_first_fire_at,
     validate_cron_expression,
     validate_timezone_name,
@@ -94,21 +92,6 @@ async def _get_schedule_or_404(
             detail=f"Schedule {workflow_schedule_id} not found",
         )
     return schedule
-
-
-def _next_runs(
-    schedule: WorkflowSchedule,
-    count: int = NEXT_RUNS_COUNT,
-) -> list[datetime]:
-    if schedule.run_at is not None:
-        return [schedule.run_at] if schedule.dispatch_status == OneTimeDispatchStatus.pending else []
-    return calculate_next_runs(
-        schedule.cron_expression,
-        schedule.timezone,
-        count,
-        interval_seconds=schedule.interval_seconds,
-        first_fire_at=schedule.first_fire_at,
-    )
 
 
 def _strip_none_parameters(params: dict[str, Any] | None) -> dict[str, Any] | None:
@@ -283,7 +266,7 @@ async def _set_schedule_enabled(
         workflow_schedule_id=workflow_schedule_id,
         enabled=enabled,
     )
-    return WorkflowScheduleResponse(schedule=schedule, next_runs=_next_runs(schedule))
+    return WorkflowScheduleResponse(schedule=schedule, next_runs=schedule.next_runs())
 
 
 # Each route is double-decorated: the legacy `@legacy_base_router.*` decorator is
@@ -427,6 +410,7 @@ async def create_workflow_schedule(
         raise HTTPException(
             status_code=status.HTTP_409_CONFLICT,
             detail=f"Maximum of {e.max_allowed} schedules reached for your plan",
+            headers={"X-Schedule-Limit": str(e.max_allowed)},
         ) from e
 
     backend_schedule_id = app.AGENT_FUNCTION.build_workflow_schedule_id(schedule.workflow_schedule_id)
@@ -526,7 +510,7 @@ async def create_workflow_schedule(
         run_at=run_at,
         enabled=enabled,
     )
-    return WorkflowScheduleResponse(schedule=schedule, next_runs=_next_runs(schedule))
+    return WorkflowScheduleResponse(schedule=schedule, next_runs=schedule.next_runs())
 
 
 @legacy_base_router.get("/workflows/{workflow_permanent_id}/schedules", include_in_schema=False)
@@ -579,7 +563,7 @@ async def get_workflow_schedule(
             status_code=404,
             detail=f"Schedule {workflow_schedule_id} not found",
         )
-    return WorkflowScheduleResponse(schedule=schedule, next_runs=_next_runs(schedule))
+    return WorkflowScheduleResponse(schedule=schedule, next_runs=schedule.next_runs())
 
 
 @legacy_base_router.put("/workflows/{workflow_permanent_id}/schedules/{workflow_schedule_id}", include_in_schema=False)
@@ -798,7 +782,7 @@ async def update_workflow_schedule(
         run_at=run_at,
         enabled=enabled,
     )
-    return WorkflowScheduleResponse(schedule=schedule, next_runs=_next_runs(schedule))
+    return WorkflowScheduleResponse(schedule=schedule, next_runs=schedule.next_runs())
 
 
 @legacy_base_router.post(
