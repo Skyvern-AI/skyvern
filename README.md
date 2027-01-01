@@ -266,7 +266,7 @@ await browser.close();
 ```python
 from skyvern import Skyvern
 
-skyvern = Skyvern()
+skyvern = Skyvern(api_key="your-api-key")
 task = await skyvern.run_task(prompt="Find the top post on hackernews today")
 print(task)
 ```
@@ -343,7 +343,7 @@ You can do this by adding the `data_extraction_schema` parameter:
 ```python
 from skyvern import Skyvern
 
-skyvern = Skyvern()
+skyvern = Skyvern(api_key="your-api-key")
 task = await skyvern.run_task(
     prompt="Find the top post on hackernews today",
     data_extraction_schema={
