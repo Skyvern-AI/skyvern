@@ -190,6 +190,7 @@ def create_forge_stub_app() -> ForgeApp:
     )
     fake_app_module.AGENT_FUNCTION.task_v3_answer_basis_audit = base_agent_function.task_v3_answer_basis_audit
     fake_app_module.AGENT_FUNCTION.task_v3_justify_hold_enabled = base_agent_function.task_v3_justify_hold_enabled
+    fake_app_module.AGENT_FUNCTION.task_v3_error_code_required = base_agent_function.task_v3_error_code_required
     fake_app_module.AGENT_FUNCTION.serialize_codeblock_parameters = base_agent_function.serialize_codeblock_parameters
     fake_app_module.AGENT_FUNCTION.codeblock_credential_redaction_parameters = (
         base_agent_function.codeblock_credential_redaction_parameters

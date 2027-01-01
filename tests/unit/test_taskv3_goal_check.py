@@ -822,6 +822,7 @@ async def test_a_grounded_reask_completes_once_and_a_completed_side_veto_keeps_t
         "converted_from_reason": "no PIN screen",
         "error_code": None,
         "error_code_declined": False,
+        "error_code_required": False,
     }
 
     for veto in ("pending", "blocked", "unsettled"):

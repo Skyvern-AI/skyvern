@@ -6623,6 +6623,10 @@ async def test_execute_task_v3_gives_the_codes_to_the_finish_tool_not_the_goal(
     assert "The member has no active plan today." not in sent["goal"]
 
 
+# Over the 32 KB limit for codes as the customer sent it, but not as `finish` offers it, with its signed link shortened.
+_DESCRIPTION_OVER_THE_LIMIT = f"Closed, see https://files.example.com/p?X-Amz-Signature={'a' * 33_000}"
+
+
 @pytest.mark.asyncio
 @pytest.mark.parametrize(
     ("outcome", "persisted_code", "detector_runs", "vetoed"),
@@ -6651,7 +6655,7 @@ async def test_execute_task_v3_gives_the_codes_to_the_finish_tool_not_the_goal(
             True,
             False,
         ),
-        # A completion vetoed after the loop was never asked for a code, so the page guess decides.
+        # A completion vetoed after the loop has no code from the model, so the page guess decides.
         (LoopOutcome(status="completed", reason="done"), "DETECTED", True, True),
         # A vetoed re-ask conversion restores the model's failed verdict, and with it the code it chose.
         (
@@ -6680,7 +6684,7 @@ async def test_execute_task_v3_the_models_finish_answer_replaces_the_page_guess(
     monkeypatch.setattr("skyvern.forge.agent.detect_user_defined_errors_for_task", detect_mock)
     errors_update = AsyncMock()
     monkeypatch.setattr("skyvern.forge.agent.app.DATABASE.tasks.update_task", errors_update)
-    mapping = {"COVERAGE_NOT_ACTIVE": "x", "DETECTED": "y"}
+    mapping = {"COVERAGE_NOT_ACTIVE": _DESCRIPTION_OVER_THE_LIMIT, "DETECTED": "y"}
     _step, task, _loop, _post = await _run_execute_task_v3(
         monkeypatch,
         outcome,
@@ -6796,11 +6800,27 @@ async def test_the_open_source_gate_follows_its_setting_and_is_off_by_default(
 
 
 @pytest.mark.asyncio
-async def test_execute_task_v3_gate_off_stores_the_page_guess_and_logs_both_codes(
-    monkeypatch: pytest.MonkeyPatch,
+@pytest.mark.parametrize(
+    ("outcome", "gate_error"),
+    [
+        pytest.param(
+            LoopOutcome(status="terminated", reason="password rejected", error_code="COVERAGE_NOT_ACTIVE"),
+            None,
+            id="switch off",
+        ),
+        pytest.param(
+            LoopOutcome(status="failed", reason="password rejected", error_code="COVERAGE_NOT_ACTIVE"),
+            RuntimeError("flag service down"),
+            id="switch lookup failed",
+        ),
+    ],
+)
+async def test_execute_task_v3_gate_off_or_unavailable_stores_the_page_guess_and_logs_both_codes(
+    monkeypatch: pytest.MonkeyPatch, outcome: LoopOutcome, gate_error: RuntimeError | None
 ) -> None:
     monkeypatch.setattr(
-        "skyvern.forge.agent.app.AGENT_FUNCTION.task_v3_error_code_on_finish", AsyncMock(return_value=False)
+        "skyvern.forge.agent.app.AGENT_FUNCTION.task_v3_error_code_on_finish",
+        AsyncMock(return_value=False, side_effect=gate_error),
     )
     detect_mock = AsyncMock(
         return_value=[UserDefinedError(error_code="DETECTED", reasoning="page guess", confidence_float=0.5)]
@@ -6808,7 +6828,6 @@ async def test_execute_task_v3_gate_off_stores_the_page_guess_and_logs_both_code
     monkeypatch.setattr("skyvern.forge.agent.detect_user_defined_errors_for_task", detect_mock)
     errors_update = AsyncMock()
     monkeypatch.setattr("skyvern.forge.agent.app.DATABASE.tasks.update_task", errors_update)
-    outcome = LoopOutcome(status="terminated", reason="password rejected", error_code="COVERAGE_NOT_ACTIVE")
     with capture_logs() as logs:
         await _run_execute_task_v3(
             monkeypatch, outcome, error_code_mapping={"COVERAGE_NOT_ACTIVE": "x", "DETECTED": "y"}
@@ -6822,22 +6841,62 @@ async def test_execute_task_v3_gate_off_stores_the_page_guess_and_logs_both_code
 
 
 @pytest.mark.asyncio
-async def test_execute_task_v3_a_gate_error_falls_back_to_the_page_guess(monkeypatch: pytest.MonkeyPatch) -> None:
-    monkeypatch.setattr(
-        "skyvern.forge.agent.app.AGENT_FUNCTION.task_v3_error_code_on_finish",
-        AsyncMock(side_effect=RuntimeError("flag service down")),
-    )
-    detect_mock = AsyncMock(
-        return_value=[UserDefinedError(error_code="DETECTED", reasoning="page guess", confidence_float=0.5)]
-    )
-    monkeypatch.setattr("skyvern.forge.agent.detect_user_defined_errors_for_task", detect_mock)
+@pytest.mark.parametrize(
+    ("switch", "ended", "detected", "expected"),
+    [
+        pytest.param({"return_value": True}, {}, [], [], id="neither model chose a code"),
+        pytest.param({"return_value": False}, {}, [], ["job_expired"], id="switch off keeps the word search"),
+        pytest.param({"side_effect": RuntimeError}, {}, [], ["job_expired"], id="so does a failed switch lookup"),
+        pytest.param({"return_value": True}, {}, ["login_failed"], ["login_failed"], id="the detector chose a code"),
+        pytest.param(
+            {"return_value": True},
+            {"status": "terminated", "guard": "some_guard"},
+            [],
+            ["job_expired"],
+            id="a guard ended the run",
+        ),
+        pytest.param(
+            {"return_value": True}, {"error_code_required": False}, [], ["job_expired"], id="finish required no code"
+        ),
+    ],
+)
+async def test_execute_task_v3_does_not_store_a_code_the_agent_ruled_out(
+    monkeypatch: pytest.MonkeyPatch,
+    switch: dict[str, Any],
+    ended: dict[str, Any],
+    detected: list[str],
+    expected: list[str],
+) -> None:
+    """A failed run whose reason rules a code out reports that code, because its name stands in the reason."""
+    browser_state, _, _ = make_browser_state()
+    refreshed = MagicMock(url="about:blank", screenshots=[b"page"])
+    refreshed.build_element_tree.return_value = ""
+    scraped_page = MagicMock(refresh=AsyncMock(return_value=refreshed))
+    browser_state.scrape_website = AsyncMock(return_value=scraped_page)
+    monkeypatch.setattr("skyvern.forge.agent.app.AGENT_FUNCTION.cleanup_element_tree_factory", MagicMock())
+    monkeypatch.setattr("skyvern.webeye.actions.handler.get_action_history", AsyncMock(return_value=[]))
+    errors = [{"error_code": code, "reasoning": "Login rejected", "confidence_float": 0.9} for code in detected]
+
+    async def detector_model(*, screenshots: list[bytes], **_: Any) -> dict[str, Any]:
+        # The detector falls back to a call without screenshots when it could not read the page.
+        return {"errors": errors if screenshots else []}
+
+    monkeypatch.setattr("skyvern.forge.agent.app.EXTRACTION_LLM_API_HANDLER", detector_model, raising=False)
+    monkeypatch.setattr("skyvern.forge.agent.app.AGENT_FUNCTION.task_v3_error_code_on_finish", AsyncMock(**switch))
     errors_update = AsyncMock()
     monkeypatch.setattr("skyvern.forge.agent.app.DATABASE.tasks.update_task", errors_update)
-    outcome = LoopOutcome(status="failed", reason="password rejected", error_code="COVERAGE_NOT_ACTIVE")
-    await _run_execute_task_v3(monkeypatch, outcome, error_code_mapping={"COVERAGE_NOT_ACTIVE": "x", "DETECTED": "y"})
+    reason = "The upload failed. This is not job_expired: the posting is open."
+    await _run_execute_task_v3(
+        monkeypatch,
+        replace(LoopOutcome(status="failed", reason=reason, error_code_required=True), **ended),
+        prebuilt_browser_state=browser_state,
+        error_code_mapping={"job_expired": _DESCRIPTION_OVER_THE_LIMIT, "login_failed": "The site rejected the login."},
+        data_extraction_goal=None,
+        extracted_information_schema=None,
+    )
 
     written = [error for call in errors_update.await_args_list for error in call.kwargs.get("errors") or []]
-    assert [error["error_code"] for error in written] == ["DETECTED"]
+    assert [error["error_code"] for error in written] == expected
 
 
 @pytest.mark.asyncio
