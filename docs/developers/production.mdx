@@ -450,10 +450,10 @@ Agent runs that end in `failed`, `terminated`, or `timed_out` get a `failure_cat
 | `category` | Usual next step |
 |---|---|
 | `ANTI_BOT_DETECTION` | See [Anti-bot and CAPTCHA](#anti-bot-and-captcha). |
-| `PROXY_ERROR` | Retry, or pick another `proxy_location`. If the failure reason shows `ERR_TUNNEL_CONNECTION_FAILED`, the proxy provider may refuse the website. Use `RESIDENTIAL_ISP`. |
+| `PROXY_ERROR` | Retry, or pick another `proxy_location`. If the failure reason shows `ERR_TUNNEL_CONNECTION_FAILED`, see [Refused websites](#refused-websites). |
 | `AUTH_FAILURE`, `CREDENTIAL_ERROR` | Check the credential and 2FA setup. |
 | `MAX_STEPS_EXCEEDED`, `BUDGET_EXHAUSTED` | Raise the step limit or narrow the goal. |
-| `NAVIGATION_FAILURE`, `PAGE_LOAD_TIMEOUT`, `WEBSITE_ERROR` | Check the URL, or retry later. If the failure reason shows `ERR_TUNNEL_CONNECTION_FAILED`, the proxy provider may refuse the website. Use `RESIDENTIAL_ISP`. |
+| `NAVIGATION_FAILURE`, `PAGE_LOAD_TIMEOUT`, `WEBSITE_ERROR` | Check the URL, or retry later. If the failure reason shows `ERR_TUNNEL_CONNECTION_FAILED`, see [Refused websites](#refused-websites). |
 | `BROWSER_ERROR`, `INFRASTRUCTURE_ERROR`, `LLM_ERROR` | Retry. These are usually transient. |
 | `BROWSER_SESSION_EXPIRED` | Create a new browser session, or run without one. |
 | `CODE_BLOCK_ERROR` | Open the run to see the error and the line, then fix the block's code. |
@@ -532,6 +532,18 @@ const local = await client.runTask({
 <Note>
 A browser profile does not keep the proxy it was created with. To reach a site from the same IP on every run, pin a proxy on the profile. See [Browsers](/browsers).
 </Note>
+
+### Refused websites
+
+The proxy provider refuses some websites. Your run then switches to `RESIDENTIAL_ISP` by itself if all of these are true:
+
+- Its location is the default, `RESIDENTIAL`.
+- Its browser type is **Stealth Chromium**. Most runs with **Default** get it. Choose it to be sure.
+- It doesn't use a browser session.
+
+If a page still fails with `ERR_TUNNEL_CONNECTION_FAILED`, set `RESIDENTIAL_ISP` yourself. HIPAA-protected organizations always have to.
+
+If you had already set `RESIDENTIAL_ISP`, or the failure reason says that the run could not reach the website over United States (ISP), contact [support@skyvern.com](mailto:support@skyvern.com) to use [your own proxy](/browsers#browser-sessions).
 
 ## Reliability tips
 
