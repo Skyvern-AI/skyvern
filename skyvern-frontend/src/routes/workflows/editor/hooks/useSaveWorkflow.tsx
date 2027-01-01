@@ -60,9 +60,12 @@ export function useSaveWorkflow(): () => Promise<void> {
 
     useWorkflowYamlEditorStore.getState().flushDraft?.();
     flushBufferedEditorEdits();
+    // React Flow has no nodes while two versions are compared.
     const nodes = reactFlow.getNodes();
     const errors = getWorkflowErrors(
-      nodes,
+      nodes.length > 0
+        ? nodes
+        : useWorkflowHasChangesStore.getState().draftNodes,
       activeOrgId,
       integrationUpdatesEnabled,
     );

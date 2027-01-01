@@ -163,6 +163,7 @@ import {
 import { getJsonParseErrorDetail } from "@/util/jsonParseError";
 import { cn } from "@/util/utils";
 import { FlowRenderer, type FlowRendererProps } from "./FlowRenderer";
+import { UnsavedChangesGuard } from "./UnsavedChangesGuard";
 import {
   getInitialSelectedBlockId,
   useSelectedBlockUrlSync,
@@ -2687,6 +2688,25 @@ function Workspace({
       {!embedded && !workflowPanelState.data?.showComparison ? (
         <RunBlockingSurface />
       ) : null}
+
+      {/* The canvas guards the draft, and it isn't mounted during a comparison. */}
+      {workflowPanelState.data?.showComparison &&
+        workflowPanelState.data.version1 &&
+        workflowPanelState.data.version2 &&
+        !editorShowsDoc && (
+          <UnsavedChangesGuard
+            nodes={nodes}
+            edges={edges}
+            workflow={workflow}
+            embedded={embedded}
+            onSave={() =>
+              handleOnSave().then(
+                () => true,
+                () => false,
+              )
+            }
+          />
+        )}
 
       {/* comparison view (takes precedence over both browser and non-browser modes) */}
       {workflowPanelState.data?.showComparison &&

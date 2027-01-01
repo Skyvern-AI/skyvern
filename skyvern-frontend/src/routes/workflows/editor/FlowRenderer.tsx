@@ -12,26 +12,12 @@ import { useWorkflowHistoryAccessStore } from "@/store/WorkflowHistoryAccessStor
 import {
   useWorkflowHasChangesStore,
   useWorkflowSave,
-  type WorkflowSaveData,
 } from "@/store/WorkflowHasChangesStore";
 import { usePostHog } from "posthog-js/react";
 import { LogoMinimized } from "@/components/LogoMinimized";
-import { Button } from "@/components/ui/button";
-import {
-  Dialog,
-  DialogContent,
-  DialogDescription,
-  DialogFooter,
-  DialogHeader,
-  DialogTitle,
-} from "@/components/ui/dialog";
 import { useOnChange } from "@/hooks/useOnChange";
-import {
-  flushBufferedEditorEdits,
-  subscribeToBufferedEdits,
-} from "@/hooks/useDeferredLockedEdit";
+import { flushBufferedEditorEdits } from "@/hooks/useDeferredLockedEdit";
 import { cn } from "@/util/utils";
-import { useShouldNotifyWhenClosingTab } from "@/hooks/useShouldNotifyWhenClosingTab";
 import { BlockActionContext } from "@/store/BlockActionContext";
 import { useDebugStore } from "@/store/useDebugStore";
 
@@ -40,18 +26,14 @@ import {
   selectEditorMutationLocked,
   commitYamlDraft,
   refuseMutationDuringYamlCommit,
-  selectSaveLockReason,
   filterWorkflowChanges,
   isWorkflowMutation,
   isLockedByOther,
-  subscribeToYamlDraftChanges,
   useWorkflowYamlEditorStore,
 } from "@/store/WorkflowYamlEditorStore";
 import { useWorkflowParametersStore } from "@/store/WorkflowParametersStore";
 import { useWorkflowSettingsStore } from "@/store/WorkflowSettingsStore";
 import { useWorkflowTitleStore } from "@/store/WorkflowTitleStore";
-import { useWorkflowSnapshotStore } from "@/store/WorkflowSnapshotStore";
-import { ReloadIcon } from "@radix-ui/react-icons";
 import {
   DndContext,
   DragOverlay,
@@ -86,7 +68,7 @@ import {
   useState,
 } from "react";
 import { useDebouncedCallback } from "use-debounce";
-import { useBlocker, useParams } from "react-router-dom";
+import { useParams } from "react-router-dom";
 import {
   debuggableWorkflowBlockTypes,
   WorkflowApiResponse,
@@ -116,9 +98,8 @@ import {
   relayoutDriftCorrection,
   START_ANCHOR_MIN_ZOOM,
 } from "./paneFit";
-import { useBlockerExit } from "./useBlockerExit";
+import { UnsavedChangesGuard } from "./UnsavedChangesGuard";
 import { changesIncludeWorkflowEdit } from "./workflowEditChanges";
-import { useEmberActionStore } from "@/store/useEmberActionStore";
 import { WorkflowScopeContext } from "./WorkflowScopeContext";
 import { FitViewControl } from "./controls/FitViewControl";
 import { FlowJumpControls } from "./controls/FlowJumpControls";
@@ -133,7 +114,6 @@ import { useLocateBlockStore } from "./runValidation/useLocateBlockStore";
 import "./reactFlowOverrideStyles.css";
 import {
   blockDeleteTarget,
-  buildWorkflowSaveData,
   createNode,
   descendants,
   generateNodeLabel,
@@ -144,8 +124,6 @@ import {
   removeKeyFromNodesParameterKeys,
   getWorkflowErrors,
 } from "./workflowEditorUtils";
-import { summarizeWorkflowChanges } from "./workflowChangesSummary";
-import { WorkflowChangesList } from "./WorkflowChangesList";
 import {
   createDimensionConvergenceState,
   processDimensionChanges,
@@ -232,13 +210,6 @@ function useIgnoringNodePositions(nodes: AppNode[]): AppNode[] {
 // only needs to cover synchronous mount-time effects.
 const INITIAL_LOAD_SETTLE_MS = 500;
 const PRESENTATION_LAYOUT_SETTLE_MS = 50;
-
-// Max gap between a user gesture and the draft change it caused for that change
-// to count as a user edit (vs. post-load materialization like login autofill).
-// Biased large so a real edit is never misread as materialization; the cost is
-// that an autofill landing within this window of a gesture can still read as a
-// phantom (the broad autofill-on-mount case is tracked as a follow-up).
-const USER_EDIT_GESTURE_WINDOW_MS = 250;
 
 // The Ember lock refuses edits, not presentation, so layout may still move nodes under it.
 const selectEmberOnlyLock = (
@@ -404,8 +375,7 @@ function FlowRenderer({
     selectEditorMutationLocked,
   );
   const emberOnlyLock = useWorkflowYamlEditorStore(selectEmberOnlyLock);
-  const { title, description, initializeTitle, initializeDescription } =
-    useWorkflowTitleStore();
+  const { initializeTitle, initializeDescription } = useWorkflowTitleStore();
   const parameters = useWorkflowParametersStore((state) => state.parameters);
   const nodesInitialized = useNodesInitialized();
   const [shouldConstrainPan, setShouldConstrainPan] = useState(false);
@@ -684,78 +654,7 @@ function FlowRenderer({
   ]);
 
   const workflowChangesStore = useWorkflowHasChangesStore();
-  const setGetSaveDataRef = useRef(workflowChangesStore.setGetSaveData);
-  setGetSaveDataRef.current = workflowChangesStore.setGetSaveData;
   const saveWorkflow = useWorkflowSave({ status: "published" });
-  const saveLockReason = useWorkflowYamlEditorStore(selectSaveLockReason);
-  const leaveSaveReason =
-    workflowChangesStore.saveBlockedReason || saveLockReason;
-  useShouldNotifyWhenClosingTab(!readOnly && workflowChangesStore.hasChanges);
-  const pendingGoalChanges = useEmberActionStore(
-    (state) => state.pendingGoalChanges,
-  );
-  const blocker = useBlocker(({ currentLocation, nextLocation }) => {
-    if (readOnly || nextLocation.pathname === currentLocation.pathname) {
-      return false;
-    }
-    // A Goal change can be saved without being applied (API writes, or a proposal accepted for
-    // another block), so Run has to ask even when nothing is unsaved.
-    return (
-      workflowChangesStore.hasChanges ||
-      (pendingGoalChanges.length > 0 &&
-        nextLocation.pathname ===
-          `/agents/${workflow.workflow_permanent_id}/run`)
-    );
-  });
-  const blockerExit = useBlockerExit(blocker);
-  const unsavedResolutionCapturedRef = useRef(false);
-
-  useEffect(() => {
-    if (blocker.state === "blocked") {
-      unsavedResolutionCapturedRef.current = false;
-    }
-  }, [blocker.state]);
-
-  const emailProviderBlocks =
-    useFeatureFlag(WORKFLOW_INTEGRATION_UPDATES_ENABLED_FLAG) === true;
-  const captureUnsavedResolution = (
-    choice: "stay" | "discard" | "save" | "apply_goal",
-  ) => {
-    if (unsavedResolutionCapturedRef.current) {
-      return;
-    }
-    unsavedResolutionCapturedRef.current = true;
-    postHog.capture("builder.unsaved_changes.resolved", {
-      org_id: workflow.organization_id,
-      workflow_permanent_id: workflow.workflow_permanent_id,
-      choice,
-    });
-  };
-  const applyPendingGoalChanges = useEmberActionStore(
-    (state) => state.applyPendingGoalChanges,
-  );
-
-  // Studio-only: list what changed inside the leave/run unsaved-changes modal.
-  // Memoized on the blocked state so it runs once when the modal opens (the
-  // canvas is behind the modal and can't be edited). Legacy /edit keeps the
-  // modal unchanged (embedded gate).
-  const isNavBlocked = blocker.state === "blocked";
-  const unsavedChangeSummary = useMemo(() => {
-    if (!embedded || !isNavBlocked) {
-      return [];
-    }
-    try {
-      const saveData = useWorkflowHasChangesStore.getState().getSaveData();
-      const snapshot = useWorkflowSnapshotStore.getState().snapshot;
-      return saveData
-        ? summarizeWorkflowChanges(saveData, snapshot, emailProviderBlocks)
-        : [];
-    } catch (error) {
-      console.error("Failed to summarize workflow changes", error);
-      return [];
-    }
-  }, [embedded, isNavBlocked, emailProviderBlocks]);
-
   const pendingLayoutRef = useRef(false);
   const layoutGuardTimerRef = useRef<number | null>(null);
   useEffect(() => {
@@ -1088,130 +987,6 @@ function FlowRenderer({
 
     onDebuggableBlockCountChange?.(debuggable.length);
   }, [nodes, edges, onDebuggableBlockCountChange]);
-
-  const constructSaveData = useCallback(
-    (): WorkflowSaveData =>
-      buildWorkflowSaveData({
-        nodes,
-        edges,
-        parameters,
-        title,
-        description,
-        workflow,
-      }),
-    [nodes, edges, parameters, title, description, workflow],
-  );
-
-  // Studio unsaved-changes baseline: freeze a clean snapshot at the
-  // first user interaction after a load/save, so post-load canvas
-  // materialization (e.g. a login-block credential autofill, which flips
-  // hasChanges without a user gesture) is absorbed into the baseline instead of
-  // reading as a user edit. Clear it when the workflow returns to clean, and
-  // keep the dot's contentDirty flag in sync with the draft. Studio-only.
-  const hasChangesFlag = workflowChangesStore.hasChanges;
-  useEffect(() => {
-    if (!embedded || readOnly || hasChangesFlag) {
-      return;
-    }
-    useWorkflowSnapshotStore.getState().clearSnapshot();
-  }, [embedded, readOnly, hasChangesFlag]);
-
-  // Timestamp of the last discrete user gesture. The dirtiness effect below uses
-  // it to tell a user edit (change lands within a gesture window) from post-load
-  // materialization (a change with no preceding gesture), so autofill after an
-  // early interaction is absorbed into the baseline rather than shown as an edit.
-  const lastUserGestureAtRef = useRef(0);
-  // A held pointer means a drag may be in progress: the graph re-serializes per
-  // frame but its content can't change until the drop, so the dirtiness effect
-  // skips the per-frame diff while this is set (it settles at pointerup).
-  const pointerDownRef = useRef(false);
-  useEffect(() => {
-    if (!embedded || readOnly) {
-      return;
-    }
-    const captureBaseline = () => {
-      if (useWorkflowSnapshotStore.getState().snapshot === null) {
-        useWorkflowSnapshotStore.getState().captureSnapshot();
-      }
-    };
-    const markGesture = () => {
-      lastUserGestureAtRef.current = Date.now();
-    };
-    const onPointerDown = () => {
-      pointerDownRef.current = true;
-      markGesture();
-      captureBaseline();
-    };
-    const onPointerUp = () => {
-      pointerDownRef.current = false;
-      markGesture();
-    };
-    const onKeyDown = (event: KeyboardEvent) => {
-      if (showDoc && event.key === "Escape") return;
-      markGesture();
-      captureBaseline();
-    };
-    document.addEventListener("pointerdown", onPointerDown, true);
-    document.addEventListener("pointerup", onPointerUp, true);
-    document.addEventListener("pointercancel", onPointerUp, true);
-    document.addEventListener("keydown", onKeyDown, true);
-    const unsubscribeBufferedEdits = subscribeToBufferedEdits(markGesture);
-    return () => {
-      document.removeEventListener("pointerdown", onPointerDown, true);
-      document.removeEventListener("pointerup", onPointerUp, true);
-      document.removeEventListener("pointercancel", onPointerUp, true);
-      document.removeEventListener("keydown", onKeyDown, true);
-      unsubscribeBufferedEdits();
-    };
-  }, [embedded, readOnly, showDoc]);
-
-  // Must run before the dirtiness effect below, which reads getSaveData: on a
-  // remount (e.g. leaving Version history) it would otherwise diff the old draft.
-  useEffect(() => {
-    if (readOnly) {
-      // Comparison canvases mount FlowRenderer twice and must not stomp the
-      // editor's getSaveData callback that header-level save/navigation-save
-      // actions read from.
-      return;
-    }
-    setGetSaveDataRef.current(constructSaveData);
-  }, [constructSaveData, readOnly]);
-
-  // Debounced for user edits: constructSaveData changes per-frame during a node
-  // drag, and recomputing dirtiness serializes the whole graph — coalesce to
-  // once the draft settles (the dot updating a moment late is imperceptible).
-  const scheduleUserDirtyRefresh = useDebouncedCallback(() => {
-    useWorkflowSnapshotStore.getState().noteDraftChange(true);
-  }, 200);
-  useEffect(() => {
-    if (!embedded || readOnly) {
-      return;
-    }
-    const userDriven =
-      Date.now() - lastUserGestureAtRef.current <= USER_EDIT_GESTURE_WINDOW_MS;
-    if (userDriven) {
-      scheduleUserDirtyRefresh();
-    } else if (!pointerDownRef.current) {
-      // Post-load materialization (e.g. login autofill) is a one-off — resolve
-      // it promptly so the baseline absorbs it before the dot or the summary can
-      // flash a phantom edit. Skipped while a pointer is held so a long node
-      // drag doesn't re-serialize the whole graph every frame; a drag settles at
-      // pointerup, where the drop's constructSaveData change re-runs this.
-      useWorkflowSnapshotStore.getState().noteDraftChange(false);
-    }
-  }, [embedded, readOnly, constructSaveData, scheduleUserDirtyRefresh]);
-  // A Code-editor edit changes only the YAML draft, so constructSaveData is
-  // unchanged and the effect above never fires for it. The editor's keystrokes
-  // also don't reach the canvas gesture window that effect classifies on, and
-  // the draft only ever changes via user typing — so refresh as a user edit
-  // directly. Routing through that classification would read the edit as
-  // materialization and absorb it into the baseline, leaving the dot dark.
-  useEffect(() => {
-    if (!embedded || readOnly) {
-      return;
-    }
-    return subscribeToYamlDraftChanges(scheduleUserDirtyRefresh);
-  }, [embedded, readOnly, scheduleUserDirtyRefresh]);
 
   const hasBlockNode = nodes.some(isWorkflowBlockNode);
   const hasComputerUseNode = nodes.some(isComputerUseNode);
@@ -2532,87 +2307,17 @@ function FlowRenderer({
             </div>
           </div>
         )}
-        <Dialog
-          open={blocker.state === "blocked"}
-          onOpenChange={(open) => {
-            if (!open) {
-              captureUnsavedResolution("stay");
-              blockerExit.reset();
-            }
-          }}
-        >
-          <DialogContent>
-            <DialogHeader>
-              <DialogTitle>
-                {pendingGoalChanges.length === 0
-                  ? "Unsaved Changes"
-                  : pendingGoalChanges.length === 1
-                    ? "New Goal not applied"
-                    : "New Goals not applied"}
-              </DialogTitle>
-              <DialogDescription>
-                {pendingGoalChanges.length > 0
-                  ? `${pendingGoalChanges
-                      .map((change) => `“${change.label}”`)
-                      .join(", ")} ${
-                      pendingGoalChanges.length === 1
-                        ? "has a new Goal it doesn't follow yet. Apply it"
-                        : "have new Goals they don't follow yet. Apply them"
-                    } first, or continue with the last saved version.`
-                  : leaveSaveReason ||
-                    "Your workflow has unsaved changes. Do you want to save them before leaving?"}
-              </DialogDescription>
-            </DialogHeader>
-            <WorkflowChangesList changes={unsavedChangeSummary} />
-            <DialogFooter>
-              <Button
-                variant="secondary"
-                onClick={() => {
-                  captureUnsavedResolution("discard");
-                  useWorkflowTitleStore
-                    .getState()
-                    .clearEmberMetadata(workflow.workflow_permanent_id);
-                  blockerExit.proceed();
-                }}
-              >
-                Continue without saving
-              </Button>
-              {pendingGoalChanges.length > 0 ? (
-                <Button
-                  onClick={() => {
-                    captureUnsavedResolution("apply_goal");
-                    blockerExit.reset();
-                    applyPendingGoalChanges();
-                  }}
-                >
-                  {pendingGoalChanges.length === 1
-                    ? "Apply new Goal"
-                    : "Apply new Goals"}
-                </Button>
-              ) : (
-                <Button
-                  onClick={() => {
-                    handleSave().then((ok) => {
-                      if (ok) {
-                        captureUnsavedResolution("save");
-                        blockerExit.proceed();
-                      }
-                    });
-                  }}
-                  disabled={
-                    workflowChangesStore.saveIsPending ||
-                    Boolean(leaveSaveReason)
-                  }
-                >
-                  {workflowChangesStore.saveIsPending && (
-                    <ReloadIcon className="mr-2 h-4 w-4 animate-spin" />
-                  )}
-                  Save changes
-                </Button>
-              )}
-            </DialogFooter>
-          </DialogContent>
-        </Dialog>
+        {/* A read-only canvas shows another version, not the draft. */}
+        {!readOnly && (
+          <UnsavedChangesGuard
+            nodes={nodes}
+            edges={edges}
+            workflow={workflow}
+            embedded={embedded}
+            showDoc={showDoc}
+            onSave={handleSave}
+          />
+        )}
         <BlockActionContext.Provider
           value={{
             // Read-only canvases (WorkflowComparisonPanel) must not expose
