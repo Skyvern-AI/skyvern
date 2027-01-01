@@ -185,6 +185,8 @@ _SENSITIVE_ENDPOINT_PATTERNS = (
     # Marketplace service routes return freshly minted client secrets.
     re.compile(r"^POST /(?:api/)?v1/marketplace(?:/.*)?$"),
     # Embed token exchanges carry a bootstrap credential.
+    re.compile(r"^POST /(?:api/)?v1/browser_embeds/(?:start|renew)$"),
+    re.compile(r"^GET /(?:api/)?v1/browser_embeds/[^/]+/view$"),
     re.compile(r"^POST /(?:api/)?v1/browser_sessions/[^/]+/embed_tokens/exchange$"),
     # Account deletion confirmations carry the emailed single-use token.
     re.compile(

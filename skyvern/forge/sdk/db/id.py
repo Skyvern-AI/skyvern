@@ -4,6 +4,7 @@ import os
 import platform
 import random
 import re
+import secrets
 import time
 
 # 6/20/2022 12AM
@@ -267,6 +268,11 @@ def generate_persistent_browser_session_id() -> str:
 def generate_proxy_usage_id() -> str:
     int_id = generate_id()
     return f"{PROXY_USAGE_PREFIX}_{int_id}"
+
+
+def generate_browser_embed_id() -> str:
+    # Whoever knows this ID can open the browser, so it must not follow from the clock.
+    return f"be_{secrets.token_hex(16)}"
 
 
 def generate_browser_profile_id() -> str:

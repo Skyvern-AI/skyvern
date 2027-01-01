@@ -41,6 +41,7 @@ from skyvern.constants import (
     DEFAULT_MAX_TOKENS,
     ERROR_CODE_REASONING_MAX_LENGTH,
     GET_DOWNLOADED_FILES_TIMEOUT,
+    SAVE_DOWNLOADED_FILES_TIMEOUT,
     SCRAPE_TYPE_ORDER,
     SPECIAL_FIELD_VERIFICATION_CODE,
     SPECULATIVE_COST_PERSIST_DRAIN_TIMEOUT,
@@ -133,6 +134,7 @@ from skyvern.forge.prompts import prompt_engine
 from skyvern.forge.sdk.api.aws import get_aws_client
 from skyvern.forge.sdk.api.files import (
     calculate_sha256_for_file,
+    check_downloading_files_and_wait_for_download_to_complete,
     get_path_for_workflow_download_directory,
     list_downloading_files_in_directory,
     list_files_in_directory,
@@ -12183,6 +12185,12 @@ class ForgeAgent:
                 response.errors = task.errors
             return access.redact_output(response)
 
+        # Read the task before its files: a final status read after them could come with a list from before the save.
+        task_from_db = await app.DATABASE.tasks.get_task(task_id=task.task_id, organization_id=task.organization_id)
+        if not task_from_db:
+            LOG.error("Failed to get task from db when sending task response")
+            raise TaskNotFound(task_id=task.task_id)
+
         screenshot_url = None
         recording_url = None
         recording_archived = False
@@ -12309,12 +12317,6 @@ class ForgeAgent:
                 )
                 if browser_console_log:
                     browser_console_log_url = await app.ARTIFACT_MANAGER.get_share_link(browser_console_log)
-
-        # get the latest task from the db to get the latest status, extracted_information, and failure_reason
-        task_from_db = await app.DATABASE.tasks.get_task(task_id=task.task_id, organization_id=task.organization_id)
-        if not task_from_db:
-            LOG.error("Failed to get task from db when sending task response")
-            raise TaskNotFound(task_id=task.task_id)
 
         task = redact_descendant_entity(task_from_db, preserve=TASK_V1_METADATA) if descendant_denied else task_from_db
         response = task.to_task_response(
@@ -12617,6 +12619,40 @@ class ForgeAgent:
             task, TaskStatus.canceled, audit_actor=audit_actor, on_transition=on_transition
         )
 
+    async def _save_downloads_before_final_status(self, task: Task) -> None:
+        """Whoever polls a standalone task reads its files at the first final status, so they must be saved by then.
+        Never changes the task's result: cleanup saves once more and reports what failed."""
+        context = skyvern_context.current()
+        run_id = resolve_run_download_id(context) or task.task_id
+        try:
+            browser_state = _get_browser_state_for_cleanup(task)
+            browser_context = browser_state.browser_context if browser_state else None
+            async with download_save_timeout():
+                try:
+                    # Half of the time stays for the save itself, also when a download never ends.
+                    async with asyncio.timeout(SAVE_DOWNLOADED_FILES_TIMEOUT / 2):
+                        async with settle_browser_downloads_for_context(browser_context, keep_producers=True):
+                            pass
+                        # A page can start the next download during the wait.
+                        download_dir = get_path_for_workflow_download_directory(run_id)
+                        while list_downloading_files_in_directory(download_dir):
+                            await check_downloading_files_and_wait_for_download_to_complete(
+                                download_dir, task.organization_id
+                            )
+                except TimeoutError:
+                    LOG.warning("A download is still running, saving the finished files", task_id=task.task_id)
+                with contextlib.suppress(DownloadSaveIncompleteError):
+                    await app.STORAGE.save_downloaded_files(organization_id=task.organization_id, run_id=run_id)
+                if context and context.browser_session_id:
+                    await app.DATABASE.artifacts.claim_session_download_artifacts_for_run(
+                        run_id=run_id,
+                        browser_session_id=context.browser_session_id,
+                        organization_id=task.organization_id,
+                        run_started_at=task.created_at,
+                    )
+        except Exception:
+            LOG.warning("Failed to save downloaded files before the final status", task_id=task.task_id, exc_info=True)
+
     async def _update_task_and_return_transition(
         self,
         task: Task,
@@ -12630,6 +12666,10 @@ class ForgeAgent:
         audit_actor: RequestPrincipal | None = None,
         on_transition: Callable[[], Awaitable[None]] | None = None,
     ) -> tuple[Task, bool]:
+        saves_downloads_first = task.workflow_run_id is None and status.is_final() and status != TaskStatus.canceled
+        if saves_downloads_first:
+            await self._save_downloads_before_final_status(task)
+
         # refresh task from db to get the latest status
         task_from_db = await app.DATABASE.tasks.get_task(task_id=task.task_id, organization_id=task.organization_id)
         if task_from_db:
@@ -12733,10 +12773,12 @@ class ForgeAgent:
             updated_task, finish_claimed = await app.DATABASE.tasks.update_task_and_claim_finish(
                 task.task_id,
                 organization_id=task.organization_id,
-                keep_final_status=final_write_blocked,
+                keep_final_status=final_write_blocked or saves_downloads_first,
                 **updates,
             )
             status_changed = False
+            if saves_downloads_first and updated_task.status == TaskStatus.canceled:
+                raise TaskAlreadyCanceled(new_status=status, task_id=task.task_id)
         if final_write_blocked and updated_task.status != status:
             return updated_task, status_changed
         if status.is_final():

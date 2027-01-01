@@ -44,6 +44,7 @@ from skyvern.forge.sdk.routes.streaming.auth import bind_embed_token_principal
 from skyvern.forge.sdk.schemas.organizations import Organization
 from skyvern.forge.sdk.schemas.persistent_browser_sessions import (
     API_BROWSER_SESSION_CREATED_BY,
+    BeforeSessionCommit,
     PersistentBrowserSession,
     PersistentBrowserSessionStatus,
     is_external_cdp_session,
@@ -109,6 +110,7 @@ LOG = structlog.get_logger(__name__)
 
 
 class _CreateSessionOptions(TypedDict, total=False):
+    before_commit: BeforeSessionCommit
     enable_external_downloads: bool
     egress_route_id: str
 
@@ -353,6 +355,21 @@ async def create_browser_session(
     current_org: Organization = Depends(org_auth_service.get_current_org),
     user_id: str | None = Depends(org_auth_service.get_current_user_id_or_none),
 ) -> BrowserSessionResponse:
+    browser_session, timeout_warning = await create_standalone_browser_session(
+        browser_session_request, current_org, user_id if user_id is not None else API_BROWSER_SESSION_CREATED_BY
+    )
+    response = await BrowserSessionResponse.from_browser_session(browser_session)
+    response.warning = timeout_warning
+    await _redact_browser_session_addresses([response], current_org.organization_id)
+    return response
+
+
+async def create_standalone_browser_session(
+    browser_session_request: CreateBrowserSessionRequest,
+    current_org: Organization,
+    created_by: str,
+    before_commit: BeforeSessionCommit | None = None,
+) -> tuple[PersistentBrowserSession, str | None]:
     timeout_minutes = browser_session_request.timeout
     timeout_warning: str | None = None
     if timeout_minutes is not None and timeout_minutes > MAX_TIMEOUT:
@@ -405,6 +422,8 @@ async def create_browser_session(
         create_options["enable_external_downloads"] = True
     if egress_route_id is not None:
         create_options["egress_route_id"] = egress_route_id
+    if before_commit is not None:
+        create_options["before_commit"] = before_commit
     async with app.AGENT_FUNCTION.browser_session_create_admission(organization_id=current_org.organization_id):
         browser_session = await app.PERSISTENT_SESSIONS_MANAGER.create_session(
             organization_id=current_org.organization_id,
@@ -417,16 +436,13 @@ async def create_browser_session(
             browser_profile_id=browser_session_request.browser_profile_id,
             generate_browser_profile=browser_session_request.generate_browser_profile,
             needs_live_view=browser_session_request.needs_live_view,
-            created_by=user_id if user_id is not None else API_BROWSER_SESSION_CREATED_BY,
+            created_by=created_by,
             session_kind=BrowserSessionKind.api,
             **create_options,
             browser_settings=browser_session_request.browser_settings,
             bot_protection=browser_session_request.bot_protection,
         )
-    response = await BrowserSessionResponse.from_browser_session(browser_session)
-    response.warning = timeout_warning
-    await _redact_browser_session_addresses([response], current_org.organization_id)
-    return response
+    return browser_session, timeout_warning
 
 
 @base_router.post(

@@ -27,6 +27,10 @@ from skyvern.forge.sdk.routes.streaming import cdp_input  # noqa: F401
 from skyvern.forge.sdk.routes.streaming import messages  # noqa: F401
 from skyvern.forge.sdk.routes.streaming import screenshot  # noqa: F401
 
+# isort: split
+# Its service loads `browser_sessions`, so an earlier import moves those routes in the public API document.
+from skyvern.forge.sdk.routes import browser_embeds  # noqa: F401
+
 # Workflow Copilot depends on openai-agents, imported as `agents`, which is
 # intentionally server-only.
 # skyvern[local] starts the embedded API app without that extra, so skip these

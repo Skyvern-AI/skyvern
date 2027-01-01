@@ -10,6 +10,7 @@ from datetime import datetime
 from typing import Protocol
 
 from skyvern.forge.sdk.schemas.persistent_browser_sessions import (
+    BeforeSessionCommit,
     Extensions,
     FreshExitReceipt,
     PersistentBrowserSession,
@@ -244,6 +245,7 @@ class PersistentSessionsManager(Protocol):
         created_for_workflow_run_id: str | None = None,
         created_for_workflow_permanent_id: str | None = None,
         bot_protection: BotProtection | None = None,
+        before_commit: BeforeSessionCommit | None = None,
         workflow_permanent_id: str | None = None,
         routing_task_url: str | None = None,
         enable_external_downloads: bool = False,

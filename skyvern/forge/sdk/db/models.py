@@ -39,6 +39,7 @@ from skyvern.forge.sdk.db.id import (
     generate_bitwarden_credit_card_data_parameter_id,
     generate_bitwarden_login_credential_parameter_id,
     generate_bitwarden_sensitive_information_parameter_id,
+    generate_browser_embed_id,
     generate_browser_profile_id,
     generate_browser_recording_id,
     generate_credential_folder_id,
@@ -2117,6 +2118,7 @@ class PersistentBrowserSessionModel(Base):
     created_for_workflow_run_id = Column(String, nullable=True)
     # The workflow a Copilot chat provisioned this browser for; folder access follows it. Not a reuse binding.
     created_for_workflow_permanent_id = Column(String, nullable=True)
+    browser_embed_id = Column(String, nullable=True)
     generate_browser_profile = Column(Boolean, default=False, nullable=False, server_default=sqlalchemy.false())
     browser_profile_loaded = Column(Boolean, default=True, nullable=False, server_default=sqlalchemy.true())
     profile_read_only = Column(Boolean, default=False, nullable=False, server_default=sqlalchemy.false())
@@ -2979,6 +2981,22 @@ class AgentFeedbackModel(Base):
     tool_name = Column(String, nullable=True)
     context = Column(JSON, nullable=True)
     created_at = Column(DateTime, default=datetime.datetime.utcnow, nullable=False)
+
+
+class BrowserEmbedModel(Base):
+    __tablename__ = "browser_embeds"
+
+    browser_embed_id = Column(String, primary_key=True, default=generate_browser_embed_id)
+    organization_id = Column(String, nullable=False, index=True)
+    parent_origin = Column(String, nullable=False)
+    allowed_browsing_hosts = Column(JSON, nullable=False, default=list)
+    allow_file_uploads = Column(Boolean, nullable=False)
+    max_open_browsers = Column(Integer, nullable=False)
+    browser_minutes = Column(Integer, nullable=False)
+    created_by = Column(String, nullable=True)
+    created_at = Column(DateTime, nullable=False, default=datetime.datetime.utcnow)
+    turned_off_by = Column(String, nullable=True)
+    turned_off_at = Column(DateTime, nullable=True)
 
 
 class OrganizationEmbedSettingsModel(Base):
