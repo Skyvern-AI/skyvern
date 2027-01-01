@@ -14,9 +14,12 @@ from skyvern.forge.sdk.db.enums import OrganizationAuthTokenType
 from skyvern.forge.sdk.services.org_auth_service import apply_request_org_context, get_current_org
 from skyvern.forge.sdk.services.request_principal import get_request_principal, resolve_request_principal
 from skyvern.forge.sdk.services.stream_embed_token import (
+    BrowserEmbedClaims,
+    BrowserEmbedTokenType,
     EmbedPermission,
     EmbedTokenClaims,
     InvalidEmbedToken,
+    verify_browser_embed_token,
     verify_embed_token,
 )
 
@@ -125,6 +128,23 @@ async def folder_access_denied(websocket: WebSocket, action: str, resource: t.Ma
             pass
         return True
     return False
+
+
+def browser_embed_pass(credentials: StreamCredentials, session_id: str) -> BrowserEmbedClaims | None:
+    if not credentials.embed_token or credentials.apikey or credentials.authorization:
+        return None
+    try:
+        claims = verify_browser_embed_token(credentials.embed_token, BrowserEmbedTokenType.access)
+    except InvalidEmbedToken:
+        return None
+    return claims if claims.browser_session_id == session_id else None
+
+
+async def browser_embed_open(claims: BrowserEmbedClaims) -> bool:
+    # Watching keeps a browser in use, so a ban must end the picture before the browser can close.
+    if await app.AGENT_FUNCTION.is_organization_closed(claims.organization_id):
+        return False
+    return await app.DATABASE.browser_embeds.stream_policy(claims) is not None
 
 
 async def bind_embed_token_principal(claims: EmbedTokenClaims) -> bool:

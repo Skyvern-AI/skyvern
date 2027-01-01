@@ -55,6 +55,7 @@ from skyvern.forge.sdk.routes.routers import base_router, legacy_base_router, le
 from skyvern.forge.sdk.routes.sms_inbound import sms_inbound_router
 from skyvern.forge.sdk.routes.twilio_integration import twilio_integration_router
 from skyvern.forge.sdk.services import oauth_redirect_uri, org_auth_service
+from skyvern.forge.sdk.services.browser_embeds import start_embed_sweep, stop_embed_sweep
 from skyvern.forge.sdk.services.local_org_auth_token_service import (
     add_address_to_saved_api_key,
     ensure_local_api_key,
@@ -503,6 +504,7 @@ async def lifespan(fastapi_app: FastAPI) -> AsyncGenerator[None, Any]:
 
     start_temp_artifact_sweep()
     start_hosted_driver_sweep()
+    start_embed_sweep()
 
     workflow_schedule_task = start_workflow_schedule_scheduler()
     if workflow_schedule_task:
@@ -557,6 +559,7 @@ async def lifespan(fastapi_app: FastAPI) -> AsyncGenerator[None, Any]:
     await stop_workflow_schedule_scheduler()
     await stop_cleanup_scheduler()
     await stop_temp_artifact_sweep()
+    await stop_embed_sweep()
     await stop_hosted_driver_sweep()
 
     if forge_app.api_app_shutdown_event:

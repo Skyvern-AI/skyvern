@@ -40,6 +40,7 @@ from skyvern.forge.sdk.db.agent_db import AgentDB
 from skyvern.forge.sdk.db.polls import wait_on_persistent_browser_address
 from skyvern.forge.sdk.schemas.persistent_browser_sessions import (
     EXTERNAL_CDP_BROWSER_VENDOR,
+    BeforeSessionCommit,
     Extensions,
     FreshExitOutcome,
     FreshExitReceipt,
@@ -835,6 +836,7 @@ class DefaultPersistentSessionsManager(PersistentSessionsManager):
         created_for_workflow_run_id: str | None = None,
         created_for_workflow_permanent_id: str | None = None,
         bot_protection: BotProtection | None = None,
+        before_commit: BeforeSessionCommit | None = None,
         workflow_permanent_id: str | None = None,
         routing_task_url: str | None = None,
         enable_external_downloads: bool = False,
@@ -880,6 +882,7 @@ class DefaultPersistentSessionsManager(PersistentSessionsManager):
                 browser_settings=browser_settings,
                 created_for_workflow_run_id=created_for_workflow_run_id,
                 created_for_workflow_permanent_id=created_for_workflow_permanent_id,
+                before_commit=before_commit,
             )
         except BaseException as error:
             # A failed acknowledgement does not prove the committed session is an orphan.

@@ -32,7 +32,13 @@ from skyvern.exceptions import (
 )
 from skyvern.forge import app
 from skyvern.forge.sdk.routes.routers import base_router, legacy_base_router
-from skyvern.forge.sdk.routes.streaming.auth import auth, credentials_from_websocket, require_client_id
+from skyvern.forge.sdk.routes.streaming.auth import (
+    auth,
+    browser_embed_open,
+    browser_embed_pass,
+    credentials_from_websocket,
+    require_client_id,
+)
 from skyvern.forge.sdk.routes.streaming.page_moves import (
     HistoryLoadWatch,
     finish_history_move,
@@ -50,7 +56,7 @@ from skyvern.forge.sdk.routes.streaming.screencast import (
 )
 from skyvern.forge.sdk.schemas.persistent_browser_sessions import is_final_status
 from skyvern.forge.sdk.services.request_principal import RequestPrincipal, get_request_principal
-from skyvern.forge.sdk.services.stream_embed_token import EmbedPolicy, is_browsing_host_allowed
+from skyvern.forge.sdk.services.stream_embed_token import EmbedPolicy, combined_embed_policy, is_browsing_host_allowed
 from skyvern.forge.sdk.streaming.registries import (
     ChannelKey,
     add_cdp_input_channel,
@@ -1862,15 +1868,22 @@ async def cdp_input_browser_session_stream(
     browser_session_id: str,
     client_id: str | None = None,
 ) -> None:
-    organization_id = await auth(
-        websocket=websocket,
-        folder_action="workflow_run.execute",
-        folder_resource={"browser_session_id": browser_session_id},
-        allow_embed=True,
-        browser_session_id=browser_session_id,
-    )
-    if organization_id is None:
-        return
+    credentials = credentials_from_websocket(websocket)
+    stored = browser_embed_pass(credentials, browser_session_id)
+    if stored is not None:
+        await websocket.accept(subprotocol=credentials.subprotocol)
+        organization_id = stored.organization_id
+    else:
+        authenticated_org = await auth(
+            websocket=websocket,
+            folder_action="workflow_run.execute",
+            folder_resource={"browser_session_id": browser_session_id},
+            allow_embed=True,
+            browser_session_id=browser_session_id,
+        )
+        if authenticated_org is None:
+            return
+        organization_id = authenticated_org
 
     if not require_client_id(client_id, browser_session_id=browser_session_id):
         await _close_ws_safely(websocket, 1002)
@@ -1878,19 +1891,30 @@ async def cdp_input_browser_session_stream(
     assert client_id is not None
 
     principal = get_request_principal()
-    embedded = credentials_from_websocket(websocket).embed_token is not None
+    embedded = credentials.embed_token is not None
     embed_policy: EmbedPolicy | None = None
     try:
-        if not await app.AGENT_FUNCTION.authorize_browser_session_stream(
-            principal, organization_id, browser_session_id
-        ):
-            await _close_ws_safely(websocket, 4403, "browser-session-access-denied")
-            return
-        if embedded:
-            embed_policy = await app.DATABASE.browser_sessions.get_embed_policy(organization_id)
-        reauthorization_required = await app.AGENT_FUNCTION.browser_session_stream_reauthorization_required(
-            principal, organization_id
-        )
+        if stored is not None:
+            policy = await app.DATABASE.browser_embeds.stream_policy(stored)
+            if policy is not None:
+                embed_policy = combined_embed_policy(
+                    await app.DATABASE.browser_sessions.get_embed_policy(organization_id), policy
+                )
+            if embed_policy is None:
+                await _close_ws_safely(websocket, 4403, "browser-session-access-denied")
+                return
+            reauthorization_required = True
+        else:
+            if not await app.AGENT_FUNCTION.authorize_browser_session_stream(
+                principal, organization_id, browser_session_id
+            ):
+                await _close_ws_safely(websocket, 4403, "browser-session-access-denied")
+                return
+            if embedded:
+                embed_policy = await app.DATABASE.browser_sessions.get_embed_policy(organization_id)
+            reauthorization_required = await app.AGENT_FUNCTION.browser_session_stream_reauthorization_required(
+                principal, organization_id
+            )
         monitor_hook = getattr(app.AGENT_FUNCTION, "browser_session_stream_enforcement_monitor_required", None)
         monitor_required = (
             not reauthorization_required and monitor_hook is not None and await monitor_hook(principal, organization_id)
@@ -1921,6 +1945,8 @@ async def cdp_input_browser_session_stream(
         if reauthorization_required or monitor_required:
 
             async def reauthorize_current_session() -> bool:
+                if stored is not None:
+                    return await browser_embed_open(stored)
                 return await app.AGENT_FUNCTION.reauthorize_browser_session_stream(
                     principal, organization_id, browser_session_id
                 )

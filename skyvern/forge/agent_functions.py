@@ -152,6 +152,7 @@ from skyvern.webeye.utils.dom import SkyvernElement
 from skyvern.webeye.utils.page import SkyvernFrame, take_element_screenshot
 
 if TYPE_CHECKING:
+    from fastapi import Request
     from playwright.async_api import BrowserContext, Playwright
     from sqlalchemy.ext.asyncio import AsyncSession
 
@@ -1724,6 +1725,17 @@ class AgentFunction:
     ) -> None:
         """Cloud uses this transaction hook to initialize folder ACLs; OSS has no ACL store."""
         return None
+
+    async def require_browser_embed_admin(self, principal: RequestPrincipal | None, organization_id: str) -> None:
+        pass
+
+    async def allow_browser_embed_request(self, key: str, request: Request | None = None) -> bool:
+        """Cloud limits the requests a minute for one embed or browser and, with a request, for one address."""
+        return True
+
+    async def is_organization_closed(self, organization_id: str) -> bool:
+        """Cloud says yes for an organization that is banned or whose account is being deleted."""
+        return False
 
     async def record_audit_event(self, principal: RequestPrincipal | None, event: AuditEvent) -> None:
         """OSS has no customer audit store; cloud overrides this best-effort hook."""
