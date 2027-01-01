@@ -623,7 +623,7 @@ def _redact_prompt_text(text: str | None, secret_values: set[str], placeholder_i
     if not secret_values:
         return text
 
-    return redact_secrets_from_text(text, secret_values, placeholder_ids=placeholder_ids)
+    return redact_secrets_from_text(text, secret_values, placeholder_ids=placeholder_ids, match_after_escapes=True)
 
 
 def _redact_content_blocks(
@@ -642,7 +642,9 @@ def _redact_content_value(
     content: Any, secret_values: set[str], placeholder_ids: Collection[str] = ()
 ) -> tuple[Any, bool]:
     if isinstance(content, str):
-        redacted_content = redact_secrets_from_text(content, secret_values, placeholder_ids=placeholder_ids)
+        redacted_content = redact_secrets_from_text(
+            content, secret_values, placeholder_ids=placeholder_ids, match_after_escapes=True
+        )
         return redacted_content, redacted_content != content
     if isinstance(content, list):
         return _redact_content_blocks(content, secret_values, placeholder_ids)
@@ -660,7 +662,9 @@ def _redact_content_block(
         text = block.get("text")
         if not isinstance(text, str):
             return block, False
-        redacted_text = redact_secrets_from_text(text, secret_values, placeholder_ids=placeholder_ids)
+        redacted_text = redact_secrets_from_text(
+            text, secret_values, placeholder_ids=placeholder_ids, match_after_escapes=True
+        )
         if redacted_text == text:
             return block, False
         return {**block, "text": redacted_text}, True
@@ -692,7 +696,9 @@ def _redact_tool_calls(
         if not isinstance(arguments, str):
             redacted_tool_calls.append(tool_call)
             continue
-        redacted_arguments = redact_secrets_from_text(arguments, secret_values, placeholder_ids=placeholder_ids)
+        redacted_arguments = redact_secrets_from_text(
+            arguments, secret_values, placeholder_ids=placeholder_ids, match_after_escapes=True
+        )
         if redacted_arguments == arguments:
             redacted_tool_calls.append(tool_call)
             continue
@@ -717,7 +723,9 @@ def _redact_message_text_content(
         redacted_message = message
         content = message.get("content")
         if isinstance(content, str):
-            redacted_content = redact_secrets_from_text(content, secret_values, placeholder_ids=placeholder_ids)
+            redacted_content = redact_secrets_from_text(
+                content, secret_values, placeholder_ids=placeholder_ids, match_after_escapes=True
+            )
             if redacted_content != content:
                 redacted_message = {**redacted_message, "content": redacted_content}
                 changed = True

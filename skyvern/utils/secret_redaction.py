@@ -40,6 +40,8 @@ LOG = structlog.get_logger()
 REDACTED_SECRET_PLACEHOLDER = "[REDACTED_SECRET]"
 # As long as the placeholder, with the letters and digits of a credential.
 _WORD_LIKE_PLACEHOLDER = ("x0" * len(REDACTED_SECRET_PLACEHOLDER))[: len(REDACTED_SECRET_PLACEHOLDER)]
+# Stands for one character of a secret in a text that keeps its length. Unicode reserves it for internal use.
+SECRET_MASK = "\ufdd0"
 # Brackets are not valid in a URL path, and path matchers built on `[A-Za-z0-9_.-]+` must still match a scrubbed one.
 _PATH_SEGMENT_PLACEHOLDER = REDACTED_SECRET_PLACEHOLDER.strip("[]")
 _PATH_PLACEHOLDER_RE = re.compile(re.escape(_PATH_SEGMENT_PLACEHOLDER) + r"(?:_[0-9]+)?")
@@ -349,14 +351,24 @@ def _compiled_secret_pattern(
     boundary_all_lengths: bool = False,
     match_inside_words: bool = False,
     digits_match_anywhere: bool = False,
+    match_after_escapes: bool = False,
 ) -> re.Pattern[str]:
     branches = []
+    after_escapes: dict[str, list[str]] = {}
     for variant in sorted(variants, key=len, reverse=True):
         rest = re.escape(variant[1:])
         anchored = not match_inside_words and (boundary_all_lengths or len(variant) < MIN_UNANCHORED_SECRET_LENGTH)
         if anchored and not (digits_match_anywhere and variant.isascii() and variant.isdigit()):
+            if match_after_escapes:
+                after_escapes.setdefault(variant[0], []).append(rest)
+                continue
             rest = rf"(?<![A-Za-z0-9]{re.escape(variant[0])}){rest}(?![A-Za-z0-9])"
         branches.append((variant[0], rest))
+    # Last, because each variant that matches anywhere is longer. One check of the start serves all that share it.
+    for character, rests in after_escapes.items():
+        first = re.escape(character)
+        starts = [rf"(?<![A-Za-z0-9]{first})", *(rf"(?<={escape}{first})" for escape in _ESCAPES_BEFORE_A_WORD)]
+        branches.append((character, f"(?:{'|'.join(starts)})(?:{'|'.join(rests)})(?![A-Za-z0-9])"))
     return re.compile(_by_first_character(branches))
 
 
@@ -374,7 +386,9 @@ def redact_secrets_from_text(
     boundary_all_lengths: bool = False,
     match_inside_words: bool = False,
     digits_match_anywhere: bool = False,
+    match_after_escapes: bool = False,
     placeholder_ids: Collection[str] = (),
+    keep_length: bool = False,
 ) -> str:
     """Replace every registered secret variant found in ``text`` with a placeholder.
 
@@ -385,6 +399,9 @@ def redact_secrets_from_text(
     ``match_inside_words=True`` scans every variant even inside words and placeholder-like tokens,
     for rejecting values that must never carry a registered secret. ``digits_match_anywhere=True``
     lets a short all-digit secret match next to other digits or letters too, for records such as HARs.
+    ``match_after_escapes=True`` also matches an anchored secret right after an escape such as ``\\n`` or ``%2F``, for
+    text that goes to a model. It does not go together with ``digits_match_anywhere``.
+    ``keep_length=True`` writes `SECRET_MASK` for each character of a secret instead of one placeholder.
 
     ``placeholder_ids`` are the run's registered secret ids, exempted so a resolvable token survives
     the scrub (a credential field name such as ``placeholder_ab12_password`` would otherwise be
@@ -399,7 +416,9 @@ def redact_secrets_from_text(
         boundary_all_lengths=boundary_all_lengths,
         match_inside_words=match_inside_words,
         digits_match_anywhere=digits_match_anywhere,
+        match_after_escapes=match_after_escapes,
         placeholder_ids=placeholder_ids,
+        keep_length=keep_length,
     )
     return redact(text) if redact else text
 
@@ -410,8 +429,10 @@ def _secret_text_redactor(
     boundary_all_lengths: bool = False,
     match_inside_words: bool = False,
     digits_match_anywhere: bool = False,
+    match_after_escapes: bool = False,
     placeholder_ids: Collection[str] = (),
     other_values: Collection[str] = (),
+    keep_length: bool = False,
 ) -> Callable[[str], str] | None:
     """One of ``other_values`` is only replaced where one of ``secret_values`` cuts it."""
     variants = {
@@ -420,7 +441,7 @@ def _secret_text_redactor(
     if not variants:
         return None
     pattern = _compiled_secret_pattern(
-        frozenset(variants), boundary_all_lengths, match_inside_words, digits_match_anywhere
+        frozenset(variants), boundary_all_lengths, match_inside_words, digits_match_anywhere, match_after_escapes
     )
     values = frozenset(filter(None, (*secret_values, *other_values)))
 
@@ -431,7 +452,8 @@ def _secret_text_redactor(
         spans = _packed_spans(match.span() for match in every_match(pattern, text, first.start()))
         # A page can write a value in a way that `variants` lacks, such as a number in groups. Where it then begins
         # with another value or overlaps one, only that other one would be found.
-        return _replace_packed_spans(text, _with_saved_values_they_cut(text, spans, values, ()))
+        spans = _with_saved_values_they_cut(text, spans, values, ())
+        return _mask_packed_spans(text, spans) if keep_length else _replace_packed_spans(text, spans)
 
     exempt_ids = frozenset(token for token in placeholder_ids if token)
     if match_inside_words or not exempt_ids:
@@ -542,11 +564,16 @@ class _SavedValueScrub:
 _LETTER = r"(?=\w)[\0-\u0dff\u1e00-\u1fff]"
 # An escape before the value ends in a letter or a digit that is no part of the text, unless it stands for one itself.
 _ESCAPED_LETTER = r"(?:3\d|[46][1-9A-Fa-f]|[57][\dAa]|5[Ff])"
-_ESCAPED_OTHER = rf"(?!{_ESCAPED_LETTER})[0-9A-Fa-f]{{2}}"
-_UNTOUCHED_START = (
-    rf"(?:(?<!{_LETTER})|(?<=\\[nrt])|(?<=\\x{_ESCAPED_OTHER})|(?<=\\u00{_ESCAPED_OTHER})"
-    rf"|(?<=\\u(?!00)[0-9A-Fa-f]{{4}})|(?<=%{_ESCAPED_OTHER})|(?<=%25{_ESCAPED_OTHER}))"
-)
+
+
+def _escapes_except(escaped_letter: str) -> tuple[str, ...]:
+    other = rf"(?!{escaped_letter})[0-9A-Fa-f]{{2}}"
+    return (r"\\[nrt]", rf"\\x{other}", rf"\\u00{other}", r"\\u(?!00)[0-9A-Fa-f]{4}", rf"%{other}", rf"%25{other}")
+
+
+# `_` separates words where a secret is matched as a word, so an escaped one does too.
+_ESCAPES_BEFORE_A_WORD = (r"\\[bf]", *_escapes_except(r"(?:3\d|[46][1-9A-Fa-f]|[57][\dAa])"))
+_UNTOUCHED_START = rf"(?:(?<!{_LETTER})|{'|'.join(f'(?<={escape})' for escape in _escapes_except(_ESCAPED_LETTER))})"
 _UNTOUCHED_END = rf"(?!{_LETTER}|(?:%(?:25)?|\\x|\\u00){_ESCAPED_LETTER})"
 _UNTOUCHED_START_RE, _UNTOUCHED_END_RE = re.compile(_UNTOUCHED_START), re.compile(_UNTOUCHED_END)
 _ALONE_START = rf"{_UNTOUCHED_START}(?<!{_LETTER}[-.])"
@@ -1740,6 +1767,14 @@ def _replace_packed_spans(text: str, spans: array) -> str:
     builder = TextBuilder()
     _add_with_spans_replaced(builder, text, spans)
     return builder.build()
+
+
+def _mask_packed_spans(text: str, spans: array) -> str:
+    characters = list(text)
+    for span in spans:
+        start, end = _span_start(span), _span_end(span)
+        characters[start:end] = SECRET_MASK * (end - start)
+    return "".join(characters)
 
 
 def _add_with_spans_replaced(
