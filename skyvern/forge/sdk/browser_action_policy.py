@@ -506,12 +506,19 @@ class PolicyDecision:
             and self.execution_outcome is ExecutionOutcome.ALLOWED
         )
 
+    @property
+    def resolved_execution_outcome(self) -> ExecutionOutcome:
+        """Return the execution outcome resolved in ``__post_init__``."""
+        if self.execution_outcome is None:
+            raise RuntimeError("PolicyDecision.execution_outcome was not resolved")
+        return self.execution_outcome
+
     def as_dict(self) -> dict[str, object]:
         """Stable API/log representation separating mode, verdict and execution outcome."""
         return {
             "enforcement_mode": self.enforcement_mode.value,
             "policy_outcome": self.outcome.value,
-            "execution_outcome": (self.execution_outcome.value if self.execution_outcome is not None else None),
+            "execution_outcome": self.resolved_execution_outcome.value,
             "advisory": self.advisory,
             "reasons": [reason.value for reason in self.reasons],
         }

@@ -1201,7 +1201,7 @@ class TestInternalFailuresAreVisible:
         "[reason.value for reason in decision.reasons]",
         "decision.outcome.value",
         "decision.enforcement_mode.value",
-        "decision.execution_outcome.value",
+        "decision.resolved_execution_outcome.value",
         "policy_enforcement_mode().value",
         "action.action_type",
         "action.observation_epoch",
