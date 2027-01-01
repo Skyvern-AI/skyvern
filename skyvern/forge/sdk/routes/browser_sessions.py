@@ -665,7 +665,9 @@ async def extend_browser_session(
     # No storage: an extension needs neither the download nor the recording listing, and each costs an S3 call.
     response = await BrowserSessionResponse.from_browser_session(extension.session)
     if extension.granted_minutes < request.additional_minutes:
-        response.warning = max_lifetime_exceeded_warning(request.additional_minutes, extension.granted_minutes)
+        response.warning = max_lifetime_exceeded_warning(
+            request.additional_minutes, extension.granted_minutes, extension.session.timeout_minutes
+        )
     await _redact_browser_session_addresses([response], current_org.organization_id)
     return response
 
