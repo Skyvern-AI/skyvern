@@ -4,6 +4,7 @@ import { cleanup, fireEvent, render, screen } from "@testing-library/react";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { MemoryRouter } from "react-router-dom";
 
+import { PageSlotsProvider } from "@/store/PageSlots";
 import { BrowserSessions } from "./BrowserSessions";
 import { type BrowserSession } from "@/routes/workflows/types/browserSessionTypes";
 
@@ -49,7 +50,9 @@ afterEach(() => {
 function renderPage() {
   render(
     <MemoryRouter initialEntries={["/browser-sessions"]}>
-      <BrowserSessions />
+      <PageSlotsProvider value={{ permissions: { status: "loading" } }}>
+        <BrowserSessions />
+      </PageSlotsProvider>
     </MemoryRouter>,
   );
 }

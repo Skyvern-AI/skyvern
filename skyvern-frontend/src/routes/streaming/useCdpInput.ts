@@ -13,7 +13,10 @@ import {
   virtualKeyCodeFor,
 } from "./cdpInputUtils";
 import { STREAM_POPUP_ATTRIBUTE } from "./SelectPopupList";
-import { streamReconnectDelayMs } from "./streamLifecycle";
+import {
+  STREAM_MAX_RECONNECT_ATTEMPTS,
+  streamReconnectDelayMs,
+} from "./streamLifecycle";
 
 const FINAL_CLOSE_CODES = new Set([
   1000, // closed on purpose
@@ -48,6 +51,8 @@ export interface ConsoleResult {
 }
 
 interface UseCdpInputOptions {
+  autoControl?: boolean;
+  onSocketClose?: () => void;
   clientId: string;
   inputWsUrl: string | null;
   interactive: boolean;
@@ -135,6 +140,8 @@ function isEditableTarget(target: EventTarget | null) {
 }
 
 export function useCdpInput({
+  autoControl = false,
+  onSocketClose,
   clientId,
   inputWsUrl,
   interactive,
@@ -155,7 +162,9 @@ export function useCdpInput({
   if (controlledUrl !== null && controlledUrl !== inputWsUrl) {
     setControlledUrl(null);
   }
-  const controlTaken = controlledUrl !== null;
+  const controlTaken = autoControl || controlledUrl !== null;
+  const onSocketCloseRef = useRef(onSocketClose);
+  onSocketCloseRef.current = onSocketClose;
   const setUserIsControlling = useCallback(
     (taken: boolean) => setControlledUrl(taken ? inputWsUrl : null),
     [inputWsUrl],
@@ -268,6 +277,7 @@ export function useCdpInput({
   useEffect(() => {
     if (!interactive || !inputWsUrl) return;
 
+    let lastRefusal = -Infinity;
     let hadInput = false;
     let stopped = false;
     inputReconnectAttemptsRef.current = 0;
@@ -388,14 +398,29 @@ export function useCdpInput({
         settlePendingEvaluations("The connection to the browser closed.");
         inputSocketRef.current = null;
 
-        if (FINAL_CLOSE_CODES.has(event.code)) {
+        onSocketCloseRef.current?.();
+        if (autoControl && event.code === 4411) {
+          const now = Date.now();
+          if (now - lastRefusal < 10_000) {
+            setInputOutage("lost");
+            return;
+          }
+          lastRefusal = now;
+        }
+        // An embed can replace an expired pass while the socket reconnects.
+        if (
+          FINAL_CLOSE_CODES.has(event.code) &&
+          !(autoControl && event.code === 4403)
+        ) {
           setControlledUrl(null);
           // The picture itself says that the browser is gone, and a refresh does not bring it back.
           const browserGone = event.code === 4404 || event.code === 4409;
-          setInputOutage(hadInput && !browserGone ? "lost" : null);
+          setInputOutage(
+            (hadInput || autoControl) && !browserGone ? "lost" : null,
+          );
           return;
         }
-        if (event.code === 4411) {
+        if (!autoControl && event.code === 4411) {
           // The server also sends 4411 when it refuses control. Retaking it
           // could loop because ready resets the retry count.
           setControlledUrl(null);
@@ -405,7 +430,8 @@ export function useCdpInput({
     }
 
     function scheduleReconnect() {
-      if (inputReconnectAttemptsRef.current >= 5) {
+      const maxAttempts = autoControl ? STREAM_MAX_RECONNECT_ATTEMPTS : 5;
+      if (inputReconnectAttemptsRef.current >= maxAttempts) {
         setControlledUrl(null);
         setInputOutage("lost");
         console.log("[cdp-input] Max reconnect attempts reached, giving up");
@@ -425,7 +451,7 @@ export function useCdpInput({
       inputReconnectTimerRef.current = setTimeout(() => {
         inputReconnectAttemptsRef.current += 1;
         console.log(
-          `[cdp-input] Reconnecting (attempt ${inputReconnectAttemptsRef.current}/5)`,
+          `[cdp-input] Reconnecting (attempt ${inputReconnectAttemptsRef.current}/${maxAttempts})`,
         );
         void dialInputWs();
       }, streamReconnectDelayMs(inputReconnectAttemptsRef.current));
@@ -465,7 +491,14 @@ export function useCdpInput({
       settlePendingEvaluations("The connection to the browser closed.");
       cancelPendingMouseMove();
     };
-  }, [interactive, inputWsUrl, credentialGetter, clientId, logging]);
+  }, [
+    autoControl,
+    interactive,
+    inputWsUrl,
+    credentialGetter,
+    clientId,
+    logging,
+  ]);
 
   useEffect(() => {
     return () => {

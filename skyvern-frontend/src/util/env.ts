@@ -1,4 +1,5 @@
 import { getEmbedStreamToken } from "@/util/embedStreamToken";
+import { readStorage } from "@/util/readStorage";
 
 const apiBaseUrl = import.meta.env.VITE_API_BASE_URL as string;
 
@@ -88,7 +89,7 @@ function readPersistedApiKey(): string | null {
     return null;
   }
 
-  return window.sessionStorage.getItem(API_KEY_STORAGE_KEY);
+  return readStorage(() => window.sessionStorage.getItem(API_KEY_STORAGE_KEY));
 }
 
 function getRuntimeApiKey(): string | null {
@@ -106,7 +107,9 @@ function getRuntimeApiKeyExpiresAt(): number | null {
   }
 
   const expiresAt = Number(
-    window.sessionStorage.getItem(API_KEY_EXPIRES_AT_STORAGE_KEY),
+    readStorage(() =>
+      window.sessionStorage.getItem(API_KEY_EXPIRES_AT_STORAGE_KEY),
+    ),
   );
   return Number.isFinite(expiresAt) && expiresAt > 0 ? expiresAt : null;
 }

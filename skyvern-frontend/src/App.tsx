@@ -22,12 +22,21 @@ const getUser = () => {
   return null;
 };
 
-function App() {
+function App({ visitor = false }: { visitor?: boolean }) {
   const [postHogInitialized, setPostHogInitialized] = useState(false);
 
   useEffect(() => {
+    if (visitor) return;
     void initializePostHogFromRuntimeConfig().then(setPostHogInitialized);
-  }, []);
+  }, [visitor]);
+
+  if (visitor) {
+    return (
+      <ThemeProvider defaultTheme="dark">
+        <RouterProvider router={router} />
+      </ThemeProvider>
+    );
+  }
 
   return (
     <LoggingContext.Provider value={getLogging}>

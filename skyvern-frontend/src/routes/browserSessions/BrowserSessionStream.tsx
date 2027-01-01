@@ -93,6 +93,12 @@ function diagnosticForClose(event: CloseEvent): StreamDiagnostic {
 
 interface Props {
   browserSessionId: string;
+  placeholder?: React.ReactNode;
+  autoControl?: boolean;
+  initialUrl?: string;
+  // The browser had a website before this view opened.
+  visited?: boolean;
+  onSocketClose?: () => void;
   interactive?: boolean;
   showControlButtons?: boolean;
   centered?: boolean;
@@ -117,6 +123,11 @@ interface Props {
 
 function BrowserSessionStream({
   browserSessionId,
+  placeholder,
+  autoControl = false,
+  initialUrl,
+  visited = false,
+  onSocketClose,
   interactive = false,
   showControlButtons = false,
   centered = false,
@@ -321,7 +332,9 @@ function BrowserSessionStream({
 
   // The CDP input socket must be wired whenever the stream can be controlled,
   // whether by default interaction or via the take-control button.
-  const controllable = interactive || showControlButtons;
+  const controllable = autoControl || interactive || showControlButtons;
+  const onSocketCloseRef = useRef(onSocketClose);
+  onSocketCloseRef.current = onSocketClose;
 
   // Once the picture has ended for good, a new input connection has nothing to control.
   const inputWsUrl =
@@ -347,6 +360,8 @@ function BrowserSessionStream({
     evaluateExpression,
     selectPopup,
   } = useCdpInput({
+    autoControl,
+    onSocketClose,
     clientId,
     inputWsUrl,
     interactive: controllable,
@@ -363,6 +378,19 @@ function BrowserSessionStream({
       showConsole && !demonstrating ? handleToggleConsole : undefined,
   });
   cdpClipboardRef.current = { insertText, copySelection };
+
+  const noWebsite = currentUrl === "" || currentUrl === "about:blank";
+  // A popup can stay on about:blank and still hold a page, so only the first website counts.
+  const hadWebsite = useRef(visited);
+  if (!noWebsite) hadWebsite.current = true;
+
+  const openedInitialUrl = useRef(false);
+  useEffect(() => {
+    if (initialUrl && userIsControlling && !openedInitialUrl.current) {
+      openedInitialUrl.current = true;
+      navigate(initialUrl);
+    }
+  }, [initialUrl, navigate, userIsControlling]);
 
   useEffect(() => {
     if (!consoleAvailable || !showConsole || demonstrating) {
@@ -661,6 +689,8 @@ function BrowserSessionStream({
           setLostConnection(true);
         }
 
+        onSocketCloseRef.current?.();
+
         // Prefer the reason the server gave over "the socket closed": after a clean
         // close those are the same event, and only the former says anything useful.
         retryOrGiveUp(
@@ -817,7 +847,7 @@ function BrowserSessionStream({
     enableUrlInput &&
     recordingDemonstration &&
     !startUrlHintDismissed &&
-    (currentUrl === "" || currentUrl === "about:blank");
+    noWebsite;
   if (isReady) {
     const streamView = (
       <InteractiveStreamView
@@ -827,11 +857,13 @@ function BrowserSessionStream({
         userIsControlling={userIsControlling}
         setUserIsControlling={setUserIsControlling}
         inputReady={inputReady}
-        inputOutage={showControlButtons ? inputOutage : null}
+        inputOutage={showControlButtons || autoControl ? inputOutage : null}
         containerRef={containerRef}
         showControlButtons={showControlButtons && !demonstrating}
         handlers={handlers}
-        currentUrl={currentUrl}
+        currentUrl={autoControl && noWebsite ? "" : currentUrl}
+        urlPlaceholder={autoControl ? "Type a web address" : undefined}
+        focusUrl={autoControl && !hadWebsite.current}
         centered={centered}
         onNavigate={enableUrlInput ? handleStreamNavigate : undefined}
         navigateError={
@@ -879,7 +911,7 @@ function BrowserSessionStream({
     );
   }
 
-  return <StreamStatusPanel diagnostic={diagnostic} />;
+  return placeholder ?? <StreamStatusPanel diagnostic={diagnostic} />;
 }
 
 export { BrowserSessionStream };
