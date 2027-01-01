@@ -18521,7 +18521,7 @@ def _match_user_defined_error_from_reasoning(
 
 
 async def extract_user_defined_errors(
-    task: Task, step: Step, scraped_page: ScrapedPage, reasoning: str | None = None
+    task: Task, step: Step, scraped_page: ScrapedPage, reasoning: str | None = None, match_reasoning: bool = True
 ) -> list[UserDefinedError]:
     action_history = await get_action_history(task=task, current_step=step)
     scraped_page_refreshed = await scraped_page.refresh(draw_boxes=False)
@@ -18553,6 +18553,6 @@ async def extract_user_defined_errors(
             dropped_count=len(dropped),
             allowed_codes_count=len(task.error_code_mapping or {}),
         )
-    if not kept and reasoning:
+    if match_reasoning and not kept and reasoning:
         return _match_user_defined_error_from_reasoning(task=task, step=step, reasoning=reasoning)
     return kept

@@ -133,8 +133,8 @@ class Case:
     # for no answer; and what the ending's reason must name.
     provider_error: tuple[int, str] | None = None
     names: str | None = None
-    # Each refusal the model is sent must name the limit it hit, so it can retry within it.
-    limits_told: list[int] = field(default_factory=list)
+    # Each refusal the model is sent must name the limit it hit, or how many characters arrived, so it can retry.
+    numbers_told: list[int] = field(default_factory=list)
     route: RouteLimits = CLAUDE_API_LIMITS
     effort: Literal["low", "medium", "high", "xhigh", "max"] | None = None
     window: ForegroundWindow | None = None
@@ -245,6 +245,17 @@ CASES = [
             last_framed=[False, False],
         ),
         id="a-secret-is-never-typed-on-an-unmaskable-screen",
+    ),
+    pytest.param(
+        Case(
+            replies=[([act("type", text="a passphrase")], "tool_use"), ([end("finish", answer="")], "tool_use")],
+            ending=Ending("completed", answer=""),
+            requests=2,
+            turns=[[("type", False)], [("finish", True)]],
+            refusals={"type_text": ComputerSurfaceError("password_incomplete", facts={"arrived": 11, "typed": 12})},
+            numbers_told=[11],
+        ),
+        id="a-password-that-arrived-in-part-is-told-with-the-number",
     ),
     pytest.param(
         Case(
@@ -396,7 +407,7 @@ CASES = [
             requests=3,
             turns=[[("key", False)], [("scroll", False)], [("key", True), ("finish", True)]],
             sent=[("key", ["Down"], MAX_KEY_REPEAT)],
-            limits_told=[MAX_KEY_REPEAT, MAX_SCROLL_AMOUNT],
+            numbers_told=[MAX_KEY_REPEAT, MAX_SCROLL_AMOUNT],
         ),
         id="input-over-a-limit-is-refused-with-the-limit",
     ),
@@ -505,15 +516,15 @@ async def test_computer_use_agent_loop_ends_runs_as_the_model_and_screen_did(
         told = [[block["text"] for block in screen if block["type"] == "text"] for screen in screens]
         assert all(image_blocks(screen) for screen in screens)
         assert all(any('"chromium"' in text for text in texts) for texts in told), told
-    if case.limits_told:
+    if case.numbers_told:
         told = [
             json.dumps(block["content"])
             for request in requests
             for block in request["messages"][-1]["content"]
             if block["type"] == "tool_result" and block.get("is_error")
         ]
-        assert len(told) == len(case.limits_told)
-        assert all(str(limit) in text for limit, text in zip(case.limits_told, told))
+        assert len(told) == len(case.numbers_told)
+        assert all(str(number) in text for number, text in zip(case.numbers_told, told))
     # Effort is sent only when set, and the stored model request says what was sent.
     sent_config = [request.get("output_config") for request in requests]
     assert sent_config == [{"effort": case.effort} if case.effort else None] * len(requests)

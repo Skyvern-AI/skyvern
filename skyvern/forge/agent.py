@@ -5480,22 +5480,23 @@ class ForgeAgent:
             outcome, task_status=task_status, rejection_guard=rejection_guard, missing_extraction=missing_extraction
         )
         coded_failure = bool(task.error_code_mapping) and task_status in (TaskStatus.failed, TaskStatus.terminated)
-        # The answer belongs to the model's own failed/terminated verdict, never to a completion demoted after the loop.
-        # A conversion still standing here was ended by a deployment gate, not by the model's verdict.
-        model_answered = (
+        model_answered = outcome.error_code is not None or outcome.error_code_declined
+        # A demoted completion or a standing conversion is not the model's own failure verdict.
+        model_decides = False
+        if (
             coded_failure
             and outcome.status in ("failed", "terminated")
+            and outcome.guard is None
             and outcome.converted_from is None
-            and (outcome.error_code is not None or outcome.error_code_declined)
-        )
-        model_answer_used = False
-        if model_answered:
+            and (model_answered or outcome.error_code_required)
+        ):
             try:
-                model_answer_used = await app.AGENT_FUNCTION.task_v3_error_code_on_finish(
+                model_decides = await app.AGENT_FUNCTION.task_v3_error_code_on_finish(
                     organization_id=task.organization_id
                 )
             except Exception:
                 LOG.warning("task_v3 error code on finish gate failed", task_id=task.task_id, exc_info=True)
+        model_answer_used = model_decides and model_answered
         detector_codes: list[str] | None = None
         # Set only once a write landed: contained_effect and the detector's handler both swallow, and a
         # suppression below must not be claimed on behalf of a code that never reached the column.
@@ -5527,6 +5528,8 @@ class ForgeAgent:
                     step=step,
                     browser_state=browser_state,
                     failure_reason=failure_reason,
+                    # The model can name a code in its reason to rule it out.
+                    match_reasoning=not model_decides,
                 )
                 if detected_errors:
                     # The detector reads the page as well as the failure reason, so a redacted input

@@ -963,6 +963,7 @@ async def run_task_v3_agent_loop(
         completion_gate=None if page_free else completion_gate,
         download_facts=download_facts,
         error_code_mapping=error_code_mapping,
+        error_code_required=app.AGENT_FUNCTION.task_v3_error_code_required(organization_id=organization_id),
         intercepted_submissions=block_submissions,
         justify_stops=justify_on,
         skills_listed=skills is not None,

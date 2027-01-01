@@ -57,7 +57,7 @@ _UNVERIFIABLE_HOST_REASON = "unverifiable host: the destination could not be res
 PROXY_POLICY_REFUSAL_MESSAGES = {
     (452, "blocked"): "The proxy provider refused this domain. The run could not reach it through the selected proxy.",
     (452, REFUSED_OVER_ISP_TOO): (
-        "The proxy provider refused this domain, and the run could not reach it over United States (ISP) either."
+        "The proxy provider refused this domain, and the run could not reach it over United States (ISP)."
     ),
 }
 

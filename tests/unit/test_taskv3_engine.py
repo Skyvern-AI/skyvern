@@ -2586,7 +2586,16 @@ async def _run_to_finish(caller: _ScriptedCaller) -> None:
 
 
 @pytest.mark.asyncio
-async def test_the_model_is_offered_the_users_error_codes_on_finish() -> None:
+@pytest.mark.parametrize(("organization_id", "required"), [("o_1", True), ("o_not_told", False)])
+async def test_the_model_is_offered_the_users_error_codes_on_finish(
+    monkeypatch: pytest.MonkeyPatch, organization_id: str, required: bool
+) -> None:
+    """An account that keeps the word search has to answer with a code, so its programs lose the codes they read."""
+
+    def _required(*, organization_id: str | None) -> bool:
+        return organization_id != "o_not_told"
+
+    monkeypatch.setattr(app.AGENT_FUNCTION, "task_v3_error_code_required", _required)
     caller = _ScriptedCaller(
         [[("finish", {"status": "failed", "reason": "password rejected", "error_code": "invalid_credentials"})]]
     )
@@ -2596,6 +2605,7 @@ async def test_the_model_is_offered_the_users_error_codes_on_finish() -> None:
             page_provider=_fixed_page_provider(_FakePage()),
             llm_caller=caller,
             goal="Sign in.",
+            organization_id=organization_id,
             error_code_mapping={"invalid_credentials": "The site rejected the password."},
         )
     finally:
@@ -2603,7 +2613,9 @@ async def test_the_model_is_offered_the_users_error_codes_on_finish() -> None:
 
     (finish,) = (t for t in caller.sent_tools or [] if t["function"]["name"] == "finish")
     assert "invalid_credentials" in finish["function"]["parameters"]["properties"]["error_code"]["enum"]
+    assert ("error_code" in finish["function"]["parameters"]["required"]) is required
     assert outcome.error_code == "invalid_credentials"
+    assert outcome.error_code_required is required
 
 
 @pytest.mark.asyncio

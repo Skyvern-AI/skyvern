@@ -1884,6 +1884,11 @@ class AgentFunction:
     async def task_v3_error_code_on_finish(self, *, organization_id: str) -> bool:
         return settings.TASK_V3_ERROR_CODE_ON_FINISH
 
+    # Whether finish requires one of the task's error codes. Where it does not, the detector also searches the reason of
+    # a finish without one for the name of a code.
+    def task_v3_error_code_required(self, *, organization_id: str | None) -> bool:
+        return True
+
     # Width of the viewport picture a v3 observe attaches, 0 for none. Read once per task.
     async def task_v3_observe_screenshot_width(self, *, organization_id: str | None) -> int:
         return observe_screenshot_width(SettingsManager.get_settings().TASK_V3_OBSERVE_SCREENSHOT_WIDTH, source="env")

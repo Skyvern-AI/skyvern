@@ -41,8 +41,9 @@ class BrowserExit(Protocol):
         """What the proxy said about the exit of the last tunnel to ``host``."""
         ...
 
-    async def renew(self) -> bool:
-        """Whether the browser's next connections leave through another exit."""
+    async def renew(self, url: str) -> bool:
+        """Whether the browser's next connections leave through another exit. When those for the page at ``url``
+        cannot, all of them keep theirs."""
         ...
 
 
@@ -309,7 +310,7 @@ async def _prepare_reload(
         except Exception:
             return "blocked_hop"
     try:
-        if not await browser_exit.renew():
+        if not await browser_exit.renew(entry[1]):
             return "no_new_exit"
     except Exception as error:
         _warn("Cannot renew the browser exit", error)

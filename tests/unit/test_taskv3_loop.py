@@ -422,8 +422,10 @@ def test_finish_offers_exactly_the_users_codes_plus_none_of_these() -> None:
     error_code = spec.parameters["properties"]["error_code"]
     assert error_code["enum"] == ["account_locked", "invalid_credentials", loop_module.NO_MATCHING_ERROR_CODE]
     assert "The site rejected the username or password." in error_code["description"]
-    assert "error_code" not in spec.parameters["required"]
+    assert spec.parameters["required"] == ["status", "reason", "error_code"]
     assert spec.description == make_finish_tool().description
+    optional = make_finish_tool(error_code_mapping=mapping, error_code_required=False)
+    assert optional.parameters == spec.parameters | {"required": ["status", "reason"]}
 
     colliding = make_finish_tool(error_code_mapping={"none_of_these": "x", "": "y", "invalid_credentials": "z"})
     assert colliding.parameters["properties"]["error_code"]["enum"] == [
@@ -462,6 +464,7 @@ async def test_finish_carries_only_a_validated_code_on_a_run_that_did_not_succee
     assert outcome.status == status
     assert outcome.error_code == code
     assert outcome.error_code_declined is declined
+    assert outcome.error_code_required is True
     if answer == "PAYMENT_DECLINED":
         assert all(answer not in str(log) for log in logs)
 
@@ -13066,6 +13069,7 @@ async def test_the_finish_schema_offers_no_error_code() -> None:
     outcome, _ = await _run(script, [make_finish_tool()])
     assert outcome.status == "terminated"
     assert outcome.reason == "done"
+    assert outcome.error_code_required is False
 
 
 @pytest.mark.asyncio

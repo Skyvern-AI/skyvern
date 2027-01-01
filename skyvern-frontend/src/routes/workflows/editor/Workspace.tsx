@@ -44,6 +44,7 @@ import {
   useState,
   type ReactNode,
 } from "react";
+import { flushSync } from "react-dom";
 import { nanoid } from "nanoid";
 import { parse as parseYAML } from "yaml";
 import {
@@ -2390,12 +2391,16 @@ function Workspace({
       // the baseline absorbs it as post-load materialization and the save
       // confirmation sees nothing to confirm. A persisting commit already moved
       // the baseline the only other way it may move: a successful save.
-      applyWorkflowUpdate(version, {
-        persisted: persist,
-        userDriven: !persist,
-        settings: persist ? apiWorkflowToSettings(version) : settings,
-        metadataPatch: metadataEdits,
-        fromYamlCommit: true,
+      // Rendered at once, or the stores render before the steps do and the old
+      // steps read as "back to saved".
+      flushSync(() => {
+        applyWorkflowUpdate(version, {
+          persisted: persist,
+          userDriven: !persist,
+          settings: persist ? apiWorkflowToSettings(version) : settings,
+          metadataPatch: metadataEdits,
+          fromYamlCommit: true,
+        });
       });
       if (
         JSON.stringify(draftDefinition.blocks) !==
@@ -2409,6 +2414,8 @@ function Workspace({
       )
         useWorkflowTitleStore.getState().recordEmberGraphEdit();
       yamlStore.close();
+      // Compared before the Doc shows, because it drops an edit that reads as saved.
+      useWorkflowSnapshotStore.getState().noteDraftChange(true);
       return true;
     } catch (error) {
       if (!isYamlCommitOwnerCurrent(owner)) return false;
