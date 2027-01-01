@@ -31,6 +31,7 @@ const REWARD_TRACK_KEYS = [
   "first_scheduled_run",
   "credential_saved",
   "agent_edited",
+  "mcp_connected",
   "github_starred",
   "discord_joined",
 ] as const;
@@ -78,7 +79,7 @@ type OnboardingTrackV1 = {
   state: TrackState;
   arm: "control" | "treatment";
   completed_count: number;
-  total_count: 8 | 9;
+  total_count: number;
   items: OnboardingTrackItemV1[];
   // Credits for answering the onboarding questionnaire; null while reward grants are disabled.
   questionnaire_reward_credits?: number | null;
@@ -118,17 +119,20 @@ function parseOnboardingTrack(value: unknown): OnboardingTrackV1 | null {
   const { state, arm, completed_count, total_count, items } = value;
   if (!isTrackState(state)) return null;
   if (arm !== "control" && arm !== "treatment") return null;
-  if (
-    !Array.isArray(items) ||
-    (items.length !== 8 && items.length !== 9) ||
-    total_count !== items.length
-  )
-    return null;
+  if (!Array.isArray(items) || total_count !== items.length) return null;
   const first: unknown = items[0];
+  // mcp_connected joined the rewards layout later. An older backend never sends
+  // it, and a newer one leaves it out for an org that had finished all the other
+  // steps by then.
   const layout: readonly TrackKey[] =
     isRecord(first) && first.key === REWARD_TRACK_KEYS[0]
-      ? REWARD_TRACK_KEYS
+      ? REWARD_TRACK_KEYS.filter(
+          (key) =>
+            key !== "mcp_connected" ||
+            items.some((item) => isRecord(item) && item.key === key),
+        )
       : TRACK_KEYS;
+  if (items.length < layout.length) return null;
   const parsed: OnboardingTrackItemV1[] = [];
   for (const [index, item] of items.entries()) {
     const key =
