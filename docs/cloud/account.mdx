@@ -43,7 +43,7 @@ Everything in Skyvern (agents, runs, credentials, API keys, credits) belongs to 
 
 Your API key authenticates every API, SDK, CLI and MCP request for your organization. Every Admin and Member can open this page, unless your organization enables [role-based access control](#roles) and withholds **API keys: View** from their role.
 
-Skyvern creates the key when your [trial](#your-14-day-trial) starts or when you start a plan. Until your organization adds a card it holds no key, and the app opens **Start your 14-day trial** in place of any other page, **Settings → API keys** and **Settings → Billing** included. Add your card there to start the trial. Rotating, creating or reissuing a key is refused with `402` and `Add a card to start your 14-day Skyvern trial at https://app.skyvern.com`. An organization whose trial has ended or whose trial credits are used up is refused the same way, and its message points at Billing to [choose a plan](#plans). When you sign in with the CLI or from an MCP client, the sign-in page asks for the card or the plan instead.
+Skyvern creates the key when your [trial](#your-14-day-trial) starts or when you start a plan. Until your organization adds a card it holds no key, and the app opens its card page in place of any other page, **Settings → API keys** and **Settings → Billing** included. Add your card there to start the trial. Rotating, creating or reissuing a key is refused with `402` and `Add a card to start your 14-day Skyvern trial at https://app.skyvern.com`. An organization whose trial has ended or whose trial credits are used up is refused the same way, and its message points at Billing to [choose a plan](#plans). When you sign in with the CLI or from an MCP client, the sign-in page asks for the card or the plan instead.
 
 <Steps>
   <Step title="Open API keys">
@@ -350,13 +350,19 @@ While an account has no card, and after a trial ends with no plan, every API, SD
 
 If Settings → Billing says that you move to a plan on a date, we charge that plan on that date and it renews monthly. There you can switch plans, start your plan early, or press **Cancel Hobby** or **Cancel Pro**: you keep the trial until day 14 and pay nothing. To take that back, press **Choose Hobby again** or **Choose Pro again** any time before day 14.
 
-When a card starts no trial, the card step shows a warning box titled **Your free trial didn't start**, with the reason. The button changes to **Try again with a card**. When Settings → Billing says that you move to a plan on a date, the button reads **Agree and try again** and the box also has an **Update your card** link. The box stays if you reload the page, and clears when you start another card attempt. While Stripe answers for the card you just added, the page shows **Starting your trial…** instead of the box, and moves on by itself once the trial starts. After about 15 seconds it says Stripe is taking longer than usual and offers **Check again**, and it shows the box again if that card was refused too.
+When a card starts no trial, the card step says why in a red line above **Start my 14-day trial**. Your card is saved and nothing is charged. The line stays if you reload the page, and clears when you add another card.
 
-A prepaid card starts no trial. Your card is saved, and the box reads **Prepaid cards can't start the free trial. Nothing was charged. Add a credit or debit card, or subscribe now without a trial.** Add a credit or debit card to start the trial, or choose **Subscribe now without a trial**.
+| The card step says | What happened | What to do |
+|---|---|---|
+| **Use a credit or debit card, not a prepaid one.** | A prepaid card starts no trial. | Add a credit or debit card. |
+| **Wrong security code. Check it, or use another card.** | Your bank couldn't confirm the card's security code (CVC). | Add the card again with the right code, or add another card. |
+| **Wrong postal code. Check it, or use another card.** | Your bank couldn't confirm the card's billing postal code. | Add the card again with the postal code your bank has on file, or add another card. |
 
-A card whose security code check fails starts no trial either. Your card is saved, and the box reads **Your bank couldn't confirm the card's security code (CVC). Nothing was charged. Add the card again with the right code, or add another card.** Add the card again with the right code, add another card, or choose **Subscribe now without a trial**.
+To subscribe without a trial, click **Choose a plan now**.
 
-A card whose billing postal code check fails starts no trial. Your card is saved, and the box reads **Your bank couldn't confirm the card's billing postal code. Nothing was charged. Add the card again with the postal code your bank has on file, or add another card.** The same options apply: add the card again with the right postal code, add another card, or choose **Subscribe now without a trial**.
+While Stripe answers for the card you just added, the page shows **Starting your trial…**, and moves on by itself once the trial starts. After about 15 seconds it says Stripe is taking longer than usual and offers **Check again**.
+
+When Settings → Billing says that you move to a plan on a date, the reason stands in a box titled **Your free trial didn't start** instead. There the button reads **Agree and try again**, and the box has an **Update your card** link.
 
 ### Plans
 
