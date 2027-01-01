@@ -4323,21 +4323,7 @@ async def _translate_to_agent_result(
                     ctx.design_start_emitted = False
                     ctx.design_end_emitted = False
 
-    # An unverified edit/run sits in ``last_workflow`` after a recorded
-    # failure — surface the verified prior shape and skip the failure rewrite
-    # (which would describe the failed-shape block count).
-    salvaged_reply = (
-        resp_type == "REPLY"
-        and ctx.last_good_workflow is not None
-        and ctx.last_good_workflow_yaml
-        and ctx.last_workflow is not ctx.last_good_workflow
-        and bool(ctx.last_failed_workflow_yaml or ctx.last_test_ok is False)
-        and not ctx.last_test_suspicious_success
-        and not blocker_active
-        and not _is_saved_workflow(ctx, ctx.last_good_workflow)
-    )
-
-    # ``blocker_active`` short-circuits the salvage/failure rewrites — the
+    # ``blocker_active`` short-circuits the failure rewrite — the
     # renderer owns the final reply, so reshaping the agent's prose first
     # would be wasted work the finalization shim discards.
     direct_test_handoff = chat_request.product_action == "test_end_to_end"
@@ -4345,7 +4331,6 @@ async def _translate_to_agent_result(
         not budget_drain
         and not blocker_active
         and resp_type != "ASK_QUESTION"
-        and not salvaged_reply
         and not direct_test_handoff
         and ctx.canonical_workflow_unavailable is None
     ):
@@ -4357,9 +4342,6 @@ async def _translate_to_agent_result(
     unvalidated = False
     if verified_workflow is not None and not blocker_active:
         last_workflow, last_workflow_yaml = verified_workflow, verified_yaml
-    elif salvaged_reply:
-        last_workflow, last_workflow_yaml = ctx.last_good_workflow, ctx.last_good_workflow_yaml
-        unvalidated = True
     elif (
         resp_type == "REPLY"
         and ctx.last_workflow is not None

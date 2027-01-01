@@ -10004,7 +10004,7 @@ async def test_restore_records_only_a_rollback_that_landed(
 async def test_a_salvaged_last_good_workflow_replaces_the_candidate_it_is_shown_instead_of(
     monkeypatch: pytest.MonkeyPatch, canvas_rename: tuple[str, str] | None, expected_title: str
 ) -> None:
-    """When a later edit fails testing, the turn answers with the last verified shape. The stored
+    """When a turn is stopped or errors after a later edit, it answers with the last verified shape. The stored
     candidate has to become that shape too: the card renders what the turn returned, and Accept
     reparses what was stored."""
     stored_failing_candidate = {
