@@ -243,7 +243,7 @@ async def send_message(
             return added[0].entry
     return await wake(
         employee,
-        # Erasing one person's data finds their chat by this key (cloud_docs/data-retention/PER_SUBJECT_ERASURE.md).
+        # Erasing one person's data finds their chat by this key.
         case_key=f"chat:{user_id}",
         case_kind="chat",
         entry_kind="message",
