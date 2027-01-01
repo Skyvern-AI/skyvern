@@ -3,6 +3,7 @@ import { toast } from "@/components/ui/use-toast";
 import { useIsBelowMd } from "@/hooks/useIsBelowMd";
 import { useConflictWords } from "@/routes/employees/conflictWords";
 import {
+  BoxActions,
   EmployeeFrame,
   EmployeeLoading,
   ResponsibilitiesBox,
@@ -15,6 +16,7 @@ import {
   useIsSaving,
   useStartEmployee,
 } from "@/routes/employees/employeesApi";
+import { RemoveEmployee } from "@/routes/employees/RemoveEmployee";
 import { ResponsibilitiesConflict } from "@/routes/employees/ResponsibilitiesConflict";
 import { ResponsibilitiesText } from "@/routes/employees/ResponsibilitiesText";
 import type { Employee } from "@/routes/employees/types";
@@ -52,17 +54,23 @@ function TrainingPage({ employeeId }: { employeeId: string }) {
   if (employee?.status === "archived")
     return <Navigate to="/employees" replace />;
   // Somebody who has begun to write stays here, also when a colleague has pressed "Start".
-  const writing =
-    employee?.can_change && (touched || readUnsaved(employeeId) !== null);
   if (
     employee &&
     employee.status !== "training" &&
-    !writing &&
+    !(touched && employee.can_change) &&
     (start.isIdle || start.isError)
-  )
-    return <Navigate to={`/employees/${employeeId}`} replace />;
+  ) {
+    // This page would save by itself what waits in the tab. That one asks for a click.
+    const waits = employee.can_change && readUnsaved(employeeId);
+    return (
+      <Navigate
+        to={`/employees/${employeeId}${waits ? "/responsibilities" : ""}`}
+        replace
+      />
+    );
+  }
   return (
-    <EmployeeFrame training editable={employee?.can_change}>
+    <EmployeeFrame back="/employees" editable={employee?.can_change}>
       {employee ? (
         <div className="contents" onFocus={() => setTouched(true)}>
           <Training
@@ -144,13 +152,15 @@ function Training({ employee, start }: Props) {
       />
       <p className="mt-4 max-w-[34rem] text-balance text-center text-[15px] leading-[22px] text-foreground max-md:max-w-none max-md:text-left">
         This is how I understand the job.
-        {addedLine && " I added one line under “Asks you first”."}
+        {addedLine &&
+          ` I added one line under “${editable ? "Asks you first" : "Asks first"}”.`}
       </p>
       <ResponsibilitiesBox editable={editable}>
         <div {...draft.box}>
           <ResponsibilitiesText
             name={employee.name}
             title={draft.theirs && words(draft.theirs).mine}
+            other={draft.theirs?.lines}
             lines={draft.lines}
             readOnly={busy}
             onChange={editable ? draft.change : undefined}
@@ -165,15 +175,13 @@ function Training({ employee, start }: Props) {
             key={draft.theirs.version}
             employee={employee}
             theirs={draft.theirs}
+            mine={draft.lines}
             onKeepMine={draft.keepMine}
             onTakeTheirs={draft.takeTheirs}
             onChosen={isPhone ? undefined : setChosen}
           />
         ) : (
-          <div
-            data-phone-action-bar
-            className="flex items-center justify-end gap-4 border-t border-border p-3 max-md:fixed max-md:inset-x-0 max-md:bottom-[var(--phone-tab-bar-height,0px)] max-md:z-30 max-md:bg-background max-md:px-4 max-md:pb-[max(1.25rem,env(safe-area-inset-bottom))]"
-          >
+          <BoxActions>
             {chosen && (
               <p
                 role="status"
@@ -195,9 +203,10 @@ function Training({ employee, start }: Props) {
                 `Start ${name}`
               )}
             </Button>
-          </div>
+          </BoxActions>
         )}
       </ResponsibilitiesBox>
+      {editable && <RemoveEmployee employee={employee} />}
     </>
   );
 }

@@ -7,6 +7,7 @@ import {
 import { isAxiosError } from "axios";
 import { getClient, putOnPageExit } from "@/api/AxiosClient";
 import { isForbiddenError } from "@/api/forbidden";
+import { toast } from "@/components/ui/use-toast";
 import { useCredentialGetter } from "@/hooks/useCredentialGetter";
 import { useFeatureFlag } from "@/hooks/useFeatureFlag";
 import {
@@ -16,12 +17,13 @@ import {
 } from "@/store/ActiveOrgContext";
 import { isCapabilityAllowed, usePageSlots } from "@/store/PageSlots";
 import { AI_EMPLOYEES_FLAG } from "@/util/featureFlags";
-import type {
-  Employee,
-  EmployeeQuestion,
-  LineHeading,
-  TrainRequest,
+import {
+  type Employee,
+  type EmployeeQuestion,
+  type LineHeading,
+  type TrainRequest,
 } from "./types";
+import { storeUnsaved } from "./unsavedResponsibilities";
 
 export type EmployeesResponse = {
   employees: Employee[];
@@ -68,6 +70,17 @@ export function employeeErrorMessage(error: unknown): string {
     if (typeof message === "string" && message.trim()) return message;
   }
   return "Something went wrong. Try again.";
+}
+
+export function showEmployeeError(
+  error: unknown,
+  title = "Couldn't save your changes",
+) {
+  toast({
+    variant: "destructive",
+    title,
+    description: employeeErrorMessage(error),
+  });
 }
 
 export function conflictingEmployee(error: unknown): Employee | null {
@@ -125,6 +138,13 @@ export function useEmployee(employeeId: string) {
   });
 }
 
+// For a change whose answer got lost or came late: the server knows better.
+export function useReadEmployeeAgain(employeeId: string) {
+  const queryClient = useQueryClient();
+  const queryKey = useEmployeesKey()("one", employeeId);
+  return () => void queryClient.invalidateQueries({ queryKey });
+}
+
 function mutationScope(employeeId: string) {
   return "employee-" + employeeId;
 }
@@ -157,7 +177,9 @@ function useEmployeeMutationOptions(employeeId?: string) {
       if (!list) return;
       const employees = [...list.employees];
       const index = employees.findIndex((item) => item.employee_id === id);
-      if (index === -1) employees.push(employee);
+      if (employee.status === "archived") {
+        if (index !== -1) employees.splice(index, 1);
+      } else if (index === -1) employees.push(employee);
       else employees[index] = employee;
       return { ...list, employees };
     });
@@ -201,18 +223,29 @@ export function useUpdateEmployee(employeeId: string) {
       return (await client.patch<Employee>(employeePath(employeeId), patch))
         .data;
     },
+    onSuccess: ({ status }) => {
+      if (status !== "training") toast({ title: "Saved" });
+    },
+    onError: useReadEmployeeAgain(employeeId),
   });
 }
 
-type PutLines = (request: ResponsibilitiesRequest) => Promise<Employee>;
+export type PutLines = (request: ResponsibilitiesRequest) => Promise<Employee>;
 
 // One mutation sends all requests of a save, so a start or the save of a page
 // that was opened again waits for the last one.
 export function useSaveResponsibilities(employeeId: string) {
   const credentialGetter = useCredentialGetter();
+  const mutationKey = useEmployeesKey()("responsibilities", employeeId);
+  const saving = useIsMutating({ mutationKey }) > 0;
   const { onSettled, ...options } = useEmployeeMutationOptions(employeeId);
-  return useMutation<boolean, Error, (put: PutLines) => Promise<boolean>>({
+  const { mutateAsync } = useMutation<
+    boolean,
+    Error,
+    (put: PutLines) => Promise<boolean>
+  >({
     ...options,
+    mutationKey,
     mutationFn: (save) =>
       save(async (request) => {
         try {
@@ -229,6 +262,7 @@ export function useSaveResponsibilities(employeeId: string) {
         }
       }),
   });
+  return { mutateAsync, saving };
 }
 
 export function useStartEmployee(employeeId: string) {
@@ -239,6 +273,27 @@ export function useStartEmployee(employeeId: string) {
       const client = await getClient(credentialGetter, "sans-api-v1");
       return (await client.post<Employee>(`${employeePath(employeeId)}/start`))
         .data;
+    },
+  });
+}
+
+export function useArchiveEmployee(employee: Employee) {
+  const credentialGetter = useCredentialGetter();
+  const employeeId = employee.employee_id;
+  const readAgain = useReadEmployeeAgain(employeeId);
+  return useMutation<Employee, Error, void>({
+    ...useEmployeeMutationOptions(employeeId),
+    mutationFn: async () => {
+      const client = await getClient(credentialGetter, "sans-api-v1");
+      const { data } = await client.post<Employee>(
+        `${employeePath(employeeId)}/archive`,
+      );
+      storeUnsaved(employeeId, null);
+      return data;
+    },
+    onError: (error) => {
+      showEmployeeError(error, `Couldn't remove ${employee.name}`);
+      readAgain();
     },
   });
 }

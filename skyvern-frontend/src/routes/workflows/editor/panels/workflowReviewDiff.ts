@@ -1280,9 +1280,9 @@ function pushSegment(
 function diffWords(
   before: string,
   after: string,
+  words = /\s+|[\p{L}\p{N}_]+|[^\s\p{L}\p{N}_]/gu,
 ): { before: Array<TextSegment>; after: Array<TextSegment> } {
-  const tokenize = (text: string) =>
-    text.match(/\s+|[\p{L}\p{N}_]+|[^\s\p{L}\p{N}_]/gu) ?? [];
+  const tokenize = (text: string) => text.match(words) ?? [];
   const a = tokenize(before);
   const b = tokenize(after);
   // Only the span between the shared start and end needs the LCS table, which

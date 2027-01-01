@@ -18,6 +18,9 @@ function useSidebarHidden({
   const [searchParams] = useSearchParams();
   const isPhone = useIsBelowMd();
   const employeeTrainingMatch = useMatch("/employees/train/:employeeId");
+  const employeeResponsibilitiesMatch = useMatch(
+    "/employees/:employeeId/responsibilities",
+  );
   const embed = searchParams.get("embed");
   const notFoundVisible = useNotFoundVisible();
   const studioEnabled = useWorkflowStudioEnabled();
@@ -53,7 +56,7 @@ function useSidebarHidden({
   }
 
   return Boolean(
-    (isPhone && employeeTrainingMatch) ||
+    (isPhone && (employeeTrainingMatch || employeeResponsibilitiesMatch)) ||
     (studioEnabled && runStudioMatch) ||
     workflowEditMatch ||
     workflowStudioMatch ||

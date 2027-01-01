@@ -1,10 +1,20 @@
 import { cn } from "@/util/utils";
-import { forwardRef, type ComponentPropsWithoutRef } from "react";
+import {
+  forwardRef,
+  type ComponentPropsWithoutRef,
+  type ReactNode,
+} from "react";
 
-type Props = ComponentPropsWithoutRef<"textarea"> & { value: string };
+type Props = ComponentPropsWithoutRef<"textarea"> & {
+  value: string;
+  copy?: ReactNode;
+};
 
 export const GrowingField = forwardRef<HTMLTextAreaElement, Props>(
-  function GrowingField({ value, placeholder, className, ...props }, ref) {
+  function GrowingField(
+    { value, copy, placeholder, className, ...props },
+    ref,
+  ) {
     return (
       <div className="grid min-w-0 grid-cols-1 supports-[-webkit-touch-callout:none]:-mx-[3px]">
         <div
@@ -15,7 +25,7 @@ export const GrowingField = forwardRef<HTMLTextAreaElement, Props>(
             "text-transparent",
           )}
         >
-          {value || placeholder || "\u200b"}
+          {copy ?? (value || placeholder || "\u200b")}
         </div>
         <textarea
           {...props}

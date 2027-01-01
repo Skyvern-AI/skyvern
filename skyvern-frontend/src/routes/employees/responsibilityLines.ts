@@ -50,6 +50,27 @@ export function sameLines(a: LineLike[], b: LineLike[]): boolean {
   return a.length === b.length && a.every((line, i) => sameWords(line, b[i]!));
 }
 
+// Does this text have the line, below the same heading?
+export function hasLine(lines: LineLike[], line: LineLike): boolean {
+  return lines.some((other) => sameWords(line, other));
+}
+
+// A line that somebody types back word for word is the saved one again.
+export function withSavedIds(
+  saved: SavedLine[],
+  lines: DraftLine[],
+): DraftLine[] {
+  const used = new Set(lines.map((line) => line.id));
+  return lines.map((line) => {
+    const match = saved.find(
+      (other) => !line.id && !used.has(other.id) && sameWords(line, other),
+    );
+    if (!match) return line;
+    used.add(match.id);
+    return { ...line, id: match.id };
+  });
+}
+
 export function tidy(lines: DraftLine[], cursorKey?: string): DraftLine[] {
   const result = HEADINGS.flatMap((heading) => {
     const group = lines.filter((line) => line.heading === heading);
