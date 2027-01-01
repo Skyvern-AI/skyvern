@@ -43,6 +43,7 @@ export const TriggerType = {
   JobRecipeApply: "job_recipe_apply",
   SeoRecipeSubmit: "seo_recipe_submit",
   IntegrationAction: "integration_action",
+  Employee: "employee",
 } as const;
 
 export type TriggerType = (typeof TriggerType)[keyof typeof TriggerType];
