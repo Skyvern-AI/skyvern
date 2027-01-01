@@ -9,7 +9,7 @@ from pathlib import Path
 import pytest
 from typer.testing import CliRunner
 
-from skyvern.cli.setup_commands import _cursor_config_path, _windsurf_config_path, setup_app
+from skyvern.cli.setup_commands import _cursor_config_path, _devin_config_path, _windsurf_config_path, setup_app
 
 _FAKE_ENV = ("test-key", "https://api.skyvern.com")
 
@@ -107,6 +107,7 @@ def test_guided_setup_skips_claude_desktop_without_node_and_prints_bundle_hint(
     monkeypatch.setattr("skyvern.cli.setup_commands._claude_desktop_config_path", lambda: config)
     monkeypatch.setattr("skyvern.cli.setup_commands._is_claude_code_installed", lambda: False)
     monkeypatch.setattr("skyvern.cli.setup_commands._is_cursor_installed", lambda: False)
+    monkeypatch.setattr("skyvern.cli.setup_commands._is_devin_installed", lambda: False)
     monkeypatch.setattr("skyvern.cli.setup_commands._is_windsurf_installed", lambda: False)
     monkeypatch.setattr("skyvern.cli.setup_commands._is_claude_desktop_installed", lambda: True)
     monkeypatch.setattr("skyvern.cli.setup_commands._has_node_runtime", lambda: False)
@@ -135,3 +136,4 @@ def test_windsurf_config_path_uses_windows_home_on_wsl(monkeypatch: pytest.Monke
     monkeypatch.setattr("skyvern.cli.setup_commands.get_windows_appdata_roaming", lambda: roaming_path)
 
     assert _windsurf_config_path() == Path("/mnt/c/Users/alice/.codeium/windsurf/mcp_config.json")
+    assert _devin_config_path() == roaming_path / "devin" / "mcp_config.json"
