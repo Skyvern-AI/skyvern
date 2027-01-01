@@ -69,6 +69,7 @@ from skyvern.forge.sdk.core import skyvern_context
 from skyvern.forge.sdk.core.http_request_authorization import CALL_REDIRECT_POLICY, with_call_redirect_policy
 from skyvern.forge.sdk.db import unstored_run_texts
 from skyvern.forge.sdk.employees.prompt import EmployeePrompt
+from skyvern.forge.sdk.employees.questions import ANSWER, AskFirst
 from skyvern.forge.sdk.executor.run_liveness import run_write_authority
 from skyvern.forge.sdk.integrations.account_fit import block_fit, block_needs, connection_fit
 from skyvern.forge.sdk.integrations.catalog import IntegrationAction, IntegrationEntry, action_released
@@ -79,6 +80,7 @@ from skyvern.forge.sdk.integrations.connected_accounts import (
     settable_connected_account_fields,
 )
 from skyvern.forge.sdk.models import Step, StepStatus
+from skyvern.forge.sdk.schemas.employees import EmployeeEntry, StoredQuestion
 from skyvern.forge.sdk.schemas.files import FileInfo
 from skyvern.forge.sdk.schemas.tasks import Task, TaskStatus
 from skyvern.forge.sdk.schemas.workflow_runs import AgentStepToolCall, WorkflowRunBlock
@@ -279,6 +281,8 @@ class _RunState:
     private_files: bool = False
     approved_destinations: dict[str, AgentStepApprovedDestinations] | None = None
     opted_in: bool = False
+    # Which steps of an employee wait for a person's yes. None for every other agent.
+    ask_first: AskFirst | None = None
 
     @property
     def ending(self) -> Literal["finish", "fail"] | None:
@@ -404,6 +408,9 @@ def _in_turn(
     describe: Callable[[JsonValue], tuple[BlockType | None, JsonValue]] | None = None,
 ) -> Callable[[ToolContext[Any], str], Awaitable[str]]:
     async def ordered(ctx: ToolContext[Any], arguments: str) -> str:
+        line = None
+        if state.ask_first is not None:
+            arguments, line = state.ask_first.take(ctx.tool_name, arguments)
         call_id = ctx.tool_call_id
         async with state.turn:
             await state.turn.wait_for(lambda: call_id not in state.call_order or state.call_order[0] == call_id)
@@ -471,6 +478,16 @@ def _in_turn(
                     state.data_flow_refused += 1
                     status = BlockStatus.skipped
                     return refusal
+                if state.ask_first is not None and (stopped := state.ask_first.stops(ctx.tool_name, arguments, line)):
+                    LOG.info(
+                        "agent_step.ask_first.stopped",
+                        tool=ctx.tool_name,
+                        workflow_run_id=state.workflow_run_id,
+                        workflow_run_block_id=state.workflow_run_block_id,
+                        organization_id=state.organization_id,
+                    )
+                    status = BlockStatus.skipped
+                    return stopped
                 policy = CALL_REDIRECT_POLICY.set(
                     with_call_redirect_policy(_judged_hops(state, *hop_allowed) if hop_allowed else None)
                 )
@@ -753,6 +770,54 @@ def _ending_tool(
         # Strict mode would make every optional property required.
         strict_json_schema=False,
     )
+
+
+def _employees_finish(state: _RunState, ask_first: AskFirst) -> FunctionTool:
+    def record(state: _RunState, answer: dict[str, Any]) -> str:
+        return _record_answer(state, ask_first.stored(answer))
+
+    return _ending_tool("finish", FINISH_DESCRIPTION, ANSWER, state, record)
+
+
+async def _do_approved(
+    state: _RunState, tools: list[FunctionTool], approved: Sequence[StoredQuestion]
+) -> list[EmployeeEntry]:
+    """Do each step that a person has said yes to, at most once, whatever dies, and only while the yes still counts.
+    What came of it is an entry, and this run reads it."""
+    entries = []
+    for question in approved:
+        await _raise_if_run_ended(state)
+        used = await app.DATABASE.employees.use_yes(question, state.workflow_run_id)
+        if used is None:
+            continue
+        if not isinstance(used, EmployeeEntry):
+            done, result = await _call_approved(
+                state, tools, used.tool, json.dumps(used.arguments), f"approved_{question.question_id}"
+            )
+            used = await app.DATABASE.employees.add_step(
+                question, used, state.workflow_run_id, done=done, result=result
+            )
+        entries.append(used)
+    return entries
+
+
+async def _call_approved(
+    state: _RunState, tools: list[FunctionTool], name: str, arguments: str, call_id: str
+) -> tuple[bool, str]:
+    """Whether the step is done, and what the model would have read about its own call."""
+    tool = next((tool for tool in tools if tool.name == name), None)
+    if tool is None:
+        return False, f"There is no tool {name} anymore."
+    before = len(state.trail)
+    context = ToolContext(context=None, tool_name=name, tool_call_id=call_id, tool_arguments=arguments)
+    try:
+        result = await tool.on_invoke_tool(context, arguments)
+    except _RunEnded:
+        raise
+    except Exception as e:
+        return False, f"{type(e).__name__}: {_scrubbed(state, str(e))}"
+    calls = state.trail[before:]
+    return bool(calls) and calls[-1].status == BlockStatus.completed, result
 
 
 def _pseudo_fields(tool: BlockTool) -> set[str]:
@@ -1979,9 +2044,17 @@ async def run_agent_step(
     state.skills = await _skill_session(state)
     if state.skills:
         state.skill_list = f"{SKILL_LIST_HEADER}\n{render_skills_catalog(state.skills)}"
-    finish = _ending_tool("finish", FINISH_DESCRIPTION, block.data_schema, state, _record_answer)
+    finish = (
+        # Not the block's schema: a run that has waited holds an older version of the employee's agent.
+        _employees_finish(state, employee.ask_first)
+        if employee
+        else _ending_tool("finish", FINISH_DESCRIPTION, block.data_schema, state, _record_answer)
+    )
     fail = _ending_tool("fail", *_fail_tool(error_code_mapping), state, _record_failure)
     tools = [*_tools(state), *(_skill_tools(state, state.skills) if state.skills else []), finish, fail]
+    if employee:
+        for tool in tools:
+            tool.params_json_schema = employee.ask_first.with_field(tool.name, tool.params_json_schema)
     run_config = replace(
         run_config,
         tool_not_found_behavior="return_error_to_model",
@@ -2129,9 +2202,14 @@ async def run_agent_step(
 
     try:
         with model_usage_observer(lambda event: costs.append(event.cost or 0.0)), model_attempt_telemetry_scope():
+            if employee:
+                steps = await _do_approved(state, tools, employee.approved)
+                # Not earlier: from here on, a step under "Ask first" needs a new yes.
+                state.ask_first = employee.ask_first
+                prompt = employee.case(steps)
             result = await Runner.run(
                 agent,
-                employee.case if employee else prompt,
+                prompt,
                 max_turns=block.max_turns,
                 run_config=run_config,
                 hooks=hooks,

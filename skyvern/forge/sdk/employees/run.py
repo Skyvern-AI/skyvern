@@ -11,8 +11,9 @@ from pydantic import BaseModel
 from skyvern.forge import app
 from skyvern.forge.sdk.db.enums import WorkflowRunStatus, WorkflowRunTriggerType
 from skyvern.forge.sdk.db.repositories.employees import RunOutcome
+from skyvern.forge.sdk.employees.budget import Month
 from skyvern.forge.sdk.employees.prompt import MAX_ENTRIES, EmployeePrompt, employee_prompt
-from skyvern.forge.sdk.schemas.employees import EMPLOYEE, SKYVERN
+from skyvern.forge.sdk.schemas.employees import EMPLOYEE, SKYVERN, NewQuestion, StoredEmployee
 from skyvern.schemas.workflows import WorkflowStatus
 from skyvern.utils.contained_effects import contained_effect
 
@@ -32,6 +33,9 @@ _STEP_FAILED = re.compile(
 class _Answer(BaseModel):
     said: str
     notes: str
+    # An answer from before there were questions doesn't have these.
+    questions: list[NewQuestion] = []
+    closes: list[str] = []
 
 
 class _Output(BaseModel):
@@ -61,10 +65,22 @@ async def refusal_of_employee_run(workflow: Workflow, workflow_run: WorkflowRun)
         await settle_employee_run(last_run_id, workflow.organization_id)
     if not await employees.has_news(case, workflow_run_id):
         return "Nothing new in this case."
+    if not await app.AGENT_FUNCTION.employees_enabled(workflow.organization_id):
+        # Maybe only the lookup of the flag failed. The job starts the case again once the flag is on.
+        await employees.set_case_waiting(employee, case.case_id)
+        return f"{name} is switched off for this account."
     # A run that has opened its case before goes on, whatever the budget is now.
-    if last_run_id != workflow_run_id and (month := await employees.wait_for_budget(employee, case.case_id)):
+    if last_run_id != workflow_run_id and (month := await wait_for_budget(employee, case.case_id)):
         return f"{name}'s budget for {month.name} is used up."
     return None
+
+
+async def wait_for_budget(employee: StoredEmployee, case_id: str) -> Month | None:
+    """The month whose budget is used up, so the case waits. None if a run may start."""
+    month = await app.DATABASE.employees.wait_for_budget(employee, case_id)
+    if month:
+        app.AGENT_FUNCTION.employee_budget_used_up(employee, month)
+    return month
 
 
 async def open_employee_case(workflow_run_id: str, organization_id: str | None) -> EmployeePrompt | None:
@@ -80,13 +96,14 @@ async def open_employee_case(workflow_run_id: str, organization_id: str | None) 
     organization = await app.DATABASE.organizations.get_organization(run.organization_id)
     if employee is None or case is None or organization is None or case.employee_id != employee.employee_id:
         raise ValueError("The case of this run doesn't belong to the employee who runs it.")
-    earlier, new = await employees.open_case(case, workflow_run_id, earlier=MAX_ENTRIES)
+    earlier, new, questions = await employees.open_case(case, workflow_run_id, earlier=MAX_ENTRIES)
     return employee_prompt(
         employee,
         company=organization.organization_name,
         notes=case.notes,
         earlier=earlier,
         new=new,
+        questions=questions,
         now=datetime.now(UTC),
     )
 
@@ -111,7 +128,14 @@ async def _outcome(run: WorkflowRun, employee_id: str) -> RunOutcome | None:
             run.workflow_id, run.workflow_run_id
         )
         answer = _Output.model_validate(output.value).output
-        return RunOutcome("done", written_by=EMPLOYEE, text=answer.said.strip(), notes=answer.notes.strip())
+        return RunOutcome(
+            "done",
+            written_by=EMPLOYEE,
+            text=answer.said.strip(),
+            notes=answer.notes.strip(),
+            questions=answer.questions,
+            closes=answer.closes,
+        )
     employee = await app.DATABASE.employees.get_employee(run.organization_id, employee_id)
     if employee is None:
         return None

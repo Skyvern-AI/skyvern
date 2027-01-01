@@ -1,5 +1,5 @@
 from dataclasses import dataclass
-from typing import Annotated
+from typing import Annotated, Literal
 
 from fastapi import Depends, HTTPException, Query, Response
 
@@ -8,15 +8,18 @@ from skyvern.forge.sdk.employees import responsibilities, service
 from skyvern.forge.sdk.employees.budget import is_used_up, next_budget_at, this_month
 from skyvern.forge.sdk.routes.routers import base_router
 from skyvern.forge.sdk.schemas.employees import (
+    AnswerRequest,
     ChangeEmployeeRequest,
     Employee,
     EmployeeActivity,
+    EmployeeQuestion,
     EmployeesResponse,
     EntriesResponse,
     EntryResponse,
     MessageRequest,
     SaveResponsibilitiesRequest,
     StoredEmployee,
+    StoredQuestion,
     Suggestion,
     SuggestRequest,
     TrainRequest,
@@ -63,14 +66,22 @@ async def _stored(person: _Person, employee_id: str) -> StoredEmployee:
     return employee
 
 
-async def _to_change(person: _Person, employee_id: str) -> StoredEmployee:
+async def _to_change(person: _Person, employee_id: str, to: Literal["change", "answer"] = "change") -> StoredEmployee:
     employee = await _stored(person, employee_id)
     if not await app.AGENT_FUNCTION.can_change_employee(person.principal, employee.created_by):
-        raise HTTPException(403, f"Only admins and the person who trained {employee.first_name} can change this.")
+        raise HTTPException(403, f"Only admins and the person who trained {employee.first_name} can {to} this.")
     return employee
 
 
-def _activity(employee: StoredEmployee, credits_used: int) -> EmployeeActivity:
+def _too_late(question: StoredQuestion, first_name: str) -> str:
+    if question.status == "expired":
+        return f"Nobody answered in time, so {first_name} has canceled this."
+    if question.status == "replaced":
+        return f"{first_name} doesn't need an answer anymore."
+    return "Somebody has already answered this."
+
+
+def _activity(employee: StoredEmployee, credits_used: int, *, asks: bool, can_answer: bool) -> EmployeeActivity:
     if employee.status == "training":
         return EmployeeActivity(state="training")
     if employee.working:
@@ -83,37 +94,56 @@ def _activity(employee: StoredEmployee, credits_used: int) -> EmployeeActivity:
             text="Waiting for a higher budget",
             until=next_budget_at(employee.monthly_budget_credits, this_month(employee.time_zone)),
         )
+    if asks:
+        return EmployeeActivity(state="waiting", text=None if can_answer else "Waiting for an answer")
     return EmployeeActivity(state="asleep")
 
 
-async def _shown(person: _Person, employees: list[StoredEmployee]) -> list[Employee]:
+async def _shown(person: _Person, employees: list[StoredEmployee]) -> EmployeesResponse:
+    """With the open questions that this person may answer."""
     can_change = {
         user_id: await app.AGENT_FUNCTION.can_change_employee(person.principal, user_id)
         for user_id in {employee.created_by for employee in employees}
     }
     credits_used = await app.DATABASE.employees.credits_used_this_month(person.organization_id, employees)
-    return [
-        Employee(
-            **employee.model_dump(),
-            activity=_activity(employee, credits_used.get(employee.employee_id, 0)),
-            needs=[],
-            credits_used_this_month=credits_used.get(employee.employee_id),
-            company_name=person.company_name,
-            can_change=can_change[employee.created_by],
-        )
-        for employee in employees
-    ]
+    questions = await app.DATABASE.employees.open_questions(
+        person.organization_id, [employee.employee_id for employee in employees]
+    )
+    asking = {question.employee_id for question in questions}
+    may_answer = {employee.employee_id for employee in employees if can_change[employee.created_by]}
+    return EmployeesResponse(
+        employees=[
+            Employee(
+                **employee.model_dump(),
+                activity=_activity(
+                    employee,
+                    credits_used.get(employee.employee_id, 0),
+                    asks=employee.employee_id in asking,
+                    can_answer=employee.employee_id in may_answer,
+                ),
+                needs=[],
+                credits_used_this_month=credits_used.get(employee.employee_id),
+                company_name=person.company_name,
+                can_change=can_change[employee.created_by],
+            )
+            for employee in employees
+        ],
+        questions=[_shown_question(question) for question in questions if question.employee_id in may_answer],
+    )
+
+
+def _shown_question(question: StoredQuestion) -> EmployeeQuestion:
+    return EmployeeQuestion(**question.model_dump(), can_answer=True)
 
 
 async def _newest(person: _Person, employee_id: str) -> Employee:
-    [employee] = await _shown(person, [await _stored(person, employee_id)])
+    [employee] = (await _shown(person, [await _stored(person, employee_id)])).employees
     return employee
 
 
 @base_router.get("/employees", include_in_schema=False)
 async def list_employees(person: Person) -> EmployeesResponse:
-    employees = await app.DATABASE.employees.list_employees(person.organization_id)
-    return EmployeesResponse(employees=await _shown(person, employees), questions=[])
+    return await _shown(person, await app.DATABASE.employees.list_employees(person.organization_id))
 
 
 @base_router.post("/employees", include_in_schema=False)
@@ -144,7 +174,7 @@ async def save_employee_responsibilities(
         raise HTTPException(409, {"message": message, "employee": newest.model_dump(mode="json")})
     # The newest version may be a colleague's by now, and the page would take it for its own.
     employee.responsibilities = saved
-    [shown] = await _shown(person, [employee])
+    [shown] = (await _shown(person, [employee])).employees
     return shown
 
 
@@ -179,15 +209,36 @@ async def archive_employee(employee_id: str, person: Person) -> Employee:
 
 @base_router.post("/employees/{employee_id}/messages", include_in_schema=False)
 async def send_employee_message(employee_id: str, request: MessageRequest, person: Person) -> EntryResponse:
-    employee = await _stored(person, employee_id)
-    return EntryResponse(entry=await service.send_message(employee, person.user_id, request))
+    if request.question_id:
+        employee, may_answer = await _to_change(person, employee_id, "answer"), True
+    else:
+        employee = await _stored(person, employee_id)
+        may_answer = await app.AGENT_FUNCTION.can_change_employee(person.principal, employee.created_by)
+    entry = await service.send_message(employee, person.user_id, request, may_answer=may_answer)
+    return EntryResponse(entry=entry)
+
+
+@base_router.post("/employee-questions/{question_id}/answer", include_in_schema=False)
+async def answer_employee_question(question_id: str, request: AnswerRequest, person: Person) -> EmployeeQuestion:
+    question = await app.DATABASE.employees.get_question(person.organization_id, question_id)
+    if question is None:
+        raise HTTPException(404, "There's no such question.")
+    employee = await _to_change(person, question.employee_id, "answer")
+    if question.kind == "free":
+        raise HTTPException(422, "Answer this question in words.")
+    question, counts = await service.answer(employee, question, request.answer, person.user_id)
+    shown = _shown_question(question)
+    if not counts:
+        message = _too_late(question, employee.first_name)
+        raise HTTPException(409, {"message": message, "question": shown.model_dump(mode="json")})
+    return shown
 
 
 @base_router.get("/employees/{employee_id}/entries", include_in_schema=False)
 async def list_employee_entries(
     employee_id: str,
     person: Person,
-    limit: Annotated[int, Query(ge=1)] = 50,
+    limit: Annotated[int, Query(ge=1, le=100)] = 50,
     before: str | None = None,
     after: str | None = None,
 ) -> EntriesResponse:
