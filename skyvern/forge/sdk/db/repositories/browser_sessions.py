@@ -1423,6 +1423,19 @@ class BrowserSessionsRepository(BaseRepository):
             )
             await session.commit()
 
+    @db_operation("set_current_target_id")
+    async def set_current_target_id(self, session_id: str, organization_id: str, current_target_id: str) -> None:
+        """Name the tab in which the session's next run starts. A run names its own when it releases the session."""
+        async with self.Session() as session:
+            await session.execute(
+                update(PersistentBrowserSessionModel)
+                .where(PersistentBrowserSessionModel.persistent_browser_session_id == session_id)
+                .where(PersistentBrowserSessionModel.organization_id == organization_id)
+                .where(PersistentBrowserSessionModel.deleted_at.is_(None))
+                .values(current_target_id=current_target_id)
+            )
+            await session.commit()
+
     @db_operation("mark_persistent_browser_session_close_requested")
     async def mark_persistent_browser_session_close_requested(
         self, session_id: str, organization_id: str, close_requested_at: datetime | None = None

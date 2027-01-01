@@ -101,6 +101,7 @@ LOG = structlog.get_logger()
 
 action_wrap = SkyvernPage.action_wrap
 
+_TAB_TO_FRONT_TIMEOUT_SECONDS = 2
 _SCRIPT_SCRAPED_PAGES: weakref.WeakKeyDictionary[object, ScrapedPage] = weakref.WeakKeyDictionary()
 
 
@@ -110,6 +111,24 @@ def _get_scraped_page(page: object) -> ScrapedPage:
 
 def _set_scraped_page(page: object, scraped_page: ScrapedPage) -> None:
     _SCRIPT_SCRAPED_PAGES[page] = scraped_page
+
+
+async def _work_in_named_tab(browser_state: BrowserState, context: skyvern_context.SkyvernContext) -> None:
+    """Keep an inline action in the tab at the address that its request names, else in the working page."""
+    page = await browser_state.get_working_page(prune_excess_pages=False)
+    if page is None:
+        return
+    tabs = await browser_state.list_valid_pages(max_pages=0)
+    if page.url != context.inline_action_url:
+        page = next((tab for tab in reversed(tabs) if tab.url == context.inline_action_url), page)
+    context.inline_action_page = page
+    if len(tabs) > 1 and not context.inline_action_keeps_front:
+        # Chrome draws only the tab in front: a screenshot of any other one waits until it times out.
+        try:
+            async with asyncio.timeout(_TAB_TO_FRONT_TIMEOUT_SECONDS):
+                await page.bring_to_front()
+        except Exception:
+            LOG.debug("Failed to bring the named tab to front", exc_info=True)
 
 
 def _redact_termination_payload(
@@ -261,6 +280,9 @@ class ScriptSkyvernPage(SkyvernPage):
     ) -> ScrapedPage:
         # initialize browser state
         browser_state = await cls._get_or_create_browser_state(browser_session_id=browser_session_id, url=url)
+        context = skyvern_context.current()
+        if context is not None and context.inline_action_url:
+            await _work_in_named_tab(browser_state, context)
         return await browser_state.scrape_website(
             url="",
             cleanup_element_tree=app.AGENT_FUNCTION.cleanup_element_tree_factory(

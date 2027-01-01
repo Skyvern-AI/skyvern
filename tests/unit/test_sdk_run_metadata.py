@@ -939,12 +939,14 @@ async def test_connect_to_cloud_browser_session_threads_app_url(monkeypatch: pyt
         browser_session_id="pbs_123",
         browser_address="wss://cdp.example.test",
         app_url="https://app.example.test/browser-sessions/pbs_123",
+        runnable_id="wr_123",
     )
 
     browser = await client._connect_to_cloud_browser_session(browser_session)
 
     assert browser.app_url == "https://app.example.test/browser-sessions/pbs_123"
     assert browser.browser_session_id == "pbs_123"
+    assert browser._runnable_id == "wr_123"
 
 
 @pytest.mark.asyncio
@@ -972,6 +974,7 @@ async def test_connect_to_cloud_browser_session_hands_downloads_back_to_the_brow
         browser_session_id="pbs_123",
         browser_address="wss://cdp.example.test",
         app_url="https://app.example.test/browser-sessions/pbs_123",
+        runnable_id=None,
     )
 
     await client._connect_to_cloud_browser_session(browser_session)

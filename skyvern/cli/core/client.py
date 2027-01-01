@@ -99,7 +99,14 @@ class _LoopbackSkyvern(Skyvern):
     async def run_sdk_action(
         self, *, request_options: RequestOptions | None = None, **kwargs: Any
     ) -> RunSdkActionResponse:
+        from .session_manager import get_current_session  # noqa: PLC0415 — circular import
+
         options: RequestOptions = {"timeout_in_seconds": LOOPBACK_SDK_ACTION_TIMEOUT_SECONDS, **(request_options or {})}
+        if get_current_session().stored_tabs is not None:
+            options["additional_headers"] = {
+                **options.get("additional_headers", {}),
+                "x-skyvern-use-tab-at-url": "true",
+            }
         return await super().run_sdk_action(request_options=options, **kwargs)
 
     async def _get_playwright(self) -> Playwright:

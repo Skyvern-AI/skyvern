@@ -1,9 +1,9 @@
 import asyncio
 from contextlib import suppress
-from typing import Any
+from typing import Annotated, Any
 
 import structlog
-from fastapi import Depends, HTTPException, status
+from fastapi import Depends, Header, HTTPException, status
 
 from skyvern.core.script_generations.real_skyvern_page_ai import RealSkyvernPageAi
 from skyvern.core.script_generations.script_skyvern_page import ScriptSkyvernPage
@@ -121,6 +121,7 @@ async def run_sdk_action(
     action_request: RunSdkActionRequest,
     organization: Organization = Depends(org_auth_service.get_current_org),
     user_id: str | None = Depends(org_auth_service.get_current_user_id_or_none),
+    x_skyvern_use_tab_at_url: Annotated[bool, Header(include_in_schema=False)] = False,
 ) -> RunSdkActionResponse:
     """Execute a single SDK action with the specified parameters."""
     # The whole action runs on this process's event loop, so the cap is taken before any database
@@ -132,13 +133,16 @@ async def run_sdk_action(
         except TaskTerminationError:
             raise HTTPException(status_code=status.HTTP_402_PAYMENT_REQUIRED, detail="Not enough credit balance.")
         with unstored_run_texts.forgotten_at_exit():
-            return await _run_sdk_action(action_request, organization, created_by=user_id)
+            return await _run_sdk_action(
+                action_request, organization, created_by=user_id, use_tab_at_url=x_skyvern_use_tab_at_url
+            )
 
 
 async def _run_sdk_action(
     action_request: RunSdkActionRequest,
     organization: Organization,
     created_by: str | None = None,
+    use_tab_at_url: bool = False,
 ) -> RunSdkActionResponse:
     LOG.info(
         "Running SDK action",
@@ -152,10 +156,13 @@ async def _run_sdk_action(
     action = action_request.action
 
     # Check session ownership before storing a task so a failed lookup leaves no unfinished task.
-    if browser_session_id and not await app.DATABASE.browser_sessions.get_persistent_browser_session(
-        browser_session_id, organization_id
-    ):
-        raise BrowserSessionNotFound(browser_session_id)
+    browser_session = None
+    if browser_session_id:
+        browser_session = await app.DATABASE.browser_sessions.get_persistent_browser_session(
+            browser_session_id, organization_id
+        )
+        if not browser_session:
+            raise BrowserSessionNotFound(browser_session_id)
 
     # Use existing workflow_run_id if provided, otherwise create a new one
     created_workflow_run = not action_request.workflow_run_id
@@ -306,6 +313,8 @@ async def _run_sdk_action(
                 is_sdk_inline_action=True,
                 workflow_run_minted_by_sdk_action=run_minted_by_sdk_action,
                 recorded_task_id=task.task_id,
+                inline_action_url=action_request.url if use_tab_at_url else None,
+                inline_action_keeps_front=browser_session is not None and browser_session.runnable_id is not None,
             )
         )
         hold_context_to_us_only(organization)
@@ -544,6 +553,8 @@ async def _run_sdk_action(
             )
             raise
         finally:
+            # The run's live picture keeps this context after the answer.
+            action_context.inline_action_url = action_context.inline_action_page = None
             recording = _end_sdk_action_recording(
                 action_context.recorded_browser_state, step, workflow_run.workflow_run_id
             )
