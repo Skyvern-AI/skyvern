@@ -49,12 +49,18 @@ def max_timeout_exceeded_warning(requested_timeout_minutes: int) -> str:
     )
 
 
-def max_lifetime_exceeded_warning(requested_additional_minutes: int, granted_minutes: int) -> str:
-    """Warning returned when an extend request asked for more than the remaining headroom."""
+def max_lifetime_exceeded_warning(
+    requested_additional_minutes: int, granted_minutes: int, lifetime_minutes: int | None
+) -> str:
+    """Warning returned when an extend request asked for more than the session's remaining headroom."""
+    lifetime = (
+        f"this session's maximum lifetime of {lifetime_minutes} minutes"
+        if lifetime_minutes and lifetime_minutes < MAX_EXTENDED_TIMEOUT
+        else f"the maximum session lifetime of {MAX_EXTENDED_TIMEOUT} minutes ({MAX_EXTENDED_TIMEOUT // 60} hours)"
+    )
     return (
         f"Requested an extension of {requested_additional_minutes} minutes, but only {granted_minutes} minutes "
-        f"remained under the maximum session lifetime of {MAX_EXTENDED_TIMEOUT} minutes "
-        f"({MAX_EXTENDED_TIMEOUT // 60} hours); this session was extended by {granted_minutes} minutes. "
+        f"remained under {lifetime}; this session was extended by {granted_minutes} minutes. "
         f"{MAX_TIMEOUT_EXCEEDED_MESSAGE}"
     )
 
@@ -106,7 +112,6 @@ def seconds_until_expiry(
     idle_timeout_seconds: float,
     max_lifetime_seconds: float = MAX_LIFETIME_SECONDS,
     activity_extends_deadline: bool = True,
-    budget_may_lift_cap: bool = False,
 ) -> float:
     """Remaining lifetime under the base, activity, and hard-cap deadlines.
 
@@ -114,10 +119,8 @@ def seconds_until_expiry(
     served. Infrastructure that pins a session's end at provisioning serves no later one, so
     counting its activity lease reports time the browser will not be alive for (SKY-15044).
 
-    ``max_lifetime_seconds`` is the hard cap for a session that was never extended. With
-    ``budget_may_lift_cap`` a budget above it raises the cap with it, up to the extended maximum.
-    Only first-party infrastructure can serve an extension, so a caller opts in only where the
-    session is known to run there; everywhere else an oversized budget buys nothing past the cap.
+    ``max_lifetime_seconds`` is the hard cap for a session that was never extended. A budget above it
+    raises the cap with it, up to the extended maximum: only an extension the session accepted writes one.
     """
     lease_remaining_seconds = base_timeout_seconds - seconds_since_start
     if activity_extends_deadline and seconds_since_last_activity is not None:
@@ -125,11 +128,7 @@ def seconds_until_expiry(
             lease_remaining_seconds,
             idle_timeout_seconds - seconds_since_last_activity,
         )
-    hard_cap_seconds = (
-        lifetime_cap_seconds(base_timeout_seconds, floor_seconds=max_lifetime_seconds)
-        if budget_may_lift_cap
-        else max_lifetime_seconds
-    )
+    hard_cap_seconds = lifetime_cap_seconds(base_timeout_seconds, floor_seconds=max_lifetime_seconds)
     return min(lease_remaining_seconds, hard_cap_seconds - seconds_since_start)
 
 
@@ -140,7 +139,6 @@ def session_is_active(
     seconds_since_last_activity: float | None,
     idle_timeout_seconds: float,
     max_lifetime_seconds: float = MAX_LIFETIME_SECONDS,
-    budget_may_lift_cap: bool = False,
 ) -> bool:
     """Whether a persistent browser session should still be treated as alive.
 
@@ -148,8 +146,7 @@ def session_is_active(
     keeps seeing activity (every client CDP command refreshes its last-activity mark),
     idling out ``idle_timeout_seconds`` after the last one. A hard lifetime cap
     overrides both so an actively-driven session cannot be renewed forever; only an
-    explicit extension lifts that cap, never past ``MAX_EXTENDED_LIFETIME_SECONDS``, and
-    only where the caller passes ``budget_may_lift_cap`` for first-party infrastructure.
+    explicit extension lifts that cap, never past ``MAX_EXTENDED_LIFETIME_SECONDS``.
 
     Inputs are elapsed durations in seconds so the wall-clock connect gate and the
     monotonic worker loop can share one policy. ``seconds_since_last_activity`` is
@@ -163,7 +160,6 @@ def session_is_active(
             seconds_since_last_activity=seconds_since_last_activity,
             idle_timeout_seconds=idle_timeout_seconds,
             max_lifetime_seconds=max_lifetime_seconds,
-            budget_may_lift_cap=budget_may_lift_cap,
         )
         > 0
     )
