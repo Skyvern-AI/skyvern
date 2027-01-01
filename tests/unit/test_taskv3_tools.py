@@ -8323,7 +8323,14 @@ _SIGNED_LINK = f"https://files.example.test/report.pdf?X-Amz-Signature={'5f' * 3
             ),
             _CONFIRMATION,
         ),
-        (f"<div>{_CONFIRMATION}</div><p data-at='on the screen'>{_CONFIRMATION * 20}</p>", _CONFIRMATION),
+        (f"<div>{_CONFIRMATION}</div><p data-at='on the screen'>{_CONFIRMATION * 7}</p>", _CONFIRMATION),
+        (
+            (
+                f"<div>{_CONFIRMATION}</div><div style='height:2000px'></div>"
+                "<iframe data-at='below the screen' srcdoc='<p>Row 3</p>'>Row 3</iframe>"
+            ),
+            _CONFIRMATION,
+        ),
         (
             (
                 f"<div>{_CONFIRMATION}</div><div><label><input type=checkbox>Call me</label>"
@@ -8398,7 +8405,7 @@ _SIGNED_LINK = f"https://files.example.test/report.pdf?X-Amz-Signature={'5f' * 3
             ),
             _CONFIRMATION,
         ),
-        (f"<p>{'a' * 900}</p>", skyvern_context.MODEL_HIDDEN_UNCHECKED_PLACEHOLDER),
+        (f"<p>{'a' * 300}</p>", skyvern_context.MODEL_HIDDEN_UNCHECKED_PLACEHOLDER),
         (
             "<div>Your request was submitted. Confirmation number 700739</div>",
             f"Your request was submitted. Confirmation number 700{skyvern_context.MODEL_HIDDEN_PART_PLACEHOLDER}",
@@ -8418,7 +8425,8 @@ _SIGNED_LINK = f"https://files.example.test/report.pdf?X-Amz-Signature={'5f' * 3
         "beside-a-box-that-scrolls",
         "in-a-body-that-scrolls",
         "on-a-page-that-does-not-scroll",
-        "in-a-text-of-more-than-900-characters",
+        "beside-a-text-of-more-than-300-characters",
+        "beside-a-frame-below-the-screen",
         "beside-a-block-with-only-a-label-on-the-screen",
         "beside-rows-that-take-clicks-past-the-element-limit",
         "beside-a-section-that-is-not-laid-out-yet",
