@@ -140,17 +140,29 @@ def test_seconds_until_expiry_is_capped_by_max_lifetime() -> None:
     )
 
 
-def test_an_extended_budget_lifts_the_hard_cap() -> None:
-    # A budget only exceeds the creation cap through an extension the session accepted, so every gate follows it.
+def test_an_extended_budget_lifts_the_hard_cap_only_where_the_caller_allows_it() -> None:
+    # A budget only exceeds the creation cap through an extension, and only a pod can serve one, so
+    # the lift is opt-in: first-party gates follow the mirrored budget past 4h, and a vendor row
+    # carrying an oversized budget still ends at the cap.
     extended = MAX_EXTENDED_LIFETIME_SECONDS - 30 * 60
 
-    assert _active(seconds_since_start=_CAP + 1, base_timeout_seconds=extended, idle_timeout_seconds=extended) is True
+    assert (
+        _active(
+            seconds_since_start=_CAP + 1,
+            base_timeout_seconds=extended,
+            idle_timeout_seconds=extended,
+            budget_may_lift_cap=True,
+        )
+        is True
+    )
+    assert _active(seconds_since_start=_CAP + 1, base_timeout_seconds=extended, idle_timeout_seconds=extended) is False
     assert (
         seconds_until_expiry(
             seconds_since_start=_CAP,
             base_timeout_seconds=extended,
             seconds_since_last_activity=None,
             idle_timeout_seconds=extended,
+            budget_may_lift_cap=True,
         )
         == extended - _CAP
     )
@@ -167,6 +179,7 @@ def test_the_lifted_cap_never_exceeds_the_extended_maximum() -> None:
             base_timeout_seconds=runaway,
             seconds_since_last_activity=0,
             idle_timeout_seconds=runaway,
+            budget_may_lift_cap=True,
         )
         == 30
     )
@@ -179,14 +192,12 @@ def test_creation_is_capped_so_only_an_extension_can_exceed_the_creation_cap() -
 
 
 def test_max_lifetime_exceeded_warning_states_the_request_and_the_grant() -> None:
-    warning = max_lifetime_exceeded_warning(90, 20, 239)
+    warning = max_lifetime_exceeded_warning(90, 20)
 
     assert "90 minutes" in warning
     assert "20 minutes" in warning
-    assert "239 minutes" in warning
-    assert str(MAX_EXTENDED_TIMEOUT) not in warning
+    assert str(MAX_EXTENDED_TIMEOUT) in warning
     assert MAX_TIMEOUT_EXCEEDED_MESSAGE in warning
-    assert "lifetime of 360 minutes (6 hours)" in max_lifetime_exceeded_warning(90, 20, MAX_EXTENDED_TIMEOUT)
 
 
 async def _create_session(timeout: int | None) -> tuple[MagicMock, BrowserSessionResponse]:
