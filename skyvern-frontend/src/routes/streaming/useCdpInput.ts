@@ -410,7 +410,7 @@ export function useCdpInput({
         // An embed can replace an expired pass while the socket reconnects.
         if (
           FINAL_CLOSE_CODES.has(event.code) &&
-          !(autoControl && event.code === 4403)
+          !(autoControl && (event.code === 1002 || event.code === 4403))
         ) {
           setControlledUrl(null);
           // The picture itself says that the browser is gone, and a refresh does not bring it back.

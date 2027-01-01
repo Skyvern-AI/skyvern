@@ -604,8 +604,10 @@ export type CredentialGetter = () => Promise<string | null>;
 
 // A keepalive request is the one kind the browser finishes after the page is gone; an Axios call
 // started during page teardown is cancelled with it.
-export async function deleteUploadedFileOnPageExit(
-  fileId: string,
+async function requestOnPageExit(
+  url: string,
+  method: "DELETE" | "PUT",
+  body?: unknown,
 ): Promise<boolean> {
   const headers: Record<string, string> = { "x-user-agent": "skyvern-ui" };
   const authorization =
@@ -617,15 +619,34 @@ export async function deleteUploadedFileOnPageExit(
   if (apiKey) {
     headers["X-API-Key"] = apiKey;
   }
+  if (body !== undefined) {
+    headers["Content-Type"] = "application/json";
+  }
   try {
-    const response = await fetch(
-      `${apiSansApiV1BaseUrl}/files/${encodeURIComponent(fileId)}`,
-      { method: "DELETE", headers, keepalive: true },
-    );
+    const response = await fetch(url, {
+      method,
+      headers,
+      body: JSON.stringify(body),
+      keepalive: true,
+    });
     return response.ok;
   } catch {
     return false;
   }
+}
+
+export function deleteUploadedFileOnPageExit(fileId: string): Promise<boolean> {
+  return requestOnPageExit(
+    `${apiSansApiV1BaseUrl}/files/${encodeURIComponent(fileId)}`,
+    "DELETE",
+  );
+}
+
+export async function putOnPageExit(
+  path: string,
+  body: unknown,
+): Promise<void> {
+  await requestOnPageExit(`${apiSansApiV1BaseUrl}${path}`, "PUT", body);
 }
 
 export {

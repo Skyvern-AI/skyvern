@@ -1,0 +1,216 @@
+[
+  {
+    "id": "order_entry_specialist",
+    "kind": "Operations",
+    "name": "Order entry specialist",
+    "works_in": "Works in your order inbox and factory sales portal",
+    "card": [
+      "Enters purchase orders",
+      "Checks part revisions",
+      "Checks requested ship dates"
+    ],
+    "lines": [
+      {
+        "heading": "does",
+        "text": "Read the customer's attached purchase order and enter part numbers, quantities and ship dates into a draft sales order"
+      },
+      {
+        "heading": "does",
+        "text": "Compare each part revision and unit price with the current customer agreement on the sales website"
+      },
+      {
+        "heading": "does",
+        "text": "Check requested dates against the production schedule and draft an acknowledgment listing any dates that need confirmation"
+      },
+      {
+        "heading": "asks_first",
+        "text": "Before releasing an order to production or confirming a ship date"
+      },
+      {
+        "heading": "never",
+        "text": "Override a price or substitute a part"
+      }
+    ]
+  },
+  {
+    "id": "production_buyer",
+    "kind": "Purchasing",
+    "name": "Production buyer",
+    "works_in": "Works in your planning system and supplier inbox",
+    "card": [
+      "Finds parts running short",
+      "Checks supplier lead times",
+      "Drafts rush requests"
+    ],
+    "lines": [
+      {
+        "heading": "does",
+        "text": "Every morning, open the factory shortage report and list missing parts against the work orders that need them"
+      },
+      {
+        "heading": "does",
+        "text": "Compare supplier confirmations in email with the dates on open purchase orders and flag late components"
+      },
+      {
+        "heading": "does",
+        "text": "Draft a request to each affected supplier with the part number, quantity and date the production schedule requires"
+      },
+      {
+        "heading": "asks_first",
+        "text": "Before agreeing to a rush fee or revising an order"
+      },
+      {
+        "heading": "asks_first",
+        "text": "Before writing to a new supplier"
+      },
+      {
+        "heading": "never",
+        "text": "Approve alternative materials"
+      }
+    ]
+  },
+  {
+    "id": "supplier_quality_specialist",
+    "kind": "Compliance",
+    "name": "Supplier quality specialist",
+    "works_in": "Works in supplier files and your receiving portal",
+    "card": [
+      "Checks material certificates",
+      "Matches lot numbers",
+      "Flags missing test reports"
+    ],
+    "lines": [
+      {
+        "heading": "does",
+        "text": "Read certificates attached to supplier emails and match part and lot numbers to receiving records on the plant website"
+      },
+      {
+        "heading": "does",
+        "text": "Compare each lot's test report with the required fields in the supplier checklist and mark missing results"
+      },
+      {
+        "heading": "does",
+        "text": "Save document references in the receiving record and draft a request for corrected paperwork when numbers differ"
+      },
+      {
+        "heading": "asks_first",
+        "text": "Before contacting a new supplier or accepting revised documentation"
+      },
+      {
+        "heading": "never",
+        "text": "Release a lot for production"
+      },
+      {
+        "heading": "never",
+        "text": "Certify material quality"
+      }
+    ]
+  },
+  {
+    "id": "warranty_specialist",
+    "kind": "Customer service",
+    "name": "Warranty specialist",
+    "works_in": "Works in your warranty portal and parts catalog",
+    "card": [
+      "Checks warranty claims",
+      "Matches serial numbers",
+      "Finds replacement parts"
+    ],
+    "lines": [
+      {
+        "heading": "does",
+        "text": "Read the receipt and repair report attached to each dealer claim and compare serial numbers with the product registration"
+      },
+      {
+        "heading": "does",
+        "text": "Find the purchase date and warranty period on the product website and flag conflicting dates for the reviewer"
+      },
+      {
+        "heading": "does",
+        "text": "Look up the requested part in the inventory portal and draft a dealer reply with availability and missing documents"
+      },
+      {
+        "heading": "asks_first",
+        "text": "Before sending a dealer reply or ordering a replacement"
+      },
+      {
+        "heading": "never",
+        "text": "Approve or deny a warranty claim"
+      },
+      {
+        "heading": "never",
+        "text": "Diagnose a product fault"
+      }
+    ]
+  },
+  {
+    "id": "customer_quality_engineer",
+    "kind": "Operations",
+    "name": "Customer quality engineer",
+    "works_in": "Works in customer portals and your quality log",
+    "card": [
+      "Checks customer scorecards",
+      "Flags new defect reports",
+      "Tracks response deadlines"
+    ],
+    "lines": [
+      {
+        "heading": "does",
+        "text": "Every Monday, check buyer portals and record the latest defect counts and delivery ratings in the quality log"
+      },
+      {
+        "heading": "does",
+        "text": "Match each new complaint in the portal to the part number and shipment in the log and record the customer's deadline"
+      },
+      {
+        "heading": "does",
+        "text": "Compare this month's defect counts with last month's log and email the assigned engineers any increases and overdue responses"
+      },
+      {
+        "heading": "asks_first",
+        "text": "Before sending a customer report or closing a complaint"
+      },
+      {
+        "heading": "never",
+        "text": "Certify a fix or accept liability"
+      }
+    ]
+  },
+  {
+    "id": "production_planner",
+    "kind": "Operations",
+    "name": "Production planner",
+    "works_in": "Works in your factory portal and planning sheet",
+    "card": [
+      "Checks work order dates",
+      "Spots overloaded lines",
+      "Prepares schedule changes"
+    ],
+    "lines": [
+      {
+        "heading": "does",
+        "text": "Every afternoon, copy open work orders, run times and due dates from the factory portal into your planning sheet"
+      },
+      {
+        "heading": "does",
+        "text": "Compare booked hours with line capacity and use the factory availability report to mark jobs missing materials in the sheet"
+      },
+      {
+        "heading": "does",
+        "text": "Use the priority list in the sheet to draft a revised sequence and email the planner the affected ship dates"
+      },
+      {
+        "heading": "asks_first",
+        "text": "Before releasing a work order or changing the live schedule"
+      },
+      {
+        "heading": "never",
+        "text": "Override a quality hold"
+      },
+      {
+        "heading": "never",
+        "text": "Assign overtime to workers"
+      }
+    ]
+  }
+]
