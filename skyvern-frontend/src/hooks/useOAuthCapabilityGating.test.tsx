@@ -130,6 +130,8 @@ it.each([
       getMock.mockResolvedValue({
         data: {
           credentials: [{ id: "own", is_shared: false, can_share: true }],
+          gmail_organize_available: true,
+          connected_by_you: { own: true },
         },
       });
       const { result: google } = renderHook(() => useGoogleOAuthCredentials(), {
@@ -146,8 +148,14 @@ it.each([
         google.current.setSharingAsync({ credentialId: "own", shared: true }),
       );
       await waitFor(() => expect(google.current.error).toBeTruthy());
+      expect(google.current.gmailOrganizeAvailable).toBe(true);
       expect(google.current.credentials).toMatchObject([
-        { is_shared: true, can_share: false, can_make_personal: false },
+        {
+          is_shared: true,
+          can_share: false,
+          can_make_personal: false,
+          connected_by_you: true,
+        },
       ]);
       const shows = (is_shared: boolean) =>
         waitFor(() =>
@@ -195,10 +203,9 @@ it.each([
       const reload = google.current.refetchCredentials();
       otherTab.postMessage({ sharedId: "own" });
       await act(async () =>
-        expect((await reload).data).toMatchObject([
-          { id: "own" },
-          { id: "new" },
-        ]),
+        expect((await reload).data).toMatchObject({
+          credentials: [{ id: "own" }, { id: "new" }],
+        }),
       );
       otherTab.close();
       return;
@@ -433,9 +440,13 @@ it.each([
 ])(
   "blocks %s OAuth mutations for Members but retains credential listing",
   async (_provider, useHook, listPath) => {
-    getMock.mockResolvedValue({ data: { credentials: [] } });
+    getMock.mockResolvedValue({
+      data: { credentials: [], gmail_organize_available: false },
+    });
 
-    const { result } = renderHook(() => useHook(), { wrapper: makeWrapper() });
+    const { result, unmount } = renderHook(() => useHook(), {
+      wrapper: makeWrapper(),
+    });
 
     await waitFor(() => expect(getMock).toHaveBeenCalledWith(listPath));
     // The card of a new account that waits behind a dialog survives the start of another sign-in.
@@ -464,6 +475,80 @@ it.each([
     expect(patchMock).not.toHaveBeenCalled();
     expect(deleteMock).not.toHaveBeenCalled();
     if (_provider === "Microsoft") return;
+
+    await waitFor(() =>
+      expect(result.current).toMatchObject({
+        credentials: [],
+        gmailOrganizeAvailable: false,
+      }),
+    );
+    unmount();
+    const otherTab = new BroadcastChannel("skyvern:google-oauth-credentials");
+    const list = (is_shared: boolean, credential_name = "Reports") => ({
+      data: { credentials: [{ id: "own", is_shared, credential_name }] },
+    });
+    deleteMock.mockResolvedValue({});
+    for (const change of [{ sharedId: "own" }, "invalidate", "disconnect"]) {
+      const queryClient = new QueryClient({
+        defaultOptions: { queries: { retry: false } },
+      });
+      const wrapper = makeWrapper(
+        withCapability("google_oauth.delete"),
+        queryClient,
+      );
+      const { result: here } = renderHook(
+        () => useGoogleOAuthCredentials({ enabled: false }),
+        { wrapper },
+      );
+      const makeChange = () =>
+        change === "disconnect"
+          ? here.current.deleteCredential("another")
+          : otherTab.postMessage(change);
+      let finishOld!: () => void;
+      const holdOldAnswer = () =>
+        getMock.mockReturnValueOnce(
+          new Promise((resolve) => {
+            finishOld = () => resolve(list(false));
+          }),
+        );
+      holdOldAnswer();
+      getMock.mockImplementationOnce(async () => {
+        finishOld();
+        return list(true);
+      });
+      const shown = new Set<boolean | undefined>();
+      const first = renderHook(
+        () => {
+          const google = useGoogleOAuthCredentials();
+          if (!google.isLoading) shown.add(google.credentials[0]?.is_shared);
+          return google;
+        },
+        { wrapper },
+      );
+      expect(first.result.current.isLoading).toBe(true);
+      expect(first.result.current.gmailOrganizeAvailable).toBeUndefined();
+      makeChange();
+      await waitFor(() =>
+        expect(first.result.current.credentials[0]?.is_shared).toBe(true),
+      );
+      expect(shown).toEqual(new Set([true]));
+      // A list that leaves the screen while it loads learns of the change as well.
+      holdOldAnswer();
+      void first.result.current.refetchCredentials();
+      first.unmount();
+      makeChange();
+      await waitFor(() => expect(queryClient.isFetching()).toBe(0));
+      finishOld();
+      getMock.mockResolvedValueOnce(list(true, "Reports 2027"));
+      const back = renderHook(() => useGoogleOAuthCredentials(), { wrapper });
+      await waitFor(() => expect(back.result.current.isFetching).toBe(false));
+      expect(back.result.current.credentials[0]).toMatchObject({
+        is_shared: true,
+        credential_name: "Reports 2027",
+      });
+      back.unmount();
+    }
+    otherTab.close();
 
     postMock.mockResolvedValue({ data: {} });
     for (const signInWindow of [true, false]) {
