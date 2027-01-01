@@ -36,6 +36,7 @@ import { useCredentialGetter } from "@/hooks/useCredentialGetter";
 import { useLogging } from "@/hooks/useLogging";
 import { flushBufferedEditorEdits } from "@/hooks/useDeferredLockedEdit";
 import { toBackendYaml } from "@/util/backendYaml";
+import type { AppNode } from "@/routes/workflows/editor/nodes";
 import { buildWorkflowSaveRequest } from "@/routes/workflows/editor/workflowYamlDocument";
 import { YamlCommitError } from "@/routes/workflows/editor/workflowVersionFromSaveData";
 import {
@@ -63,6 +64,8 @@ type SaveData = {
 
 type WorkflowHasChangesStore = {
   getSaveData: () => SaveData | null;
+  // The draft's steps, which Save checks while no canvas holds them.
+  draftNodes: Array<AppNode>;
   hydrateSavedSettings:
     | ((
         workflow: WorkflowApiResponse,
@@ -97,7 +100,10 @@ type WorkflowHasChangesStore = {
   editorHasBlocks: boolean | null;
   // Whether the mounted editor canvas has a computer_use node (nested ones too); null when no editor is mounted.
   editorHasComputerUseBlock: boolean | null;
-  setGetSaveData: (getSaveData: () => SaveData) => void;
+  setGetSaveData: (
+    getSaveData: () => SaveData,
+    draftNodes?: Array<AppNode>,
+  ) => void;
   setHasChanges: (
     hasChanges: boolean,
     options?: { fromYamlCommit?: boolean; fromEditorMount?: boolean },
@@ -196,9 +202,10 @@ const useWorkflowHasChangesStore = create<WorkflowHasChangesStore>(
       editorHasBlocks: null,
       editorHasComputerUseBlock: null,
       getSaveData: () => null,
+      draftNodes: [],
       hydrateSavedSettings: null,
-      setGetSaveData: (getSaveData: () => SaveData) => {
-        set({ getSaveData });
+      setGetSaveData: (getSaveData, draftNodes = []) => {
+        set({ getSaveData, draftNodes });
       },
       setHasChanges: (hasChanges: boolean, options) => {
         const { commitInProgress, commitOwner, editorOwner } =
