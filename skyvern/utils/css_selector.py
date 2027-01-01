@@ -57,22 +57,22 @@ def compute_selector_options(element_data: dict | None) -> list[tuple[str, str]]
     options: list[tuple[str, str]] = []
 
     # data-testid (most stable — added by developers for testing)
-    testid = attrs.get("data-testid", "").strip()
+    testid = _str_attr(attrs, "data-testid")
     if testid:
         options.append((f'[data-testid="{_css_escape_attr(testid)}"]', "stable test attribute"))
 
     # aria-label + tag
-    aria = attrs.get("aria-label", "").strip()
+    aria = _str_attr(attrs, "aria-label")
     if aria and tag:
         options.append((f'{tag}[aria-label="{_css_escape_attr(aria)}"]', "accessibility label"))
 
     # name + tag (for form elements)
-    name = attrs.get("name", "").strip()
+    name = _str_attr(attrs, "name")
     if name and tag in ("input", "select", "textarea", "button"):
         options.append((f'{tag}[name="{_css_escape_attr(name)}"]', "form element name"))
 
     # placeholder + tag
-    placeholder = attrs.get("placeholder", "").strip()
+    placeholder = _str_attr(attrs, "placeholder")
     if placeholder and tag in ("input", "textarea"):
         options.append((f'{tag}[placeholder="{_css_escape_attr(placeholder)}"]', "placeholder text"))
 
@@ -83,12 +83,12 @@ def compute_selector_options(element_data: dict | None) -> list[tuple[str, str]]
         options.append((f'{tag}:has-text("{safe_text}")', "visible text"))
 
     # role + tag
-    role = attrs.get("role", "").strip()
+    role = _str_attr(attrs, "role")
     if role and tag:
         options.append((f'{tag}[role="{_css_escape_attr(role)}"]', "ARIA role"))
 
     # ID attribute — ranked AFTER semantic selectors
-    elem_id = attrs.get("id", "").strip()
+    elem_id = _str_attr(attrs, "id")
     if elem_id:
         if not _looks_dynamic(elem_id):
             options.append((_id_selector(elem_id), "HTML id"))
@@ -97,11 +97,17 @@ def compute_selector_options(element_data: dict | None) -> list[tuple[str, str]]
             options.append((_id_selector(elem_id), "HTML id (likely auto-generated — may change between runs)"))
 
     # Input type attribute (weak selector — many inputs share the same type)
-    input_type = attrs.get("type", "").strip()
+    input_type = _str_attr(attrs, "type")
     if input_type and tag == "input" and input_type not in ("text", "hidden"):
         options.append((f'input[type="{_css_escape_attr(input_type)}"]', "input type"))
 
     return options
+
+
+def _str_attr(attrs: dict, key: str) -> str:
+    """Return a stripped string attribute value, or empty string if missing or non-string."""
+    value = attrs.get(key)
+    return value.strip() if isinstance(value, str) else ""
 
 
 def _looks_dynamic(value: str) -> bool:

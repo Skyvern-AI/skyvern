@@ -190,3 +190,39 @@ class TestComputeSelectorOptions:
         # Name should be #1 (ranked above ID)
         assert options[0][0] == 'input[name="credentials.passcode"]'
         assert options[0][1] == "form element name"
+
+    def test_ignores_none_attribute_values(self):
+        """None attribute values in scraped DOM dicts must not raise AttributeError."""
+        elem = {
+            "tagName": "input",
+            "text": "",
+            "attributes": {
+                "data-testid": None,
+                "aria-label": None,
+                "name": "email",
+                "placeholder": None,
+                "role": None,
+                "id": "email-input",
+                "type": "email",
+            },
+        }
+        options = compute_selector_options(elem)
+        selectors = [s for s, _ in options]
+        assert selectors == ['input[name="email"]', "#email-input", 'input[type="email"]']
+        assert compute_stable_selector(elem) == 'input[name="email"]'
+
+    def test_ignores_non_string_attribute_values(self):
+        """Non-string attribute values (e.g. bool/int) are skipped instead of crashing."""
+        elem = {
+            "tagName": "button",
+            "text": "Submit",
+            "attributes": {
+                "data-testid": 42,
+                "aria-label": True,
+                "role": ["button"],
+                "id": "submit-btn",
+            },
+        }
+        options = compute_selector_options(elem)
+        selectors = [s for s, _ in options]
+        assert selectors == ['button:has-text("Submit")', "#submit-btn"]
