@@ -1,7 +1,6 @@
-import { toast } from "@/components/ui/use-toast";
 import {
-  employeeErrorMessage,
   type EmployeePatch,
+  showEmployeeError,
   useEmployees,
   useUpdateEmployee,
 } from "@/routes/employees/employeesApi";
@@ -110,11 +109,7 @@ export const EmployeeHead = forwardRef<Handle, Props>(function EmployeeHead(
       (error: unknown) => {
         if (unsaved.get() === sent) {
           failed.current = true;
-          toast({
-            variant: "destructive",
-            title: "Couldn't save your changes",
-            description: employeeErrorMessage(error),
-          });
+          showEmployeeError(error);
         }
         return false;
       },
@@ -143,7 +138,8 @@ export const EmployeeHead = forwardRef<Handle, Props>(function EmployeeHead(
       const person = PEOPLE.find(({ key }) => key === now.picture_key);
       return {
         picture_key: next.key,
-        ...(person?.name === now.name && { name: next.name }),
+        ...(employee.status === "training" &&
+          person?.name === now.name && { name: next.name }),
       };
     });
   }

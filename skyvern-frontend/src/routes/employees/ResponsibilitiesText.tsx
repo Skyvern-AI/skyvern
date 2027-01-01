@@ -2,18 +2,26 @@ import { GrowingField } from "@/routes/employees/GrowingField";
 import {
   type DraftLine,
   HEADINGS,
+  hasLine,
   joinLine,
   pastedText,
   splitLine,
   tidy,
 } from "@/routes/employees/responsibilityLines";
+import { diffWords } from "@/routes/workflows/editor/panels/workflowReviewDiff";
 import { cn } from "@/util/utils";
+import { ChevronRightIcon } from "@radix-ui/react-icons";
 import { Fragment, type KeyboardEvent, useLayoutEffect, useRef } from "react";
+import { Link } from "react-router-dom";
 
 type Props = {
   name: string;
   lines: DraftLine[];
   title?: string;
+  saved?: DraftLine[];
+  // Somebody else's text, to compare this one with.
+  other?: Pick<DraftLine, "heading" | "text">[];
+  to?: string;
   readOnly?: boolean;
   onChange?: (
     update: (lines: DraftLine[]) => DraftLine[],
@@ -27,6 +35,31 @@ const examples = {
   never: "For example: promise a refund",
 };
 
+function markedCopy(before: string, after: string) {
+  const words =
+    /[\p{L}\p{N}_]+(?:['’@.,:/&+-]+[\p{L}\p{N}_]+)*|[^\s\p{L}\p{N}_]/gu;
+  let rest = after;
+  const parts = diffWords(before, after, words).after.map(
+    ({ changed, text }, index) => {
+      let end = 0;
+      for (const sign of text) end = rest.indexOf(sign, end) + sign.length;
+      const part = rest.slice(0, end);
+      rest = rest.slice(end);
+      if (!changed) return part;
+      const start = Math.max(part.search(/\S/), part.search(/[^\s,.;:!?]/));
+      return (
+        <Fragment key={index}>
+          {part.slice(0, start)}
+          <mark className="rounded-[2px] bg-indigo-600/[0.08] text-transparent shadow-[0_0_0_2px_rgba(79,70,229,0.08)] [box-decoration-break:clone] dark:bg-indigo-300/[0.16] dark:shadow-[0_0_0_2px_rgba(165,180,252,0.16)]">
+            {part.slice(start)}
+          </mark>
+        </Fragment>
+      );
+    },
+  );
+  return [...parts, rest];
+}
+
 function placeCursor(field: HTMLTextAreaElement | undefined, offset: number) {
   field?.focus();
   field?.setSelectionRange(offset, offset);
@@ -36,6 +69,9 @@ export function ResponsibilitiesText({
   name,
   lines,
   title = "Responsibilities",
+  saved,
+  other,
+  to,
   readOnly,
   onChange,
 }: Props) {
@@ -43,7 +79,7 @@ export function ResponsibilitiesText({
   const cursor = useRef<{ key: string; offset: number }>();
   const labels = {
     does: `What ${name} does`,
-    asks_first: "Asks you first",
+    asks_first: onChange || other ? "Asks you first" : "Asks first",
     never: "Never",
   };
 
@@ -53,6 +89,22 @@ export function ResponsibilitiesText({
     cursor.current = undefined;
     placeCursor(fields.current.get(key), offset);
   }, [lines]);
+
+  // New words, or beside somebody else's text the lines that it doesn't have.
+  function marked(line: DraftLine) {
+    const { key, id, text } = line;
+    if (other)
+      return text.trim() && !hasLine(other, line) ? (
+        <mark className="-mx-1.5 -my-0.5 block w-fit max-w-[calc(100%+0.75rem)] rounded-md bg-indigo-600/[0.08] px-1.5 py-0.5 text-inherit dark:bg-indigo-300/[0.16]">
+          {text}
+        </mark>
+      ) : undefined;
+    if (!saved || !text) return;
+    const old =
+      saved.find((item) => item.id === id) ??
+      saved.find((item) => item.key === key);
+    return markedCopy(old?.text ?? "", text);
+  }
 
   function edit(key: string, value: string, offset?: number) {
     onChange?.((current) => {
@@ -95,12 +147,12 @@ export function ResponsibilitiesText({
   }
 
   function dropEmptyLines() {
+    const field = document.activeElement;
     // What stands below moves up. A click that has already begun would miss.
     if (document.querySelector(":active")) {
       window.setTimeout(dropEmptyLines, 50);
       return;
     }
-    const field = document.activeElement;
     onChange?.((current) =>
       tidy(
         current,
@@ -114,9 +166,27 @@ export function ResponsibilitiesText({
       className={cn(
         "px-5 pb-[17px] text-[15px] leading-6 text-foreground [overflow-wrap:anywhere] max-md:px-4 max-md:pb-[13px] max-md:text-base max-md:leading-6",
         title && "pt-[18px] max-md:pt-4",
+        to && "relative",
       )}
     >
-      {title && <h2 className="text-sm font-semibold leading-5">{title}</h2>}
+      {title && (
+        <h2 className="text-sm font-semibold leading-5">
+          {to ? (
+            <Link
+              to={to}
+              className="flex items-center justify-between after:absolute after:inset-0 after:rounded-2xl after:transition-shadow hover:after:shadow-[0_12px_32px_rgba(0,0,0,0.08)] focus-visible:outline-none focus-visible:after:ring-2 focus-visible:after:ring-ring/40 motion-reduce:after:transition-none dark:hover:after:shadow-[0_12px_32px_rgba(0,0,0,0.35)]"
+            >
+              {title}
+              <ChevronRightIcon
+                aria-hidden
+                className="size-4 text-muted-foreground"
+              />
+            </Link>
+          ) : (
+            title
+          )}
+        </h2>
+      )}
       {HEADINGS.map((heading) => {
         const group = lines.filter(
           (line) => line.heading === heading && (onChange || line.text.trim()),
@@ -127,7 +197,7 @@ export function ResponsibilitiesText({
             <h3 className="mb-px mt-[13px] text-[13px] font-medium leading-5 text-muted-foreground first-of-type:mt-3">
               {labels[heading]}
             </h3>
-            {group.map(({ key, text }) =>
+            {group.map(({ key, id, text }) =>
               onChange ? (
                 <GrowingField
                   key={key}
@@ -140,6 +210,7 @@ export function ResponsibilitiesText({
                   className="py-[3px]"
                   readOnly={readOnly}
                   value={text}
+                  copy={marked({ key, id, heading, text })}
                   placeholder={
                     group.length === 1 && !text ? examples[heading] : undefined
                   }
@@ -192,7 +263,7 @@ export function ResponsibilitiesText({
                 />
               ) : (
                 <p key={key} className="whitespace-pre-wrap py-[3px]">
-                  {text}
+                  {marked({ key, id, heading, text }) ?? text}
                 </p>
               ),
             )}

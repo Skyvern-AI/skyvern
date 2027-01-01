@@ -1,47 +1,45 @@
+import { Button } from "@/components/ui/button";
 import { EmployeeActivityLine } from "@/routes/employees/EmployeeActivityLine";
-import {
-  EmployeeFrame,
-  EmployeeLoading,
-  ResponsibilitiesBox,
-} from "@/routes/employees/EmployeeFrame";
+import { ResponsibilitiesBox } from "@/routes/employees/EmployeeFrame";
 import { EmployeeHead } from "@/routes/employees/EmployeeHead";
-import { isNotFound, useEmployee } from "@/routes/employees/employeesApi";
+import { EmployeeRoute } from "@/routes/employees/EmployeeRoute";
 import { ResponsibilitiesText } from "@/routes/employees/ResponsibilitiesText";
 import { toDraftLines } from "@/routes/employees/responsibilityLines";
-import { readUnsaved } from "@/routes/employees/unsavedResponsibilities";
-import { Navigate, useParams } from "react-router-dom";
+import type { Employee } from "@/routes/employees/types";
+import { GearIcon } from "@radix-ui/react-icons";
+import { Link } from "react-router-dom";
 
 export function EmployeePage() {
-  const { employeeId } = useParams();
-  const { data, error, refetch } = useEmployee(employeeId!);
-  const employee = isNotFound(error) ? undefined : data;
-  if (employee?.status === "archived")
-    return <Navigate to="/employees" replace />;
-  if (
-    employee?.status === "training" ||
-    // What this person has left unsaved waits there.
-    (employee?.can_change && readUnsaved(employee.employee_id))
-  ) {
-    return <Navigate to={`/employees/train/${employee.employee_id}`} replace />;
-  }
+  return <EmployeeRoute Page={Overview} />;
+}
+
+type Props = { employee: Employee };
+
+function Overview({ employee }: Props) {
+  const employeeId = employee.employee_id;
   return (
-    <EmployeeFrame>
-      {employee ? (
-        <>
-          <EmployeeHead employee={employee} />
-          <div className="mt-4 max-w-full">
-            <EmployeeActivityLine activity={employee.activity} />
-          </div>
-          <ResponsibilitiesBox>
-            <ResponsibilitiesText
-              name={employee.name}
-              lines={toDraftLines(employee.responsibilities.lines)}
-            />
-          </ResponsibilitiesBox>
-        </>
-      ) : (
-        <EmployeeLoading error={error} onRetry={refetch} />
-      )}
-    </EmployeeFrame>
+    <>
+      <Button
+        asChild
+        variant="outline"
+        className="gap-2 max-md:h-11 max-md:self-end md:absolute md:right-0 md:top-8"
+      >
+        <Link to={`/employees/${employeeId}/settings`}>
+          <GearIcon className="size-4" />
+          Settings
+        </Link>
+      </Button>
+      <EmployeeHead employee={employee} />
+      <div className="mt-4 max-w-full">
+        <EmployeeActivityLine activity={employee.activity} />
+      </div>
+      <ResponsibilitiesBox>
+        <ResponsibilitiesText
+          to={`/employees/${employeeId}/responsibilities`}
+          name={employee.name}
+          lines={toDraftLines(employee.responsibilities.lines)}
+        />
+      </ResponsibilitiesBox>
+    </>
   );
 }

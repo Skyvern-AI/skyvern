@@ -1,7 +1,11 @@
 import { Button } from "@/components/ui/button";
 import { toast } from "@/components/ui/use-toast";
 import { useConflictWords } from "@/routes/employees/conflictWords";
-import { toDraftLines } from "@/routes/employees/responsibilityLines";
+import {
+  type DraftLine,
+  hasLine,
+  toDraftLines,
+} from "@/routes/employees/responsibilityLines";
 import { ResponsibilitiesText } from "@/routes/employees/ResponsibilitiesText";
 import type { Employee, Responsibilities } from "@/routes/employees/types";
 import { useEffect, useLayoutEffect, useRef } from "react";
@@ -9,6 +13,7 @@ import { useEffect, useLayoutEffect, useRef } from "react";
 type Props = {
   employee: Employee;
   theirs: Responsibilities;
+  mine: DraftLine[];
   onKeepMine: () => Promise<boolean>;
   onTakeTheirs: () => void;
   onChosen?: (message: string) => void;
@@ -17,6 +22,7 @@ type Props = {
 export function ResponsibilitiesConflict({
   employee,
   theirs,
+  mine,
   onKeepMine,
   onTakeTheirs,
   onChosen = (title) => toast({ title, className: "[overflow-wrap:anywhere]" }),
@@ -24,24 +30,42 @@ export function ResponsibilitiesConflict({
   const words = useConflictWords(employee)(theirs);
   const box = useRef<HTMLDivElement>(null);
   const text = useRef<HTMLDivElement>(null);
+  const differ = theirs.lines.filter((line) => !hasLine(mine, line)).length;
 
   // Its lower edge cuts a row in half, so everybody sees that there's more.
   useLayoutEffect(() => {
     const area = text.current!;
     function fit() {
       const half = window.innerHeight / 2;
+      const { scrollTop } = area;
       const middles = [...area.querySelectorAll("p")].flatMap((line) =>
         Array.from(
           { length: Math.floor(line.offsetHeight / 24) },
-          (_, row) => line.offsetTop + 3 + 24 * row + 12,
+          (_, row) => line.offsetTop + 3 + 24 * row + 12 - scrollTop,
         ),
       );
-      area.style.maxHeight =
-        area.scrollHeight > half
-          ? `${Math.max(...middles.filter((middle) => middle <= half))}px`
-          : "";
+      const goesOn = area.scrollHeight - scrollTop > half;
+      const height = goesOn
+        ? Math.max(...middles.filter((middle) => middle <= half))
+        : half;
+      area.style.maxHeight = `${height}px`;
     }
+    // A text begins at its top or, if the first line that differs is further down, one
+    // line before that one. Of a long line before it, only the end is in view.
+    area.scrollTop = 0;
     fit();
+    const first = area.querySelector("mark")?.parentElement;
+    if (
+      first &&
+      first.offsetTop + first.offsetHeight > area.clientHeight - 30
+    ) {
+      const before = first.previousElementSibling as HTMLElement;
+      area.scrollTop = Math.max(
+        before.offsetTop - 10,
+        first.offsetTop - area.clientHeight / 2,
+      );
+      fit();
+    }
     window.addEventListener("resize", fit);
     return () => window.removeEventListener("resize", fit);
   }, [theirs]);
@@ -94,9 +118,14 @@ export function ResponsibilitiesConflict({
         <p>{words.unsaved}</p>
       </div>
       <div className="border-t border-border bg-slate-elevation1 pt-3.5 dark:bg-background">
-        <h2 className="px-5 text-sm font-semibold leading-5 max-md:px-4">
-          {words.theirs}
-        </h2>
+        <div className="flex items-center gap-2 px-5 max-md:px-4">
+          <h2 className="text-sm font-semibold leading-5">{words.theirs}</h2>
+          {differ > 0 && (
+            <span className="shrink-0 rounded-[4px] bg-indigo-600/[0.08] px-1.5 text-xs font-medium leading-5 text-indigo-600 dark:bg-indigo-300/[0.16] dark:text-indigo-300 max-md:text-[13px]">
+              {differ === 1 ? "1 line differs" : `${differ} lines differ`}
+            </span>
+          )}
+        </div>
         <div
           ref={text}
           onScroll={({ currentTarget }) =>
@@ -112,6 +141,7 @@ export function ResponsibilitiesConflict({
               name={employee.name}
               title=""
               lines={toDraftLines(theirs.lines)}
+              other={mine}
             />
           ) : (
             <p className="px-5 pb-4 pt-2.5 text-[15px] leading-6 text-muted-foreground max-md:px-4 max-md:text-base">

@@ -80,9 +80,11 @@ export function useConflictWords(employee: Employee) {
 }
 
 // For a refusal that comes after somebody has left the page.
-export function useAskLater(employee: Employee, page: string) {
+export function useAskLater(employee: Employee) {
   const words = useConflictWords(employee);
   const open = `Open ${employee.name}`;
+  // This address leads somebody in training on to the training.
+  const page = `/employees/${employee.employee_id}/responsibilities`;
   return (theirs: Responsibilities) => {
     toast({
       ...words(theirs).later,

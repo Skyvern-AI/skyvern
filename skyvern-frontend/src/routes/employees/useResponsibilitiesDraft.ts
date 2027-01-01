@@ -1,10 +1,9 @@
-import { toast } from "@/components/ui/use-toast";
 import { useAskLater } from "@/routes/employees/conflictWords";
 import {
   conflictingEmployee,
-  employeeErrorMessage,
   type ResponsibilitiesRequest,
   saveResponsibilitiesOnPageExit,
+  showEmployeeError,
   useSaveResponsibilities,
 } from "@/routes/employees/employeesApi";
 import {
@@ -63,7 +62,7 @@ export function useResponsibilitiesDraft(employee: Employee) {
   const edits = useRef(0);
   const running = useRef<Promise<boolean> | null>(null);
   const wanted = useRef(false);
-  const later = useAskLater(employee, `/employees/train/${employeeId}`);
+  const later = useAskLater(employee);
   const askLater = useRef(later);
   askLater.current = later;
 
@@ -120,11 +119,7 @@ export function useResponsibilitiesDraft(employee: Employee) {
                 );
                 // With the old version, because a failed request proves no newer one.
                 if (wanted.current && typedOn) continue;
-                toast({
-                  variant: "destructive",
-                  title: "Couldn't save your changes",
-                  description: employeeErrorMessage(error),
-                });
+                showEmployeeError(error);
                 return false;
               }
             }

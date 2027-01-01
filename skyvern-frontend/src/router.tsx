@@ -15,6 +15,8 @@ import { BrowserSessionEmbed } from "@/routes/embed/BrowserSessionEmbed";
 import { PageLayout } from "./components/PageLayout";
 import { DiscoverPage } from "./routes/discover/DiscoverPage";
 import { EmployeePage } from "@/routes/employees/EmployeePage";
+import { EmployeeResponsibilitiesPage } from "@/routes/employees/EmployeeResponsibilitiesPage";
+import { EmployeeSettingsPage } from "@/routes/employees/EmployeeSettingsPage";
 import { EmployeesLayout } from "@/routes/employees/EmployeesLayout";
 import { EmployeeTrainingPage } from "@/routes/employees/EmployeeTrainingPage";
 import { TeamPage } from "@/routes/employees/TeamPage";
@@ -321,6 +323,11 @@ const router = createBrowserRouter([
           { path: "train", element: <TrainPage /> },
           { path: "train/:employeeId", element: <EmployeeTrainingPage /> },
           { path: ":employeeId", element: <EmployeePage /> },
+          {
+            path: ":employeeId/responsibilities",
+            element: <EmployeeResponsibilitiesPage />,
+          },
+          { path: ":employeeId/settings", element: <EmployeeSettingsPage /> },
         ],
       },
       {
