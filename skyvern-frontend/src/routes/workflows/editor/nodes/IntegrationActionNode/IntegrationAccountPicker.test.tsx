@@ -651,6 +651,19 @@ describe("integration account picker", () => {
     sendOnly.unmount();
 
     googleQuery.first = { action_fit: { "gmail.send_email": "yes" } };
+    for (const searching of [true, false]) {
+      const picker = render(<ControlledPicker />);
+      await connect();
+      fireEvent.click(screen.getByRole("combobox", { name: /Gmail account/ }));
+      const work = screen.getByRole("option", { name: /Work/ });
+      if (searching) fireEvent.keyDown(work, { key: "w" });
+      await act(async () => {
+        fireEvent.keyDown(work, { key: " " });
+      });
+      await act(async () => broadcastGooglePopupResult("test-state", "goc_2"));
+      expect(screen.getByText(searching ? "goc_2" : "goc_1")).toBeTruthy();
+      picker.unmount();
+    }
     // A person's choice stays, also when it is the account that the step already has.
     for (const initial of ["", "goc_1"]) {
       const picked = render(<ControlledPicker initial={initial} pickers={2} />);

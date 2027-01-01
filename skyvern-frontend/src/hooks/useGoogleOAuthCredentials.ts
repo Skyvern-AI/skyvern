@@ -60,6 +60,12 @@ type SharingChange = { credentialId: string; shared: boolean };
 type SharedAccount = { sharedId: string };
 const SHARING_MUTATION_KEY = ["googleOAuthCredentialSharing"];
 const ALL_LISTS = { queryKey: ["googleOAuthCredentials"] };
+// A page that is still here so long after the server's answer did not leave for Google.
+const PAGE_LEAVES_MS = 30_000;
+const countLeaving = (change: 1 | -1) =>
+  useConnectedAccountStore.setState(({ leaving }) => ({
+    leaving: leaving + change,
+  }));
 
 // A shared account is written into the loaded lists at once, so that no tab calls it personal, even when the reload
 // fails. That it is personal, and what the person may do next, comes only from a loaded list, because the answer to an
@@ -264,10 +270,12 @@ export function useGoogleOAuthCredentials({
   enabled = true,
   includeEmail = false,
   refetchOnMount,
+  signInWindow = false,
 }: {
   enabled?: boolean;
   includeEmail?: boolean;
   refetchOnMount?: boolean | "always";
+  signInWindow?: boolean;
 } = {}) {
   const credentialGetter = useCredentialGetter();
   const queryClient = useQueryClient();
@@ -312,11 +320,11 @@ export function useGoogleOAuthCredentials({
   });
 
   const authorizeMutation = useMutation({
-    // Most sign-ins leave this page, so the card of the account before saves its name when it closes, and the
-    // sign-in waits for that. A card that still waits behind a dialog holds no name yet, and stays.
     onMutate: () => {
       const { openId, shownId, close } = useConnectedAccountStore.getState();
+      // A visible card saves its name on close, and the sign-in waits for it.
       if (openId === shownId) close();
+      if (!signInWindow) countLeaving(1);
     },
     mutationFn: async (data: CreateGoogleOAuthAuthorizeRequest) => {
       if (!canAuthorize) {
@@ -329,7 +337,11 @@ export function useGoogleOAuthCredentials({
       await useConnectedAccountStore.getState().saving;
       return response.data as GoogleOAuthAuthorizeResponse;
     },
+    onSuccess: () => {
+      if (!signInWindow) setTimeout(() => countLeaving(-1), PAGE_LEAVES_MS);
+    },
     onError: (error: unknown) => {
+      if (!signInWindow) countLeaving(-1);
       toast({
         title: "Error",
         description: extractApiErrorMessage(

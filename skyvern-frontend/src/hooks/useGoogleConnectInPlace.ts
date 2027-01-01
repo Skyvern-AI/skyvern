@@ -18,6 +18,8 @@ import {
 } from "./useGoogleOAuthCredentials";
 
 const CHANNEL = "skyvern:google-oauth-popup-result";
+// Allow one extra minute beyond the server's ten-minute consent window.
+const CHANNEL_TIMEOUT_MS = 11 * 60_000;
 
 export function broadcastGooglePopupResult(
   state: string,
@@ -40,6 +42,7 @@ export function useGoogleConnectInPlace(
 ) {
   const { startAuthorize, invalidateCredentials } = useGoogleOAuthCredentials({
     enabled: false,
+    signInWindow: true,
   });
   const { toast } = useToast();
   const connectOnWebsite = useConnectOnWebsite();
@@ -98,6 +101,7 @@ export function useGoogleConnectInPlace(
     markGoogleOAuthPopup(popup);
     popup.opener = null;
     const attempt = ++latestAttempt.current;
+    let closeTimer: number | undefined;
     try {
       const response = await startAuthorize({
         redirect_uri: buildGoogleOAuthRedirectUri(),
@@ -112,7 +116,8 @@ export function useGoogleConnectInPlace(
         return;
       }
       const expectedId = response.credential_id ?? request.credentialId;
-      // It outlives the picker: a person who closed the step during the sign-in still gets the account's card.
+      // The account card can still open after the picker unmounts.
+      closeTimer = window.setTimeout(() => channel.close(), CHANNEL_TIMEOUT_MS);
       channel.onmessage = (event: MessageEvent<unknown>) => {
         const result = event.data as {
           state?: unknown;
@@ -125,6 +130,7 @@ export function useGoogleConnectInPlace(
           (expectedId && result.credentialId !== expectedId)
         )
           return;
+        window.clearTimeout(closeTimer);
         channel.close();
         void invalidateCredentials();
         if (result.isNew === true)
@@ -143,6 +149,7 @@ export function useGoogleConnectInPlace(
         googleOAuthPopupAuthorizeUrl(response.authorize_url, response.state),
       );
     } catch {
+      window.clearTimeout(closeTimer);
       popup.close();
       channel.close();
     }
