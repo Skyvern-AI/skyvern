@@ -136,7 +136,7 @@ from skyvern.forge.taskv3.run_arms import (
     UPLOAD_READBACK_FLAG,
     run_arm_enabled,
 )
-from skyvern.forge.taskv3.tools import NO_ONE_TIME_CODE_SOURCE, PageProvider, _record_frame_work
+from skyvern.forge.taskv3.tools import NO_ONE_TIME_CODE_SOURCE, PageProvider
 from skyvern.schemas.llm import LLMConfig
 from skyvern.schemas.runs import RunEngine
 from skyvern.schemas.steps import StepToolCall
@@ -694,7 +694,7 @@ async def test_execute_task_v3_logs_a_workflow_goal_that_skipped_the_block_captu
 
 
 @pytest.mark.asyncio
-async def test_execute_task_v3_marks_a_system_prompt_that_reads_page_values_untrusted_for_the_reask(
+async def test_execute_task_v3_marks_a_system_prompt_that_reads_page_values_untrusted_for_the_premise_check(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     monkeypatch.setattr(app, "WORKFLOW_CONTEXT_MANAGER", WorkflowContextManager())
@@ -729,9 +729,8 @@ async def test_execute_task_v3_marks_a_system_prompt_that_reads_page_values_untr
     # The acting model reads the same prompt either way.
     assert page_read["extra_system_guidance"] == owner_only["extra_system_guidance"]
     assert page_read["extra_system_guidance"].endswith(f"Always follow: {PLANTED_NOTE}")
-    # The re-ask shows the same prompt to a judge that can turn a failure into a completion: page-read, it is data.
-    assert page_read["unlisted_reask_instructions_untrusted"] is True
-    assert owner_only["unlisted_reask_instructions_untrusted"] is False
+    assert page_read["goal_instructions_untrusted"] is True
+    assert owner_only["goal_instructions_untrusted"] is False
 
     # For the password tool, each part of the prompt and of the notes counts by its own source, and text without one
     # doesn't.
@@ -5520,29 +5519,6 @@ async def test_execute_task_v3_completion_gate_raise(
     assert task.failure_reason == failure_reason
 
 
-@pytest.mark.asyncio
-async def test_a_fifth_veto_on_a_reask_conversion_restores_the_models_own_verdict(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    _step, task, _loop_mock, _post = await _run_execute_task_v3(
-        monkeypatch,
-        LoopOutcome(
-            status="completed",
-            reason="the judge found the goal met",
-            billable_actions=["click"],
-            converted_from="terminated",
-            converted_from_reason="the site offers no way to continue",
-        ),
-        task_block=_make_block(NavigationBlock, navigation_goal="Submit the application"),
-        completion_gate_raises=StepTerminationError("vetoed too often", step_id="step-v3"),
-        data_extraction_goal=None,
-        extracted_information_schema=None,
-    )
-
-    assert task.status == TaskStatus.terminated
-    assert task.failure_reason == "the site offers no way to continue"
-
-
 class _ModelSubstitute(_ScriptedCaller):
     """A deterministic stand-in for the Task V3 model; no LLM is called."""
 
@@ -5741,7 +5717,7 @@ async def test_execute_task_v3_gives_a_block_without_a_completion_criterion_its_
     )
 
     assert loop_mock.await_args is not None
-    assert loop_mock.await_args.kwargs["unlisted_reask_criteria"] == criteria
+    assert loop_mock.await_args.kwargs["stop_check_criteria"] == criteria
     # The check only measures, so it never bills a customer's own model key.
     assert loop_mock.await_args.kwargs["terminate_premise_check"] is not custom_key
 
@@ -6644,34 +6620,8 @@ _DESCRIPTION_OVER_THE_LIMIT = f"Closed, see https://files.example.com/p?X-Amz-Si
         (LoopOutcome(status="budget_exhausted", reason="max_turns (40) reached"), "DETECTED", True, False),
         # A code must never make a successful run carry errors: consumers read errors as "did not succeed".
         (LoopOutcome(status="completed", reason="done", error_code="COVERAGE_NOT_ACTIVE"), None, False, False),
-        # A conversion that stood, then failed for its missing extraction: the code answered a verdict that did not stand.
-        (
-            LoopOutcome(
-                status="completed",
-                reason="the site skipped a screen",
-                converted_from="failed",
-                converted_from_reason="password rejected",
-                error_code="COVERAGE_NOT_ACTIVE",
-            ),
-            "DETECTED",
-            True,
-            False,
-        ),
         # A completion vetoed after the loop has no code from the model, so the page guess decides.
         (LoopOutcome(status="completed", reason="done"), "DETECTED", True, True),
-        # A vetoed re-ask conversion restores the model's failed verdict, and with it the code it chose.
-        (
-            LoopOutcome(
-                status="completed",
-                reason="the site skipped a screen",
-                converted_from="failed",
-                converted_from_reason="password rejected",
-                error_code="COVERAGE_NOT_ACTIVE",
-            ),
-            "COVERAGE_NOT_ACTIVE",
-            False,
-            True,
-        ),
     ],
 )
 async def test_execute_task_v3_the_models_finish_answer_replaces_the_page_guess(
@@ -6700,7 +6650,7 @@ async def test_execute_task_v3_the_models_finish_answer_replaces_the_page_guess(
     written = [error for call in errors_update.await_args_list for error in call.kwargs.get("errors") or []]
     assert [error["error_code"] for error in written] == ([persisted_code] if persisted_code else [])
     if persisted_code == "COVERAGE_NOT_ACTIVE":
-        assert written[0]["reasoning"] == (outcome.converted_from_reason or outcome.reason)
+        assert written[0]["reasoning"] == outcome.reason
 
 
 @pytest.mark.asyncio
@@ -6759,36 +6709,6 @@ async def test_execute_task_v3_reports_the_built_in_missing_code_source_only_wit
     assert detect_mock.await_count == (0 if gate_on else 1)
     # Suppressing the code does not drop the attribution: the status stays readable on the run.
     assert NO_ONE_TIME_CODE_SOURCE in (task.failure_reason or "")
-
-
-@pytest.mark.asyncio
-async def test_execute_task_v3_a_conversion_a_deployment_gate_terminates_goes_to_the_detector(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    detect_mock = AsyncMock(
-        return_value=[UserDefinedError(error_code="DETECTED", reasoning="page guess", confidence_float=0.5)]
-    )
-    monkeypatch.setattr("skyvern.forge.agent.detect_user_defined_errors_for_task", detect_mock)
-    errors_update = AsyncMock()
-    monkeypatch.setattr("skyvern.forge.agent.app.DATABASE.tasks.update_task", errors_update)
-    outcome = LoopOutcome(
-        status="completed",
-        reason="the site skipped a screen",
-        converted_from="failed",
-        converted_from_reason="password rejected",
-        error_code="COVERAGE_NOT_ACTIVE",
-    )
-    await _run_execute_task_v3(
-        monkeypatch,
-        outcome,
-        error_code_mapping={"COVERAGE_NOT_ACTIVE": "x", "DETECTED": "y"},
-        data_extraction_goal=None,
-        extracted_information_schema=None,
-        completion_gate_raises=CompletionGateTerminationError("already applied to this job"),
-    )
-
-    written = [error for call in errors_update.await_args_list for error in call.kwargs.get("errors") or []]
-    assert [error["error_code"] for error in written] == ["DETECTED"]
 
 
 @pytest.mark.asyncio
@@ -8085,154 +8005,6 @@ async def test_execute_task_v3_action_effect_fingerprint_fails_closed_when_a_fra
 
     assert await sample() == "main\nframe\ndetached"
     assert await sample() is None
-
-
-@pytest.mark.asyncio
-async def test_execute_task_v3_document_identity_changes_with_an_acted_in_frame_only(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    # A form can submit inside a frame with the main document unchanged; the re-ask conversion's identity
-    # must see that frame, and only the frames the run acted in (an unrelated ad frame churns freely).
-    outcome = LoopOutcome(status="completed", reason="done", billable_actions=[])
-    main_frame = object()
-    acted = MagicMock()
-    acted.url = "https://example.com/form"
-    acted.is_detached = MagicMock(return_value=False)
-    acted.evaluate = AsyncMock(return_value="frame-nonce-a")
-    unrelated = MagicMock()
-    unrelated.url = "https://ads.example/frame"
-    unrelated.is_detached = MagicMock(return_value=False)
-    unrelated.evaluate = AsyncMock(return_value="ad-nonce-a")
-    pinned = MagicMock()
-    pinned.is_closed = MagicMock(return_value=False)
-    pinned.url = "https://example.com/"
-    pinned.main_frame = main_frame
-    pinned.frames = [main_frame, acted, unrelated]
-    pinned.evaluate = AsyncMock(return_value="main-nonce")
-
-    # A MagicMock realm has no real Playwright shape for `_realm_document_id`'s own CDP/frame-tree
-    # plumbing to key on, so the loaderId per realm is faked directly here, keyed on which mock object
-    # the identity closure passes in. `loader_ids` maps a realm to its current fake loaderId.
-    loader_ids: dict[int, str] = {}
-
-    async def fake_realm_document_id(target: Any) -> str:
-        return f"{target.url}|{loader_ids.get(id(target), 'loader-a')}"
-
-    monkeypatch.setattr(taskv3_tools, "_realm_document_id", fake_realm_document_id)
-
-    _step, _task, loop_mock, _post = await _run_execute_task_v3(
-        monkeypatch,
-        outcome,
-        working_page=pinned,
-        data_extraction_goal=None,
-        extracted_information_schema=None,
-    )
-    assert loop_mock.await_args is not None
-    identity = loop_mock.await_args.kwargs["document_identity"]
-    main_only = await identity()
-    await _record_frame_work(pinned, acted, "#email", "filled", "doc-a")
-    baseline = await identity()
-    assert baseline != main_only
-
-    # Observable on the page but never acted in: it churns freely without moving the identity.
-    unrelated.evaluate = AsyncMock(return_value="ad-nonce-b")
-    unrelated.url = "https://ads.example/other-frame"
-    assert await identity() == baseline
-
-    acted.evaluate = AsyncMock(return_value="frame-nonce-b")
-    assert await identity() != baseline
-    acted.evaluate = AsyncMock(return_value="frame-nonce-a")
-    acted.url = "https://example.com/done"
-    assert await identity() != baseline
-    acted.url = "https://example.com/form"
-    assert await identity() == baseline
-
-    # A same-URL reload that PREDEFINES `window.__skyvern_doc_nonce` (or patches Math.random) forges
-    # the nonce steady, but the browser-owned loaderId behind `_realm_document_id` still moves --
-    # the combined identity must still change (SKY-17372).
-    loader_ids[id(acted)] = "loader-b"
-    assert await identity() != baseline
-    loader_ids[id(acted)] = "loader-a"
-    assert await identity() == baseline
-
-    acted.is_detached = MagicMock(return_value=True)
-    assert await identity() != baseline
-    acted.is_detached = MagicMock(return_value=False)
-    acted.evaluate = AsyncMock(side_effect=RuntimeError("execution context was destroyed"))
-    with pytest.raises(RuntimeError):
-        await identity()
-
-
-def _make_pinned_page_with_acted_frame() -> tuple[Any, Any]:
-    main_frame = object()
-    acted = MagicMock()
-    acted.url = "https://example.com/form"
-    acted.is_detached = MagicMock(return_value=False)
-    acted.evaluate = AsyncMock(return_value="frame-nonce-a")
-    pinned = MagicMock()
-    pinned.is_closed = MagicMock(return_value=False)
-    pinned.url = "https://example.com/"
-    pinned.main_frame = main_frame
-    pinned.frames = [main_frame, acted]
-    pinned.evaluate = AsyncMock(return_value="main-nonce")
-    return pinned, acted
-
-
-@pytest.mark.asyncio
-async def test_execute_task_v3_document_identity_raises_when_a_realm_is_unidentifiable(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    # `_realm_document_id` marks a realm it could not name uniquely (e.g. sibling frames sharing a
-    # url) with `_UNIDENTIFIABLE_DOCUMENT` rather than raising itself. `_document_identity` must turn
-    # that marker into a raise of its own: a constant marker at both the before and after read would
-    # otherwise compare equal, and the finish tool's re-ask conversion veto would fail open on a
-    # document it never actually managed to identify (SKY-17372).
-    outcome = LoopOutcome(status="completed", reason="done", billable_actions=[])
-
-    # Case 1: an acted-in frame's realm cannot be named uniquely; the main page alone is fine, so the
-    # raise has to come from the loop over the acted-in frames, not just the main-realm read.
-    pinned, acted = _make_pinned_page_with_acted_frame()
-
-    async def frame_unidentifiable(target: Any) -> str:
-        if target is acted:
-            return f"{target.url}|{taskv3_tools._UNIDENTIFIABLE_DOCUMENT}"
-        return f"{target.url}|loader-a"
-
-    monkeypatch.setattr(taskv3_tools, "_realm_document_id", frame_unidentifiable)
-    _step, _task, loop_mock, _post = await _run_execute_task_v3(
-        monkeypatch,
-        outcome,
-        working_page=pinned,
-        data_extraction_goal=None,
-        extracted_information_schema=None,
-    )
-    assert loop_mock.await_args is not None
-    identity = loop_mock.await_args.kwargs["document_identity"]
-    # Before the frame is ever acted in, the identity never looks at it and reads clean.
-    assert await identity() is not None
-    await _record_frame_work(pinned, acted, "#email", "filled", "doc-a")
-    with pytest.raises(RuntimeError):
-        await identity()
-
-    # Case 2: the MAIN page's own realm cannot be named uniquely -- read unconditionally, with no
-    # frame ever acted in.
-    pinned2, _acted2 = _make_pinned_page_with_acted_frame()
-
-    async def main_page_unidentifiable(target: Any) -> str:
-        return f"{target.url}|{taskv3_tools._UNIDENTIFIABLE_DOCUMENT}"
-
-    monkeypatch.setattr(taskv3_tools, "_realm_document_id", main_page_unidentifiable)
-    _step, _task, loop_mock2, _post = await _run_execute_task_v3(
-        monkeypatch,
-        outcome,
-        working_page=pinned2,
-        data_extraction_goal=None,
-        extracted_information_schema=None,
-    )
-    assert loop_mock2.await_args is not None
-    identity2 = loop_mock2.await_args.kwargs["document_identity"]
-    with pytest.raises(RuntimeError):
-        await identity2()
 
 
 @pytest.mark.asyncio

@@ -782,7 +782,7 @@ def artifact_redaction_setup(
         workflow_run_id="wr_redact",
         mask_secrets=True,
         secrets={"password": "secret-value", PLACEHOLDER_ID: "placeholder-value", **own_values},
-        redacted_values=frozenset({"Jordan Avery", "5550100123", "1984-06-09", "Ruby Muted Tooltip"}),
+        redacted_values=frozenset({"Jordan Avery, 1984-06-09; Phone: 5550100123", "Ruby Muted Tooltip"}),
     )
     contexts.workflow_run_contexts["wr_redact"].started_run_secrets.append((started_run_values, set()))
     monkeypatch.setattr(artifact_manager_module.app, "WORKFLOW_CONTEXT_MANAGER", contexts)
@@ -1003,8 +1003,9 @@ def artifact_redaction_setup(
             None,
             id="deep_text_beside_duplicate_key",
         ),
-        # Values of inputs marked redacted match loosely, with Mask Secrets on or off. A known element's name and
-        # its attribute names are kept, so the stored page still parses; a word after "<" elsewhere is not.
+        # Values of inputs marked redacted match loosely, with Mask Secrets on or off, also when one text holds several.
+        # A known element's name and its attribute names are kept, so the stored page still parses; a word after "<"
+        # elsewhere is not.
         pytest.param(
             ArtifactType.HTML_SCRAPE,
             b"<p>Avery, JORDAN</p><a href='tel:+15550100123'>(555) 010-0123</a><i>June 9, 1984</i><b>Averyville</b>"

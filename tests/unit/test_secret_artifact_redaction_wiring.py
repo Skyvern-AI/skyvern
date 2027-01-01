@@ -239,6 +239,7 @@ def test_task_artifact_gate_floors_runtime_secret_for_har_and_console(
             artifact_redaction_enabled=Mock(return_value=False),
             redaction_inputs_for_run=Mock(return_value=SimpleNamespace(mask_secrets=False)),
             get_secret_values_for_run=_ungated_secret_lookup_only,
+            redacted_values_for_run_browsers=Mock(return_value=set()),
             saved_credential_values_for_run=Mock(return_value=set()),
             runtime_secret_values_for_artifacts=Mock(return_value={_SHORT_RUNTIME_CODE}),
         )

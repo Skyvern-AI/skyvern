@@ -623,7 +623,7 @@ def test_registered_secrets_protect_output_and_log_artifacts_after_teardown(
         workflow_run_id="wr_diagnostic",
         mask_secrets=workflow_mask,
         secrets={"long": workflow_value, "short": "q7", "pin": "587", "number": "483920", "empty": ""},
-        redacted_values=frozenset({"Jordan Avery", "5550100123"}),
+        redacted_values=frozenset({"Jordan Avery, 5550100123"}),
     )
     monkeypatch.setattr(app, "WORKFLOW_CONTEXT_MANAGER", manager)
     context = SkyvernContext(workflow_run_id="wr_diagnostic")
