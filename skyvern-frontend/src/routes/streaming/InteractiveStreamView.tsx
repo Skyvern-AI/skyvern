@@ -49,6 +49,11 @@ interface InteractiveStreamViewProps {
     handlePaste: (e: React.ClipboardEvent) => void;
   };
   currentUrl?: string;
+  // The hint in the URL bar. With it, the bar stays in view while there is no URL.
+  urlPlaceholder?: string;
+  // A click on the picture puts the cursor into the URL bar. The bar takes it by itself only in
+  // a page that has the focus: an embed must not take it from the page around it.
+  focusUrl?: boolean;
   centered?: boolean;
   // Only wired up by callers that want the URL bar to double as a navigation
   // input (currently: the hosted-browser-session live view). Omitted, the bar
@@ -146,12 +151,18 @@ function NavButton({
 
 function NavigableUrlBar({
   url,
+  placeholder = "Enter a URL and press Enter",
+  inputRef,
+  focused,
   onNavigate,
   navigateError,
   isNavigating,
   className,
 }: {
   url: string;
+  placeholder?: string;
+  inputRef: RefObject<HTMLInputElement>;
+  focused?: boolean;
   onNavigate: (url: string) => void;
   navigateError?: string | null;
   isNavigating?: boolean;
@@ -167,6 +178,16 @@ function NavigableUrlBar({
       setValue(url);
     }
   }, [url]);
+
+  useEffect(() => {
+    if (
+      focused &&
+      document.hasFocus() &&
+      document.activeElement === document.body
+    ) {
+      inputRef.current?.focus({ preventScroll: true });
+    }
+  }, [focused, inputRef]);
 
   return (
     <form
@@ -193,6 +214,7 @@ function NavigableUrlBar({
         <GlobeIcon className="h-3 w-3 flex-shrink-0 text-slate-400" />
       )}
       <Input
+        ref={inputRef}
         value={value}
         onChange={(e) => setValue(e.target.value)}
         onFocus={() => {
@@ -207,7 +229,7 @@ function NavigableUrlBar({
         // also leak as keyboard input to the page being viewed.
         onKeyDown={(e) => e.stopPropagation()}
         onKeyUp={(e) => e.stopPropagation()}
-        placeholder="Enter a URL and press Enter"
+        placeholder={placeholder}
         className="h-6 flex-1 border-none bg-transparent px-1 text-xs text-slate-100 shadow-none focus-visible:ring-1 focus-visible:ring-slate-500"
       />
       {navigateError && (
@@ -329,6 +351,8 @@ function InteractiveStreamView({
   showControlButtons,
   handlers,
   currentUrl,
+  urlPlaceholder,
+  focusUrl,
   centered,
   onNavigate,
   navigateError,
@@ -345,6 +369,7 @@ function InteractiveStreamView({
 }: InteractiveStreamViewProps) {
   const imgDataUrl = `data:image/${streamFormat};base64,${streamImgSrc}`;
   const frameRef = useRef<HTMLDivElement>(null);
+  const urlInputRef = useRef<HTMLInputElement>(null);
   // The window is sized to the letterboxed picture, so its width has to come from the
   // frame's height and the picture's intrinsic aspect ratio.
   //
@@ -402,7 +427,8 @@ function InteractiveStreamView({
   if (interactive) {
     const showNavigableBar =
       Boolean(onNavigate) && userIsControlling && currentUrl !== undefined;
-    const showReadOnlyBar = !showNavigableBar && Boolean(currentUrl);
+    const readOnlyUrl = currentUrl || urlPlaceholder;
+    const showReadOnlyBar = !showNavigableBar && Boolean(readOnlyUrl);
     const showUrlBar = showNavigableBar || showReadOnlyBar;
 
     // Inside the chrome the bar is a pill sitting in the toolbar row, so it drops the
@@ -413,6 +439,9 @@ function InteractiveStreamView({
     const urlBar = showNavigableBar ? (
       <NavigableUrlBar
         url={currentUrl ?? ""}
+        placeholder={urlPlaceholder}
+        inputRef={urlInputRef}
+        focused={focusUrl}
         onNavigate={onNavigate!}
         navigateError={navigateError}
         isNavigating={isNavigating}
@@ -420,7 +449,7 @@ function InteractiveStreamView({
       />
     ) : showReadOnlyBar ? (
       <UrlBar
-        url={currentUrl!}
+        url={readOnlyUrl!}
         disabled={Boolean(onNavigate) && !userIsControlling}
         className={pillClassName}
       />
@@ -477,6 +506,7 @@ function InteractiveStreamView({
       onMouseDown: handlers.handleMouseDown,
       onMouseUp: handlers.handleMouseUp,
       onMouseMove: handlers.handleMouseMove,
+      onClick: focusUrl ? () => urlInputRef.current?.focus() : undefined,
       onContextMenu: (e: React.MouseEvent) => e.preventDefault(),
       draggable: false,
     };
@@ -531,7 +561,8 @@ function InteractiveStreamView({
           "relative h-full w-full outline-none",
           STREAM_CONTAINER_CLASS,
         )}
-        tabIndex={0}
+        // A page without a website has nothing to type into, so the Tab key goes past it.
+        tabIndex={focusUrl ? -1 : 0}
         onKeyDown={handlers.handleKeyDown}
         onKeyUp={handlers.handleKeyUp}
         onPaste={handlers.handlePaste}

@@ -4,6 +4,7 @@
  */
 
 import { create } from "zustand";
+import { readStorage } from "@/util/readStorage";
 
 interface BlockOutputStore {
   outputs: { [blockLabel: string]: { [k: string]: unknown } };
@@ -177,7 +178,7 @@ const loadAllUseOverrides = (): {
 const useBlockOutputStore = create<BlockOutputStore>((set, get) => {
   return {
     outputs: {},
-    useOverrides: loadAllUseOverrides(),
+    useOverrides: readStorage(loadAllUseOverrides) ?? {},
     // --
     getOverride: (opts) => {
       const { wpid, blockLabel } = opts;

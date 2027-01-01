@@ -67,6 +67,10 @@ import {
 } from "@/components/phone/PhoneList";
 import { phoneStatusLabel } from "@/components/phone/phoneStyles";
 import { RowActionsKebab, type RowActionItem } from "@/components/RowActions";
+import { useHasCapability } from "@/store/PageSlots";
+import { BrowserEmbedDialog } from "./BrowserEmbedDialog";
+import { BrowserEmbedRows } from "./BrowserEmbedRows";
+import type { BrowserEmbed } from "./browserEmbeds";
 import { copyRowAction } from "./copyRowAction";
 import {
   basicTimeFormat,
@@ -185,6 +189,9 @@ function BrowserSessionsContent() {
   const navigate = useNavigate();
   const [searchParams, setSearchParams] = useSearchParams();
   const [isDrawerOpen, setIsDrawerOpen] = useState(false);
+  const canEmbed = useHasCapability("api_key.create");
+  const [embedOpen, setEmbedOpen] = useState(false);
+  const [turnOffTarget, setTurnOffTarget] = useState<BrowserEmbed | null>(null);
   const showCreator = useCreatorColumnEnabled();
   const columnCount = showCreator ? 7 : 6;
   const [sessionOptions, setSessionOptions] = useState<{
@@ -256,6 +263,18 @@ function BrowserSessionsContent() {
     });
   }
 
+  const embedButton = canEmbed && (
+    <Button
+      variant="secondary"
+      className="max-md:h-11 max-md:px-3"
+      onClick={() => setEmbedOpen(true)}
+    >
+      Embed
+    </Button>
+  );
+  const embedRows = canEmbed && (
+    <BrowserEmbedRows onTurnOff={setTurnOffTarget} />
+  );
   const createButton = (
     <Button
       className="max-md:h-11"
@@ -439,13 +458,17 @@ function BrowserSessionsContent() {
           <header className="space-y-2">
             <div className="flex items-center justify-between">
               <h1 className="text-2xl font-semibold">Browsers</h1>
-              {createButton}
+              <div className="flex gap-2">
+                {embedButton}
+                {createButton}
+              </div>
             </div>
             <p className="text-sm text-muted-foreground">
               Reuse a live browser across agent runs. You’re billed while it’s
               open.
             </p>
           </header>
+          {embedRows}
           {isLoading ? (
             <PhoneListSkeleton />
           ) : isError ? (
@@ -506,8 +529,12 @@ function BrowserSessionsContent() {
 
           <div className="space-y-4">
             <div className="flex justify-end">
-              <div className="flex gap-4">{createButton}</div>
+              <div className="flex gap-4">
+                {embedButton}
+                {createButton}
+              </div>
             </div>
+            {embedRows}
             <div>
               <Table className="min-w-[960px] table-fixed">
                 <TableHeader>
@@ -692,6 +719,14 @@ function BrowserSessionsContent() {
             </DrawerContent>
           </Drawer>
         </>
+      )}
+      {canEmbed && (
+        <BrowserEmbedDialog
+          open={embedOpen}
+          onClose={() => setEmbedOpen(false)}
+          target={turnOffTarget}
+          setTarget={setTurnOffTarget}
+        />
       )}
     </div>
   );

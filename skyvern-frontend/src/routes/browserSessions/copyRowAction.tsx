@@ -3,7 +3,7 @@ import type { RowActionItem } from "@/components/RowActions";
 import { toast } from "@/components/ui/use-toast";
 import { copyText } from "@/util/copyText";
 
-export function copyRowAction(label: string, value: string): RowActionItem {
+export function copyRowAction(label: string, value: string) {
   return {
     kind: "item",
     label,
@@ -15,5 +15,5 @@ export function copyRowAction(label: string, value: string): RowActionItem {
         variant: copied ? "success" : "destructive",
       });
     },
-  };
+  } satisfies RowActionItem;
 }

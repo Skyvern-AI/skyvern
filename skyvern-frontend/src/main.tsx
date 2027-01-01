@@ -6,14 +6,16 @@ import "./index.css";
 import { installChunkLoadErrorHandler } from "./util/lazyWithReload";
 import { installTranslationCrashGuard } from "./util/translationCrashGuard";
 
+const visitor = window.location.pathname === "/embed/browser";
 installTranslationCrashGuard();
 installChunkLoadErrorHandler();
-void initializeUiSession().catch((err) =>
-  console.error("[ui-session] failed to initialize:", err),
-);
+if (!visitor)
+  void initializeUiSession().catch((err) =>
+    console.error("[ui-session] failed to initialize:", err),
+  );
 
 ReactDOM.createRoot(document.getElementById("root")!).render(
   <React.StrictMode>
-    <App />
+    <App visitor={visitor} />
   </React.StrictMode>,
 );
