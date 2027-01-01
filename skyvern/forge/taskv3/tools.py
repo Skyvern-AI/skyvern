@@ -16056,7 +16056,13 @@ async (__tv3TextArgs) => {
       top: Math.max(a.top, b.top), bottom: Math.min(a.bottom, b.bottom),
     });
     const drawn = (b) => b.right - b.left >= 2 && b.bottom - b.top >= 2;
-    const view = { left: 0, right: window.innerWidth, top: 0, bottom: window.innerHeight };
+    const own = { left: 0, right: window.innerWidth, top: 0, bottom: window.innerHeight };
+    const inFrame = window.top !== window;
+    // What the screen shows of this frame, in the frame's own pixels. The page itself has the whole screen.
+    const part = __tv3TextArgs && __tv3TextArgs[2];
+    const view = part ? overlap(part, own) : own;
+    // Not measured: what the frame's own window shows can lie anywhere on the page.
+    const unplaced = inFrame && !part;
     const contentOf = (el, left, top) => ({
       left, right: left + _scrollWidthOf.call(el), top, bottom: top + _scrollHeightOf.call(el),
     });
@@ -16064,21 +16070,21 @@ async (__tv3TextArgs) => {
     const wholePage = contentOf(document.scrollingElement || html, -window.scrollX, -window.scrollY);
     // A page that does not scroll sideways keeps its closed panels there.
     if ([html, document.body].some((el) => el && /hidden|clip/.test(styleOf(el).overflowX))) {
-      Object.assign(wholePage, { left: view.left, right: view.right });
+      Object.assign(wholePage, { left: own.left, right: own.right });
     }
-    // The part of the viewport that the content of `el` can show in; if `scrolled`, all that scrolling can bring there,
-    // or for 'page' all that scrolling the page alone can.
-    const clipOf = _memo((el, scrolled) => {
+    // The part of the screen that the content of `el` can show in: 0 now, 1 after scrolling what is around this frame,
+    // 2 also this document, 3 also each box.
+    const clipOf = _memo((el, moved) => {
       const cs = styleOf(el);
       const applies = _overflowApplies(el);
       let up = _layoutParentOf(el);
       while (up && !applies(up, styleOf(up))) up = _layoutParentOf(up);
-      const box = { ...(up ? clipOf(up, scrolled) : scrolled && cs.position !== 'fixed' ? wholePage : view) };
+      const box = { ...(up ? clipOf(up, moved) : !moved ? view : moved === 1 || cs.position === 'fixed' ? own : wholePage) };
       // The overflow of body is the viewport's, unless html has one too: then body scrolls by itself.
-      const ofViewport = el === html || (el === document.body && !(scrolled && styleOf(html).overflowY !== 'visible'));
+      const ofViewport = el === html || (el === document.body && !(moved > 1 && styleOf(html).overflowY !== 'visible'));
       if (ofViewport || cs.display === 'contents') return box;
       const r = _bcr.call(el);
-      const content = (scrolled === true || (scrolled && el === document.body)) && drawn(overlap(r, box))
+      const content = (moved === 3 || (moved === 2 && el === document.body)) && drawn(overlap(r, box))
         && contentOf(el, r.left - _scrollLeftOf.call(el), r.top - _scrollTopOf.call(el));
       for (const [overflow, low, high] of [[cs.overflowX, 'left', 'right'], [cs.overflowY, 'top', 'bottom']]) {
         if (overflow === 'visible') continue;
@@ -16128,7 +16134,7 @@ async (__tv3TextArgs) => {
         // The first look into a section with `content-visibility: auto` only makes the browser lay it out.
         if (!drawn(box) && rendered(el)) box = range.getBoundingClientRect();
         if (!drawn(box)) continue;
-        pieces.push({ n, el, box, blank, on: drawn(overlap(box, view)) && readable(el) && drawn(overlap(box, clipOf(el))) });
+        pieces.push({ n, el, box, blank, on: drawn(overlap(box, view)) && readable(el) && drawn(overlap(box, clipOf(el, 0))) });
         blank = false;
       }
     }
@@ -16172,20 +16178,20 @@ async (__tv3TextArgs) => {
       const block = blockOf(p.el);
       if (!onScreen.has(block) || !readable(p.el)) continue;
       // Not on screen, though its place in the block is: a box inside the sentence hides it.
-      if (!p.on && !p.long && drawn(overlap(p.box, clipOf(block)))) continue;
+      if (!p.on && !p.long && drawn(overlap(p.box, clipOf(block, 0)))) continue;
       const last = runs[runs.length - 1];
       if (last && last.block === block) last.parts.push(p); else runs.push({ block, parts: [p] });
     }
     // A line holds all that its block shows, whole as soon as a part of it is on screen, and one line all that a short
     // table row or list item shows: with a word left out it could say the opposite. What lies over the page goes first;
-    // rows, site furniture and last long texts go after the page's own, so that they cannot use up a message's room.
+    // rows and site furniture go after the page's own, so that they cannot use up a message's room.
     const found = [];
     for (const { block, parts } of runs) {
       const long = parts.some((p) => p.long);
       // As the page spells it, because Python masks it before it tidies the spaces.
       const made = long ? [] : parts.flatMap((p, k) => [gapOf(p, parts[k - 1]), p.n.data]);
       const t = _normText(made.join('').replace(/\0?\s+\0?/g, ' '));
-      const news = t.length <= 900 && /[\p{L}\p{N}]/u.test(t) && !isTold(t)
+      const news = t.length <= 300 && /[\p{L}\p{N}]/u.test(t) && !isTold(t)
         && parts.some((p) => p.on && !placeOf(p.el).partOnly);
       const { row, landmark, over } = placeOf(block);
       const prev = found[found.length - 1];
@@ -16195,19 +16201,18 @@ async (__tv3TextArgs) => {
         prev.news = prev.news || news;
         prev.parts.push(...parts);
       } else {
-        const rank = t.length > 300 ? 3 : landmark ? 2 : over ? 0 : row ? 2 : 1;
+        const rank = landmark ? 2 : over ? 0 : row ? 2 : 1;
         found.push({ text: t, made, news, over, rank, row: long ? null : row, parts: [...parts] });
       }
     }
-    let room = Math.max(300, 900 - textTotal);
+    let room = unplaced ? 0 : Math.max(300, 900 - textTotal);
     // What the lines above tell, without the short texts: one that stands twice on the page is two texts.
     const saidAbove = new Set(said);
     const inLines = new Set();
     for (const { text, made, parts } of found.filter((f) => f.news).sort((a, b) => a.rank - b.rank)) {
       if (!isTold(text)) {
-        const cost = Math.min(text.length, 300);
-        if (cost > room) continue;
-        room -= cost;
+        if (text.length > room) continue;
+        room -= text.length;
         shortTexts.push(made);
         said.add(low(text));
       }
@@ -16224,14 +16229,15 @@ async (__tv3TextArgs) => {
       const overflowIs = (kind) => [html, document.body].some((el) => el && kind.test(styleOf(el).overflowY));
       const locked = overflowIs(/hidden|clip/) && !overflowIs(/auto|scroll|overlay/);
       // Where the content of `el` at `box` lies now; null if no scrolling shows it.
+      const steps = inFrame ? [0, 1, 2, 3] : [0, 2, 3];
       const whereIs = (el, box) => {
-        const now = clipOf(el), paged = clipOf(el, 'page');
-        if (drawn(overlap(box, now))) return 'on';
-        const ofPage = drawn(overlap(box, paged));
-        if (!ofPage && !drawn(overlap(box, clipOf(el, true)))) return null;
-        const clip = ofPage ? now : paged;
+        const step = steps.findIndex((moved) => drawn(overlap(box, clipOf(el, moved))));
+        if (step < 1) return step ? null : 'on';
+        const clip = clipOf(el, steps[step - 1]);
         const side = box.top > clip.bottom - 2 ? 'below' : box.bottom < clip.top + 2 ? 'above' : 'beside';
-        return !ofPage ? 'box' + side[0].toUpperCase() + side.slice(1) : locked && side !== 'beside' ? 'locked' : side;
+        if (steps[step] === 2 && locked && side !== 'beside') return 'locked';
+        // A frame scrolls by itself, as a box does.
+        return step === 1 ? side : 'box' + side[0].toUpperCase() + side.slice(1);
       };
       // The first character of `n` from `low` on whose line passes.
       const firstAt = (n, low, passes) => {
@@ -16247,7 +16253,7 @@ async (__tv3TextArgs) => {
       };
       // A long text can begin above the screen and end below it.
       const placesOf = ({ n, el, box }) => {
-        const at = whereIs(el, box), { top, bottom } = clipOf(el), { left, right } = box;
+        const at = whereIs(el, box), { top, bottom } = clipOf(el, 0), { left, right } = box;
         const inside = box.top > top - 2 && box.bottom < bottom + 2;
         if (at !== 'on' || n.data.length <= 300 || inside) return [[at, n.data]];
         const from = firstAt(n, 0, (line) => line.bottom > top + 2);
@@ -16292,7 +16298,8 @@ async (__tv3TextArgs) => {
       }
       const lengthOf = (made) => _normText(made.join('').replace(/\0/g, ' ')).length;
       const more = [];
-      for (const { at, made, own, row } of rest) {
+      for (const { at: lies, made, own, row } of rest) {
+        const at = unplaced && lies === 'on' ? 'unknown' : lies;
         const text = _normText(made.join('').replace(/\0/g, ' '));
         const news = /[\p{L}\p{N}]/u.test(text) && !isTold(text, saidAbove) ? own : 0;
         const prev = more[more.length - 1];
@@ -18347,6 +18354,51 @@ async def _observable_child_frames(page: Any) -> tuple[list[Any], int, int]:
     return kept, skipped, unjudged
 
 
+# What the screen shows of a frame, in the frame's own pixels; `around` is the same of the frame that holds it, or null.
+# Of a frame off the screen nothing is left, and the edges say on which side it lies.
+_FRAME_SHOWN_PART_JS = (
+    r"""(frame, around) => {
+  const part = { left: 0, right: window.innerWidth, top: 0, bottom: window.innerHeight };
+  const cut = (by) => {
+    for (const edge of ['left', 'top']) if (edge in by) part[edge] = Math.max(part[edge], by[edge]);
+    for (const edge of ['right', 'bottom']) if (edge in by) part[edge] = Math.min(part[edge], by[edge]);
+  };
+  cut(around || {});
+  const applies = """
+    + _OVERFLOW_APPLIES_JS
+    + r"""(frame);
+  const up = (n) => n.assignedSlot || n.parentElement || (n.parentNode && n.parentNode.host) || null;
+  for (let a = up(frame); a; a = up(a)) {
+    const cs = getComputedStyle(a);
+    if (!applies(a, cs)) continue;
+    const { left, right, top, bottom } = a.getBoundingClientRect();
+    if (cs.overflowX !== 'visible') cut({ left, right });
+    if (cs.overflowY !== 'visible') cut({ top, bottom });
+  }
+  const box = frame.getBoundingClientRect(), cs = getComputedStyle(frame);
+  const across = box.width / frame.offsetWidth || 1, down = box.height / frame.offsetHeight || 1;
+  const x = box.left + (frame.clientLeft + parseFloat(cs.paddingLeft)) * across;
+  const y = box.top + (frame.clientTop + parseFloat(cs.paddingTop)) * down;
+  return {
+    left: (part.left - x) / across, right: (part.right - x) / across,
+    top: (part.top - y) / down, bottom: (part.bottom - y) / down,
+  };
+}"""
+)
+
+
+async def _shown_part_of_frame(frame: Any) -> dict[str, float] | None:
+    """What the screen shows of a frame, in the frame's own pixels. None for the page itself."""
+    if frame.parent_frame is None:
+        return None
+    around = await _shown_part_of_frame(frame.parent_frame)
+    host = await frame.frame_element()
+    try:
+        return await host.evaluate(_FRAME_SHOWN_PART_JS, around)
+    finally:
+        await host.dispose()
+
+
 # Set while `read_page_passively` runs: the read sends no input, loads nothing, opens and closes no tab and writes
 # nothing to the DOM. Its script still keeps the element refs and the document id in variables on the page's `window`.
 _PASSIVE_READ: ContextVar[bool] = ContextVar("taskv3_passive_read", default=False)
@@ -18509,10 +18561,6 @@ OBSERVE_MERGED_TEXT_MAX = 12
 OBSERVE_MERGED_SHORT_TEXT_MAX_CHARS = 1_800
 
 
-# A frame scrolls by itself, whatever part of the page is on the screen.
-_PLACE_IN_FRAME = {"below": "boxBelow", "above": "boxAbove", "beside": "boxBeside"}
-
-
 def _short_text_chars(texts: Iterable[str]) -> int:
     return sum(min(len(" ".join(t.split())), OBSERVE_DISPLAY_WIDTHS["text"]) for t in texts)
 
@@ -18615,12 +18663,8 @@ def _merge_realm(into: dict[str, Any], other: dict[str, Any]) -> list[int]:
             short_room -= chars
         else:
             into.setdefault("moreTexts", []).append(["on", made_of, 0, True])
-    for at, *text in other.get("moreTexts") or []:
-        into.setdefault("moreTexts", []).append([_PLACE_IN_FRAME.get(at, at), *text])
-    more_chars = Counter(into.get("moreTextChars") or {})
-    for at, n in (other.get("moreTextChars") or {}).items():
-        more_chars[_PLACE_IN_FRAME.get(at, at)] += n
-    into["moreTextChars"] = dict(more_chars)
+    into.setdefault("moreTexts", []).extend(other.get("moreTexts") or [])
+    into["moreTextChars"] = dict(Counter(into.get("moreTextChars") or {}) + Counter(other.get("moreTextChars") or {}))
     for key in _OBSERVE_SUMMED_KEYS:
         into[key] = int(into.get(key) or 0) + int(other.get(key) or 0)
     into["textDropped"] = int(into.get("textDropped") or 0) + dropped_by_cap
@@ -19613,12 +19657,12 @@ def build_browser_tools(
                     pass
 
     async def _read_one_realm(
-        target: Any, text_args: list[Any] | None = None
+        target: Any, text_args: list[Any] | None = None, shown_part: dict[str, float] | None = None
     ) -> tuple[dict[str, Any], list[Any], str, list[Any]]:
         """One realm's reading. `target` is the page (its main frame) or a child frame; the payload, the
         element handles and the listed frames' handles come from the SAME evaluate, which pairs them by index."""
         before = await _realm_document_id(target)
-        payload = await target.evaluate_handle(_observe_handles_js(), text_args)
+        payload = await target.evaluate_handle(_observe_handles_js(), [*(text_args or (None, None)), shown_part])
         # Each get_property is its own remote-object reference, and observe runs on nearly every turn:
         # dropping them on the floor accumulates two orphans per call for the life of the document.
         holders: list[Any] = [payload]
@@ -19669,6 +19713,13 @@ def build_browser_tools(
                 if inline[2] is not None:
                     seen_controls[:] = [(target, Counter(inline[2]))]
         return data, handles, after, frame_handles
+
+    async def _read_frame(frame: Any) -> tuple[dict[str, Any], list[Any], str, list[Any]]:
+        shown_part = None
+        # A frame that could not be measured keeps its texts, named with an unknown place.
+        with contextlib.suppress(Exception):
+            shown_part = await _shown_part_of_frame(frame)
+        return await _read_one_realm(frame, shown_part=shown_part)
 
     async def _read_observation(page: Any) -> _Observation:
         """The page's reading, taken again whenever switching on a canvas-drawn app's accessibility tree may have
@@ -19779,7 +19830,7 @@ def build_browser_tools(
         # Concurrently under one deadline, for the reason captcha_solver.py:153-170 gives for its own
         # frame scan: a sequential walk lets an early wedged frame spend the whole budget before the
         # frame that matters is ever reached.
-        results = await asyncio.gather(*(_read_one_realm(frame) for frame in frames), return_exceptions=True)
+        results = await asyncio.gather(*(_read_frame(frame) for frame in frames), return_exceptions=True)
         fresh: dict[Any, bool] = {None: bool(main_data.get("refsFresh"))}
         unreadable = unjudged
         for frame, result in zip(frames, results):
