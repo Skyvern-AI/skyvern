@@ -28,6 +28,7 @@ from .api_key_hash import hash_api_key_for_cache
 from .client import get_active_api_key, get_skyvern, has_api_key_override, is_standalone_http_server
 from .ember_sessions import registered_ember_session, unregister_ember_session
 from .result import BrowserContext, ErrorCode, count_browser_attach, make_error
+from .session_tabs import SessionTabs
 from .trajectory_store import delete_session_trajectories
 
 LOG = structlog.get_logger(__name__)
@@ -129,8 +130,11 @@ class SessionState:
     _har_entries: deque[dict[str, Any]] = field(default_factory=lambda: deque(maxlen=5000))
     # -- Active page tracking (tab management) --
     # True only when a caller retains this state beyond one tool call (stdio/global session,
-    # organization registry, copilot registry); tab switch/close/wait_for_new refuse otherwise.
+    # organization registry, copilot registry). Otherwise tab wait_for_new refuses, and so do
+    # tab switch/close without stored_tabs.
     tab_state_persists: bool = False
+    # Set for a stateless call on a cloud browser session.
+    stored_tabs: SessionTabs | None = None
     _active_page: Page | None = None
     _implicit_page: Page | None = None
     selection_lost: bool = False
@@ -179,6 +183,7 @@ class StatelessCallEndedError(RuntimeError):
 class _CallConnections:
     """What one stateless tool call holds: the CDP connections it opened and its leases on shared drivers."""
 
+    states: list[SessionState] = field(default_factory=list)
     browsers: list[SkyvernBrowser] = field(default_factory=list)
     leases: list[HostedDriver] = field(default_factory=list)
     ended: bool = False
@@ -552,6 +557,21 @@ def _own_call_connection(browser: SkyvernBrowser) -> None:
         owned.browsers.append(browser)
 
 
+async def _restore_call_tabs(state: SessionState, session_id: str) -> None:
+    owned = _call_connections.get()
+    if owned is not None:
+        state.stored_tabs = SessionTabs(session_id, session_organization_id())
+        owned.states.append(state)
+        await state.stored_tabs.restore(state)
+
+
+async def start_next_run_in(page: SkyvernBrowserPage) -> None:
+    """Let the run that a tool is about to start work in the tab of this call."""
+    tabs = get_current_session().stored_tabs
+    if tabs is not None:
+        await tabs.start_next_run_in(tabs.id_of(page.page))
+
+
 async def stateless_call_playwright(driver: HostedDriver) -> Playwright:
     """``driver``'s Playwright, leased by the current stateless tool call until its connections are released."""
     owned = _call_connections.get()
@@ -594,6 +614,9 @@ async def _disconnect_call_connection(browser: SkyvernBrowser) -> None:
 
 async def _release_call_connections(owned: _CallConnections) -> None:
     try:
+        for state in owned.states:
+            if state.stored_tabs is not None:
+                await state.stored_tabs.save(state)
         if owned.browsers:
             disconnects = [asyncio.create_task(_disconnect_call_connection(browser)) for browser in owned.browsers]
             _, pending = await asyncio.wait(disconnects, timeout=_CALL_CONNECTION_DISCONNECT_TIMEOUT_SECONDS)
@@ -817,7 +840,9 @@ async def resolve_browser(
                 session_id=session_id,
                 can_access_localhost=_explicit_cloud_session_can_access_localhost(),
             )
-            set_current_session(SessionState(browser=browser, context=ctx, api_key_hash=active_api_key_hash))
+            state = SessionState(browser=browser, context=ctx, api_key_hash=active_api_key_hash)
+            set_current_session(state)
+            await _restore_call_tabs(state, session_id)
             return browser, ctx
 
         if extension_runtime is not None:

@@ -1002,6 +1002,12 @@ class SkyvernContext:
     # The open browser that records it. It is kept here because the browser manager can have another one for the run, or
     # none, when the action ends its recording.
     recorded_browser_state: BrowserState | None = field(default=None, repr=False, compare=False)
+    # The address of the tab that an inline action of the hosted MCP server works in, and that tab once it is found.
+    # Requests at the same moment share one browser state, so its own selection can't hold them.
+    inline_action_url: str | None = field(default=None, repr=False)
+    inline_action_page: Page | None = field(default=None, repr=False, compare=False)
+    # While a run holds the session, its own tab stays in front.
+    inline_action_keeps_front: bool = False
     browser_runtime: str | None = None
     browser_address_is_server_assigned: bool = False
     browser_health: BrowserHealth = field(default_factory=BrowserHealth)

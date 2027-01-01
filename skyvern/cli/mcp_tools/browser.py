@@ -149,6 +149,7 @@ from ._session import (
     page_ref_key,
     replace_session_ref_map,
     session_ref_generation,
+    start_next_run_in,
 )
 from .response import EXTRACTION_DEFAULT_VERBOSITY, truncate_response_bytes
 
@@ -3374,6 +3375,7 @@ async def skyvern_run_task(
 
     with Timer() as timer:
         try:
+            await start_next_run_in(page)
             response = await page.agent.run_task(
                 prompt=prompt,
                 url=url,
@@ -3510,6 +3512,7 @@ async def skyvern_login(
 
     with Timer() as timer:
         try:
+            await start_next_run_in(page)
             # Dispatch per credential type to satisfy mypy's overloaded signatures
             if cred_type == CredentialType.skyvern:
                 assert credential_id is not None

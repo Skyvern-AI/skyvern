@@ -451,6 +451,16 @@ def _navigation_started_download(
     return downloads is not None and any(url in navigation_urls for url in downloads[downloads_before:])
 
 
+def _is_tab_of_inline_action(page: Page) -> bool:
+    """Whether the inline action that asks works in this tab, or will look for it by its address."""
+    context = skyvern_context.current()
+    if context is None:
+        return False
+    if context.inline_action_page is not None:
+        return page is context.inline_action_page
+    return page.url == context.inline_action_url
+
+
 class RealBrowserState(BrowserState):
     def __init__(
         self,
@@ -1346,6 +1356,11 @@ class RealBrowserState(BrowserState):
         if self.__page is None or self.browser_context is None:
             return None
 
+        context = skyvern_context.current()
+        named_tab = context.inline_action_page if context is not None else None
+        if named_tab is not None and named_tab in await self.list_valid_pages(max_pages=0):
+            return named_tab
+
         # A caller reading the selection on someone else's behalf passes False so the read itself
         # never closes a tab; max_pages <= 0 lists without pruning, as set_active_page's opt-out does.
         pages = await self.list_valid_pages(settings.BROWSER_MAX_PAGES_NUMBER if prune_excess_pages else 0)
@@ -1402,7 +1417,7 @@ class RealBrowserState(BrowserState):
         for page in pages:
             if len(closing_pages) == excess:
                 break
-            if page is not active_page:
+            if page is not active_page and not _is_tab_of_inline_action(page):
                 closing_pages.append(page)
         closing_ids = {id(page) for page in closing_pages}
         reserved_pages = [page for page in pages if id(page) not in closing_ids]

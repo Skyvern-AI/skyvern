@@ -918,6 +918,7 @@ class Skyvern(AsyncSkyvern):
             browser_context,
             browser_session_id=browser_session.browser_session_id,
             app_url=browser_session.app_url,
+            runnable_id=browser_session.runnable_id,
         )
 
     async def _get_playwright(self) -> Playwright:
