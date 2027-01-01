@@ -265,7 +265,9 @@ def mint_browser_embed_token(
     return token, expires_at
 
 
-def verify_browser_embed_token(token: str, kind: BrowserEmbedTokenType) -> BrowserEmbedClaims:
+def verify_browser_embed_token(
+    token: str, kind: BrowserEmbedTokenType, *, allow_expired: bool = False
+) -> BrowserEmbedClaims:
     fields = ["org", "eid", "jti"]
     if kind != BrowserEmbedTokenType.ticket:
         fields.append("sid")
@@ -275,7 +277,7 @@ def verify_browser_embed_token(token: str, kind: BrowserEmbedTokenType) -> Brows
             _signing_key(),
             algorithms=["HS256"],
             audience=EMBED_TOKEN_AUDIENCE,
-            options={"require": ["exp", "iat", "aud", "typ", *fields]},
+            options={"require": ["exp", "iat", "aud", "typ", *fields], "verify_exp": not allow_expired},
         )
         if payload["typ"] != kind or not all(isinstance(payload[k], str) and payload[k] for k in fields):
             raise InvalidEmbedToken("Invalid browser embed claims")

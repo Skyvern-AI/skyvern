@@ -4,7 +4,7 @@ from typing import Annotated
 from fastapi import Depends, HTTPException, Query, Response
 
 from skyvern.forge import app
-from skyvern.forge.sdk.employees import service
+from skyvern.forge.sdk.employees import responsibilities, service
 from skyvern.forge.sdk.routes.routers import base_router
 from skyvern.forge.sdk.schemas.employees import (
     ChangeEmployeeRequest,
@@ -16,6 +16,8 @@ from skyvern.forge.sdk.schemas.employees import (
     MessageRequest,
     SaveResponsibilitiesRequest,
     StoredEmployee,
+    Suggestion,
+    SuggestRequest,
     TrainRequest,
 )
 from skyvern.forge.sdk.schemas.organizations import Organization
@@ -127,6 +129,11 @@ async def save_employee_responsibilities(
     # The newest version may be a colleague's by now, and the page would take it for its own.
     employee.responsibilities = saved
     return _shown(employee, person.company_name, can_change=True)
+
+
+@base_router.post("/employees/{employee_id}/responsibilities/suggest", include_in_schema=False)
+async def suggest_employee_responsibilities(employee_id: str, request: SuggestRequest, person: Person) -> Suggestion:
+    return await responsibilities.suggest(await _to_change(person, employee_id), request)
 
 
 @base_router.post("/employees/{employee_id}/start", include_in_schema=False)

@@ -220,6 +220,7 @@ ROUTE_ACTIONS: Mapping[str, str] = {
     "skyvern.forge.sdk.routes.employees.save_employee_responsibilities": "employee.use",
     "skyvern.forge.sdk.routes.employees.send_employee_message": "employee.use",
     "skyvern.forge.sdk.routes.employees.start_employee": "employee.use",
+    "skyvern.forge.sdk.routes.employees.suggest_employee_responsibilities": "employee.use",
     "skyvern.forge.sdk.routes.employees.train_employee": "employee.use",
     "skyvern.forge.sdk.routes.feedback.get_run_feedback": "feedback.read",
     "skyvern.forge.sdk.routes.feedback.submit_agent_feedback": "feedback.create",

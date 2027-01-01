@@ -13,6 +13,7 @@ from skyvern.forge.sdk.core.permissions.permission_checker_factory import Permis
 from skyvern.forge.sdk.core.run_submission_gate import run_submission_slot
 from skyvern.forge.sdk.db.enums import WorkflowRunTriggerType
 from skyvern.forge.sdk.employees.agent import organization_of, save_agent
+from skyvern.forge.sdk.employees.responsibilities import one_line, skyverns_line, understand
 from skyvern.forge.sdk.employees.run import CASE_INPUT, EMPLOYEE_INPUT
 from skyvern.forge.sdk.schemas.employees import (
     EMPLOYEE,
@@ -25,7 +26,6 @@ from skyvern.forge.sdk.schemas.employees import (
     EntryKind,
     LineHeading,
     MessageRequest,
-    NewLine,
     Responsibilities,
     ResponsibilityLine,
     SaveResponsibilitiesRequest,
@@ -38,18 +38,8 @@ from skyvern.forge.sdk.workflow.schedules import validate_timezone_name
 from skyvern.services import run_service, workflow_service
 
 
-def lines_from_description(description: str) -> list[NewLine]:
-    """The whole description is one line of what the employee does."""
-    text = _one_line(description)
-    return [NewLine(heading="does", text=text)] if text else []
-
-
-def _one_line(text: str) -> str:
-    return " ".join(text.split())
-
-
 def _persons_line(heading: LineHeading, text: str, line_id: str | None = None) -> ResponsibilityLine:
-    text = _one_line(text)
+    text = one_line(text)
     if not text:
         raise HTTPException(422, "A line can't be empty.")
     return ResponsibilityLine(id=line_id or uuid4().hex, heading=heading, text=text, added_by="person")
@@ -64,21 +54,27 @@ def _check_time_zone(time_zone: str) -> None:
 
 async def train(organization_id: str, user_id: str, request: TrainRequest) -> str:
     _check_time_zone(request.time_zone)
-    lines = lines_from_description(request.description or "") if request.lines is None else request.lines
-    skyverns_line = ResponsibilityLine(
-        id=uuid4().hex,
-        heading="asks_first",
-        text="Before paying, deleting something, or writing to somebody new",
-        added_by="skyvern",
+    name = one_line(request.name or "") or "Maya R."
+    title = one_line(request.title or "")
+    lines = request.lines or []
+    settled: dict[str, str | None] = {}
+    if request.lines is None and request.description and request.description.strip():
+        understood = await understand(organization_id, request.description, name.split()[0])
+        title = title or understood.title
+        lines = understood.lines
+        settled = understood.settled
+    saved_lines = [_persons_line(line.heading, line.text) for line in lines]
+    saved_lines.append(
+        ResponsibilityLine(id=uuid4().hex, heading="asks_first", text=skyverns_line(settled), added_by="skyvern")
     )
     return await app.DATABASE.employees.create_employee(
         organization_id,
-        name=_one_line(request.name or "") or "Maya R.",
-        title=_one_line(request.title or "") or "Assistant",
+        name=name,
+        title=title or "Assistant",
         picture_key=request.picture_key or "maya",
         role_id=request.role_id,
         time_zone=request.time_zone,
-        lines=[*(_persons_line(line.heading, line.text) for line in lines), skyverns_line],
+        lines=saved_lines,
         created_by=user_id,
     )
 
@@ -88,9 +84,9 @@ async def change(employee: StoredEmployee, request: ChangeEmployeeRequest) -> No
     if request.time_zone is not None:
         _check_time_zone(request.time_zone)
     if request.name is not None:
-        changes["name"] = _one_line(request.name) or employee.name
+        changes["name"] = one_line(request.name) or employee.name
     if request.title is not None:
-        changes["title"] = _one_line(request.title) or employee.title
+        changes["title"] = one_line(request.title) or employee.title
     await app.DATABASE.employees.change_employee(employee, changes)
 
 

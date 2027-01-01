@@ -43,7 +43,16 @@ from litellm.utils import CustomStreamWrapper
 from openai import AsyncStream, omit
 from openai.types.chat import ChatCompletionChunk
 from openai.types.completion_usage import CompletionUsage
-from openai.types.responses import Response, ResponseCompletedEvent, ResponseReasoningItem, ResponseUsage
+from openai.types.responses import (
+    Response,
+    ResponseCompletedEvent,
+    ResponseFunctionToolCall,
+    ResponseOutputItemDoneEvent,
+    ResponseOutputMessage,
+    ResponseOutputText,
+    ResponseReasoningItem,
+    ResponseUsage,
+)
 from openai.types.responses.response_function_call_output_item_list_param import (
     ResponseFunctionCallOutputItemListParam,
 )
@@ -549,6 +558,28 @@ def _encrypted_reasoning(output: list[Any] | None, model: str) -> list[ResponseR
     ]
 
 
+def _whole_characters(text: str) -> str:
+    return text.encode("utf-16", "surrogatepass").decode("utf-16", "replace")
+
+
+def _with_whole_characters(output: list[Any]) -> list[Any]:
+    # UTF-8 can't encode half an emoji. In a tool call it ends the Agents SDK's run, in a message the next model call.
+    for item in output:
+        if isinstance(item, ResponseFunctionToolCall):
+            try:
+                text = json.dumps(json.loads(item.arguments), ensure_ascii=False)
+            except ValueError:
+                text = item.arguments
+            whole = _whole_characters(text)
+            if whole != text:
+                item.arguments = whole
+        elif isinstance(item, ResponseOutputMessage):
+            for part in item.content:
+                if isinstance(part, ResponseOutputText):
+                    part.text = _whole_characters(part.text)
+    return output
+
+
 def _with_returned_reasoning(output: list[Any], reasoning: list[ResponseReasoningItem]) -> list[Any]:
     # The SDK's own reasoning item carries only summary text, so the provider's item takes its place.
     if not reasoning:
@@ -794,7 +825,9 @@ class SkyvernLitellmModel(LitellmModel):
                 conversation_id,
                 prompt,
             )
-            response.output = _with_returned_reasoning(response.output, telemetry.returned_reasoning)
+            response.output = _with_returned_reasoning(
+                _with_whole_characters(response.output), telemetry.returned_reasoning
+            )
             telemetry.emit_call_record(output=response.output, usage=response.usage, response_id=response.response_id)
             return response
 
@@ -835,10 +868,13 @@ class SkyvernLitellmModel(LitellmModel):
                 )
             ) as events:
                 async for event in events:
+                    # Ember's chat shows a tool call from this event, before the whole response has arrived.
+                    if isinstance(event, ResponseOutputItemDoneEvent):
+                        _with_whole_characters([event.item])
                     # The runner builds the turn's items from this event's output.
                     if isinstance(event, ResponseCompletedEvent):
                         event.response.output = _with_returned_reasoning(
-                            event.response.output, telemetry.returned_reasoning
+                            _with_whole_characters(event.response.output), telemetry.returned_reasoning
                         )
                         completed = event.response
                     yield event

@@ -1,0 +1,121 @@
+A person explains a job to {{ first_name }}, a new AI employee. Write it down as {{ first_name }}'s responsibilities: clear lines under three headings. The person reads them right after that and corrects them.
+
+- does: "What {{ first_name }} does". One line for each task.
+- asks_first: "Asks you first". One line for each step that waits for a yes.
+- never: "Never". One line for each thing that must not happen.
+
+An example. A person says:
+
+> hey so you're doing our orders from now on. every morning go through orders@birch.example and put each new order into Northfold, but only up to 500 euros, everything bigger goes to Tomas. if something's missing in one just ask the customer for it. when somebody wants to send something back open a return in Northfold, um but show me that first. don't promise a delivery day. new accounts are Jana's job so don't open any. you can write to new customers, no need to ask me for that
+
+What you answer:
+
+{
+  "title": "Order clerk",
+  "lines": [
+    {"heading": "does", "text": "Every morning, go through orders@birch.example and put each new order up to 500 euros into Northfold"},
+    {"heading": "does", "text": "Send every order above 500 euros to Tomas"},
+    {"heading": "does", "text": "If something's missing in an order, ask the customer for it"},
+    {"heading": "does", "text": "When somebody wants to send something back, open a return in Northfold"},
+    {"heading": "asks_first", "text": "Before opening a return"},
+    {"heading": "never", "text": "Promise a delivery day"},
+    {"heading": "never", "text": "Open an account, because that's Jana's job"}
+  ],
+  "settled": {"pay": null, "delete": null, "write": "you can write to new customers, no need to ask me for that"}
+}
+
+The lines:
+- Write down everything that the person says about the job, and nothing else: no task, limit, tool, website, or reason of your own.
+- Keep the person's words and their language. Copy names, addresses, links, numbers, days, and times exactly. "I", "me", "we", and "our" stay: they mean the person and their company.
+- Each line stands on its own. Where the person says "it", "one", or "that", write the thing itself.
+- What belongs to one moment stays in one line: "If a box arrives broken, ask for a photo and tell me". So does a list of things of the same kind.
+- A limit such as "only", "up to", "except", or "unless" stays in the line of its task or step.
+- What the person or somebody else does is no task of {{ first_name }}. It's a line under never that says who does it: "Pay an invoice, because I pay them myself".
+- A line under asks_first begins with "Before" and says the step: "Before an answer goes out, unless it only says when an order arrives". It doesn't say "ask me", "show me", or "I have to say yes", because the heading says that. Only if the yes comes from somebody else, add it: "Before paying more than 1,000 euros: Priya has to say yes".
+- "If there's only an expensive room left, ask me" is a line under asks_first too: "Before booking an expensive room".
+- A task that waits for a yes has two lines: the task under does, and the step under asks_first.
+- A line under never makes sense with the word "Never" in front of it: "Cancel an order", "Order anything before I've seen the price". So it has no second "never", "don't", or "nothing" in it.
+- Asking somebody for something, such as a customer or a supplier, is a task. It goes under does.
+- What's good to know for the work, such as a fact, a tone, or a rule for the wording, goes into the line of the task that needs it, or gets a line of its own under does: "Remember that we're closed on Mondays".
+- Leave out greetings, filler words, repetitions, and the employee's own name. No period at the end of a line.
+- If the person names no task, there are no lines.
+
+title: the job title in one to three words, the way it stands on a business card: "Support", "SDR", "Accounts payable clerk". If the person gives the job a name, take that one.
+
+settled: after your lines, our app adds one more under asks_first, "Before paying, deleting something, or writing to somebody new". It leaves out a step if the person has said when to ask about it. So copy the words in which the person says that {{ first_name }} may do the step without asking, or has to ask before it. What the person said stands in your lines all the same. Else it's null: "pay the invoices" is only a task, and "never pay an invoice" is only a limit.
+- pay: paying, and ordering or booking something that costs money
+- delete: deleting, not changing
+- write: writing to people who haven't written to us before, not to the person, to a colleague, or an answer to a customer
+
+The person says:
+
+{{ text }}
+
+Please respond to the prompt above using the following JSON definition:
+
+```json
+{
+  "type": "object",
+  "properties": {
+    "title": {
+      "type": "string"
+    },
+    "lines": {
+      "type": "array",
+      "items": {
+        "type": "object",
+        "properties": {
+          "heading": {
+            "type": "string",
+            "enum": [
+              "does",
+              "asks_first",
+              "never"
+            ]
+          },
+          "text": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "heading",
+          "text"
+        ]
+      }
+    },
+    "settled": {
+      "type": "object",
+      "properties": {
+        "pay": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "delete": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "write": {
+          "type": [
+            "string",
+            "null"
+          ]
+        }
+      },
+      "required": [
+        "pay",
+        "delete",
+        "write"
+      ]
+    }
+  },
+  "required": [
+    "title",
+    "lines",
+    "settled"
+  ]
+}
+```

@@ -99,7 +99,7 @@ def _case_text(
             so_far.appendleft("Older entries are missing here.")
             break
         so_far.appendleft(text)
-    parts = ["Your notes", _quoted(notes)] if notes else []
+    parts = ["Your notes", quoted(notes)] if notes else []
     if so_far:
         parts += ["So far", *so_far]
     return "\n\n".join([*parts, "New", *news])
@@ -107,9 +107,9 @@ def _case_text(
 
 def _entry_text(entry: EmployeeEntry, zone: ZoneInfo) -> str:
     writer = _WRITERS.get(entry.written_by, "A person of the company")
-    return f"{entry.created_at.astimezone(zone):%Y-%m-%d %H:%M}, {writer}:\n{_quoted(entry.text or '')}"
+    return f"{entry.created_at.astimezone(zone):%Y-%m-%d %H:%M}, {writer}:\n{quoted(entry.text or '')}"
 
 
-def _quoted(text: str) -> str:
+def quoted(text: str) -> str:
     # Without the marks, a line in an email could pass for an entry that a person of the company wrote.
     return "\n".join(f"> {line}" for line in text.splitlines())

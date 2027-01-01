@@ -255,6 +255,9 @@ class CdpInputChannel:
     websocket: WebSocket
     run_or_session_id: str
     interactor: t.Literal["agent", "user"] = "agent"
+    # The loop waits for the viewer's next message, so it notices a clean close at once, and a computer that vanished
+    # after the ping timeout.
+    listening: bool = False
     console_enabled: bool = False
     console_authorization: t.Callable[[], t.Awaitable[bool]] | None = None
     principal: RequestPrincipal | None = None
@@ -1392,10 +1395,13 @@ async def _run_input_loop(
 
     try:
         while True:
+            channel.listening = True
             try:
                 raw = await websocket.receive_text()
             except WebSocketDisconnect:
                 break
+            finally:
+                channel.listening = False
             received_at = time.monotonic()
 
             try:
@@ -1946,7 +1952,7 @@ async def cdp_input_browser_session_stream(
 
             async def reauthorize_current_session() -> bool:
                 if stored is not None:
-                    return await browser_embed_open(stored)
+                    return await browser_embed_open(stored, connected=channel.listening)
                 return await app.AGENT_FUNCTION.reauthorize_browser_session_stream(
                     principal, organization_id, browser_session_id
                 )
