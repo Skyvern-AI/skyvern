@@ -2398,11 +2398,10 @@ class AgentFunction:
         authored_code: str | None = None,
         open_root_page: CodeBlockPageOpener | None = None,
     ) -> CodeBlockEngineResult | None:
-        """Run a CodeBlock through the secure runner, or return None for legacy.
+        """Run a CodeBlock through the secure runner.
 
-        OSS no-op returns None so callers fall through to in-process execution. Cloud
-        overrides to dispatch to the runner. Callers must gate on
-        should_use_codeblock_runner first.
+        Callers must gate on should_use_codeblock_runner first. Once the runner is selected,
+        None means that it returned no result, and the block fails.
         """
         return None
 
