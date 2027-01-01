@@ -525,6 +525,7 @@ async def list_messages_to_address(
     end: datetime | None = None,
     spam_sender_site: str | None = None,
     reply_marker: re.Pattern[str] | None = None,
+    inbox_only: bool = False,
     limit: int = 100,
     client: httpx.AsyncClient | None = None,
 ) -> AddressedMail:
@@ -536,6 +537,8 @@ async def list_messages_to_address(
     query = f'after:{int(start.timestamp()) - 1} (to:"{address}" OR deliveredto:"{address}")'
     if end:
         query += f" before:{ceil(end.timestamp())}"
+    if inbox_only:
+        query = f"in:inbox {query}"
     spam_site = spam_sender_site if _is_plus_address(address) else None
     base = f"{GMAIL_API_BASE}/users/me/messages"
     result = AddressedMail()
@@ -587,20 +590,23 @@ async def list_messages_to_address(
             bool(body.get("data") or body.get("attachmentId") or body.get("size"))
             for body in (part.get("body", {}) for part in parts)
         )
-        if (
+        partial = bool(
             extraction.externalized_parts_failed
             or extraction.externalized_parts_skipped
             or len(extraction.texts) < expected_parts
-        ):
+        )
+        if partial:
             result.incomplete = True
         texts = extraction.texts
         result.add(
             AddressedMessage(
+                id=message_id,
                 received_at=received,
                 subject=str(SMTP.header_fetch_parse("Subject", headers.get("subject", ""))),
                 text="\n".join(texts),
                 from_spam=bool(site),
                 has_list_unsubscribe="list-unsubscribe" in headers,
+                partial=partial,
             )
         )
 

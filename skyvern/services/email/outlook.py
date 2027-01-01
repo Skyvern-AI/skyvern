@@ -1975,6 +1975,7 @@ async def _read_addressed_message(
     if body["contentType"].casefold() == "html":
         text = addressed_body_text(text, "text/html")
     return AddressedMessage(
+        id=message_id,
         received_at=received,
         subject=message.get("subject") or "",
         text=text,
