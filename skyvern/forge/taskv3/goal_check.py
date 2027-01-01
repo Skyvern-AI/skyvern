@@ -51,6 +51,8 @@ _REPORTED_URL_RES = {
     "click": re.compile(r"clicked [^\n]* — now at (\S+)"),
     "download": re.compile(r"clicked [^\n]* — now at (\S+)"),
 }
+# A line of `observe` that says where its text lies, as `loop.PAGE_TEXT_LINES` spells it.
+_PLACED_TEXT_RE = re.compile(r"text [a-z ]+: ")
 _QUOTE_FOLD = str.maketrans({"\u2018": "'", "\u2019": "'", "\u201c": '"', "\u201d": '"', "`": "'", "\u00b4": "'"})
 
 GoalJudge = Callable[[str], Awaitable[dict[str, Any] | None]]
@@ -227,7 +229,11 @@ def _render_evidence(trail: ToolTrail, redact: Redactor) -> tuple[str, str, str,
         page_read = "(no page read available)"
         page_read_age = "no page read available"
     else:
-        page_read = _untrusted(_head(redact(trail.page_read.content), PAGE_READ_MAX_CHARS))
+        content = redact(trail.page_read.content)
+        if trail.page_read.tool == "observe":
+            # The fields and controls come after the page's texts, which alone can take all the room.
+            content = "\n".join(sorted(content.split("\n"), key=lambda line: bool(_PLACED_TEXT_RE.match(line))))
+        page_read = _untrusted(_head(content, PAGE_READ_MAX_CHARS))
         evidence.append(page_read)
         if trail.last_page_change is not None and trail.page_changes_since_page_read == 0:
             post_action.append(page_read)
