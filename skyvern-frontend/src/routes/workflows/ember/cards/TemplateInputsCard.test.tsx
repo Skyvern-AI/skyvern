@@ -1,4 +1,5 @@
 // @vitest-environment jsdom
+import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
 import {
   act,
   cleanup,
@@ -40,6 +41,14 @@ function seed(parameters: ParametersState) {
   useWorkflowParametersStore.setState({ parameters });
 }
 
+function renderCard() {
+  render(
+    <QueryClientProvider client={new QueryClient()}>
+      <TemplateInputsCard onRun={onRun} />
+    </QueryClientProvider>,
+  );
+}
+
 const saveButton = () =>
   screen.getByRole("button", { name: "Save inputs" }) as HTMLButtonElement;
 
@@ -64,7 +73,7 @@ describe("TemplateInputsCard", () => {
         defaultValue: 3,
       },
     ]);
-    render(<TemplateInputsCard onRun={onRun} />);
+    renderCard();
     const field = screen.getByLabelText("Retries");
 
     fireEvent.change(field, { target: { value: "abc" } });
@@ -92,7 +101,7 @@ describe("TemplateInputsCard", () => {
         fallbackCredentialIds: ["cred_other"],
       } as ParametersState[number],
     ]);
-    render(<TemplateInputsCard onRun={onRun} />);
+    renderCard();
 
     fireEvent.click(screen.getByText("pick credential"));
     fireEvent.click(saveButton());
@@ -116,7 +125,7 @@ describe("TemplateInputsCard", () => {
         defaultValue: "https://example.org",
       },
     ]);
-    render(<TemplateInputsCard onRun={onRun} />);
+    renderCard();
 
     fireEvent.change(screen.getByLabelText("URL"), {
       target: { value: "https://example.com" },
@@ -155,7 +164,7 @@ describe("TemplateInputsCard", () => {
           defaultValue: "https://example.org",
         },
       ]);
-      render(<TemplateInputsCard onRun={onRun} />);
+      renderCard();
       fireEvent.change(screen.getByLabelText("URL"), {
         target: { value: "https://example.com" },
       });

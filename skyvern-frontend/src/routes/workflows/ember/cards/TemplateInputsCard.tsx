@@ -4,7 +4,7 @@ import {
   PlayIcon,
   ReloadIcon,
 } from "@radix-ui/react-icons";
-import { useQueryClient } from "@tanstack/react-query";
+import { useIsMutating, useQueryClient } from "@tanstack/react-query";
 import { usePostHog } from "posthog-js/react";
 import { type ComponentProps, useId, useRef, useState } from "react";
 
@@ -23,7 +23,7 @@ import {
 import { cn, isRecord } from "@/util/utils";
 
 import { CredentialsModal } from "@/routes/credentials/CredentialsModal";
-import { redactedExample } from "@/routes/discover/templateCatalog";
+import { redactedExample, takesList } from "@/routes/discover/templateCatalog";
 import { useWorkflowPermanentId } from "@/routes/workflows/WorkflowPermanentIdContext";
 
 import { useSaveWorkflow } from "../../editor/hooks/useSaveWorkflow";
@@ -43,6 +43,8 @@ import {
 } from "../../editor/types";
 import { nameOfItem, readableName } from "../../readableName";
 import {
+  filesKind,
+  type FilesKind,
   isNothingYet,
   isTextList,
   onSamplePage,
@@ -58,6 +60,7 @@ import {
 } from "../../utils";
 import { isSecretInput } from "../../workflowRun/secretMarkers";
 import { CardHeader, CardPill, EmberCard } from "./cardChrome";
+import { FilesInput } from "./FilesInput";
 
 type FieldKind =
   | "login"
@@ -66,6 +69,7 @@ type FieldKind =
   | "list"
   | "json"
   | "file"
+  | FilesKind
   | "elsewhere";
 
 const KINDS: Partial<Record<string, FieldKind>> = {
@@ -80,6 +84,8 @@ const FILL_IN: Partial<Record<FieldKind, string>> = {
   login: "Choose a login, or add one.",
   date: "Choose a date.",
   file: "Add a file first.",
+  files: "Add a file first.",
+  photos: "Add a photo first.",
 };
 
 // An agent that says this about an input reads the day first. The browser's own calendar field shows every
@@ -129,8 +135,16 @@ function toText(stored: unknown): string {
     : String(stored ?? "");
 }
 
+function toLines(text: string): string[] {
+  return text.split("\n").flatMap((line) => line.trim() || []);
+}
+
+function isFiles(kind: FieldKind): kind is FilesKind {
+  return kind === "photos" || kind === "files";
+}
+
 function fromText(text: string, kind: FieldKind, dataType?: string): unknown {
-  if (kind === "list") return text.split("\n").flatMap((l) => l.trim() || []);
+  if (kind === "list" || isFiles(kind)) return toLines(text);
   if (kind === "json") return parseJsonWorkflowParameterValue(text);
   return isNumber(dataType) && text.trim() === "" ? null : text;
 }
@@ -199,13 +213,23 @@ function toField(
     ? "login"
     : isInput
       ? isList
-        ? "list"
+        ? (isTextList(stored) && filesKind(parameter.key, stored)) || "list"
         : (KINDS[parameter.dataType] ?? "elsewhere")
       : "elsewhere";
   const kind =
     !hidden && byType === "text" && isDate(parameter.description, value)
       ? "date"
       : byType;
+  // Where nothing says that it takes a list, a text that JSON gives back as it was typed goes as JSON: 123 is a
+  // number then. 1.10 and a very long number would change, so they stay texts.
+  const sentAs: FieldKind =
+    kind === "list" &&
+    hidden &&
+    !defaultValue &&
+    !takesList(parameter.key) &&
+    JSON.stringify(parseJsonWorkflowParameterValue(value)) === value.trim()
+      ? "json"
+      : kind;
   return {
     key: parameter.key,
     editKey,
@@ -227,7 +251,7 @@ function toField(
       ? value || null
       : typed === undefined
         ? stored
-        : fromText(typed, kind, dataType),
+        : fromText(typed, sentAs, dataType),
     // An input that may stay empty has an empty text as its value, and so has a login whose default is null: the
     // server runs the agent without it. A login without a type is part of the agent, which can't run without it.
     optional:
@@ -254,8 +278,11 @@ function toFields(
         parameter.parameterType === "credential",
     )
     .map((parameter) => toField(parameter, edits, originalId));
+  // Where one of our sample files stands says nothing about the website that the agent opens.
+  const mayBeWebsite = (field: (typeof inputs)[number]) =>
+    !field.hidden && field.kind !== "file" && !isFiles(field.kind);
   const needsNoLogin = onSamplePage(
-    inputs.filter((field) => !field.hidden).map((field) => field.value),
+    inputs.filter(mayBeWebsite).map((field) => field.value),
   );
   return inputs.map((field) => {
     const unneeded =
@@ -273,9 +300,8 @@ function toFields(
       // About the example, as long as it stands there.
       description: unneeded
         ? "Not needed for the example"
-        : field.hidden
-          ? field.description
-          : (sampleCompany(field.value) ?? field.description),
+        : ((mayBeWebsite(field) ? sampleCompany(field.value) : undefined) ??
+          field.description),
     };
   });
 }
@@ -382,6 +408,8 @@ type Props = {
     values: Record<string, unknown>,
     pressedOn: string,
     marks: Marks,
+    // The agent as it was saved for this run, if something had to be saved.
+    savedAgent?: WorkflowApiResponse,
   ) => Promise<unknown>;
   // Our original can't be saved: the copy that onRun makes takes the values.
   original?: boolean;
@@ -413,6 +441,7 @@ function TemplateInputsCard({ onRun, original = false }: Props) {
   const [openList, setOpenList] = useState<string | null>(null);
   const cardRef = useRef<HTMLDivElement>(null);
   const cardId = useId();
+  const uploading = useIsMutating({ mutationKey: [cardId] }) > 0;
 
   const originalId = original ? workflowPermanentId : undefined;
   const fields = toFields(parameters, edits, originalId);
@@ -439,17 +468,23 @@ function TemplateInputsCard({ onRun, original = false }: Props) {
       .map((field) => [field.editKey, edits[field.editKey]]),
   );
 
-  const setEdit = (key: string, value: string) => {
+  const setEdit = (
+    key: string,
+    change: string | ((current: string) => string),
+  ) => {
     const stored = fields.find((field) => field.editKey === key)?.storedText;
     setSaved(null);
-    // Set back to the stored value is no change, also when that value changes later.
-    setEdits((prev) => ({
-      ...prev,
-      [key]: value === stored ? undefined : value,
-    }));
+    setEdits((prev) => {
+      const value =
+        typeof change === "string" ? change : change(prev[key] ?? stored ?? "");
+      // Set back to the stored value is no change, also when that value changes later.
+      return { ...prev, [key]: value === stored ? undefined : value };
+    });
   };
 
-  const save = async (): Promise<boolean> => {
+  const save = async (
+    onSaved?: (agent: WorkflowApiResponse) => void,
+  ): Promise<boolean> => {
     if (hasInvalidDefault || refuseMutationDuringYamlCommit()) return false;
     const values = new Map(savable.map((field) => [field.key, field.sent]));
     // Without a change here, writing the inputs would only make an open YAML draft count as outdated.
@@ -484,7 +519,8 @@ function TemplateInputsCard({ onRun, original = false }: Props) {
     setSaving(true);
     // onSave already toasts a failure; the values stay applied in the editor for a retry via Save.
     try {
-      await onSave();
+      const agent = await onSave();
+      if (agent) onSaved?.(agent);
       setSaved("saved");
       return true;
     } catch {
@@ -521,26 +557,29 @@ function TemplateInputsCard({ onRun, original = false }: Props) {
     setStarting(true);
     try {
       let current = fields;
+      let savedAgent: WorkflowApiResponse | undefined;
       // A run starts from what is saved, so a change made in the editor goes along too.
       const unsaved =
         savable.length > 0 || useWorkflowHasChangesStore.getState().hasChanges;
       if (!original && unsaved) {
-        if (!(await save())) return;
+        if (!(await save((agent) => (savedAgent = agent)))) return;
         const inputs = useWorkflowParametersStore.getState();
-        // Another agent may be open by now, and these are its inputs.
-        if (inputs.parametersWorkflowPermanentId !== workflowPermanentId) {
-          return;
-        }
-        // The YAML that was saved along may have changed what an input is, or whether it's hidden.
-        current = toFields(inputs.parameters, hiddenEdits, originalId);
-        if (current.some((field) => isMissing(field) || field.error !== null)) {
-          return;
+        // Somebody who has left the page meanwhile still gets the run. The store may hold another agent's inputs then.
+        if (inputs.parametersWorkflowPermanentId === workflowPermanentId) {
+          // The YAML that was saved along may have changed what an input is, or whether it's hidden.
+          current = toFields(inputs.parameters, hiddenEdits, originalId);
+          if (
+            current.some((field) => isMissing(field) || field.error !== null)
+          ) {
+            return;
+          }
         }
       }
       await onRun(
         Object.fromEntries(current.map((field) => [field.key, field.sent])),
         pressedOn,
         Object.fromEntries(current.map((field) => [field.key, field.mark])),
+        savedAgent,
       );
     } catch {
       // Said already, by the copy or by the run.
@@ -578,7 +617,7 @@ function TemplateInputsCard({ onRun, original = false }: Props) {
             const pickerId = `${cardId}-${index}`;
             const labelId = `${pickerId}-label`;
             const belowId = `${pickerId}-below`;
-            const marked = pressedRun && missing.includes(field);
+            const marked = pressedRun && !uploading && missing.includes(field);
             const problem =
               field.error ??
               (marked ? (FILL_IN[field.kind] ?? "Fill this in first.") : null);
@@ -601,7 +640,9 @@ function TemplateInputsCard({ onRun, original = false }: Props) {
               ? "optional"
               : field.kind === "list"
                 ? "one on each line"
-                : null;
+                : isFiles(field.kind) && field.value !== ""
+                  ? toLines(field.value).length
+                  : null;
             return (
               <div
                 // Hidden or open is another field: an upload that's still on its way must not end up in an open one.
@@ -660,6 +701,19 @@ function TemplateInputsCard({ onRun, original = false }: Props) {
                       }));
                       setEdit(field.editKey, addressOf(file));
                     }}
+                  />
+                ) : isFiles(field.kind) ? (
+                  <FilesInput
+                    kind={field.kind}
+                    addresses={toLines(field.value)}
+                    onChange={(change) =>
+                      setEdit(field.editKey, (text) =>
+                        change(toLines(text)).join("\n"),
+                      )
+                    }
+                    mutationKey={[cardId, field.editKey]}
+                    labelledBy={labelId}
+                    describedBy={below ? belowId : undefined}
                   />
                 ) : field.hidden &&
                   field.dataType === WorkflowParameterValueType.String ? (
@@ -751,6 +805,7 @@ function TemplateInputsCard({ onRun, original = false }: Props) {
                   disabled={
                     starting ||
                     saving ||
+                    uploading ||
                     (!original && Boolean(saveBlockedReason))
                   }
                   onClick={() => void run()}
@@ -773,7 +828,10 @@ function TemplateInputsCard({ onRun, original = false }: Props) {
                     variant="ghost"
                     className="max-md:h-11"
                     disabled={
-                      saving || hasInvalidDefault || Boolean(saveBlockedReason)
+                      saving ||
+                      uploading ||
+                      hasInvalidDefault ||
+                      Boolean(saveBlockedReason)
                     }
                     aria-label={
                       saveBlockedReason ? "Save inputs (paused)" : undefined
@@ -809,12 +867,15 @@ function CopyInputsCard() {
   const { run } = useRunReadyMadeAgent();
   return (
     <TemplateInputsCard
-      onRun={async (values, pressedOn) => {
-        // Read after the save, which may have changed a setting that the run takes.
-        const agent = queryClient.getQueryData<WorkflowApiResponse>([
-          "workflow",
-          workflowPermanentId,
-        ]);
+      onRun={async (values, pressedOn, _marks, savedAgent) => {
+        // The save may have changed a setting that the run takes. Once somebody has left the page, only the save's
+        // answer holds it.
+        const agent =
+          savedAgent ??
+          queryClient.getQueryData<WorkflowApiResponse>([
+            "workflow",
+            workflowPermanentId,
+          ]);
         if (agent) await run(agent, values, pressedOn);
       }}
     />

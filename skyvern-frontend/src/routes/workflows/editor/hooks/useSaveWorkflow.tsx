@@ -18,6 +18,7 @@ import {
   commitYamlDraft,
   useWorkflowYamlEditorStore,
 } from "@/store/WorkflowYamlEditorStore";
+import type { WorkflowApiResponse } from "../../types/workflowTypes";
 import { getWorkflowErrors } from "../workflowEditorUtils";
 import type { AppNode } from "../nodes";
 import { useRequiredAttemptStore } from "../nodes/useRequiredAttemptStore";
@@ -29,7 +30,8 @@ export class SaveFailedError extends Error {
   }
 }
 
-export function useSaveWorkflow(): () => Promise<void> {
+// Gives back the agent as the server has saved it. After a save of the open YAML draft it gives nothing.
+export function useSaveWorkflow(): () => Promise<WorkflowApiResponse | void> {
   const reactFlow = useReactFlow<AppNode>();
   const activeOrgId = useActiveOrgId();
   const integrationUpdatesEnabled =
@@ -84,12 +86,13 @@ export function useSaveWorkflow(): () => Promise<void> {
       throw new SaveFailedError();
     }
 
-    await saveWorkflow.mutateAsync({ codeCacheDeletionApproved });
+    const saved = await saveWorkflow.mutateAsync({ codeCacheDeletionApproved });
+    return saved?.data;
   }, [activeOrgId, integrationUpdatesEnabled, reactFlow, saveWorkflow]);
 }
 
 export async function confirmCodeCacheDeletion(
-  onSave: () => Promise<void>,
+  onSave: () => Promise<unknown>,
 ): Promise<boolean> {
   const changes = useWorkflowHasChangesStore.getState();
   changes.setSaidOkToCodeCacheDeletion(true);
