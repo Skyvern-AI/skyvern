@@ -1,4 +1,5 @@
 import asyncio
+import json
 from collections.abc import AsyncIterator, Awaitable, Callable
 from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta, timezone
@@ -7,7 +8,6 @@ from typing import Any
 from unittest.mock import AsyncMock, MagicMock, call
 
 import httpx
-import orjson
 import pytest
 import pytest_asyncio
 from fastapi import BackgroundTasks, HTTPException, Request, Response
@@ -42,6 +42,7 @@ from skyvern.forge.sdk.workflow.models.workflow import (
 from skyvern.forge.sdk.workflow.service import WorkflowService
 from skyvern.schemas.run_enums import RunEngine, RunType
 from skyvern.schemas.runs import MAX_SEARCH_FETCH_LIMIT, TaskRunRequest
+from skyvern.utils.json_response import dumps_compact_json
 from tests.unit._otp_route_fakes import matched_route_request
 from tests.unit.force_stub_app import make_workflow_run_attempts_fake
 from tests.unit.shared_route_app import shared_route_app
@@ -125,13 +126,13 @@ async def test_get_runs_enriches_retry_state_preserving_tasks_and_order(monkeypa
         search_key="example",
     )
 
-    rows = orjson.loads(response.body)
+    rows = json.loads(response.body)
     assert len(rows) == 4
     assert rows[0]["workflow_run_id"] == "wr_retrying"
     assert rows[0]["attempt"] == 1
     assert rows[0]["retry_pending"] is True
     assert rows[0]["next_attempt_at"] == next_attempt_at.isoformat()
-    assert rows[1] == orjson.loads(orjson.dumps(task_before))
+    assert rows[1] == json.loads(dumps_compact_json(task_before))
     assert task.model_dump() == task_before
     assert rows[2]["workflow_run_id"] == "wr_completed"
     assert rows[2]["attempt"] == 2
@@ -182,7 +183,7 @@ async def _assert_get_runs_projects_strict_unstarted_reservation_as_queued(
         search_key=None,
     )
 
-    assert orjson.loads(response.body)[0]["status"] == WorkflowRunStatus.queued.value
+    assert json.loads(response.body)[0]["status"] == WorkflowRunStatus.queued.value
     assert reserved.status == WorkflowRunStatus.running
 
 
@@ -207,6 +208,7 @@ async def test_get_runs_v2_serializes_mapping_rows_from_database(
             "workflow_deleted": False,
             "script_run": False,
             "trigger_type": "mcp" if run_type == RunType.workflow_run else None,
+            "failure_reason": None,
         }
         for run_type in run_types
     ]
@@ -241,7 +243,7 @@ async def test_get_runs_v2_serializes_mapping_rows_from_database(
         failure_category=None,
         exclude_ember_runs=False,
     )
-    assert orjson.loads(response.body) == [
+    assert json.loads(response.body) == [
         {
             **row,
             "created_by": None,
@@ -363,7 +365,7 @@ async def test_get_runs_v2_applies_retry_decision_grace_window(
         failure_category=None,
     )
 
-    assert orjson.loads(response.body) == [
+    assert json.loads(response.body) == [
         {
             "task_run_id": "tr_123",
             "run_id": "wr_123",
@@ -379,6 +381,7 @@ async def test_get_runs_v2_applies_retry_decision_grace_window(
             "trigger_type": "mcp",
             "created_by": None,
             "requested_by": None,
+            "failure_reason": None,
             "attempt": 2,
             "retry_pending": pending,
             "next_attempt_at": next_attempt_at.isoformat() if pending and next_attempt_at else None,
@@ -933,6 +936,7 @@ async def test_retry_workflow_run_preserves_recipe_trigger_and_derives_ordinary_
     browser_session_id = None if clear_browser_resources else "pbs_123"
     browser_profile_id = None if clear_browser_resources else "bprof_123"
     browser_address = None if clear_browser_resources else "http://127.0.0.1:9222"
+    parent_workflow_run_id = "wr_parent" if clear_browser_resources else None
     original_run = SimpleNamespace(
         workflow_run_id="wr_original",
         workflow_id="wf_original",
@@ -959,6 +963,7 @@ async def test_retry_workflow_run_preserves_recipe_trigger_and_derives_ordinary_
         ignore_inherited_workflow_system_prompt=True,
         trigger_type=original_trigger_type,
         otp_request_id=None,
+        parent_workflow_run_id=parent_workflow_run_id,
     )
     # A guarded retry creates a marked run, stored as running before it starts.
     retried_status = WorkflowRunStatus.running if guarded_retry else WorkflowRunStatus.created
@@ -991,7 +996,9 @@ async def test_retry_workflow_run_preserves_recipe_trigger_and_derives_ordinary_
         ),
     )
     mock_tags = SimpleNamespace(
-        get_active_grouped_tags_for_run=AsyncMock(return_value={"env": "prod", "skyvern.platform": "example-platform"})
+        get_active_grouped_tags_for_run=AsyncMock(
+            return_value={"env": "prod", "skyvern.platform": "example-platform", "skyvern.event_inputs": "customer"}
+        )
     )
     mock_debug = SimpleNamespace(has_block_run_for_workflow_run=AsyncMock(return_value=False))
     mock_database = SimpleNamespace(workflow_runs=mock_workflow_runs, debug=mock_debug, tags=mock_tags)
@@ -1117,6 +1124,8 @@ async def test_retry_workflow_run_preserves_recipe_trigger_and_derives_ordinary_
     assert call_kwargs["workflow_request"].run_with == "code"
     assert call_kwargs["workflow_request"].ai_fallback is True
     assert call_kwargs["workflow_request"].run_metadata == {"env": "prod"}
+    # A parent run can have read an input on a page.
+    assert call_kwargs["event_inputs"] == ("every-input" if parent_workflow_run_id else "customer")
 
     assert response.run_id == "wr_retry"
     assert response.status == ("queued" if guarded_retry else "created")
@@ -1236,6 +1245,7 @@ async def test_retry_workflow_run_replays_template_runs_as_templates(monkeypatch
         debug_session_id=None,
         code_gen=None,
         ignore_inherited_workflow_system_prompt=False,
+        parent_workflow_run_id=None,
     )
     retried_run = SimpleNamespace(
         workflow_run_id="wr_template_retry",
@@ -1306,7 +1316,9 @@ async def test_retry_workflow_run_replays_template_runs_as_templates(monkeypatch
     assert run_workflow_mock.call_args.kwargs["template"] is True
     assert run_workflow_mock.call_args.kwargs["version"] == 3
     assert run_workflow_mock.call_args.kwargs["ignore_inherited_workflow_system_prompt"] is False
-    assert run_workflow_mock.call_args.kwargs["workflow_request"].run_metadata is None
+    call_kwargs = run_workflow_mock.call_args.kwargs
+    assert call_kwargs["workflow_request"].run_metadata is None
+    assert call_kwargs["event_inputs"] == "every-input"
     assert run_workflow_mock.call_args.kwargs["tag_write_context"].caller_id == "user_123"
     mock_workflow_service.get_workflow.assert_awaited_once_with(
         workflow_id="wf_template",

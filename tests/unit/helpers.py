@@ -61,6 +61,7 @@ from skyvern.webeye.actions.actions import (
     VerificationCodeAction,
 )
 from skyvern.webeye.actions.responses import ActionResult, ActionSuccess
+from skyvern.webeye.navigation import StartUrlSiteError
 from skyvern.webeye.string_util import remove_whitespace
 from tests.unit.scoped_asyncio import ScopedAsyncio
 
@@ -626,7 +627,16 @@ class InMemoryTaskStepRepo:
 
 
 def make_browser_state() -> tuple[MagicMock, MagicMock, MagicMock]:
-    return MagicMock(), MagicMock(), MagicMock()
+    browser_state = MagicMock()
+    browser_state.last_navigation_error = None
+    return browser_state, MagicMock(), MagicMock()
+
+
+def start_error_response(status: int | None) -> StartUrlSiteError | None:
+    """What navigate_to_url records for a start URL's HTTP error response whose document is still showing."""
+    if status is None or status < 400:
+        return None
+    return StartUrlSiteError(status, AsyncMock(return_value=True), lambda: True)
 
 
 def make_action_row(**overrides: Any) -> SimpleNamespace:

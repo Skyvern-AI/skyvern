@@ -1,4 +1,4 @@
-import type { FailureCategory } from "@/api/types";
+import type { FailureCategory, MailboxProvider } from "@/api/types";
 
 // Mirrors FailureCategory in skyvern/forge/failure_classifier.py. Workflow authors can also raise
 // their own free-form error codes as the category; those are shown verbatim because customers match
@@ -17,7 +17,7 @@ const FAILURE_CATEGORY_DISPLAY = {
   PROXY_ERROR: {
     label: "Proxy connection failed",
     description:
-      "The run couldn't connect through its proxy. Retry, or try a different proxy location.",
+      "The run couldn't connect through its proxy. Retry, or set another Proxy Location.",
   },
   BROWSER_ERROR: {
     label: "Browser error",
@@ -32,7 +32,7 @@ const FAILURE_CATEGORY_DISPLAY = {
   NAVIGATION_FAILURE: {
     label: "Couldn't open the page",
     description:
-      "The page didn't load or redirected somewhere unexpected, such as a 404. Check the URL.",
+      "The page didn't load or redirected somewhere unexpected, such as a 404. Check the failure reason and the URL.",
   },
   PAGE_LOAD_TIMEOUT: {
     label: "Page load timed out",
@@ -104,6 +104,11 @@ const FAILURE_CATEGORY_DISPLAY = {
     description:
       "An internal setup step for this run's parameters failed. Retry, or contact support if it persists.",
   },
+  CODE_BLOCK_ERROR: {
+    label: "Code block error",
+    description:
+      "Open the run to see the error and the line, then fix the block's code. Running it again unchanged will usually fail the same way.",
+  },
   BUSINESS_OUTCOME: {
     label: "Stopped for a business reason",
     description:
@@ -145,8 +150,14 @@ function getFailureCategoryDisplay({
 const HAR_ANTI_BOT_DIAGNOSTIC = "har_anti_bot_diagnostic";
 const MODEL_VERDICT = "model_verdict";
 
+function lostMailboxProvider(reasonCode: unknown): MailboxProvider | null {
+  if (reasonCode === "gmail_needs_reconnect") return "gmail";
+  if (reasonCode === "outlook_needs_reconnect") return "outlook";
+  return null;
+}
+
 // failure_category is untyped JSON on the backend and can carry model output, so guard at runtime.
-// A HAR diagnostic or a Task V3 model verdict in first place is not a category of its own.
+// A HAR diagnostic, a Task V3 model verdict or a lost inbox in first place is not a category of its own.
 function getPrimaryFailureCategory(
   entries: ReadonlyArray<FailureCategory> | null | undefined,
 ): FailureCategory | null {
@@ -155,6 +166,7 @@ function getPrimaryFailureCategory(
     !first ||
     first.reason_code === HAR_ANTI_BOT_DIAGNOSTIC ||
     first.reason_code === MODEL_VERDICT ||
+    lostMailboxProvider(first.reason_code) ||
     typeof first.category !== "string" ||
     !first.category.trim()
   ) {
@@ -163,8 +175,21 @@ function getPrimaryFailureCategory(
   return first;
 }
 
+/** The mail service of the lost inbox that a failed login's code goes to, null without one. */
+function lostMailbox(
+  entries: ReadonlyArray<FailureCategory> | null | undefined,
+): MailboxProvider | null {
+  if (!Array.isArray(entries)) return null;
+  for (const entry of entries) {
+    const provider = lostMailboxProvider(entry?.reason_code);
+    if (provider) return provider;
+  }
+  return null;
+}
+
 export {
   getFailureCategoryDisplay,
   getPrimaryFailureCategory,
   HAR_ANTI_BOT_DIAGNOSTIC,
+  lostMailbox,
 };

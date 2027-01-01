@@ -6,10 +6,11 @@ import {
 } from "@radix-ui/react-icons";
 import { useMutation, useQueryClient } from "@tanstack/react-query";
 import { type AxiosError } from "axios";
-import { type ReactNode, useId } from "react";
+import { type ReactNode, type RefObject, useId } from "react";
 import { useWorkflowPermanentId } from "@/routes/workflows/WorkflowPermanentIdContext";
 
 import { getClient } from "@/api/AxiosClient";
+import { WorkflowFindingsMenuItem } from "@/components/WorkflowFindingsSlot";
 import { Button } from "@/components/ui/button";
 import {
   DropdownMenu,
@@ -47,11 +48,16 @@ import { useToggleHistoryPanel } from "../hooks/useToggleHistoryPanel";
 
 export function EditorOverflowMenu({
   triggerClassName = "size-10 min-w-[2.5rem]",
+  triggerRef,
+  onIssueLog,
   onVersionHistory,
   embedded = false,
   leadingItems,
 }: {
   triggerClassName?: string;
+  triggerRef?: RefObject<HTMLButtonElement>;
+  // Opens the Issue log panel, which the host's trigger holds.
+  onIssueLog?: () => void;
   // Studio override: the shell collapses to an editor-only layout before
   // opening the panel (comparison renders in the editor canvas).
   onVersionHistory?: () => void;
@@ -141,6 +147,7 @@ export function EditorOverflowMenu({
         <span className="inline-flex shrink-0">
           <DropdownMenuTrigger asChild>
             <Button
+              ref={triggerRef}
               size="icon"
               variant="tertiary"
               className={triggerClassName}
@@ -166,6 +173,12 @@ export function EditorOverflowMenu({
             View schema
           </DropdownMenuItem>
         )}
+        {onIssueLog && workflowPermanentId ? (
+          <WorkflowFindingsMenuItem
+            workflowPermanentId={workflowPermanentId}
+            onSelect={onIssueLog}
+          />
+        ) : null}
         {/* Restoring a version would replace the canvas an Ember proposal is staged on. */}
         {!workflowRunIsRunningOrQueued && !proposalPending && (
           <DropdownMenuItem

@@ -10,7 +10,15 @@ from skyvern.forge.sdk.workflow.schedules import (
     LATEST_RUN_AT,
     MAX_INTERVAL_SECONDS,
     MIN_SCHEDULE_INTERVAL_SECONDS,
+    NEXT_RUNS_COUNT,
     as_utc,
+    calculate_next_runs,
+)
+
+_PAUSE_ON_CREDITS_EXHAUSTED_DESCRIPTION = (
+    "Pause this recurring schedule when a run cannot start because the organization is out of credits. The refused run "
+    "stays in history, and no further run starts until the schedule is enabled again. Off by default. Self-hosted "
+    "Skyvern has no credits, so this never pauses a schedule there."
 )
 
 
@@ -50,6 +58,7 @@ class WorkflowSchedule(BaseModel):
     backend_schedule_id: str | None = Field(default=None, alias="temporal_schedule_id")
     name: str | None = None
     description: str | None = None
+    pause_on_credits_exhausted: bool = Field(default=False, description=_PAUSE_ON_CREDITS_EXHAUSTED_DESCRIPTION)
     created_by: str | None = Field(
         default=None, description="Who the schedule runs as; null for schedules created before owners were recorded."
     )
@@ -65,6 +74,17 @@ class WorkflowSchedule(BaseModel):
     @property
     def is_one_time(self) -> bool:
         return self.run_at is not None
+
+    def next_runs(self, count: int = NEXT_RUNS_COUNT) -> list[datetime]:
+        if self.run_at is not None:
+            return [self.run_at] if self.dispatch_status == OneTimeDispatchStatus.pending else []
+        return calculate_next_runs(
+            self.cron_expression,
+            self.timezone,
+            count,
+            interval_seconds=self.interval_seconds,
+            first_fire_at=self.first_fire_at,
+        )
 
 
 class OrganizationScheduleItem(BaseModel):
@@ -168,6 +188,13 @@ class WorkflowScheduleUpsertRequest(BaseModel):
     parameters: dict[str, Any] | None = None
     name: str | None = None
     description: str | None = None
+    pause_on_credits_exhausted: bool | None = Field(
+        default=None,
+        description=(
+            f"{_PAUSE_ON_CREDITS_EXHAUSTED_DESCRIPTION} On update, an omitted value keeps the stored choice. "
+            "Not available for a one-time schedule."
+        ),
+    )
     # Dark until release. On update an omitted field keeps the schedule's machine and an explicit null clears it.
     desktop_machine_id: SkipJsonSchema[str | None] = Field(default=None, min_length=1, max_length=255, exclude=True)
 
@@ -194,4 +221,6 @@ class WorkflowScheduleUpsertRequest(BaseModel):
             raise ValueError("first_fire_at requires interval_seconds")
         if self.run_at is not None and self.enabled is False:
             raise ValueError("A one-time schedule cannot be disabled; cancel it or change run_at instead")
+        if self.run_at is not None and self.pause_on_credits_exhausted:
+            raise ValueError("pause_on_credits_exhausted does not apply to a one-time schedule")
         return self

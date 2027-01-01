@@ -12,6 +12,7 @@ import { useDebounce } from "use-debounce";
 import { getClient } from "@/api/AxiosClient";
 import { isPasswordCredential, type CredentialApiResponse } from "@/api/types";
 import { Button } from "@/components/ui/button";
+import { Input } from "@/components/ui/input";
 import {
   Command,
   CommandEmpty,
@@ -49,6 +50,7 @@ import type {
   CredentialBinding,
   CredentialSiteAnswer,
   CredentialSiteQuestion,
+  ManagedAddressSetup,
 } from "../emberTypes";
 import { useDemoLoginGuide } from "@/hooks/useDemoLoginGuide";
 
@@ -64,6 +66,7 @@ export type CredentialRequiredReason =
   | "missing_credential_run_failure"
   | "credential_missing_totp"
   | "credential_rejected_by_site"
+  | "credential_email_setup"
   | "credential_registration";
 
 // What Generate and save would store. Never carries a password; the server generates it.
@@ -93,6 +96,8 @@ export interface CredentialRequiredFrame {
   credential_binding?: CredentialBinding | null;
   registration?: CredentialRegistrationDetails | null;
   site_question?: CredentialSiteQuestion | null;
+  one_time_code_offer?: boolean;
+  one_time_code_origin?: string | null;
   timestamp?: string;
 }
 
@@ -104,7 +109,8 @@ export type CredentialPauseOutcome =
   | "timeout"
   | "signed_in"
   | "not_admitted"
-  | "user_message";
+  | "user_message"
+  | "code_submitted";
 
 export interface CredentialPauseHistorical {
   outcome: CredentialPauseOutcome;
@@ -160,6 +166,8 @@ export interface CredentialCardProps {
   onSkip: () => void;
   // Opens the credential editor on the saved record an update ask names.
   onUpdateCredential?: (credential: CredentialApiResponse) => void;
+  // Email-setup cards only: reads the named login's setup without answering the ask.
+  onCheckEmailSetup?: () => Promise<ManagedAddressSetup>;
   // Terminal connect auto-sends a "continue" turn; the receipt says so instead
   // of the plain "added". Defaults false so inline-pause and every other caller
   // keep the existing copy.
@@ -178,6 +186,8 @@ export interface CredentialCardProps {
   step?: CredentialStepPresentation;
   // Offered only when the card's browser is the one on screen, so the user signs in where the agent looks.
   signIn?: ManualSignInOffer;
+  // Offered beside signIn on an update card whose frame bound a code field in that browser.
+  oneTimeCode?: OneTimeCodeOffer;
   // Registration cards only: saves a server-generated password under the frame's username and name.
   onGenerate?: () => void;
   offerCredentials?: boolean;
@@ -221,6 +231,27 @@ export interface ManualSignInOffer {
   onDone: () => void;
 }
 
+export interface OneTimeCodeOffer {
+  busy: boolean;
+  // Set after an entry that did not sign in; the card then offers signing in yourself only.
+  failed?: "not_accepted" | "expired" | "unavailable" | "unknown";
+  onSubmit: (code: string) => Promise<void>;
+}
+
+const ONE_TIME_CODE_FAILURE_LINE: Record<
+  NonNullable<OneTimeCodeOffer["failed"]>,
+  string
+> = {
+  not_accepted:
+    "The page was still asking for a code after yours was typed, so it was cleared. Check the browser, or sign in yourself.",
+  expired:
+    "The page changed before the code was entered, so it was not used. Sign in yourself instead.",
+  unavailable:
+    "Skyvern could not enter the code, so it was not used. Sign in yourself instead.",
+  unknown:
+    "Skyvern could not confirm whether the code was used. Check the browser, or sign in yourself.",
+};
+
 const URL_MATCHED_UPDATE_WHY_LINE =
   "Ember chose this saved login because its saved URL matches this page. Updating it changes it everywhere it is used.";
 const SIGN_IN_WHY_LINE =
@@ -249,6 +280,8 @@ export const CREDENTIAL_WHY_LINE_BY_REASON: Record<
     "This saved login has no 2FA method, so the workflow can't pass the verification step. Add one in the credential editor — codes never go through chat.",
   credential_rejected_by_site:
     "Update the saved password or one-time code here and I'll try the sign-in again.",
+  credential_email_setup:
+    "Skyvern can receive this login's verification codes at an email address made for it. Codes never go through chat.",
   credential_registration:
     "Generate and save creates a strong password and stores it in your credentials — it never appears in chat. Saving it does not create the account; I'll still submit the sign-up form.",
 };
@@ -291,6 +324,15 @@ const UNBOUND_UPDATE_SKIP_OUTCOME = {
   title: "Credential not updated",
   meta: "not used by the saved workflow",
   detail: "Credential not updated. The saved workflow does not use it.",
+};
+const EMAIL_SETUP_SKIP_OUTCOME = {
+  title: "Email code setup skipped",
+  detail:
+    "This login was not chosen on this card. An address you created stays on the login.",
+};
+const EMAIL_SETUP_TIMEOUT_OUTCOME = {
+  ...EMAIL_SETUP_SKIP_OUTCOME,
+  title: "Email code setup timed out",
 };
 const SIGNED_IN_DETAIL =
   "For this test · later runs usually won't stay signed in · no password stored";
@@ -613,7 +655,247 @@ function skipDismiss(onSkip: () => void, disabled: boolean): AskDismiss {
 export const UPDATE_ASK_REASONS: readonly string[] = [
   "credential_missing_totp",
   "credential_rejected_by_site",
+  "credential_email_setup",
 ];
+
+const EMAIL_SETUP_REQUIRED_LINE: Record<string, string> = {
+  other_code_method:
+    "This login already has another code method. In the editor, turn that method off and save, then open the editor again to create a Skyvern address.",
+  address_detached:
+    "This login no longer uses its earlier Skyvern address. In the editor, enter that address again and save, or revoke it to create a new one.",
+  address_revoked:
+    "This login's Skyvern address was revoked. You can create a new one in the editor.",
+};
+const EMAIL_SETUP_UNAVAILABLE_LINE: Record<string, string> = {
+  not_offered: "Skyvern addresses aren't available in this workspace.",
+  plan: "Skyvern addresses need the Pro plan.",
+  role_denied:
+    "Your role can't set up Skyvern addresses. Ask a workspace admin.",
+  login_not_accessible: "You no longer have access to this login.",
+  login_read_only:
+    "This login comes from a connected vault, so it can't be edited here.",
+  address_disabled:
+    "This login's Skyvern address is turned off. Turn it on under Email Forwarding in Settings.",
+  address_limit:
+    "This workspace has reached its limit of Skyvern addresses. Revoke one you no longer use under Email Forwarding in Settings.",
+  check_failed: "Couldn't check this login's Skyvern address.",
+};
+const CODE_METHOD_LABEL: Record<ManagedAddressSetup["code_method"], string> = {
+  authenticator: "authenticator app",
+  email: "email",
+  text: "text message",
+  none: "none",
+  unknown: "unknown",
+};
+
+function emailSetupLine(setup: ManagedAddressSetup): string {
+  if (setup.status === "ready") {
+    return "This login gets its codes at a Skyvern address. Open it to copy the address for the site.";
+  }
+  if (setup.status === "unavailable") {
+    return (
+      EMAIL_SETUP_UNAVAILABLE_LINE[setup.reason ?? ""] ??
+      "A Skyvern address isn't available for this login."
+    );
+  }
+  return (
+    EMAIL_SETUP_REQUIRED_LINE[setup.reason ?? ""] ??
+    "This login has no Skyvern address yet. You create one in the credential editor."
+  );
+}
+
+// Setting up happens in the editor and only refreshes this card; "Use this login" is what answers it.
+function CredentialEmailSetupAsk({
+  frame,
+  credentialId,
+  reloadKey,
+  onCheckEmailSetup,
+  onUpdateCredential,
+  onConnect,
+  onSkip,
+  tray,
+  step,
+  signIn,
+}: Omit<Readonly<CredentialCardProps>, "mode"> & { credentialId: string }) {
+  const { remainingMs, expired } = useCountdown(frame.expires_at ?? "", true);
+  const [rootRef, insideLiveRegion] = useInsideLiveRegion();
+  const {
+    data: credential,
+    isFetching,
+    isError,
+    refetch,
+  } = useCredentialQuery(credentialId, { retry: false });
+  const [setup, setSetup] = useState<ManagedAddressSetup | null>(null);
+  const [checking, setChecking] = useState(true);
+  const [retryKey, setRetryKey] = useState(0);
+  const checkRef = useRef(onCheckEmailSetup);
+  checkRef.current = onCheckEmailSetup;
+  const refreshedKey = useRef(`${reloadKey}:${retryKey}`);
+  useEffect(() => {
+    let stale = false;
+    setChecking(true);
+    const key = `${reloadKey}:${retryKey}`;
+    if (refreshedKey.current !== key) {
+      refreshedKey.current = key;
+      void refetch();
+    }
+    void (async () => {
+      let next: ManagedAddressSetup | null = null;
+      try {
+        next = (await checkRef.current?.()) ?? null;
+      } catch (error) {
+        // Log only the message: an AxiosError carries the resume token in its request config.
+        console.error(
+          "Failed to check the email code setup:",
+          error instanceof Error ? error.message : String(error),
+        );
+      }
+      if (stale) return;
+      setSetup(next);
+      setChecking(false);
+    })();
+    return () => {
+      stale = true;
+    };
+  }, [reloadKey, retryKey, refetch]);
+
+  const site = siteFromLoginPageUrls(frame.login_page_urls);
+  const inaccessible = setup?.reason === "login_not_accessible";
+  const status = checking
+    ? "Checking this login's email code setup…"
+    : setup
+      ? emailSetupLine(setup)
+      : "Couldn't check this login's email code setup.";
+  const canRetry =
+    !checking && (setup === null || setup.reason === "check_failed" || isError);
+  const setupLeads = setup?.status === "setup_required";
+  const useButton = (
+    <Button
+      type="button"
+      size="sm"
+      variant={setupLeads ? "outline" : "default"}
+      className={compactButtonClass()}
+      disabled={expired || checking || !setup || inaccessible}
+      onClick={() => onConnect(credentialId, credential?.name)}
+    >
+      Use this login
+    </Button>
+  );
+  const refreshing = checking || isFetching;
+  const editorButton =
+    setup && !inaccessible && setup.reason !== "login_read_only" ? (
+      <Button
+        type="button"
+        size="sm"
+        variant={setupLeads ? "default" : "outline"}
+        className={`${compactButtonClass()} aria-disabled:opacity-50`}
+        disabled={expired || !credential || !onUpdateCredential}
+        // Closing the editor returns focus here during the re-check, and a disabled button can't take it.
+        aria-disabled={refreshing}
+        onClick={() => {
+          if (!refreshing && credential) onUpdateCredential?.(credential);
+        }}
+      >
+        {setup.status === "ready"
+          ? "View address"
+          : setupLeads
+            ? "Set up Skyvern address"
+            : "Use another code method"}
+      </Button>
+    ) : null;
+  const countdown = (
+    <PauseCountdown remainingMs={remainingMs} expired={expired} />
+  );
+
+  if (signIn && frame.signing_in) {
+    return (
+      <ManualSignInAsk
+        frame={frame}
+        site={site}
+        tray={tray}
+        step={step}
+        countdown={countdown}
+        disabled={expired}
+        signIn={signIn}
+        onCancel={onSkip}
+        alternative={useButton}
+      />
+    );
+  }
+  return (
+    <AskChrome
+      tray={tray}
+      step={step}
+      rootRef={rootRef}
+      message={frame.message}
+      title={
+        credential
+          ? `Set up email codes for '${credential.name}' to sign in to ${site}`
+          : `Set up email codes for your saved login to ${site}`
+      }
+      countdown={countdown}
+      lines={[
+        <span
+          key="why"
+          className="text-[11px] leading-relaxed text-muted-foreground"
+        >
+          {CREDENTIAL_WHY_LINE_BY_REASON[frame.reason]}
+        </span>,
+        <span key="status" className="text-xs leading-relaxed">
+          {status}
+        </span>,
+        ...(setup
+          ? [
+              <span
+                key="code-method"
+                className="text-[11px] leading-relaxed text-muted-foreground"
+              >
+                {`Code method this login has now: ${CODE_METHOD_LABEL[setup.code_method]}`}
+              </span>,
+            ]
+          : []),
+        ...(signIn
+          ? [
+              <SignInScopeLine
+                key="sign-in-scope"
+                remedy="use the saved login"
+              />,
+            ]
+          : []),
+      ]}
+      actions={
+        <>
+          {editorButton}
+          {useButton}
+          {canRetry ? (
+            <Button
+              type="button"
+              size="sm"
+              variant="outline"
+              className={compactButtonClass()}
+              disabled={expired}
+              onClick={() => setRetryKey((key) => key + 1)}
+            >
+              Retry
+            </Button>
+          ) : null}
+          {signIn ? (
+            <SignInMyselfButton signIn={signIn} disabled={expired} />
+          ) : null}
+        </>
+      }
+      dismiss={skipDismiss(onSkip, expired)}
+      announcer={
+        <span
+          className="sr-only"
+          role={insideLiveRegion ? undefined : "status"}
+        >
+          {insideLiveRegion ? "" : status}
+        </span>
+      }
+    />
+  );
+}
 
 // Asks to fix the one credential already in use, so it offers no picker and no way to add another.
 function CredentialUpdateAsk({
@@ -624,6 +906,7 @@ function CredentialUpdateAsk({
   tray,
   step,
   signIn,
+  oneTimeCode,
 }: {
   frame: CredentialRequiredFrame;
   credentialId: string;
@@ -632,6 +915,7 @@ function CredentialUpdateAsk({
   tray?: AttentionTrayPresentation;
   step?: CredentialStepPresentation;
   signIn?: ManualSignInOffer;
+  oneTimeCode?: OneTimeCodeOffer;
 }) {
   const { remainingMs, expired } = useCountdown(frame.expires_at ?? "", true);
   const [rootRef, insideLiveRegion] = useInsideLiveRegion();
@@ -648,13 +932,18 @@ function CredentialUpdateAsk({
     : null;
   const status = credential ? "" : (loadFailure ?? "Loading saved login…");
   const signingIn = Boolean(signIn && frame.signing_in);
+  const disabled = expired || Boolean(oneTimeCode?.busy);
+  const codeFailure =
+    signIn && oneTimeCode?.failed
+      ? ONE_TIME_CODE_FAILURE_LINE[oneTimeCode.failed]
+      : "";
   const updateButton = (
     <Button
       type="button"
       size="sm"
       variant={signingIn ? "outline" : "default"}
       className={compactButtonClass()}
-      disabled={expired || !credential || !onUpdateCredential}
+      disabled={disabled || !credential || !onUpdateCredential}
       onClick={() => credential && onUpdateCredential?.(credential)}
     >
       {rejected ? "Update credential" : "Add 2FA method"}
@@ -709,6 +998,25 @@ function CredentialUpdateAsk({
               />,
             ]
           : []),
+        ...(codeFailure
+          ? [
+              <span
+                key="one-time-code-failed"
+                className="text-[11px] leading-relaxed text-muted-foreground"
+              >
+                {codeFailure}
+              </span>,
+            ]
+          : signIn && oneTimeCode && frame.one_time_code_offer
+            ? [
+                <OneTimeCodeEntry
+                  key="one-time-code"
+                  offer={oneTimeCode}
+                  origin={frame.one_time_code_origin ?? site}
+                  disabled={expired}
+                />,
+              ]
+            : []),
       ]}
       actions={
         <>
@@ -731,11 +1039,11 @@ function CredentialUpdateAsk({
             </Button>
           ) : null}
           {signIn ? (
-            <SignInMyselfButton signIn={signIn} disabled={expired} />
+            <SignInMyselfButton signIn={signIn} disabled={disabled} />
           ) : null}
         </>
       }
-      dismiss={skipDismiss(onSkip, expired)}
+      dismiss={skipDismiss(onSkip, disabled)}
       announcer={
         // Mounted for the card's lifetime so only its text changes; inside an outer live region
         // the visible status is already announced.
@@ -743,7 +1051,7 @@ function CredentialUpdateAsk({
           className="sr-only"
           role={insideLiveRegion ? undefined : "status"}
         >
-          {insideLiveRegion ? "" : status}
+          {insideLiveRegion ? "" : status || codeFailure}
         </span>
       }
     />
@@ -1083,8 +1391,10 @@ export function resolvedCredentialCopy(
   resolvedOutcome: CredentialPauseHistorical,
   continued = false,
 ): ResolvedCredentialCopy {
-  const skipped: Omit<ResolvedCredentialCopy, "tone"> =
-    frame.reason !== "credential_rejected_by_site"
+  const emailSetup = frame.reason === "credential_email_setup";
+  const skipped: Omit<ResolvedCredentialCopy, "tone"> = emailSetup
+    ? EMAIL_SETUP_SKIP_OUTCOME
+    : frame.reason !== "credential_rejected_by_site"
       ? SKIP_OUTCOME
       : frame.credential_binding === "saved_workflow"
         ? BOUND_UPDATE_SKIP_OUTCOME
@@ -1115,8 +1425,19 @@ export function resolvedCredentialCopy(
             detail:
               "The request ended before this login was connected. It is on the Credentials page.",
           }
-        : { tone: "warn", ...TIMEOUT_OUTCOME };
+        : {
+            tone: "warn",
+            ...(emailSetup ? EMAIL_SETUP_TIMEOUT_OUTCOME : TIMEOUT_OUTCOME),
+          };
     case "not_admitted":
+      if (emailSetup) {
+        return {
+          tone: "warn",
+          title: "Login not connected",
+          detail:
+            "Ember couldn't use or check this login when you answered. Ask Ember again to use it.",
+        };
+      }
       return resolvedSiteCopy(resolvedOutcome);
     case "user_message":
       return resolvedOutcome.credentialId
@@ -1126,6 +1447,13 @@ export function resolvedCredentialCopy(
             title: "Closed: you sent a message",
             meta: skipped.meta,
           };
+    case "code_submitted":
+      return {
+        tone: "done",
+        title: "Code entered in the live browser",
+        detail:
+          "Ember checks the page to see whether you are signed in. The code was not saved, and the saved login was not changed.",
+      };
     case "signed_in":
       return {
         tone: "done",
@@ -1149,9 +1477,11 @@ export function resolvedCredentialCopy(
           ? `Saved ${name ? `'${name}'` : "the credential"}, retrying the verification step`
           : frame.reason === "credential_rejected_by_site"
             ? `Saved ${name ? `'${name}'` : "the credential"}, signing in again`
-            : name
-              ? `Credential '${name}' added`
-              : "Credential added";
+            : emailSetup
+              ? `Using ${name ? `'${name}'` : "this login"}`
+              : name
+                ? `Credential '${name}' added`
+                : "Credential added";
       return {
         tone: "done",
         title,
@@ -1225,6 +1555,11 @@ export function CredentialCard(props: Readonly<CredentialCardProps>) {
     props.mode === "inline-pause" &&
     !props.resolvedOutcome
   ) {
+    if (props.frame.reason === "credential_email_setup") {
+      return (
+        <CredentialEmailSetupAsk {...props} credentialId={updateTargetId} />
+      );
+    }
     return (
       <CredentialUpdateAsk
         frame={props.frame}
@@ -1234,6 +1569,7 @@ export function CredentialCard(props: Readonly<CredentialCardProps>) {
         tray={props.tray}
         step={props.step}
         signIn={props.signIn}
+        oneTimeCode={props.oneTimeCode}
       />
     );
   }
@@ -1804,6 +2140,59 @@ function SignInScopeLine({
     <span className="text-[11px] leading-relaxed text-muted-foreground">
       {`Signing in yourself works for this test. Later runs usually won't stay signed in — ${remedy} so every run can sign in.`}
     </span>
+  );
+}
+
+// The code lives only in this component's state and goes straight to the request; it is cleared once sent.
+function OneTimeCodeEntry({
+  offer,
+  origin,
+  disabled,
+}: {
+  offer: OneTimeCodeOffer;
+  origin: string;
+  disabled: boolean;
+}) {
+  const [code, setCode] = useState("");
+  // Authenticator apps show codes as "123 456"; the server refuses a code with any whitespace.
+  const trimmed = code.replace(/\s/g, "");
+  const longEnough = trimmed.replace(/[^\p{L}\p{N}]/gu, "").length >= 4;
+  const submit = async () => {
+    const sent = trimmed;
+    setCode("");
+    await offer.onSubmit(sent);
+  };
+  return (
+    <form
+      className="ph-no-capture flex min-w-0 flex-wrap items-center gap-2"
+      data-private
+      onSubmit={(event) => {
+        event.preventDefault();
+        if (longEnough) void submit();
+      }}
+    >
+      <Input
+        type="password"
+        autoComplete="one-time-code"
+        aria-label={`One-time code for ${origin}`}
+        placeholder="Have a code? Enter it here"
+        maxLength={32}
+        className="ph-no-capture h-7 w-48 text-xs"
+        data-private
+        value={code}
+        disabled={disabled || offer.busy}
+        onChange={(event) => setCode(event.target.value)}
+      />
+      <Button
+        type="submit"
+        size="sm"
+        variant="outline"
+        className={compactButtonClass()}
+        disabled={disabled || offer.busy || !longEnough}
+      >
+        {offer.busy ? "Entering code…" : "Enter code"}
+      </Button>
+    </form>
   );
 }
 

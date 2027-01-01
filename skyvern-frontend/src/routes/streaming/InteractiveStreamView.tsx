@@ -22,12 +22,13 @@ import {
 import { cn } from "@/util/utils";
 import { STREAM_CONTAINER_CLASS } from "./pasteFeedback";
 import {
+  InputOutageNotice,
   PastedNotice,
   StreamControlBar,
   TakeControlButton,
 } from "./StreamControlBar";
 import { SelectPopupList } from "./SelectPopupList";
-import type { HistoryAction, SelectPopup } from "./useCdpInput";
+import type { HistoryAction, InputOutage, SelectPopup } from "./useCdpInput";
 
 interface InteractiveStreamViewProps {
   streamImgSrc: string;
@@ -36,6 +37,7 @@ interface InteractiveStreamViewProps {
   userIsControlling: boolean;
   setUserIsControlling: (v: boolean) => void;
   inputReady: boolean;
+  inputOutage?: InputOutage | null;
   containerRef: RefObject<HTMLDivElement>;
   showControlButtons: boolean;
   handlers: {
@@ -47,6 +49,11 @@ interface InteractiveStreamViewProps {
     handlePaste: (e: React.ClipboardEvent) => void;
   };
   currentUrl?: string;
+  // The hint in the URL bar. With it, the bar stays in view while there is no URL.
+  urlPlaceholder?: string;
+  // A click on the picture puts the cursor into the URL bar. The bar takes it by itself only in
+  // a page that has the focus: an embed must not take it from the page around it.
+  focusUrl?: boolean;
   centered?: boolean;
   // Only wired up by callers that want the URL bar to double as a navigation
   // input (currently: the hosted-browser-session live view). Omitted, the bar
@@ -144,12 +151,18 @@ function NavButton({
 
 function NavigableUrlBar({
   url,
+  placeholder = "Enter a URL and press Enter",
+  inputRef,
+  focused,
   onNavigate,
   navigateError,
   isNavigating,
   className,
 }: {
   url: string;
+  placeholder?: string;
+  inputRef: RefObject<HTMLInputElement>;
+  focused?: boolean;
   onNavigate: (url: string) => void;
   navigateError?: string | null;
   isNavigating?: boolean;
@@ -166,11 +179,23 @@ function NavigableUrlBar({
     }
   }, [url]);
 
+  useEffect(() => {
+    if (
+      focused &&
+      document.hasFocus() &&
+      document.activeElement === document.body
+    ) {
+      inputRef.current?.focus({ preventScroll: true });
+    }
+  }, [focused, inputRef]);
+
   return (
     <form
       className={cn(
         "flex h-8 w-full items-center gap-2 rounded-t-md bg-slate-800 px-2",
         className,
+        navigateError &&
+          "max-md:h-auto max-md:flex-wrap max-md:gap-y-0 max-md:rounded-2xl max-md:py-0.5",
       )}
       onSubmit={(e) => {
         e.preventDefault();
@@ -191,6 +216,7 @@ function NavigableUrlBar({
         <GlobeIcon className="h-3 w-3 flex-shrink-0 text-slate-400" />
       )}
       <Input
+        ref={inputRef}
         value={value}
         onChange={(e) => setValue(e.target.value)}
         onFocus={() => {
@@ -205,11 +231,15 @@ function NavigableUrlBar({
         // also leak as keyboard input to the page being viewed.
         onKeyDown={(e) => e.stopPropagation()}
         onKeyUp={(e) => e.stopPropagation()}
-        placeholder="Enter a URL and press Enter"
+        placeholder={placeholder}
         className="h-6 flex-1 border-none bg-transparent px-1 text-xs text-slate-100 shadow-none focus-visible:ring-1 focus-visible:ring-slate-500"
       />
       {navigateError && (
-        <span className="flex-shrink-0 truncate text-xs text-red-400">
+        <span
+          role="status"
+          title={navigateError}
+          className="min-w-0 max-w-[70%] truncate text-xs text-red-400 max-md:max-w-none max-md:basis-full max-md:whitespace-normal max-md:pb-1 max-md:text-[13px] max-md:[overflow-wrap:anywhere]"
+        >
           {navigateError}
         </span>
       )}
@@ -304,7 +334,11 @@ function BufferedFrame({
           ref={ref}
           alt=""
           decoding="sync"
-          className="absolute inset-0 h-full w-full object-contain"
+          className={cn(
+            "absolute inset-0 h-full w-full object-contain",
+            // Chrome outlines an image that has no picture yet; the spare buffer has none until a second frame comes.
+            "[&:not([src])]:invisible",
+          )}
         />
       ))}
     </div>
@@ -318,10 +352,13 @@ function InteractiveStreamView({
   userIsControlling,
   setUserIsControlling,
   inputReady,
+  inputOutage,
   containerRef,
   showControlButtons,
   handlers,
   currentUrl,
+  urlPlaceholder,
+  focusUrl,
   centered,
   onNavigate,
   navigateError,
@@ -338,6 +375,7 @@ function InteractiveStreamView({
 }: InteractiveStreamViewProps) {
   const imgDataUrl = `data:image/${streamFormat};base64,${streamImgSrc}`;
   const frameRef = useRef<HTMLDivElement>(null);
+  const urlInputRef = useRef<HTMLInputElement>(null);
   // The window is sized to the letterboxed picture, so its width has to come from the
   // frame's height and the picture's intrinsic aspect ratio.
   //
@@ -395,7 +433,8 @@ function InteractiveStreamView({
   if (interactive) {
     const showNavigableBar =
       Boolean(onNavigate) && userIsControlling && currentUrl !== undefined;
-    const showReadOnlyBar = !showNavigableBar && Boolean(currentUrl);
+    const readOnlyUrl = currentUrl || urlPlaceholder;
+    const showReadOnlyBar = !showNavigableBar && Boolean(readOnlyUrl);
     const showUrlBar = showNavigableBar || showReadOnlyBar;
 
     // Inside the chrome the bar is a pill sitting in the toolbar row, so it drops the
@@ -406,6 +445,9 @@ function InteractiveStreamView({
     const urlBar = showNavigableBar ? (
       <NavigableUrlBar
         url={currentUrl ?? ""}
+        placeholder={urlPlaceholder}
+        inputRef={urlInputRef}
+        focused={focusUrl}
         onNavigate={onNavigate!}
         navigateError={navigateError}
         isNavigating={isNavigating}
@@ -413,7 +455,7 @@ function InteractiveStreamView({
       />
     ) : showReadOnlyBar ? (
       <UrlBar
-        url={currentUrl!}
+        url={readOnlyUrl!}
         disabled={Boolean(onNavigate) && !userIsControlling}
         className={pillClassName}
       />
@@ -423,7 +465,7 @@ function InteractiveStreamView({
     // the stack), so they stay enabled rather than needing a pushed can-go-back state.
     const navDisabled = !userIsControlling;
     const browserChrome = showUrlBar ? (
-      <div className="relative flex w-full flex-shrink-0 items-center gap-1 bg-slate-800 px-2 py-1.5">
+      <div className="relative flex w-full flex-shrink-0 items-center gap-1 bg-slate-800 px-2 py-1.5 max-md:items-start">
         {onHistoryNavigate && (
           <TooltipProvider delayDuration={200}>
             <NavButton
@@ -470,6 +512,7 @@ function InteractiveStreamView({
       onMouseDown: handlers.handleMouseDown,
       onMouseUp: handlers.handleMouseUp,
       onMouseMove: handlers.handleMouseMove,
+      onClick: focusUrl ? () => urlInputRef.current?.focus() : undefined,
       onContextMenu: (e: React.MouseEvent) => e.preventDefault(),
       draggable: false,
     };
@@ -490,6 +533,7 @@ function InteractiveStreamView({
           </div>
         )}
         <PastedNotice characters={pastedCharacters ?? null} />
+        <InputOutageNotice outage={inputOutage ?? null} />
         {overlay}
         {selectPopup && userIsControlling && aspectRatio && (
           <SelectPopupList
@@ -523,7 +567,8 @@ function InteractiveStreamView({
           "relative h-full w-full outline-none",
           STREAM_CONTAINER_CLASS,
         )}
-        tabIndex={0}
+        // A page without a website has nothing to type into, so the Tab key goes past it.
+        tabIndex={focusUrl ? -1 : 0}
         onKeyDown={handlers.handleKeyDown}
         onKeyUp={handlers.handleKeyUp}
         onPaste={handlers.handlePaste}

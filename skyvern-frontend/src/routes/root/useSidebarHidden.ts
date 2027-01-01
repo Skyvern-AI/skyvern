@@ -1,5 +1,6 @@
 import { useMatch, useSearchParams } from "react-router-dom";
 
+import { useIsBelowMd } from "@/hooks/useIsBelowMd";
 import { useWorkflowStudioEnabled } from "@/hooks/useWorkflowStudioEnabled";
 import { useAgentsPathMatch } from "@/routes/workflows/useAgentsPathMatch";
 import { useStudioRunRouteMatch } from "@/routes/workflows/useStudioRunRouteMatch";
@@ -15,6 +16,11 @@ function useSidebarHidden({
   revealOnNotFound = false,
 }: Options = {}) {
   const [searchParams] = useSearchParams();
+  const isPhone = useIsBelowMd();
+  const employeeTrainingMatch = useMatch("/employees/train/:employeeId");
+  const employeeResponsibilitiesMatch = useMatch(
+    "/employees/:employeeId/responsibilities",
+  );
   const embed = searchParams.get("embed");
   const notFoundVisible = useNotFoundVisible();
   const studioEnabled = useWorkflowStudioEnabled();
@@ -50,6 +56,7 @@ function useSidebarHidden({
   }
 
   return Boolean(
+    (isPhone && (employeeTrainingMatch || employeeResponsibilitiesMatch)) ||
     (studioEnabled && runStudioMatch) ||
     workflowEditMatch ||
     workflowStudioMatch ||

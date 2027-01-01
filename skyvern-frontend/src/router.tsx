@@ -10,9 +10,17 @@ import {
 import { LegacyWorkflowsRedirect } from "@/routes/workflows/LegacyWorkflowsRedirect";
 import { BrowserSession } from "@/routes/browserSessions/BrowserSession";
 import { BrowserSessions } from "@/routes/browserSessions/BrowserSessions";
+import { BrowserEmbed } from "@/routes/embed/BrowserEmbed";
 import { BrowserSessionEmbed } from "@/routes/embed/BrowserSessionEmbed";
 import { PageLayout } from "./components/PageLayout";
 import { DiscoverPage } from "./routes/discover/DiscoverPage";
+import { EmployeePage } from "@/routes/employees/EmployeePage";
+import { EmployeeResponsibilitiesPage } from "@/routes/employees/EmployeeResponsibilitiesPage";
+import { EmployeeSettingsPage } from "@/routes/employees/EmployeeSettingsPage";
+import { EmployeesLayout } from "@/routes/employees/EmployeesLayout";
+import { EmployeeTrainingPage } from "@/routes/employees/EmployeeTrainingPage";
+import { TeamPage } from "@/routes/employees/TeamPage";
+import { TrainPage } from "@/routes/employees/TrainPage";
 import { HistoryPage } from "./routes/history/HistoryPage";
 import { RootLayout } from "./routes/root/RootLayout";
 import { Settings } from "./routes/settings/Settings";
@@ -118,6 +126,10 @@ const router = createBrowserRouter([
   {
     path: "/oidc/callback",
     element: <OidcCallback />,
+  },
+  {
+    path: "/embed/browser",
+    element: <BrowserEmbed />,
   },
   {
     path: "/embed/browser-sessions/:browserSessionId",
@@ -301,6 +313,21 @@ const router = createBrowserRouter([
               },
             ],
           },
+        ],
+      },
+      {
+        path: "employees",
+        element: <EmployeesLayout />,
+        children: [
+          { index: true, element: <TeamPage /> },
+          { path: "train", element: <TrainPage /> },
+          { path: "train/:employeeId", element: <EmployeeTrainingPage /> },
+          { path: ":employeeId", element: <EmployeePage /> },
+          {
+            path: ":employeeId/responsibilities",
+            element: <EmployeeResponsibilitiesPage />,
+          },
+          { path: ":employeeId/settings", element: <EmployeeSettingsPage /> },
         ],
       },
       {

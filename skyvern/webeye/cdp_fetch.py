@@ -6,6 +6,7 @@ import asyncio
 import base64
 import inspect
 from collections.abc import Callable, Coroutine
+from contextlib import suppress
 from contextvars import ContextVar
 from enum import Enum, auto
 from typing import Any, Protocol
@@ -101,6 +102,7 @@ class Route:
         self.request = request
         self._state = Settlement.PENDING
         self._fell_back = False
+        self._failed_for_close = False
 
     @property
     def settled(self) -> bool:
@@ -202,6 +204,8 @@ class Route:
         does not, so a pass-through handler can rewrite headers without stopping a later guard from
         seeing the request.
         """
+        if self._consume_close_failure():
+            return
         if not self.can_settle:
             raise CdpError("The paused request already has a terminal command")
         self.request.apply_overrides({"url": url, "method": method, "headers": headers, "post_data": post_data})
@@ -210,7 +214,18 @@ class Route:
     def reset_for_next_handler(self) -> None:
         self._fell_back = False
 
+    async def abort_for_close(self) -> None:
+        await self.abort("aborted")
+        self._failed_for_close = True
+
+    def _consume_close_failure(self) -> bool:
+        # As in Playwright, a handler that closed its page may still answer once, and that answer does nothing.
+        failed, self._failed_for_close = self._failed_for_close, False
+        return failed
+
     async def _send(self, method: str, params: dict[str, Any]) -> None:
+        if self._consume_close_failure():
+            return
         if not self.can_settle:
             raise CdpError("The paused request already has a terminal command")
         self._state = Settlement.SENDING
@@ -267,9 +282,11 @@ async def dispatch(
     the request rather than letting it through, because the handlers that matter here are security
     guards and a guard that errors must not become a guard that permits.
     """
-    request_id = str(params.get("requestId", ""))
-    request = Request(params)
-    route = Route(session, request_id, request)
+    await _dispatch_route(Route(session, str(params.get("requestId", "")), Request(params)), tables)
+
+
+async def _dispatch_route(route: Route, tables: list[RouteTable]) -> None:
+    request = route.request
 
     try:
         for table in tables:
@@ -388,6 +405,7 @@ class _FetchSession:
         self._tables = tables
         self._on_failure = on_failure
         self._tasks: dict[str, asyncio.Task[None]] = {}
+        self._routes: dict[str, Route] = {}
         self._lock = asyncio.Lock()
         self._enabled = False
         self._closing = False
@@ -423,15 +441,19 @@ class _FetchSession:
 
     async def _dispatch(self, params: dict[str, Any]) -> None:
         token = _current_dispatch.set((self, asyncio.current_task()))
+        request_id = str(params["requestId"])
         try:
+            route = Route(self._session, request_id, Request(params))
             if self._closing:
-                await Route(self._session, str(params["requestId"]), Request(params)).abort("aborted")
+                await route.abort("aborted")
             else:
-                await dispatch(self._session, self._tables, params)
+                self._routes[request_id] = route
+                await _dispatch_route(route, self._tables)
         except Exception:
             self._drain_failed = True
             raise
         finally:
+            self._routes.pop(request_id, None)
             _current_dispatch.reset(token)
 
     def _finished(self, request_id: str, task: asyncio.Task[None]) -> None:
@@ -502,6 +524,14 @@ class _FetchSession:
         )
         if self._retiring is not None:
             await asyncio.gather(self._retiring, return_exceptions=True)
+        initiator = next(
+            (self._routes.get(key) for key, task in self._tasks.items() if task is self._closing_dispatch), None
+        )
+        if initiator is not None and initiator.can_settle:
+            # Chrome continues a request still paused when it tears down the target's interception. If this abort
+            # fails, the close still proceeds; closing the target is the remaining way to stop the request.
+            with suppress(CdpError):
+                await initiator.abort_for_close()
 
     def resume(self) -> None:
         if self._drain_failed:

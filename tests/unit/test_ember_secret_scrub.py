@@ -16,6 +16,7 @@ from urllib.parse import quote
 import pytest
 
 from skyvern.forge import app
+from skyvern.forge.sdk.core.skyvern_context import new_account_password_record
 from skyvern.forge.sdk.ember import mcp_adapter, runtime
 from skyvern.forge.sdk.ember.agent import _MCP_RESULT_SECURITY_BOUNDARY
 from skyvern.forge.sdk.ember.mcp_adapter import PageStateReader, SchemaOverlay, SkyvernOverlayMCPServer
@@ -69,6 +70,7 @@ def _agent_ctx(browser_session_id: str = "pbs_1") -> AgentContext:
         workflow_yaml="",
         browser_session_id=browser_session_id,
         stream=MagicMock(),
+        api_key="sk-test",
     )
 
 
@@ -115,6 +117,10 @@ class TestScrubStructure:
         ctx = _agent_ctx()
         payload = {"data": {"result": f"value {_FAKE_PASSWORD}"}}
         assert scrub_secrets_from_structure(ctx, payload) is payload
+        # Nobody has to register a password that v3 made: the block's saved output records it.
+        payload["output"] = [{"generated_passwords": new_account_password_record([_FAKE_PASSWORD])}]
+        assert _FAKE_PASSWORD not in json.dumps(scrub_secrets_from_structure(ctx, payload))
+        assert _FAKE_PASSWORD not in scrub_secrets_from_text(ctx, f"value {_FAKE_PASSWORD}")
 
     def test_overlapping_values_scrub_longest_first(self) -> None:
         ctx = _agent_ctx()
@@ -479,6 +485,9 @@ class TestNewSecretFieldLocations:
             ("second_copy", [(("block", "sign_in"), "navigation_goal")]),
             ("mapping_key", [(("block", "pay"), "body")]),
             ("comment", [UNPARSED_TEXT_LOCATION]),
+            ("comment_in_base", []),
+            ("two_line_comment", [UNPARSED_TEXT_LOCATION]),
+            ("tag", [UNPARSED_TEXT_LOCATION]),
         ],
     )
     def test_a_value_counts_against_what_the_base_holds_at_its_location(
@@ -488,6 +497,8 @@ class TestNewSecretFieldLocations:
         password = "Pa'ss\"w0rd\\9"
         ctx = _agent_ctx()
         register_secret_field_value(ctx, password)
+        register_secret_field_value(ctx, "BEGIN KEY\n# END KEY")
+        register_secret_field_value(ctx, "tagged-passphrase")
         quoted = password.replace("'", "''")
 
         def workflow(goal: str, body_key: str = "card", tail: str = "") -> str:
@@ -497,12 +508,16 @@ class TestNewSecretFieldLocations:
                 f"    body:\n      {body_key}: x\n{tail}"
             )
 
-        base = workflow(f"'Login: {quoted}'")
+        comment = f"# {password}\n"
+        base = workflow(f"'Login: {quoted}'", tail=comment if edit == "comment_in_base" else "")
         candidate = {
             "requote": workflow(json.dumps(f"Login: {password}")),
             "second_copy": workflow(f"'Login: {quoted} or {quoted}'"),
             "mapping_key": workflow(f"'Login: {quoted}'", body_key=f"'{quoted}'"),
-            "comment": workflow(f"'Login: {quoted}'", tail=f"# {password}\n"),
+            "comment": workflow(f"'Login: {quoted}'", tail=comment),
+            "comment_in_base": workflow(json.dumps(f"Login: {password}"), tail=comment),
+            "two_line_comment": workflow(f"'Login: {quoted}'", tail="# BEGIN KEY\n# END KEY\n"),
+            "tag": workflow(f"'Login: {quoted}'", tail="extra: [!c,tagged-passphrase x]\n"),
         }[edit]
 
         assert new_secret_field_locations(candidate, (base,), registered_secret_field_values(ctx)) == expected

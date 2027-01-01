@@ -10,7 +10,9 @@ from unittest.mock import AsyncMock, MagicMock
 import pytest
 
 from skyvern.core.script_generations.real_skyvern_page_ai import RealSkyvernPageAi
+from skyvern.exceptions import SkyvernActionFailed
 from skyvern.forge import app
+from skyvern.forge.sdk.api.llm.exceptions import LLMProviderErrorRetryableTask
 from skyvern.forge.sdk.core import skyvern_context
 
 
@@ -71,39 +73,16 @@ def fallback_ctx() -> skyvern_context.SkyvernContext:
     skyvern_context.reset()
 
 
-@pytest.mark.asyncio
-async def test_ai_element_fallback_consumes_meta_when_ai_act_raises(
-    fallback_ctx: skyvern_context.SkyvernContext, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    """Exception path: meta is popped at function entry, persists None even when ai_act raises mid-loop."""
-    fallback_ctx.last_classify_meta = {
-        "result": "UNKNOWN",
-        "url_at_classify": "https://example.com/x",
-        "block_label_at_classify": "block_a",
-        "candidate_options": {"a": "x"},
-        "rejection_reasoning": "n/a",
-        "confidence": 1.0,
-        "text_excerpt": "",
-    }
-    page = _make_page_stub()
-    page_ai = _make_page_ai_stub(page)
-
-    monkeypatch.setattr(page_ai, "ai_validate", AsyncMock(return_value=False))
-    monkeypatch.setattr(page_ai, "ai_act", AsyncMock(side_effect=RuntimeError("boom")))
-    monkeypatch.setattr(app.DATABASE.scripts, "create_fallback_episode", AsyncMock(return_value=None))
-
-    with pytest.raises(RuntimeError, match="boom"):
-        await page_ai.ai_element_fallback(navigation_goal="real goal", max_steps=2)
-
-    assert fallback_ctx.last_classify_meta is None
-
-
+@pytest.mark.parametrize(
+    "act_error", [SkyvernActionFailed("The CLICK action failed"), LLMProviderErrorRetryableTask("TEST_LLM")]
+)
 @pytest.mark.asyncio
 async def test_ai_element_fallback_validates_after_act_on_subsequent_iterations(
-    fallback_ctx: skyvern_context.SkyvernContext, monkeypatch: pytest.MonkeyPatch
+    fallback_ctx: skyvern_context.SkyvernContext, monkeypatch: pytest.MonkeyPatch, act_error: Exception
 ) -> None:
     """After the first act, every iteration validates before acting again so a
-    completed goal short-circuits the loop without a stale extra act. The
+    completed goal short-circuits the loop without a stale extra act. A failed
+    act must not end the loop, or a cached run that recovers today would fail. The
     relative call ordering (act → validate → act → validate, then break) is
     asserted against a parent mock manager to prevent regressions.
     """
@@ -112,7 +91,7 @@ async def test_ai_element_fallback_validates_after_act_on_subsequent_iterations(
 
     parent = MagicMock()
     validate_mock = AsyncMock(side_effect=[False, True])
-    act_mock = AsyncMock(return_value=None)
+    act_mock = AsyncMock(side_effect=[act_error, None])
     parent.attach_mock(validate_mock, "validate")
     parent.attach_mock(act_mock, "act")
 

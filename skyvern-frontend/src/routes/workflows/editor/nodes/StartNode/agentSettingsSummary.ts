@@ -83,6 +83,7 @@ function changedSettings(
       });
   };
   const headers = headerCount(data.extraHttpHeaders);
+  const cdpHeaders = headerCount(data.cdpConnectHeaders);
 
   add(data.model?.model_name, "model", "model", labels.modelLabel ?? "");
   add(data.workflowSystemPrompt, "prompt", "model", "Custom prompt");
@@ -138,6 +139,12 @@ function changedSettings(
     "headers",
     "browser",
     `${headers} header${headers === 1 ? "" : "s"}`,
+  );
+  add(
+    cdpHeaders,
+    "cdpHeaders",
+    "browser",
+    `${cdpHeaders} CDP header${cdpHeaders === 1 ? "" : "s"}`,
   );
   add(
     data.maxScreenshotScrolls != null,

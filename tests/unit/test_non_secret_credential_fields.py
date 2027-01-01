@@ -1,4 +1,5 @@
 import pickle
+from collections.abc import ItemsView, Iterator, ValuesView
 from typing import Any
 from unittest.mock import AsyncMock, MagicMock
 
@@ -48,8 +49,10 @@ async def _register(
     monkeypatch: pytest.MonkeyPatch,
     credential: Any = _CARD,
     parameter_key: str = "card",
+    *,
+    mask_secrets: bool = True,
 ) -> tuple[WorkflowRunContext, dict[str, Any]]:
-    context = _context()
+    context = _context(mask_secrets=mask_secrets)
     parameter = MagicMock(key=parameter_key)
 
     db_credential = MagicMock(vault_type=None, totp_identifier=None)
@@ -153,30 +156,47 @@ def test_four_char_year_masks_only_as_whole_value() -> None:
     assert context.mask_secrets_in_data({"card_exp_year": "2030"}) == {"card_exp_year": "*****"}
 
 
-def test_five_char_secret_still_masks_as_substring() -> None:
-    context = _context_with_secrets(token="ab1cd")
+@pytest.mark.parametrize("secret", ["ab1cd", "4111111111111111"])
+def test_secret_of_five_or_more_characters_masks_as_substring(secret: str) -> None:
+    context = _context_with_secrets(token=secret)
 
-    assert context.mask_secrets_in_data({"log": "xab1cdy"}) == {"log": "x*****y"}
-
-
-def test_long_secret_still_masks_as_substring() -> None:
-    context = _context_with_secrets(card_number="4111111111111111")
-
-    masked = context.mask_secrets_in_data({"log": "charged card 4111111111111111 ok"})
-    assert masked == {"log": "charged card ***** ok"}
+    assert context.mask_secrets_in_data({"log": f"x{secret}y"}) == {"log": "x*****y"}
 
 
-def test_mask_secrets_in_data_masks_even_when_workflow_opted_out() -> None:
-    context = _context(mask_secrets=False)
-    context.secrets["password"] = "secret-value"
+def test_masking_cost_in_secret_reads_does_not_grow_with_the_data() -> None:
+    """Collecting the secrets again for every nested value blocked the worker's event loop for seconds on a large body."""
 
-    assert context.mask_secrets_in_data({"password": "secret-value"}) == {"password": "*****"}
+    class CountingSecrets(dict[str, str]):
+        reads = 0
+
+        def __iter__(self) -> Iterator[str]:
+            self.reads += 1
+            return super().__iter__()
+
+        def items(self) -> ItemsView[str, str]:
+            self.reads += 1
+            return super().items()
+
+        def values(self) -> ValuesView[str]:
+            self.reads += 1
+            return super().values()
+
+    def reads_to_mask(rows: int) -> int:
+        context = _context()
+        secrets = CountingSecrets(token="secret-value")
+        context.secrets = secrets
+        masked = context.mask_secrets_in_data([{"id": index, "note": "x secret-value"} for index in range(rows)])
+        assert masked == [{"id": index, "note": "x *****"} for index in range(rows)]
+        return secrets.reads
+
+    assert reads_to_mask(rows=100) == reads_to_mask(rows=1)
 
 
-def test_mask_secrets_in_data_masks_even_when_global_flag_disabled(
-    monkeypatch: pytest.MonkeyPatch,
+@pytest.mark.parametrize("redaction_enabled", [True, False])
+def test_mask_secrets_in_data_masks_even_when_redaction_is_off(
+    monkeypatch: pytest.MonkeyPatch, redaction_enabled: bool
 ) -> None:
-    monkeypatch.setattr(context_manager_module.settings, "ENABLE_SECRET_ARTIFACT_REDACTION", False)
+    monkeypatch.setattr(context_manager_module.settings, "ENABLE_SECRET_ARTIFACT_REDACTION", redaction_enabled)
     context = _context(mask_secrets=False)
     context.secrets["password"] = "secret-value"
 
@@ -223,26 +243,47 @@ async def test_password_less_credential_username_is_not_recorded_as_identifier(
     from the re-submit budget the way a real login's username is."""
     credential = PasswordCredential(username="user@example.com", password="")
 
-    context, values = await _register(monkeypatch, credential=credential, parameter_key="login")
+    context, values = await _register(monkeypatch, credential=credential, parameter_key="login", mask_secrets=False)
 
     assert context.login_identifier_secret_ids == set()
     assert context.secrets[values["username"]] == "user@example.com"
+    assert context.mask_secrets_in_output("for user@example.com") == "for user@example.com"
 
 
 @pytest.mark.asyncio
-async def test_only_a_logins_username_slot_is_recorded_as_an_identifier(monkeypatch: pytest.MonkeyPatch) -> None:
+@pytest.mark.parametrize("mask_secrets", [True, False])
+@pytest.mark.parametrize("totp_identifier", ["user@example.com", "+15550100"])
+@pytest.mark.parametrize("code", ["user@example.com", "example"])
+async def test_only_a_logins_username_slot_is_recorded_as_an_identifier(
+    monkeypatch: pytest.MonkeyPatch, code: str, totp_identifier: str, mask_secrets: bool
+) -> None:
     # A customer-named metadata field, a card, or a response path called `username` also mints a token
     # ending in `_username`; none of them is a login identifier, so the re-submit budget must still bind them.
-    credential = PasswordCredential(username="user@example.com", password="pw-value-1", metadata={"username": "pw-2"})
+    credential = PasswordCredential(
+        username="user@example.com",
+        password="pw-value-1",
+        totp_identifier=totp_identifier,
+        metadata={"username": "pw-value-2"},
+    )
 
-    context, values = await _register(monkeypatch, credential=credential, parameter_key="login")
+    context, values = await _register(
+        monkeypatch, credential=credential, parameter_key="login", mask_secrets=mask_secrets
+    )
     context.register_secret_value("pw-value-3", suffix="username")
+    context.treat_code_addresses_as_usernames()
 
     assert context.login_identifier_secret_ids == {values["username"]}
     assert context.secrets[values["username"]] == "user@example.com"
+    output = ["for user@example.com", "+15550100", "pw-value-1", "pw-value-2", "pw-value-3"]
+    masked_code_phone = "+15550100" if totp_identifier == "user@example.com" else "*****"
+    shown_username = "*****" if mask_secrets else "user@example.com"
+    assert context.mask_secrets_in_output(output) == [f"for {shown_username}", masked_code_phone, *["*****"] * 3]
+    context.register_runtime_otp_value(code)
+    assert context.mask_secrets_in_output(output[0]) == "for *****"
 
-    card_context, _ = await _register(monkeypatch)
+    card_context, _ = await _register(monkeypatch, mask_secrets=mask_secrets)
     assert card_context.login_identifier_secret_ids == set()
+    assert card_context.mask_secrets_in_output("San Francisco") == "*****"
 
 
 def test_vault_passkeys_never_serialize() -> None:

@@ -230,7 +230,7 @@ def test_rendered_prompt_keeps_security_ask_telemetry_and_workflow_wide_edit_sco
 
 def test_every_page_member_the_code_block_guidance_forbids_is_refused_by_both_security_checks() -> None:
     rule = next(entry for entry in _code_only_browser_schema_guidance() if "must not use" in entry)
-    forbidden = re.findall(r"page\.\w+", rule)
+    forbidden = re.findall(r"\w+\.\w+", rule)
 
     assert forbidden
     for member in forbidden:

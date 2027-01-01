@@ -14,6 +14,7 @@ import { docStepCaption, docStepTitle } from "./docStepRegistry";
 export function DocSidePanel({
   tab,
   onTabChange,
+  accountRequest,
   selectedStep,
   editable,
   settingsReadable,
@@ -23,6 +24,8 @@ export function DocSidePanel({
 }: {
   tab: string;
   onTabChange: (tab: string) => void;
+  // A new object for each "Choose account".
+  accountRequest: object | null;
   selectedStep?: AppNode;
   editable: boolean;
   settingsReadable: boolean;
@@ -39,6 +42,8 @@ export function DocSidePanel({
       : null
   ) as WorkflowBlockType | null;
   const panelRef = useRef<HTMLElement>(null);
+  const tabsRef = useRef<HTMLDivElement>(null);
+  const revealRef = useRef<ResizeObserver | null>(null);
   useEffect(() => {
     const frame = requestAnimationFrame(() =>
       panelRef.current
@@ -47,15 +52,40 @@ export function DocSidePanel({
     );
     return () => cancelAnimationFrame(frame);
   }, [selectedStepId, learn.id]);
+  // The form still grows while its texts and its account list load, so one scroll would not hold.
+  useEffect(() => {
+    const panel = panelRef.current;
+    const tabs = tabsRef.current;
+    if (!accountRequest || !panel || !tabs) return;
+    const observer = new ResizeObserver(() => {
+      const field = panel
+        .querySelector("[data-account-field]")
+        ?.getBoundingClientRect();
+      const top = tabs.getBoundingClientRect().bottom;
+      const { bottom } = panel.getBoundingClientRect();
+      if (field && (field.top < top || field.bottom > bottom))
+        panel.scrollTop += (field.top + field.bottom - top - bottom) / 2;
+    });
+    observer.observe(panel.firstElementChild!);
+    revealRef.current = observer;
+    return () => observer.disconnect();
+  }, [accountRequest]);
+  const stopReveal = () => revealRef.current?.disconnect();
   return (
     <aside
       ref={panelRef}
       aria-label="Document panel"
+      onWheel={stopReveal}
+      onPointerDown={stopReveal}
+      onKeyDown={stopReveal}
       className="absolute inset-0 z-20 overflow-y-auto bg-slate-elevation1 sm:relative sm:inset-auto sm:w-[22rem] sm:max-w-[36%] sm:shrink-0 sm:border-l sm:border-border"
     >
       <Tabs value={tab} onValueChange={onTabChange}>
         {/* Sticky: the panel scrolls as one, and a long settings form would carry the close control out of view. */}
-        <div className="sticky top-0 z-10 flex items-center gap-2 border-b border-border bg-slate-elevation1 px-4 py-2">
+        <div
+          ref={tabsRef}
+          className="sticky top-0 z-10 flex items-center gap-2 border-b border-border bg-slate-elevation1 px-4 py-2"
+        >
           <TabsList>
             <TabsTrigger value="settings">Settings</TabsTrigger>
             <TabsTrigger value="learn">Learn</TabsTrigger>

@@ -556,7 +556,7 @@ async def _drive_execute_step_real_cleanup(
     agent.cleanup_browser_and_create_artifacts = AsyncMock()  # type: ignore[method-assign]
     agent.execute_task_webhook = AsyncMock()  # type: ignore[method-assign]
     # The observation point: the download save clean_up_task performs, which is the work the ticket
-    # exists to stop losing.
+    # exists to stop losing. It is the second of two, because fail_task saves before its final write.
     saves = AsyncMock(return_value=None)
     monkeypatch.setattr("skyvern.forge.agent.app.STORAGE.save_downloaded_files", saves)
 
@@ -621,7 +621,7 @@ async def test_handler_that_cannot_fail_the_task_still_records_its_downloads(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     """The ticket's case: the row is already final, so the real fail_task returns False and the
-    gated handler skips cleanup. The download half must still run, exactly once.
+    gated handler skips cleanup. Cleanup's download half must still run, exactly once.
 
     RED against origin/main, where nothing recovers the skipped cleanup and the save never happens.
     """
@@ -633,7 +633,7 @@ async def test_handler_that_cannot_fail_the_task_still_records_its_downloads(
 
     assert outcome.raised is None
     assert len(outcome.cleanup_entries) == 1
-    assert outcome.saves.await_count == 1
+    assert outcome.saves.await_count == 2
     assert outcome.downloads_recorded is True
     # The recovery takes the download half and declines the rest: the external finalizer that made
     # this row terminal webhooks itself, and finalizing without that caller's baseline would rename
@@ -674,7 +674,7 @@ async def test_cleanup_that_died_before_the_download_half_does_not_claim_it_reco
     assert outcome.raised is None
     # Two entries: the one that died at the refresh, and the recovery that actually recorded.
     assert len(outcome.cleanup_entries) == 2
-    assert outcome.saves.await_count == 1
+    assert outcome.saves.await_count == 2
     assert outcome.downloads_recorded is True
 
 
@@ -703,7 +703,7 @@ async def test_recovery_does_not_rename_a_block_download_to_its_suffix(
 
     assert outcome.raised is None
     assert len(outcome.cleanup_entries) == 1
-    assert outcome.saves.await_count == 1
+    assert outcome.saves.await_count == 2
     assert outcome.cleanup_entries[0]["download_suffix"] is None
 
 

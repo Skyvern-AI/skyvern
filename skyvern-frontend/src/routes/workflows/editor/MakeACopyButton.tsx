@@ -5,6 +5,7 @@ import { Button } from "@/components/ui/button";
 
 import { useCreateWorkflowMutation } from "../hooks/useCreateWorkflowMutation";
 import { useGlobalWorkflowsQuery } from "../hooks/useGlobalWorkflowsQuery";
+import { TEMPLATE_VIA } from "../templateGuidance";
 import { convert } from "./workflowEditorUtils";
 
 function MakeACopyButton() {
@@ -22,17 +23,26 @@ function MakeACopyButton() {
     createWorkflowMutation.mutate({
       ...convert(workflow, { asNewWorkflow: true }),
       mask_secrets: true,
+      _via: TEMPLATE_VIA,
     });
   };
 
   return (
-    <Button size="lg" onClick={handleClick}>
+    // Outlined, because the page's own white button is "Run agent" on the inputs card.
+    <Button
+      size="lg"
+      variant="outline"
+      className="max-[719px]:px-2.5"
+      onClick={handleClick}
+    >
       {createWorkflowMutation.isPending ? (
-        <ReloadIcon className="mr-3 h-6 w-6 animate-spin" />
+        <ReloadIcon className="mr-3 h-6 w-6 animate-spin max-[719px]:mr-2" />
       ) : (
-        <CopyIcon className="mr-3 h-6 w-6" />
+        <CopyIcon className="mr-3 h-6 w-6 max-[719px]:mr-2" />
       )}
-      Make a Copy to Edit
+      <span>
+        Make a Copy<span className="max-[719px]:sr-only"> to Edit</span>
+      </span>
     </Button>
   );
 }

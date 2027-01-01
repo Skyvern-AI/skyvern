@@ -1,7 +1,7 @@
 ---
 title: MCP and coding agents
-subtitle: Give Claude Code, Cursor, Codex, Grok Build and other AI clients a real browser
-description: Connect Skyvern's hosted MCP server to Claude Code, Cursor, Codex, Grok Build, Claude Desktop, ChatGPT, Windsurf and other clients with browser sign-in or an API key, run it locally over stdio, or give coding agents the Skyvern skill and CLI.
+subtitle: Give Claude Code, Codex, Grok Build and other AI clients a real browser
+description: Connect Skyvern's hosted MCP server to Claude Code, Codex, Grok Build (formerly Cursor), Claude Desktop, ChatGPT, Devin Desktop (formerly Windsurf) and other clients with browser sign-in or an API key, run it locally over stdio, or give coding agents the Skyvern skill and CLI.
 slug: developers/getting-started/mcp
 keywords:
   - MCP
@@ -11,6 +11,7 @@ keywords:
   - Cursor
   - Codex
   - ChatGPT
+  - Devin Desktop
   - Windsurf
   - Grok Build
   - Hermes
@@ -23,7 +24,7 @@ keywords:
   - coding agent
 ---
 
-Skyvern's hosted MCP server gives your AI client 129 browser and automation tools. Your assistant can open a cloud browser, click and type, extract data, log in with stored credentials, and build and run agents, all from a chat or a coding session.
+Skyvern's hosted MCP server gives your AI client browser and automation tools. Your assistant can open a cloud browser, click and type, extract data, log in with stored credentials, build and run agents, and use the apps you connected to Skyvern, all from a chat or a coding session.
 
 The hosted server is at:
 
@@ -43,11 +44,13 @@ The sections below show the same setups.
 
 ## Sign in with your browser (OAuth)
 
-Use this for Claude Code, Cursor, Codex CLI, Grok Build, ChatGPT and Claude custom connectors. There is no API key in the config. The client opens your browser, you sign in to Skyvern, and the client stores the token.
+Use this for Claude Code, Grok Build, Codex CLI, ChatGPT and Claude custom connectors. There is no API key in the config. The client opens your browser, you sign in to Skyvern, and the client stores the token.
 
 When an Admin or a Member signs in, the token the client stores is a key bound to that person, not the organization API key. It acts as that person and can't read or rotate the organization's key. A Billing Admin can't sign in to the MCP server.
 
 Skyvern asks you to approve every connection. The page names the app and its client ID, the organization the connection acts in, the access it grants and where it sends you back to. The app's name is the one the app chose, which Skyvern has not verified, so approve only a connection you started yourself. If your account has more than one organization, pick one under **Organization** first. Click **Approve** to finish, or **Deny** to send the client back with `access_denied`.
+
+The organization needs a card or a plan. Without one, the page reads **Start your free 14-day trial to connect** that app and offers **Add card**, or **Choose a plan** once the trial has ended or its credits are used up. When your trial or plan starts, this page opens again: click **Approve**. If the page has expired, go back to the app and connect Skyvern again. The page expires one hour after you start the connection. A role that can't connect apps reads **Your role in this organization can't connect apps. Ask an organization admin for access.**
 
 <Tabs>
 <Tab title="Claude Code">
@@ -61,9 +64,11 @@ Run `/mcp` in Claude Code and follow the authentication prompt. Run `/mcp` again
 If you set Skyvern up earlier with an `x-api-key` header, run `claude mcp remove skyvern` first. A static key makes Claude Code skip the sign-in.
 
 </Tab>
-<Tab title="Cursor">
+<Tab title="Grok Build, formerly Cursor" id="cursor">
 
-[Install Skyvern in Cursor](cursor://anysphere.cursor-deeplink/mcp/install?name=Skyvern&config=eyJ0eXBlIjoic3RyZWFtYWJsZS1odHRwIiwidXJsIjoiaHR0cHM6Ly9hcGkuc2t5dmVybi5jb20vbWNwLyJ9) (Cursor 0.43 or later). Cursor opens and prompts you to sign in.
+These steps are for the Grok Build desktop app. For Grok Build in the terminal, use the **Grok Build TUI** tab.
+
+[Install Skyvern in Grok Build](cursor://anysphere.cursor-deeplink/mcp/install?name=Skyvern&config=eyJ0eXBlIjoic3RyZWFtYWJsZS1odHRwIiwidXJsIjoiaHR0cHM6Ly9hcGkuc2t5dmVybi5jb20vbWNwLyJ9). The app opens and asks you to install the server. Confirm, then sign in when prompted.
 
 Or add the server to `~/.cursor/mcp.json` yourself:
 
@@ -78,7 +83,7 @@ Or add the server to `~/.cursor/mcp.json` yourself:
 }
 ```
 
-Restart Cursor, open MCP settings, and authenticate Skyvern when prompted. If an older entry has a `headers` field with `x-api-key`, delete it so the sign-in can start.
+Restart the app, open **Customize → MCPs** in the sidebar, and sign in to Skyvern when prompted. If an older entry has a `headers` field with `x-api-key`, delete it so the sign-in can start.
 
 </Tab>
 <Tab title="Codex CLI">
@@ -100,7 +105,9 @@ codex mcp add skyvern --url https://api.skyvern.com/mcp/ --oauth-resource https:
 If Skyvern already has an `x-api-key` header, run `codex mcp remove skyvern` first.
 
 </Tab>
-<Tab title="Grok Build">
+<Tab title="Grok Build TUI" id="grok-build">
+
+These steps are for Grok Build in the terminal. For the desktop app, use the **Grok Build, formerly Cursor** tab.
 
 Install the Skyvern plugin from the Grok Build marketplace. In [Grok Build](https://docs.x.ai/build/overview), run `/marketplace`, search for **skyvern** and press `i`. Or from a terminal:
 
@@ -110,24 +117,34 @@ grok plugin install skyvern --trust
 
 Open `/mcps` in Grok, select **skyvern**, and sign in with your Skyvern account in the browser.
 
-The plugin connects the `browser` scope (`https://api.skyvern.com/mcp/x/browser`), so it has no `skyvern_run_task`, `skyvern_extract`, `skyvern_validate`, agent or credential tools. For every tool, change the `url` in the installed plugin's `.mcp.json` to `https://api.skyvern.com/mcp/`. A plugin update may undo that edit. See [Limit the tool list with scopes](#limit-the-tool-list-with-scopes).
+The plugin connects the `browser` scope (`https://api.skyvern.com/mcp/x/browser`), so it has no `skyvern_run_task`, `skyvern_extract`, `skyvern_validate`, `skyvern_integration`, agent or credential tools. For every tool, change the `url` in the installed plugin's `.mcp.json` to `https://api.skyvern.com/mcp/`. A plugin update may undo that edit. See [Limit the tool list with scopes](#limit-the-tool-list-with-scopes).
 
 Grok Build also loads MCP servers from `~/.claude.json`, `.cursor/mcp.json` and the project's `.mcp.json`. If one of them already defines a server named `skyvern`, Grok may use that one instead. Run `grok mcp doctor skyvern` to see which URL is in use, and rename or remove the other entry to use the plugin's.
 
 </Tab>
 <Tab title="ChatGPT">
 
-1. In ChatGPT, open **Settings → Connectors**. Depending on your plan, Connectors may appear under **Integrations** or **Beta features**.
-2. Click **Add connector** and choose the MCP type.
-3. Enter `https://api.skyvern.com/mcp/` as the connector URL.
-4. Follow the browser sign-in prompt with your Skyvern account.
+You need ChatGPT Business, Enterprise or Edu on the web. On Business, only an admin or owner can add Skyvern. On Enterprise and Edu, a member can too, once an admin gives them the **Create plugins with MCPs** permission.
 
-Skyvern tools then appear in ChatGPT's tool panel.
+1. Open [Plugins](https://chatgpt.com/plugins) in ChatGPT, select the plus button, then select **Add custom MCP server**.
+2. Enter a name, such as `Skyvern`. Under **Connection**, enter `https://api.skyvern.com/mcp/`.
+3. For authentication, choose **OAuth**.
+4. Read the risk warning, select **I understand and want to continue**, then select **Create as a plugin**.
+5. Install the plugin. When ChatGPT asks you to sign in, use your Skyvern account.
+
+To use it, start a new conversation, type `@` and select the plugin. An admin or owner can [publish it](https://help.openai.com/en/articles/12584461-connecting-custom-mcp-servers-in-chatgpt) for the whole workspace.
 
 </Tab>
 <Tab title="Claude (custom connector)">
 
-In Claude on the web or in Claude Desktop, add a custom connector with the URL `https://api.skyvern.com/mcp/` and sign in with your Skyvern account when prompted.
+On a Team or Enterprise plan, an Owner adds Skyvern for everyone in [**Organization settings → Connectors**](https://claude.ai/admin-settings/connectors). Each member then opens [Connectors](https://claude.ai/customize/connectors), finds it in the list and clicks **Connect**.
+
+On a Free, Pro, Max or Ultra plan, add it yourself:
+
+1. In Claude on the web or in Claude Desktop, open [Connectors](https://claude.ai/customize/connectors), select **Add**, then select **Add custom connector**.
+2. Enter `https://api.skyvern.com/mcp/` and click **Continue**.
+3. Keep the sign-in settings that Claude selects and click **Add**.
+4. If the connector shows **Connect**, click it. Sign in with your Skyvern account.
 
 This is separate from the Claude Desktop bundle under [Use an API key](#use-an-api-key).
 
@@ -136,7 +153,7 @@ This is separate from the Claude Desktop bundle under [Use an API key](#use-an-a
 
 ## Use an API key
 
-Use this for Windsurf, Hermes, OpenClaw, the Claude Desktop bundle, headless servers and CI, or any client without MCP sign-in support. Copy your key from [**Settings → API keys**](https://app.skyvern.com/settings/api-keys).
+Use this for Devin Desktop, Hermes, OpenClaw, the Claude Desktop bundle, headless servers and CI, or any client without MCP sign-in support. Copy your key from [**Settings → API keys**](https://app.skyvern.com/settings/api-keys).
 
 <Tabs>
 <Tab title="Claude Code">
@@ -151,11 +168,11 @@ claude mcp add-json skyvern '{"type":"http","url":"https://api.skyvern.com/mcp/"
 **macOS and Windows** (no Node.js needed):
 
 1. Download [`skyvern-claude-desktop.mcpb`](https://github.com/Skyvern-AI/skyvern/raw/main/skyvern/cli/mcpb/releases/skyvern-claude-desktop.mcpb).
-2. Double-click the file. If that is blocked, open Claude Desktop **Settings → Extensions → Install Extension** and select it.
+2. Double-click the file. If that is blocked, open **Settings → Desktop app** in Claude Desktop, select **Manage** next to **Extensions**, and drag the file onto the page. If your Settings menu has an **Extensions** row, select that instead.
 3. Click **Install**, paste your Skyvern API key in **Configure Skyvern**, leave **Skyvern MCP URL** set to `https://api.skyvern.com/mcp/`, and click **Save**.
 4. Ask Claude to "Create a Skyvern browser session". A working setup returns a browser session id.
 
-If Claude says Skyvern needs authorization, the key is missing: open **Settings → Extensions → Skyvern → Configure** and paste it. The bundle does not update itself; download and install it again to upgrade.
+If Claude says Skyvern needs authorization, the key is missing: open the **Extensions** page from step 2, then **Skyvern → Configure**, and paste it. The bundle does not update itself; download and install it again to upgrade.
 
 **Linux** (Node.js 20 or later). Add to `~/.config/Claude/claude_desktop_config.json`:
 
@@ -164,7 +181,7 @@ If Claude says Skyvern needs authorization, the key is missing: open **Settings 
   "mcpServers": {
     "Skyvern": {
       "command": "npx",
-      "args": ["-y", "mcp-remote", "https://api.skyvern.com/mcp/", "--header", "x-api-key:${SKYVERN_API_KEY}"],
+      "args": ["-y", "mcp-remote@0.19.0", "https://api.skyvern.com/mcp/", "--header", "x-api-key:${SKYVERN_API_KEY}"],
       "env": { "SKYVERN_API_KEY": "YOUR_SKYVERN_API_KEY" }
     }
   }
@@ -172,7 +189,7 @@ If Claude says Skyvern needs authorization, the key is missing: open **Settings 
 ```
 
 </Tab>
-<Tab title="Cursor">
+<Tab title="Grok Build, formerly Cursor" id="cursor-2">
 
 Add to `~/.cursor/mcp.json`:
 
@@ -189,21 +206,22 @@ Add to `~/.cursor/mcp.json`:
 ```
 
 </Tab>
-<Tab title="Windsurf">
+<Tab title="Devin Desktop, formerly Windsurf" id="windsurf">
 
-Add to `~/.codeium/windsurf/mcp_config.json`:
+Add to `~/.config/devin/mcp_config.json`, or to `%APPDATA%\devin\mcp_config.json` on Windows:
 
 ```json
 {
   "mcpServers": {
     "Skyvern": {
-      "type": "streamable-http",
       "url": "https://api.skyvern.com/mcp/",
       "headers": { "x-api-key": "YOUR_SKYVERN_API_KEY" }
     }
   }
 }
 ```
+
+Add and change this entry by hand: `skyvern setup` and `skyvern mcp switch` still use Windsurf's old settings file.
 
 </Tab>
 <Tab title="Codex CLI">
@@ -285,7 +303,7 @@ pip install "skyvern[local]"
 skyvern setup
 ```
 
-To configure one client, name it: `skyvern setup claude-code`, `skyvern setup claude` (Claude Desktop), `cursor`, `windsurf`, `hermes`, `openclaw` or `opencode`. Add `--dry-run` to preview the change. `skyvern setup mcporter` writes nothing, because MCPorter discovers MCP servers from other tools' configs. It lists which of your Claude Desktop, Claude Code, Cursor, Windsurf and OpenCode configs have a Skyvern entry.
+To configure one client, name it: `skyvern setup claude-code`, `skyvern setup claude` (Claude Desktop), `cursor`, `hermes`, `openclaw` or `opencode`. Add `--dry-run` to preview the change. `skyvern setup mcporter` writes nothing, because MCPorter discovers MCP servers from other tools' configs. It lists which of your Claude Desktop, Claude Code, Cursor, Windsurf and OpenCode configs have a Skyvern entry.
 
 To change the API key or server in configs you already have, run `skyvern mcp switch`. It shows which apps have a Skyvern entry, lets you pick which to update, and writes a backup first. Restart your client afterwards.
 
@@ -301,23 +319,34 @@ Your assistant picks tools from your request. "Go to Hacker News and get the top
 | Logins | `skyvern_login`, `skyvern_credential_list` | Log in with stored credentials, including 2FA |
 | Agents | `skyvern_workflow_create`, `skyvern_workflow_run`, `skyvern_workflow_status` | Build, run and monitor agents |
 | Schedules and code | `skyvern_schedule_create`, `skyvern_script_get_code` | Schedule agents and inspect cached code |
+| Connected apps | `skyvern_integration` | Find, read or change something in an app connected on your Integrations page, such as a file, a sheet or a calendar, or use a tool of an MCP server you added there, without a browser |
 | Ember | `skyvern_ember_send`, `skyvern_ember_check`, `skyvern_ember_list`, `skyvern_ember_stop`, `skyvern_ember_answer`, `skyvern_ember_decide` | Ask Ember (the chat that builds agents in Studio) to build, test or fix an agent, then watch, steer or stop its turn, and pass on the user's answers and decisions |
 | Findings | `skyvern_finding_list`, `skyvern_finding_update`, `skyvern_finding_apply_fix`, `skyvern_finding_automatic_changes` | Read the Findings Skyvern Cloud writes about your agents, then mute, resolve, reopen or apply a prepared fix, and choose whether Skyvern applies fixes itself |
 | Feedback | `skyvern_feedback` | Report a Skyvern problem or missing capability to the team that runs the server |
 
 Other tools cover tabs, iframes, file upload, network and console inspection, browser profiles, folders and stored browser state.
 
+### Use your connected apps
+
+On Skyvern Cloud, your assistant can use the apps connected on the [Integrations page](/cloud/integrations) directly. "Find the latest briefing script in my Drive" becomes three calls to `skyvern_integration`: `list` shows the apps and accounts, `describe` shows what the search needs, and `run` does it. No browser opens and you don't build an agent.
+
+- **Your own MCP servers**: a server you [added to Skyvern](/cloud/integrations#add-your-own-mcp-server) works the same way. Each of its tools is an action.
+- **Accounts**: if the client signed in through the browser for an organization, it can use the accounts you connected and the accounts shared with the organization. With an API key it can use only shared accounts. See [Integrations](/cloud/integrations#mcp).
+- **Changes**: `list` marks each action as a read or a write. The tool tells the assistant to run a write only when you asked for it. Most clients also ask you before they use the tool. If you allow the tool permanently, you allow its writes too.
+- **What others can see**: some actions, such as reading rows from a sheet, start a run with one step. Its inputs and output are in your organization's run history, where other members can open them, also when the account is personal.
+- **Slow actions**: after about 45 seconds, an action that starts a run gives the assistant the run's ID, so it can check the result later. Any other action that takes that long, such as a Drive search, fails. If it was a write, the change may still have been made, so have the assistant check the app before it tries again.
+
 ### Limit the tool list with scopes
 
-131 tools is a lot of context for some clients. A scope serves a smaller set:
+The full list of tools is a lot of context for some clients. A scope serves a smaller set:
 
-| Scope | Tools | Use it to |
+| Scope | Tools (about) | Use it to |
 |---|---:|---|
-| `all` (default) | 131 | Everything |
-| `operate` | 40 | Run, monitor and inspect agents that already exist, act on their Findings, and ask Ember to build. No browser tools. |
-| `build` | 72 | Create and edit agents, with a browser for inspecting pages |
+| `all` (default) | 130 | Everything |
+| `operate` | 41 | Create, run and monitor agents, act on their Findings, use connected apps, and ask Ember to build. No browser tools. |
+| `build` | 73 | Create and edit agents, with a browser for inspecting pages |
 | `browser` | 55 | Drive a browser directly |
-| `lean` | 34 | A small browser set with direct actions and schema-constrained output |
+| `lean` | 35 | A small browser set with direct actions and schema-constrained output |
 
 On the hosted server, use a scoped URL such as `https://api.skyvern.com/mcp/x/operate`, or keep the normal URL and send the header `X-Skyvern-Scope: operate`. For a local server, pass `--scope operate` to `skyvern run mcp`.
 
@@ -372,7 +401,7 @@ Besides MCP, coding agents can drive Skyvern through the `skyvern` CLI. The bund
     skyvern login
     ```
 
-    This opens your browser. After you sign in, the page names your organization and the local address the key goes to; click **Authorize** to send it to the CLI, which saves `SKYVERN_API_KEY` to a local `.env` file. **Cancel** sends nothing. You can also export `SKYVERN_API_KEY` yourself.
+    This opens your browser. After you sign in, the page names your organization and the local address the key goes to; click **Authorize** to send it to the CLI, which saves `SKYVERN_API_KEY` to a local `.env` file. If your organization has no card or plan, the page asks for one first. **Cancel** creates no key and ends the command. You can also export `SKYVERN_API_KEY` yourself.
 
     On Skyvern Cloud, **Authorize** creates a new API key for this computer, good for 90 days, which you can revoke on its own in **Settings → API keys**.
   </Step>
@@ -432,7 +461,7 @@ To run what you ask, Skyvern processes your prompts, URLs, page content, screens
 
 <CardGroup cols={3}>
   <Card title="Credentials and 2FA" icon="key" href="/credentials">
-    Store logins so your assistant never handles passwords.
+    Save a login once, so you never paste a password into the chat.
   </Card>
   <Card title="Browser automation" icon="browser" href="/developers/browser-automation">
     Write the same automations as SDK code.

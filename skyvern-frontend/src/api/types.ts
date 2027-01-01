@@ -27,6 +27,7 @@ export const ArtifactType = {
   SkyvernLog: "skyvern_log",
   SkyvernLogRaw: "skyvern_log_raw",
   PDF: "pdf",
+  BlockInputs: "block_inputs",
 } as const;
 
 export type ArtifactType = (typeof ArtifactType)[keyof typeof ArtifactType];
@@ -41,6 +42,8 @@ export const TriggerType = {
   JobRecipeExtract: "job_recipe_extract",
   JobRecipeApply: "job_recipe_apply",
   SeoRecipeSubmit: "seo_recipe_submit",
+  IntegrationAction: "integration_action",
+  Employee: "employee",
 } as const;
 
 export type TriggerType = (typeof TriggerType)[keyof typeof TriggerType];
@@ -255,6 +258,16 @@ export type ApiKeyApiResponse = {
   valid: boolean;
 };
 
+export type WebhookHeadersResponse = {
+  origins: string[];
+  headers: Record<string, "***">;
+};
+
+export type UpdateWebhookHeadersRequest = {
+  origins: string[];
+  headers: Record<string, string>;
+};
+
 export type OnePasswordTokenSource = "organization" | "instance_default";
 
 export type OnePasswordTokenStatus = {
@@ -446,6 +459,7 @@ export interface GoogleOAuthCredential {
 }
 
 export interface GoogleOAuthCredentialResponse {
+  is_reconnect?: boolean;
   credential: GoogleOAuthCredential;
   app_origin?: string | null;
 }
@@ -517,6 +531,11 @@ export interface MicrosoftOAuthCredential {
   scopes_granted?: string[] | string | null;
   scopes?: string[] | string | null;
   valid?: boolean | null;
+  is_shared?: boolean;
+  can_make_personal?: boolean;
+  can_share?: boolean;
+  shared_by?: string;
+  connected_by_you?: boolean;
   action_fit?: Record<string, "yes" | "no" | "unknown">;
   created_at: string;
   modified_at: string;
@@ -530,6 +549,8 @@ export interface MicrosoftOAuthCredentialResponse {
 export interface MicrosoftOAuthCredentialListResponse {
   credentials: MicrosoftOAuthCredential[];
   action_fit?: Record<string, Record<string, "yes" | "no" | "unknown">>;
+  connected_by_you?: Record<string, boolean>;
+  shared_by?: Record<string, string>;
 }
 
 export type MicrosoftOAuthScopeProfile = string;
@@ -1053,6 +1074,7 @@ export type TaskRunListItem = {
   trigger_type?: TriggerType | null;
   created_by?: string | null;
   requested_by?: string | null;
+  failure_reason?: string | null;
   searchable_text: string | null;
 } & Pick<
   WorkflowRunRetryFields,
@@ -1107,6 +1129,7 @@ export type WorkflowRunStatusApiResponse = {
 
 export type WorkflowRunStatusApiResponseWithWorkflow = {
   started_by?: { title: string; detail: string | null } | null;
+  marked_input_above?: boolean;
   workflow_id: string;
   workflow_run_id: string;
   status: Status;
@@ -1340,6 +1363,7 @@ export type CreateCredentialRequest = {
   credential_type: "password" | "credit_card" | "secret";
   credential: PasswordCredential | CreditCardCredential | SecretCredential;
   vault_type?: "custom";
+  folder_id?: string;
   proxy_location?: ProxyLocation | null;
   proxy_session_id?: string | null;
   rotate_proxy_session_id?: boolean;
@@ -1396,6 +1420,8 @@ export type OtpType = (typeof OtpType)[keyof typeof OtpType];
 export type TotpCode = {
   totp_code_id: string;
   totp_identifier: string | null;
+  // Set only on a forwarded email that has no code yet.
+  forwarding_address_id?: string;
   code: string;
   content: string;
   workflow_run_id: string | null;
@@ -1449,6 +1475,7 @@ export type RunFeedbackApiResponse = {
   reason: string | null;
   needs_support: boolean;
   submitted_by: string | null;
+  keeps_reason?: boolean;
   created_at: string;
   modified_at: string;
 };
@@ -1463,6 +1490,14 @@ export type TestLoginResponse = {
   credential_id: string;
   workflow_run_id: string;
   status: string;
+};
+
+export type MailboxProvider = "gmail" | "outlook";
+
+export type AccountToReconnect = {
+  provider: MailboxProvider;
+  connection_id: string;
+  email_address: string;
 };
 
 export type TestCredentialStatusResponse = {
@@ -1481,4 +1516,5 @@ export type TestCredentialStatusResponse = {
   browser_profile_id?: string | null;
   tested_url?: string | null;
   browser_profile_failure_reason?: string | null;
+  account_to_reconnect?: AccountToReconnect | null;
 };

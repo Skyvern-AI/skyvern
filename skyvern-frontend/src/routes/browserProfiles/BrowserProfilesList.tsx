@@ -44,6 +44,7 @@ import {
 } from "@/components/ui/table";
 import { useBrowserProfilesQuery } from "@/routes/workflows/hooks/useBrowserProfilesQuery";
 import { useBrowserProfileCreateStore } from "@/store/useBrowserProfileCreateStore";
+import { parsePageParam } from "@/util/utils";
 
 import { BrowserProfileItem } from "./BrowserProfileItem";
 
@@ -55,7 +56,7 @@ type Props = {
 function BrowserProfilesList({ searchKey, managed }: Props = {}) {
   const isPhone = useIsBelowMd();
   const [searchParams, setSearchParams] = useSearchParams();
-  const page = searchParams.get("page") ? Number(searchParams.get("page")) : 1;
+  const page = parsePageParam(searchParams.get("page"));
   const itemsPerPage = searchParams.get("page_size")
     ? Number(searchParams.get("page_size"))
     : 10;
@@ -334,7 +335,7 @@ function BrowserProfilesList({ searchKey, managed }: Props = {}) {
           <div className="flex flex-col items-center gap-3 text-center">
             <BrowserIcon className="size-10 text-neutral-600 dark:text-slate-400" />
             <div className="space-y-1">
-              <p className="text-base font-medium text-slate-100">
+              <p className="text-base font-medium text-foreground dark:text-slate-100">
                 No auto-managed profiles yet
               </p>
               <p className="mx-auto max-w-md text-sm text-neutral-600 dark:text-slate-400">
@@ -347,7 +348,7 @@ function BrowserProfilesList({ searchKey, managed }: Props = {}) {
           <div className="flex flex-col items-center gap-3 text-center">
             <BrowserIcon className="size-10 text-neutral-600 dark:text-slate-400" />
             <div className="space-y-1">
-              <p className="text-base font-medium text-slate-100">
+              <p className="text-base font-medium text-foreground dark:text-slate-100">
                 No browser profiles yet
               </p>
               <p className="mx-auto max-w-md text-sm text-neutral-600 dark:text-slate-400">

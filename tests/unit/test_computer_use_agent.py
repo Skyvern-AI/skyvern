@@ -97,6 +97,9 @@ class TurnRecords:
     async def reply(self, request: dict[str, Any], message: Any) -> None:
         self.requests.append(request)
 
+    def summarized(self, before: RequestSize, after: RequestSize) -> None:
+        return None
+
     async def close_turn(self, calls: list[ToolCall]) -> None:
         self.turns.append([(call.member, call.succeeded) for call in calls])
 
@@ -130,8 +133,8 @@ class Case:
     # for no answer; and what the ending's reason must name.
     provider_error: tuple[int, str] | None = None
     names: str | None = None
-    # Each refusal the model is sent must name the limit it hit, so it can retry within it.
-    limits_told: list[int] = field(default_factory=list)
+    # Each refusal the model is sent must name the limit it hit, or how many characters arrived, so it can retry.
+    numbers_told: list[int] = field(default_factory=list)
     route: RouteLimits = CLAUDE_API_LIMITS
     effort: Literal["low", "medium", "high", "xhigh", "max"] | None = None
     window: ForegroundWindow | None = None
@@ -245,6 +248,17 @@ CASES = [
     ),
     pytest.param(
         Case(
+            replies=[([act("type", text="a passphrase")], "tool_use"), ([end("finish", answer="")], "tool_use")],
+            ending=Ending("completed", answer=""),
+            requests=2,
+            turns=[[("type", False)], [("finish", True)]],
+            refusals={"type_text": ComputerSurfaceError("password_incomplete", facts={"arrived": 11, "typed": 12})},
+            numbers_told=[11],
+        ),
+        id="a-password-that-arrived-in-part-is-told-with-the-number",
+    ),
+    pytest.param(
+        Case(
             replies=[([act("left_click", coordinate=[100, 200]), end("finish", answer="")], "tool_use")],
             ending=Ending("completed", answer=""),
             requests=1,
@@ -268,9 +282,41 @@ CASES = [
     ),
     pytest.param(
         Case(
-            replies=[([act("screenshot")], "tool_use"), ([end("finish", answer="")], "tool_use")],
+            replies=[
+                ([act("left_click", coordinate=[10, 20])], "tool_use"),
+                ([{"type": "compaction", "content": "The invoice is open.", "signature": "signed"}], "compaction"),
+                ([end("finish", answer="paid")], "tool_use"),
+            ],
+            ending=Ending("completed", answer="paid"),
+            requests=3,
+            turns=[[("left_click", True)], [("finish", True)]],
+            sent=[("click", 10, 20, "left", 1)],
+            last_framed=[True],
+            route=RouteLimits("the test route", CLAUDE_API_LIMITS.request_bytes, 1, MAX_EDGE),
+        ),
+        id="a-run-over-the-routes-limit-goes-on-from-a-summary",
+    ),
+    pytest.param(
+        Case(
+            replies=[
+                ([act("left_click", coordinate=[10, 20])], "tool_use"),
+                ([{"type": "compaction", "content": "The invoice is open.", "signature": "signed"}], "compaction"),
+                ([end("finish", answer="paid")], "tool_use"),
+            ],
+            ending=Ending("canceled"),
+            requests=2,
+            turns=[[("left_click", True)]],
+            sent=[("click", 10, 20, "left", 1)],
+            cancel_after_turns=2,
+            route=RouteLimits("the test route", CLAUDE_API_LIMITS.request_bytes, 1, MAX_EDGE),
+        ),
+        id="a-run-canceled-during-its-summary-takes-no-further-turn",
+    ),
+    pytest.param(
+        Case(
+            replies=[([act("screenshot")], "tool_use"), ([end("finish", answer="no summary")], "tool_use")],
             ending=Ending("failed"),
-            requests=1,
+            requests=2,
             turns=[[("screenshot", True)]],
             route=RouteLimits("the test route", CLAUDE_API_LIMITS.request_bytes, 1, MAX_EDGE),
             names="hold 2 images, over the test route's limit of 1 images",
@@ -361,7 +407,7 @@ CASES = [
             requests=3,
             turns=[[("key", False)], [("scroll", False)], [("key", True), ("finish", True)]],
             sent=[("key", ["Down"], MAX_KEY_REPEAT)],
-            limits_told=[MAX_KEY_REPEAT, MAX_SCROLL_AMOUNT],
+            numbers_told=[MAX_KEY_REPEAT, MAX_SCROLL_AMOUNT],
         ),
         id="input-over-a-limit-is-refused-with-the-limit",
     ),
@@ -390,7 +436,8 @@ async def test_computer_use_agent_loop_ends_runs_as_the_model_and_screen_did(
 ) -> None:
     # A wrong ending here is a run that reads completed when the model never finished, or input sent after the run
     # ended or the screen stopped it; the secret case is a card number typed onto a screen that cannot mask it. Only a
-    # turn's last input that went through comes back with the screen, so a short-lived notice is not missed.
+    # turn's last input that went through comes back with the screen, so a short-lived notice is not missed. A run over
+    # its route's limit goes on without sending an input twice or losing the task's own words.
     script = json.loads(json.dumps(case.replies).replace("<card_number>", card_secret_run["card_number"]))
     requests: list[dict[str, Any]] = []
     sizes: list[int] = []
@@ -469,24 +516,27 @@ async def test_computer_use_agent_loop_ends_runs_as_the_model_and_screen_did(
         told = [[block["text"] for block in screen if block["type"] == "text"] for screen in screens]
         assert all(image_blocks(screen) for screen in screens)
         assert all(any('"chromium"' in text for text in texts) for texts in told), told
-    if case.limits_told:
+    if case.numbers_told:
         told = [
             json.dumps(block["content"])
             for request in requests
             for block in request["messages"][-1]["content"]
             if block["type"] == "tool_result" and block.get("is_error")
         ]
-        assert len(told) == len(case.limits_told)
-        assert all(str(limit) in text for limit, text in zip(case.limits_told, told))
+        assert len(told) == len(case.numbers_told)
+        assert all(str(number) in text for number, text in zip(case.numbers_told, told))
     # Effort is sent only when set, and the stored model request says what was sent.
     sent_config = [request.get("output_config") for request in requests]
     assert sent_config == [{"effort": case.effort} if case.effort else None] * len(requests)
     assert [request.get("output_config") for request in records.requests] == sent_config[: len(records.requests)]
     sent_text = json.dumps(requests)
     assert CARD_NUMBER not in sent_text
-    if case.requests:
-        assert card_secret_run["card_number"] in sent_text
+    for (content, stop_reason), request in zip(script, requests[1:]):
+        if stop_reason == "compaction":
+            assert content[0].items() <= request["messages"][0]["content"][0].items()
     for request in requests:
+        assert card_secret_run["card_number"] in json.dumps(request)
+        assert len(image_blocks(request["messages"])) <= case.route.images
         for message in request["messages"]:
             for image in image_blocks(message["content"]):
                 width, height = Image.open(io.BytesIO(base64.b64decode(image["source"]["data"]))).size

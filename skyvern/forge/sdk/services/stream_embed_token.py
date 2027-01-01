@@ -22,7 +22,7 @@ DEFAULT_EMBED_TOKEN_TTL = timedelta(minutes=5)
 MIN_EMBED_TOKEN_TTL = timedelta(seconds=30)
 MAX_EMBED_TOKEN_TTL = timedelta(minutes=15)
 EMBED_BOOTSTRAP_TOKEN_TTL = timedelta(seconds=60)
-MAX_EMBED_BROWSING_HOSTS = 50
+MAX_EMBED_BROWSING_HOSTS = 200
 _HOST_LABEL = re.compile(r"^(?!-)[a-z0-9-]{1,63}(?<!-)$")
 _SIGNING_KEY_CONTEXT = b"skyvern-stream-embed-token-v1\0"
 _LOOPBACK_HOSTS = frozenset({"localhost", "127.0.0.1", "[::1]"})
@@ -238,3 +238,75 @@ def verify_embed_token(token: str) -> EmbedTokenClaims:
 
 def verify_embed_bootstrap_token(token: str) -> EmbedTokenClaims:
     return _verify(token, EMBED_BOOTSTRAP_TOKEN_TYPE)
+
+
+class BrowserEmbedTokenType(StrEnum):
+    ticket = "skyvern.browser_embed_ticket.v1"
+    access = "skyvern.browser_embed_access.v1"
+    resume = "skyvern.browser_embed_resume.v1"
+
+
+@dataclass(frozen=True)
+class BrowserEmbedClaims:
+    organization_id: str
+    browser_embed_id: str
+    browser_session_id: str
+    token_id: str
+    expires_at: datetime
+
+
+def mint_browser_embed_token(
+    kind: BrowserEmbedTokenType, organization_id: str, browser_embed_id: str, browser_session_id: str = ""
+) -> tuple[str, datetime]:
+    claims: dict[str, str | int] = {"org": organization_id, "eid": browser_embed_id}
+    if kind != BrowserEmbedTokenType.ticket:
+        claims["sid"] = browser_session_id
+    token, expires_at, _ = _encode(kind, claims, DEFAULT_EMBED_TOKEN_TTL)
+    return token, expires_at
+
+
+def verify_browser_embed_token(
+    token: str, kind: BrowserEmbedTokenType, *, allow_expired: bool = False
+) -> BrowserEmbedClaims:
+    fields = ["org", "eid", "jti"]
+    if kind != BrowserEmbedTokenType.ticket:
+        fields.append("sid")
+    try:
+        payload = jwt.decode(
+            token,
+            _signing_key(),
+            algorithms=["HS256"],
+            audience=EMBED_TOKEN_AUDIENCE,
+            options={"require": ["exp", "iat", "aud", "typ", *fields], "verify_exp": not allow_expired},
+        )
+        if payload["typ"] != kind or not all(isinstance(payload[k], str) and payload[k] for k in fields):
+            raise InvalidEmbedToken("Invalid browser embed claims")
+        return BrowserEmbedClaims(
+            payload["org"],
+            payload["eid"],
+            payload.get("sid", ""),
+            payload["jti"],
+            datetime.fromtimestamp(payload["exp"], UTC),
+        )
+    except (PyJWTError, ValueError, TypeError, OverflowError) as exc:
+        raise InvalidEmbedToken(type(exc).__name__) from exc
+
+
+def combined_embed_policy(organization: EmbedPolicy, embed: EmbedPolicy) -> EmbedPolicy | None:
+    left, right = organization.allowed_browsing_hosts, embed.allowed_browsing_hosts
+    hosts = left or right
+    if left and right:
+        common = set()
+        for a in left:
+            for b in right:
+                x, y = a.removeprefix("*."), b.removeprefix("*.")
+                if x == y:
+                    common.add(a if a.startswith("*.") else b)
+                elif x.endswith("." + y):
+                    common.add(a)
+                elif y.endswith("." + x):
+                    common.add(b)
+        if not common:
+            return None
+        hosts = sorted(common)
+    return EmbedPolicy(hosts, organization.allow_file_uploads and embed.allow_file_uploads)

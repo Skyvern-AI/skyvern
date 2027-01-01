@@ -20,6 +20,9 @@ A Skyvern page is a Playwright `Page` with AI methods added. Every Playwright me
 
 Perform an action on the page using AI based on a natural language prompt.
 
+The call raises an error when the action fails, or when nothing on the page matches the prompt and no
+action runs. For a conditional prompt such as "close the banner if there is one", catch the error.
+
 <CodeGroup>
 ```python Python
 await page.act(
@@ -176,6 +179,9 @@ await browser.close();
 ### page.validate
 
 Validate the current page state using AI.
+
+Through the SDK, the call raises an error when the check can't run or doesn't finish. `False` means that
+the check finished and the answer is no.
 
 <CodeGroup>
 ```python Python

@@ -26,6 +26,8 @@ from skyvern.exceptions import (
     BrowserSessionNotRenewable,
     BrowserSessionOwnershipConflict,
     BrowserSettingsUnsupported,
+    EgressRouteRefusal,
+    EgressRouteUnavailable,
     MissingBrowserAddressError,
     SkyvernHTTPException,
 )
@@ -38,6 +40,7 @@ from skyvern.forge.sdk.db.agent_db import AgentDB
 from skyvern.forge.sdk.db.polls import wait_on_persistent_browser_address
 from skyvern.forge.sdk.schemas.persistent_browser_sessions import (
     EXTERNAL_CDP_BROWSER_VENDOR,
+    BeforeSessionCommit,
     Extensions,
     FreshExitOutcome,
     FreshExitReceipt,
@@ -602,6 +605,13 @@ class DefaultPersistentSessionsManager(PersistentSessionsManager):
     ) -> BrowserState | None:
         """Get a specific browser session's state by session ID."""
         browser_session = self._browser_sessions.get(session_id)
+        if (
+            browser_session is not None
+            and browser_session.organization_id is not None
+            and organization_id is not None
+            and browser_session.organization_id != organization_id
+        ):
+            return None
         if browser_session is None or is_external_browser_state(browser_session.browser_state):
             browser_state = await self._get_external_browser_state(
                 session_id,
@@ -826,11 +836,15 @@ class DefaultPersistentSessionsManager(PersistentSessionsManager):
         created_for_workflow_run_id: str | None = None,
         created_for_workflow_permanent_id: str | None = None,
         bot_protection: BotProtection | None = None,
+        before_commit: BeforeSessionCommit | None = None,
         workflow_permanent_id: str | None = None,
         routing_task_url: str | None = None,
         enable_external_downloads: bool = False,
+        egress_route_id: str | None = None,
     ) -> PersistentBrowserSession:
         """Create a new browser session for an organization and return its ID with the browser state."""
+        if egress_route_id is not None:
+            raise EgressRouteUnavailable(EgressRouteRefusal.not_found)
         if enable_external_downloads:
             raise SkyvernHTTPException(
                 "External downloads require Anchor infrastructure.", status_code=HTTPStatus.BAD_REQUEST
@@ -868,6 +882,7 @@ class DefaultPersistentSessionsManager(PersistentSessionsManager):
                 browser_settings=browser_settings,
                 created_for_workflow_run_id=created_for_workflow_run_id,
                 created_for_workflow_permanent_id=created_for_workflow_permanent_id,
+                before_commit=before_commit,
             )
         except BaseException as error:
             # A failed acknowledgement does not prove the committed session is an orphan.

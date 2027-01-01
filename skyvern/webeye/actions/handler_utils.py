@@ -4,7 +4,7 @@ from contextlib import suppress
 from typing import Any, Literal
 
 import structlog
-from playwright.async_api import ElementHandle, Locator, Page
+from playwright.async_api import ElementHandle, Frame, JSHandle, Locator, Page
 from playwright.async_api import TimeoutError as PlaywrightTimeoutError
 
 from skyvern.config import settings
@@ -15,7 +15,7 @@ from skyvern.forge.sdk.core import skyvern_context
 from skyvern.forge.sdk.event.factory import EventStrategyFactory
 from skyvern.webeye.actions.actions import Action, KeypressAction
 from skyvern.webeye.actions.key_names import ENTER_KEY_ALIASES, normalize_key_name
-from skyvern.webeye.redacted_screen_mask import cover_typed_redacted_values
+from skyvern.webeye.typed_logins import before_typing
 
 LOG = structlog.get_logger()
 
@@ -24,10 +24,22 @@ _READBACK_TIMEOUT_MS = 500
 # Playwright's fill waits for visibility that checkVisibility() misses (visibility:hidden, zero size); cap that wait.
 _CORRECTION_TIMEOUT_MS = 1000
 _READBACK_STATE_JS = (
-    "el => ({value: typeof el.value === 'string' ? el.value : null,"
+    "(el, seen) => ({value: typeof el.value === 'string' ? el.value : null, replaced: seen?.replaced === true,"
     " editable: el.isConnected && !el.matches(':disabled') && !el.readOnly"
     " && (!el.checkVisibility || el.checkVisibility())})"
 )
+# Our typing never selects text, so one typed key that replaces the whole content means that the page had selected it.
+_WATCH_TYPING_JS = """el => {
+    const seen = {replaced: false};
+    let before = 0;
+    el.addEventListener('beforeinput', () => { before = el.value?.length ?? 0; }, true);
+    el.addEventListener('input', event => {
+        if (before > 0 && event.data && el.value === event.data) seen.replaced = true;
+        // Typing may take back its own typo: one Backspace empties a longer field only when all of it is selected.
+        if (before > 1 && event.inputType === 'deleteContentBackward' && el.value === '') seen.replaced = true;
+    }, true);
+    return seen;
+}"""
 
 
 class UploadFileDownloadError(Exception):
@@ -66,10 +78,25 @@ async def _rebind_if_replaced(handle: ElementHandle, locator: Locator) -> Elemen
     return await _typed_element_handle(locator)
 
 
-async def _input_value_scrambled(handle: ElementHandle, text: str) -> bool:
+async def _watch_typing(handle: ElementHandle) -> JSHandle | None:
+    try:
+        return await asyncio.wait_for(handle.evaluate_handle(_WATCH_TYPING_JS), _READBACK_TIMEOUT_MS / 1000)
+    except Exception:
+        LOG.debug("Failed to watch the typed element", exc_info=True)
+        return None
+
+
+async def _dispose(*handles: JSHandle | None) -> None:
+    for handle in handles:
+        if handle is not None:
+            with suppress(Exception):
+                await handle.dispose()
+
+
+async def _input_value_scrambled(handle: ElementHandle, seen: JSHandle | None, text: str) -> bool:
     try:
         # Short bound: the field may be gone after the last key (auto-submit), and a completed input must not fail.
-        state = await asyncio.wait_for(handle.evaluate(_READBACK_STATE_JS), _READBACK_TIMEOUT_MS / 1000)
+        state = await asyncio.wait_for(handle.evaluate(_READBACK_STATE_JS, seen), _READBACK_TIMEOUT_MS / 1000)
     except Exception:
         LOG.debug("Failed to read field value after strategy-aware input", exc_info=True)
         return False
@@ -78,6 +105,9 @@ async def _input_value_scrambled(handle: ElementHandle, text: str) -> bool:
     value = state.get("value") if isinstance(state, dict) else None
     if not isinstance(value, str) or state.get("editable") is not True:
         return False
+    # What is left cannot show this alone: a page that takes entries or sends a code also leaves only the end.
+    if state.get("replaced") is True and 0 < len(value) < len(text) and text.endswith(value):
+        return True
     # Pages that filter, truncate or clear the typed keys leave a subsequence of the text, and refilling them can
     # resubmit codes. A focus steal reorders keys (plus a stray typo letter its Backspace missed), so it is not one.
     if _is_subsequence(value, text) or _is_subsequence(text, value):
@@ -135,8 +165,9 @@ async def strategy_aware_input(
     no_wait_after: bool | None = None,
     dispatch_change_and_blur: bool = False,
     allow_batched_playwright: bool = True,
+    realm: Page | Frame | None = None,
 ) -> None:
-    await cover_typed_redacted_values(None, locator, text)
+    await before_typing(realm, locator, text)
     length = len(text)
     prefix = text[: length - TEXT_PRESS_MAX_LENGTH] if length > TEXT_PRESS_MAX_LENGTH else None
     strategy_text = text[length - TEXT_PRESS_MAX_LENGTH :] if prefix is not None and clear is not False else text
@@ -145,6 +176,8 @@ async def strategy_aware_input(
         fill_options["force"] = force
     if no_wait_after is not None:
         fill_options["no_wait_after"] = no_wait_after
+
+    seen: JSHandle | None = None
 
     async def dispatch_commit_events() -> None:
         if not dispatch_change_and_blur:
@@ -160,6 +193,7 @@ async def strategy_aware_input(
                 LOG.debug("Failed to dispatch post-input event", event_name=event_name, exc_info=True)
 
     async def perform_input() -> ElementHandle | None:
+        nonlocal seen
         if clear is True and (force is True or await _uses_native_value_set_fill(locator)):
             await locator.fill(text, **fill_options)
             await dispatch_commit_events()
@@ -193,6 +227,8 @@ async def strategy_aware_input(
 
             if handle is not None:
                 handle = await _rebind_if_replaced(handle, locator)
+            if handle is not None:
+                seen = await _watch_typing(handle)
 
             if use_caller_timeout:
                 if delay is None and no_wait_after is None:
@@ -219,9 +255,7 @@ async def strategy_aware_input(
 
             await dispatch_commit_events()
         except BaseException:
-            if handle is not None:
-                with suppress(Exception):
-                    await handle.dispose()
+            await _dispose(seen, handle)
             raise
         return handle
 
@@ -245,7 +279,7 @@ async def strategy_aware_input(
 
     try:
         # The read-back and correction are best-effort: the typed input was already delivered, so neither may fail it.
-        if await _input_value_scrambled(handle, text):
+        if await _input_value_scrambled(handle, seen, text):
             # Playwright re-focuses each typed key with the caret at 0 when the page stole focus mid-typing,
             # so the tail lands reversed at the front. A replace should still end with exactly `text`.
             fill_timeout_ms: float = _CORRECTION_TIMEOUT_MS
@@ -261,11 +295,16 @@ async def strategy_aware_input(
     except Exception as exc:  # noqa: BLE001 - Playwright's error text logs the filled value; keep only its type.
         LOG.debug("Corrective fill failed, keeping the typed value", error_type=type(exc).__name__)
     finally:
-        with suppress(Exception):
-            await handle.dispose()
+        await _dispose(seen, handle)
 
 
-async def input_sequentially(locator: Locator, text: str, timeout: float = settings.BROWSER_ACTION_TIMEOUT_MS) -> None:
+async def input_sequentially(
+    locator: Locator,
+    text: str,
+    timeout: float = settings.BROWSER_ACTION_TIMEOUT_MS,
+    *,
+    realm: Page | Frame | None = None,
+) -> None:
     await strategy_aware_input(
         locator,
         text,
@@ -273,6 +312,7 @@ async def input_sequentially(locator: Locator, text: str, timeout: float = setti
         timeout=timeout,
         use_caller_timeout=False,
         allow_batched_playwright=False,
+        realm=realm,
     )
 
 

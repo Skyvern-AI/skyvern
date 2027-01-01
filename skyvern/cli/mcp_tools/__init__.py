@@ -8,10 +8,13 @@ AI assistants like Claude.
 from __future__ import annotations
 
 import functools
+import hmac
+import os
 from typing import Any
 
 try:
     from fastmcp import FastMCP as _FastMCP
+    from fastmcp import settings as _fastmcp_settings
     from mcp.types import ToolAnnotations
 except ImportError as fastmcp_import_error:
     _FASTMCP_IMPORT_ERROR: ImportError | None = fastmcp_import_error
@@ -44,8 +47,16 @@ except ImportError as fastmcp_import_error:
 
 else:
     _FASTMCP_IMPORT_ERROR = None
+    # Each subscription holds a request open on the hosted server, and the tool list never changes while it runs.
+    _fastmcp_settings.enable_subscriptions_listen = False
+    # A tunnel or reverse proxy in front of a loopback server forwards its public Host header.
+    if _fastmcp_settings.http_host_origin_protection is None:
+        _fastmcp_settings.http_host_origin_protection = False
 
+from skyvern.cli.core.client import get_active_api_key
 from skyvern.cli.mcp_tools.browser import EITHER_STATE_OUTPUT_SCHEMA
+from skyvern.config import settings
+from skyvern.forge.sdk.core.security import secret_key_is_public
 
 from .agent_skill import (
     skyvern_agent_skill_delete,
@@ -150,6 +161,7 @@ from .inspection import (
     skyvern_page,
 )
 from .instructions import DEFAULT_INSTRUCTIONS
+from .integration import skyvern_integration
 from .org import (
     skyvern_org_get,
     skyvern_org_update,
@@ -289,9 +301,24 @@ def _web_dest(title: str) -> ToolAnnotations:
     return ToolAnnotations(title=title, readOnlyHint=False, openWorldHint=True, destructiveHint=True)
 
 
+def _request_state_security() -> Any:
+    """Seals what a tool gives a client to hold while its user answers a question. Any API process can get the repeated
+    call, so all of them need the same key."""
+    if _FASTMCP_IMPORT_ERROR is not None:
+        return None
+    from mcp.server.request_state import RequestStateSecurity  # noqa: PLC0415
+
+    secret = settings.SECRET_KEY
+    key = os.urandom(32)
+    if not secret_key_is_public(secret):
+        key = hmac.digest(secret.encode(), b"skyvern-mcp-request-state", "sha256")
+    return RequestStateSecurity(keys=[key], bind_principal=lambda _: get_active_api_key())
+
+
 mcp = _FastMCP(
     "Skyvern",
     instructions=DEFAULT_INSTRUCTIONS,
+    request_state_security=_request_state_security(),
 )
 _add_telemetry_middleware()
 _add_argument_validation_middleware()
@@ -591,6 +618,8 @@ mcp.tool(tags={"finding"}, annotations=_mut("Update Finding"))(size_capped(skyve
 mcp.tool(tags={"finding"}, annotations=_dest("Apply Finding Fix"))(size_capped(skyvern_finding_apply_fix))
 mcp.tool(tags={"finding"}, annotations=_dest("Automatic Changes"))(size_capped(skyvern_finding_automatic_changes))
 
+mcp.tool(tags={"integration"}, annotations=_web_dest("Use Connected Apps"))(size_capped(skyvern_integration))
+
 # -- Feedback --
 mcp.tool(tags={"feedback"}, annotations=_mut("Send Feedback to Skyvern"))(skyvern_feedback)
 
@@ -749,6 +778,7 @@ __all__ = [
     "skyvern_finding_update",
     "skyvern_finding_apply_fix",
     "skyvern_finding_automatic_changes",
+    "skyvern_integration",
     # Feedback
     "skyvern_feedback",
 ]

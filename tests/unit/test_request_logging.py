@@ -12,10 +12,11 @@ from unittest.mock import AsyncMock, MagicMock
 
 import psycopg.errors
 import pytest
-from fastapi import FastAPI, HTTPException, Response
+from fastapi import Body, FastAPI, HTTPException, Response
 from fastapi.responses import JSONResponse, StreamingResponse
 from fastapi.routing import APIRoute
 from fastapi.testclient import TestClient
+from pydantic import AliasChoices, BaseModel, Field, create_model
 from sqlalchemy.exc import OperationalError
 from starlette.requests import ClientDisconnect, Request
 from starlette.types import ASGIApp, Receive, Scope, Send
@@ -87,13 +88,53 @@ def test_onboarding_bodies_are_opaque_even_when_malformed(method: str, path: str
         ("/api/v1/powerbi/dax-assist/suggest", '{"request":"sales for Jane Doe","query":"EVALUATE Sales"}'),
         ("/v1/powerbi/dax-assist/preview", '{"query":"EVALUATE Sales","rows":[{"Name":"Jane Doe"}]}'),
         ("/api/v1/powerbi/dax-assist/preview/", '{"query":"EVALUATE Sales","rows":[{"Name":"Jane Doe"}]}'),
+        ("/api/v1/integrations/actions/run", '{"inputs":{"to":"owner@example.com"},"output":{"text":"Jane Doe"}}'),
     ],
-    ids=["identity_provider_webhook", "dax_suggest", "api_dax_suggest", "dax_preview", "api_dax_preview"],
+    ids=[
+        "identity_provider_webhook",
+        "dax_suggest",
+        "api_dax_suggest",
+        "dax_preview",
+        "api_dax_preview",
+        "single_action",
+    ],
 )
 def test_sensitive_post_bodies_are_opaque(path: str, body: str) -> None:
     request = Request({"type": "http", "method": "POST", "path": path, "headers": [], "query_string": b""})
     assert _sanitize_body(request, body.encode(), "application/json") == REDACTED
     assert _sanitize_response_body(request, body, "application/json") == REDACTED
+
+
+class _Place(BaseModel):
+    country: str
+
+
+_RunRequest = create_model(
+    "_RunRequest",
+    workflow_id=(typing.Any, Field(None, validation_alias=AliasChoices("agent_id", "workflow_id"))),
+    proxy_location=(_Place | None, None),
+    **dict.fromkeys(
+        (
+            "parameters run_id status run_request prompt items url navigation_payload navigation_goal intention "
+            "run_metadata block_labels block_outputs title data_extraction_goal workflow_system_prompt "
+            "complete_criterion max_steps browser_session_id msg screenshot_urls payload otp_request_id file_url href "
+            "webhook_url image_urls"
+        ).split(),
+        (typing.Any, None),
+    ),
+)
+_RUN_APP = FastAPI()
+
+
+@_RUN_APP.post("/run")
+async def _start_run(body: _RunRequest, page_size: int = 10) -> None: ...
+
+
+@_RUN_APP.post(
+    "/by-hand",
+    openapi_extra={"requestBody": {"content": {"application/json": {"schema": {"properties": {"job_url": {}}}}}}},
+)
+async def _start_run_by_hand() -> None: ...
 
 
 @pytest.mark.parametrize(
@@ -127,7 +168,16 @@ def test_sensitive_post_bodies_are_opaque(path: str, body: str) -> None:
             "PUT",
             "/v1/workflows/wpid_1/schedules/ws_1",
             '{"detail":"Missing schedule parameters for workflow wpid_1","parameters":{"a":"b"}}',
-            {"detail": "Missing schedule parameters for workflow wpid_1", "parameters": REDACTED},
+            (
+                {"parameters": REDACTED, "other_fields": 1},
+                {"detail": "Missing schedule parameters for workflow wpid_1", "parameters": REDACTED},
+            ),
+        ),
+        (
+            "POST",
+            "/v1/run/agents",
+            '{"agent_id":"wpid_1","undeclared":1}',
+            ({"agent_id": "wpid_1", "other_fields": 1}, {"agent_id": "wpid_1", "undeclared": REDACTED}),
         ),
         (
             "POST",
@@ -163,18 +213,26 @@ def test_sensitive_post_bodies_are_opaque(path: str, body: str) -> None:
             "POST",
             "/v1/run/tasks",
             '{"detail":[{"type":"dict_type","loc":["body","parameters"],"msg":"Input should be a valid dictionary",'
-            '"input":"apply as sample","ctx":{"error":"sample"}}]}',
-            {
-                "detail": [
-                    {
-                        "type": "dict_type",
-                        "loc": ["body", "parameters"],
-                        "msg": "Input should be a valid dictionary",
-                        "input": REDACTED,
-                        "ctx": REDACTED,
-                    }
-                ]
-            },
+            '"input":"apply as sample","ctx":{"error":"sample"}},{"loc":["body","items",0,"sample"]},'
+            '{"loc":["body","proxy_location","country"]},{"loc":["query","page_size"]},{"loc":["job_url"]}]}',
+            (
+                {"other_fields": 1},
+                {
+                    "detail": [
+                        {
+                            "type": "dict_type",
+                            "loc": ["body", "parameters"],
+                            "msg": "Input should be a valid dictionary",
+                            "input": REDACTED,
+                            "ctx": REDACTED,
+                        },
+                        {"loc": ["body", "items", 0, REDACTED]},
+                        {"loc": ["body", "proxy_location", "country"]},
+                        {"loc": ["query", "page_size"]},
+                        {"loc": ["job_url"]},
+                    ]
+                },
+            ),
         ),
         (
             "POST",
@@ -183,7 +241,7 @@ def test_sensitive_post_bodies_are_opaque(path: str, body: str) -> None:
             {"run_id": "wr_1", "screenshot_urls": ["https://h.invalid/s.png?[query:X-Amz-Signature]"]},
         ),
         ("POST", "/v1/run/workflows", '{"parameters":{"ssn":"sample"},"parameters":null}', {"parameters": None}),
-        ("POST", "/v1/webhook/trigger/wpid_1", '["sample",{"items":["sample"]}]', [REDACTED, {"items": [REDACTED]}]),
+        ("POST", "/v1/run/workflows", '["sample",{"items":["sample"]}]', [REDACTED, {"items": [REDACTED]}]),
         *(
             (
                 "POST",
@@ -192,7 +250,6 @@ def test_sensitive_post_bodies_are_opaque(path: str, body: str) -> None:
                 {"run_id": "wr_1", "payload": REDACTED},
             )
             for path in (
-                "/v1/webhook/trigger/wpid_1",
                 "/v1/sdk/run_action",
                 "/v1/workflows/wpid_1/run",
                 "/v1/workflows/runs/wr_1/retry",
@@ -200,7 +257,6 @@ def test_sensitive_post_bodies_are_opaque(path: str, body: str) -> None:
                 "/v1/scripts/s_1/run",
                 "/v1/runs/wr_1/retry_webhook",
                 "/v1/internal/runs/wr_1/test-webhook",
-                "/v1/internal/test-webhook",
                 "/api/v1/prompts/summarize-output",
                 "/v1/otp-bound/run/tasks",
                 "/v1/otp-bound/run/agents/",
@@ -208,6 +264,10 @@ def test_sensitive_post_bodies_are_opaque(path: str, body: str) -> None:
                 "/api/v2/otp-bound/tasks/",
                 "/api/v1/otp-bound/workflows/wpid_1/run",
                 "/v1/otp-bound/workflows/runs/wr_1/retry",
+                "/v1/agents/wpid_1/validate",
+                "/v1/desktop-machines/dm_1/workflow-runs",
+                "/v1/prompts/improve",
+                "/v1/scripts/s_1/review",
             )
         ),
         (
@@ -220,17 +280,42 @@ def test_sensitive_post_bodies_are_opaque(path: str, body: str) -> None:
             "POST",
             "/v1/workflows",
             '{"title":"t","parameters":{"name":"Jane Doe"}}',
-            {"title": "t", "parameters": {"name": "Jane Doe"}},
+            {"title": REDACTED, "parameters": REDACTED},
+        ),
+        ("PUT", "/api/v1/workflows/wpid_1", '{"title":"sample"}', {"title": REDACTED}),
+        (
+            "POST",
+            "/v1/run/tasks",
+            '{"file_url":"https://h.invalid/p?sig=sample","file_url":"https://h.invalid/p","href":"/p?sig=sample",'
+            '"webhook_url":"sample","image_urls":["data:text/plain,sample"]}',
+            {
+                "file_url": "https://h.invalid/p",
+                "href": "/p?[query:sig]",
+                "webhook_url": REDACTED,
+                "image_urls": [REDACTED],
+            },
+        ),
+        (
+            "POST",
+            "/v1/run/tasks",
+            '{"items":[{"detail":{"message":"Browser closed","input":"sample"}}]}',
+            (
+                {"items": [{"other_fields": 1}]},
+                {"items": [{"detail": {"message": "Browser closed", "input": REDACTED}}]},
+            ),
         ),
     ],
 )
 def test_run_route_bodies_blank_run_values(method: str, path: str, body: str, expected: object) -> None:
-    request = Request({"type": "http", "method": method, "path": path, "headers": [], "query_string": b""})
-    for sanitized in (
-        _sanitize_body(request, body.encode(), "application/json"),
-        _sanitize_response_body(request, body, "application/json"),
+    request = _make_request(method, path)
+    request.scope["app"] = _RUN_APP
+    # A pair when the text as a request holds a name that no route declares: a request only counts it.
+    sent, answered = expected if isinstance(expected, tuple) else (expected, expected)
+    for sanitized, wanted in (
+        (_sanitize_body(request, body.encode(), "application/json"), sent),
+        (_sanitize_response_body(request, body, "application/json"), answered),
     ):
-        assert (sanitized if expected == REDACTED else json.loads(sanitized)) == expected
+        assert (sanitized if wanted == REDACTED else json.loads(sanitized)) == wanted
         assert "sample" not in sanitized
 
 
@@ -524,7 +609,9 @@ class TestRedactSensitiveFields:
         result = redact_sensitive_fields({"payload": original})
         assert result["payload"] == original
 
-    @pytest.mark.parametrize("value", ["ordinary text", "123", "true", '"json string"'])
+    @pytest.mark.parametrize(
+        "value", ["ordinary text", "123", "true", '"json string"', pytest.param("9" * 4301, id="past-digit-limit")]
+    )
     def test_preserves_non_object_strings(self, value: str) -> None:
         assert redact_sensitive_fields({"message": value, "status": "ok"}) == {
             "message": value,
@@ -611,16 +698,28 @@ def _make_request(method: str = "GET", path: str = "/api/v1/test") -> Request:
     return Request({"type": "http", "method": method, "path": path, "headers": [], "query_string": b""})
 
 
-def test_sanitize_headers_removes_attribution_and_signature_headers_but_keeps_ordinary_header() -> None:
+def test_sanitize_headers_keeps_only_known_headers_and_no_query_of_a_url() -> None:
+    """Catches a request log that keeps the value of a header which is not on the list."""
     assert _sanitize_headers(
         {
             "X-PostHog-Attribution": "encoded-attribution",
             "Svix-Id": "msg_fake",
             "Svix-Timestamp": "1700000000",
             "Svix-Signature": "v1,fake-signature",
+            "X-Example-Signature-256": "sha256=fake",
+            "X-Example-Webhook-Secret": "fake-secret",
+            "X_Api_Key": "fake-key",
+            "X-Skyvern": "fake-key",
+            "Referer": "/callback?code=fake-code",
+            "User-Agent": "probe/1.0 https://h.invalid/callback?code=fake-code",
+            "X-Amzn-Trace-Id": "Root=1-67891233-abcdef012345678912345678",
             "X-Request-ID": "request-id",
         }
-    ) == {"X-Request-ID": "request-id"}
+    ) == {
+        "User-Agent": "probe/1.0 https://h.invalid/callback?[query:code]",
+        "X-Amzn-Trace-Id": "Root=1-67891233-abcdef012345678912345678",
+        "X-Request-ID": "request-id",
+    }
 
 
 class TestSanitizeResponseBody:
@@ -656,6 +755,10 @@ class TestSanitizeResponseBody:
             "/api/v1/internal/gmail/native/inbox",
             "/api/v1/internal/gmail/native/organize",
             "/api/v1/internal/gmail/native/attachment",
+            "/api/v1/billing/portal",
+            "/api/v1/billing/trial/charge/cancel",
+            "/api/v1/checkout/setup/",
+            "/api/v1/desktop-machines/enrollment-codes",
         ],
     )
     def test_sensitive_endpoint_fully_redacted(self, path: str) -> None:
@@ -676,44 +779,64 @@ class TestSanitizeResponseBody:
         result = _sanitize_response_body(request, "some bytes", "application/octet-stream")
         assert result == _BINARY_PLACEHOLDER
 
-    def test_json_fields_are_redacted(self) -> None:
-        request = _make_request()
-        body = json.dumps({"user": "alice", "password": "hunter2", "api_key": "sk-123"})
-        result = _sanitize_response_body(request, body, "application/json")
-        parsed = json.loads(result)
-        assert parsed["user"] == "alice"
-        assert parsed["password"] == REDACTED
-        assert parsed["api_key"] == REDACTED
-
-    def test_json_preserves_non_sensitive_suffixed_keys(self) -> None:
-        """credential_id and page_token in responses must remain visible for debugging."""
-        request = _make_request()
-        body = json.dumps({"credential_id": "cred_123", "page_token": "abc", "author": "bob"})
-        result = _sanitize_response_body(request, body, "application/json")
-        parsed = json.loads(result)
-        assert parsed["credential_id"] == "cred_123"
-        assert parsed["page_token"] == "abc"
-        assert parsed["author"] == "bob"
-
-    def test_non_json_body_returned_as_is(self) -> None:
-        request = _make_request()
-        result = _sanitize_response_body(request, "plain text response", "text/plain")
-        assert result == "plain text response"
-
-    def test_strips_embedded_signed_artifact_url_from_plain_text(self) -> None:
-        request = _make_request()
-        body = (
-            "download failed for https://api.skyvern.com/v1/artifacts/art_err/content"
-            "?expiry=1800000600&kid=k1&sig=plain-secret after 3 retries"
-        )
-        result = _sanitize_response_body(request, body, "text/plain")
-        assert "plain-secret" not in result
-        assert result == ("download failed for https://api.skyvern.com/v1/artifacts/art_err/content after 3 retries")
+    @pytest.mark.parametrize(
+        ("body", "expected"),
+        [
+            (
+                '{"user":"alice","password":"hunter2","api_key":"sk-123","credential_id":"cred_123","page_token":"abc"}',
+                {
+                    "user": REDACTED,
+                    "password": REDACTED,
+                    "api_key": REDACTED,
+                    "credential_id": "cred_123",
+                    "page_token": REDACTED,
+                },
+            ),
+            (
+                '{"detail":{"code":"run_limit","message":"Too many runs","request":"sk-123"}}',
+                {"detail": {"code": "run_limit", "message": "Too many runs", "request": REDACTED}},
+            ),
+            (
+                '{"detail":"download failed for https://api.skyvern.com/v1/artifacts/art_err/content'
+                "?expiry=1800000600&kid=k1&sig=sk-123 after 3 retries; https://storage.invalid/c.pdf?sig=sk-123"
+                '"}',
+                {
+                    "detail": "download failed for https://api.skyvern.com/v1/artifacts/art_err/content after 3 retries; "
+                    "https://storage.invalid/c.pdf?[query:sig]"
+                },
+            ),
+            (
+                json.dumps(
+                    {
+                        "detail": json.dumps(
+                            {"n": '{"u": "/v1/artifacts/art_err/content?kid=k1&sig=sk-123", "password": "sk-123"}'}
+                        )
+                    }
+                ),
+                {"detail": json.dumps({"n": '{"u": "/v1/artifacts/art_err/content", "password": "****"}'})},
+            ),
+            (
+                json.dumps({"detail": r"no file at https:\/\/user:sk-123@storage.invalid\/c.pdf#sk-123"}),
+                {"detail": "no file at https://storage.invalid/c.pdf"},
+            ),
+            (json.dumps({"detail": '{"n": {"password": "sk-123"}, "n": 1}'}), {"detail": '{"n": 1}'}),
+            (json.dumps({"detail": '{"password": "sk-123", "n": ' + "9" * 4301 + "}"}), {"detail": REDACTED}),
+            (
+                '{"detail":[{"loc":"sk-123","msg":"Field required"}],"other_fields":"sk-123"}',
+                {"detail": [{"loc": REDACTED, "msg": "Field required"}], "other_fields": REDACTED},
+            ),
+            ("plain text with sk-123", REDACTED),
+        ],
+    )
+    def test_an_answer_keeps_ids_and_its_error_and_blanks_every_other_value(self, body: str, expected: object) -> None:
+        """Catches a request log that keeps a value which an answer repeats from its request."""
+        result = _sanitize_response_body(_make_request(), body, "application/json")
+        assert (result if expected == REDACTED else json.loads(result)) == expected
 
     def test_truncates_long_body(self) -> None:
         request = _make_request()
-        long_body = "x" * (_MAX_BODY_LENGTH + 500)
-        result = _sanitize_response_body(request, long_body, "text/plain")
+        long_body = json.dumps({"detail": "x" * (_MAX_BODY_LENGTH + 500)})
+        result = _sanitize_response_body(request, long_body, "application/json")
         assert result.endswith("...[truncated]")
         assert len(result) == _MAX_BODY_LENGTH + len("...[truncated]")
 
@@ -771,15 +894,50 @@ class TestSanitizeBody:
             assert _sanitize_body(request, body, "application/json") == REDACTED
         parse.assert_not_called()
 
-    @pytest.mark.parametrize("path", ["/mcpx", "/mcpserver", "/api/v1/mcp-something", "/v1/mcp"])
-    def test_mcp_similarly_named_routes_remain_loggable(self, path: str) -> None:
-        request = _make_request("POST", path)
-        body = '{"message":"public diagnostic"}'
-        assert _sanitize_body(request, body.encode(), "application/json") == body
-        assert _sanitize_response_body(request, body, "application/json") == body
+    @pytest.mark.parametrize(
+        ("method", "path", "body", "names"),
+        [
+            *(
+                ("POST", path, '{"message":"sk-123"}', {"fields": ["message"], "other_fields": 0})
+                for path in ("/mcpx", "/mcpserver", "/api/v1/mcp-something", "/v1/mcp", "/v1/custom-llms")
+            ),
+            ("GET", "/v1/tasks", '{"user": "alice"}', {"fields": [], "other_fields": 1}),
+            ("GET", "/api/v1/credentials/cred_123", '{"status":"ok"}', {"fields": [], "other_fields": 1}),
+            (
+                "POST",
+                "/v1/webhook/trigger/wpid_1",
+                '{"message":{"sk-123":"a"},"status":"sk-123","sk-123":null}',
+                {"fields": ["message"], "other_fields": 2},
+            ),
+            ("POST", "/v1/tasks", '{"private_key":"secret"', {}),
+            ("POST", "/v1/tasks", '["sk-123"]', {}),
+            ("POST", "/v1/tasks", '{"n":' + "1" * 5000 + "}", {}),
+            ("POST", "/v1/tasks", "[" * 100_000, {}),
+        ],
+    )
+    def test_any_other_request_logs_its_size_and_the_names_that_our_routes_declare(
+        self, method: str, path: str, body: str, names: dict[str, typing.Any]
+    ) -> None:
+        """Catches a request log that keeps the text of a request to an address without a route."""
+        app = FastAPI()
+
+        @app.post("/messages")
+        async def post_message(message: str = Body(embed=True)) -> None: ...
+
+        request = _make_request(method, path)
+        request.scope["app"] = app
+        assert json.loads(_sanitize_body(request, body.encode(), "application/json")) == {"size": len(body), **names}
 
     @pytest.mark.parametrize(
-        "path", ["/v1/credentials", "/api/v1/internal/gmail/organize", "/api/v1/internal/gmail/native/organize"]
+        "path",
+        [
+            "/v1/credentials",
+            "/api/v1/internal/gmail/organize",
+            "/api/v1/internal/gmail/native/organize",
+            "/api/v1/organizations/o_1/account-deletion/adr_1/confirm",
+            "/api/v1/internal/account-deletion/o_1/adr_1/confirm",
+            "/api/v1/app-events/example_app",
+        ],
     )
     def test_sensitive_endpoint_request_fully_redacted(self, path: str) -> None:
         request = _make_request("POST", path)
@@ -821,7 +979,7 @@ class TestSanitizeBody:
             if route.path.startswith("/ember/") or route.path in neutral
         }
         assert len(old) == 20
-        assert old == new
+        assert old <= new
 
         literal = b'{"mode":"ask","message":"password InlineSecret123!"}'
         for route in routes:
@@ -851,11 +1009,6 @@ class TestSanitizeBody:
         assert _sanitize_body(request, body.encode(), "application/json") == REDACTED
         assert _sanitize_response_body(request, body, "application/json") == REDACTED
 
-    def test_non_sensitive_endpoint_request_preserved(self) -> None:
-        request = _make_request("GET", "/v1/tasks")
-        result = _sanitize_body(request, b'{"user": "alice"}', "application/json")
-        assert result == '{"user": "alice"}'
-
     @pytest.mark.parametrize(
         ("method", "path"),
         [
@@ -867,16 +1020,6 @@ class TestSanitizeBody:
         request = _make_request(method, path)
         result = _sanitize_body(request, b'{"private_key":"secret"', "application/json")
         assert result == REDACTED
-
-    def test_malformed_json_unrelated_request_keeps_current_behavior(self) -> None:
-        request = _make_request("POST", "/v1/tasks")
-        result = _sanitize_body(request, b'{"private_key":"secret"', "application/json")
-        assert result == '{"private_key":"secret"'
-
-    def test_get_credential_path_is_logged_normally(self) -> None:
-        request = _make_request("GET", "/api/v1/credentials/cred_123")
-        result = _sanitize_body(request, b'{"status":"ok"}', "application/json")
-        assert result == '{"status":"ok"}'
 
     @pytest.mark.parametrize(
         ("method", "path"),
@@ -1313,7 +1456,7 @@ class TestMiddlewareLogVolume:
         assert ({"body", "response_body", "error_body"} <= logged.keys()) is allow_bodies
         if allow_bodies:
             assert agent_function.should_log_request_bodies("o_request_log") is True
-            assert "request value" in logged["body"]
+            assert json.loads(logged["body"])["other_fields"] == 1
             if error:
                 assert logged["error_body"] == logged["response_body"]
             else:
@@ -1528,13 +1671,16 @@ class TestMiddlewareLogVolume:
                 "file_url": (
                     "https://api.skyvern.com/v1/artifacts/art_request/content/"
                     "?expiry=1800000300&kid=k1&sig=request-secret"
-                )
+                ),
+                "source": "https://storage.invalid/a.pdf?X-Amz-Security-Token=1|request-secret&X-Amz-Signature=request-secret",
+                "search_url": "https://storage.invalid/find?name=Blue request-secret&sig=request-secret",
+                "note": '{"links": ["https://storage.invalid/b.pdf?se=2030&sig=request-secret"], "password": "request-secret"}',
             },
         )
 
         assert response.status_code == 200
         logged = log_mock.info.call_args.kwargs
-        assert json.loads(logged["body"])["file_url"] == ("https://api.skyvern.com/v1/artifacts/art_request/content/")
+        assert json.loads(logged["body"])["other_fields"] == 4
         assert json.loads(logged["response_body"])["artifact_url"] == (
             "https://api.skyvern.com/v1/artifacts/art_response/content"
         )
@@ -1813,6 +1959,7 @@ class TestClientDisconnectDuringBodyRead:
         [
             ("/api/v1/triggers/etr_1/events", []),
             ("/api/v1/triggers/etr_1/standard-webhook-events", []),
+            ("/api/v1/app-events/example_app", []),
             ("/api/v1/ad-attribution/withdraw", []),
             ("/api/v1/stripe_webhook", []),
             ("/api/v1/email/inbound/ec_1", []),
@@ -1837,6 +1984,7 @@ class TestClientDisconnectDuringBodyRead:
         ids=[
             "signed-trigger",
             "sender-signed-trigger",
+            "app-event",
             "ad-withdrawal",
             "stripe",
             "inbound-email",
@@ -1964,9 +2112,7 @@ def test_ember_recovery_capabilities_never_enter_request_logs(
     assert selection_token not in str(log_mock.mock_calls)
     if status_code == 200:
         assert response.json()["pending_credential_requests"][0]["resume_token"] == selection_token
-        assert json.loads(fields["response_body"])["pending_credential_requests"] == [
-            {"resume_token": REDACTED, "turn_id": "turn"}
-        ]
+        assert json.loads(fields["response_body"])["pending_credential_requests"] == REDACTED
 
 
 def test_structured_recovery_capabilities_are_redacted_without_masking_turn_identity() -> None:

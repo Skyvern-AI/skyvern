@@ -6,6 +6,8 @@ import { RadioGroup, RadioGroupItem } from "@/components/ui/radio-group";
 import { Textarea } from "@/components/ui/textarea";
 import { cn } from "@/util/utils";
 
+import { FeedbackRefusedError } from "./FeedbackRefusedError";
+
 export type FeedbackRating = "up" | "down";
 
 export interface FeedbackRateOptions {
@@ -18,7 +20,8 @@ interface FeedbackThumbsProps {
   rating: FeedbackRating | null;
   // A reason already saved with a thumbs down; prefills the box if the user rates down again.
   reason?: string | null;
-  // Called with null to clear a rating. A rejected promise keeps the previous state and shows a retry hint.
+  // Called with null to clear a rating. A rejected promise keeps the previous state and shows a retry hint,
+  // or the reason if it's a FeedbackRefusedError.
   onRate: (
     rating: FeedbackRating | null,
     reason?: string,
@@ -28,6 +31,8 @@ interface FeedbackThumbsProps {
   // Hidden until the enclosing `group/turn` is hovered or the control has focus, except
   // while a save is in flight, the reason box is open, or a status is showing.
   subtle?: boolean;
+  // False replaces the text field with a line that says why there is none.
+  keepsReason?: boolean;
   // When set, the reason panel also offers a checkbox that flags the rating for human follow-up.
   supportOption?: { label: string };
   // When set, a thumbs down offers these optional choices instead of free text; the chosen value is the reason.
@@ -66,6 +71,7 @@ export function FeedbackThumbs({
   onRate,
   prompt,
   subtle = false,
+  keepsReason = true,
   supportOption,
   reasonOptions,
   variant = "thumbs",
@@ -74,6 +80,7 @@ export function FeedbackThumbs({
 }: FeedbackThumbsProps) {
   const [pending, setPending] = useState(false);
   const [failed, setFailed] = useState(false);
+  const [refusal, setRefusal] = useState<string | null>(null);
   const [reasonOpen, setReasonOpen] = useState(false);
   const [reason, setReason] = useState(savedReason ?? "");
   const [flash, setFlash] = useState<string | null>(null);
@@ -98,6 +105,7 @@ export function FeedbackThumbs({
   const submit = async (next: FeedbackRating | null, text?: string) => {
     setPending(true);
     setFailed(false);
+    setRefusal(null);
     try {
       if (supportOption && text !== undefined) {
         await onRate(next, text, { needsSupport });
@@ -118,8 +126,12 @@ export function FeedbackThumbs({
         setReasonOpen(false);
         setFlash(text ? "Thanks, that helps." : "Thanks, noted.");
       }
-    } catch {
-      setFailed(true);
+    } catch (error) {
+      if (error instanceof FeedbackRefusedError) {
+        setRefusal(error.message);
+      } else {
+        setFailed(true);
+      }
     } finally {
       setPending(false);
     }
@@ -127,7 +139,8 @@ export function FeedbackThumbs({
 
   const status = failed
     ? "Couldn't save. Try again."
-    : (flash ??
+    : (refusal ??
+      flash ??
       (reasonOpen && rating === "down"
         ? variant === "report"
           ? "Reported."
@@ -255,6 +268,18 @@ export function FeedbackThumbs({
                 </div>
               ))}
             </RadioGroup>
+          ) : !keepsReason ? (
+            <p className="max-w-52 text-muted-foreground">
+              Written feedback is off for your organization, because we&apos;d
+              save what you write. For help, write to{" "}
+              <a
+                href="mailto:support@skyvern.com"
+                className="text-foreground underline"
+              >
+                support@skyvern.com
+              </a>
+              .
+            </p>
           ) : (
             <Textarea
               value={reason}
@@ -288,7 +313,7 @@ export function FeedbackThumbs({
             <button
               type="button"
               disabled={pending}
-              onClick={() => submit("down", reason.trim())}
+              onClick={() => submit("down", keepsReason ? reason.trim() : "")}
               className="rounded-md border border-white/15 px-2.5 py-1 text-xs text-foreground hover:bg-accent disabled:opacity-60"
             >
               Send

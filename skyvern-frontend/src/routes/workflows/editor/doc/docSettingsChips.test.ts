@@ -271,15 +271,18 @@ describe("docCustomSettings", () => {
     );
     expect(rows).toEqual([
       [
-        ["Credential source", "Connected Gmail"],
+        ["Credential source", "Retired Gmail account"],
         ["Connection ID", "•••••••• (hidden)"],
       ],
       [
-        ["Credential source", "Connected Gmail"],
+        ["Credential source", "Retired Gmail account"],
         ["Connection ID", "•••••••• (hidden)"],
       ],
-      [["Connection ID", "•••••••• (hidden)"]],
-      [["Credential source", "Native Power BI connection"]],
+      [
+        ["Credential source", "Retired Power BI connection"],
+        ["Connection ID", "•••••••• (hidden)"],
+      ],
+      [],
     ]);
     expect(
       JSON.stringify(steps.map((step) => docCustomSettings(step))),
@@ -685,7 +688,7 @@ describe("docSettingRowsSplit", () => {
 
   test("Send Email always asks for its recipients; an unset subject stays in Details", () => {
     expect(line(node("sendEmail", sendEmailNodeDefaultData))).toEqual([
-      ["Recipients", "Not set", true],
+      ["To", "Not set", true],
     ]);
   });
 });

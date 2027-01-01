@@ -45,6 +45,7 @@ export type { TaskRunRequestInput } from "./TaskRunRequestInput.js";
 export type { TotpCodeCreate } from "./TotpCodeCreate.js";
 export type { UpdateBrowserProfileRequest } from "./UpdateBrowserProfileRequest.js";
 export type { UpdateBrowserSessionRequest } from "./UpdateBrowserSessionRequest.js";
+export type { UpdateWebhookHeadersRequest } from "./UpdateWebhookHeadersRequest.js";
 export type { UpdateWorkflowFolderRequest } from "./UpdateWorkflowFolderRequest.js";
 export type { WorkflowRunRequestInput } from "./WorkflowRunRequestInput.js";
 export type { WorkflowTagsBatchRequest } from "./WorkflowTagsBatchRequest.js";

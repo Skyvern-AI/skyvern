@@ -5,6 +5,9 @@
 // commit is marked when the frame's React state is scheduled, not when the browser paints,
 // so parseToCommit reads low and commitToLoad reads high by the same amount; messageToLoad,
 // which is the number the two of them are there to decompose, is unaffected.
+
+import { readStorage } from "@/util/readStorage";
+
 const CAPACITY = 300;
 
 type Frame = { message: number; commit?: number; load?: number };
@@ -72,7 +75,10 @@ export function startDebugReport(): () => void {
   (
     window as unknown as { __skyvernStreamStats: typeof snapshot }
   ).__skyvernStreamStats = snapshot;
-  if (window.localStorage?.getItem("skyvern:stream-debug") !== "1")
+  if (
+    readStorage(() => window.localStorage.getItem("skyvern:stream-debug")) !==
+    "1"
+  )
     return () => {};
   const id = window.setInterval(
     () => console.debug("[stream-stats]", snapshot()),

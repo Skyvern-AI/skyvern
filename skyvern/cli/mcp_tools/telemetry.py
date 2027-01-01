@@ -11,6 +11,7 @@ from typing import Any, Literal
 import structlog
 from fastmcp.server.dependencies import get_http_request
 from fastmcp.server.middleware import CallNext, Middleware, MiddlewareContext
+from mcp_types.version import MODERN_PROTOCOL_VERSIONS
 from starlette.requests import Request
 
 from skyvern import analytics
@@ -104,6 +105,9 @@ def _resolve_session_id(context: MiddlewareContext[Any]) -> str | None:
     if fastmcp_context is None:
         return None
     with suppress(RuntimeError):
+        # The 2026-07-28 protocol has no sessions; FastMCP makes up a new ID for every request.
+        if fastmcp_context.session.protocol_version in MODERN_PROTOCOL_VERSIONS:
+            return None
         return fastmcp_context.session_id
     return None
 
@@ -133,11 +137,11 @@ def _resolve_client_info(context: MiddlewareContext[Any]) -> tuple[str, str]:
     Clients may omit or malform clientInfo — fall back to "unknown", never raise.
     """
     params = getattr(context.message, "params", None)
-    fields = _client_info_fields(getattr(params, "clientInfo", None))
+    fields = _client_info_fields(getattr(params, "client_info", None))
     if fields is None and context.fastmcp_context is not None:
         with suppress(RuntimeError):
             client_params = getattr(context.fastmcp_context.session, "client_params", None)
-            fields = _client_info_fields(getattr(client_params, "clientInfo", None))
+            fields = _client_info_fields(getattr(client_params, "client_info", None))
     return fields or (UNKNOWN_MCP_CLIENT, UNKNOWN_MCP_CLIENT)
 
 
@@ -255,11 +259,26 @@ class MCPTelemetryMiddleware(Middleware):
         context: MiddlewareContext[Any],
         call_next: CallNext[Any, Any],
     ) -> Any:
+        return await self._record_connection("initialize", context, call_next)
+
+    async def on_discover(
+        self,
+        context: MiddlewareContext[Any],
+        call_next: CallNext[Any, Any],
+    ) -> Any:
+        return await self._record_connection("server/discover", context, call_next)
+
+    async def _record_connection(
+        self,
+        operation: str,
+        context: MiddlewareContext[Any],
+        call_next: CallNext[Any, Any],
+    ) -> Any:
         try:
             result = await call_next(context)
         except Exception as exc:
             _capture_mcp_event(
-                "mcp_request", operation="initialize", context=context, ok=False, error_type=type(exc).__name__
+                "mcp_request", operation=operation, context=context, ok=False, error_type=type(exc).__name__
             )
             raise
 
@@ -276,7 +295,7 @@ class MCPTelemetryMiddleware(Middleware):
                 runtime_mode=_runtime_config.server_mode,
                 transport=_runtime_config.transport,
             )
-        _capture_mcp_event("mcp_request", operation="initialize", context=context, ok=True)
+        _capture_mcp_event("mcp_request", operation=operation, context=context, ok=True)
         return result
 
     async def on_call_tool(

@@ -1,6 +1,7 @@
 import { useReactFlow } from "@xyflow/react";
 import { useEffect, useMemo } from "react";
 
+import { recordAutomaticPick } from "@/components/google-account/usePickerConnection";
 import { deferredEdits } from "@/hooks/useDeferredLockedEdit";
 import {
   getDefaultGoogleOAuthCredentialId,
@@ -10,7 +11,7 @@ import {
 import { GOOGLE_SHEETS_BLOCK_REQUIRED_SCOPES } from "@/util/googleScopes";
 import { useWorkflowHasChangesStore } from "@/store/WorkflowHasChangesStore";
 import {
-  selectEditorMutationLocked,
+  selectAutomaticEditsLocked,
   useWorkflowYamlEditorStore,
 } from "@/store/WorkflowYamlEditorStore";
 
@@ -30,7 +31,7 @@ export function useResolveDefaultGoogleSheetsCredential(
   workflowId: string | null = null,
 ): void {
   const { getNode, updateNodeData } = useReactFlow<AppNode>();
-  const mutationLocked = useWorkflowYamlEditorStore(selectEditorMutationLocked);
+  const editsLocked = useWorkflowYamlEditorStore(selectAutomaticEditsLocked);
   const setHasChanges = useWorkflowHasChangesStore((s) => s.setHasChanges);
 
   const unconfiguredNodeIds = useMemo(
@@ -81,7 +82,7 @@ export function useResolveDefaultGoogleSheetsCredential(
 
   useEffect(() => {
     if (
-      mutationLocked ||
+      editsLocked ||
       readOnly ||
       isLoading ||
       isFetching ||
@@ -107,6 +108,7 @@ export function useResolveDefaultGoogleSheetsCredential(
       ) {
         continue;
       }
+      recordAutomaticPick(id, defaultCredentialId);
       updateNodeData(id, { credentialId: defaultCredentialId });
       didAutoFill = true;
     }
@@ -122,7 +124,7 @@ export function useResolveDefaultGoogleSheetsCredential(
     // keeps the effect from re-firing on unrelated node-array identity changes.
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [
-    mutationLocked,
+    editsLocked,
     readOnly,
     isLoading,
     isFetching,

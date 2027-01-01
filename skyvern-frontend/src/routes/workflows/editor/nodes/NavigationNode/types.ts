@@ -27,6 +27,9 @@ export type NavigationNodeData = NodeBaseData & {
   // V2-specific fields (used when engine is SkyvernV2)
   prompt: string;
   maxSteps: number | null;
+  // A navigation block that is stored on the 2.0 engine: shown in V2 mode, saved as a navigation block, so an
+  // engine switch keeps the settings that only the other engines' form shows.
+  storedAsNavigation?: boolean;
 };
 
 export type NavigationNode = Node<NavigationNodeData, "navigation">;
@@ -61,4 +64,21 @@ export const navigationNodeDefaultData: NavigationNodeData = {
 
 export function isNavigationNode(node: Node): node is NavigationNode {
   return node.type === "navigation";
+}
+
+/** A step on the 2.0 engine is saved as a Task V2 step, unless it is stored as a navigation step. */
+export function isSavedAsTaskV2(data: NavigationNodeData): boolean {
+  return data.engine === RunEngine.SkyvernV2 && !data.storedAsNavigation;
+}
+
+/** What changes when a step leaves the 2.0 engine, whose form has its own fields for the goal and the limit. */
+export function leaveV2Engine(
+  data: NavigationNodeData,
+): Partial<NavigationNodeData> {
+  return {
+    navigationGoal: data.prompt || data.navigationGoal,
+    prompt: "",
+    maxSteps: MAX_STEPS_DEFAULT,
+    ...(data.storedAsNavigation && { maxStepsOverride: data.maxSteps }),
+  };
 }

@@ -1,4 +1,5 @@
 // @vitest-environment jsdom
+import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
 import {
   act,
   cleanup,
@@ -18,6 +19,7 @@ import {
 import type { ParametersState } from "../../editor/types";
 import { TemplateInputsCard } from "./TemplateInputsCard";
 
+const onRun = async () => undefined;
 const onSave = vi.hoisted(() => vi.fn());
 vi.mock("../../editor/hooks/useSaveWorkflow", () => ({
   useSaveWorkflow: () => onSave,
@@ -37,6 +39,14 @@ vi.mock("@/routes/credentials/CredentialsModal", () => ({
 
 function seed(parameters: ParametersState) {
   useWorkflowParametersStore.setState({ parameters });
+}
+
+function renderCard() {
+  render(
+    <QueryClientProvider client={new QueryClient()}>
+      <TemplateInputsCard onRun={onRun} />
+    </QueryClientProvider>,
+  );
 }
 
 const saveButton = () =>
@@ -63,8 +73,8 @@ describe("TemplateInputsCard", () => {
         defaultValue: 3,
       },
     ]);
-    render(<TemplateInputsCard />);
-    const field = screen.getByLabelText("retries");
+    renderCard();
+    const field = screen.getByLabelText("Retries");
 
     fireEvent.change(field, { target: { value: "abc" } });
     expect(saveButton().disabled).toBe(true);
@@ -91,7 +101,7 @@ describe("TemplateInputsCard", () => {
         fallbackCredentialIds: ["cred_other"],
       } as ParametersState[number],
     ]);
-    render(<TemplateInputsCard />);
+    renderCard();
 
     fireEvent.click(screen.getByText("pick credential"));
     fireEvent.click(saveButton());
@@ -112,12 +122,12 @@ describe("TemplateInputsCard", () => {
         key: "url",
         parameterType: "workflow",
         dataType: "string",
-        defaultValue: "",
+        defaultValue: "https://example.org",
       },
     ]);
-    render(<TemplateInputsCard />);
+    renderCard();
 
-    fireEvent.change(screen.getByLabelText("url"), {
+    fireEvent.change(screen.getByLabelText("URL"), {
       target: { value: "https://example.com" },
     });
     fireEvent.click(saveButton());
@@ -151,11 +161,11 @@ describe("TemplateInputsCard", () => {
           key: "url",
           parameterType: "workflow",
           dataType: "string",
-          defaultValue: "",
+          defaultValue: "https://example.org",
         },
       ]);
-      render(<TemplateInputsCard />);
-      fireEvent.change(screen.getByLabelText("url"), {
+      renderCard();
+      fireEvent.change(screen.getByLabelText("URL"), {
         target: { value: "https://example.com" },
       });
 

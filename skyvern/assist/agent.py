@@ -8,16 +8,18 @@ import contextlib
 import json
 import math
 import os
+import re
 import statistics
 import sys
 import threading
 import time
-from collections.abc import Callable
+from collections.abc import Callable, Coroutine
 from dataclasses import dataclass, field
 from typing import IO, Any
 
 import httpx
 import httpx2
+import structlog
 from anthropic import (
     APIConnectionError,
     APIStatusError,
@@ -36,21 +38,36 @@ from anthropic.tools.computer import (
 from anthropic.types.beta import BetaTextBlock, BetaToolUseBlock
 
 from skyvern.assist.helper import Helper, HelperError, HelperGone
-from skyvern.assist.openrouter import DEFAULT_OPENROUTER_MODEL, OPENROUTER_URL, run_openrouter_loop
+from skyvern.assist.openrouter import DEFAULT_OPENROUTER_MODEL, run_openrouter_loop
+from skyvern.assist.picks import Pick, PickAnswer, open_pick
+from skyvern.assist.providers import CHAT_PROVIDERS, PROVIDER_NAMES, ChatProvider
 from skyvern.assist.replay import Recorder, ReplayExhausted
 from skyvern.assist.session import Session, save_workflow
-from skyvern.assist.skyvern_account import ACCOUNT_PROMPT, START_RUN_TOOL, SkyvernAccount, account_tools, shown_value
+from skyvern.assist.skyvern_account import (
+    ACCOUNT_PROMPT,
+    START_RUN_TOOL,
+    AccountError,
+    SkyvernAccount,
+    account_tools,
+    shown_value,
+)
 from skyvern.assist.ui_tree import (
     DROPPED_TREE,
+    HANDS_SECONDS,
     NO_TREE,
     UI_ACTION_TOOLS,
     UI_TREE_PROMPT,
+    AgentDesktop,
+    AgentDesktopError,
     UiDesk,
     find_agent_desktop,
+    hands_combo,
     is_tree_text,
     open_ui_desk,
 )
 from skyvern.constants import SCROLL_AMOUNT_MULTIPLIER
+
+LOG = structlog.get_logger()
 
 DEFAULT_MODEL = "claude-sonnet-5-5"
 # The hosted model's "let the server pick" id; GET {SKYVERN_BASE_URL}/v1/assist/model/v1/models lists the others.
@@ -73,6 +90,9 @@ THINKING_BINDING_BETA = "thinking-binding-controls-2026-08-01"
 # requests set drop_block and the API drops those blocks instead of refusing the request.
 SCREENSHOTS_HELD = 8
 SCREENSHOTS_KEPT = 3
+# How often an agent-desktop action checks whether the person took over.
+TAKEOVER_POLL_SECONDS = 0.05
+POINTS_PER_WHEEL_LINE = 10
 DROPPED_SCREENSHOT = "[An older screenshot was removed to keep the request small.]"
 ADAPTIVE_DROP_BLOCK = {"type": "adaptive", "block_binding": {"prefix_mismatch_behavior": "drop_block"}}
 MAX_WAIT_SECONDS = 30
@@ -136,9 +156,14 @@ REFUSALS = {
     "stale_frame": "The screen changed since your last screenshot, so nothing was sent. Take a new screenshot.",
     "invalid_action": "The computer refused this action as invalid, so nothing was sent.",
     "outcome_uncertain": "It is not known whether this action happened. Take a screenshot to check.",
+    "password_unfocused": "The password field didn't have the keyboard, so nothing was typed into it or after it. "
+    "Take a new screenshot.",
+    "password_incomplete": "{arrived} of {typed} characters arrived in the password field, so nothing was typed after "
+    "it. The field now holds {arrived} characters from this text. Take a new screenshot.",
     "paused": "The person took control, so nothing was sent. Take a new screenshot before you go on.",
     "after_confirm": "Nothing was sent: an action that follows confirm_action must wait for its answer. Call it "
     "again in your next turn if the person allowed it.",
+    "spoke": "Nothing was sent: the person said something new, which follows these results. Go by that.",
     "confirm_pending": "Nothing was sent: a confirmation is still waiting for the person's answer.",
     "under_panel": "Nothing was sent: that point is under Skyvern's status panel at the top of the screen, which "
     "screenshots leave out. Reach the target another way, such as the keyboard or scrolling it elsewhere.",
@@ -162,6 +187,11 @@ CORRECTION_TEXT = (
     "as a correction or addition to the request and follow it from here."
 )
 LISTEN_SECONDS = 15
+# Said alone, these act at once instead of going to the model.
+STOP_WORDS = frozenset({"stop", "stop it", "stop skyvern", "cancel"})
+WAIT_WORDS = frozenset({"wait", "pause", "hold on", "hang on", "one second"})
+NO_WORDS = frozenset({"no", "nope", "no thanks", "don't", "dont", "skip", "skip it"})
+YES_WORDS = frozenset({"yes", "yeah", "yep", "ok", "okay", "sure", "allow", "allow it", "go ahead", "do it"})
 
 STOPPING_ERRORS = {
     "accessibility_denied": "The helper has no Accessibility permission, so it cannot send input. Grant it in "
@@ -305,6 +335,10 @@ class Timing:
         return "\n".join(lines)
 
 
+def plain_words(said: str) -> str:
+    return " ".join(re.sub(r"[^\w\s]", "", said.lower()).split())
+
+
 class Control:
     """Pause, resume and stop for one run, fed by helper events and lines typed in the terminal."""
 
@@ -324,8 +358,12 @@ class Control:
         self.background: set[asyncio.Task[Any]] = set()
         self.stdin_closed = False
         self.corrections: list[str] = []
+        # Whether a confirm is on the panel, and what a press of the panel's mic does (None without a mic to control).
+        self.asking = False
+        self.on_mic: Callable[[], None] | None = None
         self.session: Session | None = None
         self.interactive = True
+        self.questions = True
         # Seconds spent waiting on the person (pauses and confirms), kept out of the overhead figure.
         self.waited = 0.0
         self.timing: Timing | None = None
@@ -390,11 +428,12 @@ class Control:
             self.status("Working…", "running")
             self.running.set()
 
-    def resume(self, tell_helper: bool) -> None:
+    def resume(self, tell_helper: bool, quiet: bool = True) -> None:
         if not self.paused or self.stopped:
             return
         self.paused = None
-        self.quiet_until = time.monotonic() + TERMINAL_QUIET_SECONDS
+        if quiet:
+            self.quiet_until = time.monotonic() + TERMINAL_QUIET_SECONDS
         if tell_helper:
             self.spawn("resume")
         self.out("▶  Resumed.")
@@ -423,6 +462,8 @@ class Control:
                 self.stop(f"the helper exited (code {message.get('code')})")
         elif event == "voice":
             self.on_voice(message)
+        elif event == "mic" and self.on_mic is not None:
+            self.on_mic()
 
     def on_voice(self, message: dict[str, Any]) -> None:
         """Push-to-talk while the run is going: what the person says goes to the model on its next turn."""
@@ -437,14 +478,43 @@ class Control:
             if not said:
                 self.out("🎙  Didn't catch that.")
                 return
-            if self.stopped:
-                return
-            self.corrections.append(said)
-            self.out(f"🎙  You said: {said}")
-            self.status(f"Heard: {said}", "paused" if self.paused else "running")
-            # Speaking to the agent after taking over means handing back control with new directions.
-            if self.paused and self.paused not in ("the screen locked", SCREEN_ASLEEP):
-                self.resume(tell_helper=True)
+            self.heard(said)
+
+    def hearing(self, text: str) -> None:
+        """Show what the person is saying, while they say it."""
+        if text and not self.stopped and not self.asking:
+            self.status(f"🎙 {text}", self.panel_state())
+
+    def panel_state(self) -> str:
+        return "paused" if self.paused and self.paused != PERSON_ACTIVE else "running"
+
+    def heard(self, said: str) -> None:
+        """What the person said while the run is going. Input the model planned before it heard this is refused."""
+        if self.stopped:
+            return
+        self.out(f"🎙  You said: {said}")
+        words = plain_words(said)
+        if words in STOP_WORDS:
+            self.stop("you said stop")
+            return
+        if self.asking:
+            # Only a click allows a step: the microphone also hears other people. Anything but a yes turns it down.
+            if words not in YES_WORDS:
+                self.corrections.append(said)
+                self.spawn("dismiss")
+            return
+        if words in WAIT_WORDS:
+            if self.paused == PERSON_ACTIVE:
+                self.paused = None
+            self.pause("you asked it to wait")
+            self.spawn("pause")
+            return
+        self.corrections.append(said)
+        # Speaking to the agent after taking over means handing back control with new directions.
+        if self.paused and self.paused not in ("the screen locked", SCREEN_ASLEEP):
+            # Nothing was typed or clicked to resume, so the person's next input should pause again at once.
+            self.resume(tell_helper=True, quiet=False)
+        self.status(f"Heard: {said}", self.panel_state())
 
     def take_corrections(self) -> str | None:
         if not self.corrections:
@@ -479,7 +549,7 @@ class Control:
 
     async def ask(self, question: str) -> str | None:
         """A line typed in the terminal, or None if the run stopped or the terminal has no input."""
-        if self.stdin_closed or not self.interactive:
+        if self.stdin_closed or not self.interactive or not self.questions:
             self.out(f"{question} (no terminal input, so no)")
             return None
         self.out(question)
@@ -508,6 +578,8 @@ class Control:
 
     async def confirm(self, action: str, always_ask: bool = False) -> bool:
         assert self.helper is not None
+        if self.corrections:
+            return False
         if self.auto_approve and not always_ask:
             self.out(f"   ✅ auto-approved: {action}")
             if self.session is not None:
@@ -522,6 +594,7 @@ class Control:
     async def ask_to_allow(self, action: str) -> bool:
         assert self.helper is not None
         self.status(f"Allow? {action}", "confirm")
+        self.asking = True
         try:
             reply = await self.until_stopped(self.helper.request("confirm", text=action))
             allowed = bool(reply and reply.get("allowed"))
@@ -534,6 +607,10 @@ class Control:
                 allowed = (line or "").strip().lower() in ("y", "yes")
         except HelperGone:
             allowed = False
+        finally:
+            self.asking = False
+        # A click on Allow can land just after the person said something else.
+        allowed = allowed and not self.corrections
         self.out(f"   {'✅ allowed' if allowed else '🚫 not allowed'}: {action}")
         if self.session is not None:
             self.session.confirm(action, allowed)
@@ -564,12 +641,20 @@ class AssistDesk(BetaAsyncAbstractComputerToolset20260801):
         self.frame_id: str | None = None
         self.frame_size = (0, 0)
         self.pointer: tuple[int, int] | None = None
+        # While the helper holds the left button, input must reach apps as a drag, which only the helper sends. A
+        # takeover lets the button go, so this holds the pause count at the press.
+        self.button_down_at: int | None = None
         self.frame_pauses = 0
         # Set once the model asks confirm_action in a turn: input planned in the same turn didn't see the answer.
         self.after_confirm = False
         # Set once a Skyvern run starts on this computer: that run owns the mouse and keyboard from then on.
         self.handed_over = False
         self.lock_watch: asyncio.Task[None] | None = None
+        # agent-desktop, once it can act: with the real pointer it drives the mouse and keyboard; otherwise clicks and
+        # plain keys go to their window without the pointer.
+        self.hands: AgentDesktop | None = None
+        # Set from the helper's hello: the agent drives the person's own pointer, which the helper outlines.
+        self.real_pointer = False
 
     async def frame_after_action(self) -> list[Any]:
         try:
@@ -625,20 +710,34 @@ class AssistDesk(BetaAsyncAbstractComputerToolset20260801):
         if keys:
             raise ToolError(f"Holding {keys!r} during a mouse action is not supported.")
 
-    async def send(self, label: str, action: dict[str, Any]) -> None:
+    def check(self) -> None:
         if self.frame_id is None:
             raise ToolError("There is no current screenshot, so nothing was sent. Take a screenshot.")
         if self.after_confirm:
             raise ToolError(REFUSALS["after_confirm"])
         if self.handed_over:
             raise ToolError(REFUSALS["handed_over"])
+        if self.control.corrections:
+            raise ToolError(REFUSALS["spoke"])
         if self.frame_pauses != self.control.pauses or self.control.paused:
             raise ToolError(REFUSALS["paused"])
+
+    async def send(self, label: str, action: dict[str, Any]) -> None:
+        self.check()
         self.control.status(label)
         started = time.monotonic()
+        reply = await self.input_request("input", action) or {}
+        self.timing.action(label, time.monotonic() - started, action)
+        if "typed" in reply:
+            raise ToolError(REFUSALS["password_incomplete"].format(arrived=reply["arrived"], typed=reply["typed"]))
+
+    async def input_request(self, op: str, action: dict[str, Any]) -> dict[str, Any] | None:
         try:
-            await self.helper.request("input", frame_id=self.frame_id, action=action)
+            return await self.helper.request(op, frame_id=self.frame_id, action=action)
         except HelperError as error:
+            if op == "target" and error.code in ("unknown_op", "no_panel", "no_geometry"):
+                # An older helper, or one without its panel: the action goes the usual way.
+                return None
             if error.code == "paused":
                 # The person's click or key cancelled this action: wait until they are still, then carry on.
                 self.control.yield_to_person()
@@ -650,15 +749,99 @@ class AssistDesk(BetaAsyncAbstractComputerToolset20260801):
         except HelperGone as gone:
             self.control.stop(str(gone))
             raise ToolError("The helper is gone, so nothing was sent.") from None
-        self.timing.action(label, time.monotonic() - started, action)
+
+    async def by_hands(
+        self,
+        label: str,
+        action: dict[str, Any],
+        args_for: Callable[[dict[str, Any]], list[str] | None],
+        target: dict[str, Any] | None = None,
+    ) -> bool:
+        """Send an action through agent-desktop. False means it wasn't sent and the helper should send it the usual
+        way. target is what the helper checks and locates, when it differs from the helper's own action."""
+        # While the helper holds the left button, anything else must come from the helper too, so apps see a drag.
+        if self.hands is None or self.button_down_at == self.control.pauses:
+            return False
+        self.check()
+        reply = await self.input_request("target", target or action)
+        if reply is None:
+            return False
+        cut_short = False
+        try:
+            args = args_for(reply)
+            if args is None:
+                return False
+            # The person may have taken over while the helper answered, and agent-desktop doesn't know about pauses.
+            self.check()
+            self.control.status(label)
+            started = time.monotonic()
+            try:
+                run = self.hands.run(*args, seconds=HANDS_SECONDS)
+                cut_short = True
+                await self.until_taken_over(run)
+                cut_short = False
+            except AgentDesktopError as error:
+                if error.retry == "safe":
+                    cut_short = False
+                    LOG.info("agent-desktop did not send it; the helper will", code=error.code, action=action["kind"])
+                    return False
+                raise ToolError(
+                    f"{error} It is not known whether this happened: take a screenshot before you go on."
+                ) from None
+            self.timing.action(label, time.monotonic() - started, {**action, "via": "agent-desktop"})
+            return True
+        finally:
+            # Ends the helper's window in which untagged input counts as the agent's, and starts the settle wait. An
+            # action that a takeover, Stop, a timeout or an error cut short may have left a button or key down, which the
+            # helper lets go.
+            with contextlib.suppress(HelperError, HelperGone):
+                await self.helper.request("sent", release=cut_short)
+
+    async def until_taken_over(self, run: Coroutine[Any, Any, dict[str, Any]]) -> None:
+        """Run an agent-desktop call, stopping it when the person takes over, as the helper cancels its own input."""
+        pauses = self.control.pauses
+        task = asyncio.ensure_future(run)
+        try:
+            while True:
+                done, _ = await asyncio.wait({task}, timeout=TAKEOVER_POLL_SECONDS)
+                if done:
+                    task.result()
+                    return
+                if self.control.pauses != pauses or self.control.paused or self.control.stopped:
+                    break
+        finally:
+            # Also reached when Stop cancels this coroutine, which must not leave agent-desktop running.
+            if not task.done():
+                task.cancel()
+                with contextlib.suppress(asyncio.CancelledError, AgentDesktopError):
+                    await task
+        who = "Stop was pressed" if self.control.stopped else "The person took control"
+        raise ToolError(
+            f"{who} during this action, so it was stopped and may be half done, and any held button or key was let "
+            "go. Take a new screenshot before you go on."
+        )
+
+    def real_hands(self) -> bool:
+        return self.hands is not None and self.real_pointer
 
     async def click(self, coordinate: list[int] | None, keys: str | None, button: str, repeat: int) -> None:
         self.held(keys)
         x, y = self.point(coordinate)
         name = {1: "click", 2: "double-click", 3: "triple-click"}[repeat]
-        await self.send(
-            f"{button} {name} ({x}, {y})", {"kind": "click", "x": x, "y": y, "button": button, "repeat": repeat}
-        )
+        label = f"{button} {name} ({x}, {y})"
+        action = {"kind": "click", "x": x, "y": y, "button": button, "repeat": repeat}
+
+        def real_click(reply: dict[str, Any]) -> list[str] | None:
+            window, at = reply.get("window"), screen_point(reply.get("screen"))
+            # Skyvern's own windows answer only the person, and the helper never presses the panel's buttons.
+            if at is None or (isinstance(window, dict) and UiDesk.is_own_app(window.get("app"))):
+                return None
+            return ["--headed", "mouse-click", f"--xy={at}", f"--button={button}", f"--count={repeat}"]
+
+        # With the agent cursor, clicks stay on the helper: its border window covers every point during a run, so
+        # agent-desktop refuses a click by window id.
+        if not self.real_hands() or not await self.by_hands(label, action, real_click):
+            await self.send(label, action)
         self.pointer = (x, y)
 
     async def screenshot(self, context: BetaToolsetCallContext, input: BaseModel) -> BetaScreenshotResult:
@@ -702,14 +885,29 @@ class AssistDesk(BetaAsyncAbstractComputerToolset20260801):
 
     async def mouse_move(self, context: BetaToolsetCallContext, input: Any) -> None:
         x, y = self.point(input.coordinate)
-        await self.send(f"move ({x}, {y})", {"kind": "move", "x": x, "y": y})
+        label, action = f"move ({x}, {y})", {"kind": "move", "x": x, "y": y}
+
+        def real_move(reply: dict[str, Any]) -> list[str] | None:
+            at = screen_point(reply.get("screen"))
+            return None if at is None else ["--headed", "mouse-move", f"--xy={at}"]
+
+        if not self.real_hands() or not await self.by_hands(label, action, real_move):
+            await self.send(label, action)
         self.pointer = (x, y)
 
+    def at_pointer(self, action: dict[str, Any]) -> dict[str, Any]:
+        # A click sent through agent-desktop does not move the helper's idea of the agent pointer, so say where it is.
+        if self.pointer is not None:
+            action["x"], action["y"] = self.pointer
+        return action
+
     async def left_mouse_down(self, context: BetaToolsetCallContext, input: Any) -> None:
-        await self.send("mouse down", {"kind": "left_mouse", "direction": "down"})
+        await self.send("mouse down", self.at_pointer({"kind": "left_mouse", "direction": "down"}))
+        self.button_down_at = self.control.pauses
 
     async def left_mouse_up(self, context: BetaToolsetCallContext, input: Any) -> None:
-        await self.send("mouse up", {"kind": "left_mouse", "direction": "up"})
+        await self.send("mouse up", self.at_pointer({"kind": "left_mouse", "direction": "up"}))
+        self.button_down_at = None
 
     async def left_click_drag(self, context: BetaToolsetCallContext, input: Any) -> None:
         self.held(input.text)
@@ -720,7 +918,17 @@ class AssistDesk(BetaAsyncAbstractComputerToolset20260801):
             for i in range(1, DRAG_STEPS + 1)
         ]
         action = {"kind": "drag", "start_x": start[0], "start_y": start[1], "path": path}
-        await self.send(f"drag {start} -> {end}", action)
+        label = f"drag {start} -> {end}"
+
+        def real_drag(reply: dict[str, Any]) -> list[str] | None:
+            source, to = screen_point(reply.get("start")), screen_point(reply.get("screen"))
+            if source is None or to is None:
+                return None
+            return ["--headed", "drag", f"--from-xy={source}", f"--to-xy={to}"]
+
+        located = {"kind": "drag", "start_x": start[0], "start_y": start[1], "x": end[0], "y": end[1]}
+        if not self.real_hands() or not await self.by_hands(label, action, real_drag, located):
+            await self.send(label, action)
         self.pointer = end
 
     async def scroll(self, context: BetaToolsetCallContext, input: Any) -> None:
@@ -736,7 +944,22 @@ class AssistDesk(BetaAsyncAbstractComputerToolset20260801):
         x, y = self.point(input.coordinate)
         self.pointer = (x, y)
         action: dict[str, Any] = {"kind": "scroll", "scroll_x": across, "scroll_y": down, "x": x, "y": y}
-        await self.send(f"scroll {input.scroll_direction} {input.scroll_amount}", action)
+        label = f"scroll {input.scroll_direction} {input.scroll_amount}"
+        # agent-desktop counts wheel lines, positive up and right; AppKit scrolls about 10 points a line, so this
+        # matches the helper's pixel scroll.
+        lines = round(SCROLL_AMOUNT_MULTIPLIER * input.scroll_amount / POINTS_PER_WHEEL_LINE)
+        lines *= 1 if input.scroll_direction in ("up", "right") else -1
+        dx, dy = (lines, 0) if input.scroll_direction in ("left", "right") else (0, lines)
+
+        def real_scroll(reply: dict[str, Any]) -> list[str] | None:
+            screen = reply.get("screen")
+            if screen_point(screen) is None or not isinstance(screen, dict):
+                return None
+            at = f"--x={float(screen['x']):.1f}", f"--y={float(screen['y']):.1f}"
+            return ["--headed", "mouse-wheel", *at, f"--dy={dy}", f"--dx={dx}"]
+
+        if not self.real_hands() or not await self.by_hands(label, action, real_scroll):
+            await self.send(label, action)
 
     async def type(self, context: BetaToolsetCallContext, input: Any) -> None:
         if len(input.text) > MAX_TYPED_CHARACTERS:
@@ -749,7 +972,18 @@ class AssistDesk(BetaAsyncAbstractComputerToolset20260801):
         if not 1 <= repeat <= MAX_KEY_REPEAT:
             raise ToolError(f"Repeat a key 1 to {MAX_KEY_REPEAT} times at a time.")
         times = f" x{repeat}" if repeat > 1 else ""
-        await self.send(f"key {input.text}{times}", {"kind": "key", "keys": input.text.split("+"), "repeat": repeat})
+        label, action = f"key {input.text}{times}", {"kind": "key", "keys": input.text.split("+"), "repeat": repeat}
+        combo = hands_combo(input.text, shortcuts=self.real_pointer) if repeat == 1 else None
+
+        def front_press(reply: dict[str, Any]) -> list[str] | None:
+            app = str(reply.get("front_app") or "")
+            if combo is None or not app or UiDesk.is_own_app(app):
+                return None
+            headed = ["--headed"] if self.real_pointer else []
+            return [*headed, "press", f"--app={app}", "--", combo]
+
+        if combo is None or not await self.by_hands(label, action, front_press):
+            await self.send(label, action)
 
     async def hold_key(self, context: BetaToolsetCallContext, input: Any) -> None:
         if not 0 <= input.duration <= MAX_WAIT_SECONDS:
@@ -761,6 +995,13 @@ class AssistDesk(BetaAsyncAbstractComputerToolset20260801):
         if not 0 <= input.duration <= MAX_WAIT_SECONDS:
             raise ToolError(f"Wait at most {MAX_WAIT_SECONDS} seconds at a time.")
         await self.send(f"wait {input.duration}s", {"kind": "wait", "seconds": input.duration})
+
+
+def screen_point(point: Any) -> str | None:
+    """A helper's global screen point as agent-desktop's x,y, or None when the helper gave none."""
+    if not isinstance(point, dict) or not all(isinstance(point.get(axis), int | float) for axis in ("x", "y")):
+        return None
+    return f"{float(point['x']):.1f},{float(point['y']):.1f}"
 
 
 def recorded_reply(reply: dict[str, Any]) -> dict[str, Any]:
@@ -838,17 +1079,17 @@ def error_text(error: ToolError) -> str:
 
 @dataclass
 class Provider:
-    """Where the model runs: Anthropic's API (the default), OpenRouter, or Skyvern's hosted model."""
+    """Where the model runs: Anthropic's API (the default), a provider of CHAT_PROVIDERS, or Skyvern's hosted model."""
 
     name: str
     api_key: str
     model: str
-    # Set for Skyvern's hosted models, which bill to the Skyvern account instead of the provider key.
+    # The API's address; None is Anthropic's own.
     base_url: str | None = None
 
     @property
     def messages_api(self) -> bool:
-        """Anthropic, and Skyvern's Claude models; Skyvern's other models and OpenRouter speak chat completions."""
+        """Anthropic, and Skyvern's Claude models; the rest speak an OpenAI-style API."""
         if self.name == "skyvern":
             return self.model in ("", SKYVERN_OPTIMIZED) or self.model.startswith("claude-")
         return self.name == "anthropic"
@@ -857,13 +1098,17 @@ class Provider:
     def chat_url(self) -> str:
         if self.name == "skyvern":
             return skyvern_chat_url()
-        return OPENROUTER_URL
+        return f"{self.base_url}/{'responses' if self.chat.responses_api else 'chat/completions'}"
+
+    @property
+    def chat(self) -> ChatProvider:
+        return CHAT_PROVIDERS.get(self.name) or ChatProvider("Skyvern", "SKYVERN_API_KEY")
 
     @property
     def chat_auth(self) -> dict[str, str]:
         if self.name == "skyvern":
             return {"x-api-key": self.api_key}
-        return {"Authorization": f"Bearer {self.api_key}"}
+        return {"Authorization": f"Bearer {self.api_key}"} if self.api_key else {}
 
 
 def anthropic_client(api_key: str, base_url: str | None = None) -> AsyncAnthropic:
@@ -898,11 +1143,24 @@ def pick_provider(provider: str | None, model: str | None) -> Provider | str:
         if not anthropic_key:
             return "Set SKYVERN_API_KEY or ANTHROPIC_API_KEY, or set OPENROUTER_API_KEY to use OpenRouter."
         return Provider("anthropic", anthropic_key, model or DEFAULT_MODEL)
-    if name == "openrouter":
-        if not openrouter_key:
-            return "Set OPENROUTER_API_KEY to your OpenRouter API key."
-        return Provider("openrouter", openrouter_key, model or DEFAULT_OPENROUTER_MODEL)
-    return f"Unknown provider {name!r}: use skyvern, anthropic or openrouter."
+    if name in CHAT_PROVIDERS:
+        return pick_chat_provider(name, model)
+    return f"Unknown provider {name!r}: use one of {', '.join(PROVIDER_NAMES)}."
+
+
+def pick_chat_provider(name: str, model: str | None) -> Provider | str:
+    chat = CHAT_PROVIDERS[name]
+    key = os.environ.get(chat.key_env, "")
+    if chat.key_required and not key:
+        return f"Set {chat.key_env} to your {chat.label} API key."
+    base_url = (chat.custom_base_url and os.environ.get("SKYVERN_ASSIST_BASE_URL")) or chat.base_url
+    if not base_url:
+        return f"Set SKYVERN_ASSIST_BASE_URL to the address of your {chat.label} API."
+    if not model and name == "openrouter":
+        model = DEFAULT_OPENROUTER_MODEL
+    if not model:
+        return f"Pick a model for {chat.label} with --model or SKYVERN_ASSIST_MODEL."
+    return Provider(name, key, model, base_url.rstrip("/"))
 
 
 def api_error_text(error: APIStatusError | APIConnectionError) -> str:
@@ -946,12 +1204,18 @@ class Options:
     # Whether a person can answer in this terminal. None means stdin is a TTY. Without one (e.g. launched from the
     # menu bar app) the terminal is never asked: confirms need the panel and the run is not saved unless asked to.
     interactive: bool | None = None
+    # False answers each question in the terminal with no. Typing stop or Enter still works.
+    questions: bool = True
     # Answer every confirm_action with allowed, without asking the panel or the terminal.
     auto_approve: bool = False
     # Read and operate apps through the accessibility tree with agent-desktop when it is installed and allowed.
     ui_tree: bool = True
     # The agent-desktop binary; None looks in SKYVERN_ASSIST_AGENT_DESKTOP, then PATH.
     agent_desktop: str | None = None
+    # Called with a warning just before a pick's run is requested: a stop from then on may leave that run going.
+    on_starting: Callable[[str], None] | None = None
+    # Gets the run's Control once its helper is up, so the menu bar app can pass on what the person says.
+    on_control: Callable[[Control], None] | None = None
 
 
 async def run_assist(
@@ -1000,6 +1264,7 @@ async def run_assist(
     if control.auto_approve:
         out("Auto-approve is on: confirmations are skipped.")
     desk = AssistDesk(helper, control, timing, options.max_width or frame_width(hello))
+    desk.real_pointer = hello.get("pointer") == "real"
     control.status("Looking at the screen")
     if not await control.wait_running():
         return Outcome("stopped", f"Stopped: {control.stopped}.", "")
@@ -1091,11 +1356,10 @@ async def run_model_loop(
     if not provider.messages_api:
         result = await control.until_stopped(
             run_openrouter_loop(
-                api_key=provider.api_key,
                 model=provider.model,
                 url=provider.chat_url,
                 auth=provider.chat_auth,
-                label="Skyvern" if provider.name == "skyvern" else "OpenRouter",
+                chat=provider.chat,
                 system=system,
                 request=request,
                 first=first,
@@ -1205,6 +1469,10 @@ async def add_frame_after_turn(message: Any, response: Any, desk: AssistDesk, ui
         return
 
 
+def refused_any(response: Any) -> bool:
+    return any(isinstance(result, dict) and result.get("is_error") for result in response.get("content") or [])
+
+
 async def run_anthropic_loop(
     request: str,
     first: Any,
@@ -1221,7 +1489,7 @@ async def run_anthropic_loop(
     ui: UiDesk | None = None,
 ) -> Outcome:
     first_blocks = [{"type": "text", "text": first}] if isinstance(first, str) else list(first)
-    conversation: list[Any] = [{"role": "user", "content": [{"type": "text", "text": request}, *first_blocks]}]
+    opening: list[Any] = [{"role": "user", "content": [{"type": "text", "text": request}, *first_blocks]}]
     extra: dict[str, Any] = {}
     if options.effort:
         extra["output_config"] = {"effort": options.effort}
@@ -1229,24 +1497,49 @@ async def run_anthropic_loop(
         extra["thinking"] = ADAPTIVE_DROP_BLOCK
         extra["betas"] = [THINKING_BINDING_BETA]
     screenshots = Screenshots()
-    screenshots.add(conversation[0])
+    screenshots.add(opening[0])
     recorder = Recorder(options.record_replies) if options.record_replies else None
-    # Streaming gives the time to first token, and with run_tools_eagerly each action runs as soon as the model
-    # has finished writing it, while it writes the rest of the turn.
-    runner = client.beta.messages.tool_runner(
-        model=model,
-        max_tokens=MAX_TOKENS,
-        max_iterations=options.max_steps,
-        cache_control={"type": "ephemeral"},
-        system=system,
-        tools=[desk, confirm_tool(control, timing), *(extra_tools or [])],
-        messages=conversation,
-        stream=True,
-        run_tools_eagerly=not options.dry_run,
-        **extra,
-    )
+
+    def start(conversation: list[Any], steps: int) -> Any:
+        # Streaming gives the time to first token, and with run_tools_eagerly each action runs as soon as the model
+        # has finished writing it, while it writes the rest of the turn.
+        return client.beta.messages.tool_runner(
+            model=model,
+            max_tokens=MAX_TOKENS,
+            max_iterations=steps,
+            cache_control={"type": "ephemeral"},
+            system=system,
+            tools=[desk, confirm_tool(control, timing), *(extra_tools or [])],
+            messages=conversation,
+            stream=True,
+            run_tools_eagerly=not options.dry_run,
+            **extra,
+        )
+
+    runner = start(opening, options.max_steps)
     message: Any = None
     turns = 0
+
+    async def carry_on() -> bool:
+        """Go on with what the person said while the model wrote its closing answer, which ends the tool runner."""
+        nonlocal runner
+        if control.stopped or options.dry_run or message is None or message.stop_reason != "end_turn":
+            return False
+        if turns >= options.max_steps or not (correction := control.take_corrections()):
+            return False
+        history: list[Any] = []
+
+        def keep(params: Any) -> Any:
+            history.extend(params["messages"])
+            return params
+
+        runner.set_messages_params(keep)
+        await runner.close()
+        if message.content:
+            history.append({"role": "assistant", "content": message.content})
+        history.append({"role": "user", "content": [{"type": "text", "text": correction}]})
+        runner = start(history, options.max_steps - turns)
+        return True
 
     async def drive() -> Outcome | None:
         nonlocal message, turns
@@ -1294,16 +1587,21 @@ async def run_anthropic_loop(
             if control.stopped or not await control.wait_running():
                 break
             if response is not None:
+                correction = control.take_corrections()
                 await add_frame_after_turn(message, response, desk, ui)
+                if correction:
+                    # The runner sends this cached reply as the next user turn, so the words ride along with the
+                    # tool results. append_messages would clear that cache and run every tool call a second time.
+                    words: list[Any] = [{"type": "text", "text": correction}]
+                    if refused_any(response):
+                        words += await desk.frame_after_action()
+                    response["content"] = [*list(response["content"]), *words]
+                    screenshots.add(response)
                 for result in response.get("content") or []:
                     if isinstance(result, dict) and result.get("type") == "tool_result":
                         screenshots.add(result)
                 if options.clear_old_screenshots:
                     screenshots.drop_old()
-                if correction := control.take_corrections():
-                    # The runner sends this cached reply as the next user turn, so the words ride along with the
-                    # tool results. append_messages would clear that cache and run every tool call a second time.
-                    response["content"] = [*list(response["content"]), {"type": "text", "text": correction}]
             timing.end_turn()
             timing.start_turn()
         return None
@@ -1311,9 +1609,12 @@ async def run_anthropic_loop(
     timing.start_turn()
     try:
         # A stop (Esc twice, the panel, a typed stop) ends the run at once, also while the model is still thinking.
-        early = await control.until_stopped(drive())
-        if early is not None:
-            return early
+        while True:
+            early = await control.until_stopped(drive())
+            if early is not None:
+                return early
+            if not await carry_on():
+                break
     except (APIStatusError, APIConnectionError) as error:
         if recorder is not None:
             status = error.status_code if isinstance(error, APIStatusError) else None
@@ -1335,6 +1636,35 @@ async def run_anthropic_loop(
     return Outcome("error", f"The model stopped ({reason}).", timing.summary())
 
 
+async def answer_pick(
+    pick: Pick, control: Control, options: Options, http: httpx.AsyncClient | None
+) -> tuple[str | None, Outcome | None]:
+    """The request for the model, or the outcome when the pick needs no model or ended early."""
+    control.status(f"Opening {pick.name}")
+    warning = ""
+
+    def starting() -> None:
+        nonlocal warning
+        warning = f"{pick.name} may have started: check your runs."
+        if options.on_starting is not None:
+            options.on_starting(warning)
+
+    try:
+        opened: PickAnswer | None = await control.until_stopped(open_pick(pick, http, options.dry_run, starting))
+    except AccountError as error:
+        # A 4xx means nothing started; after a timeout, a 5xx or an unreadable answer the run may exist.
+        refused = error.status is not None and error.status < 500
+        return None, Outcome("error", str(error) if refused else f"{error} {warning}".rstrip(), "")
+    if opened is not None and opened.request is None:
+        return None, Outcome("done", opened.message, "")
+    if opened is None or control.stopped:
+        return None, Outcome("stopped", f"Stopped: {control.stopped}. {warning}".rstrip(), "")
+    if control.session is not None:
+        control.session.request = opened.request or ""
+        control.session.write("picked", pick=pick.kind, name=pick.name, request=opened.request)
+    return opened.request, None
+
+
 async def assist(
     request: str | None,
     command: list[str],
@@ -1349,6 +1679,7 @@ async def assist(
 ) -> Outcome:
     """Run one request to the end on `helper` (spawned from `command` when not given or gone), then shut it down."""
     options = options or Options()
+    pick = Pick.from_env()
     control = Control(out)
     session = Session.start(
         request or "", provider.model, provider.name, log=options.session_log and not options.dry_run
@@ -1360,14 +1691,22 @@ async def assist(
     else:
         helper.on_event = control.on_event
     control.helper = helper
+    if options.on_control is not None:
+        options.on_control(control)
     stream = stdin if stdin is not None else sys.stdin
     control.interactive = options.interactive if options.interactive is not None else stream.isatty()
+    control.questions = options.questions
     control.auto_approve = options.auto_approve
+    if not control.interactive:
+        control.quiet_until = 0.0
     if control.interactive:
         threading.Thread(target=read_terminal, args=(asyncio.get_running_loop(), control, stream), daemon=True).start()
     outcome = Outcome("error", "The run did not start.", "")
     try:
-        outcome = await run_assist(request, helper, control, provider, options, out, client, http)
+        answered = None
+        if pick is not None:
+            request, answered = await answer_pick(pick, control, options, http)
+        outcome = answered or await run_assist(request, helper, control, provider, options, out, client, http)
         if control.helper_failed:
             outcome = Outcome("error", f"The run ended because {control.stopped}.", outcome.latency_summary)
     except HelperGone as gone:

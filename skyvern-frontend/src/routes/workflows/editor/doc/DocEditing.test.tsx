@@ -70,8 +70,8 @@ afterEach(() => {
 });
 
 describe("Doc edit bar row", () => {
-  test("an idle bar reserves its phone row only when it floats", () => {
-    const { container, rerender } = render(<DocEditBar floating />);
+  test("an idle bar keeps its phone row only when the doc reserves it", () => {
+    const { container, rerender } = render(<DocEditBar reserve />);
     expect(container.querySelector('[aria-hidden="true"]')).toBeTruthy();
     rerender(<DocEditBar />);
     expect(container.querySelector('[aria-hidden="true"]')).toBe(null);
@@ -278,7 +278,7 @@ describe("Doc Save", () => {
       contentDirty: false,
     });
     useWorkflowHistoryAccessStore.setState({ canRedo: true });
-    render(<DocEditBar floating />);
+    render(<DocEditBar />);
 
     await waitFor(() => expect(screen.getByText("Saved")).toBeTruthy());
     expect(useWorkflowHasChangesStore.getState().hasChanges).toBe(false);

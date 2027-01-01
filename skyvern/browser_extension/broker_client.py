@@ -28,6 +28,7 @@ from skyvern.browser_extension.broker_protocol import (
     OPERATION_FRAME_LIMIT,
     PREAUTH_FRAME_LIMIT,
     encode_frame,
+    enlarge_send_buffer,
     is_valid_nonce,
     new_nonce,
     peer_uid_from_transport,
@@ -1330,6 +1331,7 @@ async def _open_control_connection(
             or peer_uid_from_transport(transport_socket) != os.getuid()
         ):
             raise BrowserExtensionBrokerError("UNSAFE_PATH", "Broker control peer has the wrong owner")
+        enlarge_send_buffer(transport_socket)
         validate_run_directory(paths, expected_identity=identity)
         _validate_control_endpoint(paths)
     except BaseException:

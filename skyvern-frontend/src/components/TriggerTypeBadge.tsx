@@ -9,6 +9,8 @@ import {
   FileTextIcon,
   LightningBoltIcon,
   Link2Icon,
+  MixIcon,
+  PersonIcon,
 } from "@radix-ui/react-icons";
 import { Tip } from "@/components/Tip";
 
@@ -55,6 +57,14 @@ const triggerConfig: Record<
   [TriggerType.SeoRecipeSubmit]: {
     icon: <FileTextIcon className="size-3.5 text-lime-400" />,
     label: "SEO recipe submit",
+  },
+  [TriggerType.IntegrationAction]: {
+    icon: <MixIcon className="size-3.5 text-sky-400" />,
+    label: "Integration action",
+  },
+  [TriggerType.Employee]: {
+    icon: <PersonIcon className="size-3.5 text-pink-400" />,
+    label: "Employee",
   },
 };
 

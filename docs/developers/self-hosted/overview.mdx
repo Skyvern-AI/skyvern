@@ -54,7 +54,7 @@ The API listens on `http://localhost:8000`.
 Database choice:
 
 - If PostgreSQL is already running locally, quickstart uses it.
-- Otherwise it offers to start a PostgreSQL container, which needs Docker.
+- Otherwise it offers to start a PostgreSQL container, which needs Docker. The container accepts connections from this machine only. To use it from another container, run `docker network connect <network> postgresql-container` and connect to `postgresql-container:5432`.
 - `--no-postgres` skips that and uses SQLite at `~/.skyvern/data.db`.
 - `--database-string=postgresql+psycopg://user:pass@host:5432/dbname` uses a database you already have.
 
@@ -78,9 +78,6 @@ Starts PostgreSQL, the API server with its browser, and the web UI.
   <Step title="Set your LLM key">
     In `.env`, enable one provider and set `LLM_KEY` to its model (see [Set up an LLM provider](#set-up-an-llm-provider)).
   </Step>
-  <Step title="Clear the UI's placeholder key">
-    In `skyvern-frontend/.env`, set `VITE_SKYVERN_API_KEY=` (empty). The UI then reads the key the server generates. If you leave `YOUR_API_KEY` there, the UI sends it as is and every request fails.
-  </Step>
   <Step title="Start">
     ```bash
     docker compose up -d
@@ -97,7 +94,7 @@ Starts PostgreSQL, the API server with its browser, and the web UI.
 |---|---|---|
 | `postgres` | internal | Database, stored in `./postgres-data` |
 | `skyvern` | 8000 | API server and browser |
-| `skyvern-ui` | 8080, 9090 | Web app and artifact server |
+| `skyvern-ui` | 8080, 9090 | Web app, and artifact server on 9090 (this machine only) |
 
 Recordings, artifacts, HAR files, logs, and downloads are written to folders next to `docker-compose.yml`.
 
@@ -107,11 +104,59 @@ Leave `DATABASE_STRING` in `docker-compose.yml`. The value in `.env.example` poi
 
 If you have the CLI installed, `skyvern quickstart --docker-compose` from the repo folder creates the env files, asks for your LLM key, and runs `docker compose up -d` for you.
 
-To serve it on a network, put a reverse proxy in front with authentication, and set `VITE_API_BASE_URL`, `VITE_WSS_BASE_URL`, and `VITE_ARTIFACT_API_BASE_URL` in `skyvern-frontend/.env` to the public URLs. Don't expose Skyvern to the internet without authentication.
+To serve it on a network, put a reverse proxy in front with authentication, and set `VITE_API_BASE_URL`, `VITE_WSS_BASE_URL`, and `VITE_ARTIFACT_API_BASE_URL` in `skyvern-frontend/.env` to the public URLs. If the UI server can't call the API at the public URL, for example because the proxy asks for a login, also set `SKYVERN_API_BASE_URL` to an address it can reach. Set `VITE_ALLOWED_HOSTS` to the host names under which people open the web app, separated by commas, and the UI server starts no session under any other name. Until you set it, every name works, and the server logs one line that names the setting when someone first uses a name other than `localhost`. `.example.com` covers `example.com` and all its subdomains. If your proxy replaces the `Host` header, list the name it sends. `localhost` and IP addresses always work. [Limit who can reach it](#limit-who-can-reach-it) has the routes and an example. Don't expose Skyvern to the internet without authentication.
+
+The web app loads screenshots and recordings from the artifact server on port 9090. Docker Compose opens that port on the server itself only, which is enough for a proxy that runs directly on the server. If browsers on other machines or a proxy in another container open port 9090, set `ARTIFACT_BIND_ADDRESS=0.0.0.0` in `.env` and run `docker compose up -d`. If people open the web app under a domain name or through a proxy, set `ARTIFACT_ALLOWED_ORIGIN` in `skyvern-frontend/.env` to its address, such as `https://skyvern.example.com`. Without it, logs don't load. If you run the web app from a source checkout, export these two variables in the shell that starts it.
 
 ### Kubernetes
 
 The repository has plain manifests in [`kubernetes-deployment/`](https://github.com/Skyvern-AI/skyvern/tree/main/kubernetes-deployment): a backend, a frontend, PostgreSQL, and a Traefik ingress. Fill in `backend/backend-secrets.yaml` (the same variables as `.env`) and `frontend/frontend-secrets.yaml`, then run `./k8s-deploy.sh`. Its README and [configuration](/reference/configuration#kubernetes) cover the API key, volumes, TLS, and scaling. The manifests have no authentication, so keep the cluster off the public internet.
+
+## Sign-in and access
+
+This section covers the open source install: the Docker Compose file and the Kubernetes manifests above. Other deployment packages can differ.
+
+The open source install has no sign-in screen, user accounts, roles or invitations. Its API server doesn't support signing in with OAuth, OIDC or SSO. The [Google OAuth client](#google-integrations) connects Google accounts to agents. It doesn't sign people in to Skyvern.
+
+**Several people can use one install.** They all work in the same organization and share its agents, runs, saved credentials and API key. Skyvern can't limit what one person sees or does.
+
+| Part | What protects it |
+|---|---|
+| API, port 8000 | Requests for agents, runs and credentials need the organization's API key or a browser session token |
+| Web app, port 8080 | Nothing. The UI server keeps the API key and gives each browser that opens the app a session token. Tokens last 60 minutes by default, and the app renews them. |
+| Artifact server, port 9090 | It serves screenshots, recordings and logs, and asks for no sign-in or key. Make the port reachable only from your private network or through a login proxy. |
+
+Anyone who can open the web app can view, change and run agents, and run them with your saved credentials. Control who can reach the web app and the artifact server.
+
+### Limit who can reach it
+
+- **Private network or VPN**: keep every Skyvern port reachable only from that network. Everyone on that network who can open the web app has full access.
+- **Proxy with a login**: put a reverse proxy that signs people in, for example with your company's SSO, in front of every Skyvern port. Block direct access to the ports, except to port 8000 from the UI server and from your own scripts. Skyvern doesn't read who signed in, so everyone the proxy lets in has the same access.
+
+With a login proxy, serve everything from one address. The web app doesn't send the proxy's login cookie with API requests to a different address. For `https://skyvern.example.com`, route these paths and pass them on unchanged:
+
+| Path | Port | Used for |
+|---|---|---|
+| `/api` and `/v1` | 8000 | API and live browser view. Allow WebSocket upgrades. |
+| `/artifact` | 9090 | Screenshots, recordings and logs that the artifact server serves |
+| Everything else | 8080 | Web app |
+
+Then set these for the web app, in `skyvern-frontend/.env` or `frontend/frontend-secrets.yaml`:
+
+```bash
+VITE_API_BASE_URL=https://skyvern.example.com/api/v1
+VITE_WSS_BASE_URL=wss://skyvern.example.com/api/v1
+VITE_ARTIFACT_API_BASE_URL=https://skyvern.example.com
+# The UI server calls the API directly, because it can't pass the proxy's login.
+# On Kubernetes, use http://skyvern-backend:8000/api/v1
+SKYVERN_API_BASE_URL=http://skyvern:8000/api/v1
+# The host names under which people open the web app, separated by commas
+VITE_ALLOWED_HOSTS=skyvern.example.com
+```
+
+Scripts and SDK clients send the API key in the `x-api-key` header and can't complete a login page. Let them reach port 8000 directly, over your private network only.
+
+In Skyvern Cloud, people sign in with their own accounts, and Admins [invite teammates and set their roles](/cloud/account#members).
 
 ## Set up an LLM provider
 
@@ -144,6 +189,14 @@ OLLAMA_SUPPORTS_VISION=true
 ```
 
 Set `OLLAMA_SUPPORTS_VISION=true` only for a model that reads images. Without it, Skyvern sends the model no screenshots and works from the page's elements alone, so a vision model gives better results on complex pages.
+
+Start Ollama with a larger context than its default. If Ollama already runs, stop it first:
+
+```bash
+OLLAMA_CONTEXT_LENGTH=64000 ollama serve
+```
+
+A Skyvern request often has 8,000 tokens or more. On a machine with less than 24 GiB of graphics memory, Ollama's default is 4,000, and it cuts or refuses a longer request. See [Ollama's page on context length](https://docs.ollama.com/context-length).
 
 **Any OpenAI-compatible endpoint** (LiteLLM, vLLM, LM Studio):
 
@@ -218,6 +271,37 @@ Skyvern doesn't block requests to internal addresses by default, so it reaches a
 <Warning>
 Whoever can start a task chooses the URLs Skyvern opens and fetches. If you share a server with people you don't trust, turn URL validation on.
 </Warning>
+
+## Code blocks
+
+[Code blocks](/reference/blocks#code) are on by default. On a self-hosted server, their Python runs in the server's own process.
+
+<Warning>
+Skyvern refuses some page operations in a Code block, but that doesn't make it a sandbox. Let only people you trust write Code blocks, or turn them off with `CODE_BLOCK_MODE=disabled`.
+</Warning>
+
+### Calls that are not supported
+
+From v1.0.60, a Code block that uses one of these calls fails with an error that says what is not supported.
+
+| Instead of | Use |
+|---|---|
+| `download.save_as(path)` | `name = await click_and_claim_download(page, selector)`. It clicks the element, saves the file with the run's downloaded files and returns its name. |
+| Reading or writing a file through `download.path()` | `result = await read_document_text(name)`, with the name from `click_and_claim_download`. On a self-hosted server, a name from `page.expect_download()` is not accepted. `result["text"]` is the text of a `.pdf`, `.txt`, `.csv` or `.json` file. For other types, use a [File Parser](/reference/blocks#file-parser) block. |
+| A file path in `page.set_input_files`, `locator.set_input_files`, `file_chooser.set_files` or `locator.drop` | `await attach_authorized_file(page, file, selector)`, where `file` is a `file_url` input or a download. Or pass the content: `{"name": "a.csv", "mimeType": "text/csv", "buffer": data}`. |
+| `path=` in `screenshot`, `pdf` or `storage_state` | The same call without `path`, which returns the content. |
+| `path=` in `add_script_tag`, `add_style_tag`, `add_init_script`, `route.fulfill` or `page.screencast.start` | The content itself, with `content=`, `script=` or `body=`. For `screencast.start`, leave `path` out. |
+| A file path in `page.context.set_storage_state` | The data itself: `{"cookies": [...], "origins": [...]}`. |
+| `page.context.browser` | `page` or `page.context`. |
+| `page.context.new_cdp_session(page)` | `page.evaluate(...)`. |
+| `route_from_har(...)` | `page.route(...)` with `route.fulfill(body=...)`. |
+| `page.context.tracing` | No replacement. |
+| `page.goto(...)` to an address that isn't a web address, such as `file:` or `chrome:` | A web address. |
+| Reading or changing the content of a tab that shows a browser page, an extension or a local file | No replacement. Its address, title, `goto(...)` and `close()` work. |
+| Setting an attribute of a page object, such as `page.x = 1` | A variable. |
+| Reading an object's attributes in a `match` pattern, unless the block defines the class itself | An `if` statement. |
+
+A `{{ }}` reference in the code can fill in a plain value only. See [Code](/reference/blocks#code).
 
 ## Google integrations
 
@@ -333,6 +417,8 @@ API paths start with `/v1/`. The older `/api/v1/` prefix serves only some endpoi
 
 ## Upgrade
 
+Back up the database before upgrading. Release notes are in the [changelog](/changelog).
+
 **Docker Compose:** the server runs database migrations on start.
 
 ```bash
@@ -341,7 +427,7 @@ docker compose pull
 docker compose up -d
 ```
 
-**pip:**
+**pip:** `skyvern init` runs the database migrations.
 
 ```bash
 pip install --upgrade "skyvern[server]"
@@ -349,9 +435,25 @@ skyvern init
 skyvern run server
 ```
 
-`skyvern init` runs the database migrations. Back up the database before upgrading. Release notes are in the [changelog](/changelog).
-
 If the API server and the web UI are separate deployments, as on Kubernetes, upgrade the API with or before the UI. A newer UI can call API paths that an older server does not serve.
+
+### Go back to an older version
+
+An older server doesn't know the newest database migrations, so it has to skip them.
+
+**Docker Compose:**
+
+1. In `docker-compose.yml`, set the tag of both Skyvern images to the older version, for example `v1.0.59`, and run `docker compose up -d`.
+2. If the server doesn't start, `docker compose logs skyvern` shows `Can't locate revision identified by '<version>'`. Add `ALLOWED_SKIP_DB_MIGRATION_VERSION=<version>` with that value to `.env`, and run `docker compose up -d` again.
+3. Before your next upgrade, remove that line and set both tags back to `latest`.
+
+**pip:** install the older version, for example `pip install "skyvern[server]==1.0.59"`, and start it with `skyvern run server`. Don't run `skyvern init`: with PostgreSQL, it stops at the newer database.
+
+If the older version doesn't work with the newer database, restore your backup from before the upgrade.
+
+### Older database containers
+
+A PostgreSQL container that quickstart started in version 1.0.59 or earlier also accepts connections from other machines. Docker can't change the port of an existing container. To move your data to a new one, email [support@skyvern.com](mailto:support@skyvern.com).
 
 ## Next
 

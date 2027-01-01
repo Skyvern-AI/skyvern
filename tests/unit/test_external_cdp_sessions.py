@@ -325,14 +325,27 @@ def _driver() -> tuple[SimpleNamespace, AsyncMock]:
             "wss://93.184.216.34:8443/devtools/browser/abc?session=S",
             b"GET /json/version ",
             None,
-            "wss://93.184.216.34:8443/devtools/browser/abc?session=S",
+            "wss://93.184.216.34:8443/devtools/browser/abc?session=S over 93.184.216.34",
         ),
     ],
     ids=["loopback_answer_keeps_query_token", "same_authority_keeps_userinfo", "reported_query_wins", "separate_host"],
 )
 async def test_the_dial_keeps_the_callers_credential_or_follows_a_separate_websocket_host(
-    endpoint: str, reported: str, request_line: bytes, auth: bytes | None, dialed: str
+    monkeypatch: pytest.MonkeyPatch,
+    endpoint: str,
+    reported: str,
+    request_line: bytes,
+    auth: bytes | None,
+    dialed: str,
 ) -> None:
+    async def pinned(url: str, *, connect_hosts: tuple[str, ...], **_: object) -> str:
+        return f"{url} over {connect_hosts[0]}"
+
+    async def relay(pw: Any, upstream: str, *, timeout_ms: float) -> Any:
+        return await pw.chromium.connect_over_cdp(upstream, timeout=timeout_ms)
+
+    monkeypatch.setattr("skyvern.webeye.cdp_retry.open_first_pinned_websocket", pinned)
+    monkeypatch.setattr("skyvern.webeye.cdp_retry._connect_over_relay", relay)
     requests: list[bytes] = []
     server = await _serve_discovery(
         lambda port: _json_reply({"webSocketDebuggerUrl": reported.format(port=port)}), requests
@@ -1070,7 +1083,7 @@ async def test_a_legacy_cancel_leaves_the_registration_leased_until_the_worker_r
 ) -> None:
     session_id = (await register_external(stack.client)).json()["browser_session_id"]
     generation = await begin_lease(stack.manager, session_id, "wr_a")
-    run = SimpleNamespace(workflow_run_id="wr_a", browser_session_id=session_id)
+    run = SimpleNamespace(workflow_run_id="wr_a", browser_session_id=session_id, status="running")
     route_app = SimpleNamespace(
         DATABASE=SimpleNamespace(
             workflow_runs=SimpleNamespace(get_workflow_run=AsyncMock(return_value=run)),

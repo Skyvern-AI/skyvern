@@ -18,6 +18,7 @@ import type { DocMetaIcon } from "./docFieldMap";
 import { docUrlHost, docUrlWithoutUserinfo } from "./docPromptUrl";
 import { yamlKey, type DocSettingRow } from "./docSettingsChips";
 import { docRequiredSettingKeys, docStepCaption } from "./docStepRegistry";
+import { DocChipRow } from "./DocChipRow";
 import { DocText } from "./DocText";
 import { WorkflowDocActionsContext } from "./WorkflowDocActionsContext";
 
@@ -52,7 +53,8 @@ export function DocStepMeta({
   return (
     <div
       data-doc-meta
-      className="mb-0.5 flex min-w-0 flex-wrap items-center gap-x-2 gap-y-1 text-[13.5px] leading-[1.55] text-muted-foreground"
+      // One row 6px under the title: long values truncate and tool chips fold into +N rather than wrapping.
+      className="mt-1.5 flex min-w-0 flex-nowrap items-center gap-x-2 gap-y-1 text-[13.5px] leading-[1.55] text-muted-foreground"
     >
       {rows.map((row, i) => {
         const Icon = ICONS[row.meta!.icon];
@@ -66,10 +68,12 @@ export function DocStepMeta({
               data-doc-meta-add={row.key}
               aria-label={`Add ${row.addLabel ?? row.label} to ${name}${needed ? " (required)" : ""}`}
               onClick={open}
-              className="inline-flex items-center gap-1.5 rounded-md border border-dashed border-border bg-slate-elevation1 py-0.5 pl-[7px] pr-[9px] text-[13px] text-muted-foreground outline-none hover:bg-muted focus-visible:ring-2 focus-visible:ring-ring"
+              className="inline-flex min-w-8 items-center gap-1.5 overflow-hidden whitespace-nowrap rounded-md border border-dashed border-border bg-slate-elevation1 py-0.5 pl-[7px] pr-[9px] text-[13px] text-muted-foreground outline-none hover:bg-muted focus-visible:ring-2 focus-visible:ring-ring"
             >
               {icon}
-              {row.addLabel ?? row.label}
+              <span className="min-w-0 truncate">
+                {row.addLabel ?? row.label}
+              </span>
               {needed && (
                 <span
                   aria-hidden
@@ -85,16 +89,24 @@ export function DocStepMeta({
         const url = row.meta!.icon === "url";
         const text = url ? docUrlHost(row.value) : row.value;
         const full = url ? docUrlWithoutUserinfo(row.value) : row.value;
-        const content = (
+        const tools =
+          row.key === "tools" ? row.value.split(", ").filter(Boolean) : null;
+        const content = tools ? (
+          <>
+            {icon}
+            <DocChipRow items={tools} focusable={!editable} />
+          </>
+        ) : (
           <>
             {icon}
             <span className="min-w-0 truncate">
-              <DocText value={text} />
+              <DocText value={text} className="whitespace-nowrap" />
             </span>
           </>
         );
-        const itemClass =
-          "inline-flex min-w-0 max-w-[min(100%,24rem)] items-center gap-1.5";
+        const itemClass = tools
+          ? "flex min-w-0 flex-1 items-center gap-1 text-left"
+          : "inline-flex min-w-[2.25rem] max-w-[min(100%,24rem)] shrink-[100] items-center gap-1.5 overflow-hidden";
         return (
           <Fragment key={row.key}>
             {i > 0 && !rows[i - 1]!.unset && (

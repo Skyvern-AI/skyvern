@@ -30,14 +30,14 @@ export interface SendEmailBlockYaml {
     transport?: Skyvern.EmailTransport;
     /** ID of a connected account with send permission. */
     credential_id?: string;
-    /** 'nango' sends from the connected account named by connection_id instead of credential_id. */
+    /** 'nango' is retired: a saved step that holds it still opens, but fails when it runs. */
     credential_source?: SendEmailBlockYaml.CredentialSource;
     connection_id?: string;
     /** Gmail message ID to reply to in its original thread; requires send and read permissions. */
     reply_to_message_id?: string;
-    /** Cc recipients. Only with transport 'gmail'. */
+    /** Addresses that get a copy. Gmail and Outlook only. */
     cc?: string[];
-    /** Bcc recipients. Only with transport 'gmail'. */
+    /** Addresses that get a copy the other recipients cannot see. Gmail and Outlook only. */
     bcc?: string[];
 }
 

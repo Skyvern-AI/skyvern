@@ -10,6 +10,7 @@ from skyvern.forge.sdk.routes import credentials  # noqa: F401
 from skyvern.forge.sdk.routes import custom_llms  # noqa: F401
 from skyvern.forge.sdk.routes import debug_sessions  # noqa: F401
 from skyvern.forge.sdk.routes import email_forwarding  # noqa: F401
+from skyvern.forge.sdk.routes import employees  # noqa: F401
 from skyvern.forge.sdk.routes import feedback  # noqa: F401
 from skyvern.forge.sdk.routes import integrations  # noqa: F401
 from skyvern.forge.sdk.routes import prompts  # noqa: F401
@@ -26,6 +27,10 @@ from skyvern.forge.sdk.routes import workflow_schedules  # noqa: F401
 from skyvern.forge.sdk.routes.streaming import cdp_input  # noqa: F401
 from skyvern.forge.sdk.routes.streaming import messages  # noqa: F401
 from skyvern.forge.sdk.routes.streaming import screenshot  # noqa: F401
+
+# isort: split
+# Its service loads `browser_sessions`, so an earlier import moves those routes in the public API document.
+from skyvern.forge.sdk.routes import browser_embeds  # noqa: F401
 
 # Workflow Copilot depends on openai-agents, imported as `agents`, which is
 # intentionally server-only.

@@ -14,7 +14,7 @@ import {
   CATEGORY_ORDER,
   TEMPLATE_CATEGORIES,
   categorizeTemplate,
-  popularityRank,
+  templateRank,
   type TemplateCategory,
 } from "./templateCatalog";
 import { cn } from "@/util/utils";
@@ -40,8 +40,8 @@ function WorkflowTemplates({ folderId }: { folderId?: string | null } = {}) {
         }))
         .sort(
           (a, b) =>
-            popularityRank(a.workflow.workflow_permanent_id) -
-              popularityRank(b.workflow.workflow_permanent_id) ||
+            templateRank(a.workflow.workflow_permanent_id) -
+              templateRank(b.workflow.workflow_permanent_id) ||
             a.index - b.index,
         ),
     [workflowTemplates],
@@ -140,9 +140,10 @@ function WorkflowTemplates({ folderId }: { folderId?: string | null } = {}) {
           <WorkflowTemplateCard
             key={workflow.workflow_permanent_id}
             title={workflow.title}
+            description={workflow.description}
             image={TEMPORARY_TEMPLATE_IMAGES[workflow.workflow_permanent_id]}
             category={category}
-            popular={popularityRank(workflow.workflow_permanent_id) === 0}
+            popular={templateRank(workflow.workflow_permanent_id) === 0}
             to={workflowEditorPath(
               workflow.workflow_permanent_id,
               studioEnabled,
@@ -168,10 +169,7 @@ function WorkflowTemplates({ folderId }: { folderId?: string | null } = {}) {
               if (!plainClick) return;
               event.preventDefault();
               createWorkflow.mutate({
-                ...convert(
-                  { ...workflow, title: `${workflow.title} (copy)` },
-                  { asNewWorkflow: true },
-                ),
+                ...convert(workflow, { asNewWorkflow: true }),
                 folder_id: folderId,
                 mask_secrets: true,
                 _via: TEMPLATE_VIA,

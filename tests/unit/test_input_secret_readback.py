@@ -277,19 +277,6 @@ async def test_fill_secret_fail_closed_survives_a_clear_that_cannot_run() -> Non
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize("text", [SECRET, SHORT_SECRET])
-async def test_fill_secret_recovers_drop_to_empty(text: str) -> None:
-    # An empty first read-back (the fill was rejected/dropped) triggers the atomic recovery for both a long
-    # and a short credential rather than silently submitting an empty field.
-    element = _make_secret_element(["", text])
-
-    result = await _fill(element, text=text, input_type="text")
-
-    assert result is None
-    element.input_clear.assert_awaited_once()
-
-
-@pytest.mark.asyncio
-@pytest.mark.parametrize("text", [SECRET, SHORT_SECRET])
 async def test_fill_secret_fails_when_persistently_empty(text: str) -> None:
     element = _make_secret_element(["", ""])
 

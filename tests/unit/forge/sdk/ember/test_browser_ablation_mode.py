@@ -5,7 +5,7 @@ from typing import Any
 from unittest.mock import AsyncMock, MagicMock
 
 import pytest
-from fastmcp.tools.tool import Tool as RegisteredTool
+from fastmcp.tools import Tool as RegisteredTool
 from jsonschema import Draft202012Validator
 from mcp.types import Tool as MCPTool
 
@@ -339,7 +339,7 @@ def test_surface_resolution_fails_on_missing_or_duplicate_names() -> None:
     with pytest.raises(ValueError, match="missing native tool names"):
         resolve_ember_tool_surface(
             mode=EmberEvalMode.BROWSER_ABLATION,
-            native_tools=[tool for tool in native if tool.name != "fill_credential_field"],
+            native_tools=[tool for tool in native if tool.name != "request_credential"],
             alias_map=aliases,
             overlays=overlays,
             registered_mcp_tools=_registered_browser_tools(aliases),

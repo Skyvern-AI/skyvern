@@ -99,7 +99,7 @@ function ScheduleDetailPage() {
   if (isLoading) {
     return (
       <div className="flex items-center justify-center py-20">
-        <ReloadIcon className="size-6 animate-spin text-slate-400" />
+        <ReloadIcon className="size-6 animate-spin text-muted-foreground" />
       </div>
     );
   }
@@ -107,7 +107,7 @@ function ScheduleDetailPage() {
   if (isError || !data) {
     const detail = getErrorDetail(error);
     return (
-      <div className="py-20 text-center text-sm text-red-400">
+      <div className="py-20 text-center text-sm text-destructive-text">
         Failed to load schedule details.
         {detail && (
           <span className="mt-1 block text-xs text-slate-500">{detail}</span>
@@ -244,18 +244,20 @@ function ScheduleDetailPage() {
           <ArrowLeftIcon className="size-4" />
         </Button>
         <div className="flex-1">
-          <h1 className="text-2xl font-normal text-slate-50">
+          <h1 className="text-2xl font-normal text-foreground">
             {schedule.name ?? workflowTitle}
           </h1>
           {schedule.description && (
-            <p className="text-sm text-slate-400">{schedule.description}</p>
+            <p className="text-sm text-muted-foreground">
+              {schedule.description}
+            </p>
           )}
           <p className="text-xs text-slate-500">
             {humanReadable} · {schedule.timezone}
           </p>
           <Link
             to={`/agents/${schedule.workflow_permanent_id}/runs`}
-            className="mt-1 inline-block text-xs text-slate-400 hover:text-slate-200 hover:underline"
+            className="mt-1 inline-block text-xs text-muted-foreground hover:text-foreground hover:underline dark:hover:text-slate-200"
             onClick={(e) => e.stopPropagation()}
           >
             {workflowTitle} runs →
@@ -279,7 +281,9 @@ function ScheduleDetailPage() {
         {/* Schedule Configuration */}
         <div className="rounded-lg border border-slate-700 p-4">
           <div className="mb-4 flex items-center justify-between">
-            <h3 className="text-sm text-slate-400">Schedule Configuration</h3>
+            <h3 className="text-sm text-muted-foreground">
+              Schedule Configuration
+            </h3>
             {!editing && !isOneTime && (
               <Button
                 variant="ghost"
@@ -366,19 +370,19 @@ function ScheduleDetailPage() {
           ) : (
             <div className="space-y-3">
               <div className="flex items-start justify-between">
-                <span className="text-sm text-slate-400">Frequency</span>
-                <span className="text-sm text-slate-50">{humanReadable}</span>
+                <span className="text-sm text-muted-foreground">Frequency</span>
+                <span className="text-sm text-foreground">{humanReadable}</span>
               </div>
               <div className="flex items-start justify-between">
-                <span className="text-sm text-slate-400">Timezone</span>
-                <span className="text-sm text-slate-50">
+                <span className="text-sm text-muted-foreground">Timezone</span>
+                <span className="text-sm text-foreground">
                   {schedule.timezone}
                 </span>
               </div>
               {schedule.run_at && (
                 <div className="flex items-start justify-between">
-                  <span className="text-sm text-slate-400">Runs at</span>
-                  <span className="text-sm text-slate-50">
+                  <span className="text-sm text-muted-foreground">Runs at</span>
+                  <span className="text-sm text-foreground">
                     {formatNextRun(
                       new Date(schedule.run_at),
                       schedule.timezone,
@@ -388,17 +392,17 @@ function ScheduleDetailPage() {
               )}
               {schedule.dispatch_status && (
                 <div className="flex items-start justify-between">
-                  <span className="text-sm text-slate-400">Status</span>
+                  <span className="text-sm text-muted-foreground">Status</span>
                   <DispatchStatusPill status={schedule.dispatch_status} />
                 </div>
               )}
               {schedule.dispatch_status === "fired" &&
                 schedule.workflow_run_id && (
                   <div className="flex items-start justify-between">
-                    <span className="text-sm text-slate-400">Run</span>
+                    <span className="text-sm text-muted-foreground">Run</span>
                     <Link
                       to={`/runs/${schedule.workflow_run_id}`}
-                      className="font-mono text-xs text-slate-50 hover:underline"
+                      className="font-mono text-xs text-foreground hover:underline"
                     >
                       {schedule.workflow_run_id}
                     </Link>
@@ -406,22 +410,24 @@ function ScheduleDetailPage() {
                 )}
               {schedule.cron_expression && (
                 <div className="flex items-start justify-between">
-                  <span className="text-sm text-slate-400">Cron</span>
-                  <code className="font-mono text-xs text-slate-50">
+                  <span className="text-sm text-muted-foreground">Cron</span>
+                  <code className="font-mono text-xs text-foreground">
                     {schedule.cron_expression}
                   </code>
                 </div>
               )}
               {firstRun && (
                 <div className="flex items-start justify-between">
-                  <span className="text-sm text-slate-400">First run</span>
-                  <span className="text-sm text-slate-50">
+                  <span className="text-sm text-muted-foreground">
+                    First run
+                  </span>
+                  <span className="text-sm text-foreground">
                     {formatNextRun(firstRun, schedule.timezone)}
                   </span>
                 </div>
               )}
               {scheduleCronTooFrequent && (
-                <div className="rounded border border-amber-600/40 bg-amber-900/20 px-2 py-1 text-xs text-amber-200">
+                <div className="rounded border border-amber-600/40 bg-amber-900/20 px-2 py-1 text-xs text-amber-800 dark:text-amber-200">
                   This schedule fires more often than the 5-minute minimum.
                   Saving any change requires updating its cron expression first.
                 </div>
@@ -433,21 +439,23 @@ function ScheduleDetailPage() {
         {/* Details + Upcoming Runs */}
         <div className="space-y-6">
           <div className="rounded-lg border border-slate-700 p-4">
-            <h3 className="mb-4 text-sm text-slate-400">Details</h3>
+            <h3 className="mb-4 text-sm text-muted-foreground">Details</h3>
             <div className="space-y-2">
               <div className="flex items-start justify-between">
-                <span className="text-sm text-slate-400">Created</span>
+                <span className="text-sm text-muted-foreground">Created</span>
                 <span
-                  className="text-sm text-slate-50"
+                  className="text-sm text-foreground"
                   title={basicTimeFormat(schedule.created_at)}
                 >
                   {basicLocalTimeFormat(schedule.created_at)}
                 </span>
               </div>
               <div className="flex items-start justify-between">
-                <span className="text-sm text-slate-400">Last Modified</span>
+                <span className="text-sm text-muted-foreground">
+                  Last Modified
+                </span>
                 <span
-                  className="text-sm text-slate-50"
+                  className="text-sm text-foreground"
                   title={basicTimeFormat(schedule.modified_at)}
                 >
                   {basicLocalTimeFormat(schedule.modified_at)}
@@ -458,7 +466,9 @@ function ScheduleDetailPage() {
 
           {hasUserFacingParameters(workflowParameters) && (
             <div className="rounded-lg border border-slate-700 p-4">
-              <h3 className="mb-4 text-sm text-slate-400">Agent Inputs</h3>
+              <h3 className="mb-4 text-sm text-muted-foreground">
+                Agent Inputs
+              </h3>
               <div className="space-y-2">
                 {workflowParameters
                   .filter(isScheduleParameter)
@@ -471,10 +481,10 @@ function ScheduleDetailPage() {
                         key={parameter.key}
                         className="flex items-start justify-between gap-4"
                       >
-                        <span className="font-mono text-xs text-slate-400">
+                        <span className="font-mono text-xs text-muted-foreground">
                           {parameter.key}
                         </span>
-                        <span className="max-w-[60%] truncate text-right text-xs text-slate-50">
+                        <span className="max-w-[60%] truncate text-right text-xs text-foreground">
                           {hasValue ? (
                             formatScheduleParameterValue(storedValue)
                           ) : parameter.default_value !== null &&
@@ -500,8 +510,10 @@ function ScheduleDetailPage() {
 
           {!isOneTime && (
             <div className="rounded-lg border border-slate-700 p-4">
-              <h3 className="mb-4 text-sm text-slate-400">Upcoming Runs</h3>
-              <p className="mb-2 text-xs text-slate-400">
+              <h3 className="mb-4 text-sm text-muted-foreground">
+                Upcoming Runs
+              </h3>
+              <p className="mb-2 text-xs text-muted-foreground">
                 Next {next_runs.length} runs
               </p>
               <div className="space-y-0.5">

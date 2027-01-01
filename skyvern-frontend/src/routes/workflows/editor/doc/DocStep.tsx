@@ -537,6 +537,9 @@ export function DocStepNumber({ number }: { number?: string }) {
   ) : null;
 }
 
+// The height of a step title's first line (text-lg, leading-snug), so items beside a wrapped title centre on it.
+export const FIRST_LINE = "flex h-[25px] shrink-0 items-center gap-2";
+
 export function DocStepHeader({
   node,
   editable,
@@ -557,7 +560,8 @@ export function DocStepHeader({
   return (
     <div>
       {/* The grip and the loop arrow are placed against this row, so they stay beside the number. */}
-      <div className="relative flex min-h-[26px] flex-wrap items-center gap-2">
+      {/* A wrapped title keeps the number, chip and controls on its first line. */}
+      <div className="relative flex min-h-[26px] flex-wrap items-start gap-2">
         {disclosure && (
           <button
             type="button"
@@ -580,21 +584,27 @@ export function DocStepHeader({
             />
           </button>
         )}
-        <DocStepNumber number={number} />
-        <DocTag
-          node={node}
-          place={editable ? place : undefined}
-          besideChevron={Boolean(disclosure)}
-        />
-        {extra}
-        <DocStepControls
-          node={node}
-          editable={editable}
-          showRunControl={showRunControl}
-          settings={false}
-        />
+        <span className={FIRST_LINE}>
+          <DocStepNumber number={number} />
+          <DocTag
+            node={node}
+            place={editable ? place : undefined}
+            besideChevron={Boolean(disclosure)}
+          />
+        </span>
+        <div className="min-w-0 flex-1 basis-24 [&_h3]:mt-0 [&_input]:mt-0">
+          <DocStepName node={node} editable={editable} />
+        </div>
+        <span className={FIRST_LINE}>
+          {extra}
+          <DocStepControls
+            node={node}
+            editable={editable}
+            showRunControl={showRunControl}
+            settings={false}
+          />
+        </span>
       </div>
-      <DocStepName node={node} editable={editable} />
     </div>
   );
 }
@@ -900,7 +910,8 @@ export function DocStepBody({
       />
       <div
         ref={lineContainer}
-        className="min-h-[1.55em] text-base font-normal leading-[1.55]"
+        // The step's text starts 10px below whatever sits above it: the title or the meta row.
+        className="mt-2.5 min-h-[1.55em] text-base font-normal leading-[1.55]"
         {...docImageDropProps(addFiles)}
         onFocus={(event) => {
           if (isCollapseControl(event.target) || menuActive.current) return;

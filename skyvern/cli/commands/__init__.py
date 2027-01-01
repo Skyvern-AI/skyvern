@@ -1,7 +1,8 @@
 import typer
+from rich.markup import render as render_markup
 
 from skyvern._cli_bootstrap import configure_cli_bootstrap_logging as _configure_cli_bootstrap_logging
-from skyvern.cli.lazy import LazyTyperGroup, register_lazy_command
+from skyvern.cli.lazy import LazyTyperGroup, _LazyPlaceholder, register_lazy_command
 
 _cli_logging_configured = False
 
@@ -26,15 +27,19 @@ register_lazy_command(
 )
 register_lazy_command("block", "skyvern.cli.block", "block_app", "Inspect and validate workflow block schemas.")
 register_lazy_command(
-    "credential", "skyvern.cli.credential", "credential_app", "MCP-parity credential commands (list/get/delete)."
+    "credential",
+    "skyvern.cli.credential",
+    "credential_app",
+    "List, show, and delete saved logins. To add one: skyvern credentials add",
 )
 register_lazy_command(
     "config",
     "skyvern.cli.config_command",
     "config_app",
     "Read and update organization settings (max_steps_per_run, webhook URL, retries, artifact URL expiry).",
+    install_extra="local",
 )
-register_lazy_command("workflow", "skyvern.cli.workflow", "workflow_app", "Workflow management commands.")
+register_lazy_command("workflow", "skyvern.cli.workflow", "workflow_app", "Create, run, and manage agents (workflows).")
 register_lazy_command(
     "schedule",
     "skyvern.cli.schedule_command",
@@ -46,7 +51,7 @@ register_lazy_command(
     "credentials",
     "skyvern.cli.credentials",
     "credentials_app",
-    "Secure credential management (use this for interactive `add`).",
+    "Save a login, a card, or a secret for your agents, and manage them.",
 )
 register_lazy_command("docs", "skyvern.cli.docs", "docs_app", "Open Skyvern documentation.")
 register_lazy_command("status", "skyvern.cli.status", "status_app", "Check if Skyvern services are running.")
@@ -55,22 +60,25 @@ register_lazy_command(
     "quickstart",
     "skyvern.cli.quickstart",
     "quickstart_app",
-    "One-command setup and start for Skyvern (combines init and run).",
+    "Set up and start Skyvern on your own computer.",
 )
 register_lazy_command(
     "browser",
     "skyvern.cli.commands.browser",
     "browser_app",
-    "Browser automation commands.",
+    "Open a browser and work in it.",
     install_extra="local",
 )
 register_lazy_command(
     "mcp", "skyvern.cli.mcp_commands", "mcp_app", "Switch local MCP client configs and manage optional saved profiles."
 )
-register_lazy_command("skill", "skyvern.cli.skill_commands", "skill_app", "Manage bundled skill reference files.")
+register_lazy_command("skill", "skyvern.cli.skill_commands", "skill_app", "Show or copy the guide for AI agents.")
 register_lazy_command("setup", "skyvern.cli.setup_commands", "setup_app", "Register Skyvern MCP with AI coding tools.")
 register_lazy_command(
-    "init", "skyvern.cli.init_command", "init_app_factory", "Interactively configure Skyvern and its dependencies."
+    "init",
+    "skyvern.cli.init_command",
+    "init_app_factory",
+    "Set up Skyvern on your own computer without starting it. It asks questions.",
 )
 register_lazy_command("doctor", "skyvern.cli.doctor", "doctor_app", "Check Skyvern installation health.")
 register_lazy_command(
@@ -85,9 +93,30 @@ register_lazy_command(
 # Main CLI app
 # ---------------------------------------------------------------------------
 
+# Typer prints everything after the first paragraph dim; [not dim] turns that off.
+_CLI_HELP = """[bold]Skyvern CLI: AI browser automation from your terminal.[/bold]
+
+[not dim][bold]Start with Skyvern Cloud[/bold]
+A person signs in once and adds a card. That starts the 14-day free trial.
+  skyvern login                    Sign in
+  skyvern browser session create   Open a cloud browser
+  skyvern browser run-task         Give it a job, with --url and --prompt
+  skyvern browser session close    Close it. An open browser uses credits.
+
+[bold]Work that repeats[/bold]
+  skyvern workflow create          Save the job as an agent, with --definition
+  skyvern workflow run             Run it, with --id
+
+[bold]For AI agents[/bold]
+  skyvern skill show skyvern       Which command fits which job
+  skyvern capabilities             Every command, as JSON
+  SKYVERN_NON_INTERACTIVE=1        Turns questions off
+
+Run Skyvern on your own computer: skyvern quickstart[/not dim]"""
+
 cli_app = typer.Typer(
     cls=LazyTyperGroup,
-    help=("""[bold]Skyvern CLI[/bold]\nManage and run your local Skyvern environment."""),
+    help=_CLI_HELP,
     no_args_is_help=True,
     rich_markup_mode="rich",
 )
@@ -112,12 +141,15 @@ def login_command(
         help="Frontend URL (e.g. http://localhost:8080 for local dev)",
     ),
     timeout: int = typer.Option(
-        300,
+        3600,
         "--timeout",
         help="Timeout in seconds waiting for browser authentication",
     ),
 ) -> None:
-    """Authenticate with Skyvern Cloud and save your API key."""
+    """Sign in to Skyvern in your browser and save an API key on this computer.
+
+    The first time, you also add a card. That starts your 14-day free trial. The key works for 90 days.
+    """
     from skyvern.cli.auth_command import login as _login  # noqa: PLC0415
 
     _login(base_url=base_url, timeout=timeout)
@@ -131,7 +163,7 @@ def signup_command(
         help="Frontend URL (e.g. http://localhost:8080 for local dev)",
     ),
     timeout: int = typer.Option(
-        300,
+        3600,
         "--timeout",
         help="Timeout in seconds waiting for browser authentication",
     ),
@@ -192,7 +224,9 @@ def _walk_command_tree(cmd: object, prefix: str = "", max_depth: int = 1, _curre
     import click as _click  # noqa: PLC0415
 
     name = prefix or getattr(cmd, "name", None) or "skyvern"
-    info: dict = {"name": name, "help": (getattr(cmd, "help", "") or "").strip()}
+    info: dict = {"name": name, "help": render_markup((getattr(cmd, "help", "") or "").strip(), emoji=False).plain}
+    if isinstance(cmd, _LazyPlaceholder):
+        info.update({"error": cmd.import_error} if cmd.import_error else {"install": cmd.install_command})
 
     options = []
     arguments = []

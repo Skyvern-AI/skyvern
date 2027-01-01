@@ -79,7 +79,7 @@ from skyvern.forge.sdk.workflow.service import (
 )
 from skyvern.schemas.browser_session_kind import BrowserSessionKind
 from skyvern.schemas.runs import ProxyLocation, ProxyLocationInput
-from skyvern.schemas.workflows import BlockStatus, WorkflowRetryPolicy
+from skyvern.schemas.workflows import BlockStatus, WorkflowRetryPolicy, WorkflowStatus
 from skyvern.webeye.browser_artifacts import BrowserArtifacts
 from skyvern.webeye.persistent_session_errors import BrowserSessionCreditAdmissionRefusal
 from skyvern.webeye.real_browser_manager import RealBrowserManager
@@ -126,6 +126,7 @@ def _execute_workflow(*, retry_policy: object | None = None) -> SimpleNamespace:
         workflow_permanent_id="wpid_test",
         title="Workflow",
         organization_id="o_test",
+        status=WorkflowStatus.published,
         generate_script_on_terminal=False,
         model=None,
         workflow_definition=SimpleNamespace(
@@ -146,6 +147,7 @@ def _execute_workflow_run(status: WorkflowRunStatus) -> SimpleNamespace:
         workflow_permanent_id="wpid_test",
         organization_id="o_test",
         created_by=None,
+        trigger_type=None,
         workflow_schedule_id=None,
         browser_session_id=None,
         browser_profile_id="bp_managed",
@@ -1575,6 +1577,7 @@ async def test_execute_workflow_persists_profile_when_only_finally_block_fails(
                     output_parameter_value=None,
                     sign_in_form_visible=False,
                     failure_category=None,
+                    codeblock_failure_kind=None,
                 ),
             )
         ),
@@ -4228,7 +4231,10 @@ async def test_a_post_run_elapsed_timeout_this_run_wrote_owns_the_diagnostic(
     async def parked(**_: Any) -> None:
         await asyncio.Event().wait()
 
-    monkeypatch.setattr(svc, "generate_script_if_needed", parked)
+    if deadline == "expires":
+        # An exhausted budget runs the finally block in its 300s after-limit window instead.
+        workflow.workflow_definition.finally_block_label = "cleanup"
+        monkeypatch.setattr(svc, "_execute_finally_block_if_configured", parked)
     _patch_browser_cleanup(monkeypatch, svc, [])
     _patch_finalize(monkeypatch, svc, [], newer)
     cleanup = AsyncMock()

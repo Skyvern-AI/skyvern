@@ -45,10 +45,24 @@ from skyvern.schemas.runs import (
 )
 from skyvern.schemas.webhooks import RunWebhookPreviewResponse, RunWebhookReplayResponse
 from skyvern.services import run_service, task_v2_service
-from skyvern.services.webhook_delivery import log_workflow_webhook_delivery_finalized
+from skyvern.services.webhook_delivery import (
+    WEBHOOK_DELIVERY_MAX_ATTEMPTS,
+    log_workflow_webhook_delivery_finalized,
+    workflow_webhook_payload_reducer,
+)
+from skyvern.services.webhook_headers import (
+    UnreadableWebhookHeaders,
+    WebhookHeadersConfig,
+    get_organization_webhook_headers,
+    headers_for_url,
+    merge_webhook_headers,
+)
+from skyvern.utils.secret_headers import mask_header_values
 from skyvern.utils.url_validators import redact_url_for_display, validate_fetch_url_with_resolved_ips
 
 LOG = structlog.get_logger()
+UNREADABLE_HEADERS_DETAIL = "The saved webhook headers cannot be read. Save them again."
+WEBHOOK_REPLAY_TIMEOUT_SECONDS = 60.0
 
 
 @dataclass
@@ -59,6 +73,13 @@ class _WebhookPayload:
     default_webhook_url: str | None
 
 
+async def get_webhook_headers_for_api(organization_id: str) -> WebhookHeadersConfig:
+    try:
+        return await get_organization_webhook_headers(organization_id)
+    except UnreadableWebhookHeaders:
+        raise SkyvernHTTPException(UNREADABLE_HEADERS_DETAIL, status_code=status.HTTP_409_CONFLICT) from None
+
+
 async def build_run_preview(
     organization_id: str, run_id: str, principal: RequestPrincipal | None = None
 ) -> RunWebhookPreviewResponse:
@@ -66,14 +87,18 @@ async def build_run_preview(
     principal = principal or get_request_principal()
     with browser_session_artifact_read(principal):
         payload = await _build_webhook_payload(organization_id=organization_id, run_id=run_id, principal=principal)
-    api_key = await _get_api_key(organization_id=organization_id)
+    api_key = await _get_signing_secret(organization_id=organization_id)
     signed_data = generate_skyvern_webhook_signature(payload=payload.payload, api_key=api_key)
+    custom_headers = {}
+    if payload.default_webhook_url:
+        config = await get_webhook_headers_for_api(organization_id)
+        custom_headers = headers_for_url(config, payload.default_webhook_url)
     return RunWebhookPreviewResponse(
         run_id=payload.run_id,
         run_type=payload.run_type,
         default_webhook_url=payload.default_webhook_url,
         payload=signed_data.signed_payload,
-        headers=signed_data.headers,
+        headers=merge_webhook_headers(signed_data.headers, mask_header_values(custom_headers) or {}),
     )
 
 
@@ -87,9 +112,7 @@ async def replay_run_webhook(
     """
     Send the webhook payload for a run to either the stored URL or a caller-provided override.
 
-    If `api_key` is provided, it will be used to sign the webhook payload instead of looking up the organization's
-    API key from the database. This is useful for endpoints that authenticate with an API key and want the replay
-    signature to match the caller-provided key.
+    `api_key`, the caller's key, signs the replay unless the server signs with the organization's default key.
     """
     workflow_run = await app.DATABASE.workflow_runs.get_workflow_run(
         workflow_run_id=run_id,
@@ -113,7 +136,7 @@ async def replay_run_webhook(
     principal = principal or get_request_principal()
     with browser_session_artifact_read(principal):
         payload = await _build_webhook_payload(organization_id=organization_id, run_id=run_id, principal=principal)
-    signing_key = api_key if api_key else await _get_api_key(organization_id=organization_id)
+    signing_key = await _get_signing_secret(organization_id=organization_id, caller_key=api_key)
     signed_data = generate_skyvern_webhook_signature(payload=payload.payload, api_key=signing_key)
 
     url_to_use: str | None = target_url if target_url else payload.default_webhook_url
@@ -123,14 +146,32 @@ async def replay_run_webhook(
 
     validated_url, resolved_ips = await _validate_target_url(url_to_use)
 
-    status_code, latency_ms, error = await _deliver_webhook(
-        url=validated_url,
-        payload=signed_data.signed_payload,
-        headers=signed_data.headers,
-        organization_id=organization_id,
-        run_id=run_id,
-        resolved_ips=resolved_ips,
+    config = await get_webhook_headers_for_api(organization_id)
+    custom_headers = headers_for_url(config, validated_url)
+    signed_payload, signature_headers = signed_data.signed_payload, signed_data.headers
+    reduce_payload = (
+        workflow_webhook_payload_reducer(run_id, signing_key)
+        if settings.WEBHOOK_REDUCE_PAYLOAD_ON_413 and payload.run_type == RunType.workflow_run
+        else None
     )
+    # The resend after a 413 is the one deliver_webhook_with_retries makes; every request shares one replay window.
+    deadline = perf_counter() + WEBHOOK_REPLAY_TIMEOUT_SECONDS
+    for attempt in range(WEBHOOK_DELIVERY_MAX_ATTEMPTS):
+        status_code, latency_ms, error = await _deliver_webhook(
+            url=validated_url,
+            payload=signed_payload,
+            headers=merge_webhook_headers(signature_headers, custom_headers),
+            organization_id=organization_id,
+            run_id=run_id,
+            resolved_ips=resolved_ips,
+            timeout_seconds=WEBHOOK_REPLAY_TIMEOUT_SECONDS if attempt == 0 else deadline - perf_counter(),
+        )
+        if status_code != 413 or reduce_payload is None or attempt == WEBHOOK_DELIVERY_MAX_ATTEMPTS - 1:
+            break
+        reduced = await reduce_payload(signed_payload)
+        if reduced is None or deadline - perf_counter() < 1.0:
+            break
+        signed_payload, signature_headers = reduced
 
     if (
         workflow_run is not None
@@ -169,8 +210,8 @@ async def replay_run_webhook(
         run_type=payload.run_type,
         default_webhook_url=payload.default_webhook_url,
         target_webhook_url=validated_url,
-        payload=signed_data.signed_payload,
-        headers=signed_data.headers,
+        payload=signed_payload,
+        headers=merge_webhook_headers(signature_headers, mask_header_values(custom_headers) or {}),
         status_code=status_code,
         latency_ms=latency_ms,
         error=error,
@@ -387,7 +428,9 @@ async def _build_workflow_payload(
             }
         )
     )
-    payload_dict.update(json.loads(run_response.model_dump_json(exclude={"run_request"})))
+    # A field that this answer was built without would replace the status answer's value with an empty default.
+    not_built = payload_dict.keys() - run_response.model_fields_set
+    payload_dict.update(json.loads(run_response.model_dump_json(exclude={"run_request"} | not_built)))
 
     return _WebhookPayload(
         run_id=workflow_run.workflow_run_id,
@@ -397,11 +440,11 @@ async def _build_workflow_payload(
     )
 
 
-async def _get_api_key(organization_id: str) -> str:
-    api_key_obj = await app.DATABASE.organizations.get_webhook_signing_api_key(organization_id)
-    if not api_key_obj or not api_key_obj.token:
+async def _get_signing_secret(organization_id: str, caller_key: str | None = None) -> str:
+    secret = await app.DATABASE.organizations.resolve_webhook_signing_secret(organization_id, caller_key)
+    if not secret:
         raise MissingApiKey()
-    return api_key_obj.token
+    return secret
 
 
 async def _deliver_webhook(
@@ -411,6 +454,7 @@ async def _deliver_webhook(
     organization_id: str | None = None,
     run_id: str | None = None,
     resolved_ips: tuple[str, ...] | None = None,
+    timeout_seconds: float = WEBHOOK_REPLAY_TIMEOUT_SECONDS,
 ) -> tuple[int | None, int, str | None]:
     start = perf_counter()
     status_code: int | None = None
@@ -421,7 +465,7 @@ async def _deliver_webhook(
             url=url,
             payload=payload,
             headers=headers,
-            timeout_seconds=60.0,
+            timeout_seconds=timeout_seconds,
             organization_id=organization_id,
             run_id=run_id,
             resolved_ips=resolved_ips,
@@ -429,7 +473,7 @@ async def _deliver_webhook(
         # Never return the receiver's body: with a caller-chosen URL it would echo back whatever that host serves.
         status_code = response.status_code
     except httpx.TimeoutException:
-        error = "Request timed out after 60 seconds."
+        error = f"Request timed out after {round(timeout_seconds, 1):g} seconds."
         LOG.warning("Webhook replay timed out", url=redact_url_for_display(url))
     except (httpx.NetworkError, httpx.ProxyError) as exc:
         error = f"Could not reach URL: {exc}"

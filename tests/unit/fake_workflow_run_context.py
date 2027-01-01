@@ -9,7 +9,7 @@ from __future__ import annotations
 
 from typing import Any
 
-from skyvern.forge.sdk.workflow.context_manager import BlockOutcome, WorkflowRunContext
+from skyvern.forge.sdk.workflow.context_manager import BlockOutcome, TrueCondition, WorkflowRunContext
 
 
 class FakeWorkflowRunContext:
@@ -25,9 +25,11 @@ class FakeWorkflowRunContext:
         self.values = dict(values)
         self.secrets = secrets or {}
         self.login_identifier_secret_ids: set[str] = set()
+        self.username_secret_ids: set[str] = set()
+        self.inherited_secret_input_placeholders: frozenset[str] = frozenset()
         self._platform_smtp_secret_ids: dict[str, str] = {}
         self.include_secrets_in_templates = include_secrets_in_templates
-        self._blocks_metadata: dict[str, dict[str, Any]] = {
+        self.blocks_metadata: dict[str, dict[str, Any]] = {
             label: dict(meta) for label, meta in (block_metadata or {}).items()
         }
 
@@ -39,6 +41,7 @@ class FakeWorkflowRunContext:
         self.browser_session_id: str | None = None
         self.workflow_run_outputs: dict[str, Any] = dict(workflow_run_outputs or {})
         self.block_outcomes: dict[str, BlockOutcome] = {}
+        self.true_condition: TrueCondition | None = None
         self.carried_block_labels: set[str] = set()
         self.succeeded_code_block_labels: set[str] = set()
         self.parameters: dict[str, Any] = {}
@@ -52,22 +55,16 @@ class FakeWorkflowRunContext:
     def get_powerbi_hop_refusal(self, block_label: str) -> str | None:
         return self._powerbi_hop_refusals.get(block_label)
 
-    def get_google_drive_hop_token(self, block_label: str) -> str | None:
-        return self.get_powerbi_hop_token(block_label)
-
-    def get_google_drive_hop_refusal(self, block_label: str) -> str | None:
-        return self.get_powerbi_hop_refusal(block_label)
-
     def get_block_metadata(self, label: str | None) -> dict[str, Any]:
         if not label:
             return {}
-        return dict(self._blocks_metadata.get(label, {}))
+        return dict(self.blocks_metadata.get(label, {}))
 
     def update_block_metadata(self, label: str, metadata: dict[str, Any]) -> None:
-        if label in self._blocks_metadata:
-            self._blocks_metadata[label].update(metadata)
+        if label in self.blocks_metadata:
+            self.blocks_metadata[label].update(metadata)
         else:
-            self._blocks_metadata[label] = dict(metadata)
+            self.blocks_metadata[label] = dict(metadata)
 
     def resolve_effective_workflow_system_prompt(self) -> str | None:
         return None
@@ -104,3 +101,6 @@ class FakeWorkflowRunContext:
     record_block_outcome = WorkflowRunContext.record_block_outcome
     get_block_outcome = WorkflowRunContext.get_block_outcome
     mask_secrets_in_data = WorkflowRunContext.mask_secrets_in_data
+    mask_secrets_in_output = WorkflowRunContext.mask_secrets_in_output
+    secrets_hidden_in_output = WorkflowRunContext.secrets_hidden_in_output
+    with_secret_inputs = WorkflowRunContext.with_secret_inputs

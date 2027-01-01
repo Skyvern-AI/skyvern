@@ -166,15 +166,23 @@ describe("Google OAuth credential scope helpers", () => {
 describe("credentialsWithActionFit", () => {
   it("puts each account's server fit on that account only", () => {
     const other = { ...baseCredential, id: "credential_2" };
-    const [first, second] = credentialsWithActionFit({
+    const { credentials, gmailOrganizeAvailable } = credentialsWithActionFit({
       credentials: [baseCredential, other],
       gmail_organize_available: true,
       action_fit: { credential_1: { "gmail.send_email": "no" } },
     });
+    const [first, second] = credentials;
+    expect(gmailOrganizeAvailable).toBe(true);
     expect(first?.action_fit).toEqual({ "gmail.send_email": "no" });
     expect(second?.action_fit).toBeUndefined();
     expect(first?.gmail_organize_available).toBe(true);
     expect(second?.gmail_organize_available).toBe(true);
+    expect(
+      credentialsWithActionFit({
+        credentials: [],
+        gmail_organize_available: false,
+      }),
+    ).toEqual({ credentials: [], gmailOrganizeAvailable: false });
   });
 });
 

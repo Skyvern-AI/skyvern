@@ -161,11 +161,14 @@ describe("RunBlockCard", () => {
         workflow_run_block_id: "wrb_3",
         label: "search_records",
         description: null,
+        output: { limit_reached: { name: "max_seconds", value: 1800 } },
       }),
     );
     expect(screen.queryByRole("button", { name: "Summary" })).toBeNull();
     expect(pressed("Prompt")).toBe("false");
     expect(screen.queryByText("Sign in")).toBeNull();
+    const warning = "Hit the 30-minute limit. The result may be incomplete.";
+    expect(screen.getByText(warning)).toBeTruthy();
     // Opening and closing Prompt before the summary arrives does not close it.
     fireEvent.click(screen.getByRole("button", { name: "Prompt" }));
     fireEvent.click(screen.getByRole("button", { name: "Prompt" }));
@@ -177,6 +180,7 @@ describe("RunBlockCard", () => {
       }),
     );
     expect(pressed("Summary")).toBe("true");
+    expect(screen.queryByText(warning)).toBeNull();
 
     // The pane unmounts the card while it shows Inputs or Outputs; a Summary
     // the user closed stays closed when the card comes back on that block.
@@ -192,7 +196,7 @@ describe("RunBlockCard", () => {
             activeItem={block}
             timeline={timelineFor(block)}
             runFinalized
-            summaryClosedBlockId={closedOn}
+            closedBlockId={closedOn}
           />
         </MemoryRouter>,
       );

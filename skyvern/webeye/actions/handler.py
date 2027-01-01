@@ -105,6 +105,7 @@ from skyvern.exceptions import (
     ScreenshotTargetClosed,
     ScrollMadeNoProgress,
     SecretInputMismatch,
+    SecretReadbackResult,
     SkyvernException,
     SkyvernHTTPException,
     SkyvernPageAnalysisTimeout,
@@ -125,6 +126,7 @@ from skyvern.forge.sdk.api.files import (
     normalize_download_identity,
     resolve_run_download_id,
     wait_for_download_finished,
+    wait_for_pending_renames,
 )
 from skyvern.forge.sdk.api.llm.api_handler_factory import (
     LLMAPIHandlerFactory,
@@ -149,6 +151,7 @@ from skyvern.forge.sdk.core.skyvern_context import (
     MultiFieldTotpAttempt,
     PendingFileChooserListener,
     SkyvernContext,
+    TypedCodeInParts,
     ensure_context,
 )
 from skyvern.forge.sdk.db.datetime_utils import naive_utc_now
@@ -174,6 +177,7 @@ from skyvern.forge.sdk.services.credentials import (
 from skyvern.forge.sdk.settings_manager import SettingsManager
 from skyvern.forge.sdk.trace import apply_context_attrs, traced, traced_span
 from skyvern.forge.sdk.workflow.block_goal_wrapping import unwrap_goal_fields
+from skyvern.forge.sdk.workflow.models.credential_release import CodeBlockCredentialReleaseError
 from skyvern.services import service_utils
 from skyvern.services.action_service import get_action_history
 from skyvern.services.run_cancellation import RunCancellation, read_run_cancellation
@@ -277,17 +281,19 @@ from skyvern.webeye.frame_documents import (
 )
 from skyvern.webeye.machine_file_inputs import input_files_for
 from skyvern.webeye.main_world_eval import evaluate_in_main_world
+from skyvern.webeye.native_downloads import native_downloads_for_context, new_downloads, suggested_download_name
 from skyvern.webeye.navigation import (
     ClickedPopupNavigation,
     SelfGetNavigation,
     SelfGetNavigationTarget,
     clear_task_nav_error_code,
+    explain_refused_redirect,
     read_download_navigation_target,
     record_task_nav_error_code,
     revalidate_redirect_chain,
 )
 from skyvern.webeye.real_browser_state import RealBrowserState, is_external_browser_state
-from skyvern.webeye.redacted_screen_mask import cover_opened_redacted_values, cover_typed_redacted_values
+from skyvern.webeye.redacted_screen_mask import cover_before_picture, cover_opened_redacted_values
 from skyvern.webeye.scraper.scraped_page import (
     CleanupElementTreeFunc,
     ElementTreeBuilder,
@@ -303,6 +309,8 @@ from skyvern.webeye.scraper.scraper import (
     structural_identity,
     trim_element_tree,
 )
+from skyvern.webeye.session_downloads import SessionDownloadWatch, deciding_downloads
+from skyvern.webeye.typed_logins import before_typing, check_new_account_password_site, record_typed_login
 from skyvern.webeye.utils.document import get_main_document_loader_id
 from skyvern.webeye.utils.dom import (
     COMMON_INPUT_TAGS,
@@ -471,6 +479,8 @@ DROPDOWN_SCAN_MAX_NEW_ELEMENTS = 5000
 DOWNLOAD_EVENT_ACTIVE_DIR_GRACE_SECONDS = 60
 DOWNLOAD_IN_FLIGHT_EXTENSION_MAX_SECONDS = 120
 DOWNLOAD_IN_FLIGHT_POLL_INTERVAL_SECONDS = 1.0
+# Each poll that sees a session download growing moves the deadline this far ahead, enough for the next poll.
+_GROWING_DOWNLOAD_EXTENSION_SECONDS = 10.0
 LARGE_DOWNLOAD_LOG_THRESHOLD_BYTES = 100 * 1024 * 1024
 # Synchronous FileDownloadBlock false-click start-signal detection window: how long to wait for a first local
 # download signal (a new .crdownload/final file) before giving up, so a legitimate non-download popup is not
@@ -688,6 +698,28 @@ async def _apply_secret_visual_mask_if_needed(
         return
     if is_secret_value or is_totp_value or is_totp_sequence or is_card_secret:
         await skyvern_element.apply_secret_visual_mask()
+
+
+async def _hide_typed_code_parts(
+    dom: DomUtil,
+    page: Page,
+    target: SkyvernElement,
+    typed_code: TypedCodeInParts,
+    part: str,
+    workflow_run_id: str | None,
+) -> None:
+    """Keep the boxes of a code that a person typed in the app out of later page reads and pictures. A page may spread a
+    whole code that is typed into one box over all of them."""
+    boxes = [target]
+    if part == typed_code.code:
+        for element_id in typed_code.part_sizes.keys() - {target.get_id()}:
+            with contextlib.suppress(Exception):
+                boxes.append(await dom.get_skyvern_element_by_id(element_id))
+    for box in boxes:
+        await box.mark_totp_box(page, len(typed_code.code))
+        await _apply_secret_visual_mask_if_needed(
+            box, workflow_run_id=workflow_run_id, is_secret_value=True, is_totp_value=False, is_card_secret=True
+        )
 
 
 async def _apply_active_element_secret_visual_mask_if_needed(
@@ -2174,7 +2206,7 @@ async def _settle_and_close_false_click_download(
                     candidate,
                     baseline_files=list_files_in_directory(download_dir, attempt_started_at=attempt_started_at),
                 )
-        if _local_download_signal_identities(download_dir, attempt_started_at=attempt_started_at) - signal_before:
+        if new_downloads(list_files_in_directory(download_dir, attempt_started_at=attempt_started_at), signal_before):
             file_signal_observed = True
         if observed_delta_pages and file_signal_observed:
             break
@@ -2192,15 +2224,13 @@ async def _settle_and_close_false_click_download(
     # whose normalized identity appeared since the pre-action baseline. Unrelated pre-existing partials in
     # the shared download dir are excluded, so a stalled older download cannot extend this action for
     # minutes. An already-settled new file leaves this set empty, so finalization returns without waiting.
-    new_identities = (
-        _local_download_signal_identities(download_dir, attempt_started_at=attempt_started_at) - signal_before
+    attributable_downloading = list(
+        new_downloads(
+            list_downloading_files_in_directory(download_dir, attempt_started_at=attempt_started_at), signal_before
+        )
     )
-    attributable_downloading = [
-        path
-        for path in list_downloading_files_in_directory(download_dir, attempt_started_at=attempt_started_at)
-        if _normalize_download_identity(path) in new_identities
-    ]
     downloaded_file_names, _ = await _finalize_download_artifacts(
+        context=page.context,
         download_dir=download_dir,
         task=task,
         list_files_before=list(signal_before),
@@ -2306,6 +2336,7 @@ async def _persist_captured_download(
 
 async def _finalize_download_artifacts(
     *,
+    context: BrowserContext,
     download_dir: Path,
     task: Task,
     list_files_before: list[str],
@@ -2339,8 +2370,11 @@ async def _finalize_download_artifacts(
                 "There're several long-time downloading files, these files might be broken",
                 downloading_files=exc.downloading_files,
             )
+    observer = native_downloads_for_context(context)
+    if observer is not None:
+        await wait_for_pending_renames(download_dir, observer.may_rename)
     list_files_after = await list_observed_download_files()
-    new_file_paths = set(list_files_after) - set(list_files_before)
+    new_file_paths = new_downloads(list_files_after, list_files_before)
     paths = _deduplicate_new_downloaded_file_paths(
         new_file_paths,
         workflow_run_id=task.workflow_run_id,
@@ -2639,8 +2673,12 @@ def _is_empty_duplicate_download_placeholder(file_path: str, non_empty_file_path
     Empty exports can be valid artifacts, so only remove a 0-byte file when a
     file carrying a browser duplicate suffix has the same extension and
     canonical stem as a non-empty local file, such as ``report_1.pdf`` next to
-    ``report.pdf``.
+    ``report.pdf``. A file that the download listener saved is a finished
+    download, so it stays.
     """
+    if suggested_download_name(file_path) is not None:
+        return False
+
     file_dir = os.path.dirname(file_path)
     file_stem, file_suffix = os.path.splitext(os.path.basename(file_path))
     if not _has_download_duplicate_suffix(file_stem):
@@ -2687,7 +2725,8 @@ def _deduplicate_new_downloaded_file_paths(
 
     seen_checksums: dict[str, str] = {}
     deduplicated_paths: list[str] = []
-    for fp in sorted(new_file_paths):
+    # A numbered copy has a longer name than its original, so the original of two equal files stays.
+    for fp in sorted(new_file_paths, key=lambda path: (len(path), path)):
         if not os.path.isfile(fp):
             deduplicated_paths.append(fp)
             continue
@@ -2746,12 +2785,14 @@ async def _screenshot_without_cursor(page: Page, **kwargs: Any) -> bytes:
         except Exception:
             pass
         try:
+            await cover_before_picture(page)
             return await page.screenshot(**kwargs)
         finally:
             try:
                 await SkyvernFrame.show_cursor_overlay(page)
             except Exception:
                 pass
+    await cover_before_picture(page)
     return await page.screenshot(**kwargs)
 
 
@@ -3712,6 +3753,8 @@ _NATIVE_FILL_TAGS = frozenset({"input", "textarea"})
 # these separators (e.g. "•••• ••••" / "****-****").
 _SECRET_MASK_CHARS = frozenset("•●·*∗＊")
 _SECRET_MASK_SEPARATORS = re.compile(r"[\s\-./]")
+# Digits with optional spaces or dashes. Decimals are left out: a field that shows "12.00" as "12" kept it all.
+_ID_NUMBER_RE = re.compile(r"[0-9][0-9 -]{0,30}[0-9]")
 
 
 def _exact_value_input_type(input_type: str | None) -> str:
@@ -3821,6 +3864,29 @@ def _secret_readback_matches(expected: str, actual_value: str | None) -> bool:
     return bool(actual_value) and actual_value == expected
 
 
+def _secret_readback_result(actual_value: str | None) -> SecretReadbackResult:
+    if actual_value is None:
+        return "not_confirmed"
+    return "changed_value" if actual_value else "stayed_empty"
+
+
+def _register_displayed_secret_best_effort(typed_value: str, displayed_value: str) -> None:
+    # Redaction matches a secret's exact text, and the scraper reads the punctuated form back from the page.
+    context = skyvern_context.current()
+    if context is None or not context.workflow_run_id:
+        return
+    try:
+        run_context = app.WORKFLOW_CONTEXT_MANAGER.get_workflow_run_context(context.workflow_run_id)
+        if displayed_value not in run_context.secrets.values():
+            run_context.register_secret_form(typed_value, displayed_value)
+    except Exception as exc:
+        LOG.warning(
+            "Failed to register a displayed credential for redaction",
+            workflow_run_id=context.workflow_run_id,
+            error_type=type(exc).__name__,
+        )
+
+
 def _is_navigation_teardown_error(exc: BaseException, engine_selection: BrowserEngineSelection | None) -> bool:
     # A read-back that races a form auto-submit sees the execution context torn down by navigation; the value
     # was accepted and submitted, so the caller treats it as success rather than a mismatch. Only THIS run's
@@ -3912,6 +3978,7 @@ async def _fill_secret_with_readback(
     engine_selection: BrowserEngineSelection | None = None,
     sequential_first: bool = False,
     readback_ignores_grouping: bool = False,
+    retry_empty_text_with_keys: bool = True,
 ) -> ActionFailure | None:
     # A credential entered across the fill/type seam can race a hardened field's caret restore and rotate the
     # value, or be dropped by a controlled field and truncate it, submitting a wrong/empty credential with no
@@ -3944,7 +4011,7 @@ async def _fill_secret_with_readback(
                 "Credential field drew no frame after it was focused; nothing was entered",
                 element_id=skyvern_element.get_id(),
             )
-            return ActionFailure(SecretInputMismatch())
+            return ActionFailure(SecretInputMismatch("not_confirmed"))
     # Keep the original document's handle: a locator can resolve into a replacement, even at the same URL.
     written_element = (
         await skyvern_element.get_element_handler(timeout=FRAME_SETTLE_TIMEOUT_SECONDS * 1000)
@@ -4003,13 +4070,25 @@ async def _fill_secret_with_readback(
         # grouping separators are dropped, so a reordered, truncated or otherwise altered value still mismatches.
         return _SECRET_MASK_SEPARATORS.sub("", value) if readback_ignores_grouping and value is not None else value
 
+    def _holds_grouped_value(value: str | None) -> bool:
+        # A login field can add punctuation to a saved number ("11122233344" -> "111.222.333-44"). This is checked
+        # besides exact equality, not instead of it: a saved value can have separators of its own.
+        if value is None or is_password or date_recovered or deferred_editing:
+            return False
+        if not _secret_readback_matches(readback_expected, _SECRET_MASK_SEPARATORS.sub("", value)):
+            return False
+        _register_displayed_secret_best_effort(readback_expected, value)
+        return True
+
     actual_value, navigated = await _read_back()
     if navigated:
         LOG.info("Credential field navigated after fill; treating as submitted", element_id=skyvern_element.get_id())
         return None
     # Exact equality first: a value that round-trips exactly is confirmed, even one made only of mask-like
     # characters -- so an all-"*" secret is a match, never misclassified as an unreadable mask.
-    if not _secret_readback_is_mismatch(readback_expected, _comparable(actual_value)):
+    if not _secret_readback_is_mismatch(readback_expected, _comparable(actual_value)) or _holds_grouped_value(
+        actual_value
+    ):
         return None
 
     if _secret_readback_is_unreadable_mask(actual_value, is_password=is_password):
@@ -4027,12 +4106,23 @@ async def _fill_secret_with_readback(
     # instead re-fills the canonical ISO atomically: the per-character seam hard-throws on a structured date
     # input and the locale text is not what the field accepts.
     await skyvern_element.refresh_locator_if_stale()
-    await skyvern_element.input_clear()
-    if date_recovered:
-        await skyvern_element.input_fill(text=readback_expected)
-        await skyvern_element.commit_input_value()
+    if (
+        retry_empty_text_with_keys
+        and input_type == "text"
+        and not sequential_first
+        and not deferred_editing
+        and not date_recovered
+        and actual_value == ""
+        and len(text) > TEXT_PRESS_MAX_LENGTH
+    ):
+        await skyvern_element.input_sequentially(text=text, clear_for_key_retry=True)
     else:
-        await skyvern_element.input_sequentially(text=text)
+        await skyvern_element.input_clear()
+        if date_recovered:
+            await skyvern_element.input_fill(text=readback_expected)
+            await skyvern_element.commit_input_value()
+        else:
+            await skyvern_element.input_sequentially(text=text)
     actual_value, navigated = await _read_back()
     if navigated:
         LOG.info(
@@ -4040,15 +4130,18 @@ async def _fill_secret_with_readback(
             element_id=skyvern_element.get_id(),
         )
         return None
-    if _secret_readback_matches(readback_expected, _comparable(actual_value)):
+    if _secret_readback_matches(readback_expected, _comparable(actual_value)) or _holds_grouped_value(actual_value):
         return None
+
+    readback_result = _secret_readback_result(actual_value)
 
     LOG.warning(
         "Secret input read-back mismatch after retry",
         element_id=skyvern_element.get_id(),
+        readback_result=readback_result,
     )
     await _clear_unverified_secret(skyvern_element)
-    return ActionFailure(SecretInputMismatch())
+    return ActionFailure(SecretInputMismatch(readback_result))
 
 
 def _caret_readback_eligible(*, tag_name: str, input_type: str | None, text: str, maxlength: str | None = None) -> bool:
@@ -4404,6 +4497,69 @@ async def _heal_truncated_freetext_input(
     return _freetext_mismatch_failure(
         FreeTextInputMismatch(element_id=skyvern_element.get_id(), intended_length=len(text))
     )
+
+
+def _leading_digits_kept(number: str, rendered: str | None) -> int:
+    digits = re.sub(r"[ -]", "", number)
+    kept = re.sub(r"[\s-]", "", rendered or "")
+    if len(kept) > len(digits) or any(
+        char != digit and char not in _SECRET_MASK_CHARS for char, digit in zip(kept, digits)
+    ):
+        return 0
+    return len(kept)
+
+
+async def _retype_id_number_cut_by_fill(
+    *,
+    skyvern_element: SkyvernElement,
+    tag_name: str,
+    text: str,
+    engine_selection: BrowserEngineSelection | None = None,
+) -> None:
+    # Some masked fields drop the end of a number that arrives without key presses.
+    if not _ID_NUMBER_RE.fullmatch(text):
+        return
+    observed, rendered = await _observe_input_value(
+        skyvern_element=skyvern_element, tag_name=tag_name, engine_selection=engine_selection
+    )
+    filled_digits = _leading_digits_kept(text, rendered) if observed else 0
+    # A cut at a space or dash can be the field's own format, such as a five-digit ZIP code.
+    if not filled_digits or not re.match(rf"(?:[ -]*[0-9]){{{filled_digits}}}[0-9]", text):
+        return
+    retyped_digits = 0
+    try:
+        await skyvern_element.refresh_locator_if_stale()
+        await skyvern_element.input_clear()
+        await skyvern_element.press_fill(text)
+        observed, retyped = await _observe_input_value(
+            skyvern_element=skyvern_element, tag_name=tag_name, engine_selection=engine_selection
+        )
+        if not observed:
+            return
+        retyped_digits = _leading_digits_kept(text, _SECRET_MASK_SEPARATORS.sub("", retyped or ""))
+    except Exception as exc:
+        LOG.warning(
+            "Could not type a number again key by key",
+            element_id=skyvern_element.get_id(),
+            error_type=type(exc).__name__,
+        )
+    LOG.info(
+        "Field kept only the start of a filled number; typed it again key by key",
+        element_id=skyvern_element.get_id(),
+        intended_length=len(text),
+        filled_digits=filled_digits,
+        retyped_digits=retyped_digits,
+    )
+    if retyped_digits <= filled_digits:
+        try:
+            await skyvern_element.refresh_locator_if_stale()
+            await skyvern_element.input_fill(text)
+        except Exception as exc:
+            LOG.warning(
+                "Could not put a filled number back",
+                element_id=skyvern_element.get_id(),
+                error_type=type(exc).__name__,
+            )
 
 
 def _select_option_target_value(option: SelectOption) -> str | None:
@@ -5743,6 +5899,7 @@ class ActionHandler:
                                 observed_after_persist = await list_false_click_files()
                                 baseline = [path for path in observed_after_persist if path != str(persisted.path)]
                                 names, _ = await _finalize_download_artifacts(
+                                    context=page.context,
                                     download_dir=download_dir,
                                     task=task,
                                     list_files_before=baseline,
@@ -6030,6 +6187,13 @@ class ActionHandler:
         local_download_baseline = list_files_in_directory(download_dir, attempt_started_at=attempt_started_at)
         session_download_baseline = await _list_session_downloads(include_partial=True)
         session_observed = bool(task.browser_session_id) and session_download_baseline is not None
+        session_downloads: SessionDownloadWatch | None = None
+        if cell_downloads and task.browser_session_id and task.organization_id and run_id:
+            session_downloads = SessionDownloadWatch(task.organization_id, task.browser_session_id, run_id)
+            await session_downloads.start()
+        session_download_error: SkyvernException | None = None
+        # Kept apart, because the file can still arrive another way after the browser ended one download.
+        cut_download_error: SkyvernException | None = None
         signal_file_identities_before = {
             _download_signal_identity(file) for file in local_download_baseline + (session_download_baseline or [])
         }
@@ -6207,9 +6371,29 @@ class ActionHandler:
                         "Checking if there is any new files after click",
                         download_dir=download_dir,
                     )
-                    async with asyncio.timeout(download_wait_hard_timeout_seconds):
+                    async with asyncio.timeout(download_wait_hard_timeout_seconds) as download_wait_limit:
                         while True:
                             _poll_iterations += 1
+                            session_download_growing = False
+                            if session_downloads is not None:
+                                for download in deciding_downloads(await session_downloads.read())[:1]:
+                                    session_download_growing = download.growing
+                                    if download.cut_short:
+                                        cut_download_error = download.error
+                                    elif download.refusal:
+                                        session_download_error = download.error
+                                if session_download_error is not None:
+                                    break
+                            if session_download_growing:
+                                extended_deadline = min(
+                                    download_wait_started_at + _download_completion_timeout,
+                                    time.monotonic() + _GROWING_DOWNLOAD_EXTENSION_SECONDS,
+                                )
+                                if extended_deadline > download_wait_deadline:
+                                    download_wait_deadline = extended_deadline
+                                    download_wait_limit.reschedule(
+                                        asyncio.get_running_loop().time() + _remaining_download_wait_seconds()
+                                    )
                             if download_event.done() and captured_download is None:
                                 captured_download = download_event.result()
                                 download_event_captured = True
@@ -6304,9 +6488,7 @@ class ActionHandler:
 
                             list_files_after = await _list_download_signal_files()
                             sampler.start_if_partial_seen(list_files_after)
-                            local_signal_delta = {
-                                _download_signal_identity(file) for file in list_files_after
-                            } - signal_file_identities_before
+                            local_signal_delta = new_downloads(list_files_after, signal_file_identities_before)
 
                             # Only reach for the provider when no local artifact already accounts for this
                             # action. An existing CDP/local/session file is authoritative, so polling the
@@ -6335,6 +6517,9 @@ class ActionHandler:
                                     download_signal_poll_iterations=download_signal_poll_iterations,
                                 )
                                 download_triggered = True
+                                break
+
+                            if cut_download_error is not None:
                                 break
 
                             if (
@@ -6379,11 +6564,11 @@ class ActionHandler:
                                 download_event_fallback_failed = True
                                 break
                             elapsed_since_action = time.monotonic() - download_wait_started_at
-                            if elapsed_since_action >= download_wait_hard_timeout_seconds:
+                            if time.monotonic() >= download_wait_deadline:
                                 raise asyncio.TimeoutError
 
                             if not download_signal_observed and elapsed_since_action >= no_signal_grace_seconds:
-                                if xhr_capture.has_in_flight_requests:
+                                if xhr_capture.has_in_flight_requests or session_download_growing:
                                     download_wait_extended_for_in_flight_request = True
                                 else:
                                     LOG.warning(
@@ -6427,7 +6612,19 @@ class ActionHandler:
                         elapsed_seconds=time.monotonic() - download_wait_started_at,
                     )
 
-            if not download_triggered:
+            if (
+                not download_triggered
+                and session_downloads is not None
+                and session_download_error is None
+                and cut_download_error is None
+            ):
+                for download in deciding_downloads(await session_downloads.read())[:1]:
+                    if download.cut_short:
+                        cut_download_error = download.error
+                    else:
+                        session_download_error = download.error
+
+            if not download_triggered and session_download_error is None:
                 if await _drain_and_move_staged_xhr(xhr_fallback_moved_paths, _remaining_download_wait_seconds()):
                     download_triggered = True
 
@@ -6446,7 +6643,12 @@ class ActionHandler:
 
             # The click can leave the PDF in a frame, of this tab or one it opened, that the browser neither shows
             # nor downloads; skipped after page replacement, which destroyed the click's documents.
-            if not download_triggered and not working_page_replaced_after_close and frame_documents is not None:
+            if (
+                not download_triggered
+                and session_download_error is None
+                and not working_page_replaced_after_close
+                and frame_documents is not None
+            ):
                 try:
                     saved_document = await save_unshown_document(
                         frame_documents, frame_documents_marker, page, download_dir, accept_bytes=looks_like_pdf
@@ -6472,6 +6674,7 @@ class ActionHandler:
             # DOM and the bytes may still be fetched; a download that reached the click's tabs is the file instead.
             if (
                 not download_triggered
+                and session_download_error is None
                 and not working_page_replaced_after_close
                 and not (frame_documents and frame_documents.downloads_since(frame_documents_marker, page))
             ):
@@ -6501,7 +6704,9 @@ class ActionHandler:
                 # No file arrived. Any passively observed server 5xx is stamped once in the finally
                 # block after the observer is disabled and drained, so a request admitted before the
                 # wait ended but resolved during teardown is still credited.
-                if action.errors:
+                if (not_saved := session_download_error or cut_download_error) is not None:
+                    results[-1] = ActionFailure(not_saved, download_triggered=False)
+                elif action.errors:
                     results[-1] = ActionFailure(
                         Exception("; ".join(error.reasoning for error in action.errors)),
                         download_triggered=False,
@@ -6538,8 +6743,7 @@ class ActionHandler:
                             # copy here. The listing is done only when a provider is attached, so the
                             # legacy no-provider path issues no extra directory read.
                             local_signal_accounts_for_action = bool(
-                                {_download_signal_identity(file) for file in await _list_download_signal_files()}
-                                - signal_file_identities_before
+                                new_downloads(await _list_download_signal_files(), signal_file_identities_before)
                             )
                             if not local_signal_accounts_for_action:
                                 await _provider_poll_and_measure(
@@ -6554,6 +6758,7 @@ class ActionHandler:
                                     measure=False,
                                 )
                         downloaded_file_names, new_file_paths = await _finalize_download_artifacts(
+                            context=page.context,
                             download_dir=download_dir,
                             task=task,
                             list_files_before=list_files_before,
@@ -7272,6 +7477,10 @@ async def _refresh_stale_web_action_before_dispatch(
     # output and passed to post_action_execution -- the original object never lingers as stale/pending.
     # The owner loop's duplicate-id chain and ordering were already computed from the planned ids
     # before dispatch, so this does not alter action-list ordering or failure policy.
+    context = skyvern_context.current()
+    in_parts = context.typed_codes_in_parts.get(action.task_id or "") if context else None
+    if in_parts is not None and action.element_id in in_parts.part_sizes:
+        in_parts.part_sizes[fresh_element_id] = in_parts.part_sizes.pop(action.element_id)
     action.element_id = fresh_element_id
     # Armed inputs retain the planning cache identity; fresh hashes could expose autofilled digits.
     totp_armed = bool(action.totp_timing_info and action.totp_timing_info.get("is_totp_sequence"))
@@ -8790,6 +8999,13 @@ async def handle_sequential_click_for_dropdown(
         LOG.info("No new interactable elements found, exiting the sequential click logic")
         return None
 
+    if len(new_interactable_element_ids) == 1:
+        only_element = scraped_page_after_open.id_to_element_dict[new_interactable_element_ids[0]]
+        # A next page at the same address with a list and one link looks like a menu whose only entry is that link.
+        if only_element.get("tagName") == "a" and only_element.get("attributes", {}).get("href"):
+            LOG.info("The only new interactable element is a link, exiting the sequential click logic")
+            return None
+
     # Settle what the click revealed before spending an LLM call on it. This walk is DOM-only, and
     # a click that opened no menu returns below either way -- so running the goal check first could
     # not change that outcome, only the bill. The check itself is unchanged for menus that do open:
@@ -9320,6 +9536,7 @@ async def _fill_multi_field_totp_group(
                     is_secret_value=True,
                     is_totp_value=False,
                     is_totp_sequence=True,
+                    is_card_secret=app.WORKFLOW_CONTEXT_MANAGER.is_card_secret_text(task.workflow_run_id, code),
                 ),
                 timeout=_MULTI_FIELD_TOTP_OPERATION_TIMEOUT_SECONDS,
             )
@@ -9415,6 +9632,7 @@ async def _fill_multi_field_totp_group(
 
         page_url_before_stream = _multi_field_totp_page_url(page)
         await elements[0].focus()
+        record_typed_login(elements[0].get_frame(), code)
         try:
             await asyncio.wait_for(page.keyboard.type(code), timeout=_MULTI_FIELD_TOTP_OPERATION_TIMEOUT_SECONDS)
             stream_completed = True
@@ -10124,6 +10342,10 @@ async def _handle_input_text_action(
         ):
             return [_external_otp_reentry_refused()]
         resolved_hint = code
+    in_parts = context.typed_codes_in_parts.get(task.task_id) if context else None
+    typed_code_part = in_parts.real_part(action.text, action.element_id) if in_parts else None
+    if typed_code_part is not None:
+        resolved_hint = typed_code_part
     if not action.element_id:
         # This is a CUA type action
         text_result = (
@@ -10167,7 +10389,7 @@ async def _handle_input_text_action(
         if computer_surface is not None:
             await computer_surface.type_text(cua_text)
         else:
-            await cover_typed_redacted_values(page, None, cua_text)
+            await before_typing(page, None, cua_text)
             await EventStrategyFactory.type_text(page, None, cua_text)
         return [ActionSuccess()]
 
@@ -10201,7 +10423,9 @@ async def _handle_input_text_action(
             text = text_result
         current_text_target = text_result
         is_secret_value = is_totp_candidate or resolved_hint is not None or is_totp_value or text != action.text
-        is_card_secret = _is_card_secret_parameter(task, action.text, resolved_to_a_secret=is_secret_value)
+        is_card_secret = typed_code_part is not None or _is_card_secret_parameter(
+            task, action.text, resolved_to_a_secret=is_secret_value
+        )
 
     if is_multi_field_totp:
         action.set_has_mini_agent()
@@ -10220,6 +10444,8 @@ async def _handle_input_text_action(
     dom = DomUtil(scraped_page, page)
     action_phase.mark_action_phase(ActionPhase.RESOLVE_ELEMENT)
     skyvern_element = await dom.get_skyvern_element_by_id(action.element_id)
+    if in_parts is not None and typed_code_part is not None:
+        await _hide_typed_code_parts(dom, page, skyvern_element, in_parts, typed_code_part, task.workflow_run_id)
 
     # Normalize a wrapper target -- a visible <div>/<iframe> whose real editable <input> is nested one
     # frame deeper (e.g. cross-origin card-entry widgets) -- to that input so the pipeline below runs
@@ -10237,6 +10463,15 @@ async def _handle_input_text_action(
             if retargeted_element is not None:
                 skyvern_element = retargeted_element
                 can_input_text = True
+    if typed_code_part is None and app.WORKFLOW_CONTEXT_MANAGER.is_typed_code(task.workflow_run_id, text):
+        # Later page reads and saved actions then hold no value for this field.
+        await skyvern_element.mark_totp_box(page, len(text))
+
+    try:
+        # Raised further down, a refusal would be taken for an error after the typing and reported as a success.
+        await check_new_account_password_site(skyvern_element.get_frame(), skyvern_element.get_locator(), text)
+    except CodeBlockCredentialReleaseError as refusal:
+        return [ActionFailure(refusal)]
 
     engine_selection = resolve_engine_selection_for_task(task, app.BROWSER_MANAGER)
     action_phase.mark_action_phase(ActionPhase.FRAME_CREATE)
@@ -10955,6 +11190,7 @@ async def _handle_input_text_action(
                 maxlength=totp_maxlength,
                 engine_selection=engine_selection,
                 readback_ignores_grouping=True,
+                retry_empty_text_with_keys=False,
             )
             if totp_failure is not None:
                 return [totp_failure]
@@ -11157,6 +11393,13 @@ async def _handle_input_text_action(
                         ):
                             raise
                         return [ActionSuccess()]
+                    if tag_name == InteractiveElement.INPUT and not is_contenteditable and not is_secret_value:
+                        await _retype_id_number_cut_by_fill(
+                            skyvern_element=skyvern_element,
+                            tag_name=tag_name,
+                            text=text,
+                            engine_selection=engine_selection,
+                        )
                 else:
                     await skyvern_element.input_sequentially(text=text)
                     # The residual per-character seam can lose a leading prefix or lay the value down reordered on a
@@ -11499,6 +11742,35 @@ def _find_similar_url_in_text(candidate_url: str, text: str) -> str | None:
     return matched
 
 
+def _complete_cut_url(url: str, text: str) -> str:
+    """Return the whole URL from ``text`` when ``url`` is only its beginning."""
+    start = url.rstrip("?&")
+    decoded_start = urllib.parse.unquote(start)
+    if not start.startswith(("http://", "https://")) or (decoded_start != start and decoded_start in text):
+        return url
+    places = [word.partition(start) for word in re.split(r"[\s\"<>\\`|]+", text) if start in word]
+    # In the query of another link, what follows can belong to that link.
+    missing_ends = {"" if "?" in before else end.rstrip(".,:;!?*)]}'_~") for before, _, end in places}
+    if not missing_ends or "" in missing_ends:
+        return url
+    missing_end = next(iter(missing_ends))
+    name, value = r"[\w.~%-]+=", r"[\w.~%=+/:@-]*"
+    # A longer path names another file, so a copy without a query gets a whole query or nothing.
+    # A period or colon and one capitalized word can be the next sentence, glued to a whole link.
+    first = r"(?![.:][A-Z][a-z]*$)" if "?" in start else rf"\?{name}"
+    if (
+        len(missing_ends) == 1
+        and "://" not in missing_end
+        and re.fullmatch(rf"{first}{value}(?:&{name}{value})*", missing_end, re.ASCII)
+    ):
+        return start + missing_end
+    LOG.warning(
+        "LLM-returned file_url is only the beginning of a user-provided URL and is not completed",
+        possible_ends=len(missing_ends),
+    )
+    return url
+
+
 async def _wait_for_upload_processing(page: Page, engine_selection: BrowserEngineSelection | None = None) -> None:
     """Wait for page readiness signals after a file upload.
 
@@ -11549,14 +11821,16 @@ async def handle_upload_file_action(
     # In order to make sure we don't log the secret value, we log the action with the original value action.file_url
     # ************************************************************************************************************** #
     file_url = get_actual_value_of_parameter_if_secret_with_task(task, action.file_url)
+    # The address can be any site's, so a password that v3 made stays a placeholder in it.
+    file_url = skyvern_context.redact_new_account_passwords(file_url)
     decoded_url = urllib.parse.unquote(file_url)
+    user_sources = f"{task.navigation_goal or ''}\n{task.navigation_payload or ''}"
     if (
         file_url not in str(task.navigation_payload)
         and file_url not in str(task.navigation_goal)
         and decoded_url not in str(task.navigation_payload)
         and decoded_url not in str(task.navigation_goal)
     ):
-        user_sources = f"{task.navigation_goal or ''}\n{task.navigation_payload or ''}"
         recovered_url = _find_similar_url_in_text(file_url, user_sources) or _find_similar_url_in_text(
             decoded_url, user_sources
         )
@@ -11574,6 +11848,15 @@ async def handle_upload_file_action(
                 file_url=action.file_url,
             )
             return [ActionFailure(ImaginaryFileUrl(action.file_url))]
+
+    whole_url = _complete_cut_url(file_url, user_sources)
+    if whole_url != file_url:
+        LOG.warning(
+            "LLM-returned file_url lacks the end of a user-provided URL; using the whole URL",
+            action=action,
+            missing_chars=len(whole_url) - len(file_url),
+        )
+        file_url = whole_url
 
     dom = DomUtil(scraped_page=scraped_page, page=page)
     skyvern_element = await dom.get_skyvern_element_by_id(action.element_id)
@@ -11674,7 +11957,9 @@ async def handle_download_file_action(
             # the URL is usally requiring login credentials/cookides, so we should use browser navigation to access the URL instead of downloading the file directly
             validated_url = await asyncio.to_thread(validate_fetch_url, action.download_url)
             try:
-                response = await page.goto(validated_url, timeout=settings.BROWSER_LOADING_TIMEOUT_MS)
+                response = await explain_refused_redirect(
+                    page.goto(validated_url, timeout=settings.BROWSER_LOADING_TIMEOUT_MS), validate_fetch_url, page
+                )
             except Exception as e:
                 error = str(e)
                 # some cases use this method to download a file. but it will be redirected away soon
@@ -12758,6 +13043,12 @@ async def handle_paste_text_action(
         await handler_utils.keypress(page, ["Escape"])
         await handler_utils.keypress(page, ["ctrl", "Home"])
 
+    try:
+        # Before the text is on the clipboard, which the page can read.
+        await check_new_account_password_site(page, None, paste_text)
+    except CodeBlockCredentialReleaseError as refusal:
+        return [ActionFailure(refusal)]
+
     # Canvas grid editors expose no per-cell DOM, so cell-by-cell typing truncates.
     # Set the clipboard and paste so a tab/newline-separated block fills the grid in one atomic operation.
     # Grant only clipboard write and scope it to this page's origin; skip when no origin can be determined
@@ -12780,7 +13071,7 @@ async def handle_paste_text_action(
         except Exception as e:
             LOG.info("paste_text: clipboard write unavailable on this page", exc_info=True)
             return [ActionFailure(e)]
-        await cover_typed_redacted_values(page, None, paste_text)
+        await before_typing(page, None, paste_text)
         try:
             await handler_utils.keypress(page, ["ControlOrMeta", "v"])
         finally:
@@ -12896,7 +13187,9 @@ async def handle_goto_url_action(
     validated_url = await asyncio.to_thread(validate_fetch_url, action.url)
     cover_opened_redacted_values(page, validated_url)
     try:
-        response = await page.goto(validated_url, timeout=settings.BROWSER_LOADING_TIMEOUT_MS)
+        response = await explain_refused_redirect(
+            page.goto(validated_url, timeout=settings.BROWSER_LOADING_TIMEOUT_MS), validate_fetch_url, page
+        )
         await revalidate_redirect_chain(response, validate_fetch_url, page.goto)
     except Exception as navigation_error:
         await record_task_nav_error_code(task.task_id, navigation_error, url=validated_url)
@@ -13150,7 +13443,7 @@ def get_actual_value_of_parameter_if_secret(workflow_run_id: str, parameter: str
             current_context = skyvern_context.current()
             if current_context is not None:
                 current_context.active_credential_parameter_key = credential_parameter_key
-    return secret_value if secret_value is not None else parameter
+    return secret_value if secret_value is not None else skyvern_context.show_new_account_passwords(parameter)
 
 
 def _find_credential_key_for_embedded_placeholders(workflow_run_context: Any, parameter: str) -> str | None:
@@ -13298,7 +13591,10 @@ async def chain_click(
     LOG.info("Chain click starts", action=action, locator=locator, sampling=True)
     file = pending_upload_files or []
     if not file and action.file_url:
-        file_url = get_actual_value_of_parameter_if_secret_with_task(task, action.file_url)
+        file_url = action.file_url
+        # The address is fetched as the model wrote it. Only one placeholder as the whole address is filled in.
+        if file_url in app.WORKFLOW_CONTEXT_MANAGER.registered_placeholder_ids_for_run(task.workflow_run_id):
+            file_url = get_actual_value_of_parameter_if_secret_with_task(task, file_url)
         try:
             file = await handler_utils.download_file(file_url, action.model_dump(), task.organization_id)
         except handler_utils.UploadFileDownloadError as exc:
@@ -18225,7 +18521,7 @@ def _match_user_defined_error_from_reasoning(
 
 
 async def extract_user_defined_errors(
-    task: Task, step: Step, scraped_page: ScrapedPage, reasoning: str | None = None
+    task: Task, step: Step, scraped_page: ScrapedPage, reasoning: str | None = None, match_reasoning: bool = True
 ) -> list[UserDefinedError]:
     action_history = await get_action_history(task=task, current_step=step)
     scraped_page_refreshed = await scraped_page.refresh(draw_boxes=False)
@@ -18257,6 +18553,6 @@ async def extract_user_defined_errors(
             dropped_count=len(dropped),
             allowed_codes_count=len(task.error_code_mapping or {}),
         )
-    if not kept and reasoning:
+    if match_reasoning and not kept and reasoning:
         return _match_user_defined_error_from_reasoning(task=task, step=step, reasoning=reasoning)
     return kept

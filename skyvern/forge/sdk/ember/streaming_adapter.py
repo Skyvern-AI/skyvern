@@ -17,8 +17,9 @@ from typing import TYPE_CHECKING, Any
 
 import structlog
 from agents import Agent, FunctionTool
-from agents.items import RunItem
+from agents.items import RunItem, ToolCallItem
 from agents.stream_events import RawResponsesStreamEvent, RunItemStreamEvent
+from openai.types.responses import ResponseFunctionToolCall, ResponseOutputItemDoneEvent
 
 from skyvern.config import settings
 from skyvern.forge import app
@@ -150,7 +151,7 @@ def _drain_test_inputs(ctx: EmberContext, workflow_run_id: str | None) -> list[E
     return ctx.pending_test_inputs.pop(workflow_run_id, None) or None
 
 
-async def _store_chat_screenshot(organization_id: str, chat_id: str, frame: ChatScreenshotFrame) -> str:
+async def _store_chat_screenshot(organization_id: str, chat_id: str, frame: ChatScreenshotFrame) -> str | None:
     png = await asyncio.to_thread(as_png, frame.image)
     # The chat's own key is a barrier dictation requests also wait on. A key per upload keeps this
     # save's timeout from cancelling their uploads or surfacing as a cancellation in their wait.
@@ -186,6 +187,8 @@ async def _drain_chat_screenshots(stream: EventSourceStream, ctx: EmberContext, 
             for frame in frames:
                 try:
                     artifact_id = await _store_chat_screenshot(ctx.organization_id, chat_id, frame)
+                    if artifact_id is None:
+                        continue
                     narrator_state.screenshots.append(
                         {
                             "artifactId": artifact_id,
@@ -407,6 +410,8 @@ async def stream_to_sse(
     # carry the same iteration value; it advances after the matching result.
     iteration = 0
 
+    shown_call_ids: set[str] = set()
+
     codegen_tracker = _CodegenProgressTracker() if settings.EMBER_CODEGEN_PROGRESS_ENABLED else None
 
     narrator_state = ctx.narrator_state or NarratorState()
@@ -414,10 +419,21 @@ async def stream_to_sse(
 
     try:
         async for event in result.stream_events():
-            if codegen_tracker is not None and isinstance(event, RawResponsesStreamEvent):
-                await codegen_tracker.on_raw_event(event.data, stream, ctx, iteration)
-                continue
-            if not isinstance(event, RunItemStreamEvent):
+            if isinstance(event, RawResponsesStreamEvent):
+                if codegen_tracker is not None:
+                    await codegen_tracker.on_raw_event(event.data, stream, ctx, iteration)
+                # The SDK's own tool_called comes only once the whole response has arrived and is valid. The chat
+                # shows each call as soon as the model has written it.
+                written = event.data.item if isinstance(event.data, ResponseOutputItemDoneEvent) else None
+                if not isinstance(written, ResponseFunctionToolCall):
+                    continue
+                shown_call_ids.add(written.call_id)
+                event = RunItemStreamEvent(
+                    name="tool_called", item=ToolCallItem(agent=result.current_agent, raw_item=written)
+                )
+            elif not isinstance(event, RunItemStreamEvent) or (
+                event.name == "tool_called" and _get_raw_field(event.item.raw_item, "call_id") in shown_call_ids
+            ):
                 continue
 
             # Skip emission work (serialization, redaction) once the client
@@ -563,7 +579,7 @@ async def stream_to_sse(
                 else:
                     blocker_signals = _tool_blocker_signal_candidates(ctx)
                     summary = format_tool_result_for_user(tool_name, parsed, blocker_signal=blocker_signals)
-                    success = user_facing_success(parsed, blocker_signal=blocker_signals)
+                    success = user_facing_success(parsed, blocker_signal=blocker_signals, tool_name=tool_name)
                     detail = summarize_tool_result_detail(
                         parsed, tool_name=tool_name, blocker_signal=blocker_signals, success=success
                     )
@@ -723,7 +739,7 @@ def _tool_result_running_browser(tool_name: str, parsed: dict[str, Any]) -> Embe
 
 
 def _tool_result_debug_session_id(tool_name: str, parsed: dict[str, Any]) -> str | None:
-    if tool_name != FRESH_BROWSER_TOOL_NAME:
+    if tool_name not in {FRESH_BROWSER_TOOL_NAME, "list_credentials", "request_credential", "fill_credential_field"}:
         return None
     debug_session_id = parsed.get("debug_session_id")
     return debug_session_id if isinstance(debug_session_id, str) else None
@@ -891,7 +907,7 @@ async def _send_pending_tool_result(
         ctx.in_flight_stream_tool_call = None
     blocker_signals = _tool_blocker_signal_candidates(ctx)
     summary = format_tool_result_for_user(pending.tool_name, parsed, blocker_signal=blocker_signals)
-    success = user_facing_success(parsed, blocker_signal=blocker_signals)
+    success = user_facing_success(parsed, blocker_signal=blocker_signals, tool_name=pending.tool_name)
     display_label = pending.display_label or tool_activity_display_label(pending.tool_name)
     flush_ts = datetime.now(timezone.utc)
     code_diffs = _drain_code_write_diffs(ctx, pending.tool_name, pending.call_id)
@@ -1011,7 +1027,7 @@ async def _declared_parameter_names(agent: Agent[Any], tool_name: str) -> tuple[
     for server in agent.mcp_servers:
         for mcp_tool in await server.list_tools():
             if mcp_tool.name == tool_name:
-                return tuple(mcp_tool.inputSchema.get("properties", {}))
+                return tuple(mcp_tool.input_schema.get("properties", {}))
     return ()
 
 

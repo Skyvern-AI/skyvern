@@ -3,8 +3,10 @@
 // component without re-evaluating reducer state, and so the reducer can be
 // exercised under vitest without a JSX runtime.
 
+import { parseServerDate } from "@/util/timeFormat";
 import { formatElapsedSeconds } from "@/util/utils";
 import { buildRevealOffsets } from "./actionReveal";
+import { parseNextStep, type NextStep } from "./nextStep";
 import {
   type ActivityBucket,
   BudgetExpiryOutcome,
@@ -502,7 +504,8 @@ export interface TurnNarrativeState {
       | "declined"
       | "signed_in"
       | "not_admitted"
-      | "user_message";
+      | "user_message"
+      | "code_submitted";
     credentialId: string | null;
     name?: string;
     siteAnswer?: CredentialSiteAnswer;
@@ -528,6 +531,7 @@ export interface TurnNarrativeState {
   connectionCards: ConnectionCard[];
   demonstrationOffer: boolean;
   createdTriggers: CreatedTrigger[];
+  nextStep: NextStep | null;
   canonicalWorkflowUnavailable: CanonicalWorkflowUnavailable | null;
   review: ReviewProjection | null;
   turnFacts: TurnFacts | null;
@@ -554,9 +558,6 @@ export interface ConnectionCard {
   scopeProfile: string | null;
   requiredScopes: string[];
   reconnectConnectionId: string | null;
-  credentialBackends?: ("native" | "nango")[];
-  // The step runs only on a Connected Gmail account, so a Google sign-in account is neither offered nor connected.
-  connectedGmailOnly?: boolean;
 }
 
 export function connectionCardKey(card: ConnectionCard): string {
@@ -613,6 +614,7 @@ export const EMPTY_NARRATIVE: TurnNarrativeState = Object.freeze({
   connectionCards: [],
   demonstrationOffer: false,
   createdTriggers: [],
+  nextStep: null,
   canonicalWorkflowUnavailable: null,
   review: null,
   turnFacts: null,
@@ -640,16 +642,8 @@ export function activityMayBeTrimmed(narrative: TurnNarrativeState): boolean {
   );
 }
 
-// Some BE paths emit naive ISO datetimes (no timezone offset), e.g. the
-// chat-history endpoint serializing SQLAlchemy created_at columns. JS
-// Date.parse interprets those as local time, producing a multi-hour
-// drift versus timestamps that ARE timezone-aware (narrative_payload
-// startedAt/endedAt). Normalize to UTC when the offset is absent.
 export function parseUtcIsoMs(iso: string | null | undefined): number | null {
-  if (!iso) return null;
-  const hasTz = /Z$|[+-]\d{2}:?\d{2}$/.test(iso);
-  const ms = Date.parse(hasTz ? iso : `${iso}+00:00`);
-  return Number.isFinite(ms) ? ms : null;
+  return parseServerDate(iso)?.getTime() ?? null;
 }
 
 export function parseResponseKind(value: unknown): TurnResponseKind | null {
@@ -688,7 +682,8 @@ export function parseCredentialPause(
     outcome !== "declined" &&
     outcome !== "signed_in" &&
     outcome !== "not_admitted" &&
-    outcome !== "user_message"
+    outcome !== "user_message" &&
+    outcome !== "code_submitted"
   ) {
     return null;
   }
@@ -928,15 +923,6 @@ export function parseConnectionCards(value: unknown): ConnectionCard[] {
         row.reconnectConnectionId.length > 0
           ? row.reconnectConnectionId
           : null,
-      ...(Array.isArray(row.credentialBackends)
-        ? {
-            credentialBackends: row.credentialBackends.filter(
-              (backend): backend is "native" | "nango" =>
-                backend === "native" || backend === "nango",
-            ),
-          }
-        : {}),
-      ...(row.connectedGmailOnly === true ? { connectedGmailOnly: true } : {}),
     };
     const key = connectionCardKey(card);
     if (seen.has(key)) continue;
@@ -1042,6 +1028,7 @@ const ACTIVITY_TOOL_DISPLAY_LABELS: Record<string, string> = {
   resume_account_group: "Reviewing a resume with you",
   check_back_on_run_group: "Scheduling a later look at the group runs",
   delete_saved_credentials: "Reviewing a credential deletion with you",
+  copy_saved_workflow: "Reviewing an agent copy with you",
 };
 
 // What kind of work a call did, for the activity log's per-step rollup. Keyed
@@ -1112,6 +1099,7 @@ const TOOL_CALL_KINDS: Record<string, ToolCallKind> = {
   resume_account_group: "other",
   check_back_on_run_group: "other",
   delete_saved_credentials: "other",
+  copy_saved_workflow: "other",
 };
 
 export function toolCallKind(toolName: string): ToolCallKind {
@@ -2437,6 +2425,7 @@ export function hydrateNarrativeFromPayload(
     connectionCards: parseConnectionCards(payload.connectionCards),
     demonstrationOffer: payload.demonstrationOffer === true,
     createdTriggers: parseCreatedTriggers(payload.createdTriggers),
+    nextStep: parseNextStep(payload.nextStep),
     canonicalWorkflowUnavailable: parseCanonicalWorkflowUnavailable(
       payload.canonicalWorkflowUnavailable,
     ),

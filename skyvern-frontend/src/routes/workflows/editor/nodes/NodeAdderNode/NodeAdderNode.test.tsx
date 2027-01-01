@@ -170,7 +170,6 @@ describe("NodeAdderNode", () => {
           activeBranchId: "branch-a",
           branches: [{ id: "branch-a" }],
           label: "conditional",
-          mergeLabel: null,
         },
       },
       {
@@ -180,7 +179,6 @@ describe("NodeAdderNode", () => {
         data: {
           conditionalBranchId: "branch-a",
           conditionalLabel: "conditional",
-          conditionalMergeLabel: null,
           conditionalNodeId: "conditional",
           label: "block_8",
         },

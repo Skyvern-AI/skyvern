@@ -46,7 +46,10 @@ const TASK_BLOCK_TYPES = new Set([
 ]);
 
 const TASK_BLOCK_DEFAULTS: Record<string, unknown> = {
+  title: "",
+  task_type: "general",
   max_retries: 0,
+  complete_criterion_is_untrusted: false,
   complete_on_download: false,
   complete_verification: true,
   include_action_history_in_verification: false,
@@ -55,18 +58,49 @@ const TASK_BLOCK_DEFAULTS: Record<string, unknown> = {
 
 // Mirrors the backend block models and the per-type values workflow_definition_converter.py sets.
 const BLOCK_TYPE_DEFAULTS: Record<string, Record<string, unknown>> = {
-  action: { complete_verification: false },
+  action: {
+    task_type: "action",
+    max_steps_per_run: 1,
+    complete_verification: false,
+  },
+  agent_step: { allow_open_destinations_after_private_read: false },
+  computer_use: { ...TASK_BLOCK_DEFAULTS, engine: "anthropic-cua" },
+  email_inbox: {
+    received_since_run_start: false,
+    skip_known_senders: false,
+    trigger_email: false,
+    unread_only: false,
+  },
   extraction: { include_extracted_text: false, complete_verification: false },
-  goto_url: { complete_verification: false },
   file_download: {
+    download_target: "website",
     complete_on_download: true,
     complete_verification: true,
+    continue_on_empty: false,
     include_action_history_in_verification: true,
   },
-  task_v2: { max_iterations: 50 },
-  computer_use: { engine: "anthropic-cua", max_retries: 0 },
+  file_upload: { continue_on_empty: false },
   for_loop: { complete_if_empty: false },
+  goto_url: { engine: "skyvern-1.0", complete_verification: false },
+  human_interaction: { engine: "skyvern-1.0" },
+  send_email: { cc: [], bcc: [], credential_source: "native" },
+  task_v2: { max_iterations: 50 },
+  validation: {
+    task_type: "validation",
+    max_steps_per_run: 2,
+    without_page_information: false,
+  },
 };
+
+/** The value the server gives a step's setting when it is left out, for the settings where that is not null. */
+function blockFieldDefaults(blockType: unknown): Record<string, unknown> {
+  if (typeof blockType !== "string") return BASE_BLOCK_DEFAULTS;
+  return {
+    ...BASE_BLOCK_DEFAULTS,
+    ...(TASK_BLOCK_TYPES.has(blockType) ? TASK_BLOCK_DEFAULTS : {}),
+    ...BLOCK_TYPE_DEFAULTS[blockType],
+  };
+}
 
 function shouldOmitForComparison(key: string): boolean {
   return COMPARISON_OMIT_KEYS.has(key) || key.endsWith("_parameter_id");
@@ -114,16 +148,7 @@ function diffRecordFields(
 function comparableBlock(block: WorkflowBlock): Record<string, unknown> {
   const record = { ...block } as Record<string, unknown>;
   // Server model dumps include schema defaults that canvas save data can omit.
-  const blockType = record.block_type;
-  const defaults = {
-    ...BASE_BLOCK_DEFAULTS,
-    ...(typeof blockType === "string" && TASK_BLOCK_TYPES.has(blockType)
-      ? TASK_BLOCK_DEFAULTS
-      : {}),
-    ...(typeof blockType === "string"
-      ? (BLOCK_TYPE_DEFAULTS[blockType] ?? {})
-      : {}),
-  };
+  const defaults = blockFieldDefaults(record.block_type);
   Object.entries(defaults).forEach(([key, value]) => {
     if (record[key] === null || record[key] === undefined) {
       record[key] = value;
@@ -162,6 +187,7 @@ function diffBlockFields(
 
 export {
   areValuesEquivalent,
+  blockFieldDefaults,
   diffBlockFields,
   diffRecordFields,
   isEmptyValue,

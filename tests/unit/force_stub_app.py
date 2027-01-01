@@ -1,11 +1,13 @@
 from contextlib import nullcontext
+from functools import partial
 from types import SimpleNamespace
-from unittest.mock import AsyncMock, MagicMock
+from unittest.mock import DEFAULT, AsyncMock, MagicMock
 
 from skyvern.config import settings
 from skyvern.forge import set_force_app_instance
 from skyvern.forge.agent_functions import AgentFunction
 from skyvern.forge.forge_app import ForgeApp
+from skyvern.forge.sdk.db.repositories.organizations import OrganizationsRepository
 from skyvern.forge.sdk.ember.browser_ablation import EmberBrowserCodeMode
 from skyvern.forge.sdk.services.request_principal import APIKeyAuthProfile
 from skyvern.forge.sdk.workflow.models.workflow import WorkflowRunStatus
@@ -50,6 +52,7 @@ def create_forge_stub_app() -> ForgeApp:
     fake_app_module.DATABASE = _LazyNamespace()
     # Auto-mocked, Session.released() and Session.reading() would hand `async with` a coroutine.
     fake_app_module.DATABASE.workflow_runs.Session.released = released_session_stub().released
+    fake_app_module.DATABASE.workflow_runs.has_marked_input_above = AsyncMock(return_value=False)
     fake_app_module.DATABASE.Session = released_session_stub()
     # Same trap on the save path's version/definition transaction: no stub DB has an engine to
     # open one against, and the writes inside the block are mocked anyway.
@@ -71,6 +74,8 @@ def create_forge_stub_app() -> ForgeApp:
     fake_app_module.WORKFLOW_CONTEXT_MANAGER.secret_redaction_enabled_for_run = MagicMock(return_value=False)
     fake_app_module.WORKFLOW_CONTEXT_MANAGER.artifact_redaction_enabled = MagicMock(return_value=False)
     fake_app_module.WORKFLOW_CONTEXT_MANAGER.get_secret_values_for_run = MagicMock(return_value=set())
+    fake_app_module.WORKFLOW_CONTEXT_MANAGER.saved_credential_values_for_run = MagicMock(return_value=set())
+    fake_app_module.WORKFLOW_CONTEXT_MANAGER.readable_usernames_for_run = MagicMock(return_value=set())
     fake_app_module.WORKFLOW_CONTEXT_MANAGER.runtime_secret_values_for_artifacts = MagicMock(return_value=set())
     fake_app_module.WORKFLOW_CONTEXT_MANAGER.get_one_time_codes_for_run = MagicMock(return_value=set())
     fake_app_module.WORKFLOW_CONTEXT_MANAGER.secret_values_for_drop_check = MagicMock(return_value=set())
@@ -78,14 +83,20 @@ def create_forge_stub_app() -> ForgeApp:
     # a non-iterable AsyncMock and make every redacting call site raise.
     fake_app_module.WORKFLOW_CONTEXT_MANAGER.registered_placeholder_ids_for_run = MagicMock(return_value=frozenset())
     fake_app_module.WORKFLOW_CONTEXT_MANAGER.redacted_values_for_run = MagicMock(return_value=frozenset())
+    fake_app_module.WORKFLOW_CONTEXT_MANAGER.redacted_values_for_run_browsers = MagicMock(return_value=set())
     fake_app_module.WORKFLOW_CONTEXT_MANAGER.get_attempt_number = MagicMock(return_value=1)
     # Sync liveness predicate — _LazyNamespace would auto-mock it as a truthy (never-awaited) AsyncMock,
     # making every wr_ alias read as a live sharer. Default to "no run is live" so tests must opt a run
     # into liveness explicitly (non-PBS ownership signal).
     fake_app_module.WORKFLOW_CONTEXT_MANAGER.has_workflow_run_context = MagicMock(return_value=False)
+    fake_app_module.WORKFLOW_CONTEXT_MANAGER.note_browser_use = MagicMock(return_value=None)
+    fake_app_module.WORKFLOW_CONTEXT_MANAGER.shared_browser_secret_values = MagicMock(return_value=set())
     # Sync card-provenance predicate — an auto-mocked AsyncMock is truthy and would read every typed
     # secret as card data.
     fake_app_module.WORKFLOW_CONTEXT_MANAGER.is_card_secret_text = MagicMock(return_value=False)
+    fake_app_module.WORKFLOW_CONTEXT_MANAGER.code_for_model = lambda _workflow_run_id, code: code
+    fake_app_module.WORKFLOW_CONTEXT_MANAGER.is_typed_code = MagicMock(return_value=False)
+    fake_app_module.WORKFLOW_CONTEXT_MANAGER.typed_codes_hidden_from_model = MagicMock(return_value=set())
     fake_app_module.WORKFLOW_SERVICE = _LazyNamespace()
     fake_app_module.BROWSER_MANAGER = _LazyNamespace()
     # get_for_task is a sync lookup returning None when no browser state is registered; _LazyNamespace
@@ -95,6 +106,7 @@ def create_forge_stub_app() -> ForgeApp:
     fake_app_module.PERSISTENT_SESSIONS_MANAGER = _LazyNamespace()
     # A synchronous capability check; auto-mocked, its un-awaited coroutine leaks into later tests.
     fake_app_module.PERSISTENT_SESSIONS_MANAGER.supports_evict_and_reconnect = MagicMock(return_value=False)
+    fake_app_module.PERSISTENT_SESSIONS_MANAGER.seconds_until_fixed_deadline = AsyncMock(return_value=None)
     fake_app_module.ARTIFACT_MANAGER = _LazyNamespace()
     fake_app_module.AGENT_FUNCTION = _LazyNamespace()
     fake_app_module.AGENT_FUNCTION.get_workflow_run_retry_refusal = AsyncMock(return_value=None)
@@ -112,6 +124,7 @@ def create_forge_stub_app() -> ForgeApp:
     base_agent_function = AgentFunction()
     # These synchronous hooks return a cache, lock, or turn ID, not an awaitable.
     for hook in (
+        "is_sign_in_provider_host",
         "new_ember_turn_id",
         "ember_credential_pause_cache",
         "ember_cancel_signals",
@@ -121,6 +134,8 @@ def create_forge_stub_app() -> ForgeApp:
     ):
         setattr(fake_app_module.AGENT_FUNCTION, hook, getattr(base_agent_function, hook))
     fake_app_module.AGENT_FUNCTION.relay_http_request_hop = base_agent_function.relay_http_request_hop
+    # Auto-mocked, this reads as the proxy provider failing to reach every host a tunnel failure names.
+    fake_app_module.AGENT_FUNCTION.proxy_unreachable_target_status = base_agent_function.proxy_unreachable_target_status
     fake_app_module.AGENT_FUNCTION.relay_http_download_hop = base_agent_function.relay_http_download_hop
     fake_app_module.AGENT_FUNCTION.classify_failure = base_agent_function.classify_failure
     fake_app_module.AGENT_FUNCTION.get_computer_surface = base_agent_function.get_computer_surface
@@ -130,6 +145,7 @@ def create_forge_stub_app() -> ForgeApp:
     fake_app_module.AGENT_FUNCTION.note_page_action = base_agent_function.note_page_action
     fake_app_module.AGENT_FUNCTION.should_retire_debug_prewarm = base_agent_function.should_retire_debug_prewarm
     fake_app_module.AGENT_FUNCTION.page_submission_evidence = base_agent_function.page_submission_evidence
+    fake_app_module.AGENT_FUNCTION.may_record_runs = base_agent_function.may_record_runs
     fake_app_module.AGENT_FUNCTION.settle_page_reload_signal = base_agent_function.settle_page_reload_signal
     fake_app_module.AGENT_FUNCTION.agent_skills = base_agent_function.agent_skills
     fake_app_module.AGENT_FUNCTION.queued_workflow_run_reason = base_agent_function.queued_workflow_run_reason
@@ -175,6 +191,7 @@ def create_forge_stub_app() -> ForgeApp:
     )
     fake_app_module.AGENT_FUNCTION.task_v3_answer_basis_audit = base_agent_function.task_v3_answer_basis_audit
     fake_app_module.AGENT_FUNCTION.task_v3_justify_hold_enabled = base_agent_function.task_v3_justify_hold_enabled
+    fake_app_module.AGENT_FUNCTION.task_v3_error_code_required = base_agent_function.task_v3_error_code_required
     fake_app_module.AGENT_FUNCTION.serialize_codeblock_parameters = base_agent_function.serialize_codeblock_parameters
     fake_app_module.AGENT_FUNCTION.codeblock_credential_redaction_parameters = (
         base_agent_function.codeblock_credential_redaction_parameters
@@ -228,6 +245,7 @@ def create_forge_stub_app() -> ForgeApp:
     # Auto-mocked, the read-through would hand the Sheets routes a mock instead of the minted token.
     fake_app_module.AGENT_FUNCTION.get_or_mint_google_access_token = base_agent_function.get_or_mint_google_access_token
     fake_app_module.AGENT_FUNCTION.google_credential_access = base_agent_function.google_credential_access
+    fake_app_module.AGENT_FUNCTION.can_share_google_credentials = base_agent_function.can_share_google_credentials
     fake_app_module.AGENT_FUNCTION.refresh_google_credential = base_agent_function.refresh_google_credential
     fake_app_module.AGENT_FUNCTION.google_client_config_requires_shared_lock = (
         base_agent_function.google_client_config_requires_shared_lock
@@ -257,6 +275,14 @@ def create_forge_stub_app() -> ForgeApp:
     fake_app_module.DATABASE.tasks.update_task = AsyncMock()
     fake_app_module.DATABASE.observer.update_task_v2 = AsyncMock()
     fake_app_module.DATABASE.organizations.get_organization = AsyncMock()
+    # An auto-mocked row is truthy, so every webhook delivery would read it as saved headers.
+    fake_app_module.DATABASE.organizations.get_valid_org_auth_token = AsyncMock(
+        side_effect=lambda organization_id, token_type: None if token_type == "webhook_headers" else DEFAULT
+    )
+    # The real rule over the mocked rows; an auto-mock would hand the signature a coroutine instead of a key.
+    fake_app_module.DATABASE.organizations.resolve_webhook_signing_secret = partial(
+        OrganizationsRepository.resolve_webhook_signing_secret, fake_app_module.DATABASE.organizations
+    )
     fake_app_module.DATABASE.workflows.get_workflow = AsyncMock()
     fake_app_module.DATABASE.observer.create_workflow_run_block = AsyncMock()
     fake_app_module.DATABASE.workflow_runs.update_workflow_run = AsyncMock()

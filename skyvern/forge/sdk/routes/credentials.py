@@ -39,7 +39,7 @@ returns one must first pass it through ``_redact_azure_client_secret`` or
 import asyncio
 import json
 import time
-from collections.abc import Awaitable, Callable
+from collections.abc import Awaitable, Callable, Sequence
 from contextlib import AbstractAsyncContextManager, nullcontext
 from dataclasses import dataclass
 from datetime import datetime, timedelta
@@ -52,6 +52,7 @@ from fastapi import BackgroundTasks, Body, Depends, Header, HTTPException, Path,
 from onepassword.client import Client as OnePasswordClient
 from onepassword.errors import DesktopSessionExpiredException, RateLimitExceededException
 from onepassword.types import Item
+from pydantic import AnyHttpUrl, ValidationError
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from skyvern.config import settings
@@ -69,6 +70,7 @@ from skyvern.exceptions import (
     OnePasswordServiceUnavailableError,
     OnePasswordSessionExpiredError,
     SkyvernHTTPException,
+    lost_mailbox_provider,
 )
 from skyvern.forge import app
 from skyvern.forge.agent_functions import OnePasswordTelemetryErrorClass, record_request_audit_event
@@ -106,6 +108,7 @@ from skyvern.forge.sdk.routes.routers import base_router, legacy_base_router
 from skyvern.forge.sdk.routes.trigger_type import workflow_run_trigger_type_from_user_agent
 from skyvern.forge.sdk.schemas.credentials import (
     ONEPASSWORD_CREDENTIALS_REQUEST_LIMIT,
+    AccountToReconnect,
     BitwardenItemsResponse,
     CancelTestResponse,
     CreateCredentialRequest,
@@ -156,7 +159,14 @@ from skyvern.forge.sdk.schemas.organizations import (
     OrganizationAuthTokenMetadata,
     TestConnectionResponse,
 )
-from skyvern.forge.sdk.schemas.totp_codes import OTPType, RawTOTPCodeAccepted, TOTPCode, TOTPCodeCreate
+from skyvern.forge.sdk.schemas.totp_codes import (
+    ForwardedEmailWithoutCode,
+    OTPType,
+    RawTOTPCodeAccepted,
+    TOTPCode,
+    TOTPCodeCreate,
+    VerificationCodeRequest,
+)
 from skyvern.forge.sdk.services import org_auth_service
 from skyvern.forge.sdk.services.bitwarden import BitwardenService
 from skyvern.forge.sdk.services.credential import credential_creation_service
@@ -194,7 +204,13 @@ from skyvern.forge.sdk.services.credentials import (
     parse_totp_config,
 )
 from skyvern.forge.sdk.services.onepassword_token_service import resolve_onepassword_token, to_status
-from skyvern.forge.sdk.services.request_principal import RequestPrincipal, get_request_principal, synthetic_user_id
+from skyvern.forge.sdk.services.request_principal import (
+    RequestPrincipal,
+    get_request_principal,
+    human_user_id,
+    interactive_human_user_id,
+    synthetic_user_id,
+)
 from skyvern.forge.sdk.services.route_authorization import require_request_actions
 from skyvern.forge.sdk.workflow.browser_session_persistence import retrieve_persisted_workflow_browser_snapshot
 from skyvern.forge.sdk.workflow.models.credential_release import normalize_extra_site_urls
@@ -219,10 +235,12 @@ from skyvern.schemas.workflows import (
     WorkflowParameterYAML,
     WorkflowStatus,
 )
+from skyvern.services.otp_email import find_lost_mailbox, mailbox_connections
 from skyvern.services.otp_service import (
-    InsufficientCreditsForOTPParse,
+    APP_COUNTDOWN,
     OTPValue,
     parse_otp_login,
+    read_code_wait_inbox_facts,
     redact_otp_identifier_for_log,
 )
 from skyvern.services.run_service import cancel_workflow_run
@@ -282,6 +300,20 @@ async def _should_redact_org_credential_secrets(organization_id: str) -> bool:
     return await app.AGENT_FUNCTION.should_redact_organization_credential_secrets(
         get_request_principal(), organization_id
     )
+
+
+def _require_https_credential_service(config: CustomCredentialServiceConfig) -> None:
+    if not settings.ENABLE_URL_VALIDATION:
+        return
+    try:
+        is_https = AnyHttpUrl(config.api_base_url).scheme == "https"
+    except ValidationError:
+        is_https = False
+    if not is_https:
+        raise HTTPException(
+            status_code=400,
+            detail="The API base URL of the credential service must start with https://",
+        )
 
 
 async def _restore_redacted_custom_credential_secret(
@@ -523,15 +555,11 @@ def _cache_totp_code_preview(
     )
 
 
-@legacy_base_router.post(
-    "/totp",
-    responses={402: {"description": "Insufficient credits to parse OTP content"}},
-)
+@legacy_base_router.post("/totp")
 @legacy_base_router.post("/totp/", include_in_schema=False)
 @base_router.post(
     "/credentials/totp",
     response_model=TOTPCode,
-    responses={402: {"description": "Insufficient credits to parse OTP content"}},
     summary="Send TOTP code",
     description="Forward a TOTP (2FA, MFA) email or sms message containing the code to Skyvern. This endpoint stores the code in database so that Skyvern can use it while running tasks/workflows.",
     tags=["Credentials"],
@@ -550,20 +578,17 @@ def _cache_totp_code_preview(
 @base_router.post(
     "/credentials/totp/",
     response_model=TOTPCode,
-    responses={402: {"description": "Insufficient credits to parse OTP content"}},
     include_in_schema=False,
 )
 @base_router.post(
     "/otp-bound/credentials/totp",
     response_model=TOTPCode,
-    responses={402: {"description": "Insufficient credits to parse OTP content"}},
     include_in_schema=False,
     dependencies=[OTP_BOUND_ROUTE],
 )
 @base_router.post(
     "/otp-bound/credentials/totp/",
     response_model=TOTPCode,
-    responses={402: {"description": "Insufficient credits to parse OTP content"}},
     include_in_schema=False,
     dependencies=[OTP_BOUND_ROUTE],
 )
@@ -604,6 +629,7 @@ async def send_totp_code(
     # validate task_id, workflow_id, workflow_run_id are valid ids in db if provided
     task = None
     task_v2 = None
+    workflow = None
     workflow_run = None
     resolved_task_id = data.task_id
     resolved_workflow_run_id = data.workflow_run_id
@@ -627,10 +653,6 @@ async def send_totp_code(
                 raise HTTPException(status_code=400, detail="OTP request marker does not match the task owner")
             if data.otp_request_id is not None and task.status.is_final():
                 raise HTTPException(status_code=409, detail="Strict OTP delivery task owner is terminal")
-    if data.workflow_id:
-        workflow = await app.DATABASE.workflows.get_workflow(data.workflow_id, curr_org.organization_id)
-        if not workflow:
-            raise HTTPException(status_code=400, detail=f"Invalid workflow id: {data.workflow_id}")
     if data.workflow_run_id:
         if resolved_workflow_run_id is not None and resolved_workflow_run_id != data.workflow_run_id:
             raise HTTPException(status_code=400, detail="Task and workflow-run owners do not match")
@@ -657,9 +679,22 @@ async def send_totp_code(
                 raise HTTPException(
                     status_code=400, detail="OTP request marker does not match the task's workflow owner"
                 )
-    resolved_workflow_id = data.workflow_id
+    resolved_workflow_id = None
+    if data.workflow_id:
+        if workflow_run and data.workflow_id in (workflow_run.workflow_id, workflow_run.workflow_permanent_id):
+            # A shared template belongs to another organization, so the lookup below would miss the agent of its run.
+            resolved_workflow_id = workflow_run.workflow_id
+        else:
+            workflow = await app.DATABASE.workflows.get_workflow(data.workflow_id, curr_org.organization_id)
+            if workflow is None:
+                workflow = await app.DATABASE.workflows.get_workflow_by_permanent_id(
+                    data.workflow_id, curr_org.organization_id
+                )
+            if not workflow:
+                raise HTTPException(status_code=400, detail=f"Invalid workflow id: {data.workflow_id}")
+            resolved_workflow_id = workflow.workflow_id
     if data.otp_request_id is not None and workflow_run is not None:
-        if resolved_workflow_id is not None and resolved_workflow_id != workflow_run.workflow_id:
+        if workflow is not None and workflow.workflow_permanent_id != workflow_run.workflow_permanent_id:
             raise HTTPException(status_code=400, detail="Workflow and workflow-run owners do not match")
         resolved_workflow_id = workflow_run.workflow_id
     workflow_references = {
@@ -692,26 +727,16 @@ async def send_totp_code(
         )
     content = data.content.strip()
     otp_value: OTPValue | None = OTPValue(value=content)
-    otp_parse_skipped_for_insufficient_credits = False
     parse_exception_type_name: str | None = None
     # We assume the user is sending the code directly when the length of code is less than or equal to 10
     if len(content) > 10:
         try:
-            otp_value = await parse_otp_login(content, curr_org.organization_id)
-        except InsufficientCreditsForOTPParse:
-            otp_value = None
-            otp_parse_skipped_for_insufficient_credits = True
+            otp_value = await parse_otp_login(content[: settings.TOTP_RAW_CONTENT_MAX_LENGTH], curr_org.organization_id)
         except USOnlyModelRequiredError:
             raise
         except Exception as e:
             otp_value = None
             parse_exception_type_name = type(e).__name__
-
-    if otp_parse_skipped_for_insufficient_credits and len(data.content) > settings.TOTP_RAW_CONTENT_MAX_LENGTH:
-        raise HTTPException(
-            status_code=status.HTTP_402_PAYMENT_REQUIRED,
-            detail="Insufficient credits to parse OTP content",
-        )
 
     if parse_exception_type_name:
         # parse_otp_login raised, meaning the OTP-extraction dependency (LLM backend)
@@ -744,7 +769,7 @@ async def send_totp_code(
             totp_identifier=totp_identifier,
             content=data.content,
             task_id=resolved_task_id,
-            workflow_id=data.workflow_id,
+            workflow_id=resolved_workflow_id,
             workflow_run_id=data.workflow_run_id,
             source=data.source,
             expired_at=data.expired_at,
@@ -757,6 +782,8 @@ async def send_totp_code(
             content_length=len(data.content),
         )
         pending = RawTOTPCodeAccepted.from_raw_row(raw_row)
+        if data.workflow_id:
+            pending.workflow_id = data.workflow_id
         return Response(  # type: ignore[return-value]
             content=pending.model_dump_json(), status_code=200, media_type="application/json"
         )
@@ -779,12 +806,81 @@ async def send_totp_code(
     )
     if created is None:
         raise HTTPException(status_code=409, detail="Strict OTP delivery is a duplicate")
+    if data.workflow_id:
+        created.workflow_id = data.workflow_id
     return created
 
 
 @base_router.get(
+    "/credentials/totp/requests",
+    response_model=list[VerificationCodeRequest],
+    include_in_schema=False,
+)
+async def get_verification_code_requests(
+    curr_org: Organization = Depends(org_auth_service.get_current_org_for_credential_routes),
+) -> list[VerificationCodeRequest]:
+    """The runs that wait right now for a code that a person has to type in the app.
+
+    A run that another member started is left out.
+    """
+    return await app.DATABASE.workflow_runs.get_verification_code_requests(
+        curr_org.organization_id,
+        started_after=naive_utc_now() - APP_COUNTDOWN,
+        user_id=human_user_id(get_request_principal(), curr_org.organization_id),
+    )
+
+
+def _otp_code_references(code: TOTPCode) -> set[tuple[str, str]]:
+    """A code's run and task references; its workflow only when it has neither, since runs name their own workflow."""
+    references = {
+        (kind, value) for kind, value in (("workflow_run_id", code.workflow_run_id), ("task_id", code.task_id)) if value
+    }
+    if not references and code.workflow_id:
+        references.add(("workflow_id", code.workflow_id))
+    return references
+
+
+async def _otp_codes_with_usable_credentials(
+    principal: RequestPrincipal | None,
+    organization_id: str,
+    codes: Sequence[TOTPCode],
+    *,
+    searched_identifier: str | None,
+) -> list[TOTPCode]:
+    filed = {normalize_identifier(code.totp_identifier) for code in codes}
+    # A search by email also finds group mail, which is filed under the group: both addresses' credentials count.
+    searched = (
+        {normalize_identifier(searched_identifier)} if searched_identifier and "@" in searched_identifier else set()
+    )
+    credential_ids_by_identifier = await app.DATABASE.credentials.get_credential_ids_by_totp_identifiers(
+        filed | searched, organization_id
+    )
+    searched_ids = set().union(*(credential_ids_by_identifier.get(value, set()) for value in searched))
+    references_by_code = {code.totp_code_id: _otp_code_references(code) for code in codes}
+    bound_credential_ids = await app.AGENT_FUNCTION.credential_ids_bound_to_workflow_references(
+        organization_id, set().union(*references_by_code.values())
+    )
+    allowed_credential_ids = await app.AGENT_FUNCTION.accessible_credential_ids(
+        principal,
+        "credential.use",
+        set().union(*credential_ids_by_identifier.values(), *(ids for ids in bound_credential_ids.values() if ids)),
+    )
+    usable: list[TOTPCode] = []
+    for code in codes:
+        required = [bound_credential_ids.get(reference) for reference in references_by_code[code.totp_code_id]]
+        identifier_ids = searched_ids | credential_ids_by_identifier.get(
+            normalize_identifier(code.totp_identifier), set()
+        )
+        if identifier_ids:
+            required.append(identifier_ids)
+        if required and all(ids is not None and ids <= allowed_credential_ids for ids in required):
+            usable.append(code)
+    return usable
+
+
+@base_router.get(
     "/credentials/totp",
-    response_model=list[TOTPCode],
+    response_model=list[TOTPCode | ForwardedEmailWithoutCode],
     summary="List TOTP codes",
     description="Retrieves recent TOTP codes for the current organization.",
     tags=["Credentials"],
@@ -795,7 +891,7 @@ async def send_totp_code(
 )
 @base_router.get(
     "/credentials/totp/",
-    response_model=list[TOTPCode],
+    response_model=list[TOTPCode | ForwardedEmailWithoutCode],
     include_in_schema=False,
 )
 async def get_totp_codes(
@@ -821,6 +917,9 @@ async def get_totp_codes(
         le=200,
         description="Maximum number of codes to return.",
     ),
+    include_emails_without_code: bool = Query(
+        False, description="Also list up to `limit` forwarded emails from which no code has been read yet."
+    ),
 ) -> list[TOTPCode]:
     principal = get_request_principal()
     scoped_folder_ceiling = (
@@ -833,27 +932,7 @@ async def get_totp_codes(
     if (workflow_restricted or credential_restricted) and principal is None:
         return []
 
-    restricted = workflow_restricted or credential_restricted
-    page_size = max(limit, 50) if restricted else limit
-    # shortcut: scan at most 1,000 OTPs; return 503 for incomplete results, use SQL ACL filtering to search older codes.
-    scan_limit = min(page_size * 10, 1_000) if restricted else limit
-    codes: list[TOTPCode] = []
-    offset = 0
-    while len(codes) < limit and offset < scan_limit:
-        page_limit = min(page_size, scan_limit - offset)
-        page, page_length = await app.DATABASE.otp.get_recent_otp_codes(
-            organization_id=curr_org.organization_id,
-            limit=page_limit,
-            offset=offset,
-            valid_lifespan_minutes=None,
-            otp_type=otp_type,
-            workflow_run_id=workflow_run_id,
-            totp_identifier=totp_identifier,
-        )
-        if not page_length:
-            break
-        offset += page_length
-
+    async def accessible(page: Sequence[TOTPCode]) -> list[TOTPCode]:
         if workflow_restricted:
             references_by_code = {
                 code.totp_code_id: {
@@ -878,24 +957,41 @@ async def get_totp_codes(
             ]
 
         if credential_restricted and page and not await app.AGENT_FUNCTION.credential_folder_admin_bypass(principal):
-            credential_ids_by_identifier = await app.DATABASE.credentials.get_credential_ids_by_totp_identifiers(
-                {normalize_identifier(code.totp_identifier) for code in page}, curr_org.organization_id
+            return await _otp_codes_with_usable_credentials(
+                principal, curr_org.organization_id, page, searched_identifier=totp_identifier
             )
-            credential_ids = set().union(*credential_ids_by_identifier.values())
-            allowed_credential_ids = await app.AGENT_FUNCTION.accessible_credential_ids(
-                principal, "credential.use", credential_ids
-            )
-            page = [
-                code
-                for code in page
-                if (
-                    (linked_ids := credential_ids_by_identifier.get(normalize_identifier(code.totp_identifier))) is None
-                    and (code.workflow_id or code.workflow_run_id or code.task_id)
-                )
-                or (linked_ids is not None and linked_ids <= allowed_credential_ids)
-            ]
+        return list(page)
 
-        codes.extend(page)
+    restricted = workflow_restricted or credential_restricted
+    page_size = max(limit, 50) if restricted else limit
+    # shortcut: scan at most 1,000 OTPs; return 503 for incomplete results, use SQL ACL filtering to search older codes.
+    scan_limit = min(page_size * 10, 1_000) if restricted else limit
+    emails: list[TOTPCode] = []
+    if include_emails_without_code and otp_type is None and workflow_run_id is None:
+        # Emails past the scan limit are left out without a 503, which would also hide the codes.
+        forwarded = await app.DATABASE.otp.get_forwarded_emails_without_code(
+            curr_org.organization_id, limit=scan_limit, totp_identifier=totp_identifier
+        )
+        emails = await accessible(forwarded)
+
+    codes: list[TOTPCode] = []
+    offset = 0
+    while len(codes) < limit and offset < scan_limit:
+        page_limit = min(page_size, scan_limit - offset)
+        page, page_length = await app.DATABASE.otp.get_recent_otp_codes(
+            organization_id=curr_org.organization_id,
+            limit=page_limit,
+            offset=offset,
+            valid_lifespan_minutes=None,
+            otp_type=otp_type,
+            workflow_run_id=workflow_run_id,
+            totp_identifier=totp_identifier,
+        )
+        if not page_length:
+            break
+        offset += page_length
+
+        codes.extend(await accessible(page))
         if page_length < page_limit:
             break
 
@@ -906,7 +1002,13 @@ async def get_totp_codes(
             detail="OTP search reached its access scan limit; add a filter and retry.",
         )
 
-    return codes[:limit]
+    if not emails:
+        return codes[:limit]
+
+    # Each kind has its own limit, so that emails without a code push no code off the list.
+    # A run can read an email between the two queries; then its code wins.
+    entries = {entry.totp_code_id: entry for entry in [*emails[:limit], *codes[:limit]]}
+    return sorted(entries.values(), key=lambda entry: entry.created_at, reverse=True)
 
 
 @legacy_base_router.post("/credentials")
@@ -1573,54 +1675,46 @@ async def test_credential(
     )
 
 
-def _humanize_test_failure(raw_reason: str | None) -> str:
-    """Convert raw workflow failure output into a user-friendly message.
+_TEST_ENDED_WITHOUT_REASON = {
+    WorkflowRunStatus.failed: (
+        "The login test failed. The credentials may be incorrect or the login page may have changed."
+    ),
+    WorkflowRunStatus.terminated: "The login test was terminated before it could complete.",
+    WorkflowRunStatus.timed_out: "The login page took too long to respond. Please check the URL and try again.",
+    WorkflowRunStatus.canceled: "The login test was canceled.",
+}
 
-    The raw failure_reason from the workflow engine contains LLM output with
-    element IDs, action types, and technical details that are meaningless to
-    end users. This function extracts the key insight and returns a concise,
-    actionable message.
-    """
-    if not raw_reason:
-        return "The login test failed. The credentials may be incorrect or the login page may have changed."
 
-    reason_lower = raw_reason.lower()
-
-    # Log the raw reason for debugging, return friendly message
-    LOG.debug("Raw test failure reason", raw_reason=raw_reason)
-
-    if "reached the maximum steps" in reason_lower:
-        if "password" in reason_lower:
-            return (
-                "Login could not be completed — the password may be incorrect "
-                "or the login page requires additional steps that couldn't be automated."
-            )
-        if "2fa" in reason_lower or "totp" in reason_lower or "verification" in reason_lower:
-            return (
-                "Login could not be completed — the two-factor authentication step "
-                "could not be automated. Please check your 2FA settings."
-            )
-        return (
-            "Login could not be completed within the allowed steps. "
-            "The login page may require additional steps or the credentials may be incorrect."
-        )
-
-    if "timed out" in reason_lower or "timeout" in reason_lower:
-        return "The login page took too long to respond. Please check the URL and try again."
-
-    if "navigation" in reason_lower and ("failed" in reason_lower or "error" in reason_lower):
-        return "Could not navigate to the login page. Please check the URL and try again."
-
-    if "password" in reason_lower and (
-        "incorrect" in reason_lower or "invalid" in reason_lower or "wrong" in reason_lower
-    ):
-        return "The login failed — the password appears to be incorrect."
-
-    if "username" in reason_lower and ("not found" in reason_lower or "invalid" in reason_lower):
-        return "The login failed — the username was not recognized."
-
-    # Generic fallback — strip technical details
-    return "The login test was unsuccessful. Please verify your credentials and the login URL, then try again."
+async def _account_to_reconnect(
+    organization_id: str, credential_id: str, workflow_run: WorkflowRun
+) -> AccountToReconnect | None:
+    """The lost account that this login test waits for, or that ended it; None once it is connected again."""
+    is_running = workflow_run.status == WorkflowRunStatus.running
+    failed_provider = None if is_running else lost_mailbox_provider(workflow_run.failure_reason)
+    if is_running:
+        if not await read_code_wait_inbox_facts(organization_id, workflow_run.workflow_run_id):
+            return None
+    elif failed_provider is None:
+        return None
+    # A failed test of a login that was never saved has already deleted it.
+    logins = await app.DATABASE.credentials.get_credentials_by_ids(
+        [credential_id], organization_id, include_deleted=True
+    )
+    address = logins[0].totp_identifier if logins else None
+    if not address:
+        return None
+    connections = await asyncio.gather(
+        mailbox_connections(organization_id, "gmail"),
+        mailbox_connections(organization_id, "outlook"),
+    )
+    user_id = interactive_human_user_id(get_request_principal(), organization_id)
+    for group in connections:
+        group.lost.sort(key=lambda row: row.initiating_user_id != user_id)
+    lost = find_lost_mailbox(address, connections, provider=failed_provider)
+    if lost is None or (is_running and await app.DATABASE.otp.has_other_otp_delivery(organization_id, address)):
+        return None
+    provider, connection = lost
+    return AccountToReconnect(provider=provider, connection_id=connection.id, email_address=address)
 
 
 async def _get_credential_test_run(credential_id: str, workflow_run_id: str, organization_id: str) -> Any:
@@ -1682,37 +1776,12 @@ async def get_test_credential_status(
     tested_url = credential.tested_url if credential else None
     browser_profile_failure_reason: str | None = None
 
-    _FAILURE_STATUSES = {
-        WorkflowRunStatus.failed,
-        WorkflowRunStatus.terminated,
-        WorkflowRunStatus.timed_out,
-        WorkflowRunStatus.canceled,
-    }
-
-    # If the credential was deleted (temp credential cleaned up after failure),
-    # derive the status from the workflow run alone.
-    if not credential and status in _FAILURE_STATUSES:
-        return TestCredentialStatusResponse(
-            credential_id=credential_id,
-            workflow_run_id=workflow_run_id,
-            status=status_str,
-            failure_reason=_humanize_test_failure(workflow_run.failure_reason),
-            browser_profile_id=None,
-            tested_url=None,
-            browser_profile_failure_reason=None,
-        )
+    failure_reason: str | None = None
+    # A login that was never saved is deleted after its test; the run of a failed test still has the reason.
+    if status in _TEST_ENDED_WITHOUT_REASON:
+        failure_reason = workflow_run.failure_reason or _TEST_ENDED_WITHOUT_REASON[status]
     elif not credential:
         raise HTTPException(status_code=404, detail=f"Credential {credential_id} not found")
-
-    failure_reason: str | None = None
-    if status == WorkflowRunStatus.failed:
-        failure_reason = _humanize_test_failure(workflow_run.failure_reason)
-    elif status == WorkflowRunStatus.timed_out:
-        failure_reason = "The login page took too long to respond. Please check the URL and try again."
-    elif status == WorkflowRunStatus.terminated:
-        failure_reason = "The login test was terminated before it could complete."
-    elif status == WorkflowRunStatus.canceled:
-        failure_reason = "The login test was canceled."
 
     # The saver runs after the run reaches `completed`, and on a re-save it overwrites an
     # already-linked profile in place — so a present id is not by itself proof this run's
@@ -1743,6 +1812,7 @@ async def get_test_credential_status(
         workflow_run_id=workflow_run_id,
         status=status_str,
         failure_reason=failure_reason,
+        account_to_reconnect=await _account_to_reconnect(organization_id, credential_id, workflow_run),
         browser_profile_id=browser_profile_id,
         tested_url=tested_url,
         browser_profile_failure_reason=browser_profile_failure_reason,
@@ -3914,9 +3984,6 @@ async def update_onepassword_token(
 ) -> CreateOnePasswordTokenResponse:
     """
     Create or update a OnePassword service account token for the current organization.
-
-    This endpoint ensures only one valid OnePassword token exists per organization.
-    If a valid token already exists, it will be invalidated before creating the new one.
     """
     try:
         await asyncio.wait_for(_validate_onepassword_service_account_token(data.token), timeout=10.0)
@@ -3947,14 +4014,7 @@ async def update_onepassword_token(
         ) from e
 
     try:
-        # Invalidate any existing valid OnePassword tokens for this organization
-        await app.DATABASE.organizations.invalidate_org_auth_tokens(
-            organization_id=current_org.organization_id,
-            token_type=OrganizationAuthTokenType.onepassword_service_account,
-        )
-
-        # Create the new token
-        auth_token = await app.DATABASE.organizations.create_org_auth_token(
+        auth_token = await app.DATABASE.organizations.replace_org_auth_token(
             organization_id=current_org.organization_id,
             token_type=OrganizationAuthTokenType.onepassword_service_account,
             token=data.token,
@@ -4268,9 +4328,6 @@ async def update_azure_client_secret_credential(
 ) -> AzureClientSecretCredentialResponse:
     """
     Create or update an Azure Client Secret Credential for the current organization.
-
-    This endpoint ensures only one valid Azure Client Secret Credential exists per organization.
-    If a valid token already exists, it will be invalidated before creating the new one.
     """
     try:
         credential = request.credential
@@ -4288,14 +4345,7 @@ async def update_azure_client_secret_credential(
                 raise HTTPException(status_code=409, detail="Azure tenant or client changed; enter the secret again")
             credential = credential.model_copy(update={"client_secret": existing.credential.client_secret})
 
-        # Invalidate any existing valid Azure Client Secret Credential for this organization
-        await app.DATABASE.organizations.invalidate_org_auth_tokens(
-            organization_id=current_org.organization_id,
-            token_type=OrganizationAuthTokenType.azure_client_secret_credential,
-        )
-
-        # Create the new Azure token
-        auth_token = await app.DATABASE.organizations.create_org_auth_token(
+        auth_token = await app.DATABASE.organizations.replace_org_auth_token(
             organization_id=current_org.organization_id,
             token_type=OrganizationAuthTokenType.azure_client_secret_credential,
             token=credential,
@@ -4416,27 +4466,15 @@ async def update_custom_credential_service_config(
 ) -> CustomCredentialServiceConfigResponse:
     """
     Create or update a custom credential service configuration for the current organization.
-
-    This endpoint ensures only one valid custom credential service configuration exists per organization.
-    If a valid configuration already exists, it will be invalidated before creating the new one.
     """
     try:
+        _require_https_credential_service(request.config)
         config = await _restore_redacted_custom_credential_secret(current_org.organization_id, request.config)
 
-        # Invalidate any existing valid custom credential service configuration for this organization
-        await app.DATABASE.organizations.invalidate_org_auth_tokens(
+        auth_token = await app.DATABASE.organizations.replace_org_auth_token(
             organization_id=current_org.organization_id,
             token_type=OrganizationAuthTokenType.custom_credential_service,
-        )
-
-        # Store the configuration as JSON in the token field
-        config_json = json.dumps(config.model_dump())
-
-        # Create the new configuration
-        auth_token = await app.DATABASE.organizations.create_org_auth_token(
-            organization_id=current_org.organization_id,
-            token_type=OrganizationAuthTokenType.custom_credential_service,
-            token=config_json,
+            token=json.dumps(config.model_dump()),
         )
 
         LOG.info(
@@ -4489,6 +4527,7 @@ async def test_custom_credential_service_connection(
     to verify the service is reachable and the token is valid.
     Uses the shared URL validator for scheme/host validation (respects ALLOWED_HOSTS / BLOCKED_HOSTS).
     """
+    _require_https_credential_service(request.config)
     config = await _restore_redacted_custom_credential_secret(current_org.organization_id, request.config)
     api_base_url = config.api_base_url
     api_token = config.api_token

@@ -560,7 +560,7 @@ describe("focusBlockTarget", () => {
     );
   });
 
-  describe("centered framing", () => {
+  describe("viewport framing", () => {
     // loginNode sits at y=100 and is 200 tall, so its center is at flow y=200.
     function centeredDeps(overrides?: Partial<FocusBlockDeps>) {
       return makeDeps(nodes, {
@@ -635,7 +635,7 @@ describe("focusBlockTarget", () => {
       expect(deps.waitForSettle).not.toHaveBeenCalled();
     });
 
-    test("falls back to the top anchor when the pane height is unknown", async () => {
+    test("keeps the top anchor unless the account field needs centering", async () => {
       const deps = centeredDeps({ getPaneHeight: () => 0 });
       await focusBlockTarget("login-node", deps);
       expect(deps.setViewport).toHaveBeenCalledWith(
@@ -646,6 +646,39 @@ describe("focusBlockTarget", () => {
         },
         { duration: 300 },
       );
+
+      const fullWidth = async (
+        field: { top: number; bottom: number } | null,
+      ) => {
+        let viewport: Parameters<FocusBlockDeps["setViewport"]>[0] | undefined;
+        await focusBlockTarget(
+          "login-node",
+          centeredDeps({
+            framing: "full-width",
+            getPaneWidth: () => 248,
+            getInternalNode: () => ({
+              internals: { positionAbsolute: { x: 0, y: 100 } },
+              measured: { width: 400, height: 1800 },
+            }),
+            getAccountFieldBounds: () => field,
+            setViewport: (next) => {
+              viewport = next;
+            },
+          }),
+        );
+        return viewport;
+      };
+      const anchored = { x: 24, y: 112 + START_ANCHOR_TOP_PX - 50, zoom: 0.5 };
+      expect(await fullWidth(null)).toEqual(anchored);
+      expect(await fullWidth({ top: 1224, bottom: 1280 })).toEqual(anchored);
+      expect(await fullWidth({ top: 1226, bottom: 1282 })).toEqual({
+        ...anchored,
+        y: 112 + (800 - 112) / 2 - (100 + 1254) * 0.5,
+      });
+      expect(await fullWidth({ top: 1400, bottom: 1456 })).toEqual({
+        ...anchored,
+        y: 112 + (800 - 112) / 2 - (100 + 1428) * 0.5,
+      });
     });
 
     test("leaves the default (studio search) framing top-anchored", async () => {

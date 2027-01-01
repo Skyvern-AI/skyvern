@@ -560,7 +560,7 @@ def test_setup_credentials_use_cloud_and_local_env_intents(tmp_path) -> None:
     project_env.write_text("SKYVERN_API_KEY=project-key\nSKYVERN_BASE_URL=http://project\n")
     global_env.write_text("SKYVERN_API_KEY=global-key\nSKYVERN_BASE_URL=http://global\n")
 
-    env = {**os.environ, "HOME": str(home)}
+    env = {**os.environ, "HOME": str(home), "CI": "", "SKYVERN_NON_INTERACTIVE": ""}
     for key in ("SKYVERN_API_KEY", "SKYVERN_BASE_URL", "SKYVERN_ENV_INTENT", "SKYVERN_ENV_FILE"):
         env.pop(key, None)
 
@@ -769,6 +769,7 @@ def test_quickstart_docker_compose_rejects_conflicting_install_type(monkeypatch)
     monkeypatch.setattr(quickstart_module, "check_docker_compose_file", lambda: True)
     monkeypatch.setattr(quickstart_module, "_has_local_quickstart_extra", lambda: True)
     monkeypatch.setattr(quickstart_module, "_has_server_quickstart_extra", lambda: True)
+    monkeypatch.setattr(quickstart_module, "questions_off", lambda: False)
     monkeypatch.setattr(quickstart_module, "run_docker_compose_setup", lambda: calls.append("docker"))
 
     result = CliRunner().invoke(quickstart_module.quickstart_app, ["--docker-compose", "--install-type", "cloud"])
@@ -815,6 +816,7 @@ def test_quickstart_docker_compose_bypasses_server_extra_guard(monkeypatch) -> N
     monkeypatch.setattr(quickstart_module, "check_docker_compose_file", lambda: True)
     monkeypatch.setattr(quickstart_module, "_has_local_quickstart_extra", lambda: False)
     monkeypatch.setattr(quickstart_module, "_has_server_quickstart_extra", lambda: False)
+    monkeypatch.setattr(quickstart_module, "questions_off", lambda: False)
     monkeypatch.setattr(quickstart_module, "run_docker_compose_setup", lambda: calls.append("docker"))
 
     result = CliRunner().invoke(quickstart_module.quickstart_app, ["--docker-compose"])
@@ -834,7 +836,7 @@ async def test_start_services_without_frontend_runtime_starts_backend_only(monke
         async def wait(self) -> int:
             return 0
 
-    async def fake_create_subprocess_exec(*args):
+    async def fake_create_subprocess_exec(*args, **_kwargs):
         commands.append(args)
         return FakeProcess()
 

@@ -615,7 +615,9 @@ async def _take_viewport_frame(
     server = ctx.discovery_mcp_server
     if server is None:
         return None
-    screenshot_arguments = {"session_id": dispatch_session_id} if dispatch_session_id else {}
+    screenshot_arguments: dict[str, Any] = {"session_id": dispatch_session_id} if dispatch_session_id else {}
+    if not app.AGENT_FUNCTION.may_record_runs(ctx.organization_id):
+        screenshot_arguments["inline"] = True
     try:
         result = await asyncio.wait_for(
             server.call_internal_tool("skyvern_screenshot", screenshot_arguments),
@@ -2005,7 +2007,8 @@ def _record_popup_navigation_headers(ctx: AgentContext, response: Response) -> N
     nothing and, unlike `document.contentType`, cannot be shadowed by page script.
     """
     try:
-        if ctx.pending_scout_popup_content_type is None and response.request.is_navigation_request():
+        is_document = response.request.is_navigation_request() and not 300 <= response.status < 400
+        if ctx.pending_scout_popup_content_type is None and is_document:
             ctx.pending_scout_popup_content_type = str(response.headers.get("content-type", ""))
     except Exception:
         LOG.debug("ember_popup_navigation_headers_unreadable", exc_info=True)

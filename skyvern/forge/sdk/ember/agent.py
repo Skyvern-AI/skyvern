@@ -37,7 +37,7 @@ from agents.run_config import RunConfig
 from openai.types.responses import ResponseFunctionToolCall
 from pydantic import JsonValue, TypeAdapter, ValidationError
 
-from skyvern.exceptions import NO_ADDRESS_RECORD_NAV_ERROR_MARKER
+from skyvern.exceptions import NO_ADDRESS_RECORD_NAV_ERROR_MARKER, SkyvernHTTPException
 from skyvern.forge import app
 from skyvern.forge.prompts import prompt_engine
 from skyvern.forge.sdk.agents.skills import (
@@ -88,9 +88,11 @@ from skyvern.forge.sdk.ember.build_test_outcome import (
     _TEXT_MAX,
     _VALUE_EXCERPT_MAX,
     BLOCK_FACT_URL_MAX_CHARS,
+    MISSED_FIXED_IP,
     BuildTestEvidencePacket,
     BuildTestFailedOperation,
     RecordedBuildTestOutcome,
+    SavedProfileNotLoaded,
     TerminalCause,
     observed_value_extraction_scaffold_lines,
     redacted_terminal_text,
@@ -175,6 +177,7 @@ from skyvern.forge.sdk.ember.llm_errors import EmberEmptyCompletionError
 from skyvern.forge.sdk.ember.llm_errors import is_retriable_llm_error as _is_retriable_llm_error
 from skyvern.forge.sdk.ember.model_resolver import ember_token_budget
 from skyvern.forge.sdk.ember.narration import NarratorState
+from skyvern.forge.sdk.ember.next_step import attach_next_step
 from skyvern.forge.sdk.ember.outcome_verification_trace import (
     finalize_outcome_verification_trace,
     record_criteria_lifecycle,
@@ -211,6 +214,7 @@ from skyvern.forge.sdk.ember.recoverable_failure import (
 )
 from skyvern.forge.sdk.ember.repair_origin_run import (
     RepairOriginBinding,
+    origin_run_can_make_password,
     resolve_repair_origin_binding,
     seed_repair_origin_run,
 )
@@ -266,6 +270,7 @@ from skyvern.forge.sdk.ember.runtime_authoring_repair import (
 )
 from skyvern.forge.sdk.ember.screenshot_utils import enqueue_screenshot_from_result, run_result_screenshot_provenance
 from skyvern.forge.sdk.ember.secret_scrub import (
+    hide_new_account_passwords_before_browser_calls,
     registered_secret_field_values,
     scrub_secrets_from_structure,
     scrub_secrets_from_text,
@@ -305,18 +310,21 @@ from skyvern.forge.sdk.ember.tools.scouting import (
     read_page_state_on_page,
 )
 from skyvern.forge.sdk.ember.tools.skills import load_skill
+from skyvern.forge.sdk.ember.tools.workflow_copy import copy_refusal
 from skyvern.forge.sdk.ember.tools.workflow_update import (
     CANONICAL_WORKFLOW_UNAVAILABLE_ERROR,
     EmberCanonicalWorkflowUnavailableError,
-    _candidate_proposal_data,
+    client_visible_draft,
     display_block_label,
     display_labels_changed_between,
+    draft_declarations,
     publish_workflow_candidate,
     record_canonical_workflow_unavailable,
     record_edited_block_labels,
     restore_pending_workflow_proposal,
     saved_workflow_canvas,
     secret_field_refusal,
+    with_file_promises,
 )
 from skyvern.forge.sdk.ember.tracing_setup import _ember_model_name, ensure_tracing_initialized, is_tracing_enabled
 from skyvern.forge.sdk.ember.turn_context import (
@@ -361,6 +369,8 @@ from skyvern.forge.sdk.ember.video_attachment import (
 from skyvern.forge.sdk.ember.work_plan import hydrate_work_plan, work_plan_prompt
 from skyvern.forge.sdk.ember.workflow_credential_utils import parse_workflow_yaml, workflow_blocks
 from skyvern.forge.sdk.ember.workflow_yaml import (
+    fill_input_sensitivities_in_yaml,
+    mark_page_waits_in_yaml,
     new_secret_field_locations,
     runner_code_block_associations,
     stored_block_code,
@@ -400,7 +410,6 @@ from skyvern.forge.sdk.workflow.code_block_steps import (
     carry_user_owned_goals_in_yaml,
     derive_code_block_steps_in_yaml,
 )
-from skyvern.forge.sdk.workflow.exceptions import BaseWorkflowHTTPException
 from skyvern.forge.sdk.workflow.models.workflow import Workflow
 from skyvern.utils.raw_secret_redaction import redact_raw_secrets_for_structured_prompt
 from skyvern.utils.strings import escape_code_fences
@@ -834,6 +843,13 @@ def _format_chat_history(chat_history: list[EmberChatHistoryMessage]) -> str:
                     else {"interaction_id": interaction.interaction_id, "status": interaction.status}
                 )
                 lines.append(f"organization skill review: {json.dumps(summary)}")
+            elif interaction.workflow_copy_review is not None:
+                summary = (
+                    interaction.tool_result()
+                    if interaction.status == "resolved"
+                    else {"interaction_id": interaction.interaction_id, "status": interaction.status}
+                )
+                lines.append(f"saved workflow copy review: {json.dumps(summary)}")
             elif interaction.status == "resolved":
                 lines.append(f"user question result: {json.dumps(interaction.tool_result())}")
             else:
@@ -1125,16 +1141,20 @@ _RECORDED_PAGE_TEXT_SECURITY_BOUNDARY = (
 
 
 _CURRENT_TIME_FACT_PREFIX = "Current UTC datetime (ISO 8601): "
+_BROWSER_TIMEZONE_FACT_PREFIX = "Time zone of the browser that the user is chatting from: "
 
 
 def _build_system_prompt(
     tool_usage_guide: str,
     config: EmberConfig | None = None,
     security_rules: str | None = None,
+    browser_timezone: str | None = None,
 ) -> str:
     ember_config = config or EmberConfig(security_rules=security_rules or "")
     template = ember_config.prompt_template.removesuffix(".j2")
     current_datetime = datetime.now(UTC).isoformat()
+    if browser_timezone is not None:
+        current_datetime = f"{current_datetime}\n{_BROWSER_TIMEZONE_FACT_PREFIX}{browser_timezone}"
     datetime_boundary = "__SKYVERN_COPILOT_DYNAMIC_DATETIME_BOUNDARY__"
     prompt_with_boundary = prompt_engine.load_prompt(
         template=template,
@@ -1198,7 +1218,7 @@ _STORED_CODE_ANCHOR_RULE = (
 _RERUN_WITH_UPDATE_AND_RUN_BLOCKS = f"Then rerun via {UPDATE_AND_RUN_BLOCKS_TOOL_NAME}."
 
 
-def _stored_block_code_prompt_lines(ctx: EmberContext, label: str) -> list[str]:
+def _stored_block_code_prompt_lines(ctx: EmberContext, label: str, *, with_edit_rule: bool = True) -> list[str]:
     """Render the named block's code as it is stored right now.
 
     A repair cycle re-authors the block between the model's edits — through imposition inside a
@@ -1214,7 +1234,7 @@ def _stored_block_code_prompt_lines(ctx: EmberContext, label: str) -> list[str]:
     truncated = len(redacted) > _REPAIR_CONTEXT_BLOCK_CODE_CHAR_BUDGET
     shown = redacted[:_REPAIR_CONTEXT_BLOCK_CODE_CHAR_BUDGET] if truncated else redacted
     lines = ["stored_block_code: the source stored for block_label right now."]
-    if advertises(ctx, EDIT_BLOCK_TOOL_NAME):
+    if with_edit_rule and advertises(ctx, EDIT_BLOCK_TOOL_NAME):
         lines.append(_STORED_CODE_ANCHOR_RULE)
     lines += [
         "```python",
@@ -1224,7 +1244,7 @@ def _stored_block_code_prompt_lines(ctx: EmberContext, label: str) -> list[str]:
     if truncated:
         lines.append(
             f"stored_block_code_truncated: showing the first {len(shown)} of {len(redacted)} stored "
-            "characters; anchor only inside the text above."
+            f"characters{'; anchor only inside the text above' if with_edit_rule else ''}."
         )
     return lines
 
@@ -1235,25 +1255,29 @@ def _code_authoring_repair_context_prompt(ctx: EmberContext | None) -> str:
     repair_context = ctx.last_code_authoring_repair_context
     if not isinstance(repair_context, CodeAuthoringRepairContext):
         return ""
+    # The step is not known to be at fault, so the model gets the facts without the diagnosis, the advice and the rule
+    # for writing an edit. That rule alone makes it edit the step instead of supplying what the test lacked.
+    lacked_start = repair_context.test_lacked_start
     LOG.info(
         "ember code authoring repair context rendered",
         reason_code=repair_context.reason_code,
         block_label=repair_context.block_label,
         unresolved_names=repair_context.unresolved_names,
+        test_lacked_start=lacked_start,
     )
     available_parameter_keys = repair_context.available_parameter_keys
     binding_candidates = repair_context.binding_candidates or repair_context.unresolved_names
 
     lines = [
-        "CODE AUTHORING REPAIR CONTEXT:",
+        "FAILED BLOCK CONTEXT:" if lacked_start else "CODE AUTHORING REPAIR CONTEXT:",
         f"block_label: {_clean_authoring_repair_prompt_atom(repair_context.block_label)}",
-        f"reason_code: {_clean_authoring_repair_prompt_atom(repair_context.reason_code)}",
+        "" if lacked_start else f"reason_code: {_clean_authoring_repair_prompt_atom(repair_context.reason_code)}",
         f"unresolved_names: {_render_authoring_repair_prompt_list(repair_context.unresolved_names)}",
         f"declared_parameter_keys: {_render_authoring_repair_prompt_list(repair_context.parameter_keys)}",
         f"available_parameter_keys: {_render_authoring_repair_prompt_list(available_parameter_keys)}",
         f"binding_candidates: {_render_authoring_repair_prompt_list(binding_candidates)}",
     ]
-    lines.extend(_stored_block_code_prompt_lines(ctx, repair_context.block_label))
+    lines.extend(_stored_block_code_prompt_lines(ctx, repair_context.block_label, with_edit_rule=not lacked_start))
     if repair_context.reason_code == "runtime_missing_output_dependency":
         lines.extend(
             [
@@ -1362,9 +1386,12 @@ def _code_authoring_repair_context_prompt(ctx: EmberContext | None) -> str:
             )
     if repair_context.reason_code == "metadata_reject" and advertises(ctx, UPDATE_AND_RUN_BLOCKS_TOOL_NAME):
         lines.append(_RERUN_WITH_UPDATE_AND_RUN_BLOCKS)
-    lines.append(
-        _clean_authoring_repair_prompt_atom(repair_context.repair_instruction, max_chars=REPAIR_INSTRUCTION_MAX_CHARS)
-    )
+    if not lacked_start:
+        lines.append(
+            _clean_authoring_repair_prompt_atom(
+                repair_context.repair_instruction, max_chars=REPAIR_INSTRUCTION_MAX_CHARS
+            )
+        )
     return "\n\n" + "\n".join(line for line in lines if line)
 
 
@@ -1465,18 +1492,66 @@ _OBSERVE_BEFORE_ACTING_FROM_BROWSER_CODE = (
 )
 
 
+_EARLIER_STEPS_NOT_RUN_MAX_CHARS = 600
+
+
+def _lacked_start_prompt_lines(outcome: RecordedBuildTestOutcome) -> list[str]:
+    lines = ["test_status: failed"]
+    if outcome.saved_profile_not_loaded is not None:
+        lines.append(f"saved_profile_not_loaded: {outcome.saved_profile_not_loaded.value}")
+    if outcome.started_on_empty_page:
+        lines.append("started_on_empty_page: true")
+    if outcome.workflow_proxy_not_used is not None:
+        lines.append(f"workflow_proxy_not_used: {outcome.workflow_proxy_not_used.value}")
+    if outcome.earlier_steps_not_run is not None:
+        # Our own refusal text, which can name the tool that gets the login approved.
+        reason = " ".join(escape_code_fences(redact_raw_secrets_for_prompt(outcome.earlier_steps_not_run)).split())
+        lines.append(f"earlier_steps_not_run: {reason[:_EARLIER_STEPS_NOT_RUN_MAX_CHARS]}")
+    if outcome.missed_fixed_ip:
+        lines.append(f"fixed_ip: {MISSED_FIXED_IP}")
+    if outcome.upstream_outputs_not_supplied:
+        lines.append("upstream_outputs_not_supplied:")
+        for item in outcome.upstream_outputs_not_supplied:
+            fields = {
+                "block_label": item.block_label,
+                "output_key": item.output_key,
+                "read_by": ", ".join(item.read_by),
+                "referenced_as": ", ".join(item.referenced_as),
+                "reason": item.reason,
+                "parameter_key": item.parameter_key,
+                "changed_label": item.changed_label,
+                "changed_settings": ", ".join(item.changed_settings or []),
+            }
+            lines.append(
+                "- "
+                + "; ".join(
+                    f"{key}={_clean_authoring_repair_prompt_atom(value)}" for key, value in fields.items() if value
+                )
+            )
+    return lines
+
+
 def _recorded_build_test_outcome_prompt(ctx: EmberContext | None) -> str:
     if ctx is None:
         return ""
     outcome = ctx.latest_recorded_build_test_outcome
     if not isinstance(outcome, RecordedBuildTestOutcome):
         return ""
+    lacked_start = outcome.failed_after_lacking_start
     LOG.info(
         "ember recorded build-test outcome rendered",
         phase=outcome.phase,
         reason_code=outcome.reason_code,
         structural_key=outcome.structural_key,
         workflow_run_id=outcome.workflow_run_id,
+        failed_block_labels=outcome.failed_block_labels,
+        failed_after_lacking_start=lacked_start,
+        saved_profile_not_loaded=outcome.saved_profile_not_loaded,
+        started_on_empty_page=outcome.started_on_empty_page,
+        workflow_proxy_not_used=outcome.workflow_proxy_not_used,
+        earlier_steps_not_run=outcome.earlier_steps_not_run is not None,
+        missed_fixed_ip=outcome.missed_fixed_ip,
+        outputs_not_supplied=[item.block_label for item in outcome.upstream_outputs_not_supplied],
     )
     lines = [
         "RECORDED BUILD-TEST OUTCOME:",
@@ -1484,8 +1559,19 @@ def _recorded_build_test_outcome_prompt(ctx: EmberContext | None) -> str:
         f"attempted_tool: {_clean_authoring_repair_prompt_atom(outcome.attempted_tool)}",
         f"attempted_target: {_clean_authoring_repair_prompt_atom(outcome.attempted_target)}",
         f"attempted_block_label: {_clean_authoring_repair_prompt_atom(outcome.attempted_block_label)}",
-        f"verdict: {_clean_authoring_repair_prompt_atom(outcome.verdict)}",
-        f"reason_code: {_clean_authoring_repair_prompt_atom(outcome.reason_code)}",
+        *(
+            _lacked_start_prompt_lines(outcome)
+            if lacked_start
+            else [
+                f"verdict: {_clean_authoring_repair_prompt_atom(outcome.verdict)}",
+                f"reason_code: {_clean_authoring_repair_prompt_atom(outcome.reason_code)}",
+                *(
+                    [f"saved_profile_not_loaded: {outcome.saved_profile_not_loaded.value}"]
+                    if outcome.saved_profile_not_loaded == SavedProfileNotLoaded.BLANK_BROWSER_REQUESTED
+                    else []
+                ),
+            ]
+        ),
         f"structural_key: {_clean_authoring_repair_prompt_atom(outcome.structural_key or '')}",
         f"block_labels: {_render_authoring_repair_prompt_list(outcome.block_labels)}",
         *_source_binding_prompt_lines(outcome, ctx),
@@ -1501,10 +1587,11 @@ def _recorded_build_test_outcome_prompt(ctx: EmberContext | None) -> str:
         lines.append(f"page_capture: {capture_fields}")
     if outcome.missing_requested_output_facts:
         lines.append("missing_requested_output_facts:")
-        lines.append(
-            "Use the exact output_path values in goal_value_paths and returned output; "
-            "output_root is diagnostic grouping only."
-        )
+        if not lacked_start:
+            lines.append(
+                "Use the exact output_path values in goal_value_paths and returned output; "
+                "output_root is diagnostic grouping only."
+            )
         for fact in outcome.missing_requested_output_facts[:8]:
             if not isinstance(fact, dict):
                 continue
@@ -1515,7 +1602,7 @@ def _recorded_build_test_outcome_prompt(ctx: EmberContext | None) -> str:
             # verbatim and a clipped path names nothing that exists.
             for key in ("output_root", "output_path", "block_label", "value_status", "reason_code"):
                 value = fact.get(key)
-                if isinstance(value, str) and value.strip():
+                if isinstance(value, str) and value.strip() and not (lacked_start and key == "reason_code"):
                     fields.append(f"{key}={_clean_authoring_repair_prompt_atom(value, max_chars=_TEXT_MAX)}")
             if fields:
                 lines.append(f"- {'; '.join(fields)}")
@@ -1587,7 +1674,7 @@ def _recorded_build_test_outcome_prompt(ctx: EmberContext | None) -> str:
     # Facts render for every outcome; the two post-run page-path directives bind the model's next
     # action, so they keep the authority check and stay on turns that may author code, the only ones
     # they were built and measured for.
-    directs_next_action = outcome.is_authoritative and ctx.authoring_capability.code_blocks
+    directs_next_action = outcome.is_authoritative and ctx.authoring_capability.code_blocks and not lacked_start
     page_path_failure = outcome.page_path_failure
     if directs_next_action and page_path_failure is not None and page_path_failure.is_page_path:
         lines.extend(
@@ -1623,9 +1710,10 @@ def _recorded_build_test_outcome_prompt(ctx: EmberContext | None) -> str:
         rendered_values = _clean_authoring_repair_prompt_atom(
             outcome.observed_page_value_excerpt, max_chars=_VALUE_EXCERPT_MAX
         )
+        # Without paths the values render alone, with no code to write around them.
         output_paths = [
             _clean_authoring_repair_prompt_atom(str(fact.get("output_path")))
-            for fact in outcome.missing_requested_output_facts
+            for fact in ([] if lacked_start else outcome.missing_requested_output_facts)
             if isinstance(fact, dict) and isinstance(fact.get("output_path"), str) and fact.get("output_path")
         ]
         if not output_paths and outcome.reason_code == "run_completed_unevaluated":
@@ -1657,8 +1745,11 @@ def _build_dynamic_system_prompt(
     *,
     include_runtime_verification_evidence: bool = True,
     include_recorded_build_test_outcome: bool = True,
+    browser_timezone: str | None = None,
 ) -> Callable[[object, object], str]:
-    base_system_prompt = _build_system_prompt(tool_usage_guide=tool_usage_guide, config=config)
+    base_system_prompt = _build_system_prompt(
+        tool_usage_guide=tool_usage_guide, config=config, browser_timezone=browser_timezone
+    )
 
     def instructions(context: object, _agent: object) -> str:
         if not isinstance(context, _AgentInstructionsContext):
@@ -2385,7 +2476,6 @@ def _make_agent_result(
         result.proposal_adopted = ctx.proposal_adopted
         result.proposal_workflow_run_id = ctx.proposal_workflow_run_id
         result.proposal_canvas_rename = ctx.proposal_canvas_rename
-        result.clear_persisted_completion_contract = ctx.clear_persisted_completion_contract
         result.work_plan = ctx.work_plan if ctx.work_plan is None else list(ctx.work_plan)
         if ctx.eval_mode == EmberEvalMode.BROWSER_ABLATION:
             result.browser_ablation_metadata = {
@@ -4005,6 +4095,8 @@ async def _translate_to_agent_result(
 
     last_workflow = ctx.last_workflow
     last_workflow_yaml = ctx.last_workflow_yaml
+    last_test_ok = ctx.last_test_ok
+    model_reply = user_response
     dropped_notes_note: str | None = None
 
     if resp_type == "REPLACE_WORKFLOW" and ctx.eval_mode == EmberEvalMode.BROWSER_ABLATION:
@@ -4098,6 +4190,10 @@ async def _translate_to_agent_result(
                 workflow_yaml, prior_yaml=ctx.last_workflow_yaml or ctx.workflow_yaml, rebuilt_labels=()
             )
             workflow_yaml = goal_carry.workflow_yaml
+            workflow_yaml = mark_page_waits_in_yaml(
+                workflow_yaml, ctx.last_workflow_yaml or ctx.workflow_yaml, ctx.persisted_workflow_yaml
+            )
+            workflow_yaml, _ = fill_input_sensitivities_in_yaml(workflow_yaml, ctx.input_sensitivities)
             # Copilot never writes images, and writes notes only with the Doc editor; saved values are carried.
             workflow_yaml = drop_submitted_note_fields(workflow_yaml, keep_notes=ember_sees_notes(ctx))
             workflow_yaml, kept_note_labels, dropped_note_labels = carry_block_notes_from_versions(
@@ -4126,6 +4222,14 @@ async def _translate_to_agent_result(
             # parameter_keys, and doing it only inside that call left the workflow the run used
             # and the draft the user accepts disagreeing about the block's scope.
             workflow_yaml = bind_referenced_parameters_in_yaml(workflow_yaml)
+            # The inline action carries no declaration of its own, so the turn's earlier ones decide.
+            workflow_yaml = with_file_promises(
+                ctx,
+                workflow_yaml,
+                draft_declarations(ctx.code_artifact_metadata, workflow_yaml),
+                prior_yaml=ctx.last_workflow_yaml or ctx.workflow_yaml,
+                prior_declared_contract=ctx.draft_declared_contract,
+            )
             try:
                 last_workflow = await _process_workflow_yaml(
                     workflow_id=chat_request.workflow_id,
@@ -4135,17 +4239,31 @@ async def _translate_to_agent_result(
                     settings_fallback_yaml=ctx.last_workflow_yaml or ctx.workflow_yaml,
                     private_workflow_settings=ctx.private_workflow_settings,
                     prefer_live_title=ctx.agent_named_title is not None,
+                    for_offer=True,
                 )
                 last_workflow_yaml = workflow_yaml
                 if ember_sees_notes(ctx):
                     record_kept_note_texts(ctx, kept_note_labels, workflow_yaml)
-            except (yaml.YAMLError, ValidationError, BaseWorkflowHTTPException) as e:
+            except yaml.YAMLError as e:
                 LOG.warning("Failed to process final workflow YAML", error=str(e))
                 user_response = (
                     f"{user_response}\n\n"
                     f"(Note: The proposed workflow had a validation error: {str(e)[:200]}. "
                     f"Please ask me to fix it.)"
                 )
+            except (ValidationError, SkyvernHTTPException) as e:
+                # The error's message can hold a step's texts, so only its type is logged.
+                LOG.warning("Failed to process final workflow YAML", error_type=type(e).__name__)
+                refusal = scrub_secrets_from_text(ctx, copy_refusal(e) or str(e))
+                # Notes added on the way here describe the change as if it were offered, so only this one stays.
+                user_response = _with_inline_reject_note(
+                    model_reply,
+                    "I haven't offered this change because it can't be saved yet. "
+                    f"{_sentence_end(_normalize_failure_reason(refusal))} Ask me to fix it.",
+                )
+                # As a reply, the turn keeps its earlier draft and that draft's test result.
+                resp_type = "REPLY"
+                ctx.last_test_ok = last_test_ok
 
     # Inline REPLACE_WORKFLOW bypasses _update_workflow, so ctx.last_workflow
     # is whatever the tool layer last saw. Write the REPLACE candidate onto
@@ -4213,21 +4331,7 @@ async def _translate_to_agent_result(
                     ctx.design_start_emitted = False
                     ctx.design_end_emitted = False
 
-    # An unverified edit/run sits in ``last_workflow`` after a recorded
-    # failure — surface the verified prior shape and skip the failure rewrite
-    # (which would describe the failed-shape block count).
-    salvaged_reply = (
-        resp_type == "REPLY"
-        and ctx.last_good_workflow is not None
-        and ctx.last_good_workflow_yaml
-        and ctx.last_workflow is not ctx.last_good_workflow
-        and bool(ctx.last_failed_workflow_yaml or ctx.last_test_ok is False)
-        and not ctx.last_test_suspicious_success
-        and not blocker_active
-        and not _is_saved_workflow(ctx, ctx.last_good_workflow)
-    )
-
-    # ``blocker_active`` short-circuits the salvage/failure rewrites — the
+    # ``blocker_active`` short-circuits the failure rewrite — the
     # renderer owns the final reply, so reshaping the agent's prose first
     # would be wasted work the finalization shim discards.
     direct_test_handoff = chat_request.product_action == "test_end_to_end"
@@ -4235,7 +4339,6 @@ async def _translate_to_agent_result(
         not budget_drain
         and not blocker_active
         and resp_type != "ASK_QUESTION"
-        and not salvaged_reply
         and not direct_test_handoff
         and ctx.canonical_workflow_unavailable is None
     ):
@@ -4247,9 +4350,6 @@ async def _translate_to_agent_result(
     unvalidated = False
     if verified_workflow is not None and not blocker_active:
         last_workflow, last_workflow_yaml = verified_workflow, verified_yaml
-    elif salvaged_reply:
-        last_workflow, last_workflow_yaml = ctx.last_good_workflow, ctx.last_good_workflow_yaml
-        unvalidated = True
     elif (
         resp_type == "REPLY"
         and ctx.last_workflow is not None
@@ -4394,6 +4494,8 @@ async def _translate_to_agent_result(
             narrative_summary=ctx.narrative_summary,
         ),
     )
+    if resp_type == "REPLY" and not blocker_active and ctx.client_supports_next_step_card:
+        attach_next_step(ctx, translated_result, is_saved_workflow=_is_saved_workflow(ctx, ctx.last_workflow))
     if budget_drain:
         return translated_result
     return _finalize_result_with_blocker_override(ctx, translated_result, exit_site="translate_to_agent_result")
@@ -5608,6 +5710,9 @@ async def _run_ember_turn_impl(
         client_supports_credential_pause_recovery=chat_request.supports_credential_pause_recovery,
         client_supports_account_question_part=chat_request.supports_account_question_part,
         client_supports_credential_generation=chat_request.supports_credential_generation,
+        client_supports_credential_email_setup=chat_request.supports_credential_email_setup,
+        client_supports_next_step_card=chat_request.supports_next_step_card,
+        prior_user_messages=safe_prior_user_messages,
         credential_recovery_armed=chat_request.client_detached,
         credential_recovery_token_digest=credential_recovery_token_digest(
             chat_request.credential_recovery_token.get_secret_value()
@@ -5663,6 +5768,15 @@ async def _run_ember_turn_impl(
     )
     ctx.chat_recorded_test_run_ids = _recorded_run_ids(safe_prior_user_messages)
     repair_origin_binding = await seed_repair_origin_run(ctx, workflow_run_id=last_run_seed_id)
+    if (
+        ctx.last_run_blocks_browser_session_id
+        and ctx.last_run_browser_workflow_run_id
+        and await origin_run_can_make_password(repair_origin_binding)
+    ):
+        # This turn never held that run's registry, so calls on its browser read the passwords from its saved outputs.
+        hide_new_account_passwords_before_browser_calls(
+            ctx, ctx.last_run_blocks_browser_session_id, ctx.last_run_browser_workflow_run_id
+        )
     if (
         ctx.proposal_workflow_run_id is not None
         and associated_run_id == ctx.proposal_workflow_run_id
@@ -6062,7 +6176,9 @@ async def _run_ember_turn_impl(
 
     full_alias_map = alias_map = get_skyvern_mcp_alias_map()
     full_overlays = overlays = _build_skyvern_mcp_overlays(
-        ember_config.authoring_capability, notes_visible=ember_sees_notes(ctx)
+        ember_config.authoring_capability,
+        notes_visible=ember_sees_notes(ctx),
+        browser_timezone_known=chat_request.browser_timezone is not None,
     )
     registered_mcp_tools = (
         await skyvern_mcp.list_tools(run_middleware=False) if eval_mode == EmberEvalMode.BROWSER_ABLATION else None
@@ -6085,11 +6201,12 @@ async def _run_ember_turn_impl(
             supports_demonstration_offer=chat_request.supports_demonstration_offer,
             supports_credential_delete_card=chat_request.supports_credential_delete_card,
             supports_skill_write_card=chat_request.supports_skill_write_card,
+            supports_workflow_copy_card=chat_request.supports_workflow_copy_card,
             unattended=(principal := get_request_principal()) is not None and principal.unattended,
             browser_code_available=browser_code_mode != EmberBrowserCodeMode.OFF
             and ember_config.authoring_capability.code_blocks,
             browser_pattern_accepting_calls=app.AGENT_FUNCTION.ember_browser_pattern_accepting_calls(),
-            trigger_sources=app.AGENT_FUNCTION.ember_trigger_sources(),
+            trigger_sources=await app.AGENT_FUNCTION.ember_trigger_sources(organization_id),
             authoring_capability=ember_config.authoring_capability,
             run_tools_available=surface_runs_blocks(
                 mode=eval_mode, browser_tools_available=ember_config.browser_tools_available
@@ -6125,6 +6242,7 @@ async def _run_ember_turn_impl(
         config=ember_config,
         include_runtime_verification_evidence=direct_test_handoff is None,
         include_recorded_build_test_outcome=direct_test_handoff is None,
+        browser_timezone=chat_request.browser_timezone,
     )
 
     user_workflow_change_summary = ""
@@ -6432,11 +6550,7 @@ async def _run_ember_turn_impl(
                         await emit_workflow_draft(
                             ctx.stream,
                             ctx,
-                            Workflow.model_validate(
-                                _candidate_proposal_data(
-                                    agent_result.updated_workflow, agent_result.workflow_yaml or "", ctx
-                                )
-                            ),
+                            client_visible_draft(agent_result.updated_workflow, agent_result.workflow_yaml or "", ctx),
                         )
                     except Exception as emit_err:
                         LOG.warning("ember_narrative_inline_replace_emit_failed", error=str(emit_err))

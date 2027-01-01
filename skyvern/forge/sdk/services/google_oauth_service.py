@@ -13,6 +13,7 @@ import asyncio
 import datetime
 import hmac
 import json
+import re
 import secrets
 import unicodedata
 from collections.abc import AsyncIterator, Callable, Iterable, Mapping, Sequence
@@ -30,6 +31,7 @@ from google.oauth2.credentials import Credentials
 from google_auth_oauthlib.flow import Flow
 
 from skyvern.config import settings
+from skyvern.exceptions import FailureWithShortReason
 from skyvern.forge import app
 from skyvern.forge.sdk.cache.base import AsyncLock, NoopLock
 from skyvern.forge.sdk.db.enums import OrganizationAuthTokenType
@@ -52,6 +54,7 @@ from skyvern.forge.sdk.encrypt import encryptor
 from skyvern.forge.sdk.encrypt.base import DEFAULT_ENCRYPT_METHOD
 from skyvern.forge.sdk.schemas.google_credential_authorization import GoogleCredentialAuthorizationContext
 from skyvern.forge.sdk.schemas.google_oauth import (
+    DEFAULT_CREDENTIAL_NAME,
     GOOGLE_GMAIL_SEND_SCOPE,
     GoogleOAuthClientConfig,
     GoogleOAuthClientConfigSafe,
@@ -223,6 +226,13 @@ class ExpiredRefreshTokenError(MissingAccessTokenError):
     it, while letting callers flip the credential to a "needs reconnect" state on this signal alone
     (as opposed to a transient transport error)."""
 
+    def __init__(
+        self, *args: object, google_error: str | None = None, google_error_description: str | None = None
+    ) -> None:
+        super().__init__(*args)
+        self.google_error = google_error
+        self.google_error_description = google_error_description
+
 
 class InvalidScopeError(MissingAccessTokenError):
     """Raised when Google rejects scopes requested during a refresh."""
@@ -259,6 +269,14 @@ class ClientConfigMismatchError(ValueError):
 
 class GoogleCredentialChangedError(ValueError):
     pass
+
+
+class GoogleCredentialNotAccessibleError(ValueError):
+    """Raised when no credential with this id exists that the caller may use."""
+
+
+class GoogleCredentialNotActiveError(ValueError):
+    """Raised when the caller may use the credential but it has to be reconnected first."""
 
 
 class OrganizationClientConfigUnavailableError(RuntimeError):
@@ -334,18 +352,21 @@ class GmailSendAuthorization:
     from_address: str | None = field(default=None, repr=False)
 
 
-def _is_invalid_grant(exc: RefreshError) -> bool:
+def _refresh_failure(exc: RefreshError) -> MissingAccessTokenError:
+    error, _, description = (exc.args[0] if exc.args and isinstance(exc.args[0], str) else "").partition(":")
     for detail in exc.args:
         if isinstance(detail, Mapping):
-            return detail.get("error") == "invalid_grant"
-    return bool(exc.args and isinstance(exc.args[0], str) and exc.args[0].split(":", 1)[0] == "invalid_grant")
-
-
-def _is_invalid_scope(exc: RefreshError) -> bool:
-    for detail in exc.args:
-        if isinstance(detail, Mapping):
-            return detail.get("error") == "invalid_scope"
-    return bool(exc.args and isinstance(exc.args[0], str) and exc.args[0].split(":", 1)[0] == "invalid_scope")
+            error, description = str(detail.get("error") or ""), str(detail.get("error_description") or "")
+            break
+    if error == "invalid_grant":
+        return ExpiredRefreshTokenError(
+            f"Google rejected the refresh token: {exc}",
+            google_error=error,
+            google_error_description=description.strip()[:200] or None,
+        )
+    if error == "invalid_scope":
+        return InvalidScopeError(f"Google rejected the requested scopes: {exc}")
+    return MissingAccessTokenError(f"Google token refresh failed: {exc}")
 
 
 @dataclass(frozen=True)
@@ -740,13 +761,12 @@ class GoogleAuthorizationStart:
 async def start_authorization(
     organization_id: str,
     redirect_uri: str,
-    credential_name: str = "Default",
+    credential_name: str = DEFAULT_CREDENTIAL_NAME,
     scope_profile: str | None = None,
     app_origin: str | None = None,
     credential_id: str | None = None,
     initiator_id: str | None = None,
     set_account: bool = False,
-    reconnect_state: bool = False,
 ) -> GoogleAuthorizationStart:
     """Start the consent flow, build the authorize URL, and persist the PKCE verifier.
 
@@ -769,8 +789,6 @@ async def start_authorization(
 
     is_plain_reconnect = credential_id is not None and scope_profile is None
     state = oauth_consent.generate_consent_state()
-    if reconnect_state:
-        state = f"{oauth_consent.RECONNECT_STATE_PREFIX}{state}"
     nonce = oauth_consent.consent_nonce(state, initiator_id)
     # Pre-generate the PKCE verifier so the pending row lands with the verifier
     # populated in a single DB write — a crash mid-flow can no longer leave a
@@ -878,6 +896,15 @@ async def start_authorization(
     return GoogleAuthorizationStart(authorize_url=authorize_url, state=state, credential_id=credential_id)
 
 
+_ADDRESS_IN_TEXT = re.compile(r"[^\s<>()]+@[^\s<>()]+")
+
+
+def account_name_from_address(email_address: str) -> str:
+    local = email_address.rsplit("@", 1)[0]
+    words = re.split(r"[._-]+", local)
+    return " ".join(word[0].upper() + word[1:] for word in words if word) or local
+
+
 async def promote_pending_credential(
     organization_id: str,
     state: str,
@@ -889,6 +916,8 @@ async def promote_pending_credential(
     credential_id: str,
     is_claim: bool = False,
     consent_client_id: str | None = None,
+    default_name: str | None = None,
+    share: bool = False,
 ) -> GoogleOAuthCredentialBase:
     """Encrypt the refresh token and promote the matching pending row to active."""
     nonce = oauth_consent.consent_nonce(state, initiator_id)
@@ -914,6 +943,8 @@ async def promote_pending_credential(
             initiating_user_id=None if initiator_id == synthetic_user_id(organization_id) else initiator_id,
             google_subject=identity.subject if identity else None,
             email_address=identity.email if identity else None,
+            default_name=default_name,
+            share=share,
             access=await app.AGENT_FUNCTION.google_credential_access(
                 organization_id, "claim" if is_claim else "manage"
             ),
@@ -934,6 +965,7 @@ async def mark_credential_expired(
     credential_id: str,
     expected_version: datetime.datetime | None = None,
     *,
+    error: ExpiredRefreshTokenError | None = None,
     authorization_context: GoogleCredentialAuthorizationContext | None = None,
 ) -> None:
     """Flip an active credential to the "needs reconnect" (``error``) state after its refresh token
@@ -967,6 +999,8 @@ async def mark_credential_expired(
         "Marked Google OAuth credential as needing reconnect after refresh token was rejected",
         credential_id=credential_id,
         organization_id=organization_id,
+        google_error=error.google_error if error else None,
+        google_error_description=error.google_error_description if error else None,
     )
 
 
@@ -1031,8 +1065,10 @@ async def exchange_code_for_tokens(
         "scope": granted,
         "expiry": creds.expiry.isoformat() if creds.expiry else None,
     }
-    if id_token := flow.oauth2session.token.get("id_token"):
-        token_data["id_token"] = id_token
+    # Google sends refresh_token_expires_in only when the person gave access for a limited time.
+    for key in ("id_token", "refresh_token_expires_in"):
+        if value := flow.oauth2session.token.get(key):
+            token_data[key] = value
     return token_data
 
 
@@ -1163,8 +1199,8 @@ async def resolve_gmail_send_authorization(organization_id: str, credential_id: 
         refreshed = await app.AGENT_FUNCTION.refresh_google_credential(
             organization_id, credential_id, refresh_for_send, required_scopes=(GOOGLE_GMAIL_SEND_SCOPE,)
         )
-    except ExpiredRefreshTokenError:
-        await mark_credential_expired(organization_id, credential_id, expected_version=row.modified_at)
+    except ExpiredRefreshTokenError as exc:
+        await mark_credential_expired(organization_id, credential_id, expected_version=row.modified_at, error=exc)
         return GmailSendAuthorization(GmailSendAuthorizationStatus.RECONNECT)
     except ClientConfigMismatchError:
         return GmailSendAuthorization(GmailSendAuthorizationStatus.RECONNECT)
@@ -1206,11 +1242,7 @@ async def refresh_access_token(
     try:
         await asyncio.to_thread(creds.refresh, GoogleAuthRequest())
     except RefreshError as exc:
-        if _is_invalid_grant(exc):
-            raise ExpiredRefreshTokenError(f"Google rejected the refresh token: {exc}") from exc
-        if _is_invalid_scope(exc):
-            raise InvalidScopeError(f"Google rejected the requested scopes: {exc}") from exc
-        raise MissingAccessTokenError(f"Google token refresh failed: {exc}") from exc
+        raise _refresh_failure(exc) from exc
     except GoogleAuthError as exc:
         raise MissingAccessTokenError(f"Google token refresh failed: {exc}") from exc
     return {
@@ -1298,11 +1330,7 @@ async def credentials_from_secrets(
     try:
         await asyncio.to_thread(creds.refresh, GoogleAuthRequest())
     except RefreshError as exc:
-        if _is_invalid_grant(exc):
-            raise ExpiredRefreshTokenError(f"Google rejected the refresh token: {exc}") from exc
-        if _is_invalid_scope(exc):
-            raise InvalidScopeError(f"Google rejected the requested scopes: {exc}") from exc
-        raise MissingAccessTokenError(f"Google token refresh failed: {exc}") from exc
+        raise _refresh_failure(exc) from exc
     except GoogleAuthError as exc:
         raise MissingAccessTokenError(f"Google token refresh failed: {exc}") from exc
     if not creds.token:
@@ -1487,6 +1515,15 @@ async def resolve_credential_reference(organization_id: str, reference: str) -> 
     return resolution.credential.id if resolution.credential is not None else reference
 
 
+# Two names of this length still fit into the 400 characters that the agent of a later step reads of a failed download.
+_REFUSAL_NAME_MAX_CHARS = 64
+
+
+def _name_in_refusal(name: str) -> str:
+    name = " ".join(name.splitlines()).strip()
+    return name if len(name) <= _REFUSAL_NAME_MAX_CHARS else f"{name[: _REFUSAL_NAME_MAX_CHARS - 1].rstrip()}…"
+
+
 async def describe_credential_failure(
     organization_id: str,
     reference: str,
@@ -1494,20 +1531,25 @@ async def describe_credential_failure(
     visible_reason: str = "Reconnect the Google account: no valid access token.",
 ) -> str:
     """Explain why ``reference`` produced no access token, in terms the workflow author can act on."""
+    return str(await credential_failure(organization_id, reference, visible_reason=visible_reason))
+
+
+async def credential_failure(organization_id: str, reference: str, *, visible_reason: str) -> ValueError:
+    """The same explanation as an error to raise."""
     try:
         credentials = await get_visible_credentials_for_org(organization_id)
     except Exception:
         LOG.warning("Failed to list Google connections while describing a credential failure", exc_info=True)
-        return visible_reason
+        return ValueError(visible_reason)
     reference = reference.strip()
     if any(credential.id == reference for credential in credentials):
-        return visible_reason
+        return ValueError(visible_reason)
 
     matches = resolve_connection_reference(credentials, reference).matches
     if len(matches) == 1:
-        return visible_reason
+        return ValueError(visible_reason)
     if len(matches) > 1:
-        return (
+        return ValueError(
             f"credential_id '{reference}' matches {len(matches)} connected Google accounts. "
             "Rename them on the Integrations page, or pick the account in the block editor."
         )
@@ -1518,21 +1560,40 @@ async def describe_credential_failure(
             hidden = await app.DATABASE.google_oauth.list_hidden_for_org(organization_id, access=access)
     except Exception:
         LOG.warning("Failed to list hidden Google connections while describing a credential failure", exc_info=True)
-    if hidden and (not credentials or resolve_connection_reference(hidden, reference).matches):
-        return (
+    hidden_matches = resolve_connection_reference(hidden, reference).matches
+    if hidden_matches or (hidden and not credentials):
+        account = hidden_matches[0] if len(hidden_matches) == 1 else None
+        # Cut first: the search for an address takes quadratic time on a long text without spaces.
+        label = (account.credential_name if account else reference)[:200]
+        # A person can name an account with its address, which a colleague who runs the step may not know.
+        name = _ADDRESS_IN_TEXT.sub(lambda address: account_name_from_address(address[0]), label)
+        owner = None
+        if account and account.initiating_user_id:
+            owner = await app.AGENT_FUNCTION.member_display_name(organization_id, account.initiating_user_id)
+        # The names come after the ways out, because some readers get only the start of this text.
+        diagnosis = (
+            "Couldn't use the Google account.\n"
+            "Fix: pick one that everyone in your organization can use, or ask its owner to share it, "
+            "or to save the workflow and run it in the app.\n"
+            f"Account: “{_name_in_refusal(name)}”, connected by {_name_in_refusal(owner or '') or 'its owner'} "
+            "for their own runs only."
+        )
+        # Programs of customers can look for this earlier wording, so it stays as it is.
+        earlier_wording = (
             f"credential_id '{reference}' can't be used by this run: this Google account is personal, so only runs "
             "started by the person who connected it, on a version of the workflow they saved, can use it. If you "
             "connected it, open and save the workflow, then run it again. Runs started with an API key, or by a "
-            "schedule made with one, need an account shared with the organization: an admin connects it on the "
-            "Integrations page and chooses Share with organization."
+            "schedule made with one, need an account shared with the organization: the person who connected "
+            "it chooses Share with organization on the Integrations page."
         )
+        return FailureWithShortReason(diagnosis, for_programs=earlier_wording)
     if not credentials:
-        return (
+        return ValueError(
             f"credential_id '{reference}' cannot be resolved: no Google account is connected to this "
             "organization. Connect one on the Integrations page."
         )
     names = ", ".join(f"'{credential.credential_name}'" for credential in credentials)
-    return (
+    return ValueError(
         f"credential_id '{reference}' does not match any connected Google account. "
         f"Connected accounts: {names}. Use one of those names, the account email, or pick the "
         "account in the block editor."
@@ -1561,8 +1622,8 @@ async def update_email_address(
 
 
 # google-auth 2.x has no first-class async revoke helper; keep the 10-line httpx POST.
-async def _revoke_refresh_token_at_google(refresh_token: str) -> None:
-    """Best-effort call to Google's revoke endpoint."""
+async def _revoke_refresh_token_at_google(refresh_token: str) -> bool:
+    """Best-effort call to Google's revoke endpoint. True only when Google confirmed it."""
     try:
         async with httpx.AsyncClient() as client:
             response = await client.post(
@@ -1571,14 +1632,16 @@ async def _revoke_refresh_token_at_google(refresh_token: str) -> None:
                 headers={"Content-Type": "application/x-www-form-urlencoded"},
                 timeout=10,
             )
-        if response.status_code >= 400:
-            LOG.warning(
-                "Google token revocation returned non-success",
-                status_code=response.status_code,
-                body=response.text[:200],
-            )
+        if response.is_success:
+            return True
+        LOG.warning(
+            "Google token revocation returned non-success",
+            status_code=response.status_code,
+            body=response.text[:200],
+        )
     except Exception as exc:
         LOG.warning("Failed to revoke Google refresh token upstream", error=str(exc))
+    return False
 
 
 async def rename_credential(
@@ -1598,7 +1661,8 @@ async def rename_credential(
 
 
 async def revoke_credential(organization_id: str, credential_id: str) -> bool:
-    """Revoke upstream at Google, mark local row revoked, invalidate access-token cache."""
+    """Mark local row revoked, invalidate access-token cache, and revoke upstream at Google when no other
+    connection uses the same account: Google ends the access of all of them at once."""
     async with google_access_token_cache_lock(organization_id, credential_id):
         payload = await app.DATABASE.google_oauth.load_ciphertext_for_revoke(
             organization_id=organization_id,
@@ -1618,9 +1682,8 @@ async def revoke_credential(organization_id: str, credential_id: str) -> bool:
                     credential_id=credential_id,
                     error=str(exc),
                 )
-        if refresh_token:
-            await _revoke_refresh_token_at_google(refresh_token)
 
+        # Scrub before looking for other connections, so that of two Disconnects at once at least one revokes at Google.
         now = datetime.datetime.now(datetime.UTC).replace(tzinfo=None)
         revoked_id = await app.DATABASE.google_oauth.mark_revoked_and_scrub(
             organization_id=organization_id,
@@ -1638,10 +1701,27 @@ async def revoke_credential(organization_id: str, credential_id: str) -> bool:
                     credential_id=credential_id,
                     exc_info=True,
                 )
+            google_grant_revoked = False
+            if refresh_token:
+                try:
+                    if not await app.DATABASE.google_oauth.has_other_active_connection(
+                        credential_id,
+                        google_subject=payload.google_subject,
+                        email_address=payload.email_address,
+                        client_id=payload.client_id,
+                    ):
+                        google_grant_revoked = await _revoke_refresh_token_at_google(refresh_token)
+                except Exception:
+                    LOG.warning(
+                        "Failed to look for other connections to the same Google account",
+                        credential_id=credential_id,
+                        exc_info=True,
+                    )
             LOG.info(
                 "Revoked Google OAuth credential",
                 credential_id=credential_id,
                 organization_id=organization_id,
+                google_grant_revoked=google_grant_revoked,
             )
             return True
         return False

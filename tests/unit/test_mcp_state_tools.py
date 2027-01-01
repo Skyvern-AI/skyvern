@@ -24,7 +24,7 @@ def _make_mock_page(url: str = "https://example.com", title: str = "Example") ->
     page = MagicMock()
     page.url = url
     page.title = AsyncMock(return_value=title)
-    page.evaluate = AsyncMock(return_value={})
+    page.evaluate = AsyncMock(return_value=[url, {}, {}])
     page.is_closed.return_value = False
     return page
 
@@ -180,7 +180,7 @@ async def test_state_save_happy_path(
     session_storage = {"skey": "sval"}
 
     page = _make_mock_page("https://example.com")
-    page.evaluate = AsyncMock(side_effect=[local_storage, session_storage])
+    page.evaluate = AsyncMock(return_value=["https://example.com", local_storage, session_storage])
 
     browser = _make_mock_browser(cookies)
     ctx = BrowserContext(mode="local")
@@ -315,6 +315,7 @@ async def test_state_load_happy_path(
     _write_state_file(state_file, cookies=cookies)
 
     page = _make_mock_page("https://example.com")
+    page.evaluate = AsyncMock(return_value=True)
     browser = _make_mock_browser()
     ctx = BrowserContext(mode="local")
     _patch_get_page(monkeypatch, page, ctx)

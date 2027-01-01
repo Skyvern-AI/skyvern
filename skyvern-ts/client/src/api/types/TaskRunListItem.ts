@@ -22,4 +22,6 @@ export interface TaskRunListItem {
     created_by?: string;
     /** ID of the user who asked Ember to start the run, when Ember started it */
     requested_by?: string;
+    /** Why the run failed before it started. Null for a run that started */
+    failure_reason?: string;
 }

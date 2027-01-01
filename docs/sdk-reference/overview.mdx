@@ -21,8 +21,13 @@ The Skyvern SDK wraps the REST API in a typed client with built-in browser autom
 
 <CodeGroup>
 ```bash Python
-# Requires Python 3.11+
+# Requires Python 3.11.5 to 3.14
+
+# Runs and agents
 pip install skyvern
+
+# Browser and page methods too, also with a cloud browser
+pip install "skyvern[local]"
 ```
 
 ```bash TypeScript
@@ -32,7 +37,13 @@ npm install @skyvern/client
 </CodeGroup>
 
 <Note>
-`pip install skyvern` is the lightweight SDK for Skyvern Cloud and remote API calls. Embedded local SDK features such as `Skyvern.local()` and local browser control require `pip install "skyvern[local]"`. Local server and local stdio MCP commands require `pip install "skyvern[server]"`. Guided quickstart and migrations currently require Docker Compose or a source checkout.
+In Python, the install depends on what you use:
+
+- **Runs and agents:** `pip install skyvern` covers the API. You start runs and agents and read their results.
+- **Browser and page methods**, such as `launch_cloud_browser`: `pip install "skyvern[local]"` adds Playwright. You need it even when the browser runs in Skyvern Cloud. `Skyvern.local()` needs it too.
+- **Local server and local stdio MCP commands:** `pip install "skyvern[server]"`. It includes everything in `local`.
+
+The TypeScript package (`@skyvern/client`) already includes Playwright.
 </Note>
 
 ---
@@ -124,14 +135,14 @@ For a self-hosted instance at a custom URL:
 ```python Python
 client = Skyvern(
     api_key="YOUR_API_KEY",
-    base_url="https://skyvern.your-company.com",
+    base_url="https://skyvern.example.com",
 )
 ```
 
 ```typescript TypeScript
 const skyvern = new Skyvern({
   apiKey: "YOUR_API_KEY",
-  baseUrl: "https://skyvern.your-company.com",
+  baseUrl: "https://skyvern.example.com",
 });
 ```
 </CodeGroup>

@@ -9,7 +9,11 @@ from typing import TYPE_CHECKING, Any
 from unittest.mock import AsyncMock, MagicMock
 
 import pytest
+from pyee import EventEmitter
 
+from skyvern.browser_extension import runtime as extension_runtime
+from skyvern.browser_extension.cdp_adapter import ExtensionCdpAdapter
+from skyvern.browser_extension.runtime import BrowserExtensionRuntime
 from skyvern.cli.core import browser_ops
 from skyvern.cli.core.result import BrowserContext
 from skyvern.cli.core.session_manager import RequestFailure, RequestFailureLog, SessionState
@@ -301,6 +305,88 @@ def patch_hanging_driver(
         monkeypatch.setattr(mcp_browser, name, driver_call)
     monkeypatch.setattr(mcp_browser, "DEFAULT_ACTION_TIMEOUT_MS", action_timeout_ms)
     monkeypatch.setattr(action_deadline, "ACTION_DEADLINE_HEADROOM_MS", headroom_ms)
+
+
+class EventTabPage(EventEmitter):
+    def __init__(self, tab_id: int) -> None:
+        super().__init__()
+        self.url = f"https://fixture.test/{tab_id}"
+        self._closed = False
+        self.on("close", self._on_close)
+        self.direct_closes: list[str] = []
+
+    def is_closed(self) -> bool:
+        return self._closed
+
+    def _on_close(self, _page: EventTabPage) -> None:
+        self._closed = True
+
+    def emit_close(self) -> None:
+        self.emit("close", self)
+
+    async def close(self) -> None:
+        self.direct_closes.append(self.url)
+        self.emit_close()
+
+    async def title(self) -> str:
+        assert not self._closed
+        return self.url
+
+    async def bring_to_front(self) -> None:
+        assert not self._closed
+
+
+class RecordingTabRelay:
+    def __init__(self) -> None:
+        self.connected = True
+        self.scoped_tabs = [{"tabId": 17}, {"tabId": 42}]
+        self.requests: list[tuple[str, dict]] = []
+        self.sent = asyncio.Event()
+        self.response: asyncio.Future[dict] = asyncio.get_running_loop().create_future()
+        self.response_received = asyncio.Event()
+        self.on_event: Callable[[str, dict], Awaitable[None]]
+        self.on_disconnect: Callable[[], Awaitable[None]]
+
+    async def start(self) -> None:
+        await self.hello("0.2.10")
+
+    async def hello(self, version: str | None) -> None:
+        params: dict[str, Any] = {"scopedTabs": self.scoped_tabs}
+        if version is not None:
+            params["extensionVersion"] = version
+        await self.on_event("extension.hello", params)
+
+    async def request(self, op: str, args: dict, **kwargs: Any) -> dict:
+        self.requests.append((op, args))
+        self.sent.set()
+        try:
+            return await self.response
+        finally:
+            self.response_received.set()
+
+    async def emit_detach(self, tab_id: int) -> None:
+        params = {"tabId": tab_id, "reason": "detached"}
+        await self.on_event("debugger.detached", params)
+        self.scoped_tabs = [tab for tab in self.scoped_tabs if tab["tabId"] != tab_id]
+        await self.on_event("scope.tabRemoved", params)
+
+    async def install(self, monkeypatch: pytest.MonkeyPatch, *, broker: bool) -> BrowserExtensionRuntime:
+        def broker_factory(port: int, on_event: Any, on_disconnect: Any) -> RecordingTabRelay:
+            self.on_event, self.on_disconnect = on_event, on_disconnect
+            return self
+
+        def legacy_factory(
+            token: str, port: int, on_event: Any, on_disconnect: Any, **kwargs: Any
+        ) -> RecordingTabRelay:
+            return broker_factory(port, on_event, on_disconnect)
+
+        monkeypatch.setattr(BrowserExtensionRuntime, "_instance", None)
+        monkeypatch.setattr(extension_runtime, "broker_mode_enabled", lambda: broker)
+        monkeypatch.setattr(extension_runtime, "BrokerClient", broker_factory)
+        monkeypatch.setattr(extension_runtime, "_relay_factory", legacy_factory)
+        monkeypatch.setattr(extension_runtime, "load_or_create_pairing_token", lambda: "fixture")
+        monkeypatch.setattr(ExtensionCdpAdapter, "start", AsyncMock())
+        return await BrowserExtensionRuntime.get_or_start(port=21001)
 
 
 def make_tab_page(

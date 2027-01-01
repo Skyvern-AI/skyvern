@@ -34,7 +34,7 @@ from skyvern.forge.taskv3.press_landing import (
 from skyvern.forge.taskv3.run_arms import LOGIN_PACE_FLAG, run_arm_enabled
 from skyvern.webeye.action_deadline import cancellable_driver_call
 from skyvern.webeye.browser_object_predicates import is_page_like
-from skyvern.webeye.redacted_screen_mask import cover_typed_redacted_values
+from skyvern.webeye.typed_logins import before_typing
 
 LOG = structlog.get_logger()
 
@@ -491,7 +491,7 @@ async def focus(realm: Realm, target: str | Locator, *, timeout: float | None = 
 
 
 async def fill(realm: Realm, target: Target, value: str, *, timeout: float | None = None) -> None:
-    await cover_typed_redacted_values(realm, target, value)
+    await before_typing(realm, target, value)
     if isinstance(target, str):
         await realm.fill(target, value, **_opts(timeout=timeout))
     else:
@@ -513,7 +513,7 @@ async def type_keys(
     """Key events for ``text``. ``target`` None types into whatever holds focus, with no focus of its own;
     ``realm`` is then the page."""
     options = _opts(delay=delay, timeout=timeout)
-    await cover_typed_redacted_values(realm, target, text)
+    await before_typing(realm, target, text)
     if target is None:
         await cast(Page, realm).keyboard.type(text, **options)
     elif isinstance(target, str):
@@ -543,10 +543,13 @@ async def select_option(
     *,
     label: str | list[str] | None = None,
     value: str | list[str] | None = None,
+    index: list[int] | None = None,
     timeout: float | None = None,
     force: bool | None = None,
 ) -> None:
-    if label is not None:
+    if index is not None:
+        await realm.select_option(selector, index=index, **_opts(timeout=timeout, force=force))
+    elif label is not None:
         await realm.select_option(selector, label=label, **_opts(timeout=timeout, force=force))
     else:
         await realm.select_option(selector, value=value, **_opts(timeout=timeout, force=force))
@@ -554,6 +557,11 @@ async def select_option(
 
 async def set_files(chooser: FileChooser, files: str | Sequence[str] | list[FilePayload]) -> None:
     await chooser.set_files(files)
+
+
+async def cancel_picker(chooser: FileChooser) -> None:
+    """Send the event a person's Cancel would, which the browser leaves out for a picker a listener intercepted."""
+    await chooser.element.dispatch_event("cancel")
 
 
 async def set_input_files(target: Locator | ElementHandle, files: str | Sequence[str] | list[FilePayload]) -> None:

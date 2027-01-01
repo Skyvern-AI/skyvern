@@ -3020,6 +3020,16 @@ workflow_definition:
         return {"total": await page.inner_text("#final")}
 """
     _PRIOR_WORKFLOW = _SAVED_WORKFLOW.replace('"#final"', '"#old"')
+    _COMMITTED_GOTO: ClassVar[dict[str, Any]] = {
+        "attempt_id": 3,
+        "requested_wait_until": None,
+        "response_status": 200,
+        "commit_ms": 912,
+        "domcontentloaded_ms": None,
+        "load_ms": None,
+        "elapsed_ms": 30004,
+        "superseded": False,
+    }
     _FAILED_RUN: ClassVar[dict[str, Any]] = {
         "ok": False,
         "error": "The total was not available.",
@@ -3073,9 +3083,24 @@ workflow_definition:
         },
     }
 
+    @pytest.mark.parametrize(
+        ("recorded", "delivered"),
+        [
+            pytest.param(record, record, id=case)
+            for case, record in (
+                ("committed_load_not_reported", _COMMITTED_GOTO),
+                ("superseded_after_commit", {**_COMMITTED_GOTO, "superseded": True}),
+                ("no_record", None),
+            )
+        ]
+        + [pytest.param({**_COMMITTED_GOTO, "commit_ms": "[redacted]"}, None, id="malformed")],
+    )
     @pytest.mark.asyncio
     async def test_same_saved_workflow_and_failed_run_share_one_packet_across_three_paths(
-        self, monkeypatch: pytest.MonkeyPatch
+        self,
+        monkeypatch: pytest.MonkeyPatch,
+        recorded: dict[str, Any] | None,
+        delivered: dict[str, Any] | None,
     ) -> None:
         structured_fixture = json.loads(
             (Path(__file__).parent / "data/click_overlay_named_dismiss.structured.json").read_text()
@@ -3111,6 +3136,8 @@ workflow_definition:
             "receiver_url": "https://example.test/detail/7",
         }
         failed_run["data"]["blocks"][0]["output"]["failure_page_state"] = failure_page_state
+        if recorded is not None:
+            failed_run["data"]["blocks"][0]["output"]["navigation_observation"] = recorded
 
         async def fake_update_workflow(payload, ctx, **_kwargs):
             assert safe_load_no_dates(payload["workflow_yaml"]) == safe_load_no_dates(self._SAVED_WORKFLOW)
@@ -3209,6 +3236,9 @@ workflow_definition:
         assert packet["failure"]["block_label"] == "read_total"
         for key, value in failure_page_state.items():
             assert packet["failure"][key] == value
+        assert packet["failure"]["block_status"] == "failed"
+        assert ("navigation_observation" in packet["failure"]) is (delivered is not None)
+        assert packet["failure"].get("navigation_observation") == delivered
         assert packet["failure"]["action_trace"] == ["NULL_ACTION failed response=missing total code_line=3"]
         assert packet["action_observations"] == ["NULL_ACTION failed response=missing total code_line=3"]
         assert packet["failure"]["page_state"]["result_summaries"] == [
@@ -5988,6 +6018,8 @@ class _CredentialWorkflow(BaseModel):
     workflow_permanent_id: str = "wfp-1"
     workflow_definition: _CredentialWorkflowDefinition
     output_labels: set[str]
+    extra_http_headers: dict[str, str] | None = None
+    proxy_location: ProxyLocation | None = None
 
     def get_output_parameter(self, label: str) -> SimpleNamespace | None:
         return SimpleNamespace(label=label) if label in self.output_labels else None
@@ -6069,6 +6101,13 @@ class TestRunBlocksCredentialApproval:
             organizations=SimpleNamespace(get_organization=get_organization),
         )
 
+    @staticmethod
+    def _workflow_service() -> SimpleNamespace:
+        return SimpleNamespace(
+            get_workflow_parameters=AsyncMock(return_value=[]),
+            preview_run_proxy_pin=AsyncMock(return_value=None),
+        )
+
     @pytest.mark.asyncio
     async def test_run_blocks_threads_a_resumed_frontier_into_the_browser_that_holds_its_state(
         self, monkeypatch
@@ -6101,11 +6140,7 @@ class TestRunBlocksCredentialApproval:
         from skyvern.services import workflow_service as workflow_service_module
 
         monkeypatch.setattr(run_execution_module.app, "DATABASE", database)
-        monkeypatch.setattr(
-            run_execution_module.app,
-            "WORKFLOW_SERVICE",
-            SimpleNamespace(get_workflow_parameters=AsyncMock(return_value=[])),
-        )
+        monkeypatch.setattr(run_execution_module.app, "WORKFLOW_SERVICE", self._workflow_service())
         monkeypatch.setattr(workflow_service_module, "prepare_workflow", prepare_workflow)
         monkeypatch.setattr(run_execution_module, "acquire_build_test_browser_session", never_mint)
 
@@ -6148,11 +6183,7 @@ class TestRunBlocksCredentialApproval:
             raise AssertionError("a fresh session was minted instead of using the resumed browser")
 
         monkeypatch.setattr(run_execution_module.app, "DATABASE", database)
-        monkeypatch.setattr(
-            run_execution_module.app,
-            "WORKFLOW_SERVICE",
-            SimpleNamespace(get_workflow_parameters=AsyncMock(return_value=[])),
-        )
+        monkeypatch.setattr(run_execution_module.app, "WORKFLOW_SERVICE", self._workflow_service())
         monkeypatch.setattr(workflow_service_module, "prepare_workflow", prepare_workflow)
         monkeypatch.setattr(run_execution_module, "acquire_build_test_browser_session", never_mint)
 
@@ -6195,11 +6226,7 @@ class TestRunBlocksCredentialApproval:
             refused_at_submission=True,
         )
         monkeypatch.setattr(run_execution_module.app, "DATABASE", database)
-        monkeypatch.setattr(
-            run_execution_module.app,
-            "WORKFLOW_SERVICE",
-            SimpleNamespace(get_workflow_parameters=AsyncMock(return_value=[])),
-        )
+        monkeypatch.setattr(run_execution_module.app, "WORKFLOW_SERVICE", self._workflow_service())
         monkeypatch.setattr(workflow_service_module, "prepare_workflow", AsyncMock(side_effect=refused))
 
         ctx = _ctx(browser_session_id=None)
@@ -6501,6 +6528,7 @@ class TestRunBlocksCredentialApproval:
                         email_address=None,
                         scopes_granted=[GOOGLE_SHEETS_DATA_SCOPE],
                         scopes_requested=[GOOGLE_SHEETS_DATA_SCOPE],
+                        is_shared=True,
                     )
                 ]
             ),
@@ -7011,11 +7039,11 @@ async def test_a_foreign_holder_stops_the_dispatch_before_any_workflow_run_is_pr
     monkeypatch.setattr(runtime_module, "_attach_current_browser_generation", AsyncMock())
     monkeypatch.setattr(run_execution_module.app, "DATABASE", database)
     monkeypatch.setattr(
-        run_execution_module.app,
-        "WORKFLOW_SERVICE",
-        SimpleNamespace(get_workflow_parameters=AsyncMock(return_value=[])),
+        run_execution_module.app, "WORKFLOW_SERVICE", TestRunBlocksCredentialApproval._workflow_service()
     )
     monkeypatch.setattr(workflow_service_module, "prepare_workflow", never_prepare)
+    # This stand-in workflow's blocks are plain dicts.
+    monkeypatch.setattr(run_execution_module, "first_steps_on_the_page", MagicMock(return_value={}))
 
     ctx = _ctx(browser_session_id="pbs_chat")
     ctx.workflow_copilot_chat_id = "wcc_mine"

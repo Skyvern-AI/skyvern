@@ -73,7 +73,17 @@ export const emailInboxNodeDefaultData: EmailInboxNodeData = {
   parameterKeys: [],
 };
 
-// A message ID, the trigger email and a Connected Gmail account each read without these filters.
+export function outlookActionUpdate(
+  value: string,
+): Partial<EmailInboxNodeData> {
+  return {
+    organizeAction: value === "read" ? null : (value as EmailOrganizeAction),
+    organizeLabel: null,
+    ...(value === "read" && { triggerEmail: false }),
+  };
+}
+
+// A message ID and the trigger email each read without these filters.
 export function clearedInboxFilters(
   data: EmailInboxNodeData,
 ): Partial<EmailInboxNodeData> {

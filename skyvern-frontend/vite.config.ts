@@ -5,11 +5,14 @@ import type { Connect, Plugin } from "vite";
 import react from "@vitejs/plugin-react-swc";
 
 import {
+  createHostCheck,
   createRuntimeConfigHandler,
   createUiSessionHandler,
   createUiSessionNonceManager,
   issueUiSessionNonceCookie,
+  resolveAllowedHosts,
   resolveOidcRuntimeConfig,
+  resolveOrganizationApiKey,
   resolvePostHogRuntimeConfig,
 } from "./localServer.js";
 import { resolveAppVersion } from "./scripts/app-version.mjs";
@@ -27,14 +30,9 @@ type UiSessionEnvironment = Record<string, string | undefined>;
 type UiSessionDevPluginOptions = {
   env: UiSessionEnvironment;
   fetchImpl?: typeof fetch;
-  logger?: Pick<Console, "error">;
+  logger?: Pick<Console, "error" | "warn">;
   requestTimeoutMs?: number;
 };
-
-function resolveOrganizationApiKey(env: UiSessionEnvironment): string | null {
-  const key = env.SKYVERN_API_KEY?.trim() || env.VITE_SKYVERN_API_KEY?.trim();
-  return key || null;
-}
 
 function resolveServerApiBaseUrl(env: UiSessionEnvironment): string {
   return (
@@ -63,6 +61,10 @@ export function createUiSessionDevPlugin({
     nonceManager,
     requireSignIn: Boolean(oidcConfig.issuer_url),
   });
+  const acceptsHost = createHostCheck({
+    allowedHosts: resolveAllowedHosts(env),
+    logger,
+  });
   const serveOidcRuntimeConfig = createRuntimeConfigHandler(oidcConfig);
   const servePostHogRuntimeConfig = createRuntimeConfigHandler(
     resolvePostHogRuntimeConfig(env),
@@ -89,7 +91,7 @@ export function createUiSessionDevPlugin({
     apply: "serve",
     configureServer(server) {
       server.middlewares.use((request, response, next) => {
-        issueUiSessionNonceCookie(request, response, nonceManager);
+        issueUiSessionNonceCookie(request, response, nonceManager, acceptsHost);
         next();
       });
       server.middlewares.use("/ui-session", middleware);
@@ -117,9 +119,7 @@ export default defineConfig(({ mode }) => {
 
     server: {
       port: devPort,
-      allowedHosts: process.env.VITE_ALLOWED_HOSTS
-        ? process.env.VITE_ALLOWED_HOSTS.split(",")
-        : [],
+      allowedHosts: resolveAllowedHosts(env),
     },
 
     preview: {
@@ -130,7 +130,6 @@ export default defineConfig(({ mode }) => {
       alias: {
         "@": path.resolve(__dirname, "./src"),
         "@cloud": path.resolve(__dirname, "./cloud"),
-        "@eval": path.resolve(__dirname, "./eval"),
       },
     },
 

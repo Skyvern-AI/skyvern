@@ -9,6 +9,8 @@ from pydantic import ValidationError
 
 from skyvern.forge.sdk.api.llm.exceptions import InvalidLLMResponseFormat
 from skyvern.forge.sdk.artifact.models import ArtifactType
+from skyvern.forge.sdk.core import skyvern_context
+from skyvern.forge.sdk.core.skyvern_context import SkyvernContext
 from skyvern.forge.sdk.schemas.workflow_runs import WorkflowRunBlock
 from skyvern.forge.sdk.workflow import web_search_client
 from skyvern.forge.sdk.workflow.context_manager import WorkflowRunContext
@@ -571,7 +573,7 @@ async def test_only_a_served_search_offers_its_result_list_to_error_detection(
     [
         ([], [{"error_code": "NO_MATCHING_RESULT", "reasoning": "No result fits.", "confidence_float": 0.9}]),
         ([], []),
-        (["result"], []),
+        (["result", "new_account_password_cafe0001"], []),
     ],
 )
 async def test_search_prompt_match_outcome(
@@ -585,11 +587,13 @@ async def test_search_prompt_match_outcome(
     block.json_schema = {"type": "array", "items": {"type": "string"}}
     monkeypatch.setattr(web_search_client, "request", AsyncMock(return_value=page))
     handler.side_effect = [answer[0], {"reasoning": "Checked results.", "errors": answer[1]}]
+    made = {"new_account_password_cafe0001": "Rk7!tq2Wz%m9Lx4c"}
 
-    result = await block.execute("workflow-run-test", "block-run-test", "org-test")
+    with skyvern_context.scoped(SkyvernContext(new_account_passwords=made)):
+        result = await block.execute("workflow-run-test", "block-run-test", "org-test")
 
     output = result.output_parameter_value
-    assert output["prompt_output"] == answer[0]
+    assert output["prompt_output"] == [made.get(item, item) for item in answer[0]]
     assert context.values["search_output"] == output
     if not answer[1]:
         assert result.status == BlockStatus.completed

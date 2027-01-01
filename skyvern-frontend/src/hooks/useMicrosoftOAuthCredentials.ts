@@ -130,7 +130,24 @@ export function microsoftCredentialsWithActionFit(
   return data.credentials.map((credential) => ({
     ...credential,
     ...(data.action_fit && { action_fit: data.action_fit[credential.id] }),
+    ...(data.connected_by_you && {
+      connected_by_you: data.connected_by_you[credential.id],
+    }),
+    ...(data.shared_by && { shared_by: data.shared_by[credential.id] }),
   }));
+}
+
+export function microsoftAccountConnectedToast(shared = false) {
+  return shared
+    ? {
+        title: "Microsoft account connected",
+        description:
+          "Any run in your organization can use it. To change that, go to Integrations.",
+      }
+    : {
+        title: "Success",
+        description: "Microsoft account connected successfully",
+      };
 }
 
 export function extractApiErrorMessage(
@@ -144,12 +161,10 @@ export function extractApiErrorMessage(
 export function useMicrosoftOAuthCredentials({
   enabled = true,
   includeEmail = false,
-  outlookSendOnly = false,
   outlookOrganizeOnly = false,
 }: {
   enabled?: boolean;
   includeEmail?: boolean;
-  outlookSendOnly?: boolean;
   outlookOrganizeOnly?: boolean;
 } = {}) {
   const credentialGetter = useCredentialGetter();
@@ -182,17 +197,14 @@ export function useMicrosoftOAuthCredentials({
   } = useQuery<MicrosoftOAuthCredential[]>({
     queryKey: outlookOrganizeOnly
       ? ["microsoftOAuthCredentials", "includeEmail", "outlookOrganizeOnly"]
-      : outlookSendOnly
-        ? ["microsoftOAuthCredentials", "includeEmail", "outlookSendOnly"]
-        : includeEmail
-          ? ["microsoftOAuthCredentials", "includeEmail"]
-          : ["microsoftOAuthCredentials"],
+      : includeEmail
+        ? ["microsoftOAuthCredentials", "includeEmail"]
+        : ["microsoftOAuthCredentials"],
     enabled,
     queryFn: async () => {
       const client = await getClient(credentialGetter);
       const params = new URLSearchParams();
       if (includeEmail) params.set("include_email", "true");
-      if (outlookSendOnly) params.set("outlook_send_only", "true");
       if (outlookOrganizeOnly) params.set("outlook_organize_only", "true");
       const query = params.toString();
       const response = await client.get(
@@ -242,15 +254,12 @@ export function useMicrosoftOAuthCredentials({
         .post("/microsoft/oauth/callback", data)
         .then((response) => response.data as MicrosoftOAuthCredentialResponse);
     },
-    onSuccess: () => {
+    onSuccess: (response) => {
       queryClient.invalidateQueries({
         queryKey: ["microsoftOAuthCredentials"],
       });
       broadcastCredentialsChanged();
-      toast({
-        title: "Success",
-        description: "Microsoft account connected successfully",
-      });
+      toast(microsoftAccountConnectedToast(response.credential.is_shared));
     },
     onError: (error: unknown) => {
       toast({
@@ -298,6 +307,55 @@ export function useMicrosoftOAuthCredentials({
           error,
           "Failed to rename credential",
         ),
+        variant: "destructive",
+      });
+    },
+  });
+
+  const makePersonalMutation = useMutation({
+    mutationFn: async (credentialId: string) => {
+      const client = await getClient(credentialGetter);
+      return await client.post(
+        `/microsoft/oauth/credentials/${credentialId}/make-personal`,
+      );
+    },
+    onSuccess: () => {
+      queryClient.invalidateQueries({
+        queryKey: ["microsoftOAuthCredentials"],
+      });
+      broadcastCredentialsChanged();
+      toast({ title: "Account is personal" });
+    },
+    onError: (error: unknown) => {
+      toast({
+        title: "Error",
+        description: extractApiErrorMessage(
+          error,
+          "Failed to make account personal",
+        ),
+        variant: "destructive",
+      });
+    },
+  });
+
+  const shareMutation = useMutation({
+    mutationFn: async (credentialId: string) => {
+      const client = await getClient(credentialGetter);
+      return await client.post(
+        `/microsoft/oauth/credentials/${credentialId}/share`,
+      );
+    },
+    onSuccess: () => {
+      queryClient.invalidateQueries({
+        queryKey: ["microsoftOAuthCredentials"],
+      });
+      broadcastCredentialsChanged();
+      toast({ title: "Account shared with organization" });
+    },
+    onError: (error: unknown) => {
+      toast({
+        title: "Error",
+        description: extractApiErrorMessage(error, "Failed to share account"),
         variant: "destructive",
       });
     },
@@ -353,5 +411,9 @@ export function useMicrosoftOAuthCredentials({
     isDeletingCredential: deleteCredentialMutation.isPending,
     renameCredentialAsync: renameCredentialMutation.mutateAsync,
     isRenamingCredential: renameCredentialMutation.isPending,
+    makePersonalAsync: makePersonalMutation.mutateAsync,
+    isMakingPersonal: makePersonalMutation.isPending,
+    shareAsync: shareMutation.mutateAsync,
+    isSharing: shareMutation.isPending,
   };
 }

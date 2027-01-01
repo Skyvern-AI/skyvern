@@ -15,6 +15,7 @@ from unittest.mock import AsyncMock, MagicMock
 
 import httpx
 import pytest
+import structlog.testing
 from fastapi import FastAPI
 from pydantic import ValidationError
 from sqlalchemy import Engine, func, insert, select
@@ -57,7 +58,8 @@ from skyvern.forge.sdk.schemas.email_forwarding import (
 )
 from skyvern.forge.sdk.schemas.totp_codes import OTPType
 from skyvern.forge.sdk.services import org_auth_service
-from skyvern.services import email_forwarding, otp_service
+from skyvern.services import email_forwarding, otp_service, otp_site_check
+from tests.unit.scoped_asyncio import ScopedAsyncio
 
 FIXTURES = Path(__file__).parent / "fixtures" / "email_forwarding"
 
@@ -429,7 +431,9 @@ async def test_original_recipient_and_confirmation_diversion(
         None,
         ["service.example"],
     )
-    outlook = email_forwarding.parse_raw_email((FIXTURES / "outlook_forward.eml").read_bytes())
+    outlook = email_forwarding.parse_raw_email(
+        b"X-BeenThere: accounts@group.example\n" + (FIXTURES / "outlook_forward.eml").read_bytes()
+    )
     assert await email_forwarding.ingest_inbound_email(config, outlook) == "otp"
     raw_codes = await agent_db.otp.get_raw_otp_codes("o_test", "employee@customer.example")
     assert len(raw_codes) == 1
@@ -477,6 +481,36 @@ async def test_original_recipient_and_confirmation_diversion(
     assert await agent_db.otp.get_raw_otp_codes("o_test", dedicated.email_address) == []
     forged_rows = await agent_db.otp.get_raw_otp_codes("o_test", address.email_address)
     assert any("112233" in row.content for row in forged_rows)
+    group_mail = email_forwarding.parse_raw_email(
+        b"To: accounts@group.example\r\n"
+        b"From: alerts@service.example\r\n"
+        b"X-Original-Sender: noreply@site.example\r\n"
+        b'X-BeenThere: accounts@group.example; h="ATskLdft/86B39uRjipG9NYjf2E9Vr3CUU=="\r\n'
+        b"Subject: Security code\r\n"
+        b"Message-ID: <group@service.example>\r\n\r\n"
+        b"Use security code 223344 to finish signing in.\r\n"
+    )
+    group_mail.recipients = [address.email_address]
+    assert await email_forwarding.ingest_inbound_email(config, group_mail) == "otp"
+    group_rows = await agent_db.otp.get_raw_otp_codes("o_test", "accounts@group.example")
+    assert len(group_rows) == 1 and "223344" in group_rows[0].content
+    group_code_id = group_rows[0].totp_code_id
+    async with agent_db.Session() as session:
+        for model in (OrganizationInboundEmailModel, TOTPCodeModel):
+            message_ids = (await session.scalars(select(model.external_message_id))).all()
+            assert sum("<group@service.example>" in (message_id or "") for message_id in message_ids) == 1
+    forwarded_rows = await agent_db.otp.get_raw_otp_codes("o_test", address.email_address)
+    assert group_code_id in {row.totp_code_id for row in forwarded_rows}
+    assert all("667788" not in row.content for row in forwarded_rows)
+
+    await agent_db.otp.promote_raw_otp_code(group_code_id, "o_test", "223344", OTPType.TOTP)
+    for identifier in ("accounts@group.example", address.email_address):
+        parsed_rows = await agent_db.otp.get_otp_codes("o_test", identifier)
+        assert [row.totp_code_id for row in parsed_rows] == [group_code_id]
+    assert await agent_db.otp.get_raw_otp_codes("o_test", "accounts@group.example") == []
+    recent_rows, _ = await agent_db.otp.get_recent_otp_codes("o_test", totp_identifier=address.email_address)
+    assert [row.totp_code_id for row in recent_rows] == [group_code_id]
+
     relayed = await agent_db.email_forwarding.create_address(
         "o_test",
         config.email_config_id,
@@ -504,6 +538,14 @@ async def test_original_recipient_and_confirmation_diversion(
     assert len(sender_rows) == 1 and "445566" in sender_rows[0].content
     assert await agent_db.otp.get_raw_otp_codes("o_test", dedicated.email_address) == []
     assert any("778899" in row.content for row in await agent_db.otp.get_raw_otp_codes("o_test", "group@relay.example"))
+
+    group_mail.recipients = [dedicated.email_address]
+    group_mail.external_message_id = "<dedicated-group@service.example>"
+    assert await email_forwarding.ingest_inbound_email(config, group_mail) == "otp"
+    dedicated_rows = await agent_db.otp.get_raw_otp_codes("o_test", dedicated.email_address)
+    assert len(dedicated_rows) == 1 and "223344" in dedicated_rows[0].content
+    assert await agent_db.otp.count_otp_codes_since("o_test", "accounts@group.example", group_rows[0].created_at) == 1
+
     unrewritten_mail = email_forwarding.parse_raw_email(
         b"Return-Path: <group+bncBCabc123@relay.example>\r\n"
         b"To: relay@inbound.example\r\n"
@@ -535,26 +577,27 @@ async def test_original_recipient_and_confirmation_diversion(
         ]
     )
 
-    llm_prompts: list[object] = []
+    llm_prompts: list[str] = []
 
     async def fake_llm(**kwargs: object) -> dict[str, object]:
-        llm_prompts.append(kwargs.get("prompt_name"))
+        llm_prompts.append(kwargs["prompt"])
         answer = next(llm_answers)
         if isinstance(answer, Exception):
             raise answer
         return answer
 
     monkeypatch.setattr(email_forwarding, "get_org_aware_secondary_llm_api_handler", lambda default: fake_llm)
-    for message_id, code in (
-        (b"extracted", b"121212"),
-        (b"extracted-bad", b"343434"),
-        (b"extracted-registered", b"565656"),
-        (b"extracted-raises", b"787878"),
+    for message_id, code, reply_to in (
+        (b"extracted", b"121212", b"Shop <noreply@shop.example>"),
+        (b"extracted-bad", b"343434", b"Group@relay.example"),
+        (b"extracted-registered", b"565656", b""),
+        (b"extracted-raises", b"787878", b""),
     ):
         extracted_mail = email_forwarding.parse_raw_email(
             b"To: extract@inbound.example\r\n"
             b"From: group@relay.example\r\n"
             b"X-Original-Sender: noreply@mail.site.example\r\n"
+            b"Reply-To: " + reply_to + b"\r\n"
             b"Subject: Security code\r\n"
             b"Message-ID: <" + message_id + b"@relay.example>\r\n\r\n"
             b"Use security code " + code + b" to finish signing in.\r\n"
@@ -563,6 +606,8 @@ async def test_original_recipient_and_confirmation_diversion(
         assert await email_forwarding.ingest_inbound_email(config, extracted_mail) == "otp"
     assert await email_forwarding.ingest_inbound_email(config, extracted_mail) == "deduped"
     assert len(llm_prompts) == 4
+    assert "noreply@shop.example" in llm_prompts[0] and "noreply@mail.site.example" not in llm_prompts[0]
+    assert all("noreply@mail.site.example" in prompt for prompt in llm_prompts[1:])
     site_rows = await agent_db.otp.get_raw_otp_codes("o_test", "site")
     assert len(site_rows) == 1 and "121212" in site_rows[0].content
     fallback_rows = await agent_db.otp.get_raw_otp_codes("o_test", extracted.email_address)
@@ -735,11 +780,11 @@ async def test_html_only_magic_link_survives_ingestion_and_resolution(
     assert inbox[0].links == [{"url": link, "text": "Sign in"}]
     assert link not in inbox[0].body_text
 
-    async def select_visible_link(content: str, organization_id: str, enforced_otp_type: OTPType):
-        value = otp_service._verbatim_otp_value(content, enforced_otp_type, link)
-        return otp_service.OTPValue(value=value, type=OTPType.MAGIC_LINK) if value else None
+    async def name_the_link(*, prompt: str, **_kwargs: object) -> dict[str, object]:
+        number = prompt.partition(f">>{link}")[0].rpartition("<<")[2]
+        return {"reasoning": "", "otp_type": "magic_link", "otp_value_found": True, "otp_number": number}
 
-    monkeypatch.setattr(otp_service, "parse_otp_login", select_visible_link)
+    monkeypatch.setattr(otp_service, "get_org_aware_secondary_llm_api_handler", lambda default: name_the_link)
     result = await otp_service._get_otp_value_from_db(
         "o_test",
         address.email_address,
@@ -2217,11 +2262,13 @@ def test_all_management_and_inbox_routes_use_credential_auth_dependency() -> Non
         b"To: " + b'"' * 12000,
         b"To: " + b'"' * 6000 + b"\r\n " + b'"' * 6000,
         (b"X-Extra: " + b"a" * 3000 + b"\r\n") * 24,
+        b"From: " + b", ".join(b"u%d@example.com" % index for index in range(101)),
+        b"From: a@example.com\r\nX-Original-Sender: " + b", ".join(b"u%d@example.com" % index for index in range(101)),
     ],
-    ids=["large-address", "folded-address", "total-headers"],
+    ids=["large-address", "folded-address", "total-headers", "unreadable-from", "unreadable-original-sender"],
 )
 def test_raw_mime_rejects_oversized_headers(headers: bytes) -> None:
-    with pytest.raises(ValueError, match="header"):
+    with pytest.raises(email_forwarding.InboundEmailLimitExceeded):
         email_forwarding.parse_raw_email(headers + b"\r\n\r\nVerification code 123456")
 
 
@@ -2507,3 +2554,171 @@ async def test_long_message_ids_are_bounded_without_losing_deduplication(
     ids = [row.external_message_id for row in inbox]
     assert len(ids) == len(set(ids)) == 2
     assert all(value and len(value.encode()) <= 512 for value in ids)
+
+
+_SITE_CODE = "482913"
+_SITE_MAILBOX = "private-user@example.edu"
+
+
+async def _deliver_code_and_read_site_logs(
+    agent_db: AgentDB,
+    monkeypatch: pytest.MonkeyPatch,
+    *,
+    start_url: str,
+    page_url: str | None = None,
+    totp_identifier: str = _SITE_MAILBOX,
+) -> tuple[str, list[dict[str, Any]]]:
+    async def find_code(*_args: object, **_kwargs: object) -> otp_service.OTPValue:
+        return otp_service.OTPValue(value=_SITE_CODE, type=OTPType.TOTP)
+
+    monkeypatch.setattr(otp_service.app, "DATABASE", agent_db)
+    monkeypatch.setattr(otp_service, "parse_otp_login", find_code)
+    monkeypatch.setattr(otp_service, "asyncio", ScopedAsyncio(sleep=AsyncMock()))
+    monkeypatch.setattr(otp_service, "_get_otp_value_from_email", AsyncMock(return_value=None))
+    with structlog.testing.capture_logs() as logs:
+        delivered = await otp_service.poll_otp_value(
+            "o_test",
+            totp_identifier=totp_identifier,
+            expected_otp_type=OTPType.TOTP,
+            task_url=start_url,
+            page_url=page_url,
+            otp_caller="agent_step",
+        )
+        await asyncio.gather(*otp_site_check._pending)
+    assert delivered is not None
+    return delivered.value, [
+        log for log in logs if "site" in log["event"] or log["event"] == "Contained side effect failed"
+    ]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("content", "start_url", "page_url", "result", "reason"),
+    [
+        ("Go to https://login.example.org/v?t=tok and https://example.net/x", "example.org", None, "match", None),
+        ("Go to https://login.example.org/v?t=tok", "example.com", "https://sso.example.org/a", "match", None),
+        ("From: A <no-reply@example.org>\nhttps://login.example.org/v?t=tok", "example.com", None, "mismatch", None),
+        (
+            "From: A <no-reply@example.org>\nhttps://login.example.org/v?t=tok",
+            "example.com",
+            "about:blank",
+            "mismatch",
+            None,
+        ),
+        (
+            '<html xmlns="http://www.w3.org/1999/xhtml"><p>From: A no-reply@example.org</p>'
+            '<img src="https://example.net/p.png"><a href="https://login.example.org/v?t=tok">Open</a></html>',
+            "example.com",
+            None,
+            "mismatch",
+            None,
+        ),
+        ("Your sign-in code is here", "example.com", None, "no_site", "no_domain"),
+        (_SITE_CODE, "example.com", None, "no_site", "no_message"),
+        ("https://login.example.org/v?t=tok", "example.com", None, "ambiguous", "sender_and_link_do_not_agree"),
+        (
+            "From: A <no-reply@example.org>\nhttps://login.example.org/v?t=tok https://example.net/x",
+            "example.com",
+            None,
+            "ambiguous",
+            "several_domains",
+        ),
+    ],
+)
+async def test_code_site_comparison_is_recorded_without_changing_the_delivery(
+    agent_db: AgentDB,
+    monkeypatch: pytest.MonkeyPatch,
+    content: str,
+    start_url: str,
+    page_url: str | None,
+    result: str,
+    reason: str | None,
+) -> None:
+    """Catches a mismatch withholding the login code, and a wrong result feeding the decision to block codes."""
+    text = content if content == _SITE_CODE else f"{content}\nprivate body {_SITE_CODE}"
+    await agent_db.otp.create_otp_code("o_test", _SITE_MAILBOX, text, _SITE_CODE, OTPType.TOTP, source="private source")
+    delivered, logs = await _deliver_code_and_read_site_logs(
+        agent_db, monkeypatch, start_url=f"https://{start_url}/login?key=private", page_url=page_url
+    )
+    assert delivered == _SITE_CODE
+    (log,) = logs
+    assert (log["site_result"], log["site_reason"], log["otp_source"]) == (result, reason, "api_push")
+    assert (log["run_start_domain"], log["otp_caller"]) == (start_url, "agent_step")
+    page_evidence = {None: "not_available", "about:blank": "no_domain"}.get(page_url, "domain")
+    assert (log["run_page_evidence"], log["run_page_domain"] is not None) == (page_evidence, page_evidence == "domain")
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("match_mode", "identifier", "link", "start_domain", "result"),
+    [
+        (
+            "original_recipient",
+            _SITE_MAILBOX,
+            " https://login.example.org/private-path?token=private-token",
+            "example.com",
+            "mismatch",
+        ),
+        ("original_sender", "private-sender@mail.example.org", "", "example.org", "match"),
+    ],
+)
+async def test_forwarded_code_site_log_holds_only_domains(
+    agent_db: AgentDB,
+    monkeypatch: pytest.MonkeyPatch,
+    match_mode: str,
+    identifier: str,
+    link: str,
+    start_domain: str,
+    result: str,
+) -> None:
+    """Catches private message text reaching the log, and a code filed under its sender losing the sender's site."""
+    monkeypatch.setattr(email_forwarding.app, "DATABASE", agent_db)
+    config = await agent_db.email_forwarding.create_config(
+        "o_test", email_forwarding.hash_webhook_secret("secret"), 500, True
+    )
+    address = await agent_db.email_forwarding.create_address(
+        "o_test", config.email_config_id, "forward@inbound.example", "test", match_mode, None, ["group@relay.example"]
+    )
+    message = _provider_message(
+        address.email_address,
+        "site-log",
+        sender="private-sender@mail.example.org",
+        text=f"private body {_SITE_CODE}{link}",
+    )
+    message.subject = "private subject"
+    message.return_path = "group@relay.example"
+    message.original_recipient = _SITE_MAILBOX
+    assert await email_forwarding.ingest_inbound_email(config, message) == "otp"
+    delivered, logs = await _deliver_code_and_read_site_logs(
+        agent_db,
+        monkeypatch,
+        start_url=f"https://portal.{start_domain}/private-start?key=private",
+        totp_identifier=identifier,
+    )
+    assert delivered == _SITE_CODE
+    (log,) = logs
+    assert (log["site_result"], log["otp_source"]) == (result, "email_forwarding")
+    assert log["sender_domains"] == ["example.org"]
+    assert log["link_domains"] == (["example.org"] if link else [])
+    assert log["totp_code_id"]
+    logged = repr({key: value for key, value in log.items() if key != "totp_code_id"})
+    for secret in ("private", _SITE_CODE, "@", "://", "login.", "mail."):
+        assert secret not in logged
+
+
+@pytest.mark.asyncio
+async def test_code_is_delivered_when_the_site_comparison_raises(
+    agent_db: AgentDB, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Catches a failure of the recorded comparison costing a login its code."""
+
+    def fail(*_args: object, **_kwargs: object) -> None:
+        raise RuntimeError(f"private body {_SITE_CODE}")
+
+    monkeypatch.setattr(otp_site_check, "compare_message_site", fail)
+    await agent_db.otp.create_otp_code("o_test", _SITE_MAILBOX, f"private body {_SITE_CODE}", _SITE_CODE, OTPType.TOTP)
+    delivered, logs = await _deliver_code_and_read_site_logs(agent_db, monkeypatch, start_url="https://example.com")
+    assert delivered == _SITE_CODE
+    (log,) = logs
+    assert log["error_type"] == "RuntimeError"
+    assert "private" not in repr(log) and _SITE_CODE not in repr(log)

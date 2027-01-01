@@ -7,8 +7,8 @@ from typing import Optional
 from skyvern.constants import REPO_ROOT_DIR
 
 _MISSING_MIGRATIONS_MESSAGE = (
-    "Skyvern database migrations are not included in the lightweight wheel. "
-    "Run `skyvern init` from a source checkout or Docker image with `skyvern[server]` dependencies installed."
+    "The Skyvern database migrations are missing from this installation. "
+    'Install the package again with `pip install --force-reinstall "skyvern[server]"`, then run `skyvern init`.'
 )
 
 

@@ -9,7 +9,8 @@ import os
 import socket
 import typing as t
 from contextlib import asynccontextmanager
-from unittest.mock import AsyncMock, MagicMock, patch
+from types import SimpleNamespace
+from unittest.mock import AsyncMock, MagicMock
 
 import pytest
 import uvicorn
@@ -18,8 +19,6 @@ from starlette.applications import Starlette
 from starlette.routing import WebSocketRoute
 from starlette.websockets import WebSocket, WebSocketState
 
-from skyvern.config import settings
-from skyvern.forge.sdk.routes.streaming.channels import execution as execution_module
 from skyvern.forge.sdk.routes.streaming.channels import message as message_module
 from skyvern.forge.sdk.routes.streaming.channels.execution import ExecutionChannel, LocalExecutionChannel
 from skyvern.forge.sdk.routes.streaming.channels.message import (
@@ -39,6 +38,7 @@ from skyvern.forge.sdk.routes.streaming.channels.message import (
     reify_channel_message,
 )
 from skyvern.forge.ws_protocol import FlowControlledWebSocketsProtocol
+from skyvern.webeye.navigation import BlockedNavigationDestination
 
 
 class TestReifyChannelMessage:
@@ -84,6 +84,55 @@ class TestReifyChannelMessage:
     def test_unknown_kind_raises(self) -> None:
         with pytest.raises(ValueError):
             reify_channel_message({"kind": "totally-not-a-real-kind"})
+
+
+class _SentOnPage:
+    """A page in the middle of its history. Every address that it opens sends it on to ``landing``."""
+
+    def __init__(self, landing: str) -> None:
+        self.url = "https://example.org/1"
+        self.context = SimpleNamespace(new_cdp_session=AsyncMock(return_value=self))
+        self._landing = landing
+        self._listeners: list[tuple[str, t.Callable[[dict], None]]] = []
+
+    async def goto(self, url: str, **_: object) -> object:
+        if url == "about:blank":
+            self.url = url
+            return None
+        self.url = self._landing
+        first_hop = SimpleNamespace(url=url, redirected_from=None)
+        return SimpleNamespace(request=SimpleNamespace(url=self._landing, redirected_from=first_hop))
+
+    def on(self, event: str, listener: t.Callable[[dict], None]) -> None:
+        self._listeners.append((event, listener))
+
+    def remove_listener(self, event: str, listener: t.Callable[[dict], None]) -> None:
+        self._listeners.remove((event, listener))
+
+    def _tell(self, event: str, params: dict) -> None:
+        for name, listener in list(self._listeners):
+            if name == event:
+                listener(params)
+
+    async def send(self, method: str, params: dict | None = None) -> dict | None:
+        if method == "Page.getNavigationHistory":
+            entries = [{"id": index, "url": f"https://example.org/{index}"} for index in range(3)]
+            return {"currentIndex": 1, "entries": entries}
+        if method == "Page.getFrameTree":
+            return {"frameTree": {"frame": {"id": "main"}}}
+        if method in ("Page.navigateToHistoryEntry", "Page.reload"):
+            kind = "reload" if method == "Page.reload" else "historyDifferentDocument"
+            self._tell("Page.frameStartedNavigating", {"frameId": "main", "navigationType": kind, "loaderId": "move"})
+            asyncio.get_running_loop().call_later(0.01, self._land)
+        return None
+
+    def _land(self) -> None:
+        self.url = self._landing
+        self._tell("Page.frameNavigated", {"frame": {"id": "main", "url": self.url, "loaderId": "move"}})
+        self._tell("Page.loadEventFired", {})
+
+    async def detach(self) -> None:
+        pass
 
 
 class TestExecutionChannelHelpers:
@@ -133,19 +182,6 @@ class TestExecutionChannelHelpers:
 
         channel.page.goto.assert_not_awaited()
 
-    @pytest.mark.asyncio
-    async def test_navigate_uses_the_validated_url(self, monkeypatch: pytest.MonkeyPatch) -> None:
-        validate = MagicMock(return_value="https://example.test/validated")
-        monkeypatch.setattr(execution_module, "validate_fetch_url", validate)
-        channel = ExecutionChannel(context=MagicMock(identity={"client_id": "abc"}))
-        channel.page = MagicMock()
-        channel.page.goto = AsyncMock()
-
-        await channel.navigate("example.test")
-
-        validate.assert_called_once_with("https://example.test")
-        assert channel.page.goto.call_args[0][0] == "https://example.test/validated"
-
     @pytest.mark.parametrize("url", ["", "   "])
     def test_normalize_url_rejects_empty_url(self, url: str) -> None:
         with pytest.raises(ValueError, match="URL must not be empty"):
@@ -163,38 +199,17 @@ class TestExecutionChannelHelpers:
         assert ExecutionChannel._origin_of("about:blank") == ""
 
     @pytest.mark.asyncio
-    async def test_navigation_helpers_use_action_timeout(self) -> None:
-        context = MagicMock()
-        context.identity = {"client_id": "abc"}
+    @pytest.mark.usefixtures("public_dns")
+    @pytest.mark.parametrize("move", ["navigate", "go_back", "go_forward", "reload"])
+    async def test_a_move_that_is_sent_on_to_a_refused_address_leaves_it(self, move: str) -> None:
+        """A button that was sent on to an address the address bar refuses left the page open there."""
+        page = _SentOnPage("http://127.0.0.1/")
+        channel = LocalExecutionChannel(page=page)  # type: ignore[arg-type]
 
-        page = MagicMock()
-        page.url = "https://example.com"
-        page.goto = AsyncMock()
-        page.reload = AsyncMock()
-        page.go_back = AsyncMock()
-        page.go_forward = AsyncMock()
-        page.context.new_cdp_session = AsyncMock()
+        with pytest.raises(BlockedNavigationDestination):
+            await getattr(channel, move)(*(["https://example.org/one"] if move == "navigate" else []))
 
-        channel = ExecutionChannel(context=context)
-        channel.page = page
-
-        with patch(
-            "skyvern.forge.sdk.routes.streaming.channels.execution.validate_fetch_url",
-            side_effect=lambda url: url,
-        ):
-            await channel.navigate("example.com")
-        await channel.reload()
-        await channel.go_back()
-        await channel.go_forward()
-
-        timeout_kwargs = {
-            "wait_until": "domcontentloaded",
-            "timeout": settings.BROWSER_ACTION_TIMEOUT_MS,
-        }
-        page.goto.assert_awaited_once_with("https://example.com", **timeout_kwargs)
-        page.reload.assert_awaited_once_with(**timeout_kwargs)
-        page.go_back.assert_awaited_once_with(**timeout_kwargs)
-        page.go_forward.assert_awaited_once_with(**timeout_kwargs)
+        assert page.url == "about:blank"
 
 
 class TestLocalExecutionChannel:

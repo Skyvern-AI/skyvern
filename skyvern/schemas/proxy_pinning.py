@@ -6,7 +6,7 @@ import re
 import secrets
 from enum import StrEnum
 from hashlib import sha256
-from typing import Any
+from typing import Any, TypeVar
 
 from skyvern.schemas.proxy_location import GeoTarget, ProxyLocation, ProxyLocationInput
 
@@ -21,6 +21,7 @@ _ENUM_SHAPED_RE = re.compile(r"[A-Za-z0-9_-]{1,20}")
 # hashed until one matches. The key never leaves memory, so identifiers correlate within a
 # process's logs and cannot be recomputed from a guess.
 _LOG_DIGEST_KEY = secrets.token_bytes(16)
+_Location = TypeVar("_Location")
 
 
 def is_proxy_session_id(value: str) -> bool:
@@ -125,6 +126,19 @@ def render_proxy_observability_value(
 
 def should_generate_proxy_session_id(proxy_location: object | None) -> bool:
     return proxy_location == ProxyLocation.RESIDENTIAL_ISP or proxy_location == ProxyLocation.RESIDENTIAL_ISP.value
+
+
+def isp_geo_target_as_location(proxy_location: _Location) -> _Location | ProxyLocation:
+    """A US country-only ISP geo target is the RESIDENTIAL_ISP location. Other ISP geo targets stay as they are."""
+    if (
+        isinstance(proxy_location, GeoTarget)
+        and proxy_location.isISP
+        and proxy_location.country == "US"
+        and proxy_location.subdivision is None
+        and proxy_location.city is None
+    ):
+        return ProxyLocation.RESIDENTIAL_ISP
+    return proxy_location
 
 
 def fixed_ip_fits_location(proxy_location: ProxyLocationInput) -> bool:

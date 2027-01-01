@@ -2,9 +2,11 @@
 
 from collections import Counter
 from collections.abc import Collection, Iterable, Mapping, Sequence
+from contextlib import suppress
 from copy import deepcopy
+from dataclasses import asdict
 from datetime import datetime, timezone
-from typing import Any, Literal, TypeAlias
+from typing import Any, Literal, TypeAlias, TypeGuard
 from uuid import uuid4
 
 import structlog
@@ -30,7 +32,13 @@ from skyvern.forge.sdk.workflow.code_block_steps import (
     derive_code_block_steps_in_yaml,
     is_code_block_type,
 )
-from skyvern.forge.sdk.workflow.models.parameter import ParameterType
+from skyvern.forge.sdk.workflow.exceptions import InvalidWorkflowDefinition
+from skyvern.forge.sdk.workflow.models.block import build_workflow_graph, strip_finally_block_references
+from skyvern.forge.sdk.workflow.models.parameter import (
+    ParameterType,
+    WorkflowParameterSensitivity,
+    WorkflowParameterType,
+)
 from skyvern.forge.sdk.workflow.models.workflow import Workflow, WorkflowDefinition
 from skyvern.forge.sdk.workflow.private_settings import (
     PRIVATE_WORKFLOW_SETTINGS_FIELDS,
@@ -41,6 +49,11 @@ from skyvern.forge.sdk.workflow.private_settings import (
     resolve_totp_verification_url,
     resolve_webhook_callback_url,
 )
+from skyvern.forge.sdk.workflow.runtime_completion import (
+    CompletionCriterion,
+    carried_contract,
+    parse_completion_contract,
+)
 from skyvern.forge.sdk.workflow.secret_encryption import (
     definition_has_inline_secret_fields,
     preserve_workflow_definition_secrets,
@@ -50,6 +63,7 @@ from skyvern.schemas.runs import ProxyLocation, RunEngine
 from skyvern.schemas.workflows import (
     BlockType,
     BlockYAML,
+    BranchConditionYAML,
     ConditionalBlockYAML,
     FileUploadBlockYAML,
     ForLoopBlockYAML,
@@ -61,7 +75,14 @@ from skyvern.schemas.workflows import (
 )
 from skyvern.utils.secret_headers import SECRET_HEADER_MASK, merge_masked_headers
 from skyvern.utils.secret_scrub import MIN_PERSISTED_REDACTION_LENGTH
-from skyvern.utils.yaml_loader import _YAML_NO_FOLD_WIDTH, NoDatesSafeLoader, dump_workflow_yaml, safe_load_no_dates
+from skyvern.utils.yaml_loader import (
+    _YAML_NO_FOLD_WIDTH,
+    compose_no_dates,
+    dump_escaped_yaml,
+    dump_workflow_yaml,
+    safe_load_no_dates,
+    scan_tokens,
+)
 
 LOG = structlog.get_logger()
 
@@ -79,6 +100,7 @@ _WORKFLOW_SETTINGS_FIELDS = tuple(
     if field_name in Workflow.model_fields
     and field_name not in {"title", "workflow_definition", "folder_id", *_WORKFLOW_SETTINGS_WITH_RESOLVERS}
 )
+INHERITED_WORKFLOW_SETTINGS_FIELDS = {*_WORKFLOW_SETTINGS_FIELDS, *_SETTINGS_NULL_INHERITS}
 
 
 def workflow_setting_inherits(request: WorkflowCreateYAMLRequest, key: str) -> bool:
@@ -90,7 +112,7 @@ def workflow_setting_inherits(request: WorkflowCreateYAMLRequest, key: str) -> b
 
 def inherited_workflow_settings(workflow: Workflow) -> dict[str, object]:
     """The non-private root settings a saved draft takes from ``workflow`` where it omits them."""
-    settings = workflow.model_dump(include={*_WORKFLOW_SETTINGS_FIELDS, *_SETTINGS_NULL_INHERITS})
+    settings = workflow.model_dump(include=INHERITED_WORKFLOW_SETTINGS_FIELDS)
     # Stored workflows allow legacy nulls; YAML requests require a boolean.
     settings["run_sequentially"] = settings["run_sequentially"] or False
     return settings
@@ -206,39 +228,73 @@ def runner_code_block_associations(
     return associations
 
 
+def _parsed_workflow_definition(workflow_yaml: str | None) -> tuple[dict[str, Any], dict[str, Any]]:
+    """The YAML document and its definition; both are empty when the text has no definition."""
+    try:
+        parsed = safe_load_no_dates(workflow_yaml or "")
+    except Exception:
+        return {}, {}
+    definition = parsed.get("workflow_definition") if isinstance(parsed, dict) else None
+    return (parsed, definition) if isinstance(definition, dict) else ({}, {})
+
+
+def promises_by_file(contract: object) -> dict[tuple[str, str], CompletionCriterion]:
+    """A contract's promises by id and kind. Another ``min_count`` is another demand for the same file."""
+    return {(item.id, item.kind): item for item in parse_completion_contract({"completion_contract": contract})}
+
+
 def reconcile_workflow_completion_contract(
     workflow_yaml: str,
     contract: dict[str, object] | None,
     *,
     previous_contract: dict[str, object] | None = None,
-) -> tuple[str, bool]:
-    """Reconcile an exact model-derived runtime contract and report an authoritative deletion.
+    prior_yaml: str | None = None,
+    saved: Workflow | None = None,
+) -> str:
+    """Write the promises of a model-derived runtime contract, or their authoritative deletion, into the draft.
 
     The contract comes from validated model-authored tool metadata. Parsing here interprets only
-    machine-generated YAML structure; it does not classify user prose or generated code. Removing
-    a declaration deletes only the exact prior model-derived contract, so an unrelated contract is
-    never mistaken for metadata this seam owns. The boolean is the persistence-layer clear signal.
+    machine-generated YAML structure; it does not classify user prose or generated code. The contract
+    replaces the promises of ``previous_contract``. Every other promise stays, so an unrelated contract is
+    never mistaken for metadata this seam owns. A deletion is an explicit null. A text without the key
+    takes over the entry of ``prior_yaml``, the draft before it, or, once there is a promise to write, the
+    contract of ``saved``; see ``effective_completion_contract`` for a draft that has none.
     """
-    if contract is None and previous_contract is None:
-        return workflow_yaml, False
-    try:
-        parsed = safe_load_no_dates(workflow_yaml)
-    except Exception:
-        return workflow_yaml, False
-    if not isinstance(parsed, dict):
-        return workflow_yaml, False
-    definition = parsed.get("workflow_definition")
-    if not isinstance(definition, dict):
-        return workflow_yaml, False
-    if contract is None:
-        if definition.get("completion_contract") != previous_contract:
-            return workflow_yaml, False
-        definition.pop("completion_contract", None)
-        return dump_workflow_yaml(parsed), True
-    if definition.get("completion_contract") == contract:
-        return workflow_yaml, False
-    definition["completion_contract"] = contract
-    return dump_workflow_yaml(parsed), False
+    parsed, definition = _parsed_workflow_definition(workflow_yaml)
+    if not definition:
+        return workflow_yaml
+    updated = dict(definition)
+    if "completion_contract" not in updated:
+        _, prior_definition = _parsed_workflow_definition(prior_yaml)
+        if "completion_contract" in prior_definition:
+            updated["completion_contract"] = prior_definition["completion_contract"]
+    if contract is not None or previous_contract is not None:
+        inherited = carried_contract(saved.workflow_definition) if saved is not None else None
+        stated = promises_by_file(updated.get("completion_contract", inherited))
+        declared, outdated = promises_by_file(contract), promises_by_file(previous_contract)
+        left = {file: item for file, item in stated.items() if file in declared or file not in outdated}
+        if left := declared | left:
+            updated["completion_contract"] = {"schema_version": 1, "criteria": [asdict(item) for item in left.values()]}
+        elif stated:
+            updated["completion_contract"] = None
+    if updated == definition:
+        return workflow_yaml
+    return dump_workflow_yaml({**parsed, "workflow_definition": updated})
+
+
+def stated_promises(workflow_yaml: str | None) -> dict[tuple[str, str], CompletionCriterion] | None:
+    """What the text's own contract entry promises, nothing for null; None when the text has no entry."""
+    _, definition = _parsed_workflow_definition(workflow_yaml)
+    return promises_by_file(definition["completion_contract"]) if "completion_contract" in definition else None
+
+
+def effective_completion_contract(workflow_yaml: str | None, saved: Workflow | None) -> dict[str, Any] | None:
+    """The contract that accepting a draft leaves on the agent: the draft's own entry, also when it is
+    null, or the saved agent's contract when the draft has no entry."""
+    _, definition = _parsed_workflow_definition(workflow_yaml)
+    if "completion_contract" in definition:
+        return definition["completion_contract"]
+    return carried_contract(saved.workflow_definition) if saved is not None else None
 
 
 def _proxy_location_alias_key(value: str) -> str:
@@ -443,40 +499,88 @@ def _drop_unknown_next_block_labels(blocks: list[BlockYAML]) -> list[tuple[Block
         if isinstance(block, ConditionalBlockYAML):
             for index, branch in enumerate(block.branch_conditions):
                 if branch.next_block_label is not None and branch.next_block_label not in labels:
-                    dropped.append((block, index, branch.next_block_label))
+                    # An empty text means that no step follows, so there is no link to replace.
+                    if branch.next_block_label:
+                        dropped.append((block, index, branch.next_block_label))
                     branch.next_block_label = None
     for block, branch_index, target in dropped:
         LOG.warning("Ember dropped link to unknown block", block=block.label, target=target, branch_index=branch_index)
     return dropped
 
 
-def _repair_next_block_label_chain(blocks: list[BlockYAML], *, list_ordered: bool = False) -> list[dict[str, Any]]:
-    """Null links to labels missing from the same list, then stitch blocks into one acyclic chain in place, recursing
-    into loops; branch targets keep their places. A list_ordered (version 1) top level runs in list order and may not
-    route, so only its loop bodies are stitched. Returns each dropped link with the label it points to now."""
+def _save_takes_links(blocks: Sequence[BlockYAML], finally_block_label: str | None, loop_label: str | None) -> bool:
+    if finally_block_label:
+        blocks = strip_finally_block_references(blocks, finally_block_label)
+    try:
+        if blocks:
+            build_workflow_graph(blocks, skip_sequential_defaulting=True, loop_label=loop_label)
+    except InvalidWorkflowDefinition:
+        return False
+    return True
+
+
+def _link_dropped_branches(dropped: Sequence[tuple[BlockYAML, int | None, str]]) -> None:
+    for block, index, _ in dropped:
+        if index is not None:
+            assert isinstance(block, ConditionalBlockYAML)
+            # A missing branch edge can leave the conditional's merge block unreachable.
+            block.branch_conditions[index].next_block_label = block.next_block_label
+
+
+def _repair_next_block_label_chain(
+    blocks: list[BlockYAML],
+    *,
+    list_ordered: bool = False,
+    finally_block_label: str | None = None,
+    loop_label: str | None = None,
+) -> list[dict[str, Any]]:
+    """Null links to labels missing from the same list, then stitch blocks whose links the save refuses into one acyclic
+    chain in place, recursing into loops. Links the save takes, or that stitching cannot mend, stay as written. A
+    list_ordered (version 1) top level runs in list order and may not route, so only its loop bodies are stitched, by
+    the rules of version 2. Returns each dropped link with the label it points to now."""
+    conditionals = [block for block in blocks if isinstance(block, ConditionalBlockYAML)]
+    written: list[tuple[BlockYAML | BranchConditionYAML, str | None]] = [
+        *((block, block.next_block_label) for block in blocks if block.label != finally_block_label),
+        *((branch, branch.next_block_label) for block in conditionals for branch in block.branch_conditions),
+    ]
     dropped = _drop_unknown_next_block_labels(blocks)
-    dropped_in_loops = _stitch_next_block_label_chain(blocks, list_ordered=list_ordered)
+    dropped_in_loops: list[dict[str, Any]] = []
+    for block in blocks:
+        if block.label == finally_block_label:
+            # It runs after everything else, so its own link is never followed, and the save refuses one.
+            block.next_block_label = None
+        if isinstance(block, (ForLoopBlockYAML, WhileLoopBlockYAML)) and block.loop_blocks:
+            dropped_in_loops += _repair_next_block_label_chain(block.loop_blocks, loop_label=block.label)
+    _link_dropped_branches(dropped)
+    if not list_ordered and not _save_takes_links(blocks, finally_block_label, loop_label):
+        _stitch_next_block_label_chain([block for block in blocks if block.label != finally_block_label])
+        _link_dropped_branches(dropped)
+        for conditional in conditionals:
+            if loop_label is None and not any(branch.next_block_label for branch in conditional.branch_conditions):
+                # From an empty branch a run follows the conditional's own link, but the save does not count it. In a
+                # loop's body an empty branch ends the round instead.
+                for branch in conditional.branch_conditions:
+                    branch.next_block_label = conditional.next_block_label
+        if not _save_takes_links(blocks, finally_block_label, loop_label):
+            # Put back, also a link to a missing step, so that the save's error names what the model wrote.
+            for holder, target in written:
+                holder.next_block_label = target
+            dropped = []
+
     links: list[dict[str, Any]] = []
     for block, index, target in dropped:
         if index is None:
             now = block.next_block_label
         else:
             assert isinstance(block, ConditionalBlockYAML)
-            # The engine graph draws a conditional's edges only from its branches, so a None branch can leave its merge
-            # block unreachable. Copied after stitching so the branch gets the conditional's final, cycle-free next block.
-            now = block.branch_conditions[index].next_block_label = block.next_block_label
+            now = block.branch_conditions[index].next_block_label
         links.append({"block": block.label, "branch_index": index, "target": target, "now": now})
     return links + dropped_in_loops
 
 
-def _stitch_next_block_label_chain(blocks: list[BlockYAML], *, list_ordered: bool) -> list[dict[str, Any]]:
-    dropped_in_loops: list[dict[str, Any]] = []
-    for block in blocks:
-        if isinstance(block, (ForLoopBlockYAML, WhileLoopBlockYAML)) and block.loop_blocks:
-            dropped_in_loops += _repair_next_block_label_chain(block.loop_blocks)
-
-    if list_ordered or len(blocks) <= 1:
-        return dropped_in_loops
+def _stitch_next_block_label_chain(blocks: list[BlockYAML]) -> None:
+    if len(blocks) <= 1:
+        return
 
     # Warn on duplicate labels — the dict comprehension silently keeps the last
     # occurrence, so earlier blocks with the same label become invisible.
@@ -521,7 +625,6 @@ def _stitch_next_block_label_chain(blocks: list[BlockYAML], *, list_ordered: boo
 
         if terminal_label and ordered_orphan_labels:
             label_to_block[terminal_label].next_block_label = ordered_orphan_labels[0]
-    return dropped_in_loops
 
 
 def _normalize_ember_yaml(workflow_yaml: str) -> WorkflowCreateYAMLRequest:
@@ -558,7 +661,9 @@ def _normalize_ember_yaml_with_dropped_links(
     ]
 
     dropped_links = _repair_next_block_label_chain(
-        workflow_yaml_request.workflow_definition.blocks, list_ordered=list_ordered
+        workflow_yaml_request.workflow_definition.blocks,
+        list_ordered=list_ordered,
+        finally_block_label=workflow_yaml_request.workflow_definition.finally_block_label,
     )
 
     return workflow_yaml_request, dropped_links
@@ -568,7 +673,7 @@ def _yaml_bool_setting(workflow_yaml: str | None, setting_name: str) -> bool | N
     if not workflow_yaml:
         return None
     try:
-        parsed = yaml.safe_load(workflow_yaml)
+        parsed = safe_load_no_dates(workflow_yaml)
     except yaml.YAMLError:
         return None
     if not isinstance(parsed, dict):
@@ -651,7 +756,7 @@ def workflow_yaml_title(workflow_yaml: str | None) -> str | None:
     if not workflow_yaml:
         return None
     try:
-        parsed = yaml.safe_load(workflow_yaml)
+        parsed = safe_load_no_dates(workflow_yaml)
     except yaml.YAMLError:
         return None
     if not isinstance(parsed, dict):
@@ -727,14 +832,17 @@ def _secret_field_counts(
 def _text_outside_scalars(text: str) -> str:
     # A scalar's spelling changes with its quoting, so a re-quoted value the bases hold must not count here.
     pieces, end = [], 0
-    for token in yaml.scan(text, Loader=yaml.BaseLoader):
+    for token in scan_tokens(text):
         if isinstance(token, yaml.ScalarToken):
-            start = token.start_mark.index
+            start_mark, end_mark = token.start_mark, token.end_mark
+            # The stubs type a token's marks as optional, but the scanner sets both on every token it yields.
+            assert start_mark is not None and end_mark is not None
+            start = start_mark.index
             if token.style in ("|", ">"):
                 # A block scalar's header line can end in a comment, which is not part of the value.
-                start = text.find("\n", start) + 1 or token.end_mark.index
+                start = text.find("\n", start) + 1 or end_mark.index
             pieces.append(text[end:start])
-            end = max(start, token.end_mark.index)
+            end = max(start, end_mark.index)
     pieces.append(text[end:])
     return "\n".join(pieces)
 
@@ -751,34 +859,53 @@ def new_secret_field_locations(
     # A folded or plain multi-line scalar composes a value's line breaks to spaces.
     forms = {value: {value, " ".join(value.splitlines())} for value in values}
     try:
-        candidate = _secret_field_counts(yaml.compose(candidate_yaml, Loader=yaml.BaseLoader), forms)
+        candidate = _secret_field_counts(compose_no_dates(candidate_yaml), forms)
     except yaml.YAMLError:
         return []
-    bases: list[tuple[str, Counter[tuple[SecretFieldLocation, str]]]] = []
+    bases: dict[str, Counter[tuple[SecretFieldLocation, str]]] = {}
     for base_yaml in base_yamls:
         if not base_yaml:
             LOG.info("ember secret-field check counts a missing base workflow as empty")
             continue
+        if base_yaml in bases:
+            continue
         try:
-            bases.append((base_yaml, _secret_field_counts(yaml.compose(base_yaml, Loader=yaml.BaseLoader), forms)))
+            bases[base_yaml] = _secret_field_counts(compose_no_dates(base_yaml), forms)
         except yaml.YAMLError:
             LOG.warning("ember secret-field check counts an unparseable base workflow as empty")
     locations = sorted(
         {
             location
             for (location, value), occurrences in candidate.items()
-            if occurrences > max((base[(location, value)] for _, base in bases), default=0)
+            if occurrences > max((base[(location, value)] for base in bases.values()), default=0)
         }
     )
-    if not locations:
+    if locations:
+        return locations
+    # The text outside the scalars is pieces of the raw text joined by newlines, so only these values can occur there.
+    possible = {value for value in values if all(line in candidate_yaml for line in value.split("\n"))}
+    if not possible:
+        return []
+    try:
         candidate_outside = _text_outside_scalars(candidate_yaml)
-        base_outsides = [_text_outside_scalars(base_yaml) for base_yaml, _ in bases]
-        if any(
-            candidate_outside.count(value) > max((outside.count(value) for outside in base_outsides), default=0)
-            for value in values
-        ):
-            return [UNPARSED_TEXT_LOCATION]
-    return locations
+    except yaml.YAMLError:
+        # libyaml can compose text that PyYAML cannot scan.
+        return [UNPARSED_TEXT_LOCATION]
+    outside = {value: occurrences for value in possible if (occurrences := candidate_outside.count(value))}
+    if not outside:
+        return []
+    base_outsides = []
+    for base_yaml in bases:
+        try:
+            base_outsides.append(_text_outside_scalars(base_yaml))
+        except yaml.YAMLError:
+            LOG.warning("ember secret-field check counts an unparseable base workflow as empty")
+    if any(
+        occurrences > max((base_outside.count(value) for base_outside in base_outsides), default=0)
+        for value, occurrences in outside.items()
+    ):
+        return [UNPARSED_TEXT_LOCATION]
+    return []
 
 
 def _ember_yaml_request(workflow_yaml: str, *, bind_parameters: bool = True) -> WorkflowCreateYAMLRequest:
@@ -823,7 +950,8 @@ def ember_round_trip_definition(definition: WorkflowDefinition, *, workflow_id: 
     # Legacy rows can carry version 1 beside stitched next_block_label routing, which validation rejects;
     # letting validation derive the version again round-trips them.
     workflow_definition.pop("version", None)
-    workflow_yaml = yaml.safe_dump({"title": "", "workflow_definition": workflow_definition}, sort_keys=False)
+    # Not dump_workflow_yaml: its unescaped U+0085 reloads as a space, so two different blocks could compare equal.
+    workflow_yaml = dump_escaped_yaml({"title": "", "workflow_definition": workflow_definition})
     return _ember_definition_from_yaml(workflow_yaml, workflow_id, previous_definition=definition)[1]
 
 
@@ -866,7 +994,9 @@ async def _process_workflow_yaml(
     settings_fallback_workflow: Workflow | None = None,
     private_workflow_settings: dict[str, Any] | None = None,
     prefer_live_title: bool = False,
+    for_offer: bool = False,
 ) -> Workflow:
+    """A draft that is about to be offered (for_offer) raises what the save would refuse."""
     workflow_yaml_request = _ember_yaml_request(workflow_yaml)
 
     enable_self_healing = workflow_yaml_request.enable_self_healing
@@ -994,7 +1124,7 @@ async def _process_workflow_yaml(
     workflow_settings["run_sequentially"] = workflow_settings["run_sequentially"] or False
 
     now = datetime.now(timezone.utc)
-    return Workflow(
+    workflow = Workflow(
         workflow_id=workflow_id,
         organization_id=organization_id,
         title=title,
@@ -1022,6 +1152,9 @@ async def _process_workflow_yaml(
         modified_at=now,
         **workflow_settings,
     )
+    if for_offer:
+        app.WORKFLOW_SERVICE.validate_definition_for_save(workflow, workflow.workflow_definition)
+    return workflow
 
 
 class BlockEditError(Exception):
@@ -1035,14 +1168,6 @@ def _mapping_node_value(node: Node | None, key: str) -> tuple[ScalarNode, Node] 
         if isinstance(key_node, ScalarNode) and key_node.value == key:
             return key_node, value_node
     return None
-
-
-def _compose_workflow_yaml(stored_yaml: str) -> Node | None:
-    loader = NoDatesSafeLoader(stored_yaml)
-    try:
-        return loader.get_single_node()
-    finally:
-        loader.dispose()  # type: ignore[no-untyped-call]
 
 
 def _node_location_by_label(root: Node | None, label: str) -> WorkflowBlockNodeLocation:
@@ -1066,7 +1191,7 @@ def _node_label(block: MappingNode) -> str | None:
 
 def _code_scalar_source(stored_yaml: str, label: str) -> tuple[Node, ScalarNode, int]:
     """Locate one existing block's code using PyYAML's parser-owned source marks."""
-    root = _compose_workflow_yaml(stored_yaml)
+    root = compose_no_dates(stored_yaml)
     if root is None or not workflow_block_node_locations(root):
         raise BlockEditError("The stored workflow has no workflow_definition.blocks to edit.")
     location = _node_location_by_label(root, label)
@@ -1249,7 +1374,7 @@ def _render_node_replacement(stored_yaml: str, value_node: Node, value: Any, min
 
 
 def _replace_block_fields_source(stored_yaml: str, label: str, fields: dict[str, Any]) -> str:
-    root = _compose_workflow_yaml(stored_yaml)
+    root = compose_no_dates(stored_yaml)
     if root is None:
         raise BlockEditError("The stored workflow has no workflow_definition.blocks to edit.")
     location = _node_location_by_label(root, label)
@@ -1415,6 +1540,76 @@ def preserve_untouched_block_configuration(
     return workflow_yaml
 
 
+def _code_blocks(workflow_yaml: str | None) -> list[dict[str, Any]]:
+    try:
+        locations = workflow_block_locations(safe_load_no_dates(workflow_yaml or ""))
+    except yaml.YAMLError:
+        return []
+    blocks = [location.block for location in locations]
+    return [
+        block for block in blocks if is_code_block_type(block.get("block_type")) and isinstance(block.get("code"), str)
+    ]
+
+
+def mark_page_waits_in_yaml(workflow_yaml: str, *earlier_yamls: str | None) -> str:
+    """Code that Ember writes or changes waits for its page; a step whose code it leaves alone keeps its value."""
+    blocks = _code_blocks(workflow_yaml)
+    labels = [block.get("label") for block in blocks]
+    earlier = [block for earlier_yaml in earlier_yamls for block in _code_blocks(earlier_yaml)]
+    for block in blocks:
+        same_code = [step for step in earlier if step["code"].strip() == block["code"].strip()]
+        label = block.get("label")
+        if label not in [step.get("label") for step in same_code]:
+            # A step with this code that is gone has a new name now. Only one block can be that step.
+            label = next((step.get("label") for step in same_code if step.get("label") not in labels), None)
+            labels.append(label)
+        values = [step.get("waits_for_page") for step in same_code if step.get("label") == label]
+        waits = True if not values or True in values else values[0]
+        if block.get("waits_for_page") is not waits:
+            # Two blocks with one label can't be told apart here; the save refuses them later.
+            with suppress(BlockEditError):
+                fields = {"waits_for_page": waits}
+                workflow_yaml = _replace_block_fields_source(workflow_yaml, str(block.get("label")), fields)
+    return workflow_yaml
+
+
+def _can_have_sensitivity(parameter: object) -> TypeGuard[dict[str, Any]]:
+    return (
+        isinstance(parameter, dict)
+        and isinstance(parameter.get("key"), str)
+        and parameter.get("parameter_type") == ParameterType.WORKFLOW
+        and parameter.get("workflow_parameter_type") != WorkflowParameterType.CREDENTIAL_ID
+    )
+
+
+def named_input_sensitivities(document: object) -> dict[str, str]:
+    """The sensitivity of each input that a parsed workflow document or a stored proposal names one for."""
+    definition = document.get("workflow_definition") if isinstance(document, dict) else None
+    parameters = definition.get("parameters") if isinstance(definition, dict) else None
+    return {
+        parameter["key"]: parameter["sensitivity"]
+        for parameter in (parameters if isinstance(parameters, list) else [])
+        if _can_have_sensitivity(parameter) and parameter.get("sensitivity") in list(WorkflowParameterSensitivity)
+    }
+
+
+def fill_input_sensitivities_in_yaml(workflow_yaml: str, known: Mapping[str, str]) -> tuple[str, dict[str, str]]:
+    """An input that the YAML lists without a sensitivity gets the known one. Also returns what was filled in."""
+    parsed, definition = _parsed_workflow_definition(workflow_yaml)
+    listed = definition.get("parameters")
+    parameters = list(listed) if isinstance(listed, list) else []
+    filled: dict[str, str] = {}
+    for index, parameter in enumerate(parameters):
+        if _can_have_sensitivity(parameter) and parameter.get("sensitivity") is None and parameter["key"] in known:
+            filled[parameter["key"]] = known[parameter["key"]]
+            # A copy, because a YAML anchor can make the same mapping a part of a step.
+            parameters[index] = {**parameter, "sensitivity": known[parameter["key"]]}
+    if not filled:
+        return workflow_yaml, filled
+    definition["parameters"] = parameters
+    return dump_workflow_yaml(parsed), filled
+
+
 def stored_block_code(stored_yaml: str, label: str, *, allow_empty: bool = False) -> str | None:
     """The code ``apply_block_edit`` would anchor an edit to ``label`` against, if any.
 
@@ -1564,7 +1759,7 @@ def add_block_to_workflow(
 
     if parameters:
         _merge_new_workflow_parameters(parsed, parameters)
-    return yaml.safe_dump(parsed, sort_keys=False)
+    return dump_escaped_yaml(parsed)
 
 
 def _node_parameter_key(node: Node) -> str | None:
@@ -1634,7 +1829,7 @@ def delete_block_from_workflow(stored_yaml: str, label: str, *, remove_parameter
                 f"The workflow declares: {', '.join(sorted(declared)) or 'none'}."
             )
 
-    root = _compose_workflow_yaml(stored_yaml)
+    root = compose_no_dates(stored_yaml)
     if root is None:
         raise BlockEditError("The stored workflow has no workflow_definition.blocks to edit.")
     target = _node_location_by_label(root, label)

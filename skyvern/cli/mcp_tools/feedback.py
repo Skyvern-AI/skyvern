@@ -11,6 +11,8 @@ from skyvern.client.errors import NotFoundError
 
 from ._common import ErrorCode, RawHTTPError, make_error, make_result, raw_http_post
 
+_FEEDBACK_OFF_PREFIX = "Feedback reports are off for your organization"
+
 
 def _feedback_context() -> dict[str, str]:
     from fastmcp.server.dependencies import get_context  # noqa: PLC0415
@@ -24,7 +26,7 @@ def _feedback_context() -> dict[str, str]:
         "skyvern_version": "unknown",
     }
     with suppress(Exception):
-        client_info = get_context().session.client_params.clientInfo
+        client_info = get_context().session.client_params.client_info
         for key, value in (("client_name", client_info.name), ("client_version", client_info.version)):
             if isinstance(value, str) and value:
                 context[key] = value[:200]
@@ -112,6 +114,8 @@ async def skyvern_feedback(
     except RawHTTPError as exc:
         if exc.status_code == 429 and isinstance(exc.detail, str):
             error = make_error("FEEDBACK_LIMIT_REACHED", exc.detail, "Do not retry this report now.")
+        elif isinstance(exc.detail, str) and exc.detail.startswith(_FEEDBACK_OFF_PREFIX):
+            error = make_error("FEEDBACK_UNAVAILABLE", exc.detail, unavailable_hint)
         else:
             error = make_error(ErrorCode.API_ERROR, f"Feedback was not recorded: HTTP {exc.status_code}.", "")
     except Exception:

@@ -19,6 +19,7 @@ from skyvern.exceptions import (
     BlockedHost,
     FailedToGetTOTPVerificationCode,
     InvalidUrl,
+    MailboxNeedsReconnect,
     NoTOTPVerificationCodeFound,
     UnresolvableHost,
 )
@@ -209,6 +210,7 @@ async def test_get_verification_code_polling_budget_bounds_a_never_answering_sou
         "link_unreachable",
         "link_unreachable_while_origin_page_keeps_fetching",
         "webhook_failing_streak",
+        "mailbox_needs_reconnect",
     ],
 )
 async def test_only_a_terminal_link_answer_refuses_a_completed_verdict(
@@ -216,6 +218,7 @@ async def test_only_a_terminal_link_answer_refuses_a_completed_verdict(
 ) -> None:
     # A link the source never sent, or one the browser could not be sent to, refuses a completed verdict.
     # The code tool's answers never do: it reports, and the model decides with the page in front of it.
+    # Nor does a link that waits in an inbox that Skyvern can't read: the model may have signed in another way.
     monkeypatch.setattr(
         auth_tools,
         "settings",
@@ -241,6 +244,10 @@ async def test_only_a_terminal_link_answer_refuses_a_completed_verdict(
         monkeypatch.setattr(auth_tools, "revalidate_redirect_chain", AsyncMock())
         if case == "no_link_streak":
             monkeypatch.setattr(auth_tools, "resolve_otp_value", AsyncMock(return_value=None))
+            provider = _provider(_FakePage())
+        elif case == "mailbox_needs_reconnect":
+            lost = MailboxNeedsReconnect("gmail", other_inbox_connected=False)
+            monkeypatch.setattr(auth_tools, "resolve_otp_value", AsyncMock(side_effect=lost))
             provider = _provider(_FakePage())
         elif case == "page_unavailable":
             provider = AsyncMock(side_effect=RuntimeError("no page"))
@@ -279,6 +286,7 @@ async def test_only_a_terminal_link_answer_refuses_a_completed_verdict(
         "link_unreachable": "nothing was signed in",
         "link_unreachable_while_origin_page_keeps_fetching": "nothing was signed in",
         "webhook_failing_streak": "returned an error (FailedToGetTOTPVerificationCode: HTTP 500)",
+        "mailbox_needs_reconnect": "wait for a person to enter the sign-in link",
     }[case]
 
     assert await state.block_finish("completed") is None
@@ -290,7 +298,8 @@ async def test_only_a_terminal_link_answer_refuses_a_completed_verdict(
         result = await handler({})
         assert result.status == "error"
     assert expected in result.content
-    expected_refusal = None if code_tool else auth_tools._COMPLETION_BLOCKED
+    reports_only = code_tool or case == "mailbox_needs_reconnect"
+    expected_refusal = None if reports_only else auth_tools._COMPLETION_BLOCKED
     assert await state.block_finish("completed") == expected_refusal
 
 
@@ -323,6 +332,7 @@ _ARMING_CASES: list[tuple[str, str, str, int]] = [
     ("link_unreachable", "link_open_failed", _LINK_TOOL, 1),
     ("link_unreachable_while_origin_page_keeps_fetching", "link_open_failed", _LINK_TOOL, 1),
     ("link_rejected", "link_rejected_by_site", _LINK_TOOL, 1),
+    ("mailbox_needs_reconnect", "mailbox_needs_reconnect", _CODE, 1),
 ]
 
 
@@ -364,6 +374,9 @@ def _arming_setup(
         )
     elif case == "lookup_error_streak":
         monkeypatch.setattr(auth_tools, "resolve_otp_value", AsyncMock(side_effect=RuntimeError("boom")))
+    elif case == "mailbox_needs_reconnect":
+        lost = MailboxNeedsReconnect("outlook", other_inbox_connected=False)
+        monkeypatch.setattr(auth_tools, "resolve_otp_value", AsyncMock(side_effect=lost))
     elif case in {"value_not_a_code", "value_not_a_link"}:
         monkeypatch.setattr(auth_tools, "resolve_otp_value", AsyncMock(return_value=not_a_known_type))
     else:
@@ -401,7 +414,13 @@ def _arming_setup(
 
     tools, _ = auth_tools.build_auth_tools(task, provider, state=state)
     handlers = {t.name: t.handler for t in tools}
-    code_tool = case in {"lookup_error_streak", "no_code_streak", "webhook_failing_streak", "value_not_a_code"}
+    code_tool = case in {
+        "lookup_error_streak",
+        "no_code_streak",
+        "webhook_failing_streak",
+        "value_not_a_code",
+        "mailbox_needs_reconnect",
+    }
     handler = handlers["get_verification_code" if code_tool else "open_verification_link"]
     return handler, 2 if case.endswith("_streak") else 1
 
@@ -652,7 +671,7 @@ async def test_lookup_error_streak_resets_on_a_usable_answer_that_is_not_a_deliv
     with capture_logs() as logs:
         assert "lookup failed" in (await handlers["get_verification_code"]({})).content
         assert (await handlers["get_verification_code"]({})).content == auth_tools._MAGIC_LINK_REDIRECT
-        assert "failed to open" in (await handlers["open_verification_link"]({})).content
+        assert "did not finish opening" in (await handlers["open_verification_link"]({})).content
         assert "lookup failed" in (await handlers["get_verification_code"]({})).content
     assert [e for e in logs if e.get("event") == "task_v3 verification source failed"] == []
     assert await state.block_finish("completed") is None
@@ -673,8 +692,9 @@ async def test_open_verification_link_failure_after_a_possible_sign_in_keeps_com
     monkeypatch: pytest.MonkeyPatch, failure: str
 ) -> None:
     # A goto that raised after a cookie landed (a load timeout, a download-triggering landing, a later
-    # hop refused) may already have signed in; the model is told to observe, so the gate must not
-    # pre-empt the completed verdict it may find. An unreadable jar fails open the same way.
+    # hop refused) may already have signed in; the model is told what is left of the sign-in, never to
+    # give up, so the gate must not pre-empt the completed verdict it may find. An unreadable jar fails
+    # open the same way.
     monkeypatch.setattr(
         auth_tools,
         "settings",
@@ -686,36 +706,38 @@ async def test_open_verification_link_failure_after_a_possible_sign_in_keeps_com
     if failure == "goto_error_after_cookie":
         monkeypatch.setattr(auth_tools, "revalidate_redirect_chain", AsyncMock())
         page = _FakePage(goto_error=RuntimeError("Download is starting"), cookie_on_goto_error=True)
-        expected = "if it did not sign in"
+        expected = ["opening: RuntimeError.", '"sess"']
     elif failure == "url_moved_no_cookie":
         # A fragment-token SPA sign-in keeps its session in storage, not a cookie.
         monkeypatch.setattr(auth_tools, "revalidate_redirect_chain", AsyncMock())
         page = _FakePage(goto_error=TimeoutError("load"), url_after_goto_error="https://app.test/home#token=abc")
-        expected = "if it did not sign in"
+        expected = ["opening: TimeoutError.", "No cookie is new or changed"]
     elif failure == "response_seen_same_url":
         # The link redirected back to the page it came from and refreshed the existing server session.
         monkeypatch.setattr(auth_tools, "revalidate_redirect_chain", AsyncMock())
         page = _FakePage(goto_error=TimeoutError("load"))
         page.response_on_goto_error = True
-        expected = "if it did not sign in"
+        expected = ["opening: TimeoutError.", "No cookie is new or changed"]
     elif failure == "cookies_unreadable":
         monkeypatch.setattr(auth_tools, "revalidate_redirect_chain", AsyncMock())
         page = _FakePage(goto_error=RuntimeError("net::ERR_CONNECTION_REFUSED"))
         page.context = SimpleNamespace(cookies=AsyncMock(side_effect=RuntimeError("page closed")))
-        expected = "if it did not sign in"
+        expected = ["opening: net::ERR_CONNECTION_REFUSED.", "cookies could not be read"]
     else:
         monkeypatch.setattr(
-            auth_tools, "revalidate_redirect_chain", AsyncMock(side_effect=BlockedHost("tracker.example"))
+            auth_tools, "revalidate_redirect_chain", AsyncMock(side_effect=[BlockedHost("tracker.example"), None])
         )
         page = _FakePage()
-        expected = auth_tools._LATER_HOP_REFUSED
+        expected = ["opening: it led to an address that is not allowed here.", '"sess"']
     task = _task(totp_verification_url="https://totp.example")
     state = auth_tools.VerificationState(task=task)
     tools, _ = auth_tools.build_auth_tools(task, _provider(page), state=state)
     handler = {t.name: t.handler for t in tools}["open_verification_link"]
 
     result = await handler({})
-    assert result.status == "error" and expected in result.content
+    assert result.status == "error" and "may have signed in" in result.content
+    assert all(part in result.content for part in [*expected, "the tab is now at https://app.test/login."])
+    assert "failed" not in result.content and "abc" not in result.content
     assert await state.block_finish("completed") is None
 
 
@@ -808,6 +830,7 @@ async def test_get_verification_code_resolves_and_registers_for_redaction(monkey
     finally:
         skyvern_context.reset()
     assert result.status == "ok" and "123456" in result.content
+    assert result.data == {taskv3_loop.CODE_DELIVERED_DATA_KEY: True}
     # Registered for redaction on the task context (task-scoped, so a bare task is covered).
     assert "123456" in ctx.runtime_secret_values
 
@@ -1256,21 +1279,54 @@ async def test_open_verification_link_opens_it_backend_side_without_exposing_the
     assert {_LINK, _LINK_TOKEN} <= ctx.runtime_secret_values
 
 
+@pytest.mark.parametrize("landing", ["moved_back", "already_at_origin", "return_failed"])
 @pytest.mark.asyncio
 async def test_open_verification_link_returns_to_the_original_page_after_a_close_this_window_landing(
     monkeypatch: pytest.MonkeyPatch,
+    landing: str,
 ) -> None:
     # Many link flows land on a dead-end "you may now close this window" page; the run must be back on
-    # the page it came from, or the model observes a page it can do nothing with.
+    # the page it came from, and told it was moved there, or the model sees the earlier form with no reason.
     monkeypatch.setattr(auth_tools, "resolve_otp_value", AsyncMock(return_value=OTPValue(value=_LINK, type=None)))
-    page = _FakePage(url="https://app.test/login", body_text="Verified! You may now close this window.")
-    skyvern_context.set(SkyvernContext(task_id="tsk_1"))
+    filler = "Thanks for confirming your address.  \n\n " * 20
+    hidden = "acct-7Q2\n  K9Z"
+    page = _FakePage(
+        url="https://app.test/login",
+        body_text=f"{filler}Verified!\n You may now close this window. Ref {hidden}. {filler}",
+    )
+
+    async def _redirect_to_origin(*_a: Any, **_k: Any) -> None:
+        page.url = page.origin_url
+
+    open_link = page.goto
+
+    async def _return_fails(url: str, timeout: float | None = None) -> Any:
+        if url == page.origin_url:
+            page.goto_calls.append(url)
+            raise TimeoutError("return navigation timed out")
+        return await open_link(url, timeout)
+
+    if landing == "already_at_origin":
+        monkeypatch.setattr(auth_tools, "revalidate_redirect_chain", _redirect_to_origin)
+    if landing == "return_failed":
+        monkeypatch.setattr(page, "goto", _return_fails)
+    ctx = SkyvernContext(task_id="tsk_1")
+    ctx.register_secret_value(hidden, hide_from_model=True)
+    skyvern_context.set(ctx)
     try:
         result = await _link_tools(page)["open_verification_link"]({})
     finally:
         skyvern_context.reset()
     assert result.status == "ok"
-    assert page.goto_calls == [_LINK, "https://app.test/login"]
+    assert page.goto_calls == ([_LINK] if landing == "already_at_origin" else [_LINK, "https://app.test/login"])
+    if landing != "moved_back":
+        assert result.content == auth_tools._LINK_OPENED
+        return
+    assert "200" in result.content
+    _, quote = result.content.split(taskv3_loop.REQUEST_RECORD_PAGE_TEXT_HEADER)
+    assert "You may now close this window." in quote
+    assert len(quote.strip().strip('"')) <= 300 and "  " not in quote and "\n" not in quote
+    assert "7Q2" not in ctx.hide_from_model(result.content)
 
 
 @pytest.mark.parametrize("status", [200, 410])
@@ -1296,7 +1352,7 @@ async def test_open_verification_link_consumes_the_link_so_the_next_call_polls_f
         assert first.status == "error" and "rejected" in first.content and "expired" in first.content
     else:
         assert first.status == "ok"
-    # The navigation happened either way, so the loop's action-loop guard must be told the page moved.
+    # The navigation happened either way, so the loop's repeat count must be told the page moved.
     assert first.data == {"page_state_changed": True}
     assert second.status == first.status
     assert resolver.await_count == 2
@@ -1352,7 +1408,7 @@ async def test_open_verification_link_navigation_failure_restores_the_page_and_s
             retry = await handlers["open_verification_link"]({})
     finally:
         skyvern_context.reset()
-    assert result.status == "error" and "failed to open the sign-in link" in result.content
+    assert result.status == "error" and "did not finish opening: net::ERR_FAILED." in result.content
     assert result.data == {"page_state_changed": True}
     assert page.goto_calls[:2] == [_LINK, "https://app.test/login"]
     assert retry.status == "ok"
@@ -1423,8 +1479,9 @@ async def test_open_verification_link_refuses_a_redirect_hop_that_lands_on_a_blo
     # The real helper resets the tab to about:blank before re-raising, so the run is left staring at a
     # blank page unless the tool puts it back.
     async def _refuse_chain(*_a: Any, **_k: Any) -> None:
-        page.url = "about:blank"
-        raise BlockedHost(host="internal.example.test")
+        if page.url == _LINK:
+            page.url = "about:blank"
+            raise BlockedHost(host="internal.example.test")
 
     monkeypatch.setattr(auth_tools, "revalidate_redirect_chain", _refuse_chain)
     page = _FakePage()
@@ -1434,7 +1491,8 @@ async def test_open_verification_link_refuses_a_redirect_hop_that_lands_on_a_blo
             result = await _link_tools(page)["open_verification_link"]({})
     finally:
         skyvern_context.reset()
-    assert result.status == "error" and "refused" in result.content
+    assert result.status == "error" and "not allowed here" in result.content
+    assert "the tab is now at https://app.test/login." in result.content
     assert result.data == {"page_state_changed": True}
     assert page.goto_calls == [_LINK, "https://app.test/login"]
     for leak in (_LINK, _LINK_TOKEN, "example.test"):
@@ -1639,7 +1697,11 @@ def _stored_code_tools(
         await asyncio.sleep(0.01)
 
     run = SimpleNamespace(
-        workflow_id="w_1", workflow_permanent_id="wpid_1", started_at=_TASK_CREATED_AT - timedelta(minutes=10)
+        workflow_id="w_1",
+        workflow_permanent_id="wpid_1",
+        started_at=_TASK_CREATED_AT - timedelta(minutes=10),
+        trigger_type=None,
+        copilot_session_id=None,
     )
     monkeypatch.setattr(otp_service.app, "WORKFLOW_CONTEXT_MANAGER", WorkflowContextManager())
     monkeypatch.setattr(
@@ -2052,7 +2114,6 @@ async def test_a_not_yet_reports_the_polling_time_left_at_that_call(monkeypatch:
         assert record["polling_spent_seconds"] + record["remaining_seconds"] == pytest.approx(600.0, abs=0.1)
         minutes = float(re.search(r"about ([\d.]+) minutes of polling time remain", result.content).group(1))
         assert minutes == pytest.approx((600.0 - record["polling_spent_seconds"]) / 60.0, abs=0.05)
-    assert state.awaiting_link_since is None
     assert [e for e in logs if e.get("event") == "task_v3 verification source failed"] == []
 
 
@@ -2086,7 +2147,7 @@ async def test_a_slice_that_spends_the_budget_says_so_and_narrates_without_refus
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize("resolver_result", ["returns_nothing", "source_errored", "lookup_raised"])
-async def test_only_the_link_tool_holds_a_conversion_and_a_give_up_and_refuses_a_completion(
+async def test_only_the_link_tool_holds_a_give_up_and_refuses_a_completion(
     monkeypatch: pytest.MonkeyPatch, resolver_result: str
 ) -> None:
     monkeypatch.setattr(auth_tools, "settings", SimpleNamespace(VERIFICATION_CODE_POLLING_TIMEOUT_MINS=10))
@@ -2102,7 +2163,6 @@ async def test_only_the_link_tool_holds_a_conversion_and_a_give_up_and_refuses_a
 
     monkeypatch.setattr(auth_tools, "resolve_otp_value", _answer)
     monkeypatch.setattr(otp_service, "has_credential_totp_candidate", lambda *_a, **_k: False)
-    converted = taskv3_loop.CONVERSION_VERIFICATION_STATUS
     for tool_name in ("get_verification_code", "open_verification_link"):
         task = _task(totp_verification_url="https://totp.example")
         state = auth_tools.VerificationState(task=task)
@@ -2111,7 +2171,6 @@ async def test_only_the_link_tool_holds_a_conversion_and_a_give_up_and_refuses_a
         link = tool_name == "open_verification_link"
 
         await handler({})
-        assert (await state.block_finish(converted) is not None) is link
         assert await state.block_finish("completed") is None
         held = await state.block_finish("failed")
         assert (held is not None) is link
@@ -2121,7 +2180,7 @@ async def test_only_the_link_tool_holds_a_conversion_and_a_give_up_and_refuses_a
         assert (await state.block_finish("completed") is not None) is link
         assert await state.block_finish("failed") is None
         state.record_delivery(tool_name)
-        assert await state.block_finish("completed") is None and await state.block_finish(converted) is None
+        assert await state.block_finish("completed") is None
 
 
 @pytest.mark.parametrize("awaiting", [True, False], ids=["awaiting", "not_awaiting"])
@@ -2171,26 +2230,6 @@ def test_the_give_up_headroom_reservation_still_covers_a_whole_poll_slice() -> N
     assert taskv3_loop.VERIFICATION_GIVEUP_MIN_DEADLINE_HEADROOM_SECONDS == (
         auth_tools._PER_CALL_WAIT_SECONDS + taskv3_loop.FAILURE_EVIDENCE_MIN_DEADLINE_HEADROOM_SECONDS
     )
-
-
-@pytest.mark.asyncio
-async def test_a_value_that_arrives_but_is_not_delivered_stops_the_link_wait(monkeypatch: pytest.MonkeyPatch) -> None:
-    monkeypatch.setattr(auth_tools, "settings", SimpleNamespace(VERIFICATION_CODE_POLLING_TIMEOUT_MINS=10))
-    task = _task(totp_verification_url="https://totp.example")
-    state = auth_tools.VerificationState(task=task)
-    state.awaiting_link_since = time.monotonic()
-    monkeypatch.setattr(
-        auth_tools,
-        "resolve_otp_value",
-        AsyncMock(return_value=OTPValue(value="https://example.test/magic?token=abc", type=OTPType.MAGIC_LINK)),
-    )
-    tools, _ = auth_tools.build_auth_tools(task, page_provider=AsyncMock(), state=state)
-
-    result = await next(t for t in tools if t.name == "get_verification_code").handler({})
-
-    assert result.content == auth_tools._MAGIC_LINK_REDIRECT and state.values_delivered == 0
-    assert state.awaiting_link_since is None
-    assert await state.block_finish(taskv3_loop.CONVERSION_VERIFICATION_STATUS) is None
 
 
 @pytest.mark.asyncio

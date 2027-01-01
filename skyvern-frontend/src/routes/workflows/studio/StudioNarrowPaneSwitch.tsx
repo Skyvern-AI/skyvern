@@ -48,7 +48,7 @@ export function StudioNarrowPaneSwitch({
             }
             onClick={() => onShow(id)}
             className={cn(
-              "inline-flex h-11 min-w-0 flex-1 flex-col items-center justify-center gap-1 rounded-md px-1 text-[11px] font-medium leading-none",
+              "inline-flex h-11 min-w-0 flex-1 flex-col items-center justify-center gap-1 rounded-md px-1 text-[11px] font-medium leading-tight",
               "focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-ring",
               active
                 ? "bg-accent text-foreground"

@@ -1,4 +1,5 @@
 import contextlib
+import traceback
 import uuid
 from datetime import UTC, datetime
 from typing import Any, cast
@@ -9,7 +10,7 @@ from fastapi import HTTPException, status
 from pydantic import ValidationError
 
 from skyvern.constants import DEFAULT_WORKFLOW_TITLES, EMBER_RUN_CREATOR
-from skyvern.exceptions import WorkflowNotFound
+from skyvern.exceptions import SkyvernHTTPException, WorkflowNotFound
 from skyvern.forge import app
 from skyvern.forge.sdk.db.enums import WorkflowBuildSource
 from skyvern.forge.sdk.db.exceptions import EmberProposalConflictError
@@ -22,8 +23,10 @@ from skyvern.forge.sdk.ember.tools.workflow_update import (
 from skyvern.forge.sdk.ember.workflow_yaml import (
     _normalize_ember_yaml,
     dump_workflow_yaml,
+    effective_completion_contract,
     inherited_header_settings,
     merge_private_workflow_settings,
+    workflow_setting_inherits,
 )
 from skyvern.forge.sdk.schemas.ember import (
     EMBER_PROPOSAL_METADATA_KEY,
@@ -35,9 +38,10 @@ from skyvern.forge.sdk.schemas.ember import (
 from skyvern.forge.sdk.schemas.organizations import Organization
 from skyvern.forge.sdk.services.request_principal import get_request_principal
 from skyvern.forge.sdk.workflow.exceptions import WorkflowVersionConflict
+from skyvern.forge.sdk.workflow.models.parameter import WorkflowParameter
 from skyvern.forge.sdk.workflow.models.workflow import Workflow
 from skyvern.forge.sdk.workflow.private_settings import strip_private_workflow_settings
-from skyvern.schemas.workflows import WorkflowCreateYAMLRequest
+from skyvern.schemas.workflows import WorkflowCreateYAMLRequest, WorkflowParameterYAML
 from skyvern.utils.yaml_loader import safe_load_no_dates
 
 LOG = structlog.get_logger()
@@ -71,10 +75,14 @@ async def _resolve_proposal_for_accept(
     data.pop("extra_http_headers", None)
     data.pop("cdp_connect_headers", None)
     data.update({key: value for key, value in private_settings.items() if key not in data})
+    definition = data.get("workflow_definition")
+    if isinstance(definition, dict):
+        definition["completion_contract"] = effective_completion_contract(proposal[EMBER_PROPOSAL_YAML_KEY], stored)
     yaml_request = _normalize_ember_yaml(dump_workflow_yaml(data))
     if "workflow_definition" in proposal:
         # Header snapshots can be masked or stale; only authored YAML overrides saved headers.
-        resolved = Workflow.model_validate(proposal).model_dump(mode="json")
+        offered = Workflow.model_validate(proposal)
+        resolved = offered.model_dump(mode="json")
         if (
             "max_elapsed_time_minutes" not in yaml_request.model_fields_set
             and resolved["max_elapsed_time_minutes"] is None
@@ -93,7 +101,19 @@ async def _resolve_proposal_for_accept(
             resolved.pop("totp_verification_url")
         if "webhook_callback_url" not in yaml_request.model_fields_set:
             resolved.pop("webhook_callback_url")
-        resolved.update(yaml_request.model_dump(exclude_unset=True))
+        # The save fills a sensitivity that the YAML leaves out from the saved workflow, not from the offer.
+        # An offer stored before the field existed shows none, so there the save still fills it.
+        offered_sensitivity = {
+            parameter.key: parameter.sensitivity
+            for parameter in offered.workflow_definition.parameters
+            if isinstance(parameter, WorkflowParameter) and "sensitivity" in parameter.model_fields_set
+        }
+        for parameter in yaml_request.workflow_definition.parameters:
+            if isinstance(parameter, WorkflowParameterYAML) and parameter.sensitivity is None:
+                parameter.sensitivity = offered_sensitivity.get(parameter.key)
+        authored = yaml_request.model_dump(exclude_unset=True)
+        # A null can mean "inherit", and the offer already holds the inherited value.
+        resolved.update({k: v for k, v in authored.items() if not workflow_setting_inherits(yaml_request, k)})
         if "cdp_connect_headers" in yaml_request.model_fields_set:
             resolved["cdp_connect_headers"] = yaml_request.cdp_connect_headers
         if "extra_http_headers" in yaml_request.model_fields_set:
@@ -229,11 +249,11 @@ async def accept_ember_proposal(
             )
             yaml_request.title = live_title
 
-        # The proposal can name another workflow's seed profile or session, so it is checked like a direct save.
-        await app.AGENT_FUNCTION.enforce_folder_access_for_references(
-            get_request_principal(), "workflow.run", yaml_request.model_dump(exclude={"folder_id"})
-        )
         try:
+            # The proposal can name another workflow's seed profile or session, so it is checked like a direct save.
+            await app.AGENT_FUNCTION.enforce_folder_access_for_references(
+                get_request_principal(), "workflow.run", yaml_request.model_dump(exclude={"folder_id"})
+            )
             new_workflow, changed_fields = await app.WORKFLOW_SERVICE.create_workflow_from_request(
                 organization=organization,
                 request=yaml_request,
@@ -248,6 +268,19 @@ async def accept_ember_proposal(
             # A save or delete landed after the claim; this is the refusal the client reads as "nothing written".
             workflow_changed = True
             raise refused(status.HTTP_409_CONFLICT, "Workflow changed after this proposal") from e
+        except (HTTPException, SkyvernHTTPException) as e:
+            # The message can name blocks, so only the kind of check is logged.
+            LOG.info(
+                "Ember proposal accept refused",
+                organization_id=organization.organization_id,
+                workflow_permanent_id=chat.workflow_permanent_id,
+                workflow_copilot_chat_id=chat.workflow_copilot_chat_id,
+                status_code=e.status_code,
+                error_type=type(e).__name__,
+                error_code=e.error_code if isinstance(e, SkyvernHTTPException) else None,
+                check=traceback.extract_tb(e.__traceback__)[-1].name,
+            )
+            raise
     except Exception:
         with contextlib.suppress(Exception):
             # A failed release must not replace the refusal the caller needs to see.

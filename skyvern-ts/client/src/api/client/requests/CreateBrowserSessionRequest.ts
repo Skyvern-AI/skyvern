@@ -66,6 +66,8 @@ export interface CreateBrowserSessionRequest {
     bot_protection?: Skyvern.BotProtection;
     /** Enable explicit file retrieval for a standalone Anchor session. */
     enable_external_downloads?: boolean;
+    /** ID of an egress route approved for your organization. The session's traffic leaves through that route, and creation fails with an `egress_route_*` error_code when the route cannot be used. Cannot be combined with proxy_location or proxy_session_id. Available only to organizations with an enrolled route. */
+    egress_route_id?: string;
 }
 
 export namespace CreateBrowserSessionRequest {

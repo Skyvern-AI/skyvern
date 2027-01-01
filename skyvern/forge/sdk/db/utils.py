@@ -1,7 +1,10 @@
+import copy
+import hashlib
 import hmac
 import json
 import typing
 from collections.abc import Iterable
+from datetime import datetime
 from typing import Any
 
 import pydantic
@@ -17,6 +20,7 @@ from skyvern.constants import SCRUBBED_VALUE
 from skyvern.forge.sdk.artifact.models import Artifact, ArtifactType
 from skyvern.forge.sdk.core.organization_age_cache import remember_organization_created_at
 from skyvern.forge.sdk.db.enums import OrganizationAuthTokenType, WorkflowRunTriggerType
+from skyvern.forge.sdk.db.id import OUTPUT_PARAMETER_PREFIX
 from skyvern.forge.sdk.db.models import (
     ActionModel,
     ArtifactModel,
@@ -41,6 +45,7 @@ from skyvern.forge.sdk.db.models import (
     WorkflowRunParameterModel,
     WorkflowScheduleModel,
 )
+from skyvern.forge.sdk.db.unstored_run_texts import recall
 from skyvern.forge.sdk.ember.context import TurnNarrativePayload
 from skyvern.forge.sdk.encrypt import encryptor
 from skyvern.forge.sdk.encrypt.base import EncryptMethod, TokenDecryptionError
@@ -71,6 +76,7 @@ from skyvern.forge.sdk.workflow.models.parameter import (
     BitwardenLoginCredentialParameter,
     BitwardenSensitiveInformationParameter,
     OutputParameter,
+    ParameterType,
     WorkflowParameter,
     WorkflowParameterSensitivity,
     WorkflowParameterType,
@@ -443,15 +449,25 @@ def convert_to_task(
         # The final recording match's claim is row bookkeeping, read only by the task repository's guarded writers.
         failure_category=without_final_har_user_match(task_obj.failure_category),
     )
+    if unstored := recall(task_obj.task_id, task_obj.task_id):
+        task = task.model_copy(update=unstored)
     return task
+
+
+def _unless_removed(address: str | None) -> str | None:
+    """A clean-up writes SCRUBBED_VALUE over an address too, and the schemas refuse that as a URL."""
+    return None if address == SCRUBBED_VALUE else address
 
 
 def convert_to_task_v2(task_v2_model: TaskV2Model, debug_enabled: bool = False) -> TaskV2:
     if debug_enabled:
         LOG.debug("Converting TaskV2Model to TaskV2", observer_cruise_id=task_v2_model.observer_cruise_id)
     task_v2_data = {column.name: getattr(task_v2_model, column.name) for column in TaskV2Model.__table__.columns}
+    task_v2_data["url"] = _unless_removed(task_v2_model.url)
+    task_v2_data["webhook_callback_url"] = _unless_removed(task_v2_model.webhook_callback_url)
     #  Deserialize proxy_location FIRST (string → GeoTarget), otherwise model_validate will fail for city/state proxy selections
     task_v2_data["proxy_location"] = deserialize_proxy_location(task_v2_model.proxy_location)
+    task_v2_data |= recall(task_v2_model.observer_cruise_id, task_v2_model.observer_cruise_id) or {}
     return TaskV2.model_validate(task_v2_data)
 
 
@@ -540,7 +556,7 @@ def convert_to_step(step_model: StepModel, debug_enabled: bool = False) -> Step:
         created_at=step_model.created_at,
         modified_at=step_model.modified_at,
         status=StepStatus(step_model.status),
-        output=step_model.output,
+        output=recall(step_model.task_id, step_model.step_id) or step_model.output,
         order=step_model.order,
         is_last=step_model.is_last,
         retry_index=step_model.retry_index,
@@ -696,6 +712,85 @@ def convert_to_artifact(artifact_model: ArtifactModel, debug_enabled: bool = Fal
     )
 
 
+# Every field in which a block of April 2024 could hold parameters.
+_OLD_PARAMETER_FIELDS = (
+    "parameters",
+    "loop_over",
+    "smtp_host",
+    "smtp_port",
+    "smtp_username",
+    "smtp_password",
+    "output_parameter",
+)
+
+
+def _complete_old_definition(stored: dict[str, Any], workflow_id: str, created_at: datetime) -> dict[str, Any]:
+    """A copy that has what older versions did not store: until May 2024 a block could have no output parameter, and
+    until April 2024 a loop held a single `loop_block` and the definition had no `parameters`."""
+    definition = copy.deepcopy(stored)
+    blocks: list[dict[str, Any]] = []
+    unvisited = list(definition["blocks"])
+    while unvisited:
+        block = unvisited.pop(0)
+        if "loop_block" in block and "loop_blocks" not in block:
+            block["loop_blocks"] = [block.pop("loop_block")]
+        blocks.append(block)
+        unvisited.extend(block.get("loop_blocks") or [])
+
+    if "parameters" not in definition:
+        held = [block.get(field) for block in blocks for field in _OLD_PARAMETER_FIELDS]
+        used = [item for value in held if value for item in (value if isinstance(value, list) else [value])]
+        used += [item["source"] for item in used if item.get("source")]
+        definition["parameters"] = list({item["key"]: item for item in used}.values())
+
+    parameters: list[dict[str, Any]] = definition["parameters"]
+    owned = {block["output_parameter"]["key"] for block in blocks if block.get("output_parameter")}
+    taken = owned | {parameter["key"] for parameter in parameters}
+    unowned = {
+        parameter["key"]: parameter
+        for parameter in parameters
+        if parameter["parameter_type"] == ParameterType.OUTPUT and parameter["key"] not in owned
+    }
+    for block in blocks:
+        if block.get("output_parameter") is not None:
+            continue
+        key = default_key = f"{block['label']}_output"
+        output = unowned.pop(key, None)
+        if output is None:
+            number = 1
+            while key in taken:
+                number += 1
+                key = f"{default_key}_{number}"
+            taken.add(key)
+            # The same id on every load, so that a value a run stored under it is found again.
+            digest = hashlib.sha256(f"{workflow_id}:{key}".encode()).digest()
+            output = OutputParameter(
+                output_parameter_id=f"{OUTPUT_PARAMETER_PREFIX}_{int.from_bytes(digest[:8]) >> 1}",
+                key=key,
+                description=f"Output parameter for block {block['label']}",
+                workflow_id=workflow_id,
+                created_at=created_at,
+                modified_at=created_at,
+            ).model_dump()
+            parameters.append(output)
+        block["output_parameter"] = output
+    return definition
+
+
+def load_workflow_definition(stored: dict[str, Any], *, workflow_id: str, created_at: datetime) -> WorkflowDefinition:
+    """Read the definition of a workflow row. A row of an older shape is completed in memory only: what is saved today
+    stays strict, and the row stays as it is."""
+    try:
+        return WorkflowDefinition.model_validate(stored)
+    except pydantic.ValidationError:
+        try:
+            completed = _complete_old_definition(stored, workflow_id, created_at)
+        except (AttributeError, KeyError, TypeError):
+            # No version stored such a shape, so the call below raises the first error again.
+            completed = stored
+    return WorkflowDefinition.model_validate(completed)
+
+
 def convert_to_workflow(
     workflow_model: WorkflowModel,
     debug_enabled: bool = False,
@@ -740,7 +835,11 @@ def convert_to_workflow(
         is_saved_task=workflow_model.is_saved_task,
         is_template=is_template,
         description=workflow_model.description,
-        workflow_definition=WorkflowDefinition.model_validate(workflow_model.workflow_definition),
+        workflow_definition=load_workflow_definition(
+            workflow_model.workflow_definition,
+            workflow_id=workflow_model.workflow_id,
+            created_at=workflow_model.created_at,
+        ),
         created_at=workflow_model.created_at,
         modified_at=workflow_model.modified_at,
         deleted_at=workflow_model.deleted_at,
@@ -797,11 +896,14 @@ def convert_to_workflow_run(
         retried_from_workflow_run_id=workflow_run_model.retried_from_workflow_run_id,
         fallback_attempt=workflow_run_model.fallback_attempt,
         proxy_location=deserialize_proxy_location(workflow_run_model.proxy_location),
-        webhook_callback_url=workflow_run_model.webhook_callback_url,
+        webhook_callback_url=_unless_removed(workflow_run_model.webhook_callback_url),
         webhook_failure_reason=workflow_run_model.webhook_failure_reason,
         totp_verification_url=workflow_run_model.totp_verification_url,
         totp_identifier=workflow_run_model.totp_identifier,
         otp_request_id=workflow_run_model.otp_request_id,
+        waiting_for_verification_code=workflow_run_model.waiting_for_verification_code or False,
+        verification_code_identifier=workflow_run_model.verification_code_identifier,
+        verification_code_polling_started_at=workflow_run_model.verification_code_polling_started_at,
         queued_at=workflow_run_model.queued_at,
         started_at=workflow_run_model.started_at,
         finished_at=workflow_run_model.finished_at,
@@ -1057,7 +1159,8 @@ def convert_to_workflow_run_block(
         continue_on_failure=workflow_run_block_model.continue_on_failure,
         failure_reason=workflow_run_block_model.failure_reason,
         final_url=workflow_run_block_model.final_url,
-        finish_reason=workflow_run_block_model.finish_reason,
+        finish_reason=recall(workflow_run_block_model.task_id, workflow_run_block_model.workflow_run_block_id)
+        or workflow_run_block_model.finish_reason,
         error_codes=workflow_run_block_model.error_codes or [],
         engine=workflow_run_block_model.engine,
         task_id=workflow_run_block_model.task_id,
@@ -1187,8 +1290,8 @@ def hydrate_action(action_model: ActionModel, empty_element_id: bool = False) ->
     }
 
     model_timestamp_fields = _MODEL_TIMESTAMP_FIELDS
-    if action_model.action_json:
-        for key, value in action_model.action_json.items():
+    if action_json := recall(action_model.task_id, action_model.action_id) or action_model.action_json:
+        for key, value in action_json.items():
             if value is not None and key not in model_timestamp_fields:
                 action_data[key] = value
 

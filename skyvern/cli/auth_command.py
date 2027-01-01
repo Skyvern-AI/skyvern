@@ -4,24 +4,27 @@ import http.server
 import secrets
 import socket
 import threading
+import time
 import urllib.parse
 import webbrowser
 from pathlib import Path
 
+import click
 import typer
 
 from .console import console
 
 _DEFAULT_FRONTEND_URL = "https://app.skyvern.com"
-_CALLBACK_TIMEOUT = 300
+_CALLBACK_TIMEOUT = 3600
+_QUICKSTART_URL = "https://www.skyvern.com/docs/developers/getting-started/quickstart"
 
 _SUCCESS_HTML = """\
 <!DOCTYPE html>
 <html>
 <body style="font-family: system-ui, sans-serif; display: flex; justify-content: center; align-items: center; height: 100vh; margin: 0; background: #0a0a0a; color: #fafafa;">
 <div style="text-align: center;">
-<h1>Signup Successful</h1>
-<p>You can close this tab and return to your terminal.</p>
+<h1>You're signed in</h1>
+<p>You can close this tab and go back to your terminal.</p>
 </div>
 </body>
 </html>"""
@@ -82,6 +85,13 @@ class _CallbackHandler(http.server.BaseHTTPRequestHandler):
             self.send_error(403, "Invalid state parameter")
             return
 
+        if data.get("cancelled"):
+            # The browser stays on the sign-in page, which says that the sign-in was canceled.
+            self.send_response(204)
+            self.end_headers()
+            self.server.received_event.set()  # type: ignore[attr-defined]
+            return
+
         api_key_values = data.get("api_key", [])
         if not api_key_values or not api_key_values[0]:
             self.send_error(400, "Missing api_key")
@@ -120,11 +130,15 @@ def run_signup(
 
     from .llm_setup import update_or_add_env_var
 
+    context = click.get_current_context(silent=True)
+    command = context.command_path if context else "skyvern login"
+
     bound_socket = _find_free_port()
     port = bound_socket.getsockname()[1]
     state = secrets.token_urlsafe(32)
 
-    server = http.server.HTTPServer(("127.0.0.1", port), _CallbackHandler, bind_and_activate=False)
+    # A browser may open a connection ahead and send nothing on it. HTTPServer would wait for that one only.
+    server = http.server.ThreadingHTTPServer(("127.0.0.1", port), _CallbackHandler, bind_and_activate=False)
     server.socket = bound_socket
     server.server_activate()
     server.auth_result = {"api_key": None, "organization_id": None, "email": None}  # type: ignore[attr-defined]
@@ -135,14 +149,23 @@ def run_signup(
     server_thread.start()
 
     try:
-        auth_url = f"{base_url.rstrip('/')}/cli-auth?port={port}&state={state}"
-        console.print("Opening browser for Skyvern signup...")
-        console.print(f"If the browser doesn't open, visit: [link]{auth_url}[/link]")
+        expires_at = int(time.time()) + timeout
+        # can_cancel: older versions answer a cancel with an error page and go on waiting.
+        auth_url = f"{base_url.rstrip('/')}/cli-auth?port={port}&state={state}&expires_at={expires_at}&can_cancel=1"
+        console.print("Opening your browser to sign in to Skyvern...")
+        console.print(
+            "This step needs a person: sign in, add a card once to start the 14-day free trial, then click Authorize."
+        )
+        # A line break inside the address would cut off a part of the state.
+        console.print(f"If the browser doesn't open, visit: [link]{auth_url}[/link]", soft_wrap=True)
         webbrowser.open(auth_url)
 
-        if not server.received_event.wait(timeout=timeout):  # type: ignore[attr-defined]
-            console.print("[red]Signup timed out. Please try again.[/red]")
-            raise typer.Exit(code=1)
+        deadline = time.monotonic() + timeout
+        # On Windows before Python 3.14, Ctrl+C can't end one long wait.
+        while not server.received_event.wait(timeout=1):  # type: ignore[attr-defined]
+            if time.monotonic() >= deadline:
+                console.print(f"[red]Nobody clicked Authorize in the browser. Run `{command}` again.[/red]")
+                raise typer.Exit(code=1)
 
         result = server.auth_result  # type: ignore[attr-defined]
         api_key = result["api_key"]
@@ -150,7 +173,7 @@ def run_signup(
         email = result["email"]
 
         if not api_key:
-            console.print("[red]Failed to receive API key. Please try again.[/red]")
+            console.print(f"[red]Sign-in canceled in the browser. To sign in later, run `{command}`.[/red]")
             raise typer.Exit(code=1)
     finally:
         server.shutdown()
@@ -165,7 +188,7 @@ def run_signup(
     update_or_add_env_var("SKYVERN_API_KEY", api_key, env_path=saved_env_path)
     update_or_add_env_var("SKYVERN_BASE_URL", api_base_url, env_path=saved_env_path)
 
-    console.print("\n[bold green]Signup successful![/bold green]")
+    console.print("\n[bold green]You're signed in.[/bold green]")
     if email:
         console.print(f"Email: {email}")
     if organization_id:
@@ -188,12 +211,8 @@ def login(
         help="Timeout in seconds waiting for browser authentication",
     ),
 ) -> None:
-    """Authenticate with Skyvern Cloud and save your API key.
-
-    Opens a browser to sign up or log in. Your API key is saved locally
-    so you only need to do this once.
-    """
     run_signup(base_url=base_url, timeout=timeout)
+    console.print(f"Next: run your first task.\n{_QUICKSTART_URL}", soft_wrap=True)
 
 
 # Backwards-compatible alias

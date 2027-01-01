@@ -6,7 +6,10 @@ import { getRerunNavigationState } from "../utils";
 import { RunView } from "./runview/RunView";
 import { useStudioInspectedRun } from "./useStudioInspectedRun";
 import { useStudioPanes } from "./useStudioPanes";
-import { useStudioWorkflowDeletedAt } from "./StudioShellContext";
+import {
+  useStudioGlobalWorkflow,
+  useStudioWorkflowDeletedAt,
+} from "./StudioShellContext";
 import { useDocOnScreen } from "../editor/doc/useDocOnScreen";
 
 /**
@@ -30,6 +33,7 @@ export function RunTab() {
   // Fix (Ember) and Retry both mutate/rerun the workflow — gone with the
   // source agent, so the CTAs go too (the run stays viewable).
   const workflowDeleted = useStudioWorkflowDeletedAt() !== null;
+  const globalWorkflow = useStudioGlobalWorkflow();
   // ?bl= marks a block-scoped run; "Retry" would rerun the whole workflow,
   // so suppress that CTA for block runs (the block is rerun from the editor).
   const isBlockRun = searchParams.has("bl");
@@ -54,7 +58,7 @@ export function RunTab() {
       runIdPending={pending}
       mirrorSelectionToUrl={mirrorSelectionToUrl}
       onFix={
-        workflowDeleted || !runId
+        workflowDeleted || globalWorkflow || !runId
           ? undefined
           : (failingLabel) => {
               // One replace-navigation opens the pane and arms the action via

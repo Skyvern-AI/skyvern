@@ -7,7 +7,7 @@ import random
 import time
 import tracemalloc
 import zipfile
-from collections.abc import Callable
+from collections.abc import Callable, Iterator
 from concurrent.futures import ProcessPoolExecutor
 from datetime import UTC, datetime
 from itertools import repeat
@@ -68,6 +68,33 @@ _UNTOUCHED_PAGE = (
     "<p>Paste the -----BEGIN RSA " + "PRIVATE KEY----- header and the rest of the file here please.</p>"
     f"<p>Forgot password? Reset your password: click here. Type {PLACEHOLDER_ID}, password: {PLACEHOLDER_ID}</p>"
 )
+_SHORT_SAVED_VALUES = {
+    "placeholder_ab12_password": "k7Q",
+    "placeholder_cd34_password": "Tig3r",
+    "placeholder_ef56_password": "harbour",
+    "placeholder_ef56_pin": "4821",
+    "placeholder_gh78_card_cvv": "739",
+    "placeholder_ij90_password": "[7,9]",
+    "placeholder_mn34_password": "null",
+    "placeholder_kl12_password": "Ab! @9z",
+}
+_SAVED_VALUES_OF_A_STARTED_RUN = ("placeholder_gh78_card_cvv", "placeholder_kl12_password")
+_SAVED_DOCUMENT = {"user": "bob", "password": "FooBar12"}
+# The last value as tools write it into a URL. They differ in which characters they escape.
+_LAST_SAVED_VALUE_IN_URLS = ("Ab!+%409z", "Ab!%20@9z", "Ab%21+@9z", "Ab%2521%2B%25409z")
+
+
+def _page_with_saved_values(first: str, second: str, word: str, pin: str, code: str, *in_links: str) -> str:
+    links = "".join(f'<a href="/next?user=max&amp;p={text}&amp;step=2">Next</a>' for text in in_links)
+    return (
+        f'<p title="{word}">Passwords: {first}, {second}. A view of the {word}.</p><input name="pin" value="{pin}">'
+        f'<a href="/next?pin={pin}&amp;step=2">Order {pin}, card code {code}</a><p>暗証番号は{pin}です</p>'
+        f'<script>var form = "\\x22{second}\\x22";</script>'
+        "<td>$4821.00</td><td>739 €</td><td>4821円</td><td>SO-4821-03</td><td>48210077</td><td>7/39/739</td>"
+        f"<p>harbourmaster k7Qx Tig3rs</p>{links}"
+    )
+
+
 _CREDENTIALS_PAGE = (
     f'<script>window.cfg = {{session: "{_JWT}", client: "{_API_KEY}"}};</script>'
     '<a href="/reset?token=a8F3kq92LmZx77&amp;u=1">reset</a><pre>aws AKIAIOSFODNN7EXAMPLE\n'
@@ -745,16 +772,20 @@ def artifact_redaction_setup(
         "DATABASE",
         SimpleNamespace(artifacts=_FakeArtifactDatabase()),
     )
-    monkeypatch.setattr(
-        artifact_manager_module.app,
-        "WORKFLOW_CONTEXT_MANAGER",
-        workflow_context_manager_factory(
-            workflow_run_id="wr_redact",
-            mask_secrets=True,
-            secrets={"password": "secret-value", PLACEHOLDER_ID: "placeholder-value"},
-            redacted_values=frozenset({"Jordan Avery", "5550100123", "1984-06-09", "Ruby Muted Tooltip"}),
-        ),
+    own_values = {**_SHORT_SAVED_VALUES}
+    started_run_values = {name: own_values.pop(name) for name in _SAVED_VALUES_OF_A_STARTED_RUN}
+    started_run_values |= {
+        "placeholder_op56_password": "door parent 4417",
+        "placeholder_qr78_secret": json.dumps(_SAVED_DOCUMENT),
+    }
+    contexts = workflow_context_manager_factory(
+        workflow_run_id="wr_redact",
+        mask_secrets=True,
+        secrets={"password": "secret-value", PLACEHOLDER_ID: "placeholder-value", **own_values},
+        redacted_values=frozenset({"Jordan Avery, 1984-06-09; Phone: 5550100123", "Ruby Muted Tooltip"}),
     )
+    contexts.workflow_run_contexts["wr_redact"].started_run_secrets.append((started_run_values, set()))
+    monkeypatch.setattr(artifact_manager_module.app, "WORKFLOW_CONTEXT_MANAGER", contexts)
     skyvern_context.reset()
     skyvern_context.set(SkyvernContext(organization_id=TEST_ORGANIZATION_ID, workflow_run_id="wr_redact"))
     yield storage
@@ -972,8 +1003,9 @@ def artifact_redaction_setup(
             None,
             id="deep_text_beside_duplicate_key",
         ),
-        # Values of inputs marked redacted match loosely, with Mask Secrets on or off. A known element's name and
-        # its attribute names are kept, so the stored page still parses; a word after "<" elsewhere is not.
+        # Values of inputs marked redacted match loosely, with Mask Secrets on or off, also when one text holds several.
+        # A known element's name and its attribute names are kept, so the stored page still parses; a word after "<"
+        # elsewhere is not.
         pytest.param(
             ArtifactType.HTML_SCRAPE,
             b"<p>Avery, JORDAN</p><a href='tel:+15550100123'>(555) 010-0123</a><i>June 9, 1984</i><b>Averyville</b>"
@@ -990,6 +1022,63 @@ def artifact_redaction_setup(
             json.dumps({"Jordan Avery": "born 6/9/84", "phone": 5550100123, "count": 55501001234}).encode(),
             json.dumps({_R: f"born {_R}", "phone": _R, "count": 55501001234}).encode(),
             id="redacted_input_values_in_json",
+        ),
+        # A short secret of a saved credential goes where it stands alone. Longer words, amounts, order numbers and dates
+        # that hold the same characters stay.
+        pytest.param(
+            ArtifactType.HTML_SCRAPE,
+            _page_with_saved_values(*_SHORT_SAVED_VALUES.values(), *_LAST_SAVED_VALUE_IN_URLS).encode(),
+            _page_with_saved_values(*[_R] * 12).encode(),
+            id="short_saved_credential_values_in_html",
+        ),
+        pytest.param(
+            ArtifactType.LLM_REQUEST,
+            json.dumps(
+                {
+                    "page": _page_with_saved_values(*_SHORT_SAVED_VALUES.values(), *_LAST_SAVED_VALUE_IN_URLS),
+                    "pin": 4821,
+                    "ids": [1, 4821, 3, 48210077, 739.5],
+                    # A bare `null` is how JSON is written and no password, also in JSON text inside a string.
+                    "next": None,
+                    "typed": "null",
+                    "reply": "[4821,null]",
+                    "codes": {"4821": "first", "739": "second"},
+                    # The value that is a JSON list itself: as text with spaces, as a list, and in JSON with a double key.
+                    "padded": " [7,9] ",
+                    "list": [7, 9],
+                    "double": '{"k":1,"k":2,"l":[7,9]}',
+                },
+                ensure_ascii=False,
+            ).encode(),
+            json.dumps(
+                {
+                    "page": _page_with_saved_values(*[_R] * 12),
+                    "pin": _R,
+                    "ids": [1, _R, 3, 48210077, 739.5],
+                    "next": None,
+                    "typed": _R,
+                    "reply": json.dumps([_R, None]),
+                    "codes": {_R: "first", f"{_R}#2": "second"},
+                    "padded": json.dumps(_R),
+                    "list": _R,
+                    "double": f'{{"k":1,"k":2,"l":{_R}}}',
+                },
+                ensure_ascii=False,
+            ).encode(),
+            id="short_saved_credential_values_in_json",
+        ),
+        # A credential that nobody saved goes whole, also when a saved value is a part of it or reaches past its end.
+        pytest.param(
+            ArtifactType.SKYVERN_LOG,
+            b"password=739!FooBar1 password=xyz/Ab! @9z sent password=xxdoor parent 4417 sent",
+            f"password={_R} password={_R} sent password={_R} sent".encode(),
+            id="saved_credential_values_inside_a_credential",
+        ),
+        pytest.param(
+            ArtifactType.LLM_REQUEST,
+            json.dumps({"log": "password=739!FooBar1 password=xyz/Ab! @9z sent", "account": _SAVED_DOCUMENT}).encode(),
+            json.dumps({"log": f"password={_R} password={_R} sent", "account": _R}).encode(),
+            id="saved_credential_values_inside_a_credential_in_json",
         ),
         # On Python 3.11 only a depth near 800 reaches the token-pass guard; the 2,000-level row covers 3.12 and later.
         pytest.param(
@@ -1206,9 +1295,17 @@ def _traced_scan_peak(unit: str, mode: str) -> tuple[int, int, int]:
     return peak, len(data), len(stored)
 
 
+@pytest.fixture(scope="module")
+def memory_scan_pool() -> Iterator[ProcessPoolExecutor]:
+    # Two processes trace one unit each at a time, so a 2-vCPU CI shard keeps both CPUs busy; spawned, not forked,
+    # because the pytest process runs threads.
+    with ProcessPoolExecutor(2, mp_context=multiprocessing.get_context("spawn")) as pool:
+        yield pool
+
+
 @pytest.mark.parametrize("check", [*_LINEAR_CHECKS, "budget_256kb", *_MEMORY_CHECKS, "json_structure", "canary_recall"])
 def test_credential_shape_scan_is_linear_reads_every_canary_and_keeps_json_strings_apart(
-    monkeypatch: pytest.MonkeyPatch, check: str
+    monkeypatch: pytest.MonkeyPatch, request: pytest.FixtureRequest, check: str
 ) -> None:
     if check.startswith("linear"):
         _, mode, group = check.split("_")
@@ -1244,13 +1341,11 @@ def test_credential_shape_scan_is_linear_reads_every_canary_and_keeps_json_strin
         _, mode, group = check.split("_")
         shapes = (*[_shape_unit(shape, "\n") for shape in _SCAN_TRIGGER_SHAPES], *_MEMORY_SHAPES)
         units = shapes[int(group) :: _MEMORY_GROUPS[mode]]
-        # Two processes trace one unit each at a time, so a 2-vCPU CI shard keeps both CPUs busy; spawned, not forked,
-        # because the pytest process runs threads.
-        with ProcessPoolExecutor(2, mp_context=multiprocessing.get_context("spawn")) as pool:
-            for unit, (peak, data_size, stored_size) in zip(units, pool.map(_traced_scan_peak, units, repeat(mode))):
-                # The text, its decoded copy and the stored copy, never an entry per escape, line or span; a placeholder
-                # may be longer than the value it replaces, so the bound follows the larger text.
-                assert peak < 4.5 * max(data_size, stored_size), (unit, mode, peak / data_size)
+        pool: ProcessPoolExecutor = request.getfixturevalue("memory_scan_pool")
+        for unit, (peak, data_size, stored_size) in zip(units, pool.map(_traced_scan_peak, units, repeat(mode))):
+            # The text, its decoded copy and the stored copy, never an entry per escape, line or span; a placeholder
+            # may be longer than the value it replaces, so the bound follows the larger text.
+            assert peak < 4.5 * max(data_size, stored_size), (unit, mode, peak / data_size)
         return
     if check == "canary_recall":
         for snippet in _CANARY_SNIPPETS:
@@ -1377,10 +1472,6 @@ async def test_create_artifact_never_stores_raw_data_when_secret_lookup_fails(
         # This pass is another object's finalizer, not the scan's work, so the artifact is stored scrubbed.
         assert gc_passes[0] > raw_secret_redaction.SCAN_BUDGET_BASE_SECONDS, gc_passes
         assert stored == f'INFO login Authorization: Bearer {_R} password="{_R}" user=someone\n'.encode()
-    elif artifact_type == ArtifactType.HAR and failure == "lookup":
-        # The HAR keeps its structure; the name-based scrub still removes the credential header value.
-        assert b"Bearer token" not in stored
-        assert json.loads(stored)["log"]["entries"][0]["request"]["headers"][0]["value"] == REDACTED_SECRET_PLACEHOLDER
     else:
         assert stored == REDACTION_FAILED_STUB
 
@@ -1412,6 +1503,39 @@ async def test_create_artifact_redacts_registered_bare_task_secret(
     assert artifact.workflow_run_id is None
     assert b"482913" not in stored
     assert REDACTED_SECRET_PLACEHOLDER.encode() in stored
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("include_trace", [False, True])
+async def test_create_task_archive_stores_redacted_console_log_separately(
+    artifact_redaction_setup: _FakeStorage,
+    monkeypatch: pytest.MonkeyPatch,
+    include_trace: bool,
+) -> None:
+    """Catch an unscrubbed console log, a log without its row, or a second copy left in the task archive."""
+    monkeypatch.setattr(artifact_manager_module, "_bundling_enabled", lambda: True)
+    rows: list[ArtifactModel] = []
+
+    async def collect_rows(models: list[ArtifactModel]) -> None:
+        rows.extend(models)
+
+    monkeypatch.setattr(artifact_manager_module.app.DATABASE.artifacts, "bulk_create_artifacts", collect_rows)
+    entries = {"browser_console.log": (ArtifactType.BROWSER_CONSOLE_LOG, b"login failed for secret-value")}
+    if include_trace:
+        entries["trace.zip"] = (ArtifactType.TRACE, b"PK trace")
+
+    await ArtifactManager().create_task_archive(
+        step=create_fake_step(TEST_STEP_ID), entries=entries, workflow_run_id="wr_redact"
+    )
+
+    (_, stored_log), *archives = artifact_redaction_setup.stored
+    assert stored_log == f"login failed for {REDACTED_SECRET_PLACEHOLDER}".encode()
+    archive_members = [zipfile.ZipFile(io.BytesIO(data)).namelist() for _, data in archives]
+    assert archive_members == ([["trace.zip"]] if include_trace else [])
+    expected_rows = [(ArtifactType.BROWSER_CONSOLE_LOG, None, len(stored_log))]
+    if include_trace:
+        expected_rows += [(ArtifactType.TASK_ARCHIVE, None, None), (ArtifactType.TRACE, "trace.zip", None)]
+    assert [(row.artifact_type, row.bundle_key, row.file_size) for row in rows] == expected_rows
 
 
 @pytest.mark.asyncio
@@ -1487,6 +1611,12 @@ async def test_create_artifact_leaves_data_unchanged_for_binary_types_and_disabl
     assert artifact_redaction_setup.stored[0][1] == data
 
 
+# A saved password, a card's security code, and a one-time code made from a saved seed.
+_SAVED_CREDENTIAL_VALUES = ("Qz7!kV", "739", "618204")
+# Each alone, the password and the code in one field, and the code in percent-encoded JSON.
+_SAVED_VALUE_FIELDS = (*_SAVED_CREDENTIAL_VALUES, "null", "Qz7!kV618204", "%7B%22step%22%3A618204%7D")
+
+
 def _har_with_session_material(base64_body: bool) -> bytes:
     body = '{"echo": "secret-value", "code": "482913", "n": 94829130, "msg": "code:\\n482913"}'
     content = (
@@ -1513,6 +1643,8 @@ def _har_with_session_material(base64_body: bool) -> bytes:
                                 "params": [
                                     {"name": "username", "value": "someone"},
                                     {"name": "password", "value": "form-password-1"},
+                                    {"name": "user", "value": "bob_k"},
+                                    *({"name": "field", "value": value} for value in _SAVED_VALUE_FIELDS),
                                 ],
                             },
                         },
@@ -1520,11 +1652,13 @@ def _har_with_session_material(base64_body: bool) -> bytes:
                             "headers": [
                                 {"name": "Set-Cookie", "value": "sid=cookie-value-2; Path=/"},
                                 {"name": "Content-Type", "value": "application/json"},
+                                {"name": "Access-Control-Max-Age", "value": "739"},
                             ],
                             "cookies": [{"name": "sid", "value": "cookie-value-2"}],
                             "bodySize": 4829135,
                             "content": content,
                         },
+                        "timings": {"wait": 739, "receive": 0.618204, "ssl": None},
                     }
                 ]
             }
@@ -1551,12 +1685,13 @@ async def _check_opted_out_run_secrets_only_under_all_runs_switch(
             "quoted": 'quo"ted-pass',
             "doc": '{"demo": "fixture-only"}',
             "spanning": 'alpha", "bravo',
+            "placeholder_ab12_pin": "4821",
         },
     )
     monkeypatch.setattr(artifact_manager_module.app, "WORKFLOW_CONTEXT_MANAGER", context_manager)
     manager = ArtifactManager()
     step = create_fake_step(TEST_STEP_ID)
-    html = b"<html>secret-value admin</html>"
+    html = b"<html>secret-value admin 4821</html>"
     har = json.dumps({"log": {"entries": [{"response": {"content": {"text": "secret-value"}}}]}}).encode()
     # A model reply whose message content is itself JSON text, holding a number-valued and a quoted secret.
     reply = json.dumps({"reference": 12345678, "answer": 'quo"ted-pass'})
@@ -1778,8 +1913,8 @@ async def _check_opted_out_run_secrets_only_under_all_runs_switch(
     ]
     stored = {artifact.artifact_type: data for artifact, data in artifact_redaction_setup.stored[:7]}
     if scrub_all_runs is not False:
-        # A short value matches on word boundaries and would rewrite ordinary text, so it is kept.
-        assert stored[ArtifactType.HTML_SCRAPE] == f"<html>{REDACTED_SECRET_PLACEHOLDER} admin</html>".encode()
+        # A short value goes only when it is the secret of a saved credential.
+        assert stored[ArtifactType.HTML_SCRAPE] == f"<html>{_R} admin {_R}</html>".encode()
         assert b"secret-value" not in stored[ArtifactType.HAR]
         content = json.loads(stored[ArtifactType.LLM_RESPONSE])["choices"][0]["message"]["content"]
         assert json.loads(content) == {
@@ -1839,7 +1974,16 @@ async def _check_har_structured_fields_whether_or_not_workflow_opted_in(
     base64_body: bool,
 ) -> None:
     context_manager = workflow_context_manager_factory(
-        workflow_run_id="wr_redact", mask_secrets=mask_secrets, secrets={"password": "secret-value"}
+        workflow_run_id="wr_redact",
+        mask_secrets=mask_secrets,
+        secrets={
+            "password": "secret-value",
+            "placeholder_ab12_username": "bob_k",
+            "placeholder_ab12_password": _SAVED_CREDENTIAL_VALUES[0],
+            "placeholder_ab12_card_cvv": _SAVED_CREDENTIAL_VALUES[1],
+            "placeholder_cd34_password": "null",
+        },
+        runtime_otp_values={_SAVED_CREDENTIAL_VALUES[2]},
     )
     if lookup_fails:
 
@@ -1881,6 +2025,9 @@ async def _check_har_structured_fields_whether_or_not_workflow_opted_in(
     await manager.wait_for_upload_aiotasks([step.task_id])
 
     stored = artifact_redaction_setup.stored[0][1]
+    if lookup_fails:
+        assert stored == REDACTION_FAILED_STUB
+        return
     entry = json.loads(stored)["log"]["entries"][0]
     if base64_body:
         stored += base64.b64decode(entry["response"]["content"]["text"])
@@ -1891,11 +2038,15 @@ async def _check_har_structured_fields_whether_or_not_workflow_opted_in(
     assert [cookie["name"] for cookie in entry["response"]["cookies"]] == ["sid"]
     assert {"name": "Content-Type", "value": "application/json"} in entry["response"]["headers"]
     assert {"name": "username", "value": "someone"} in entry["request"]["postData"]["params"]
-    # A run whose secret lookup succeeded also scrubs its credential values from bodies; an opted-out run
-    # does so under the all-runs switch, which is on by default.
-    assert (b"secret-value" in stored) is lookup_fails
-    # The one-time code comes from the task, so only the opted-in lookup's failure loses it.
-    assert (b"482913" in stored) is (mask_secrets and lookup_fails)
+    assert b"secret-value" not in stored
+    # A saved credential value goes whatever its length; a short user name goes only when the run opted in, and a size
+    # or a time with the same digits, or a bare `null`, stays.
+    fields = [param["value"] for param in entry["request"]["postData"]["params"] if param["name"] == "field"]
+    assert fields == [REDACTED_SECRET_PLACEHOLDER] * len(_SAVED_VALUE_FIELDS)
+    assert (b"bob_k" in stored) is not mask_secrets
+    assert entry["timings"] == {"wait": 739, "receive": 0.618204, "ssl": None}
+    assert {"name": "Access-Control-Max-Age", "value": "739"} in entry["response"]["headers"]
+    assert b"482913" not in stored
 
 
 @pytest.mark.asyncio

@@ -4,17 +4,23 @@ from pathlib import Path
 
 import jwt
 import structlog
-from dotenv import set_key
+from dotenv import dotenv_values, set_key
 from jwt.exceptions import PyJWTError
 from pydantic import ValidationError
 
 from skyvern.config import settings
+from skyvern.constants import DEFAULT_MAX_STEPS_PER_RUN_FOR_ORGANIZATION
 from skyvern.forge import app
 from skyvern.forge.sdk.core import security
 from skyvern.forge.sdk.db.enums import OrganizationAuthTokenType
 from skyvern.forge.sdk.models import TokenPayload
 from skyvern.forge.sdk.schemas.organizations import Organization
-from skyvern.utils.env_paths import resolve_backend_env_path, resolve_frontend_env_path
+from skyvern.utils.env_paths import (
+    own_server_url,
+    resolve_backend_env_path,
+    resolve_frontend_env_path,
+    save_local_api_key,
+)
 
 LOG = structlog.get_logger()
 SKYVERN_LOCAL_ORG = "Skyvern-local"
@@ -27,6 +33,29 @@ def _write_env(path: Path, key: str, value: str) -> None:
         path.touch()
     set_key(path, key, value)
     LOG.info(".env written", path=str(path), key=key)
+
+
+def _save_api_key_and_address(env_path: Path, api_key: str) -> None:
+    base_url = save_local_api_key(env_path, api_key, base_url=settings.SKYVERN_BASE_URL, port=settings.PORT)
+    settings.SKYVERN_BASE_URL = base_url
+    os.environ["SKYVERN_BASE_URL"] = base_url
+    LOG.info("API key and server address saved", path=str(env_path))
+
+
+def add_address_to_saved_api_key(api_key: str) -> None:
+    """Add this server's address to the env file if an older version saved the key there without it."""
+    env_path = resolve_backend_env_path()
+    if not os.access(env_path, os.R_OK):
+        return
+    saved = dotenv_values(env_path, encoding="utf-8-sig")
+    if saved.get("SKYVERN_API_KEY") != api_key or own_server_url(saved.get("SKYVERN_BASE_URL")):
+        return
+    try:
+        # This raises an error if the file is read-only: set_key would just replace it.
+        env_path.open("a").close()
+        _save_api_key_and_address(env_path, api_key)
+    except OSError as error:
+        LOG.warning("Could not save the server's address", path=str(env_path), error=str(error))
 
 
 def fingerprint_token(value: str) -> str:
@@ -42,7 +71,7 @@ async def ensure_local_org() -> Organization:
     return await app.DATABASE.organizations.create_organization(
         organization_name=SKYVERN_LOCAL_ORG,
         domain=SKYVERN_LOCAL_DOMAIN,
-        max_steps_per_run=10,
+        max_steps_per_run=DEFAULT_MAX_STEPS_PER_RUN_FOR_ORGANIZATION,
         max_retries_per_step=3,
     )
 
@@ -61,7 +90,7 @@ async def ensure_local_org_with_id(organization_id: str) -> Organization:
         organization_id=organization_id,
         organization_name=SKYVERN_LOCAL_ORG,
         domain=SKYVERN_LOCAL_DOMAIN,
-        max_steps_per_run=10,
+        max_steps_per_run=DEFAULT_MAX_STEPS_PER_RUN_FOR_ORGANIZATION,
         max_retries_per_step=3,
     )
 
@@ -131,7 +160,7 @@ async def ensure_local_api_key(api_key: str) -> tuple[str, str] | None:
 
 
 async def regenerate_local_api_key() -> tuple[str, str, str, str | None]:
-    """Create a fresh API key for the local organization and persist it to env files.
+    """Create a fresh API key for the local organization and persist it to env files, with this server's address.
 
     Returns:
         tuple: (api_key, org_id, backend_env_path, frontend_env_path_or_none)
@@ -152,7 +181,7 @@ async def regenerate_local_api_key() -> tuple[str, str, str, str | None]:
     )
 
     backend_env_path = resolve_backend_env_path()
-    _write_env(backend_env_path, "SKYVERN_API_KEY", api_key)
+    _save_api_key_and_address(backend_env_path, api_key)
 
     frontend_env_path = resolve_frontend_env_path()
     if frontend_env_path:

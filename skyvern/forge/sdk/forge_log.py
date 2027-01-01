@@ -7,13 +7,16 @@ import random
 import re
 import sys
 import threading
+import traceback
 from collections.abc import Mapping
 from contextlib import contextmanager, suppress
 from contextvars import ContextVar
 from copy import deepcopy
 from dataclasses import dataclass
 from decimal import Decimal
+from enum import Enum
 from functools import lru_cache
+from itertools import chain
 from pathlib import Path
 from types import TracebackType
 from typing import Any, Callable, Iterator, SupportsIndex, TypeGuard, overload
@@ -26,14 +29,18 @@ from structlog.typing import EventDict, Processor
 
 from skyvern._version import __version__
 from skyvern.config import settings
+from skyvern.constants import SCRUBBED_VALUE
+from skyvern.forge import app
 from skyvern.forge.log_redaction import (
     REDACTED,
     is_proxy_observability_key,
     is_sensitive_key,
     is_url_log_key,
+    llm_response_log_metadata,
     redact_bearer_tokens_in_text,
     redact_proxy_observability_value,
     redact_sensitive_fields,
+    strip_url_queries_in_printed_object,
     strip_url_queries_in_text,
     strip_url_query,
 )
@@ -130,6 +137,7 @@ def _install_codeblock_fastmcp_trace_guard() -> None:
     from fastmcp import telemetry as base_telemetry
     from fastmcp.client import telemetry as client_telemetry
     from fastmcp.server import telemetry as server_telemetry
+    from mcp.shared import _otel as sdk_telemetry
     from opentelemetry.trace import NoOpTracer
 
     noop_tracer = NoOpTracer()
@@ -146,8 +154,20 @@ def _install_codeblock_fastmcp_trace_guard() -> None:
         guarded_get_tracer._skyvern_codeblock_guard = True  # type: ignore[attr-defined]
         telemetry.get_tracer = guarded_get_tracer
 
+    sdk_tracer = sdk_telemetry._tracer
+    if getattr(sdk_tracer, "_skyvern_codeblock_guard", False) is True:
+        return
 
-def _render_opaque_log_values(value: Any) -> Any:
+    class GuardedTracer:
+        _skyvern_codeblock_guard = True
+
+        def __getattr__(self, name: str) -> Any:
+            return getattr(sdk_tracer if current_codeblock_log_redactor() is None else noop_tracer, name)
+
+    sdk_telemetry._tracer = GuardedTracer()  # type: ignore[assignment]
+
+
+def _render_opaque_log_values(value: Any, redactor: Callable[[Any], Any]) -> Any:
     if type(value) is _GeneratedLogValue:
         # The code-block redactor retains its own policy for these strings.
         return str(value)
@@ -158,13 +178,19 @@ def _render_opaque_log_values(value: Any) -> Any:
     if type(value) in (str, int, float, bool, type(None)):
         return value
     if type(value) is dict:
-        return {_render_opaque_log_values(key): _render_opaque_log_values(item) for key, item in value.items()}
+        return {
+            _render_opaque_log_values(key, redactor): _render_opaque_log_values(item, redactor)
+            for key, item in value.items()
+        }
     if type(value) is list:
-        return [_render_opaque_log_values(item) for item in value]
+        return [_render_opaque_log_values(item, redactor) for item in value]
     if type(value) is tuple:
-        return tuple(_render_opaque_log_values(item) for item in value)
+        return tuple(_render_opaque_log_values(item, redactor) for item in value)
     try:
-        return repr(value)
+        text = redactor(repr(value))
+        # Registered secrets have their own step, but it runs later and cannot find a whole URL without its query.
+        scrub = _registered_secret_scrubber()
+        return strip_url_queries_in_printed_object(text if scrub is None else scrub(text, 0))
     except BaseException:
         return ""
 
@@ -174,7 +200,7 @@ def _redact_codeblock_log_value(value: Any) -> Any:
     if redactor is None:
         return value
     try:
-        return redactor(_render_opaque_log_values(value))
+        return redactor(_render_opaque_log_values(value, redactor))
     except BaseException:
         return ""
 
@@ -421,12 +447,13 @@ def _json_log_default(obj: Any) -> Any:
 
     structlog's fallback is repr(), which renders a Decimal as the string
     "Decimal('0.004')" — valid JSON, but a string facet no query can aggregate.
+    A printed locator, frame, or page holds the page's URL, so its query keeps only the key names.
     """
     if isinstance(obj, Decimal):
         return float(obj)
     if hasattr(obj, "__structlog__"):
         return obj.__structlog__()
-    return repr(obj)
+    return strip_url_queries_in_printed_object(repr(obj))
 
 
 _JSON_RENDERER = structlog.processors.JSONRenderer(default=_json_log_default)
@@ -578,6 +605,8 @@ def _is_fully_generated(key: str, value: "_GeneratedLogValue") -> bool:
 
 
 def _is_kept_codeblock_log_field(key: str, value: object) -> bool:
+    if key in _CODEBLOCK_FAIL_CLOSED_RESULT_KEYS:
+        return _is_platform_codeblock_log_value(key, value, {}, None)
     if isinstance(value, (_GeneratedLogInt, _GeneratedLogFloat)):
         value = _plain_generated_log_value(value)
     if type(value) is _GeneratedLogValue:
@@ -833,9 +862,22 @@ _CODEBLOCK_FAIL_CLOSED_KEPT_LOG_KEYS = frozenset(
 # other key is judged as its plain string.
 _CODEBLOCK_FAIL_CLOSED_GENERATED_LOG_KEYS = frozenset({"timestamp", *SEARCHABLE_LOG_ID_KEYS, "file"})
 _CODEBLOCK_FAIL_CLOSED_ID_KEYS = _GENERATED_CONTEXT_ID_KEYS | {"workflow_run_block_id"}
+# How a run ended: a code and an exception class from fixed lists, and two counts. Only the worker marks them as
+# generated; any other value is blanked.
+_CODEBLOCK_FAIL_CLOSED_RESULT_KEYS = frozenset(
+    {
+        "runner_error_code",
+        "runner_exception_class",
+        "runner_page_operation_count",
+        "runner_billable_page_operation_count",
+    }
+)
 # Field names the platform writes; any other name may be built from caller data and is redacted like a value.
 _CODEBLOCK_TRUSTED_LOG_KEYS = (
-    _CODEBLOCK_FAIL_CLOSED_KEPT_LOG_KEYS | _CODEBLOCK_FAIL_CLOSED_GENERATED_LOG_KEYS | {"", "event", "msg"}
+    _CODEBLOCK_FAIL_CLOSED_KEPT_LOG_KEYS
+    | _CODEBLOCK_FAIL_CLOSED_GENERATED_LOG_KEYS
+    | _CODEBLOCK_FAIL_CLOSED_RESULT_KEYS
+    | {"", "event", "msg"}
 )
 _GENERATED_CONTEXT_LOG_KEYS = _GENERATED_CONTEXT_ID_KEYS | {"codeblock_execution_path"}
 
@@ -1050,6 +1092,7 @@ _SecretScrubSymbols = tuple[
     Callable[[str], list[str]],
     Callable[[], tuple[list[str], frozenset[str]]],
     Callable[[frozenset[str]], Callable[[str], str] | None],
+    Callable[[frozenset[str]], frozenset[str]],
 ]
 _secret_scrub_symbols_cache: _SecretScrubSymbols | None = None
 
@@ -1064,6 +1107,7 @@ def _secret_scrub_symbols() -> _SecretScrubSymbols:
     global _secret_scrub_symbols_cache  # noqa: PLW0603
     if _secret_scrub_symbols_cache is None:
         from skyvern.utils.redacted_input_values import redacted_value_text_scrubber
+        from skyvern.utils.redacted_value_parts import with_value_parts
         from skyvern.utils.secret_scrub import REDACTED_SECRET_PLACEHOLDER, encoded_secret_variants, log_scrub_values
 
         _secret_scrub_symbols_cache = (
@@ -1071,6 +1115,7 @@ def _secret_scrub_symbols() -> _SecretScrubSymbols:
             encoded_secret_variants,
             log_scrub_values,
             redacted_value_text_scrubber,
+            with_value_parts,
         )
     return _secret_scrub_symbols_cache
 
@@ -1078,7 +1123,9 @@ def _secret_scrub_symbols() -> _SecretScrubSymbols:
 def _registered_secret_scrubber(
     *, logging_envelope: bool = False, protocol_level: str | None = None
 ) -> Callable[[Any, int], Any] | None:
-    placeholder, encoded_secret_variants, log_scrub_values, redacted_value_text_scrubber = _secret_scrub_symbols()
+    placeholder, encoded_secret_variants, log_scrub_values, redacted_value_text_scrubber, with_value_parts = (
+        _secret_scrub_symbols()
+    )
     redacted_scrub: Callable[[str], str] | None = None
     ember_values, short_values = log_scrub_values()
     ember_variants = set(ember_values)
@@ -1108,7 +1155,7 @@ def _registered_secret_scrubber(
                     registered.update(
                         value for value in run_context.secrets.values() if isinstance(value, str) and value
                     )
-                    redacted_scrub = redacted_value_text_scrubber(run_context.redacted_values)
+                    redacted_scrub = redacted_value_text_scrubber(with_value_parts(run_context.redacted_values))
     run_variants: set[str] = set()
     for value in registered:
         if isinstance(value, str) and value:
@@ -1187,7 +1234,10 @@ def _registered_secret_scrubber(
             return type(node)(scrub(item, depth + 1, preserve_keys=preserve_keys) for item in node)
         # Freeze opaque renderable values before context teardown. Calling the
         # renderer later could expose a secret through repr or __structlog__.
-        return scrub(_json_log_default(node), depth + 1, preserve_keys=preserve_keys)
+        if hasattr(node, "__structlog__"):
+            return scrub(node.__structlog__(), depth + 1, preserve_keys=preserve_keys)
+        # A secret can be a whole URL, so its query is cut only after the scrub.
+        return strip_url_queries_in_printed_object(scrub(repr(node), depth + 1))
 
     return scrub
 
@@ -1263,14 +1313,192 @@ def redact_bearer_tokens(logger: logging.Logger, method_name: str, event_dict: E
     return event_dict
 
 
+# What a page, a customer, or a model wrote during a run. A line keeps the type and size; the text stays in the run's
+# own records.
+_RUN_TEXT_LOG_KEYS = frozenset(
+    {
+        "data_extraction_goal",
+        "dialog_message",
+        "display_reason",
+        "error_code_mapping",
+        "evaluation_error",
+        "extracted_information",
+        "extraction_block_result",
+        "extraction_goal_preview",
+        "failure_reason",
+        "intention",
+        "loop_values",
+        "marker",
+        "navigation_goal",
+        "navigation_payload",
+        "original_expression",
+        "patched_expression",
+        "prompt",
+        "raw_reason",
+        "reasoning",
+        "rendered_expression",
+        "termination_reason",
+        "thoughts",
+        "user_errors",
+        "user_prompt",
+    }
+)
+_PAGE_ELEMENT_LOG_KEYS = frozenset({"element", "element_dict", "elements"})
+
+
+def _is_log_metadata(value: object) -> bool:
+    """Whether the call has logged type and size itself, for a changed field as {"old": metadata, "new": metadata}."""
+    if not isinstance(value, dict):
+        return False
+    if value.keys() == {"old", "new"}:
+        return all(_is_log_metadata(item) for item in value.values())
+    sizes = dict(value)
+    return (
+        sizes.pop("response_type", None) in ("dict", "list", "str", "int", "float", "bool", "NoneType")
+        and sizes.keys() <= {"response_keys_count", "response_length"}
+        and all(isinstance(size, int) for size in sizes.values())
+    )
+
+
+def _without_run_text(key: object, value: Any) -> Any:
+    if key in _RUN_TEXT_LOG_KEYS and value is not None and not isinstance(value, bool):
+        return value if _is_log_metadata(value) else llm_response_log_metadata(value)
+    if isinstance(value, dict):
+        if key in _PAGE_ELEMENT_LOG_KEYS:
+            return {name: value[name] for name in ("id", "tagName") if name in value}
+        return {name: _without_run_text(name, item) for name, item in value.items()}
+    if isinstance(value, (list, tuple, set, frozenset)):
+        return type(value)(_without_run_text(key, item) for item in value)
+    return value
+
+
+def replace_run_text(logger: logging.Logger, method_name: str, event_dict: EventDict) -> EventDict:
+    """Replace the text of a run by its type and size in the fields above, at any depth.
+
+    Runs after ``redact_sensitive_event_fields``, which has turned models into dicts and broken every cycle.
+    """
+    for key, value in list(event_dict.items()):
+        try:
+            event_dict[key] = _without_run_text(key, value)
+        except Exception:
+            event_dict[key] = REDACTED
+    return event_dict
+
+
+# Where an organization's runs are not recorded, these fields keep a text of one word: an id, a name, a state, a kind.
+# An element's id is none of them: a model writes it, and it can quote the page.
+_KEPT_TEXT_LOG_KEYS = re.compile(
+    r"(?!.*elements?_ids?$)(?:"
+    r"(?:.*_)?(?:ids?|types?|status|kind|class|hash|model|engine|provider|phase|outcome|variant|source|mode"
+    r"|(?:error|reason|status)_codes?|fp|fingerprint)"
+    r"|.+_category|(?:prompt|model|feature|activity|pod|node|tool)_name|(?:llm|feature|cache)_key|parameter_keys?"
+    r"|block_labels?|tool|proxy_location|task_queue|namespace|(?:plan_)?tier|cache_scope|(?:desired_)?state|stage"
+    r"|method|api_host|served_model_group)"
+)
+# A request's path holds our routes, ids, and names of settings. Any other path is a file, named by a person or a page.
+_API_PATH = re.compile(r"/(?:api/)?v\d+/[\w/-]+", re.ASCII)
+
+
+def may_log_run_texts(event_dict: Mapping[str, Any]) -> bool:
+    context, log_organization = skyvern_context.current(), _log_organization.get()
+    named = (
+        event_dict.get("organization_id"),
+        context.organization_id if context else None,
+        log_organization.organization_id if log_organization else None,
+    )
+    organization_ids = {value for value in named if value and isinstance(value, str)}
+    if not organization_ids:
+        return True  # Never asked without an organization: the answer is a log line itself.
+    try:
+        may_record_runs = app.AGENT_FUNCTION.may_record_runs
+    except (AttributeError, RuntimeError):
+        return True  # Logging starts before the app.
+    return all(may_record_runs(organization_id) for organization_id in organization_ids)
+
+
+def _is_kept_run_log_value(key: str, value: object, constants: tuple[object, ...]) -> bool:
+    if value is None or isinstance(value, (bool, int, float, Enum)) or is_generated_log_field(key, value):
+        return True
+    if isinstance(value, (list, tuple, set, frozenset)):
+        return all(_is_kept_run_log_value(key, item, constants) for item in value)
+    return isinstance(value, str) and (
+        value in constants
+        or (_KEPT_TEXT_LOG_KEYS.fullmatch(key) is not None and len(value.split()) < 2)
+        or (key == "path" and _API_PATH.fullmatch(value) is not None)
+    )
+
+
+def _traceback_without_messages(exc_info: Any) -> str:
+    if isinstance(exc_info, BaseException):
+        exc: BaseException | None = exc_info
+    else:
+        exc = (exc_info if isinstance(exc_info, tuple) else sys.exc_info())[1]
+    parts: list[str] = []
+    while exc is not None and len(parts) < 20:
+        # Without the source lines: a line of a generated script can quote the page.
+        frames = [f"{frame.filename}:{frame.lineno} {frame.name}" for frame in traceback.extract_tb(exc.__traceback__)]
+        parts.append("\n".join([*frames, f"{type(exc).__module__}.{type(exc).__qualname__}"]))
+        exc = exc.__cause__ or (None if exc.__suppress_context__ else exc.__context__)
+    return "\n\n".join(reversed(parts))
+
+
+def _without_run_texts(fields: Mapping[str, Any], constants: tuple[object, ...]) -> EventDict:
+    safe: EventDict = {}
+    for key, value in fields.items():
+        if key == "exc_info" and value:
+            safe["exception"] = _traceback_without_messages(value)
+        elif _is_kept_run_log_value(key, value, constants):
+            safe[key] = value
+        else:
+            safe[key] = SCRUBBED_VALUE if key == "event" else llm_response_log_metadata(value)
+    return safe
+
+
+def drop_run_texts(logger: logging.Logger, method_name: str, event_dict: EventDict) -> EventDict:
+    """Where an organization's runs are not recorded, a line keeps numbers, ids, states, texts of our own code, and a
+    single word in the fields of `_KEPT_TEXT_LOG_KEYS`."""
+    if may_log_run_texts(event_dict):
+        return event_dict
+    frame, _ = _find_first_app_frame_and_name(additional_ignores=[__name__])
+    # The message of a call with `**fields` stands inside a tuple among the constants.
+    groups = (constant if isinstance(constant, tuple) else (constant,) for constant in frame.f_code.co_consts)
+    named = (value for name, value in tuple(frame.f_globals.items()) if name.isupper() and isinstance(value, str))
+    return _without_run_texts(event_dict, (*chain.from_iterable(groups), *named))
+
+
+class RunTextLogFilter(logging.Filter):
+    """The same for a line of another library, which reaches the handlers without the steps of our own lines."""
+
+    def filter(self, record: logging.LogRecord) -> bool:
+        if "_logger" in record.__dict__ or type(record.msg) is _GeneratedLogValue:
+            return True
+        extras = {key: value for key, value in record.__dict__.items() if key not in _STANDARD_LOG_RECORD_FIELDS}
+        if may_log_run_texts(extras):
+            return True
+        # With arguments beside it, the message is the library's own template.
+        constants = (record.msg,) if record.args else ()
+        fields = {**extras, "event": str(record.msg), "exc_info": record.exc_info}
+        safe = _without_run_texts(
+            add_error_processor(logging.getLogger(record.name), record.levelname.lower(), fields), constants
+        )
+        for key in extras:
+            del record.__dict__[key]
+        record.msg = _GeneratedLogValue("msg", ((safe.pop("event"), True),))
+        record.args = ()
+        record.exc_info = record.exc_text = record.stack_info = None
+        record.__dict__.update({key: value for key, value in safe.items() if value is not None})
+        return True
+
+
 # Free-text fields that carry a failing request's URL: Playwright and aiohttp errors and rendered tracebacks.
 _URL_TEXT_LOG_KEYS = frozenset({"error", "exception", "error_message", "failure_reason"})
-# Rendered from run parameters, so it can hold any value a cache-key template names; a short hash still groups lines.
-_HASHED_LOG_KEYS = frozenset({"cache_key_value"})
+_PRINTED_OBJECT_LOG_KEYS = frozenset({"locator", "element"})
+# Rendered from run parameters, so each can hold any value that its template names; a short hash still groups lines.
+_HASHED_LOG_KEYS = frozenset({"cache_key_value", "previous_sequential_key", "sequential_key"})
 
 
 def strip_url_query_strings(logger: logging.Logger, method_name: str, event_dict: EventDict) -> EventDict:
-    """Keep only query key names in top-level URL fields and in URLs inside error text, and hash cache-key values;
+    """Keep only query key names in top-level URL fields and in URLs inside error text, and hash rendered keys;
     runs before ``skyvern_logs_processor``, so the emitted line and the run's context.log carry the same text."""
     for key, value in list(event_dict.items()):
         try:
@@ -1278,6 +1506,8 @@ def strip_url_query_strings(logger: logging.Logger, method_name: str, event_dict
                 event_dict[key] = "sha256:" + hashlib.sha256(value.encode()).hexdigest()[:12]
             elif key in _URL_TEXT_LOG_KEYS and isinstance(value, str):
                 event_dict[key] = strip_url_queries_in_text(value)
+            elif key in _PRINTED_OBJECT_LOG_KEYS and isinstance(value, str):
+                event_dict[key] = strip_url_queries_in_printed_object(value)
             elif not is_url_log_key(key):
                 continue
             elif isinstance(value, str):
@@ -1850,10 +2080,12 @@ def setup_logger() -> None:
             _LogTimeStamper(fmt="iso"),
             _add_entrypoint,
             add_error_processor,
+            drop_run_texts,
             structlog.processors.format_exc_info,
         ]
         + additional_processors
         + [
+            replace_run_text,
             # Models and containers must be normalized before value scrubbing;
             # capture only copied, scrubbed values for later artifact serialization.
             redact_registered_secrets,
@@ -1874,6 +2106,7 @@ def setup_logger() -> None:
     handler = logging.StreamHandler()
     handler.addFilter(_OUTBOUND_URL_LOG_FILTER)
     handler.addFilter(PrivateRequestLogFilter())
+    handler.addFilter(RunTextLogFilter())
     handler.setFormatter(
         structlog.stdlib.ProcessorFormatter(
             foreign_pre_chain=[
@@ -1885,6 +2118,7 @@ def setup_logger() -> None:
                 add_error_processor,
                 structlog.processors.format_exc_info,
                 redact_sensitive_event_fields,
+                replace_run_text,
                 strip_url_query_strings,
             ]
             + foreign_msg_chain,

@@ -24,14 +24,17 @@ from urllib.parse import urlsplit
 import structlog
 from playwright.async_api import TimeoutError as PlaywrightTimeoutError
 
+from skyvern.config import settings
 from skyvern.exceptions import BlockedHost, SkyvernHTTPException
 from skyvern.forge.sdk.settings_manager import SettingsManager
-from skyvern.utils.url_validators import validate_fetch_url
+from skyvern.utils.url_validators import redacted_url_origin, validate_fetch_url
 from skyvern.webeye.http_interception import http_interception
+from skyvern.webeye.navigation import explain_refused_redirect, revalidate_redirect_chain
 from skyvern.webeye.utils.page import JS_FUNCTION_DEFS, SkyvernFrame, ensure_png_bytes
 
 from .guards import CREDENTIAL_HINT, GuardError, validate_wait_until
 from .js_dispatch import under_action_deadline
+from .localhost import is_localhost_url
 from .page_change import is_page_change_error
 from .perception_telemetry import track_perception_probe
 
@@ -44,7 +47,7 @@ _SKYVERN_PAGE_MODULE = "skyvern.core.script_generations.skyvern_page"
 
 
 def is_skyvern_page(page: Any) -> bool:
-    # Importing skyvern_page loads the whole server graph, and an instance cannot exist before its module does.
+    # Importing skyvern_page costs time and memory at boot, and an instance cannot exist before its module does.
     module = sys.modules.get(_SKYVERN_PAGE_MODULE)
     return module is not None and isinstance(page, module.SkyvernPage)
 
@@ -235,12 +238,27 @@ async def do_navigate(
     except SkyvernHTTPException as e:
         raise GuardError(str(e), "Use a valid public HTTP(S) URL") from e
 
+    def validate_redirect(hop_url: str) -> None:
+        if can_access_localhost and is_localhost_url(hop_url):
+            return
+        validate_fetch_url(hop_url)
+
+    # SkyvernPage.goto would check the address again without the localhost exception.
+    open_url = page._goto_checked_url if settings.ENABLE_URL_VALIDATION and is_skyvern_page(page) else page.goto
+
     # Commit first so a navigation that never reaches the document still fails, then wait for
     # the requested lifecycle state separately: a page whose `load` never fires is navigated,
     # not failed, and reporting the weaker state beats a false failure on a usable page.
     started = time.monotonic()
     async with under_action_deadline(budget_ms=timeout if timeout > 0 else None):
-        await page.goto(validated_url, timeout=timeout, wait_until="commit")
+        try:
+            response = await explain_refused_redirect(
+                open_url(validated_url, timeout=timeout, wait_until="commit"), validate_redirect, page
+            )
+            if settings.ENABLE_URL_VALIDATION:
+                await revalidate_redirect_chain(response, validate_redirect, open_url)
+        except BlockedHost as e:
+            raise GuardError(str(e), "Use a public HTTP(S) URL") from e
         requested = wait_until or "load"
         load_state = "commit"
         if requested != "commit":
@@ -499,6 +517,7 @@ class StateLoadResult:
     session_storage_count: int
     source_url: str
     skipped_cookies: int
+    skipped_storage_items: int
 
 
 def _cookie_domain_matches(cookie_domain: str, page_domain: str) -> bool:
@@ -523,12 +542,14 @@ async def do_state_save(page: Any, browser: Any, file_path: Path) -> StateSaveRe
     """
     pw_context = browser._browser_context
     cookies = await pw_context.cookies()
-    local_storage = await page.evaluate("() => Object.fromEntries(Object.entries(window.localStorage))")
-    session_storage = await page.evaluate("() => Object.fromEntries(Object.entries(window.sessionStorage))")
+    # One call, so that a page that moves in between can't mix two sites in one file.
+    url, local_storage, session_storage = await page.evaluate(
+        "() => [location.href, { ...localStorage }, { ...sessionStorage }]"
+    )
 
     state = {
         "version": 1,
-        "url": page.url,
+        "url": url,
         "timestamp": datetime.now(timezone.utc).isoformat(),
         "cookies": cookies,
         "local_storage": local_storage,
@@ -544,8 +565,16 @@ async def do_state_save(page: Any, browser: Any, file_path: Path) -> StateSaveRe
         cookie_count=len(cookies),
         local_storage_count=len(local_storage),
         session_storage_count=len(session_storage),
-        url=page.url,
+        url=url,
     )
+
+
+_LOAD_STORAGE_JS = """({ origin, local, session }) => {
+    if (location.origin !== origin) return false;
+    for (const [key, value] of local) localStorage.setItem(key, value);
+    for (const [key, value] of session) sessionStorage.setItem(key, value);
+    return true;
+}"""
 
 
 async def do_state_load(
@@ -557,7 +586,8 @@ async def do_state_load(
     """Load browser auth state from a JSON file.
 
     Validates JSON schema version. Filters cookies to only apply those matching
-    ``current_domain`` to prevent cross-domain session injection.
+    ``current_domain`` to prevent cross-domain session injection. Storage goes only
+    into a page of the origin that it was saved from.
     """
     raw = file_path.read_text()
     state = json.loads(raw)
@@ -574,18 +604,16 @@ async def do_state_load(
         await pw_context.add_cookies(safe_cookies)
 
     local_storage = state.get("local_storage", {})
-    for k, v in local_storage.items():
-        await page.evaluate(
-            "(args) => window.localStorage.setItem(args[0], args[1])",
-            [k, v],
-        )
-
     session_storage = state.get("session_storage", {})
-    for k, v in session_storage.items():
-        await page.evaluate(
-            "(args) => window.sessionStorage.setItem(args[0], args[1])",
-            [k, v],
-        )
+    skipped_storage_items = 0
+    origin = redacted_url_origin(state.get("url", ""))
+    # The script checks the origin again, because the page can move before it runs.
+    if redacted_url_origin(page.url) != origin or not await page.evaluate(
+        _LOAD_STORAGE_JS,
+        {"origin": origin, "local": [*local_storage.items()], "session": [*session_storage.items()]},
+    ):
+        skipped_storage_items = len(local_storage) + len(session_storage)
+        local_storage = session_storage = {}
 
     return StateLoadResult(
         cookie_count=len(safe_cookies),
@@ -593,6 +621,7 @@ async def do_state_load(
         session_storage_count=len(session_storage),
         source_url=state.get("url", ""),
         skipped_cookies=skipped,
+        skipped_storage_items=skipped_storage_items,
     )
 
 

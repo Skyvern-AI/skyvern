@@ -79,6 +79,7 @@ import { HomeTelemetry, type AgentCreationAttempt } from "@/util/homeTelemetry";
 import { useAutoplayStore } from "@/store/useAutoplayStore";
 import { SpeechInputButton } from "@/components/SpeechInputButton";
 import { getErrorDetail } from "@/util/getErrorDetail";
+import { keptSentence } from "@/util/keptSentence";
 import { cn } from "@/util/utils";
 import { useSpeechToTextField } from "@/hooks/useSpeechToTextField";
 import { useWorkflowStudioEnabled } from "@/hooks/useWorkflowStudioEnabled";
@@ -304,7 +305,8 @@ function PromptBoxImpl(
     enableEmberHandoff ? null : taskRunSettings.proxyLocation,
   );
   useEffect(() => {
-    prewarmBrowserSession(prompt);
+    // A sentence from our website starts nothing before they type or send it.
+    if (prompt !== keptSentence()) prewarmBrowserSession(prompt);
   }, [prewarmBrowserSession, prompt]);
   const [showAdvancedSettings, setShowAdvancedSettings] = useState(false);
   const [advancedSettingsTab, setAdvancedSettingsTab] =

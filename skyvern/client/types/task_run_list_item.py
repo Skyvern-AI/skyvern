@@ -35,6 +35,11 @@ class TaskRunListItem(UniversalBaseModel):
     ID of the user who asked Ember to start the run, when Ember started it
     """
 
+    failure_reason: typing.Optional[str] = pydantic.Field(default=None)
+    """
+    Why the run failed before it started. Null for a run that started
+    """
+
     if IS_PYDANTIC_V2:
         model_config: typing.ClassVar[pydantic.ConfigDict] = pydantic.ConfigDict(extra="allow", frozen=True)  # type: ignore # Pydantic v2
     else:

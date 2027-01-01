@@ -52,6 +52,8 @@ import {
   SelectValue,
 } from "@/components/ui/select";
 import { Switch } from "@/components/ui/switch";
+import { ModelCombobox } from "@/components/ModelCombobox";
+import { useOpenRouterModels } from "@/hooks/useOpenRouterModels";
 import {
   ExtraParamRow,
   buildExtraParameters,
@@ -248,6 +250,9 @@ export function CustomLLMConfigForm({
     defaultValues: emptyFormValues(),
   });
   const provider = form.watch("config.provider");
+  const openRouterModels = useOpenRouterModels({
+    enabled: provider === "openrouter",
+  });
   const isMutating = isCreating || isUpdating || isDeleting;
   const formControlsDisabled =
     isLoading || isMutating || !(editing ? canUpdate : canCreate);
@@ -388,25 +393,37 @@ export function CustomLLMConfigForm({
             <FormItem>
               <FormLabel>Model ID</FormLabel>
               <FormControl>
-                <Input
-                  {...field}
-                  placeholder={
-                    provider === "openrouter"
-                      ? "anthropic/claude-3.5-sonnet"
-                      : provider === "ollama"
+                {provider === "openrouter" ? (
+                  <ModelCombobox
+                    value={field.value}
+                    options={openRouterModels.models}
+                    loading={openRouterModels.isLoading}
+                    allowCustom
+                    onChange={field.onChange}
+                    aria-label="Model ID"
+                    disabled={formControlsDisabled}
+                  />
+                ) : (
+                  <Input
+                    {...field}
+                    placeholder={
+                      provider === "ollama"
                         ? "llama3.1"
                         : provider === "gemini"
                           ? "gemini-3-flash-preview"
                           : "mistral"
-                  }
-                  disabled={formControlsDisabled}
-                />
+                    }
+                    disabled={formControlsDisabled}
+                  />
+                )}
               </FormControl>
-              <FormDescription>
-                {provider === "ollama"
-                  ? "Use the Ollama model name. Prefixes like ollama_chat/ are accepted."
-                  : "Use the provider model identifier without the LiteLLM prefix."}
-              </FormDescription>
+              {provider === "openrouter" ? null : (
+                <FormDescription>
+                  {provider === "ollama"
+                    ? "Use the Ollama model name. Prefixes like ollama_chat/ are accepted."
+                    : "Use the provider model identifier without the LiteLLM prefix."}
+                </FormDescription>
+              )}
               <FormMessage />
             </FormItem>
           )}

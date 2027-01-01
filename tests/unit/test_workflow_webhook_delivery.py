@@ -55,10 +55,12 @@ from skyvern.forge.sdk.workflow.retry_policy import (
 )
 from skyvern.forge.sdk.workflow.service import WorkflowService
 from skyvern.schemas.run_enums import WebhookDeliveryStatus, resolve_webhook_delivery_projection
+from skyvern.schemas.runs import WorkflowRunResponse
 from skyvern.schemas.workflows import WorkflowRetryPolicy
 from skyvern.services import run_service
 from skyvern.services import webhook_delivery as webhook_delivery_module
 from skyvern.services import webhook_service as replay_service
+from skyvern.services.webhook_headers import UnreadableWebhookHeaders, WebhookHeadersLoadError
 from tests.unit.force_stub_app import released_session_stub
 from tests.unit.forge_log_capture import capture_runtime_logs
 from tests.unit.scoped_asyncio import ScopedAsyncio
@@ -96,10 +98,12 @@ class _StatusResponse:
 
 
 class _WebhookRunResponse:
+    model_fields_set = frozenset({"run_id", "run_type"})
+
     def __init__(self, **_kwargs: object) -> None:
         pass
 
-    def model_dump_json(self) -> str:
+    def model_dump_json(self, **_kwargs: object) -> str:
         return '{"run_id":"wr_abc","run_type":"workflow_run"}'
 
 
@@ -205,7 +209,18 @@ async def test_prepare_workflow_webhook_builds_request_without_delivery(
     svc, build_response, _update_run = webhook_service
     deliver = AsyncMock()
     monkeypatch.setattr(service_module, "deliver_webhook_with_retries", deliver)
+    monkeypatch.setattr(service_module, "WorkflowRunResponse", WorkflowRunResponse)
     now = datetime.now(UTC)
+    workflow_run = WorkflowRun(
+        workflow_id="w_abc",
+        workflow_permanent_id="wpid_abc",
+        workflow_run_id="wr_abc",
+        organization_id="o_abc",
+        status=WorkflowRunStatus.completed,
+        created_at=now,
+        modified_at=now,
+        webhook_callback_url=" https://example.com/hook ",
+    )
     build_response.return_value = WorkflowRunResponseBase(
         workflow_id="wpid_abc",
         workflow_run_id="wr_abc",
@@ -215,6 +230,8 @@ async def test_prepare_workflow_webhook_builds_request_without_delivery(
         parameters={},
         extra_http_headers={"X-Api-Key": "synthetic-header-value", "X-Route": "{{ route }}"},
         copilot_session_id="wcc_abc",
+        browser_session_id="pbs_abc",
+        recording_archived=True,
     )
     signed: list[tuple[dict, str]] = []
     monkeypatch.setattr(
@@ -226,10 +243,12 @@ async def test_prepare_workflow_webhook_builds_request_without_delivery(
         ),
     )
 
-    webhook = await svc.prepare_workflow_webhook(_workflow_run(), api_key="named-runtime-key")
+    webhook = await svc.prepare_workflow_webhook(workflow_run, api_key="named-runtime-key")
 
     ((payload, signing_key),) = signed
     assert signing_key == "named-runtime-key"
+    assert payload["browser_session_id"] == "pbs_abc"
+    assert payload["recording_archived"] is True
     assert payload["extra_http_headers"] == {"X-Api-Key": "***", "X-Route": "{{ route }}"}
     assert payload["ember_session_id"] == payload["copilot_session_id"] == "wcc_abc"
     assert webhook is not None
@@ -272,6 +291,10 @@ async def test_execute_workflow_webhook_logs_named_fields_without_the_payload_ob
     assert synthetic_credential not in json.dumps(logs)
     dispatched_payload = deliver.await_args.kwargs["payload"]
     assert synthetic_credential in dispatched_payload
+    sending = next(event for event in webhook_events if event["event"].startswith("Sending"))
+    assert sending["organization_id"] == "o_abc"
+    assert sending["payload_bytes"] == len(dispatched_payload.encode("utf-8"))
+    assert sending["legacy_keys_present"] is False
     expected_signature = hmac.new(b"api-key", dispatched_payload.encode("utf-8"), hashlib.sha256).hexdigest()
     assert deliver.await_args.kwargs["headers"]["x-skyvern-signature"] == expected_signature
 
@@ -2134,6 +2157,69 @@ async def test_final_delivery_projects_delivered_status(
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("receiver_limit_bytes", "resend_enabled", "expected_requests", "expected_status"),
+    [
+        (None, True, 1, WebhookDeliveryStatus.delivered),
+        (400_000, True, 2, WebhookDeliveryStatus.delivered),
+        (400_000, False, 1, WebhookDeliveryStatus.exhausted_customer_config),
+    ],
+    ids=["receiver-accepts-full-payload", "receiver-refuses-large-body", "resend-switched-off"],
+)
+async def test_webhook_refused_as_too_large_is_resent_with_its_largest_outputs_marked(
+    webhook_service: tuple[WorkflowService, AsyncMock, AsyncMock],
+    monkeypatch: pytest.MonkeyPatch,
+    receiver_limit_bytes: int | None,
+    resend_enabled: bool,
+    expected_requests: int,
+    expected_status: WebhookDeliveryStatus,
+) -> None:
+    """A run whose webhook the receiver answers with 413 never reaches the customer, who gets no result for it."""
+    svc, build_response, update_run = webhook_service
+    outputs = {"fetch_output": {"rows": "x" * 300_000}, "summary_output": {"note": "y" * 400}}
+    # Parameters cannot be left out, and here they alone are over a quarter of the body.
+    parameters = {"records": "p" * 250_000}
+    build_response.return_value = _StatusResponse({"output": outputs, "outputs": outputs, "parameters": parameters})
+    monkeypatch.setattr(service_module, "generate_skyvern_webhook_signature", generate_skyvern_webhook_signature)
+    monkeypatch.setattr(settings, "WEBHOOK_REDUCE_PAYLOAD_ON_413", resend_enabled)
+    requests: list[tuple[str, dict[str, str]]] = []
+
+    async def receiver(*, payload: str, headers: dict[str, str], **_kwargs: Any) -> httpx.Response:
+        requests.append((payload, headers))
+        too_large = receiver_limit_bytes is not None and len(payload.encode("utf-8")) > receiver_limit_bytes
+        return _response(413 if too_large else 200)
+
+    monkeypatch.setattr(service_module.app.AGENT_FUNCTION, "deliver_webhook", receiver)
+
+    await svc.execute_workflow_webhook(_workflow_run(), claim_kind=None)
+
+    assert len(requests) == expected_requests
+    first = json.loads(requests[0][0])
+    assert first["output"] == outputs
+    assert first["outputs"] == outputs
+    projection = _delivery_projection_call(update_run)
+    assert projection is not None
+    assert projection.kwargs["webhook_delivery_status"] == expected_status
+    if expected_requests == 1:
+        return
+    body, headers = requests[1]
+    assert headers["x-skyvern-signature"] == hmac.new(b"api-key", body.encode("utf-8"), hashlib.sha256).hexdigest()
+    delivered = json.loads(body)
+    marker = {
+        "omitted": True,
+        "reason": "webhook_receiver_rejected_payload_size",
+        "output_key": "fetch_output",
+        "original_size_bytes": len(json.dumps(outputs["fetch_output"], separators=(",", ":"))),
+        "retrieve": "GET /v1/runs/wr_abc",
+    }
+    assert delivered["output"] == {"fetch_output": marker, "summary_output": outputs["summary_output"]}
+    assert delivered["outputs"] == delivered["output"]
+    assert {key: value for key, value in delivered.items() if key not in {"output", "outputs"}} == {
+        key: value for key, value in first.items() if key not in {"output", "outputs"}
+    }
+
+
+@pytest.mark.asyncio
 async def test_interim_delivery_does_not_project_final_status(
     webhook_service: tuple[WorkflowService, AsyncMock, AsyncMock],
     monkeypatch: pytest.MonkeyPatch,
@@ -2260,6 +2346,8 @@ async def test_exhausted_webhook_attributes_real_connection_failures(
             _connect_error_caused_by(OSError(errno.EMFILE, "Too many open files")),
             WebhookDeliveryStatus.exhausted_platform,
         ),
+        (WebhookHeadersLoadError(), WebhookDeliveryStatus.exhausted_platform),
+        (UnreadableWebhookHeaders(), WebhookDeliveryStatus.exhausted_platform),
         (httpx.ProxyError("NAT egress proxy request failed"), WebhookDeliveryStatus.exhausted_platform),
         (
             httpx.HTTPStatusError(
@@ -2277,6 +2365,8 @@ async def test_exhausted_webhook_attributes_real_connection_failures(
         "read-timeout",
         "customer-certificate-invalid",
         "local-file-descriptors-exhausted",
+        "headers-load-failed",
+        "headers-unreadable",
         "egress-proxy-unreachable",
         "egress-proxy-5xx",
     ],
@@ -3030,6 +3120,12 @@ async def test_replay_projection_write_failure_preserves_http_result(monkeypatch
 
 @pytest.mark.asyncio
 async def test_webhook_preview_and_override_replay_redact_browser_address(monkeypatch: pytest.MonkeyPatch) -> None:
+    token = json.dumps({"origins": ["https://example.test"], "headers": {"X-Hook": "test-header-value"}})
+    monkeypatch.setattr(
+        replay_service.app.DATABASE.organizations,
+        "get_valid_org_auth_token",
+        AsyncMock(return_value=SimpleNamespace(token=token)),
+    )
     organization_id = "org_webhook_redaction"
     workflow_run_id = "wr_webhook_redaction"
     session_id = "pbs_webhook_redaction"
@@ -3080,7 +3176,7 @@ async def test_webhook_preview_and_override_replay_redact_browser_address(monkey
         "build_workflow_run_status_response",
         AsyncMock(side_effect=lambda **_: status_response.model_copy(deep=True)),
     )
-    monkeypatch.setattr(replay_service, "_get_api_key", AsyncMock(return_value="test-key"))
+    monkeypatch.setattr(replay_service, "_get_signing_secret", AsyncMock(return_value="test-key"))
     monkeypatch.setattr(
         replay_service,
         "generate_skyvern_webhook_signature",
@@ -3103,12 +3199,16 @@ async def test_webhook_preview_and_override_replay_redact_browser_address(monkey
         principal=principal,
     )
 
+    for result in (preview, replay):
+        assert result.headers["X-Hook"] == "***"
+        assert "test-header-value" not in result.model_dump_json()
     assert json.loads(preview.payload)["browser_address"] is None
     assert json.loads(replay.payload)["browser_address"] is None
     assert "secret" not in preview.payload
     assert "secret" not in replay.payload
     delivered_payload = json.loads(deliver.await_args.kwargs["payload"])
     assert delivered_payload["browser_address"] is None
+    assert delivered_payload["browser_session_id"] == session_id
     assert authorize_connect.await_args_list == [
         call(principal, organization_id, {session_id}),
         call(principal, organization_id, {session_id}),

@@ -1,4 +1,4 @@
-"""Worker-side byte reads of one of this run's files by name, for a code block's read_run_file."""
+"""Worker-side reads of this run's files by name."""
 
 from __future__ import annotations
 
@@ -34,8 +34,17 @@ class RunFileReadError(Exception):
     pass
 
 
+class RunFileNotFound(RunFileReadError):
+    pass
+
+
+def too_big(name: str, size: int | None, max_bytes: int) -> str:
+    actual = f"is {size} bytes" if size is not None else "is over the limit or has no known size"
+    return f"The file {name!r} {actual}; the limit is at most {max_bytes} bytes."
+
+
 class RunFileReader:
-    """One per code block execution: the run's file list is read once and again only for a name it lacks."""
+    """One per code block or upload step: the run's file list is read once and again only for a name it lacks."""
 
     def __init__(
         self,
@@ -53,32 +62,49 @@ class RunFileReader:
         self._reserved = tuple(reserved)
         self._files: dict[str, FileInfo] | None = None
 
+    async def names(self) -> list[str]:
+        if self._files is None:
+            self._files = await self._run_context.run_files(reserved=self._reserved)
+        return list(self._files)
+
     async def read(self, name: str) -> bytes:
+        staging = make_run_temp_directory("run_file_")
+        try:
+            path = await self.fetch(name, staging)
+            try:
+                return await asyncio.to_thread(Path(path).read_bytes)
+            except Exception as e:
+                LOG.warning("Could not read a run file", run_file=name, exc_info=True)
+                raise self._unreadable(name, e) from None
+        finally:
+            shutil.rmtree(staging, ignore_errors=True)
+
+    async def fetch(self, name: str, staging_dir: str) -> str:
+        """The path of a local copy, which is outside ``staging_dir`` when the file is already on this machine."""
         files = self._files
         if files is None or name not in files:
             files = self._files = await self._run_context.run_files(reserved=self._reserved)
         file = files.get(name)
         if file is None:
-            raise RunFileReadError(f"This run has no file named {name!r}. The run's files are {list(files)}.")
+            raise RunFileNotFound(f"This run has no file named {name!r}. The run's files are {list(files)}.")
         if file.file_size is not None and file.file_size > self._max_bytes:
-            raise RunFileReadError(self._too_big(name, file.file_size))
-        staging = make_run_temp_directory("run_file_")
+            raise RunFileReadError(too_big(name, file.file_size, self._max_bytes))
         try:
-            path = await self._fetch(file.url, staging)
+            path = await self._fetch(file.url, staging_dir)
             size = os.path.getsize(path)
-            if size > self._max_bytes:
-                raise RunFileReadError(self._too_big(name, size))
-            return await asyncio.to_thread(Path(path).read_bytes)
-        except DownloadFileMaxSizeExceeded:
-            raise RunFileReadError(self._too_big(name, None)) from None
-        except RunFileReadError:
-            raise
+        except DownloadFileMaxSizeExceeded as e:
+            # A download sent through a proxy stops at its own, lower limit.
+            raise RunFileReadError(too_big(name, None, min(self._max_bytes, e.max_size * _MB))) from None
         except Exception as e:
-            # The error text can carry the file's signed URL, so only its type reaches the code.
-            LOG.warning("read_run_file could not fetch a run file", run_file=name, exc_info=True)
-            raise RunFileReadError(f"Could not read the file {name!r} ({type(e).__name__}).") from None
-        finally:
-            shutil.rmtree(staging, ignore_errors=True)
+            LOG.warning("Could not fetch a run file", run_file=name, exc_info=True)
+            raise self._unreadable(name, e) from None
+        if size > self._max_bytes:
+            raise RunFileReadError(too_big(name, size, self._max_bytes))
+        return path
+
+    def _unreadable(self, name: str, error: Exception) -> RunFileReadError:
+        # The error text can carry the file's signed URL, so only its type reaches the caller.
+        return RunFileReadError(f"Could not read the file {name!r} ({type(error).__name__}).")
 
     async def _fetch(self, url: str, staging: str) -> str:
         max_size_mb = max(self._max_bytes // _MB, 1)
@@ -102,7 +128,3 @@ class RunFileReader:
             limit_managed_file_size=True,
             require_managed_file_size=True,
         )
-
-    def _too_big(self, name: str, size: int | None) -> str:
-        actual = f"is {size} bytes" if size is not None else "is over the limit or has no known size"
-        return f"The file {name!r} {actual}; read_run_file reads files of at most {self._max_bytes} bytes."

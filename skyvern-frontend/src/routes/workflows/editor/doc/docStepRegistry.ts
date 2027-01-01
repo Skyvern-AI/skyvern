@@ -146,7 +146,7 @@ const proseFields: Record<string, DocProseField[]> = {
   googleSheetsWrite: [field("spreadsheetUrl", "Spreadsheet")],
   web_search: [field("query", "Query"), field("prompt", "Prompt")],
   powerBIQuery: [field("query", "Query")],
-  emailInbox: [field("prompt", "Match prompt")],
+  emailInbox: [field("prompt", "Keep only emails that match (AI check)")],
   terminate: [field("reason", "Reason")],
   pdfFill: [field("prompt", "Prompt")],
   splitPdf: [field("prompt", "Prompt")],
@@ -168,7 +168,7 @@ function loopSourceField(
 export const loopSourceKey = (node: Node) => loopSourceField(node.data);
 
 export function getDocProseFields(node: Node): DocProseField[] {
-  // "Complete if" isn't saved for 2.0 navigation, so it isn't shown there.
+  // The form of a 2.0 navigation has no "Complete if", so it isn't shown there.
   if (node.type === "navigation")
     return node.data.engine === RunEngine.SkyvernV2
       ? [field("prompt", "Prompt")]
@@ -257,7 +257,7 @@ const requiredSettings: Record<string, Array<[string, string]>> = {
   powerBIQuery: [["query", "Query"]],
   workflowTrigger: [["workflowPermanentId", "Agent"]],
   wait: [["waitInSeconds", "Seconds"]],
-  sendEmail: [["recipients", "Recipients"]],
+  sendEmail: [["recipients", "To"]],
   agentStep: [["tools", "Tools"]],
 };
 

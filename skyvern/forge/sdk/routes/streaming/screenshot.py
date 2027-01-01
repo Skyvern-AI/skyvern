@@ -26,6 +26,8 @@ from skyvern.config import settings
 from skyvern.forge import app
 from skyvern.forge.sdk.routes.routers import base_router, legacy_base_router
 from skyvern.forge.sdk.routes.streaming.auth import (
+    browser_embed_open,
+    browser_embed_pass,
     credentials_from_websocket,
     folder_access_denied,
     organization_from_embed_token,
@@ -522,7 +524,13 @@ async def browser_session_streaming(
         LOG.info("BrowserSession Streaming: ConnectionClosedOK error. Streaming won't start")
         return
 
-    if credentials.embed_token:
+    stored = browser_embed_pass(credentials, browser_session_id)
+    if stored is not None:
+        if not await browser_embed_open(stored):
+            await websocket.close(code=4403, reason="browser-session-access-denied")
+            return
+        organization_id = stored.organization_id
+    elif credentials.embed_token:
         embed_organization_id = None
         if not credentials.authorization and not credentials.apikey:
             embed_organization_id = await organization_from_embed_token(
@@ -546,7 +554,9 @@ async def browser_session_streaming(
                 LOG.info("BrowserSession Streaming: ConnectionClosedOK error while sending invalid credential message")
             return
 
-    if await folder_access_denied(websocket, "workflow_run.read", {"browser_session_id": browser_session_id}):
+    if stored is None and await folder_access_denied(
+        websocket, "workflow_run.read", {"browser_session_id": browser_session_id}
+    ):
         return
     LOG.info(
         "BrowserSession Streaming: Started",
@@ -556,7 +566,7 @@ async def browser_session_streaming(
 
     principal = get_request_principal()
     try:
-        required = await _stream_reauthorization_applies(principal, organization_id)
+        required = stored is not None or await _stream_reauthorization_applies(principal, organization_id)
     except Exception:
         LOG.warning("Browser-session stream authorization lookup failed", exc_info=True)
         await websocket.close(code=1011, reason="authorization-temporarily-unavailable")
@@ -566,6 +576,8 @@ async def browser_session_streaming(
         return
 
     async def reauthorize() -> bool:
+        if stored is not None:
+            return await browser_embed_open(stored)
         return await app.AGENT_FUNCTION.reauthorize_browser_session_stream(
             principal,
             organization_id,
@@ -580,7 +592,7 @@ async def browser_session_streaming(
             websocket,
             reauthorize,
             {"browser_session_id": browser_session_id},
-            interval=settings.MESSAGE_SCREENSHOT_STREAM_RECHECK_SECONDS,
+            interval=None if stored is not None else settings.MESSAGE_SCREENSHOT_STREAM_RECHECK_SECONDS,
         )
     )
     await _run_screencast_with_reauthorization(
@@ -627,6 +639,9 @@ async def _run_local_screencast(
         if live_stream is not None:
             live_stream.end_first(outcome)
 
+    async def report_unreachable() -> None:
+        await _send_to_viewer(websocket, {id_key: entity_id, "status": "unreachable"})
+
     try:
         early_exit_status = await wait_for_running()
         if early_exit_status is not None:
@@ -640,6 +655,7 @@ async def _run_local_screencast(
             entity_type,
             workflow_run_id=workflow_run_id,
             organization_id=organization_id,
+            on_unreachable=report_unreachable,
         )
         if browser_state is None:
             LOG.warning("Timed out waiting for browser state", **{id_key: entity_id})

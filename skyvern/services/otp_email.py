@@ -1,19 +1,26 @@
 from __future__ import annotations
 
 from collections import deque
+from collections.abc import Sequence
 from dataclasses import dataclass, field
 from datetime import datetime
-from typing import TYPE_CHECKING, Protocol
+from typing import TYPE_CHECKING, Protocol, TypeAlias
 
 import httpx
 from google.oauth2.credentials import Credentials
 
+from skyvern.exceptions import MailboxProvider
 from skyvern.forge.sdk.schemas.totp_codes import OTPType
 from skyvern.forge.sdk.services import google_gmail_service, google_oauth_service, microsoft_oauth_service
 from skyvern.services.email import outlook
+from skyvern.utils.email_validation import SAFE_EMAIL_ADDRESS_PATTERN
 
 if TYPE_CHECKING:
     from skyvern.forge.agent_functions import AgentFunction
+    from skyvern.forge.sdk.schemas.google_oauth import GoogleOAuthCredentialBase
+    from skyvern.forge.sdk.schemas.microsoft_oauth import MicrosoftOAuthCredentialBase
+
+    MailboxCredential: TypeAlias = GoogleOAuthCredentialBase | MicrosoftOAuthCredentialBase
 
 MAX_SEEN_EMAIL_MESSAGE_IDS = 500
 MAX_HYDRATION_FAILURE_WITHHOLDS = 2
@@ -71,6 +78,7 @@ class EmailOTPSourceContext:
     messages_evicted: bool = False
     # Set by the same list call as credential_ids, so it can lag a reconnect by one refresh interval.
     needs_reconnect_count: int = 0
+    mailboxes: MailboxConnections | None = field(default=None, repr=False)
     # Set by a source a deployment adds, naming it in wait diagnostics; the built-in sources are named there.
     label: str | None = None
     # Set by a source whose access changed after the run started, so only a new run can read that inbox.
@@ -79,6 +87,12 @@ class EmailOTPSourceContext:
     permission_missing: bool = False
     provider_state: dict[str, dict] = field(default_factory=dict)
     spam_sender_site: str | None = None
+    get_private_recipient: google_gmail_service.PrivateRecipientLookup | None = field(default=None, repr=False)
+
+    async def load_mailboxes(self, organization_id: str, provider: MailboxProvider) -> list[str]:
+        self.mailboxes = await mailbox_connections(organization_id, provider)
+        self.needs_reconnect_count = len(self.mailboxes.lost)
+        return self.mailboxes.active_ids
 
     def has_seen_message(self, credential_id: str, message_id: str) -> bool:
         return (credential_id, message_id) in self.seen_message_keys
@@ -112,6 +126,8 @@ class EmailOTPVerificationContext:
     # message is never persisted, so this is the only surviving record that a wrong-verb
     # caller waited out its budget while the other kind of OTP was sitting in the inbox.
     observed_otp_types: set[OTPType] = field(default_factory=set)
+    # The caller has already named this login's lost mailbox, so the poll now waits its whole time for a person's code.
+    lost_mailbox_reported: bool = False
 
     def for_source(self, source_name: str) -> EmailOTPSourceContext:
         context = self.per_source.get(source_name)
@@ -144,6 +160,7 @@ class _GoogleCredentialGetter(Protocol):
         organization_id: str,
         credential_id: str,
         required_scopes: list[str] | None = None,
+        rejected_token: str | None = None,
     ) -> Credentials | None: ...
 
 
@@ -153,7 +170,71 @@ class _MicrosoftCredentialGetter(Protocol):
         organization_id: str,
         credential_id: str,
         required_scopes: list[str] | None = None,
+        *,
+        force_refresh: bool = False,
     ) -> str | None: ...
+
+
+def _mailbox_address(address: str) -> str:
+    local, _, domain = address.strip().casefold().partition("@")
+    return f"{local.partition('+')[0]}@{domain}"
+
+
+@dataclass(frozen=True, repr=False)
+class MailboxConnections:
+    provider: MailboxProvider
+    active_ids: list[str]
+    active_addresses: set[str]
+    lost: list[MailboxCredential]
+
+
+async def mailbox_connections(organization_id: str, provider: MailboxProvider) -> MailboxConnections:
+    """Active inbox IDs and connections that need reconnecting, newest first."""
+    rows: Sequence[MailboxCredential]
+    if provider == "gmail":
+        rows = [
+            row
+            for row in await google_oauth_service.get_visible_credentials_for_org(organization_id)
+            if google_oauth_service.has_required_scopes(row.scopes_granted, google_oauth_service.GOOGLE_GMAIL_SCOPES)
+        ]
+    else:
+        rows = [
+            row
+            for row in await microsoft_oauth_service.get_visible_credentials_for_org(organization_id)
+            if microsoft_oauth_service.has_required_scopes(row.scopes_granted, ["Mail.Read"])
+        ]
+
+    active_ids: list[str] = []
+    active_addresses: set[str] = set()
+    inactive: list[MailboxCredential] = []
+    for credential in rows:
+        if credential.state == google_oauth_service.STATE_ACTIVE:
+            active_ids.append(credential.id)
+            if credential.email_address:
+                active_addresses.add(_mailbox_address(credential.email_address))
+        else:
+            inactive.append(credential)
+    lost = [
+        row for row in inactive if not row.email_address or _mailbox_address(row.email_address) not in active_addresses
+    ]
+    return MailboxConnections(provider, active_ids, active_addresses, lost)
+
+
+def find_lost_mailbox(
+    address: str, connections: Sequence[MailboxConnections], *, provider: MailboxProvider | None = None
+) -> tuple[MailboxProvider, MailboxCredential] | None:
+    if not SAFE_EMAIL_ADDRESS_PATTERN.fullmatch(address.strip()):
+        return None
+    mailbox = _mailbox_address(address)
+    if any(mailbox in group.active_addresses for group in connections):
+        return None
+    for group in connections:
+        if provider is not None and group.provider != provider:
+            continue
+        for row in group.lost:
+            if row.email_address and _mailbox_address(row.email_address) == mailbox:
+                return group.provider, row
+    return None
 
 
 class GmailOTPSource:
@@ -163,27 +244,7 @@ class GmailOTPSource:
         self._get_credentials = get_credentials
 
     async def list_credential_ids(self, organization_id: str, context: EmailOTPSourceContext) -> list[str]:
-        active_ids: list[str] = []
-        active_addresses: set[str] = set()
-        errored_addresses: list[str | None] = []
-        for credential in await google_oauth_service.get_visible_credentials_for_org(organization_id):
-            if not google_oauth_service.has_required_scopes(
-                credential.scopes_granted,
-                google_oauth_service.GOOGLE_GMAIL_SCOPES,
-            ):
-                continue
-            address = credential.email_address.lower() if credential.email_address else None
-            if credential.state == google_oauth_service.STATE_ACTIVE:
-                active_ids.append(credential.id)
-                if address:
-                    active_addresses.add(address)
-            else:
-                errored_addresses.append(address)
-        # An error row whose address also has an active row is not an inbox Skyvern cannot read.
-        context.needs_reconnect_count = sum(
-            1 for address in errored_addresses if address is None or address not in active_addresses
-        )
-        return active_ids
+        return await context.load_mailboxes(organization_id, "gmail")
 
     async def search_recent_otp_messages(
         self,
@@ -197,33 +258,44 @@ class GmailOTPSource:
         client: httpx.AsyncClient,
     ) -> list[EmailOTPCandidate]:
         excluded_message_ids = context.seen_message_ids_for_credential(credential_id)
-        credentials = await self._get_credentials(
-            organization_id=organization_id,
-            credential_id=credential_id,
-            required_scopes=list(google_oauth_service.GOOGLE_GMAIL_SCOPES),
-        )
-        if not credentials or not credentials.token:
-            raise EmailOTPSearchError("no usable Gmail credentials", source=self.name)
-        counts = google_gmail_service.GmailOTPSearchCounts()
-        try:
-            candidates = await google_gmail_service.search_recent_otp_messages(
-                access_token=credentials.token,
-                totp_identifier=totp_identifier,
-                created_after=created_after,
-                max_results=max_results,
-                client=client,
-                excluded_message_ids=excluded_message_ids,
-                spam_sender_site=context.spam_sender_site,
-                counts=counts,
+        rejected_token: str | None = None
+        while True:
+            credentials = await self._get_credentials(
+                organization_id=organization_id,
+                credential_id=credential_id,
+                required_scopes=list(google_oauth_service.GOOGLE_GMAIL_SCOPES),
+                rejected_token=rejected_token,
             )
-        except google_gmail_service.GmailAPIError as exc:
-            raise EmailOTPSearchError(
-                str(exc),
-                source=self.name,
-                status=exc.status,
-                code=exc.code,
-            ) from exc
-        context.spam_refused_by_credential[credential_id] = counts.spam_listed - counts.sender_check_passed
+            if not credentials or not credentials.token:
+                # Google may have just ended this connection, so the next tick reads the list again.
+                context.credential_ids_loaded_at = None
+                raise EmailOTPSearchError("no usable Gmail credentials", source=self.name)
+            counts = google_gmail_service.GmailOTPSearchCounts()
+            try:
+                candidates = await google_gmail_service.search_recent_otp_messages(
+                    access_token=credentials.token,
+                    totp_identifier=totp_identifier,
+                    created_after=created_after,
+                    max_results=max_results,
+                    client=client,
+                    excluded_message_ids=excluded_message_ids,
+                    spam_sender_site=context.spam_sender_site,
+                    get_private_recipient=context.get_private_recipient,
+                    counts=counts,
+                )
+                break
+            except google_gmail_service.GmailAPIError as exc:
+                if exc.status != 401 or rejected_token:
+                    raise EmailOTPSearchError(
+                        str(exc),
+                        source=self.name,
+                        status=exc.status,
+                        code=exc.code,
+                    ) from exc
+                rejected_token = credentials.token
+        context.spam_refused_by_credential[credential_id] = (
+            counts.spam_listed - counts.sender_check_passed - counts.private_recipient_matched
+        )
         withhold_counts: dict[str, int] = context.provider_state.setdefault(credential_id, {}).setdefault(
             _HYDRATION_FAILURE_COUNTS_STATE_KEY, {}
         )
@@ -254,11 +326,7 @@ class OutlookOTPSource:
         self._get_credentials = get_credentials
 
     async def list_credential_ids(self, organization_id: str, context: EmailOTPSourceContext) -> list[str]:
-        return [
-            credential.id
-            for credential in await microsoft_oauth_service.get_credentials_for_org(organization_id)
-            if microsoft_oauth_service.has_required_scopes(credential.scopes_granted, ["Mail.Read"])
-        ]
+        return await context.load_mailboxes(organization_id, "outlook")
 
     async def search_recent_otp_messages(
         self,
@@ -271,31 +339,38 @@ class OutlookOTPSource:
         context: EmailOTPSourceContext,
         client: httpx.AsyncClient,
     ) -> list[EmailOTPCandidate]:
-        access_token = await self._get_credentials(
-            organization_id=organization_id,
-            credential_id=credential_id,
-            required_scopes=["Mail.Read"],
-        )
-        if not access_token:
-            raise EmailOTPSearchError("no usable Outlook credentials", source=self.name)
         excluded_message_ids = context.seen_message_ids_for_credential(credential_id)
-        try:
-            candidates = await outlook.search_recent_otp_messages(
-                access_token=access_token,
-                totp_identifier=totp_identifier,
-                created_after=created_after,
-                max_results=max_results,
-                client=client,
-                state=context.provider_state.setdefault(credential_id, {}),
-                excluded_message_ids=excluded_message_ids,
+        force_refresh = False
+        while True:
+            access_token = await self._get_credentials(
+                organization_id=organization_id,
+                credential_id=credential_id,
+                required_scopes=["Mail.Read"],
+                force_refresh=force_refresh,
             )
-        except outlook.OutlookAPIError as exc:
-            raise EmailOTPSearchError(
-                str(exc),
-                source=self.name,
-                status=exc.status,
-                code=exc.code,
-            ) from exc
+            if not access_token:
+                context.credential_ids_loaded_at = None
+                raise EmailOTPSearchError("no usable Outlook credentials", source=self.name)
+            try:
+                candidates = await outlook.search_recent_otp_messages(
+                    access_token=access_token,
+                    totp_identifier=totp_identifier,
+                    created_after=created_after,
+                    max_results=max_results,
+                    client=client,
+                    state=context.provider_state.setdefault(credential_id, {}),
+                    excluded_message_ids=excluded_message_ids,
+                )
+                break
+            except outlook.OutlookAPIError as exc:
+                if exc.status != 401 or force_refresh:
+                    raise EmailOTPSearchError(
+                        str(exc),
+                        source=self.name,
+                        status=exc.status,
+                        code=exc.code,
+                    ) from exc
+                force_refresh = True
         return [
             EmailOTPCandidate(
                 message_id=candidate.message_id,

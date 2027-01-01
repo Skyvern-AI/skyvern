@@ -82,7 +82,7 @@ import { useKeywordSearch } from "./hooks/useKeywordSearch";
 import { useParameterExpansion } from "./hooks/useParameterExpansion";
 import { ParameterDisplayInline } from "./components/ParameterDisplayInline";
 import { getOrderedRunParameters } from "./utils";
-import { cn } from "@/util/utils";
+import { cn, parsePageParam } from "@/util/utils";
 import { buildWorkflowAnalyticsPath } from "./workflowAnalyticsPath";
 import { usePostHogFeatureFlagVariantKey as useFeatureFlagVariantKey } from "@/hooks/usePostHogFeatureFlag";
 import { EXPERIMENT, isABVariant } from "@/util/onboarding/experimentConfig";
@@ -104,6 +104,7 @@ import { RunRowActions } from "@/routes/runs/RunRowActions";
 import { parseStatusParam } from "@/routes/runs/statusFilterParam";
 import { WorkflowReliabilityPanel } from "./workflowRun/WorkflowReliabilityPanel";
 import { RunOutcomeRiskMarker } from "./workflowRun/RunOutcomeRiskMarker";
+import { neverStartedReason } from "./workflowRun/failureReasonFormat";
 import { useRunsHealSummaryBatchQuery } from "./hooks/useRunsHealSummaryBatchQuery";
 import {
   getFailureCategoryDisplay,
@@ -135,7 +136,7 @@ function WorkflowPage() {
         : resolveRunWindow(searchParams, runWindowNow.current),
     [searchParams, filteringByRunIds],
   );
-  const page = searchParams.get("page") ? Number(searchParams.get("page")) : 1;
+  const page = parsePageParam(searchParams.get("page"));
   const statusFilters = useMemo(
     () => parseStatusParam(searchParams.get("status")),
     [searchParams],
@@ -168,12 +169,18 @@ function WorkflowPage() {
   } = useWorkflowQuery({
     workflowPermanentId,
   });
-  // useWorkflowQuery stays disabled (never loading, never errored) when this one fails.
-  const { isError: globalWorkflowsIsError } = useGlobalWorkflowsQuery();
   // A soft-deleted agent also 404s, but its run history is still listed, so
   // only an agent without any runs (ignoring filters) gets the 404 page.
   const workflowNotFound =
     isAxiosError(workflowError) && workflowError.response?.status === 404;
+  // Without the list of ready-made agents, one of them also 404s, and the list may come later than that answer.
+  const { data: readyMadeAgents, isUnavailable: isListUnavailable } =
+    useGlobalWorkflowsQuery();
+  const mayBeReadyMade =
+    isListUnavailable ||
+    readyMadeAgents?.some(
+      (agent) => agent.workflow_permanent_id === workflowPermanentId,
+    );
   const { data: latestRuns, isLoading: latestRunsIsLoading } =
     useWorkflowRunsQuery({
       workflowPermanentId,
@@ -204,10 +211,19 @@ function WorkflowPage() {
     refetchOnMount: "always",
   });
 
+  // A full last page keeps Next enabled, so an empty page right after a page
+  // with rows steps back one; any other empty page (a deep link) goes to page 1.
+  const lastPageWithRows = useRef<number | null>(null);
   useEffect(() => {
-    if (!isLoading && workflowRuns && workflowRuns.length === 0 && page > 1) {
+    if (isLoading || !workflowRuns) return;
+    if (workflowRuns.length > 0) {
+      lastPageWithRows.current = page;
+    } else if (page > 1) {
       const params = new URLSearchParams(searchParams);
-      params.set("page", String(page - 1));
+      params.set(
+        "page",
+        lastPageWithRows.current === page - 1 ? String(page - 1) : "1",
+      );
       setSearchParams(params, { replace: true });
     }
   }, [workflowRuns, isLoading, page, searchParams, setSearchParams]);
@@ -296,11 +312,10 @@ function WorkflowPage() {
   if (workflowNotFound && latestRunsIsLoading) {
     return null;
   }
-  const deletedWorkflowTitle = (latestRuns ?? workflowRuns)?.[0]
-    ?.workflow_title;
-  const agentTitle = workflowNotFound
-    ? deletedWorkflowTitle && `${deletedWorkflowTitle} (deleted)`
-    : workflow?.title;
+  const titleInRuns = (latestRuns ?? workflowRuns)?.[0]?.workflow_title;
+  const deletedTitle = titleInRuns && `${titleInRuns} (deleted)`;
+  const titleWithoutAgent = mayBeReadyMade ? titleInRuns : deletedTitle;
+  const agentTitle = workflowNotFound ? titleWithoutAgent : workflow?.title;
   const analyticsPath = isCloud
     ? buildWorkflowAnalyticsPath(workflowPermanentId)
     : undefined;
@@ -310,8 +325,7 @@ function WorkflowPage() {
       ? workflow
       : undefined;
   // A disabled or placeholder workflow query is not loading, but its data is not this agent's yet.
-  const analyticsWorkflowIsLoading =
-    !analyticsWorkflow && !workflowIsError && !globalWorkflowsIsError;
+  const analyticsWorkflowIsLoading = !analyticsWorkflow && !workflowIsError;
 
   const runRows = workflowRuns?.map((workflowRun) => {
     const workflowRunId = workflowRun.workflow_run_id ?? "";
@@ -582,6 +596,7 @@ function WorkflowPage() {
           <div className="flex gap-2 max-md:[&>a]:h-11 max-md:[&>a]:flex-1 max-md:[&>button]:order-last max-md:[&>button]:size-11 max-md:[&>button]:shrink-0">
             {workflow && (
               <WorkflowActions
+                key={workflow.workflow_permanent_id}
                 workflow={workflow}
                 onSuccessfullyDeleted={() => navigate("/agents")}
                 analyticsPath={analyticsPath}
@@ -882,6 +897,10 @@ const REASON_STATUSES: ReadonlySet<Status> = new Set([
 const WIDE_ONLY = "hidden md:table-cell";
 
 function runReasonLabel(run: WorkflowRunApiResponse): string | null {
+  const reason = neverStartedReason(run);
+  if (reason) {
+    return reason;
+  }
   const primary = REASON_STATUSES.has(run.status)
     ? getPrimaryFailureCategory(run.failure_category)
     : null;

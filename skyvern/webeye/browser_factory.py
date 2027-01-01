@@ -70,9 +70,11 @@ from skyvern.forge.sdk.core.http_request_authorization import (
     RunScopedRedirectHopAuthorizer,
     deny_unenrolled_redirect_hop,
 )
-from skyvern.forge.sdk.core.skyvern_context import SkyvernContext, current, ensure_context
+from skyvern.forge.sdk.core.skyvern_context import SkyvernContext, _file_identity, current, ensure_context
+from skyvern.forge.sdk.services.file_download_utils import publish_unique_download
 from skyvern.schemas.runs import ProxyLocation, ProxyLocationInput, get_tzinfo_from_proxy
 from skyvern.utils.url_validators import redact_url_query, redacted_url_origin, signed_url_ttl_remaining_seconds
+from skyvern.webeye import internal_address_rules
 from skyvern.webeye.attach_only import forbid
 from skyvern.webeye.attach_only import is_enforcing as attach_only_enforcing
 from skyvern.webeye.browser_acquisition_sample import (
@@ -91,7 +93,13 @@ from skyvern.webeye.cdp_connection import (
     parse_default_cdp_connect_headers,
     redact_cdp_url,
 )
-from skyvern.webeye.cdp_download_interceptor import CDPDownloadInterceptor, bind_download_interceptor_to_context
+from skyvern.webeye.cdp_download_interceptor import (
+    CDPDownloadInterceptor,
+    bind_download_interceptor_to_context,
+    browser_saved_download_name,
+    monitor_saved_download_name,
+)
+from skyvern.webeye.cdp_retry import connect_over_checked_cdp_address
 from skyvern.webeye.dialog_handler import set_dialog_handler
 from skyvern.webeye.display_recorder import (
     DisplayRecorderAcquisition,
@@ -105,6 +113,10 @@ from skyvern.webeye.native_downloads import (
     DOWNLOAD_FAILURE_READ_TIMEOUT_SECONDS,
     NativeDownloadAttempt,
     NativeDownloads,
+    SavedDownload,
+    native_downloads_for_context,
+    record_listener_save,
+    record_named_download,
 )
 from skyvern.webeye.playwright_input import register_playwright_input_context
 from skyvern.webeye.profile_cookie_merge import clear_banked_cookies
@@ -114,6 +126,7 @@ from skyvern.webeye.session_cookies import (
     restore_session_cookies,
     restore_signin_cookies,
 )
+from skyvern.webeye.site_storage import restore_signin_storage
 
 LOG = structlog.get_logger()
 
@@ -314,7 +327,11 @@ async def _capture_seed_profile_state(
         browser_artifacts.mark_seed_capture_failed()
 
 
-def set_browser_console_log(browser_context: BrowserContext, browser_artifacts: BrowserArtifacts) -> None:
+def set_browser_console_log(
+    browser_context: BrowserContext, browser_artifacts: BrowserArtifacts, organization_id: str | None = None
+) -> None:
+    if not BrowserContextFactory.may_record(organization_id):
+        return
     if browser_artifacts.browser_console_log_path is None:
         log_folder = get_current_run_dir(settings.LOG_PATH) or f"{settings.LOG_PATH}/{datetime.utcnow():%Y-%m-%d}"
         log_path = f"{log_folder}/{uuid.uuid4()}.log"
@@ -449,10 +466,38 @@ def _completed_file_suffix(name: str) -> str:
     return "" if suffix == BROWSER_DOWNLOADING_SUFFIX else suffix
 
 
+def _url_file_suffix(url: str) -> str:
+    parsed = urlparse(url)
+    names = [value for key, value in parse_qsl(parsed.query) if key.lower() == "filename"]
+    return next(filter(None, map(_completed_file_suffix, [*names, parsed.path])), "")
+
+
+def _rename_completed_download(
+    file_path: Path, download: Download, *, use_website_name: bool, browser_spelling: bool
+) -> Path:
+    """Give a finished ``<guid>`` file the name the website sent, or only its extension when that name is not wanted or
+    not usable."""
+    suffix = _completed_file_suffix(download.suggested_filename) or _url_file_suffix(download.url)
+    if use_website_name and browser_spelling:
+        name = browser_saved_download_name(download.suggested_filename)
+    else:
+        name = monitor_saved_download_name(download.suggested_filename) if use_website_name else ""
+        if name and not Path(name).suffix:
+            name = f"{name}{suffix}"
+    # A storage address loses a "?" at its end, so `a.pdf?` and `a.pdf` would be stored as one file.
+    name = name.rstrip("?")
+    if name and not name.endswith(BROWSER_DOWNLOADING_SUFFIX):
+        # A name too long for the file system raises here and falls back to the extension alone.
+        with suppress(OSError):
+            return publish_unique_download(file_path, file_path.parent, name)
+    return file_path.rename(f"{file_path}{suffix}") if suffix else file_path
+
+
 def set_download_file_listener(
     browser_context: BrowserContext,
     download_timeout: float | None = None,
     browser_artifacts: BrowserArtifacts | None = None,
+    use_website_name: bool = False,
     **kwargs: Any,
 ) -> None:
     async def save_download(
@@ -462,7 +507,8 @@ def set_download_file_listener(
         residential_egress: bool,
         observer: NativeDownloads | None,
         attempt: NativeDownloadAttempt | None,
-    ) -> None:
+        bound_dirs: tuple[Path, ...],
+    ) -> SavedDownload | None:
         download_started_at = time.monotonic()
         failed = False
         self_cancelled = False
@@ -493,11 +539,11 @@ def set_download_file_listener(
                 await download.cancel()
                 self_cancelled = await read_download_failure(download) is not None
                 settled = self_cancelled
-                return
+                return None
             resolved = True
             if context and owner_task_id:
                 context.download_completed_task_ids.add(owner_task_id)
-            file_path = Path(resolved_path)
+            file_path = observer.locate(Path(resolved_path)) if observer is not None else Path(resolved_path)
             if not file_path.exists():
                 # On an adopted persistent session the bytes live on the run connection, not
                 # this worker connection; saving is the run side's job, so skip rather than crash.
@@ -507,54 +553,29 @@ def set_download_file_listener(
                     task_id=task_id,
                     suggested_filename_fp=diagnostic_fingerprint(download.suggested_filename),
                 )
-                return
+                return None
             if file_path.suffix:
-                return
+                return SavedDownload(file_path, _file_identity(str(file_path)))
 
+            named_path = _rename_completed_download(
+                file_path,
+                download,
+                use_website_name=use_website_name,
+                browser_spelling=file_path.parent in bound_dirs,
+            )
+            saved = SavedDownload(named_path, _file_identity(str(named_path)))
+            record_named_download(
+                browser_context, named_path, browser_name=file_path.name, suggested_name=download.suggested_filename
+            )
             LOG.info(
-                "No file extensions, going to add file extension automatically",
+                "Renamed a completed download",
                 workflow_run_id=workflow_run_id,
                 task_id=task_id,
                 suggested_filename_fp=diagnostic_fingerprint(download.suggested_filename),
+                filename_fp=diagnostic_fingerprint(named_path.name),
                 url=redact_url_query(download.url),
             )
-            suffix = _completed_file_suffix(download.suggested_filename)
-            if suffix:
-                LOG.info(
-                    "Add extension according to suggested filename",
-                    workflow_run_id=workflow_run_id,
-                    task_id=task_id,
-                    filepath=str(file_path) + suffix,
-                )
-                file_path.rename(str(file_path) + suffix)
-                return
-
-            parsed_url = urlparse(download.url)
-            parsed_qs = parse_qsl(parsed_url.query)
-            for key, value in parsed_qs:
-                if key.lower() == "filename":
-                    suffix = _completed_file_suffix(value)
-                    if suffix:
-                        LOG.info(
-                            "Add extension according to the parsed query params of download url",
-                            workflow_run_id=workflow_run_id,
-                            task_id=task_id,
-                            filename_fp=diagnostic_fingerprint(value),
-                        )
-                        file_path.rename(str(file_path) + suffix)
-                        return
-
-            suffix = _completed_file_suffix(parsed_url.path)
-            if suffix:
-                LOG.info(
-                    "Add extension according to download url path",
-                    workflow_run_id=workflow_run_id,
-                    task_id=task_id,
-                    filepath=str(file_path) + suffix,
-                )
-                file_path.rename(str(file_path) + suffix)
-                return
-            # TODO: maybe should try to parse it from URL response
+            return saved
 
         except asyncio.CancelledError:
             settled = False
@@ -589,19 +610,20 @@ def set_download_file_listener(
                     url_origin=redacted_url_origin(download.url),
                     signed_url_ttl_remaining_s=signed_url_ttl_remaining_seconds(download.url, datetime.now(UTC)),
                 )
-                return
+                return None
             settled = resolved
             LOG.exception(
                 "Failed to add file extension name to downloaded file",
                 workflow_run_id=workflow_run_id,
                 task_id=task_id,
             )
+            return None
 
         finally:
             if observer is not None and settled:
                 observer.finished(download, attempt, failed=failed, self_cancelled=self_cancelled)
 
-    def on_download(download: Download) -> asyncio.Task[None]:
+    def on_download(download: Download) -> asyncio.Task[SavedDownload | None]:
         # Snapshot the task synchronously at event delivery; the context can change before the coroutine runs.
         # Callback kwargs can belong to an older task or run and cannot establish ownership.
         context = current()
@@ -621,10 +643,14 @@ def set_download_file_listener(
         observer = browser_artifacts.native_downloads if browser_artifacts is not None else None
         if observer is not None and observer.context is not browser_context:
             observer = None
+        bound_dirs = observer.bound_dirs if observer is not None else ()
         attempt = observer.started(download) if observer is not None else None
-        return asyncio.create_task(
-            save_download(download, context, owner_task_id, residential_egress, observer, attempt)
+        task = asyncio.create_task(
+            save_download(download, context, owner_task_id, residential_egress, observer, attempt, bound_dirs)
         )
+        if observer is not None:
+            record_listener_save(download, task)
+        return task
 
     def listen_to_new_page(page: Page) -> None:
         page.on("download", on_download)
@@ -776,13 +802,21 @@ async def rebind_download_dir(browser: Browser | None, run_id: str | None, *, pa
             cdp_session = await page.context.new_cdp_session(page)
         else:
             return
+        observers = []
+        for context in rebind_contexts:
+            observer = native_downloads_for_context(context)
+            if observer is not None:
+                observers.append(observer)
+        behavior = "allowAndName" if observers else "allow"
         await cdp_session.send(
             "Browser.setDownloadBehavior",
             {
-                "behavior": "allow",
+                "behavior": behavior,
                 "downloadPath": download_dir,
             },
         )
+        for observer in observers:
+            observer.bound_to(download_dir)
         # Deliberately never detached: Chromium scopes setDownloadBehavior to the session that set
         # it and reverts the binding when that session detaches, so this session must outlive the
         # run's downloads. The interceptor's monitor_owns_binding is the same invariant.
@@ -801,6 +835,7 @@ async def rebind_download_dir(browser: Browser | None, run_id: str | None, *, pa
 
     LOG.info(
         "setDownloadBehavior applied",
+        behavior=behavior,
         download_dir=download_dir,
         run_id=run_id,
         rebound_interceptors=rebound_interceptors,
@@ -875,6 +910,20 @@ class BrowserContextFactory:
         return str(uuid.uuid4())
 
     @staticmethod
+    def may_record(organization_id: str | None = None) -> bool:
+        context = current()
+        return app.AGENT_FUNCTION.may_record_runs(organization_id or (context.organization_id if context else None))
+
+    @staticmethod
+    def records_har(organization_id: str | None = None) -> bool:
+        if not BrowserContextFactory.may_record(organization_id):
+            return False
+        if settings.BROWSER_HAR_RECORDING_ENABLED:
+            return True
+        context = current()
+        return context is not None and context.organization_id in settings.BROWSER_HAR_RECORDING_FOR
+
+    @staticmethod
     def update_chromium_browser_preferences(
         user_data_dir: str,
         download_dir: str,
@@ -900,12 +949,18 @@ class BrowserContextFactory:
         cdp_port: int | None = None,
         extra_http_headers: dict[str, str] | None = None,
         timezone_id: str | None = None,
+        organization_id: str | None = None,
+        may_record: bool | None = None,
     ) -> dict[str, Any]:
+        if may_record is None:
+            may_record = BrowserContextFactory.may_record(organization_id)
         # Inside a run, its recordings and HAR go in <root>/<org>/<run>, which the run's teardown deletes.
         today = datetime.utcnow().strftime("%Y-%m-%d")
-        video_dir = get_current_run_dir(settings.VIDEO_PATH) or f"{settings.VIDEO_PATH}/{today}"
+        video_dir: str | None = None
+        if may_record:
+            video_dir = get_current_run_dir(settings.VIDEO_PATH) or f"{settings.VIDEO_PATH}/{today}"
         har_dir: str | None = None
-        if settings.BROWSER_HAR_RECORDING_ENABLED:
+        if may_record and BrowserContextFactory.records_har(organization_id):
             har_folder = get_current_run_dir(settings.HAR_PATH) or f"{settings.HAR_PATH}/{today}"
             har_dir = f"{har_folder}/{BrowserContextFactory.get_subdir()}.har"
 
@@ -950,7 +1005,7 @@ class BrowserContextFactory:
             },
             "extra_http_headers": sanitize_browser_headers(extra_http_headers),
         }
-        if settings.BROWSER_RECORDING_WIDTH and settings.BROWSER_RECORDING_HEIGHT:
+        if may_record and settings.BROWSER_RECORDING_WIDTH and settings.BROWSER_RECORDING_HEIGHT:
             args["record_video_size"] = {
                 "width": settings.BROWSER_RECORDING_WIDTH,
                 "height": settings.BROWSER_RECORDING_HEIGHT,
@@ -1079,6 +1134,7 @@ class BrowserContextFactory:
             apply_banked_cookies = False
             if relaunch is None:
                 await restore_signin_cookies(browser_context, browser_artifacts.browser_session_dir, **restore_options)
+                await restore_signin_storage(browser_context, browser_artifacts.browser_session_dir)
                 # Banked login state takes precedence over older saved cookies at the initial launch.
                 apply_banked_cookies = await app.AGENT_FUNCTION.should_apply_banked_cookies(profile_org_id)
                 if apply_banked_cookies:
@@ -1087,14 +1143,23 @@ class BrowserContextFactory:
                     )
                     await _capture_seed_profile_state(browser_context, browser_artifacts, kwargs)
             if settings.BROWSER_LOGS_ENABLED:
-                set_browser_console_log(browser_context=browser_context, browser_artifacts=browser_artifacts)
+                set_browser_console_log(
+                    browser_context=browser_context,
+                    browser_artifacts=browser_artifacts,
+                    organization_id=profile_org_id,
+                )
             # Playwright popup/page video is the ONLY producer of video_artifacts here, so register it whenever no
             # whole-display recorder was acquired (an eligible-but-refused acquisition must still fall back). Gate
             # on the attach-only WORKER mode, not BROWSER_TYPE (Playwright records a connect_over_cdp context it
             # created regardless of who launched the browser).
             if not attach_only_enforcing() and browser_artifacts._display_recorder is None:
                 set_popup_video_listener(browser_context=browser_context, browser_artifacts=browser_artifacts)
-            set_download_file_listener(browser_context=browser_context, browser_artifacts=browser_artifacts, **kwargs)
+            set_download_file_listener(
+                browser_context=browser_context,
+                browser_artifacts=browser_artifacts,
+                use_website_name=True,
+                **kwargs,
+            )
             ensure_frame_document_recorder(browser_context)
             set_dialog_handler(browser_context=browser_context)
             route_handlers_allowed = None
@@ -1178,7 +1243,7 @@ class BrowserContextFactory:
                 # FIXME: sometimes it can't close the browser context?
                 LOG.error("unexpected error happens after created browser context, going to close the context")
                 try:
-                    await browser_context.close()
+                    await close_abandoned_context(browser_context, browser_artifacts)
                 except asyncio.CancelledError:
                     close_cancelled = True
                 except Exception:
@@ -1364,6 +1429,27 @@ async def restore_session_profile(
     return snapshot.directory
 
 
+# The event loop holds only weak references to its tasks.
+_ABANDONED_CLOSES: set[asyncio.Task[None]] = set()
+
+
+async def close_abandoned_context(context: BrowserContext, artifacts: BrowserArtifacts) -> None:
+    """Close a context whose creation failed. The close writes its network recording, which nothing reads.
+    A cancelled wait does not stop the driver, so the close runs to its end and the file is deleted then."""
+
+    def finish(close: asyncio.Task[None]) -> None:
+        _ABANDONED_CLOSES.discard(close)
+        if not close.cancelled():
+            close.exception()  # A cancelled caller never sees it, and asyncio would report it as lost.
+        if artifacts.har_path:
+            app.AGENT_FUNCTION.on_raw_har_read(artifacts.har_path, None)
+
+    close = asyncio.ensure_future(context.close())
+    _ABANDONED_CLOSES.add(close)
+    close.add_done_callback(finish)
+    await asyncio.shield(close)
+
+
 def cleanup_local_profile_on_launch_failure(creator: Callable[..., Awaitable[Any]]) -> Callable[..., Awaitable[Any]]:
     @functools.wraps(creator)
     async def launch(*args: Any, **kwargs: Any) -> Any:
@@ -1393,7 +1479,7 @@ def cleanup_local_profile_on_launch_failure(creator: Callable[..., Awaitable[Any
                     context, artifacts = launched[0]
                     try:
                         with suppress(Exception):
-                            await context.close()
+                            await close_abandoned_context(context, artifacts)
                     finally:
                         await release_started_display_recording(artifacts)
             finally:
@@ -1460,6 +1546,7 @@ async def _create_headless_chromium(
             apply_download_behaviour=True,
             validate_browser_address=True,
             download_binding=_resolve_download_binding(kwargs),
+            organization_id=cast(str | None, kwargs.get("organization_id")),
         )
 
     # Check for browser_profile_id and load from storage if available
@@ -1503,6 +1590,7 @@ async def _create_headless_chromium(
         cdp_port=cdp_port,
         extra_http_headers=extra_http_headers,
         timezone_id=cast(str | None, kwargs.get("timezone_id")),
+        organization_id=organization_id_for_profile,
     )
     browser_args.update(
         {
@@ -1518,7 +1606,9 @@ async def _create_headless_chromium(
         browser_artifacts.applied_browser_profile_id = browser_profile_id
     try:
         try:
-            browser_context = await playwright.chromium.launch_persistent_context(**browser_args)
+            browser_context = await internal_address_rules.launch_persistent_context(
+                playwright.chromium, **browser_args
+            )
         except Exception as launch_error:
             if (
                 loaded_from_saved_profile
@@ -1544,7 +1634,9 @@ async def _create_headless_chromium(
                     browser_session_dir=fallback_dir,
                 )
                 browser_artifacts.mark_seed_load_failed()
-                browser_context = await playwright.chromium.launch_persistent_context(**browser_args)
+                browser_context = await internal_address_rules.launch_persistent_context(
+                    playwright.chromium, **browser_args
+                )
             else:
                 raise
     except BaseException:
@@ -1586,6 +1678,7 @@ async def _create_headful_chromium(
             apply_download_behaviour=True,
             validate_browser_address=True,
             download_binding=_resolve_download_binding(kwargs),
+            organization_id=cast(str | None, kwargs.get("organization_id")),
         )
 
     # Check for browser_profile_id and load from storage if available
@@ -1629,6 +1722,7 @@ async def _create_headful_chromium(
         cdp_port=cdp_port,
         extra_http_headers=extra_http_headers,
         timezone_id=cast(str | None, kwargs.get("timezone_id")),
+        organization_id=organization_id_for_profile,
     )
     browser_args.update(
         {
@@ -1658,7 +1752,9 @@ async def _create_headful_chromium(
     # Temporal CancelledError) from launch through return, so the bridge/flock/registry never leak (SKY-15466).
     try:
         try:
-            browser_context = await playwright.chromium.launch_persistent_context(**browser_args)
+            browser_context = await internal_address_rules.launch_persistent_context(
+                playwright.chromium, **browser_args
+            )
         except Exception as launch_error:
             if (
                 loaded_from_saved_profile
@@ -1688,7 +1784,9 @@ async def _create_headful_chromium(
                 # orphaned. record_video_* was already popped from the shared browser_args, so no double recording.
                 carry_display_recording(browser_artifacts, fallback_artifacts)
                 browser_artifacts = fallback_artifacts
-                browser_context = await playwright.chromium.launch_persistent_context(**browser_args)
+                browser_context = await internal_address_rules.launch_persistent_context(
+                    playwright.chromium, **browser_args
+                )
             else:
                 raise
     except BaseException:
@@ -1759,6 +1857,7 @@ async def _create_cdp_connection_browser(
             apply_download_behaviour=True,
             validate_browser_address=not kwargs.get("browser_address_is_local_proxy"),
             download_binding=_resolve_download_binding(kwargs),
+            organization_id=cast(str | None, kwargs.get("organization_id")),
         )
 
     # Default with no per-run address: attach to an already-running or configured remote CDP endpoint
@@ -1824,6 +1923,7 @@ async def _create_cdp_connection_browser(
         extra_http_headers=extra_http_headers,
         cdp_connect_headers=cdp_connect_headers,
         validate_browser_address=False,
+        organization_id=cast(str | None, kwargs.get("organization_id")),
     )
     # Only a Chrome started here and dialed at its own debugging endpoint is this invocation's browser.
     if spawn_args is not None and _dials_spawned_chrome(settings.BROWSER_REMOTE_DEBUGGING_URL):
@@ -1851,11 +1951,13 @@ async def _connect_to_cdp_browser(
     apply_download_behaviour: bool = False,
     validate_browser_address: bool = True,
     download_binding: DownloadBinding = DownloadBinding.RUN_DIR,
+    organization_id: str | None = None,
 ) -> tuple[BrowserContext, BrowserArtifacts, BrowserCleanupFunc]:
     parsed_headers = parse_extra_headers(extra_http_headers)
 
     browser_args = BrowserContextFactory.build_browser_args(
-        extra_http_headers=parsed_headers.headers if parsed_headers.headers else None
+        extra_http_headers=parsed_headers.headers if parsed_headers.headers else None,
+        organization_id=organization_id,
     )
 
     browser_artifacts = BrowserContextFactory.build_browser_artifacts(
@@ -1874,13 +1976,21 @@ async def _connect_to_cdp_browser(
         per_row_headers=cdp_connect_headers,
         managed_host_header=build_cdp_connect_headers(settings.BROWSER_REMOTE_DEBUGGING_HOST_HEADER) or {},
     )
-    browser = await _connect_over_cdp_with_diagnostics(
-        playwright,
-        remote_browser_url,
-        headers=cdp_headers or None,
-        timeout_ms=settings.BROWSER_CDP_CONNECT_TIMEOUT_MS,
-        validate_browser_address=validate_browser_address,
-    )
+    if validate_browser_address and settings.ENABLE_URL_VALIDATION:
+        browser = await connect_over_checked_cdp_address(
+            playwright,
+            remote_browser_url,
+            headers=cdp_headers or None,
+            timeout_ms=settings.BROWSER_CDP_CONNECT_TIMEOUT_MS,
+        )
+    else:
+        browser = await _connect_over_cdp_with_diagnostics(
+            playwright,
+            remote_browser_url,
+            headers=cdp_headers or None,
+            timeout_ms=settings.BROWSER_CDP_CONNECT_TIMEOUT_MS,
+            validate_browser_address=validate_browser_address,
+        )
 
     if apply_download_behaviour and DownloadBinding.is_session_owned(download_binding):
         # Provider-owned remote binding: preserve the provider-selected destination. Re-sending a

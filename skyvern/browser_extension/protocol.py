@@ -10,6 +10,7 @@ from skyvern.browser_extension.errors import BrowserExtensionError
 
 LEGACY_PROTOCOL_VERSION = 1
 PROTOCOL_VERSION = 2
+_HANDBACK_MIN_EXTENSION_VERSION = (0, 2, 10)
 SUPPORTED_PROTOCOL_VERSIONS = frozenset({LEGACY_PROTOCOL_VERSION, PROTOCOL_VERSION})
 EXTENSION_ID = "dhommdmblflboaledbbfkdaapkadphlp"
 PAGE_CHANGED_WHILE_RUNNING_MESSAGE = "The page changed while the extension operation was running."
@@ -34,6 +35,20 @@ PAGE_CHANGE_TIER_R_METHODS: frozenset[str] = frozenset(
 PAGE_CHANGE_TIER_Q_METHODS: frozenset[str] = frozenset(
     {"Runtime.runIfWaitingForDebugger", "Emulation.setFocusEmulationEnabled", "Emulation.setEmulatedMedia"}
 )
+
+
+def supports_handback(version: object) -> bool:
+    if not isinstance(version, str):
+        return False
+    parts = version.split(".")
+    try:
+        return all(part.isdecimal() for part in parts) and tuple(map(int, parts)) >= _HANDBACK_MIN_EXTENSION_VERSION
+    except ValueError:
+        return False
+
+
+def is_tab_close_request(op: str, args: dict) -> bool:
+    return op == "tabs.remove" or (op == "debugger.send" and args.get("method") in ("Page.close", "Target.closeTarget"))
 
 
 def is_page_change_bootstrap(method: str, params: object) -> bool:

@@ -16,12 +16,18 @@ LOG = structlog.get_logger()
 _WORD_RE = re.compile(r"\w+")
 
 
-_NORMALIZE_RE = re.compile(r"[''`]")
+_NORMALIZE_RE = re.compile("['\u2018\u2019`]")
 
 
 def _normalize(text: str) -> str:
     """Normalize text for matching: lowercase, strip apostrophes/quotes."""
     return _NORMALIZE_RE.sub("", text.lower().strip())
+
+
+def _words(text: str) -> set[str]:
+    # Unlike `_normalize`, this joins a word only at a straight apostrophe and splits it at a curly one, so a label with
+    # a curly "Master's" still shares the word "master" with the value "Master Degree".
+    return set(_WORD_RE.findall(re.sub(r"['`]", "", text.lower())))
 
 
 def normalize_option_label(text: str) -> str:
@@ -85,14 +91,14 @@ def match_option(candidate: str, options: list[str], *, min_substring_len: int =
                 return i
 
     # Pass 4: word overlap scoring
-    candidate_words = set(_WORD_RE.findall(candidate_norm))
+    candidate_words = _words(candidate)
     if not candidate_words:
         return None
 
     best_overlap_idx: int | None = None
     best_overlap_score = 0.0
     for i, opt in enumerate(options):
-        opt_words = set(_WORD_RE.findall(_normalize(opt)))
+        opt_words = _words(opt)
         if not opt_words:
             continue
         overlap = len(candidate_words & opt_words)

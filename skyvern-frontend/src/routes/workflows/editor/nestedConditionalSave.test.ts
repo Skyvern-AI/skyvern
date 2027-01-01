@@ -7,6 +7,7 @@ import type {
   ConditionalBlock,
   ForLoopBlock,
   OutputParameter,
+  WorkflowApiResponse,
   WorkflowBlock,
   WorkflowSettings,
 } from "../types/workflowTypes";
@@ -16,15 +17,15 @@ import {
   isWorkflowBlockNode,
   type WorkflowBlockNode,
 } from "./nodes";
-import {
-  createBranchCondition,
-  isConditionalNode,
-} from "./nodes/ConditionalNode/types";
+import { isConditionalNode } from "./nodes/ConditionalNode/types";
 import { rewireBlockDropInScope } from "./sortable/rewire";
 import { duplicateBlockBelow } from "./workflowDuplicate";
+import { moveBlock, removeBlock, removeBranch } from "./doc/docGraphEdits";
+import { forgetSavedEdits } from "./loadedSettings";
 import { TOP_LEVEL_SCOPE } from "./sortable/scope";
 import {
-  findNextBlockLabel,
+  blocksByLabel,
+  buildWorkflowSaveData,
   getElements,
   getUpdatedNodesAfterLabelUpdateForParameterKeys,
   getWorkflowBlocks,
@@ -62,6 +63,7 @@ const DEFAULT_SETTINGS: WorkflowSettings = {
   workflowSystemPrompt: null,
   errorCodeMapping: null,
   retryPolicy: null,
+  unshown: { version: 2, parameters: [], codeSteps: 0, settings: {} },
 };
 
 function op(label: string): OutputParameter {
@@ -555,24 +557,10 @@ describe("nested conditional save round-trip", () => {
       true,
     );
     const firstSave = getWorkflowBlocks(firstLoad.nodes, firstLoad.edges);
-    const saveFile = firstSave.find((block) => block.label === "Save_file_api");
-    const unexpectedOutcome = firstSave.find(
-      (block) => block.label === "unexpected_outcome",
-    );
-    const conditionalBlock = firstSave.find(
-      (block) => block.label === "decide_update",
-    );
 
-    expect(saveFile?.next_block_label).toBeNull();
-    expect(unexpectedOutcome?.next_block_label).toBeNull();
-    expect(conditionalBlock?.block_type).toBe("conditional");
-    expect(
-      conditionalBlock?.block_type === "conditional"
-        ? conditionalBlock.branch_conditions.find(
-            (branch) => branch.id === "b3",
-          )?.next_block_label
-        : undefined,
-    ).toBeNull();
+    expect(routingOf(firstSave)).toEqual(
+      routingOf(finallyConditionalBlocks() as never),
+    );
 
     const secondLoad = getElements(
       firstSave as Array<WorkflowBlock>,
@@ -786,7 +774,7 @@ describe("conditional without a merge label", () => {
     }
   });
 
-  test("an empty Else the editor adds to a conditional without a default saves as null", () => {
+  test("an Else that only the editor shows is saved once it has a step", () => {
     const blocks: Array<WorkflowBlock> = [
       code("start_step", "decide"),
       conditional("decide", null, [
@@ -796,22 +784,31 @@ describe("conditional without a merge label", () => {
       code("branch_step", "join"),
       code("join", null),
     ];
-    const { nodes, edges } = getElements(blocks, DEFAULT_SETTINGS, true);
-    const decide = nodes.find(isConditionalNode)!;
-    decide.data.branches = [
-      ...decide.data.branches,
-      createBranchCondition({ id: "else", is_default: true }),
-    ];
-    const saved = getWorkflowBlocks(nodes, edges).find(
-      (block) => block.label === "decide",
+    const loaded = getElements(blocks, DEFAULT_SETTINGS, true);
+    const decide = loaded.nodes.find(isConditionalNode)!;
+    const shownElse = decide.data.branches.find((branch) => branch.is_default)!;
+    const moved = moveBlock(
+      loaded,
+      getNodeByLabel(loaded.nodes, "start_step").id,
+      { parentId: decide.id, conditionalBranchId: shownElse.id },
+      0,
     );
+    if (moved.kind !== "ok") throw new Error(JSON.stringify(moved));
+    const savedBranches = ({ nodes, edges }: typeof moved.graph) =>
+      routingOf(getWorkflowBlocks(nodes, edges)).find(
+        (block) => block.label === "decide",
+      )?.branches;
+    const stored = [
+      { id: "b1", nextBlockLabel: "join" },
+      { id: "b2", nextBlockLabel: "branch_step" },
+    ];
 
-    expect(
-      saved?.block_type === "conditional"
-        ? saved.branch_conditions.find((branch) => branch.id === "else")
-            ?.next_block_label
-        : undefined,
-    ).toBeNull();
+    // With an empty Else that nobody added, a run without a match would no longer fail.
+    expect(savedBranches(loaded)).toEqual(stored);
+    expect(savedBranches(moved.graph)).toEqual([
+      ...stored,
+      { id: shownElse.id, nextBlockLabel: "start_step" },
+    ]);
   });
 
   test("a conditional with no Else draws the join after it, before and after a save", () => {
@@ -825,11 +822,6 @@ describe("conditional without a merge label", () => {
       code("join", null),
     ];
     const first = getElements(blocks, DEFAULT_SETTINGS, true);
-    const decide = first.nodes.find(isConditionalNode)!;
-    decide.data.branches = [
-      ...decide.data.branches,
-      createBranchCondition({ id: "else", is_default: true }),
-    ];
     const saved = getWorkflowBlocks(first.nodes, first.edges);
     const second = getElements(
       saved as Array<WorkflowBlock>,
@@ -848,7 +840,6 @@ describe("conditional without a merge label", () => {
       branches: [
         { id: "b1", nextBlockLabel: "join" },
         { id: "b2", nextBlockLabel: "child" },
-        { id: "else", nextBlockLabel: null },
       ],
     });
     expect(routingOf(getWorkflowBlocks(second.nodes, second.edges))).toEqual(
@@ -918,32 +909,6 @@ describe("conditional without a merge label", () => {
     expect(() => validateWorkflowBlocks(saved)).not.toThrow();
   });
 
-  test("the shared merge walk saves the same next labels as a fresh walk per block", () => {
-    const blocks: Array<WorkflowBlock> = [
-      conditional("inner", "draft", [
-        { id: "i1", next: "finish" },
-        { id: "i2", next: null },
-        { id: "i3", next: "notify", isDefault: true },
-      ]),
-      code("finish", null),
-      code("notify", "finish"),
-      code("draft", null),
-      conditional("route", "notify", [
-        { id: "r1", next: "draft" },
-        { id: "r2", next: "inner", isDefault: true },
-      ]),
-    ];
-    const { nodes, edges } = getElements(blocks, DEFAULT_SETTINGS, true);
-    const saved = getWorkflowBlocks(nodes, edges);
-
-    for (const block of saved.filter((b) => b.block_type !== "conditional")) {
-      const node = getNodeByLabel(nodes, block.label);
-      expect(block.next_block_label ?? null).toBe(
-        findNextBlockLabel(node.id, nodes, edges),
-      );
-    }
-  });
-
   test("a branch's last block that the merge point reaches through another conditional's branch saves with no merge link", () => {
     const blocks: Array<WorkflowBlock> = [
       conditional("gate", null, [
@@ -997,22 +962,18 @@ describe("conditional without a merge label", () => {
     ).not.toThrow();
   });
 
-  // Blocks the editor added carry no loaded next label, so their saved next comes from the merge walk.
+  // Blocks the editor added carry no loaded link, so their saved next comes from the canvas.
   const asEditorAdded = (nodes: Array<AppNode>, labels: Array<string>) =>
     nodes.map((node) =>
       isWorkflowBlockNode(node) && labels.includes(node.data.label)
         ? {
             ...node,
-            data: {
-              ...node.data,
-              loadedNextLabel: undefined,
-              loadedBranchKey: undefined,
-            },
+            data: { ...node.data, loadedLinks: undefined },
           }
         : node,
     ) as Array<AppNode>;
 
-  test("an added last block that its own merge point reaches saves the enclosing conditional's merge", () => {
+  test("an added last block that its own merge point reaches stays an open end", () => {
     const blocks: Array<WorkflowBlock> = [
       conditional("c1", "m1", [
         { id: "a1", next: "c2" },
@@ -1039,20 +1000,16 @@ describe("conditional without a merge label", () => {
       );
     };
 
-    expect(routing(asEditorAdded(nodes, ["t", "x", "side"]))).toEqual({
-      t: "m1",
-      x: "m2",
-      m2: "t",
-      side: "m1",
-      m1: null,
-    });
-    expect(routing(nodes)).toEqual({
-      t: null,
-      x: null,
-      m2: "t",
-      side: null,
-      m1: null,
-    });
+    // The canvas shows t before m2 and m2 before t. The server refuses that circle, and it leads open ends on itself.
+    for (const canvas of [nodes, asEditorAdded(nodes, ["t", "x", "side"])]) {
+      expect(routing(canvas)).toEqual({
+        t: null,
+        x: null,
+        m2: "t",
+        side: null,
+        m1: null,
+      });
+    }
     expect(terminalBlockLabels(nodes, edges)).toEqual(["m1"]);
   });
 
@@ -1261,4 +1218,331 @@ describe("conditional without a merge label", () => {
       r: "renamed",
     });
   });
+
+  type Canvas = Pick<ReturnType<typeof getElements>, "nodes" | "edges">;
+
+  const renames =
+    (label: string) =>
+    ({ nodes, edges }: Canvas): Canvas => ({
+      nodes: getUpdatedNodesAfterLabelUpdateForParameterKeys(
+        getNodeByLabel(nodes, label).id,
+        "renamed",
+        nodes,
+      ) as Array<AppNode>,
+      edges,
+    });
+
+  const deletes =
+    (label: string) =>
+    (canvas: Canvas): Canvas =>
+      removeBlock(canvas, getNodeByLabel(canvas.nodes, label).id)!;
+
+  const removesBranch =
+    (label: string, index: number) =>
+    (canvas: Canvas): Canvas => {
+      const step = canvas.nodes
+        .filter(isConditionalNode)
+        .find((node) => node.data.label === label)!;
+      return removeBranch(canvas, step.id, step.data.branches[index]!.id)!;
+    };
+
+  const branchEndsRound = [
+    forLoop("each", [
+      conditional("check", "work", [
+        { id: "b1", next: "work" },
+        { id: "b2", next: null, isDefault: true },
+      ]),
+      code("work", null),
+    ]),
+  ];
+  const branchLeadsToOther = [
+    forLoop("each", [
+      conditional("pick", "do_work", [
+        { id: "p1", next: "do_work" },
+        { id: "p2", next: "check", isDefault: true },
+      ]),
+      code("do_work", "finish"),
+      conditional("check", "finish", [
+        { id: "c1", next: null },
+        { id: "c2", next: null, isDefault: true },
+      ]),
+      code("finish", null),
+    ]),
+  ];
+  const threeLeadToTheLast = [
+    conditional("first", "second", [
+      { id: "f1", next: "second" },
+      { id: "f2", next: "shared", isDefault: true },
+    ]),
+    conditional("second", "finish", [
+      { id: "s1", next: "shared" },
+      { id: "s2", next: "finish", isDefault: true },
+    ]),
+    conditional("shared", "finish", [
+      { id: "h1", next: "finish" },
+      { id: "h2", next: "finish", isDefault: true },
+    ]),
+    code("finish", null),
+  ];
+  const elseSharesTheEnd = [
+    forLoop("each", [
+      conditional("check", "shared", [
+        { id: "b1", next: "first" },
+        { id: "b2", next: "other", isDefault: true },
+      ]),
+      code("first", null),
+      code("shared", "other"),
+      code("other", "last"),
+      code("last", null),
+    ]),
+  ];
+  const branchGoesBack = [
+    code("open", "check"),
+    conditional("check", null, [
+      { id: "b1", next: "again" },
+      { id: "b2", next: null, isDefault: true },
+    ]),
+    conditional("again", "check", [
+      { id: "a1", next: null },
+      { id: "a2", next: null, isDefault: true },
+    ]),
+  ];
+  const leadsBackToTheStart = [
+    code("open", "check"),
+    conditional("check", "open", [
+      { id: "b1", next: "inner" },
+      { id: "b2", next: "other", isDefault: true },
+    ]),
+    conditional("inner", "finish", [
+      { id: "i1", next: "work" },
+      { id: "i2", next: "wait", isDefault: true },
+    ]),
+    code("work", "finish"),
+    code("wait", null),
+    code("finish", null),
+    code("other", null),
+  ];
+
+  const firstBranchLeadsOn = [
+    conditional("check", "again", [
+      { id: "b1", next: null },
+      { id: "b2", next: "finish" },
+      { id: "b3", next: "finish", isDefault: true },
+    ]),
+    conditional("again", null, [
+      { id: "a1", next: "finish" },
+      { id: "a2", next: "finish", isDefault: true },
+    ]),
+    code("finish", null),
+  ];
+  const twoBranchesShareWork = [
+    conditional("check", "report", [
+      { id: "b1", next: "inner" },
+      { id: "b2", next: "work" },
+      { id: "b3", next: "report", isDefault: true },
+    ]),
+    code("report", "finish"),
+    conditional("inner", "finish", [
+      { id: "i1", next: "work" },
+      { id: "i2", next: null, isDefault: true },
+    ]),
+    code("finish", null),
+    code("work", null),
+  ];
+  const twoBranchesLeadToOneStep = [
+    conditional("check", null, [
+      { id: "b1", next: "report" },
+      { id: "b2", next: "report" },
+      { id: "b3", next: "finish", isDefault: true },
+    ]),
+    code("report", null),
+    code("finish", null),
+  ];
+  const loopGoesOnInsideABranch = [
+    forLoop("each", [
+      conditional("check", "save", [
+        { id: "b1", next: null },
+        { id: "b2", next: "review" },
+        { id: "b3", next: "save", isDefault: true },
+      ]),
+      conditional("review", null, [
+        { id: "r1", next: "save" },
+        { id: "r2", next: null, isDefault: true },
+      ]),
+      code("save", null),
+    ]),
+  ];
+
+  // Catches a save that leads a branch to another step, that the server refuses, or that makes runs go in a circle.
+  test.each<
+    [
+      string,
+      Array<WorkflowBlock>,
+      (canvas: Canvas) => Canvas,
+      Record<string, Array<string | null>>,
+    ]
+  >([
+    [
+      "renaming the step after an if/else",
+      branchEndsRound,
+      renames("work"),
+      { check: ["renamed", "renamed", null], renamed: [null] },
+    ],
+    [
+      "deleting the step after an if/else",
+      branchEndsRound,
+      deletes("work"),
+      { check: [null, null, null] },
+    ],
+    [
+      "renaming a step that two paths share",
+      branchLeadsToOther,
+      renames("finish"),
+      {
+        pick: ["do_work", "do_work", "check"],
+        do_work: ["renamed"],
+        check: ["renamed", null, null],
+        renamed: [null],
+      },
+    ],
+    [
+      "deleting a step that two paths share",
+      branchLeadsToOther,
+      deletes("finish"),
+      {
+        pick: ["do_work", "do_work", "check"],
+        do_work: [null],
+        check: ["do_work", null, null],
+      },
+    ],
+    [
+      "deleting the last step, which three if/elses lead to",
+      threeLeadToTheLast,
+      deletes("finish"),
+      {
+        first: [null, "second", "shared"],
+        second: [null, "shared", null],
+        shared: [null, null, null],
+      },
+    ],
+    [
+      "deleting the last step, when the Else shares only the end of the If",
+      elseSharesTheEnd,
+      deletes("last"),
+      {
+        check: ["shared", "first", "other"],
+        first: [null],
+        shared: ["other"],
+        other: [null],
+      },
+    ],
+    [
+      "renaming a step of an agent that is stored with a circle",
+      branchGoesBack,
+      renames("open"),
+      {
+        renamed: ["check"],
+        check: [null, "again", null],
+        again: ["check", null, null],
+      },
+    ],
+    [
+      "deleting the only step of an Else, when the if/else leads back to the start",
+      leadsBackToTheStart,
+      deletes("other"),
+      {
+        open: ["check"],
+        check: [null, "inner", null],
+        inner: ["finish", "work", "wait"],
+        work: ["finish"],
+        wait: [null],
+        finish: [null],
+      },
+    ],
+    [
+      "removing the only branch that leads to a step",
+      firstBranchLeadsOn,
+      removesBranch("check", 0),
+      {
+        check: ["again", "finish", "finish"],
+        again: [null, null, null],
+        finish: [null],
+      },
+    ],
+    [
+      "removing one of two branches that share a step",
+      twoBranchesShareWork,
+      removesBranch("check", 1),
+      {
+        check: ["report", "inner", "report"],
+        inner: ["finish", "work", null],
+        work: ["report"],
+        report: ["finish"],
+        finish: [null],
+      },
+    ],
+    [
+      "removing the branch that shows a step, when another branch leads to it, too",
+      twoBranchesLeadToOneStep,
+      removesBranch("check", 1),
+      {
+        check: [null, "report", "finish"],
+        report: [null],
+        finish: [null],
+      },
+    ],
+    [
+      "removing the branch that shows a step, when the loop goes on with it",
+      loopGoesOnInsideABranch,
+      removesBranch("check", 1),
+      { check: ["save", null, "save"], save: [null] },
+    ],
+  ])(
+    "%s, after a first save on the same page",
+    (_edit, blocks, edit, links) => {
+      const save = ({ nodes, edges }: Canvas, stored: Array<WorkflowBlock>) =>
+        buildWorkflowSaveData({
+          nodes,
+          edges,
+          parameters: [],
+          title: "",
+          description: null,
+          workflow: {
+            workflow_definition: { version: 2, parameters: [], blocks: stored },
+          } as unknown as WorkflowApiResponse,
+        }).blocks as Array<WorkflowBlock>;
+
+      const { nodes, edges } = getElements(blocks, DEFAULT_SETTINGS, true);
+      const first = save({ nodes, edges }, blocks);
+      const stored = blocksByLabel(first);
+      const kept = nodes.map((node) =>
+        isWorkflowBlockNode(node)
+          ? {
+              ...node,
+              data: forgetSavedEdits(node.data, stored.get(node.data.label)),
+            }
+          : node,
+      ) as Array<AppNode>;
+      const second = save(edit({ nodes: kept, edges }), first);
+      const [top] = second;
+      const steps = top?.block_type === "for_loop" ? top.loop_blocks : second;
+
+      expect(() => validateWorkflowBlocks(second)).not.toThrow();
+      expect(
+        Object.fromEntries(
+          steps.map((step) => [
+            step.label,
+            [
+              step.next_block_label ?? null,
+              ...(step.block_type === "conditional"
+                ? step.branch_conditions.map(
+                    ({ next_block_label }) => next_block_label ?? null,
+                  )
+                : []),
+            ],
+          ]),
+        ),
+      ).toEqual(links);
+    },
+  );
 });

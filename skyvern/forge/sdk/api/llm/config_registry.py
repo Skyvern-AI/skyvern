@@ -790,6 +790,17 @@ if settings.ENABLE_ANTHROPIC:
         ),
     )
     _register_builtin_config(
+        "ANTHROPIC_CLAUDE5_2_FABLE",
+        LLMConfig(
+            "anthropic/claude-fable-5-2",
+            ["ANTHROPIC_API_KEY"],
+            supports_vision=True,
+            add_assistant_prefix=False,
+            max_completion_tokens=128000,
+            temperature=1,
+        ),
+    )
+    _register_builtin_config(
         "ANTHROPIC_CLAUDE5_OPUS",
         LLMConfig(
             "anthropic/claude-opus-5",
@@ -827,6 +838,28 @@ if settings.ENABLE_ANTHROPIC:
         "ANTHROPIC_CLAUDE5_5_HAIKU",
         LLMConfig(
             "anthropic/claude-haiku-5-5",
+            ["ANTHROPIC_API_KEY"],
+            supports_vision=True,
+            add_assistant_prefix=False,
+            max_completion_tokens=128000,
+            temperature=1,
+        ),
+    )
+    _register_builtin_config(
+        "ANTHROPIC_CLAUDE5_6_OPUS",
+        LLMConfig(
+            "anthropic/claude-opus-5-6",
+            ["ANTHROPIC_API_KEY"],
+            supports_vision=True,
+            add_assistant_prefix=False,
+            max_completion_tokens=128000,
+            temperature=1,
+        ),
+    )
+    _register_builtin_config(
+        "ANTHROPIC_CLAUDE5_6_SONNET",
+        LLMConfig(
+            "anthropic/claude-sonnet-5-6",
             ["ANTHROPIC_API_KEY"],
             supports_vision=True,
             add_assistant_prefix=False,
@@ -1001,6 +1034,28 @@ if settings.ENABLE_BEDROCK:
         "BEDROCK_ANTHROPIC_CLAUDE5_5_HAIKU_INFERENCE_PROFILE",
         LLMConfig(
             "bedrock/us.anthropic.claude-haiku-5-5",
+            ["AWS_REGION"],
+            supports_vision=True,
+            add_assistant_prefix=False,
+            max_completion_tokens=128000,
+            temperature=1,
+        ),
+    )
+    _register_builtin_config(
+        "BEDROCK_ANTHROPIC_CLAUDE5_6_OPUS_INFERENCE_PROFILE",
+        LLMConfig(
+            "bedrock/us.anthropic.claude-opus-5-6",
+            ["AWS_REGION"],
+            supports_vision=True,
+            add_assistant_prefix=False,
+            max_completion_tokens=128000,
+            temperature=1,
+        ),
+    )
+    _register_builtin_config(
+        "BEDROCK_ANTHROPIC_CLAUDE5_6_SONNET_INFERENCE_PROFILE",
+        LLMConfig(
+            "bedrock/global.anthropic.claude-sonnet-5-6",
             ["AWS_REGION"],
             supports_vision=True,
             add_assistant_prefix=False,

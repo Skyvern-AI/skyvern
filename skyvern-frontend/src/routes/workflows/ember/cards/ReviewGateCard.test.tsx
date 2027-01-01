@@ -18,7 +18,7 @@ import { WorkflowApiResponse } from "@/routes/workflows/types/workflowTypes";
 import {
   ReviewGateCard,
   getReviewGateVerdict,
-  proposalUsesConnectedGmail,
+  proposalUsesGmail,
 } from "./ReviewGateCard";
 
 const failedBlock = {
@@ -431,12 +431,12 @@ describe("ReviewGateCard — Test end-to-end recourse", () => {
   });
 
   it.each([false, true])(
-    "warns that the run acts for real and starts it only once confirmed (Connected Gmail step: %s)",
-    (usesConnectedGmail) => {
+    "warns that the run acts for real and starts it only once confirmed (Gmail step: %s)",
+    (usesGmail) => {
       let testRuns = 0;
       render(
         <ReviewGateCard
-          usesConnectedGmail={usesConnectedGmail}
+          usesGmail={usesGmail}
           latestTurnCause={null}
           turn={turn({ proposalDisposition: "review_untested", blocks: [] })}
           pending
@@ -461,9 +461,9 @@ describe("ReviewGateCard — Test end-to-end recourse", () => {
       expect(
         screen.getByText(/performs real actions on the site/).textContent,
       ).toContain("place orders");
-      // The click approves the person's Connected Gmail for this run, so the confirmation says so when a step uses it.
+      // The click approves the person's Gmail for this run, so the confirmation says so when a step uses it.
       expect(screen.queryByText(/this run can use it, once/) !== null).toBe(
-        usesConnectedGmail,
+        usesGmail,
       );
       expect(testRuns).toBe(0);
       // The confirmation replaces the row that held focus, so it takes focus itself.
@@ -525,15 +525,12 @@ describe("ReviewGateCard — Test end-to-end recourse", () => {
       false,
     ],
     ["no Gmail step", [{ block_type: "task", label: "t" }], false],
-  ])(
-    "names Connected Gmail in the Test confirmation for %s",
-    (_, blocks, expected) => {
-      const workflow = {
-        workflow_definition: { blocks },
-      } as unknown as WorkflowApiResponse;
-      expect(proposalUsesConnectedGmail(workflow)).toBe(expected);
-    },
-  );
+  ])("names Gmail in the Test confirmation for %s", (_, blocks, expected) => {
+    const workflow = {
+      workflow_definition: { blocks },
+    } as unknown as WorkflowApiResponse;
+    expect(proposalUsesGmail(workflow)).toBe(expected);
+  });
 
   it("moves Reject into More actions when the row is too narrow to hold both", () => {
     let reportWidth: (width: number) => void = () => {};

@@ -145,15 +145,15 @@ const ACRONYMS = new Set([
   "url",
 ]);
 
-const FIELD_LABEL_OVERRIDES: Record<string, string> = {
-  wait_sec: "Wait (seconds)",
-  loop_variable_reference: "Loop over",
-  max_steps_per_run: "Max steps",
-  block_type: "Block type",
-};
+const FIELD_LABEL_OVERRIDES = new Map([
+  ["wait_sec", "Wait (seconds)"],
+  ["loop_variable_reference", "Loop over"],
+  ["max_steps_per_run", "Max steps"],
+  ["block_type", "Block type"],
+]);
 
 function humanizeKey(key: string): string {
-  const override = FIELD_LABEL_OVERRIDES[key];
+  const override = FIELD_LABEL_OVERRIDES.get(key);
   if (override) return override;
   const words = key
     .replace(/([a-z0-9])([A-Z])/g, "$1_$2")
@@ -254,12 +254,12 @@ function redactSecrets(key: string, value: unknown): unknown {
 // The app never names the service behind connected accounts, so a stored source reads as its account picker's term and
 // a connection id is hidden.
 const GMAIL_SOURCE_TEXT: Record<string, string> = {
-  nango: "Connected Gmail",
+  nango: "Retired Gmail account",
   native: "Google account",
 };
 const POWER_BI_SOURCE_TEXT: Record<string, string> = {
-  nango: "Power BI connection",
-  native: "Native Power BI connection",
+  nango: "Retired Power BI connection",
+  native: "Power BI connection",
 };
 
 // An integration action's connection id is typed by the user, so it stays visible.
@@ -970,7 +970,10 @@ function diffInputs(
 
 // Labels match the workflow settings editor, so a change reads the way the
 // setting is named where the user would edit it.
-const SETTING_LABELS: Record<keyof WorkflowSettings, string> = {
+const SETTING_LABELS: Record<
+  Exclude<keyof WorkflowSettings, "unshown">,
+  string
+> = {
   model: "Model",
   workflowSystemPrompt: "Agent system prompt",
   webhookCallbackUrl: "Webhook callback URL",
@@ -1046,7 +1049,7 @@ function diffSettings(
   const afterSettings = comparableSettings(after);
   return [
     ...metadata,
-    ...(Object.keys(SETTING_LABELS) as Array<keyof WorkflowSettings>)
+    ...(Object.keys(SETTING_LABELS) as Array<keyof typeof SETTING_LABELS>)
       .filter(
         (key) => !areValuesEquivalent(beforeSettings[key], afterSettings[key]),
       )
@@ -1277,9 +1280,9 @@ function pushSegment(
 function diffWords(
   before: string,
   after: string,
+  words = /\s+|[\p{L}\p{N}_]+|[^\s\p{L}\p{N}_]/gu,
 ): { before: Array<TextSegment>; after: Array<TextSegment> } {
-  const tokenize = (text: string) =>
-    text.match(/\s+|[\p{L}\p{N}_]+|[^\s\p{L}\p{N}_]/gu) ?? [];
+  const tokenize = (text: string) => text.match(words) ?? [];
   const a = tokenize(before);
   const b = tokenize(after);
   // Only the span between the shared start and end needs the LCS table, which

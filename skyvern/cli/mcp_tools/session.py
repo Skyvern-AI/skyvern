@@ -24,6 +24,7 @@ from skyvern.cli.core.session_manager import (
     CdpUrlNotAllowedError,
     _extension_browser_is_connected,
     _matches_current,
+    configured_cdp_url,
     is_stateless_http_mode,
     no_browser_error,
 )
@@ -49,6 +50,7 @@ from ._session import (
     resolve_browser,
     set_current_session,
 )
+from ._validation import validate_browser_session_id
 
 LOG = structlog.get_logger(__name__)
 
@@ -185,15 +187,6 @@ def _session_api_key_hash() -> str | None:
     if not api_key:
         return None
     return hash_api_key_for_cache(api_key)
-
-
-def _should_default_to_cdp() -> tuple[bool, str | None]:
-    """Check if BROWSER_TYPE is cdp-connect and return the configured debugging URL."""
-    browser_type = os.environ.get("BROWSER_TYPE", "")
-    if browser_type == "cdp-connect":
-        cdp_url = os.environ.get("BROWSER_REMOTE_DEBUGGING_URL", "http://127.0.0.1:9222")
-        return True, cdp_url
-    return False, None
 
 
 def _should_default_to_extension() -> bool:
@@ -423,8 +416,8 @@ async def skyvern_browser_session_create(
             timing_ms=timer.timing_ms,
         )
 
-    use_cdp, cdp_url = _should_default_to_cdp()
-    if use_cdp and not local and cdp_url:
+    cdp_url = configured_cdp_url()
+    if cdp_url and not local:
         if browser_profile_id is not None or generate_browser_profile or browser_type is not None:
             return make_result(
                 "skyvern_browser_session_create",
@@ -622,6 +615,9 @@ async def skyvern_browser_session_close(
     Returns session_id and closed status, plus app_url for the live view and recording_url alongside the recordings list.
     Closes the specified session or the current active session.
     """
+    if session_id and (err := validate_browser_session_id(session_id, "skyvern_browser_session_close")):
+        return err
+
     current = get_current_session()
     await drain_action_log_events()
     closed_id: str | None = None
@@ -789,6 +785,9 @@ async def skyvern_browser_session_get(
 
     The result includes app_url for the live view and recording_url for the first recording.
     """
+    if err := validate_browser_session_id(session_id, "skyvern_browser_session_get"):
+        return err
+
     with Timer() as timer:
         try:
             skyvern = get_skyvern()
@@ -838,6 +837,9 @@ async def skyvern_browser_session_connect(
 
     Use this to resume work in a previously created session or attach to an external browser.
     """
+    if session_id and (err := validate_browser_session_id(session_id, "skyvern_browser_session_connect")):
+        return err
+
     if not session_id and not cdp_url:
         return make_result(
             "skyvern_browser_session_connect",

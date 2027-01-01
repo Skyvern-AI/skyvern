@@ -144,9 +144,9 @@ describe("cold-entry default panes (the four contexts)", () => {
     },
   );
 
-  test("a new agent created from a template keeps Ember + Browser + Editor", () => {
+  test("a new agent created from a template starts on Ember + Editor", () => {
     renderStudio({ path: "/workflows/wpid_1/studio?via=template" });
-    expect(panesText()).toBe("ember,browser,editor");
+    expect(panesText()).toBe("ember,editor");
   });
 
   test("drops a create-only ?via= once the panes resolve, so a reload opens as an Edit", () => {

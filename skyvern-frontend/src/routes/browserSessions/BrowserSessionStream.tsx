@@ -1,7 +1,11 @@
 import { useCallback, useEffect, useRef, useState } from "react";
 import { useCredentialGetter } from "@/hooks/useCredentialGetter";
 import { useLogging } from "@/hooks/useLogging";
-import { newWssBaseUrl, getWebSocketProtocols } from "@/util/env";
+import {
+  newWssBaseUrl,
+  getWebSocketProtocols,
+  hasWebSocketCredential,
+} from "@/util/env";
 import { useCdpInput } from "@/routes/streaming/useCdpInput";
 import { generateClientId } from "@/routes/streaming/webSocketParams";
 import {
@@ -30,6 +34,7 @@ import {
   startDebugReport,
 } from "@/routes/streaming/streamStats";
 import {
+  STREAM_ERROR_DIAGNOSTIC,
   STREAM_STARTING_DIAGNOSTIC,
   StreamStatusPanel,
   type StreamDiagnostic,
@@ -88,11 +93,19 @@ function diagnosticForClose(event: CloseEvent): StreamDiagnostic {
 
 interface Props {
   browserSessionId: string;
+  placeholder?: React.ReactNode;
+  autoControl?: boolean;
+  initialUrl?: string;
+  // The browser had a website before this view opened.
+  visited?: boolean;
+  onSocketClose?: () => void;
   interactive?: boolean;
   showControlButtons?: boolean;
   centered?: boolean;
   onReadyChange?: (isReady: boolean, browserSessionId: string | null) => void;
   onStreamStateChange?: StreamStateChangeHandler;
+  // Whether the stream is redialling after a lost connection, with no frame to show yet.
+  onReconnectingChange?: (reconnecting: boolean) => void;
   onUrlChange?: (url: string) => void;
   onActivity?: () => void;
   // Opt-in: turns the read-only URL bar into a navigable input. Only the
@@ -110,11 +123,17 @@ interface Props {
 
 function BrowserSessionStream({
   browserSessionId,
+  placeholder,
+  autoControl = false,
+  initialUrl,
+  visited = false,
+  onSocketClose,
   interactive = false,
   showControlButtons = false,
   centered = false,
   onReadyChange,
   onStreamStateChange,
+  onReconnectingChange,
   onUrlChange,
   onActivity,
   enableUrlInput = false,
@@ -133,6 +152,8 @@ function BrowserSessionStream({
     STREAM_STARTING_DIAGNOSTIC,
   );
   const [isStopped, setIsStopped] = useState(false);
+  // A socket closed after this session had shown a frame; cleared once a new frame is on screen, or by a stop.
+  const [lostConnection, setLostConnection] = useState(false);
   const credentialGetter = useCredentialGetter();
   const logging = useLogging();
   const settingsStore = useSettingsStore();
@@ -156,6 +177,10 @@ function BrowserSessionStream({
   const streamImgSrcRef = useRef("");
   const onActivityRef = useRef(onActivity);
   const hasFrameRef = useRef(false);
+  const shownFrameRef = useRef(false);
+  const lostConnectionRef = useRef(false);
+  // The frame on screen when the last socket closed; reaching it is no sign the connection is back.
+  const closedAtTokenRef = useRef(-1);
   const pendingFrameRef = useRef<{
     token: number;
     screenshot: string;
@@ -307,16 +332,21 @@ function BrowserSessionStream({
 
   // The CDP input socket must be wired whenever the stream can be controlled,
   // whether by default interaction or via the take-control button.
-  const controllable = interactive || showControlButtons;
+  const controllable = autoControl || interactive || showControlButtons;
+  const onSocketCloseRef = useRef(onSocketClose);
+  onSocketCloseRef.current = onSocketClose;
 
-  const inputWsUrl = controllable
-    ? `${newWssBaseUrl}/stream/cdp_input/browser_session/${browserSessionId}`
-    : null;
+  // Once the picture has ended for good, a new input connection has nothing to control.
+  const inputWsUrl =
+    controllable && !isStopped
+      ? `${newWssBaseUrl}/stream/cdp_input/browser_session/${browserSessionId}`
+      : null;
 
   const {
     userIsControlling,
     setUserIsControlling,
     inputReady,
+    inputOutage,
     containerRef,
     handlers,
     navigate,
@@ -330,9 +360,12 @@ function BrowserSessionStream({
     evaluateExpression,
     selectPopup,
   } = useCdpInput({
+    autoControl,
+    onSocketClose,
     clientId,
     inputWsUrl,
     interactive: controllable,
+    pictureShown: streamImgSrc.length > 0,
     viewportWidth,
     viewportHeight,
     onClipboardPaste: controllable ? onClipboardPaste : undefined,
@@ -345,6 +378,19 @@ function BrowserSessionStream({
       showConsole && !demonstrating ? handleToggleConsole : undefined,
   });
   cdpClipboardRef.current = { insertText, copySelection };
+
+  const noWebsite = currentUrl === "" || currentUrl === "about:blank";
+  // A popup can stay on about:blank and still hold a page, so only the first website counts.
+  const hadWebsite = useRef(visited);
+  if (!noWebsite) hadWebsite.current = true;
+
+  const openedInitialUrl = useRef(false);
+  useEffect(() => {
+    if (initialUrl && userIsControlling && !openedInitialUrl.current) {
+      openedInitialUrl.current = true;
+      navigate(initialUrl);
+    }
+  }, [initialUrl, navigate, userIsControlling]);
 
   useEffect(() => {
     if (!consoleAvailable || !showConsole || demonstrating) {
@@ -409,14 +455,6 @@ function BrowserSessionStream({
 
   useEffect(() => startDebugReport(), []);
 
-  // Once control can't be offered (input socket torn down), forget any prior
-  // grab so re-enabling doesn't silently restore control without a new click.
-  useEffect(() => {
-    if (!controllable) {
-      setUserIsControlling(false);
-    }
-  }, [controllable, setUserIsControlling]);
-
   useEffect(() => {
     let cancelled = false;
     streamImgSrcRef.current = "";
@@ -428,6 +466,9 @@ function BrowserSessionStream({
     setDiagnostic(STREAM_STARTING_DIAGNOSTIC);
     setIsStopped(false);
     hasFrameRef.current = false;
+    shownFrameRef.current = false;
+    lostConnectionRef.current = false;
+    setLostConnection(false);
     reconnectAttemptsRef.current = 0;
     streamFinishedRef.current = false;
     parseFailureLoggedRef.current = false;
@@ -449,8 +490,18 @@ function BrowserSessionStream({
     };
 
     async function connect() {
-      const protocols = await getWebSocketProtocols(credentialGetter);
+      const protocols = await getWebSocketProtocols(credentialGetter).catch(
+        (error) => {
+          console.error("Failed to get stream credentials", error);
+          return [];
+        },
+      );
       if (cancelled) {
+        return;
+      }
+      // A missing token can be temporary. Connecting without it ends the stream for good.
+      if (!hasWebSocketCredential(protocols)) {
+        retryOrGiveUp(STREAM_ERROR_DIAGNOSTIC);
         return;
       }
 
@@ -512,6 +563,7 @@ function BrowserSessionStream({
           };
           if (message.screenshot) {
             hasFrameRef.current = true;
+            shownFrameRef.current = true;
             reconnectAttemptsRef.current = 0;
             streamEndedDiagnosticRef.current = null;
             const token = markMessage();
@@ -543,9 +595,12 @@ function BrowserSessionStream({
           // that ends the live view even when the status itself is non-terminal --
           // the session outlives the screencast, and rendering its last frame as
           // current is what left viewers staring at a dead browser (SKY-14617).
+          const statusOnly = isStreamStatusOnlyMessage(message);
           const streamEnded =
             isTerminal ||
-            (hasFrameRef.current && isStreamStatusOnlyMessage(message));
+            (hasFrameRef.current &&
+              statusOnly &&
+              message.status !== "unreachable");
           if (message.status && (isTerminal || !message.screenshot)) {
             const endedDiagnostic =
               streamEnded && !isTerminal
@@ -559,18 +614,32 @@ function BrowserSessionStream({
               : null;
             setDiagnostic(endedDiagnostic);
           }
-          if (streamEnded) {
+          if (streamEnded || statusOnly) {
             // Drop the last frame: keeping it leaves a dead, still-interactive
             // screenshot covering the status panel.
             clearPendingFrame();
             hasFrameRef.current = false;
             streamImgSrcRef.current = "";
             setStreamImgSrc("");
+          }
+          if (streamEnded) {
             // Only a terminal status forecloses reconnecting; a live session whose
             // screencast ended is exactly the case worth redialling.
             if (isTerminal) {
               streamFinishedRef.current = true;
               setIsStopped(true);
+              lostConnectionRef.current = false;
+              setLostConnection(false);
+            }
+            // Set with the frame drop: the close event lands a task later, and the header
+            // would read "Starting browser…" until then.
+            if (
+              !isTerminal &&
+              shownFrameRef.current &&
+              !lostConnectionRef.current
+            ) {
+              lostConnectionRef.current = true;
+              setLostConnection(true);
             }
             socket.close();
           }
@@ -587,7 +656,13 @@ function BrowserSessionStream({
           // The backend only sends non-JSON text to reject credentials, and
           // retrying that would just burn the reconnect budget in silence.
           streamFinishedRef.current = true;
+          clearPendingFrame();
+          hasFrameRef.current = false;
+          streamImgSrcRef.current = "";
+          setStreamImgSrc("");
           setIsStopped(true);
+          lostConnectionRef.current = false;
+          setLostConnection(false);
           setDiagnostic({
             title: "The stream said something funny",
             detail: "The browser sent a message the UI couldn't parse.",
@@ -599,10 +674,7 @@ function BrowserSessionStream({
         if (!isCurrentSocket()) {
           return;
         }
-        setDiagnostic({
-          title: "The stream hit a snag",
-          detail: "The connection ran into a network or server error.",
-        });
+        setDiagnostic(STREAM_ERROR_DIAGNOSTIC);
       });
 
       socket.addEventListener("close", (event) => {
@@ -611,11 +683,22 @@ function BrowserSessionStream({
         }
         clearPendingFrame();
         socketRef.current = null;
+        closedAtTokenRef.current = lastCommittedTokenRef.current;
+        if (shownFrameRef.current && !lostConnectionRef.current) {
+          lostConnectionRef.current = true;
+          setLostConnection(true);
+        }
+
+        onSocketCloseRef.current?.();
 
         // Prefer the reason the server gave over "the socket closed": after a clean
         // close those are the same event, and only the former says anything useful.
-        const closeDiagnostic =
-          streamEndedDiagnosticRef.current ?? diagnosticForClose(event);
+        retryOrGiveUp(
+          streamEndedDiagnosticRef.current ?? diagnosticForClose(event),
+        );
+      });
+
+      function retryOrGiveUp(closeDiagnostic: StreamDiagnostic) {
         if (!cancelled && !hasFrameRef.current && !streamFinishedRef.current) {
           setDiagnostic(closeDiagnostic);
         }
@@ -655,6 +738,8 @@ function BrowserSessionStream({
           streamImgSrcRef.current = "";
           setStreamImgSrc("");
           setIsStopped(true);
+          lostConnectionRef.current = false;
+          setLostConnection(false);
           setDiagnostic(
             diagnosticForReconnectExhausted(BROWSER_SESSION_STREAM_SUBJECT),
           );
@@ -666,7 +751,7 @@ function BrowserSessionStream({
             reconnect_attempts: reconnectAttemptsRef.current,
           });
         }
-      });
+      }
     }
     void connect();
 
@@ -719,6 +804,31 @@ function BrowserSessionStream({
     };
   }, [onStreamStateChange]);
 
+  // Cleared on commit, not on the frame message: the frame paints a beat later, and
+  // clearing first lets the header read "Starting browser…" in between.
+  useEffect(() => {
+    if (
+      isReady &&
+      lostConnectionRef.current &&
+      streamImgToken !== closedAtTokenRef.current
+    ) {
+      lostConnectionRef.current = false;
+      setLostConnection(false);
+    }
+  }, [isReady, streamImgToken]);
+
+  // Redialling a connection that had shown frames, with none on screen now.
+  const reconnecting = lostConnection && !isReady && !isStopped;
+  useEffect(() => {
+    onReconnectingChange?.(reconnecting);
+  }, [reconnecting, onReconnectingChange]);
+
+  useEffect(() => {
+    return () => {
+      onReconnectingChange?.(false);
+    };
+  }, [onReconnectingChange]);
+
   useEffect(() => {
     settingsStore.setIsUsingABrowser(isReady);
     settingsStore.setBrowserSessionId(isReady ? browserSessionId : null);
@@ -737,7 +847,7 @@ function BrowserSessionStream({
     enableUrlInput &&
     recordingDemonstration &&
     !startUrlHintDismissed &&
-    (currentUrl === "" || currentUrl === "about:blank");
+    noWebsite;
   if (isReady) {
     const streamView = (
       <InteractiveStreamView
@@ -747,10 +857,13 @@ function BrowserSessionStream({
         userIsControlling={userIsControlling}
         setUserIsControlling={setUserIsControlling}
         inputReady={inputReady}
+        inputOutage={showControlButtons || autoControl ? inputOutage : null}
         containerRef={containerRef}
         showControlButtons={showControlButtons && !demonstrating}
         handlers={handlers}
-        currentUrl={currentUrl}
+        currentUrl={autoControl && noWebsite ? "" : currentUrl}
+        urlPlaceholder={autoControl ? "Type a web address" : undefined}
+        focusUrl={autoControl && !hadWebsite.current}
         centered={centered}
         onNavigate={enableUrlInput ? handleStreamNavigate : undefined}
         navigateError={
@@ -798,7 +911,7 @@ function BrowserSessionStream({
     );
   }
 
-  return <StreamStatusPanel diagnostic={diagnostic} />;
+  return placeholder ?? <StreamStatusPanel diagnostic={diagnostic} />;
 }
 
 export { BrowserSessionStream };

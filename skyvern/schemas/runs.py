@@ -257,7 +257,7 @@ class TaskRunRequest(BaseModel):
     webhook_url: str | None = Field(
         default=None,
         description=WEBHOOK_URL_DOC_STRING,
-        examples=["https://my-site.com/webhook"],
+        examples=["https://your-server.example.com/webhook"],
     )
     totp_identifier: str | None = Field(
         default=None,
@@ -917,6 +917,9 @@ class TaskRunListItem(BaseModel):
     created_by: str | None = Field(default=None, description="ID of the user who started the run")
     requested_by: str | None = Field(
         default=None, description="ID of the user who asked Ember to start the run, when Ember started it"
+    )
+    failure_reason: str | None = Field(
+        default=None, description="Why the run failed before it started. Null for a run that started"
     )
     searchable_text: str | None = Field(default=None, exclude=True)
 

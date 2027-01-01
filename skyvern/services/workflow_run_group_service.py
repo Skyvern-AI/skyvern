@@ -63,6 +63,7 @@ LOG = structlog.get_logger()
 
 DISPATCH_GRACE = timedelta(minutes=10)
 MAX_DISPATCH_ATTEMPTS = 3
+SHUTDOWN_GRACE = timedelta(seconds=10)
 # ponytail: a fixed settle window, because a group child records no "worker stopped" signal (it has no attempt row).
 # It outlasts the longest step that ignores a cancel (a code block); a worker slower than that can still overlap.
 CHILD_STOP_SETTLE = timedelta(seconds=settings.CODE_BLOCK_EXECUTION_TIMEOUT_SECONDS + 60)
@@ -793,6 +794,17 @@ def _spawn(coroutine: Coroutine[Any, Any, None]) -> None:
     task = asyncio.create_task(coroutine, context=contextvars.Context())
     _background_tasks.add(task)
     task.add_done_callback(_background_tasks.discard)
+
+
+async def finish_started_advances() -> None:
+    # Recovery can only fail a child whose dispatch was cut between the flip and the executor, so a worker that is
+    # shutting down lets it through first.
+    try:
+        async with asyncio.timeout(SHUTDOWN_GRACE.total_seconds()):
+            while _background_tasks:
+                await asyncio.wait(_background_tasks)
+    except TimeoutError:
+        LOG.warning("Workflow run group advance still running at shutdown", advances=len(_background_tasks))
 
 
 def schedule_advance_after_terminal(workflow_run: WorkflowRun) -> None:

@@ -8,7 +8,7 @@ or the console log.
 Downloads are browser-level in CDP: ``Browser.downloadWillBegin`` and ``Browser.downloadProgress``
 arrive with no session id, so they are subscribed once on the connection and routed to a page by the
 frame id they carry. Chrome names the artifact by GUID rather than by filename, which is why the
-suggested name is carried separately and why the existing listener re-adds the extension.
+suggested name is carried separately and why the existing listener renames the file.
 """
 
 from __future__ import annotations

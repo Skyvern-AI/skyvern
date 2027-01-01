@@ -19,6 +19,7 @@ import {
 import { useToast } from "@/components/ui/use-toast";
 import { AutoResizingTextarea } from "@/components/AutoResizingTextarea/AutoResizingTextarea";
 import { useCredentialGetter } from "@/hooks/useCredentialGetter";
+import { isMaskedValue } from "@/routes/workflows/workflowRun/secretMarkers";
 import { containsHttpUrl } from "@/util/httpUrl";
 import { cn } from "@/util/utils";
 import {
@@ -189,7 +190,7 @@ function PushTotpCodeForm({
       className={cn("space-y-4", className)}
       autoComplete="off"
     >
-      <div className="space-y-1">
+      <div className="space-y-1" hidden={isMaskedValue(defaultIdentifier)}>
         <Label htmlFor="totp-identifier-input">Identifier</Label>
         <Input
           id="totp-identifier-input"
@@ -213,6 +214,7 @@ function PushTotpCodeForm({
               ? "Paste the full email body or magic link"
               : "Paste the full email/SMS body or the 6-digit code"
           }
+          autoFocus={Boolean(defaultIdentifier)}
           value={content}
           onChange={(event) => {
             setContent(event.target.value);

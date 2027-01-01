@@ -1,4 +1,5 @@
 import { useWorkflowPermanentId } from "@/routes/workflows/WorkflowPermanentIdContext";
+import { useTemplateEditStore } from "@/store/TemplateEditStore";
 
 import { useGlobalWorkflowsQuery } from "./useGlobalWorkflowsQuery";
 
@@ -8,14 +9,16 @@ export function useIsGlobalWorkflow(): boolean {
   return useGlobalWorkflowStatus() ?? false;
 }
 
-// undefined until the global-workflows list loads; a failed load reads as
-// not global.
+// undefined until the global-workflows list loads; a failed load, and an agent
+// whose owner opened it for editing, read as not global.
 export function useGlobalWorkflowStatus(): boolean | undefined {
   const workflowPermanentId = useWorkflowPermanentId();
-  const { data: globalWorkflows, isPending } = useGlobalWorkflowsQuery();
-  if (isPending) return undefined;
+  const { data: globalWorkflows } = useGlobalWorkflowsQuery();
+  const editedTemplateId = useTemplateEditStore((s) => s.workflowPermanentId);
+  if (!globalWorkflows) return undefined;
   return Boolean(
-    globalWorkflows?.some(
+    workflowPermanentId !== editedTemplateId &&
+    globalWorkflows.some(
       (w) => w.workflow_permanent_id === workflowPermanentId,
     ),
   );

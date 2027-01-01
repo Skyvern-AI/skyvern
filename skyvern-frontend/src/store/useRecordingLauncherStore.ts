@@ -26,8 +26,11 @@ export type DemonstrationStatus = {
 
 type RecordingLauncherState = {
   startDemonstration: ((options?: StartDemonstrationOptions) => void) | null;
+  // The server's reason when it records no demonstrations here at all. Without one, a start may only have to wait.
+  demonstrationUnavailableReason: string | undefined;
   setStartDemonstration: (
     launcher: ((options?: StartDemonstrationOptions) => void) | null,
+    unavailableReason?: string,
   ) => void;
   // Counts starts that were refused or failed before a recording opened, so a caller waiting on one can stop waiting.
   demonstrationStartFailures: number;
@@ -40,7 +43,11 @@ type RecordingLauncherState = {
 export const useRecordingLauncherStore = create<RecordingLauncherState>(
   (set) => ({
     startDemonstration: null,
-    setStartDemonstration: (startDemonstration) => set({ startDemonstration }),
+    demonstrationUnavailableReason: undefined,
+    setStartDemonstration: (
+      startDemonstration,
+      demonstrationUnavailableReason,
+    ) => set({ startDemonstration, demonstrationUnavailableReason }),
     demonstrationStartFailures: 0,
     demonstrationBrowserSessionId: null,
     demonstrationRecordingBrowserSessionId: null,

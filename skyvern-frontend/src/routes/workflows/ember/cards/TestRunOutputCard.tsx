@@ -18,7 +18,8 @@ import type { EmberProposalRunFacts } from "../emberTypes";
 type RunOutput = EmberProposalRunFacts["outputs"][number];
 
 function isEmptyValue(value: unknown): boolean {
-  if (value === null || value === undefined || value === "") return true;
+  if (value === null || value === undefined) return true;
+  if (typeof value === "string") return value.trim() === "";
   if (Array.isArray(value)) return value.length === 0;
   if (typeof value === "object") return Object.keys(value).length === 0;
   return false;
@@ -78,6 +79,14 @@ function resultFields(value: unknown): Array<[string, unknown]> {
   return Object.entries(value).filter(([, item]) => !isEmptyValue(item));
 }
 
+// eslint-disable-next-line react-refresh/only-export-components
+export function showsRunOutput(facts: EmberProposalRunFacts): boolean {
+  return (
+    facts.available &&
+    facts.outputs.some(({ value }) => resultFields(value).length > 0)
+  );
+}
+
 function fieldName(key: string): string {
   const words = key.replace(/_/g, " ").trim();
   return words.length === 0 ? key : words[0]!.toUpperCase() + words.slice(1);
@@ -91,10 +100,12 @@ function Fields({
   emphasized: boolean;
 }) {
   return (
-    <dl className="grid grid-cols-[auto_minmax(0,1fr)] gap-x-3 gap-y-1 text-xs">
+    <dl className="grid grid-cols-[fit-content(50%)_minmax(0,1fr)] gap-x-3 gap-y-1 text-xs">
       {fields.map(([key, item]) => (
         <React.Fragment key={key}>
-          <dt className="text-muted-foreground">{fieldName(key)}</dt>
+          <dt className="text-muted-foreground [overflow-wrap:anywhere]">
+            {fieldName(key)}
+          </dt>
           <dd
             className={`min-w-0 font-mono [overflow-wrap:anywhere] ${
               emphasized ? "text-foreground" : "text-muted-foreground"

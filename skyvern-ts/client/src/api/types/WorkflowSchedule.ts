@@ -18,6 +18,8 @@ export interface WorkflowSchedule {
     temporal_schedule_id?: string;
     name?: string;
     description?: string;
+    /** Pause this recurring schedule when a run cannot start because the organization is out of credits. The refused run stays in history, and no further run starts until the schedule is enabled again. Off by default. Self-hosted Skyvern has no credits, so this never pauses a schedule there. */
+    pause_on_credits_exhausted?: boolean;
     /** Who the schedule runs as; null for schedules created before owners were recorded. */
     created_by?: string;
     created_at: string;

@@ -7,6 +7,7 @@ import {
   isIntegrationActionNode,
   schemaType,
   type IntegrationCatalogEntryWithActions,
+  type JsonSchema,
 } from "./IntegrationActionNode/types";
 
 export function catalogActionForNode(
@@ -42,6 +43,44 @@ export function catalogActionForNode(
   return found ?? builtIn;
 }
 
+// How many lists deep the picker reaches: an email's fields, and its attachments' fields.
+const MAX_LIST_DEPTH = 2;
+
+// The first item of a list comes before the list, field by field, because a step usually needs one value.
+function fieldRows(
+  properties: Record<string, JsonSchema>,
+  defs: Record<string, JsonSchema> | undefined,
+  path: string,
+  items: string[] = [],
+): Array<{ key: string; label: string; detail?: string | null }> {
+  return Object.entries(properties).flatMap(([name, raw]) => {
+    const field = fieldSchema(raw, defs);
+    const isList = schemaType(field) === "array";
+    const item =
+      isList && field.items ? fieldSchema(field.items, defs) : undefined;
+    const example = field.examples?.[0];
+    const place = items.map((title) => `first ${title}`).join(", ");
+    const prefix =
+      place && `${place.charAt(0).toUpperCase()}${place.slice(1)}: `;
+    return [
+      ...(item?.properties && items.length < MAX_LIST_DEPTH
+        ? fieldRows(item.properties, defs, `${path}.${name}[0]`, [
+            ...items,
+            item.title?.toLowerCase() ?? "item",
+          ])
+        : []),
+      {
+        key: `${path}.${name}`,
+        label: `${prefix}${fieldLabel(name, field)}${isList ? " (list)" : ""}`,
+        detail:
+          example == null
+            ? field.description
+            : `e.g. ${typeof example === "object" ? JSON.stringify(example) : String(example)}`,
+      },
+    ];
+  });
+}
+
 export function outputRowsForKey(
   key: string,
   node: AppNode | undefined,
@@ -63,36 +102,10 @@ export function outputRowsForKey(
       ? [{ key, group, label: schema.title }]
       : [{ key, label: key }];
   return [
-    ...Object.entries(schema.properties).flatMap(([name, raw]) => {
-      const field = fieldSchema(raw, schema.$defs);
-      const example = field.examples?.[0];
-      const first =
-        schemaType(field) === "array"
-          ? Object.entries(field.items?.properties ?? {})[0]
-          : undefined;
-      return [
-        ...(first
-          ? [
-              {
-                key: `${key}.${name}[0].${first[0]}`,
-                group,
-                label: `First item: ${fieldLabel(first[0], first[1])}`,
-              },
-            ]
-          : []),
-        {
-          key: `${key}.${name}`,
-          group,
-          label:
-            fieldLabel(name, field) +
-            (schemaType(field) === "array" ? " (list)" : ""),
-          detail:
-            example == null
-              ? field.description
-              : `e.g. ${typeof example === "object" ? JSON.stringify(example) : String(example)}`,
-        },
-      ];
-    }),
+    ...fieldRows(schema.properties, schema.$defs, key).map((row) => ({
+      ...row,
+      group,
+    })),
     { key, group, label: "Whole output", detail: "every field, as one value" },
   ];
 }

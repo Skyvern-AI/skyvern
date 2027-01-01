@@ -2,7 +2,7 @@ from __future__ import annotations
 
 from collections.abc import Sequence
 from dataclasses import dataclass
-from typing import Any, Literal, NotRequired
+from typing import Any, Literal
 
 from typing_extensions import TypedDict
 
@@ -48,8 +48,8 @@ def resolve_connection_reference(connections: Sequence[OrgConnection], reference
 
 
 def listed_connection_ids(tool_activity: Sequence[dict[str, Any]]) -> set[str]:
-    """Active connections in this turn's latest `list_integrations` result, plus every connection
-    `read_google_sheet` opened a sheet through."""
+    """Connections that were active when this turn's `list_integrations` calls last returned them, plus every
+    connection `read_google_sheet` opened a sheet through."""
     opened = {
         connection_id
         for activity in tool_activity
@@ -57,18 +57,14 @@ def listed_connection_ids(tool_activity: Sequence[dict[str, Any]]) -> set[str]:
         for connection_id in activity["opened_connection_ids"]
         if isinstance(connection_id, str)
     }
-    listing = next(
-        (activity for activity in reversed(tool_activity) if activity.get("tool") == "list_integrations"), {}
-    )
-    integrations = listing.get("integrations")
-    listed = {
-        connection_id
-        for integration in (integrations if isinstance(integrations, list) else [])
-        if isinstance(integration, dict)
-        and integration.get("state") == STATE_ACTIVE
-        and isinstance((connection_id := integration.get("connection_id")), str)
+    states = {
+        connection_id: integration.get("state")
+        for activity in tool_activity
+        if activity.get("tool") == "list_integrations" and isinstance(activity.get("integrations"), list)
+        for integration in activity["integrations"]
+        if isinstance(integration, dict) and isinstance((connection_id := integration.get("connection_id")), str)
     }
-    return listed | opened
+    return {connection_id for connection_id, state in states.items() if state == STATE_ACTIVE} | opened
 
 
 class ConnectionCardPayload(TypedDict):
@@ -78,6 +74,3 @@ class ConnectionCardPayload(TypedDict):
     scopeProfile: str | None
     requiredScopes: list[str]
     reconnectConnectionId: str | None
-    credentialBackends: list[Literal["native", "nango"]]
-    # Set when the step runs only on a Connected Gmail account, which a Google sign-in account cannot stand in for.
-    connectedGmailOnly: NotRequired[bool]

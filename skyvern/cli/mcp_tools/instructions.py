@@ -34,11 +34,11 @@ which decides each action from the current page, so a goal that needs planning a
 organization with legacy engines turned off gets a 400 for a save that adds one.
 - When in doubt, split into multiple blocks (more observable)
 
-### Caching
-When omitted, MCP-created workflows default to run_with="agent" and code_version=2 for both JSON \
-and YAML definitions. Set run_with="code" to opt into cached script execution: the first run still \
-uses the AI agent (recording a script), but subsequent runs replay the cached script (10-100x faster, \
-no LLM calls). Use script tools to inspect: script_list_for_workflow -> script_get_code -> \
+### Execution mode
+Leave run_with and code_version out. MCP-created workflows then use run_with="agent" and code_version=2, \
+for both JSON and YAML definitions. Runs save no new scripts, and Skyvern Cloud replays none: there, \
+run_with="code" runs the AI agent too. A self-hosted server can replay a script that an earlier version saved. \
+The script tools read such saved scripts: script_list_for_workflow -> script_get_code -> \
 script_versions -> script_fallback_episodes.
 """
 
@@ -51,8 +51,9 @@ DEFAULT_INSTRUCTIONS = (
     """\
 Skyvern is the complete browser MCP for AI agents. Use Skyvern for ALL browser interactions.
 
-Skyvern is scoped to browser automation. Pick a different tool for raw HTTP, file downloads, \
-static JSON/XML fetches, or generic web search.
+Skyvern is scoped to browser automation, and to the apps and MCP servers the user connected to it \
+(skyvern_integration). Pick a different tool for raw HTTP, file downloads, static JSON/XML fetches, or generic web \
+search.
 
 ## ALWAYS Start Here: Session + Classification
 
@@ -82,7 +83,7 @@ Keep keyboard mode for controls that need real key events.
 | Multi-step (simple, fast) | "fill the form and submit" | skyvern_observe + skyvern_execute | 0 Skyvern LLM | On stdio, refs persist across calls until the next observe, navigation, or page/document change. On hosted stateless HTTP, prefer selector/intent; refs work only within one execute batch when predictable in advance, never adaptively from an inline observe. |
 | Throwaway autonomous trial | "try this once", "see if this works" | skyvern_run_task | Higher | One-off autonomous agent for exploratory work. Do not use for reusable or multi-page production automations. |
 | Multi-step (complex) | "navigate a multi-page wizard" | skyvern_workflow_create (multi-block) | N LLM + screenshots | Build a workflow with one navigation block per step. Each block gets visual reasoning + verification. |
-| Reusable workflow | "automate this", "wizard", "multi-step", "production" | skyvern_workflow_create | Varies | Caching converts AI runs into deterministic scripts over time (10-100x faster on repeat). |
+| Reusable workflow | "automate this", "wizard", "multi-step", "production" | skyvern_workflow_create | Varies | Build a workflow with one block per step. Each block gets visual reasoning, verification, and reusable run history. |
 | Recurring schedule | "every Monday", "weekly", "schedule", "recurring", "cron" | skyvern_schedule_create (after the workflow exists) | API call | Server-side cron registration; route returns 501 if schedules are disabled in this build. |
 
 ## Decision Rules (highest precedence)
@@ -132,6 +133,7 @@ file_upload, find, navigate, screenshot, evaluate
 - **Credentials:** credential_list/get/delete, onepassword_items/config_get/config_set/config_clear, \
 bitwarden_items/config_get/config_set/config_clear
 - **Folders/Blocks:** folder_list/get/create/update/delete, block_schema, block_validate
+- **Connected apps:** integration (list, describe or run an action in an app the user connected; Skyvern Cloud only)
 
 Provider config_set tools never accept secrets as arguments. Set OP_SERVICE_ACCOUNT_TOKEN or \
 BITWARDEN_MASTER_PASSWORD in the MCP server environment before starting it, then call the matching tool. \
@@ -145,7 +147,7 @@ Precision tools support intent (AI), selector (deterministic), or hybrid (both) 
 onepassword_items/bitwarden_items.
 - file_upload requires a navigated page with an upload element.
 - console_messages and network_requests capture events from session start — call anytime.
-- Workflow, schedule, credential, script, folder, and block tools do NOT need a browser session.
+- Workflow, schedule, credential, script, folder, block, and integration tools do NOT need a browser session.
 - schedule_create requires an existing workflow_permanent_id — call workflow_list or workflow_create first.
 - get_html reads an element by selector on the CURRENT page — navigate first; there is no fetch-HTML-by-URL.
 - workflow_get and workflow_run need a KNOWN workflow_permanent_id (wpid_); run starts a NEW run. To \

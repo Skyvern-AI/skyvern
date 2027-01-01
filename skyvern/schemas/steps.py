@@ -42,6 +42,13 @@ class StepPageDom(BaseModel):
     reason: str | None = None
 
 
+class PageStillLoading(BaseModel):
+    """A code step went on after these seconds although these requests of its page had no answer."""
+
+    seconds: float
+    requests: list[str] = []
+
+
 class AgentStepOutput(BaseModel):
     """
     Output of the agent step, this is recorded in the database.
@@ -63,6 +70,7 @@ class AgentStepOutput(BaseModel):
     # Digests of the normalized files already present when the failing action began.
     target_site_download_baseline: list[str] | None = Field(default=None, exclude=True)
     instruction_failure: bool = Field(default=False, exclude=True)
+    page_still_loading: PageStillLoading | None = Field(default=None, exclude=True)
     # Task V3 turn steps only: how long the turn's model call took (retries included) and what it called.
     llm_seconds: float | None = None
     tool_calls: list[StepToolCall] | None = None
@@ -119,6 +127,8 @@ class AgentStepOutput(BaseModel):
             output["instruction_failure"] = True
         if "start_url_site_failure_status" in self.model_fields_set:
             output["start_url_site_failure_status"] = self.start_url_site_failure_status
+        if self.page_still_loading is not None:
+            output["page_still_loading"] = self.page_still_loading.model_dump()
         return output
 
     @model_serializer(mode="wrap")

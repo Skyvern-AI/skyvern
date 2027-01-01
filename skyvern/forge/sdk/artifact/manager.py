@@ -8,7 +8,7 @@ import zlib
 from collections import defaultdict
 from dataclasses import dataclass, field
 from datetime import UTC, datetime, timedelta
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, cast
 from urllib.parse import urlencode
 
 import structlog
@@ -19,7 +19,12 @@ from skyvern.config import settings
 from skyvern.forge import app
 from skyvern.forge.sdk.api.files import create_named_temporary_file
 from skyvern.forge.sdk.artifact.har_encryption import open_retrieved_artifact, seal_har
-from skyvern.forge.sdk.artifact.models import Artifact, ArtifactType, LogEntityType
+from skyvern.forge.sdk.artifact.models import (
+    ALWAYS_STORED_ARTIFACT_TYPES,
+    Artifact,
+    ArtifactType,
+    LogEntityType,
+)
 from skyvern.forge.sdk.artifact.signing import (
     ARTIFACT_URL_EXPIRY_SECONDS,
     ParsedArtifactContentUrl,
@@ -35,7 +40,6 @@ from skyvern.forge.sdk.core import skyvern_context
 from skyvern.forge.sdk.db.id import generate_artifact_id
 from skyvern.forge.sdk.db.models import ArtifactModel
 from skyvern.forge.sdk.encrypt.files import ArtifactDecryptionError
-from skyvern.forge.sdk.experimentation.har_file_encryption import har_file_encryption_enabled
 from skyvern.forge.sdk.models import Step
 from skyvern.forge.sdk.schemas.ai_suggestions import AISuggestion
 from skyvern.forge.sdk.schemas.task_v2 import TaskV2, Thought
@@ -43,11 +47,11 @@ from skyvern.forge.sdk.schemas.workflow_runs import WorkflowRunBlock
 from skyvern.forge.sdk.services.artifact_reference_access import check_run_artifact_reference
 from skyvern.forge.sdk.services.request_reads import note_shared_artifact_links
 from skyvern.utils.run_data_scrub import (
-    credential_shape_scrub_inputs,
-    redacted_value_scrub_inputs,
+    StoredCopyScrub,
     scrub_run_bytes,
     scrub_run_bytes_sync,
     scrub_stored_copies_of_entries,
+    stored_copy_scrub,
 )
 
 if TYPE_CHECKING:
@@ -122,6 +126,10 @@ def _bundling_enabled() -> bool:
     return bool(settings.ARTIFACT_CONTENT_HMAC_KEYRING)
 
 
+def _may_store(organization_id: str | None, artifact_type: ArtifactType) -> bool:
+    return artifact_type in ALWAYS_STORED_ARTIFACT_TYPES or app.AGENT_FUNCTION.may_record_runs(organization_id)
+
+
 @dataclass
 class ArtifactBatchData:
     """
@@ -185,10 +193,8 @@ class StepArchiveAccumulator:
     # *after* bulk_create_artifacts() so the artifact row always exists first.
     pending_action_screenshot_updates: list[tuple[str, str, str]] = field(default_factory=list)
     # (organization_id, action_id, artifact_id)
-    # filename -> (artifact_type, placeholder ids) of entries whose credential shape scrub runs at flush, off the loop.
-    pending_stored_copy_scrubs: dict[str, tuple[ArtifactType, frozenset[str], frozenset[str] | None]] = field(
-        default_factory=dict
-    )
+    # Entries whose stored-copy scrubs run at flush, off the event loop.
+    pending_stored_copy_scrubs: dict[str, StoredCopyScrub] = field(default_factory=dict)
 
 
 def _configured_name(organization_id: str, run_id: str, checksum: str | None, source_path: str | None) -> str | None:
@@ -321,11 +327,14 @@ class ArtifactManager:
         file_size: int | None = None,
         data: bytes | None = None,
         path: str | None = None,
-    ) -> str:
+    ) -> str | None:
+        """Returns None, with no row and no file, when the organization stores no artifacts of this type."""
         if data is None and path is None:
             raise ValueError("Either data or path must be provided to create an artifact.")
         if data and path:
             raise ValueError("Both data and path cannot be provided to create an artifact.")
+        if not _may_store(organization_id, artifact_type):
+            return None
 
         context = skyvern_context.current()
         if not workflow_run_id and context:
@@ -346,7 +355,9 @@ class ArtifactManager:
 
         if data is not None:
             data = await scrub_run_bytes(artifact_type, data, workflow_run_id=workflow_run_id)
-            file_size = len(data)
+            if artifact_type == ArtifactType.HAR and settings.SKYVERN_ENCRYPT_HAR_FILES:
+                data = await asyncio.to_thread(seal_har, data, organization_id=organization_id, uri=uri)
+            file_size = len(cast(bytes, data))
 
         if file_size is None:
             file_size = _safe_file_size_from_path(path)
@@ -384,7 +395,7 @@ class ArtifactManager:
         data: bytes | None = None,
         path: str | None = None,
         file_extension: str | None = None,
-    ) -> str:
+    ) -> str | None:
         artifact_id = generate_artifact_id()
         uri = app.STORAGE.build_uri(
             organization_id=step.organization_id, artifact_id=artifact_id, step=step, artifact_type=artifact_type
@@ -423,7 +434,7 @@ class ArtifactManager:
         data: bytes | None = None,
         path: str | None = None,
         upload_key: str | None = None,
-    ) -> str:
+    ) -> str | None:
         artifact_id = generate_artifact_id()
         uri = app.STORAGE.build_log_uri(
             organization_id=organization_id,
@@ -643,7 +654,7 @@ class ArtifactManager:
         artifact_type: ArtifactType,
         filename: str,
         data: bytes,
-    ) -> str:
+    ) -> str | None:
         """Upload browser-session file data and record an artifact row.
 
         Except for action logs, rows are idempotent on ``(browser_session_id, uri, artifact_type)``.
@@ -669,6 +680,8 @@ class ArtifactManager:
             except FileNotFoundError:
                 pass
 
+        if uri is None:
+            return None
         return await self._create_browser_session_artifact(
             organization_id=organization_id,
             browser_session_id=browser_session_id,
@@ -684,7 +697,7 @@ class ArtifactManager:
         organization_id: str,
         browser_session_id: str,
         event: "ActionLogEvent",
-    ) -> str:
+    ) -> str | None:
         return await self.create_browser_session_data_artifact(
             organization_id=organization_id,
             browser_session_id=browser_session_id,
@@ -748,7 +761,7 @@ class ArtifactManager:
         artifact_type: ArtifactType,
         data: bytes | None = None,
         path: str | None = None,
-    ) -> str:
+    ) -> str | None:
         artifact_id = generate_artifact_id()
         uri = app.STORAGE.build_thought_uri(
             organization_id=thought.organization_id,
@@ -776,7 +789,7 @@ class ArtifactManager:
         artifact_type: ArtifactType,
         data: bytes | None = None,
         path: str | None = None,
-    ) -> str:
+    ) -> str | None:
         artifact_id = generate_artifact_id()
         uri = app.STORAGE.build_task_v2_uri(
             organization_id=task_v2.organization_id,
@@ -834,7 +847,9 @@ class ArtifactManager:
         data: bytes | None = None,
         path: str | None = None,
         file_extension: str | None = None,
-    ) -> str:
+    ) -> str | None:
+        if not _may_store(workflow_run_block.organization_id, artifact_type):
+            return None
         artifact_id, _ = await self._create_workflow_run_block_artifact_internal(
             workflow_run_block=workflow_run_block,
             artifact_type=artifact_type,
@@ -903,7 +918,7 @@ class ArtifactManager:
         artifact_type: ArtifactType,
         data: bytes | None = None,
         path: str | None = None,
-    ) -> str:
+    ) -> str | None:
         artifact_id = generate_artifact_id()
         uri = app.STORAGE.build_ai_suggestion_uri(
             organization_id=ai_suggestion.organization_id,
@@ -950,7 +965,7 @@ class ArtifactManager:
             script_version=script_version,
             file_path=file_path,
         )
-        return await self._create_artifact(
+        await self._create_artifact(
             aio_task_primary_key=f"{script_id}_{script_version}",
             artifact_id=artifact_id,
             artifact_type=ArtifactType.SCRIPT_FILE,
@@ -959,6 +974,7 @@ class ArtifactManager:
             file_size=len(data),
             data=data,
         )
+        return artifact_id
 
     async def bulk_create_artifacts(
         self,
@@ -991,6 +1007,17 @@ class ArtifactManager:
         Returns:
             List of artifact IDs
         """
+        request = BulkArtifactCreationRequest(
+            artifacts=[
+                artifact_data
+                for artifact_data in request.artifacts
+                if _may_store(
+                    artifact_data.artifact_model.organization_id,
+                    ArtifactType(artifact_data.artifact_model.artifact_type),
+                )
+            ],
+            primary_key=request.primary_key,
+        )
         if not request.artifacts:
             return []
 
@@ -1005,7 +1032,14 @@ class ArtifactManager:
                     artifact_data.data,
                     workflow_run_id=artifact_data.artifact_model.workflow_run_id,
                 )
-                artifact_data.artifact_model.file_size = len(artifact_data.data)
+                if artifact_type == ArtifactType.HAR and settings.SKYVERN_ENCRYPT_HAR_FILES:
+                    artifact_data.data = await asyncio.to_thread(
+                        seal_har,
+                        artifact_data.data,
+                        organization_id=artifact_data.artifact_model.organization_id,
+                        uri=artifact_data.artifact_model.uri,
+                    )
+                artifact_data.artifact_model.file_size = len(cast(bytes, artifact_data.data))
 
         # Extract models for bulk insert
         artifact_models = [artifact_data.artifact_model for artifact_data in request.artifacts]
@@ -1270,6 +1304,9 @@ class ArtifactManager:
         task_v2: TaskV2 | None = None,
         ai_suggestion: AISuggestion | None = None,
     ) -> BulkArtifactCreationRequest | None:
+        owner = step or task_v2 or thought or ai_suggestion
+        if owner and not _may_store(owner.organization_id, artifact_type):
+            return None
         if step:
             return self._prepare_step_artifacts(
                 step=step,
@@ -1729,7 +1766,9 @@ class ArtifactManager:
         workflow_run_id: str | None,
         workflow_run_block_id: str | None,
         run_id: str | None,
-    ) -> StepArchiveAccumulator:
+    ) -> StepArchiveAccumulator | None:
+        if not _may_store(step.organization_id, ArtifactType.STEP_ARCHIVE):
+            return None
         if step.step_id not in self._step_archives:
             context = skyvern_context.current()
             self._step_archives[step.step_id] = StepArchiveAccumulator(
@@ -1758,12 +1797,11 @@ class ArtifactManager:
         acc.entries[filename] = scrub_run_bytes_sync(
             artifact_type, data, workflow_run_id=acc.workflow_run_id, defer_stored_copy_scrubs=True
         )
-        redacted_values = redacted_value_scrub_inputs(artifact_type, acc.workflow_run_id)
-        placeholder_ids = credential_shape_scrub_inputs(artifact_type, acc.workflow_run_id)
-        if placeholder_ids is None and not redacted_values:
+        scrub = stored_copy_scrub(artifact_type, acc.workflow_run_id)
+        if scrub is None:
             acc.pending_stored_copy_scrubs.pop(filename, None)
         else:
-            acc.pending_stored_copy_scrubs[filename] = (artifact_type, redacted_values, placeholder_ids)
+            acc.pending_stored_copy_scrubs[filename] = scrub
         # Deduplicate by filename — update in place if it already exists
         for i, (_, fn, existing_id) in enumerate(acc.member_types):
             if fn == filename:
@@ -1788,6 +1826,8 @@ class ArtifactManager:
     ) -> None:
         """Accumulate scrape artifacts into the step archive (replaces 6 individual S3 PUTs)."""
         acc = self._get_or_create_step_archive(step, workflow_run_id, workflow_run_block_id, run_id)
+        if acc is None:
+            return
         self._add_to_step_archive(acc, "scrape.html", html, ArtifactType.HTML_SCRAPE)
         self._add_to_step_archive(acc, "id_css_map.json", id_css_map, ArtifactType.VISIBLE_ELEMENTS_ID_CSS_MAP)
         self._add_to_step_archive(acc, "id_frame_map.json", id_frame_map, ArtifactType.VISIBLE_ELEMENTS_ID_FRAME_MAP)
@@ -1819,6 +1859,8 @@ class ArtifactManager:
         (llm_prompt_0.txt, llm_prompt_1.txt, …) instead of silently overwriting each other.
         """
         acc = self._get_or_create_step_archive(step, workflow_run_id, workflow_run_block_id, run_id)
+        if acc is None:
+            return
         idx = acc.llm_call_count
         if hashed_href_map is not None:
             self._add_to_step_archive(acc, f"hashed_href_map_{idx}.json", hashed_href_map, ArtifactType.HASHED_HREF_MAP)
@@ -1848,12 +1890,16 @@ class ArtifactManager:
     ) -> None:
         """Accumulate an HTML_ACTION into the step archive (replaces 1 individual S3 PUT per action)."""
         acc = self._get_or_create_step_archive(step, workflow_run_id, workflow_run_block_id, run_id)
+        if acc is None:
+            return
         action_idx = sum(1 for k in acc.entries if k.startswith("html_action_"))
         filename = f"html_action_{action_idx}.html"
         self._add_to_step_archive(acc, filename, html_action, ArtifactType.HTML_ACTION)
 
-    def accumulate_html_scrape_to_archive(self, step: Step, html: bytes) -> str:
+    def accumulate_html_scrape_to_archive(self, step: Step, html: bytes) -> str | None:
         acc = self._get_or_create_step_archive(step, None, None, None)
+        if acc is None:
+            return None
         return self._add_to_step_archive(acc, "scrape.html", html, ArtifactType.HTML_SCRAPE)
 
     def accumulate_screenshot_to_step_archive(
@@ -1868,9 +1914,11 @@ class ArtifactManager:
         """Accumulate screenshots into the step archive (replaces 1 individual S3 PUT per screenshot).
 
         Returns the pre-generated artifact_ids so callers can immediately link DB foreign keys
-        (e.g. action.screenshot_artifact_id) before the archive is flushed.
+        (e.g. action.screenshot_artifact_id) before the archive is flushed. Empty when nothing is stored.
         """
         acc = self._get_or_create_step_archive(step, workflow_run_id, workflow_run_block_id, run_id)
+        if acc is None:
+            return []
         prefix = _SCREENSHOT_PREFIX_MAP.get(artifact_type, "screenshot_action")
         artifact_ids: list[str] = []
         for screenshot_bytes in screenshots:
@@ -2092,8 +2140,8 @@ class ArtifactManager:
     async def _flush_step_archive_unbundled(self, accumulator: StepArchiveAccumulator) -> None:
         """Persist each accumulated entry as its own storage object + ArtifactModel row.
 
-        No STEP_ARCHIVE parent — the ZIP doesn't exist in this mode. Storage
-        PUTs are sequenced; the member count per step is small (typically < 20).
+        No parent archive row and no ZIP. Storage PUTs are sequenced;
+        the member count per step is small (typically < 20).
         """
         await self._scrub_pending_stored_copies(accumulator)
         step = accumulator.step
@@ -2145,11 +2193,11 @@ class ArtifactManager:
         workflow_run_block_id: str | None = None,
         run_id: str | None = None,
     ) -> None:
-        """Build and upload a task-level cleanup archive (HAR, console log, trace, final screenshot).
+        """Store the browser console log as its own file. Bundle the HAR and trace in one archive when enabled.
 
         entries maps filename → (ArtifactType, raw_bytes).
         """
-        if not entries:
+        if not entries or not _may_store(step.organization_id, ArtifactType.TASK_ARCHIVE):
             return
 
         context = skyvern_context.current()
@@ -2186,6 +2234,21 @@ class ArtifactManager:
                 )
             return
 
+        console_log = StepArchiveAccumulator(
+            step=step,
+            workflow_run_id=resolved_workflow_run_id,
+            workflow_run_block_id=resolved_workflow_run_block_id,
+            run_id=resolved_run_id,
+        )
+        for filename, (artifact_type, data) in entries.items():
+            if artifact_type == ArtifactType.BROWSER_CONSOLE_LOG:
+                console_log.entries[filename] = await scrub_run_bytes(artifact_type, data, resolved_workflow_run_id)
+                console_log.member_types.append((artifact_type, filename, generate_artifact_id()))
+        try:
+            await self._flush_step_archive_unbundled(console_log)
+        except Exception:
+            LOG.error("Failed to store the browser console log", step_id=step.step_id, exc_info=True)
+
         archive_artifact_id = generate_artifact_id()
         archive_uri = app.STORAGE.build_uri(
             organization_id=step.organization_id,
@@ -2212,24 +2275,21 @@ class ArtifactManager:
         zip_entries = {
             filename: await scrub_run_bytes(artifact_type, data, workflow_run_id=archive_artifact.workflow_run_id)
             for filename, (artifact_type, data) in entries.items()
+            if artifact_type != ArtifactType.BROWSER_CONSOLE_LOG
         }
-        has_har = any(artifact_type == ArtifactType.HAR for artifact_type, _ in entries.values())
-        sealing = has_har and settings.SKYVERN_ENCRYPT_HAR_FILES and await har_file_encryption_enabled()
-        if has_har and settings.SKYVERN_ENCRYPT_HAR_FILES and not sealing:
-            LOG.warning(
-                "HAR stored unsealed: HAR_FILE_ENCRYPTION did not resolve on", archive_artifact_id=archive_artifact_id
-            )
-        if sealing:
+        if settings.SKYVERN_ENCRYPT_HAR_FILES:
             for filename, (artifact_type, _) in entries.items():
-                if artifact_type == ArtifactType.HAR:
-                    try:
-                        zip_entries[filename] = await asyncio.to_thread(
-                            seal_har, zip_entries[filename], organization_id=step.organization_id, uri=archive_uri
-                        )
-                    except Exception:
-                        # Never store a HAR in the clear once sealing is on; keep the rest of the archive.
-                        LOG.error("Failed to seal HAR; dropping it from the task archive", exc_info=True)
-                        del zip_entries[filename]
+                if artifact_type != ArtifactType.HAR:
+                    continue
+                try:
+                    zip_entries[filename] = await asyncio.to_thread(
+                        seal_har, zip_entries[filename], organization_id=step.organization_id, uri=archive_uri
+                    )
+                except Exception:
+                    LOG.exception("Failed to seal HAR; dropping it from the task archive")
+                    del zip_entries[filename]
+        if not zip_entries:
+            return
         zip_bytes = await asyncio.to_thread(self._build_zip, zip_entries)
         await app.STORAGE.store_artifact(archive_artifact, zip_bytes)
 

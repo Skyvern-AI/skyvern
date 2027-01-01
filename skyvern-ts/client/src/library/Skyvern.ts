@@ -210,7 +210,20 @@ export class Skyvern extends SkyvernClient {
             LOG.info("Launched new cloud browser session", { browser_session_id: browserSession.browser_session_id });
         }
 
-        return this._connectToCloudBrowserSession(browserSession);
+        try {
+            return await this._connectToCloudBrowserSession(browserSession);
+        } catch (error) {
+            // The caller never gets this session, so nobody else would close it.
+            try {
+                await this.closeBrowserSession(browserSession.browser_session_id);
+            } catch (closeError) {
+                LOG.warn("Could not close the new cloud browser session", {
+                    browser_session_id: browserSession.browser_session_id,
+                    error: String(closeError),
+                });
+            }
+            throw error;
+        }
     }
 
     /**

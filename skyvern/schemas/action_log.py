@@ -14,6 +14,7 @@ from skyvern.utils.typed_value_policy import typed_text_looks_secret
 # Deliberate private import: the action log must scrub URLs exactly like synthesis does,
 # without forking the scrubber or modifying the copilot module.
 from skyvern.utils.url_validators import scrub_url_for_code_literal
+from skyvern.webeye.actions.key_names import TYPED_CHARACTER, key_writes_character
 
 ACTION_LOG_SCHEMA_VERSION: Literal[1] = 1
 ACTION_LOG_ALLOWED_TOOLS: frozenset[str] = frozenset(
@@ -223,11 +224,17 @@ def _scrub_action_log_string(value: str) -> str:
     return _REDACTED if typed_text_looks_secret(value) else value
 
 
+def _scrub_action_log_value(tool: str, value: str) -> str:
+    if tool == "skyvern_press_key" and key_writes_character(value):
+        return TYPED_CHARACTER
+    return _scrub_action_log_string(value)
+
+
 def sanitize_action_log_event(event: ActionLogEvent) -> ActionLogEvent:
     return event.model_copy(
         update={
             "selector": _scrub_action_log_selector(event.selector) if event.selector is not None else None,
-            "value": _scrub_action_log_string(event.value) if event.value is not None else None,
+            "value": _scrub_action_log_value(event.tool, event.value) if event.value is not None else None,
             "source_url": _scrub_action_log_url(event.source_url) if event.source_url is not None else None,
             "artifact_ref": _scrub_action_log_string(event.artifact_ref) if event.artifact_ref is not None else None,
         }

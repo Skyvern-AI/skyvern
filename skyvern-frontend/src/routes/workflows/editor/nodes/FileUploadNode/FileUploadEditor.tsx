@@ -306,7 +306,6 @@ function FileUploadEditorBody({
               value={googleCredentialId ?? ""}
               onChange={(value) => update({ googleCredentialId: value })}
               requiredScopes={GOOGLE_DRIVE_STEP_SCOPES}
-              showEmail
             />
           </div>
           <div className="space-y-2">

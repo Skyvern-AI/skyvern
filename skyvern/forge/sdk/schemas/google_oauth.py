@@ -4,6 +4,7 @@ from typing import Literal
 from pydantic import BaseModel, Field, computed_field, field_validator
 
 STATE_ACTIVE = "active"
+DEFAULT_CREDENTIAL_NAME = "Default"
 GOOGLE_GMAIL_SEND_SCOPE = "https://www.googleapis.com/auth/gmail.send"
 
 
@@ -108,7 +109,7 @@ class GoogleOAuthCredentialBase(BaseModel):
     @computed_field  # type: ignore[prop-decorator]
     @property
     def gmail_organize_upgrade_ready(self) -> bool:
-        return self.state == STATE_ACTIVE and bool(self.google_subject)
+        return bool(self.google_subject)
 
     @computed_field  # type: ignore[prop-decorator]
     @property
@@ -117,6 +118,7 @@ class GoogleOAuthCredentialBase(BaseModel):
 
 
 class GoogleOAuthCredentialResponse(BaseModel):
+    is_reconnect: bool = False
     credential: GoogleOAuthCredentialBase
     app_origin: str | None = None
 
@@ -134,7 +136,7 @@ class GoogleOAuthCredentialListResponse(BaseModel):
 
 class CreateGoogleOAuthAuthorizeRequest(BaseModel):
     redirect_uri: str = Field(..., description="Redirect URI the consent flow will return to")
-    credential_name: str = Field(default="Default", description="Human-readable name for this credential")
+    credential_name: str = Field(default=DEFAULT_CREDENTIAL_NAME, description="Human-readable name for this credential")
     scope_profile: str | None = Field(
         default=None,
         description="Google OAuth scope profile to request: a key of GOOGLE_OAUTH_SCOPE_PROFILES in "

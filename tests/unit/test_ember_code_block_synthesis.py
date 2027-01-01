@@ -1142,6 +1142,7 @@ class TestActionSynthesis:
                 role="button",
             ),
             _interaction("press_key", key="", source_url="https://example.com/results"),
+            _interaction("press_key", key="a character", source_url="https://example.com/results"),
         ]
 
         result = synthesize_code_block(trajectory, strict_selectors=True)
@@ -1210,11 +1211,15 @@ class TestActionSynthesis:
                     key="Enter",
                     role="textbox",
                     accessible_name="Search",
-                )
+                ),
+                _interaction("press_key", selector="#agree", key=" ", role="checkbox"),
+                _interaction("press_key", selector="#list", key="Shift+ ", role="listbox"),
             ]
         )
         assert result is not None
         assert 'await page.get_by_role("textbox", name="Search").press("Enter")' in result.code
+        assert 'await page.locator("#agree").press("Space")' in result.code
+        assert 'await page.locator("#list").press("Shift+Space")' in result.code
 
     def test_press_key_waits_for_observed_control_readiness(self) -> None:
         result = synthesize_code_block(
@@ -1447,6 +1452,7 @@ class TestStepEmission:
             _interaction("select_option", selector="#size"),
             _interaction("click"),
             _interaction("press_key", key=""),
+            _interaction("press_key", selector="#lookup", key="a character"),
         ]
         block = synthesize_code_block(trajectory)
         assert block is not None

@@ -1,0 +1,183 @@
+[
+  {
+    "id": "docket_clerk",
+    "kind": "Operations",
+    "name": "Docket clerk",
+    "works_in": "Works on court websites and your case calendar",
+    "card": [
+      "Checks court dockets",
+      "Downloads new orders",
+      "Flags hearing changes"
+    ],
+    "lines": [
+      {
+        "heading": "does",
+        "text": "Every weekday at 8:00 AM, compare each public court docket with the last entry in the firm's case system"
+      },
+      {
+        "heading": "does",
+        "text": "Download new orders and save them under the matching case number in the firm's portal"
+      },
+      {
+        "heading": "does",
+        "text": "Compare dates stated in each order with the case calendar and send proposed changes to the attorney"
+      },
+      {
+        "heading": "asks_first",
+        "text": "Before adding or moving a confirmed deadline"
+      },
+      {
+        "heading": "never",
+        "text": "Calculate a legal deadline from a rule"
+      },
+      {
+        "heading": "never",
+        "text": "Submit court documents"
+      }
+    ]
+  },
+  {
+    "id": "records_retrieval_specialist",
+    "kind": "Operations",
+    "name": "Records retrieval specialist",
+    "works_in": "Works in your case files and provider portals",
+    "card": [
+      "Requests treatment records",
+      "Tracks missing date ranges",
+      "Indexes bills by provider"
+    ],
+    "lines": [
+      {
+        "heading": "does",
+        "text": "Check signed releases in the firm's case system and draft requests for the approved treatment dates on each provider's website"
+      },
+      {
+        "heading": "does",
+        "text": "When the attorney approves a request, submit it through the provider portal and save its receipt in the case file"
+      },
+      {
+        "heading": "does",
+        "text": "Every Tuesday, check provider portals for outstanding requests and record each follow-up date in the case file"
+      },
+      {
+        "heading": "does",
+        "text": "Download returned records, index bills by provider and flag gaps in treatment dates for the paralegal"
+      },
+      {
+        "heading": "asks_first",
+        "text": "Before sending a request or agreeing to a records fee"
+      },
+      {
+        "heading": "never",
+        "text": "Sign a client's release"
+      },
+      {
+        "heading": "never",
+        "text": "Decide which records prove a claim"
+      }
+    ]
+  },
+  {
+    "id": "legal_billing_specialist",
+    "kind": "Finance",
+    "name": "Legal billing specialist",
+    "works_in": "Works in your billing system and client portals",
+    "card": [
+      "Checks attorney rates",
+      "Uploads client invoices",
+      "Tracks rejected bills"
+    ],
+    "lines": [
+      {
+        "heading": "does",
+        "text": "Compare each draft invoice with the client's portal rules for matter numbers, timekeepers and approved rates"
+      },
+      {
+        "heading": "does",
+        "text": "Upload the approved bill to the matching client portal and save its submission receipt in the billing record"
+      },
+      {
+        "heading": "does",
+        "text": "Every morning, check rejected bills on client sites and email the timekeeper the disputed entry and rejection reason"
+      },
+      {
+        "heading": "asks_first",
+        "text": "Before submitting a bill or resubmitting a correction"
+      },
+      {
+        "heading": "never",
+        "text": "Change time worked or agree to a write-off"
+      }
+    ]
+  },
+  {
+    "id": "conflicts_analyst",
+    "kind": "Compliance",
+    "name": "Conflicts analyst",
+    "works_in": "Works in your intake system and case database",
+    "card": [
+      "Checks new client names",
+      "Looks up related companies",
+      "Lists possible conflicts"
+    ],
+    "lines": [
+      {
+        "heading": "does",
+        "text": "Read the intake form and list clients, opposing parties and known aliases in the firm's search screen"
+      },
+      {
+        "heading": "does",
+        "text": "Check company names against state business records and add previous names to the search list"
+      },
+      {
+        "heading": "does",
+        "text": "Search open and closed matters for each name and prepare a report with case numbers and matching parties"
+      },
+      {
+        "heading": "asks_first",
+        "text": "Before sharing search results beyond the reviewing attorney"
+      },
+      {
+        "heading": "never",
+        "text": "Clear a conflict or accept a client"
+      }
+    ]
+  },
+  {
+    "id": "litigation_paralegal",
+    "kind": "Operations",
+    "name": "Litigation paralegal",
+    "works_in": "Works in case folders and your document portal",
+    "card": [
+      "Indexes discovery files",
+      "Spots missing pages",
+      "Builds exhibit lists"
+    ],
+    "lines": [
+      {
+        "heading": "does",
+        "text": "Read the documents in each new discovery folder and build an index with filenames, dates and document numbers"
+      },
+      {
+        "heading": "does",
+        "text": "Compare the numbered pages with the sender's index in the folder and flag missing or repeated ranges"
+      },
+      {
+        "heading": "does",
+        "text": "Match attorney-selected documents in the case portal to their index entries and prepare a draft exhibit list"
+      },
+      {
+        "heading": "asks_first",
+        "text": "Before sharing any documents or finalizing an exhibit list"
+      },
+      {
+        "heading": "never",
+        "text": "Decide what is privileged"
+      },
+      {
+        "heading": "never",
+        "text": "Release evidence to another party"
+      }
+    ]
+  }
+]

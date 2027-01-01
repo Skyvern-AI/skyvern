@@ -3,18 +3,19 @@ import time
 import structlog
 
 from skyvern.config import settings
+from skyvern.exceptions import SkyvernHTTPException
 from skyvern.forge import app
 from skyvern.forge.sdk.schemas.debug_sessions import DebugSession
 from skyvern.forge.sdk.schemas.persistent_browser_sessions import PersistentBrowserSession
 from skyvern.schemas.browser_session_kind import BrowserSessionKind
-from skyvern.schemas.proxy_location import runtime_proxy_location
+from skyvern.schemas.proxy_location import ProxyLocation, runtime_proxy_location
 from skyvern.webeye.persistent_session_errors import BrowserSessionCreditAdmissionRefusal
 
 LOG = structlog.get_logger()
 
 
 async def create_debug_browser_session(
-    *, organization_id: str, user_id: str, workflow_permanent_id: str
+    *, organization_id: str, user_id: str, workflow_permanent_id: str, proxy_session_id: str | None = None
 ) -> PersistentBrowserSession:
     # Look up the workflow's proxy_location so the debug session browser
     # uses the same proxy region the user configured on the workflow.
@@ -22,7 +23,9 @@ async def create_debug_browser_session(
         workflow_permanent_id=workflow_permanent_id,
         organization_id=organization_id,
     )
-    proxy_location = runtime_proxy_location(workflow.proxy_location)
+    proxy_location = (
+        ProxyLocation.RESIDENTIAL_ISP if proxy_session_id else runtime_proxy_location(workflow.proxy_location)
+    )
 
     browser_start_started_at = time.monotonic()
     try:
@@ -30,6 +33,7 @@ async def create_debug_browser_session(
             organization_id=organization_id,
             timeout_minutes=settings.DEBUG_SESSION_TIMEOUT_MINUTES,
             proxy_location=proxy_location,
+            proxy_session_id=proxy_session_id,
             workflow_permanent_id=workflow_permanent_id,
             wait_for_startup=settings.ENV != "local",
             needs_live_view=True,
@@ -46,7 +50,11 @@ async def create_debug_browser_session(
             workflow_permanent_id=workflow_permanent_id,
         )
         raise
-    except Exception:
+    except Exception as exc:
+        if isinstance(exc, SkyvernHTTPException) and app.AGENT_FUNCTION.is_fixed_ip_browser_session_incompatibility(
+            exc
+        ):
+            raise
         LOG.exception(
             "Debug session browser startup failed",
             organization_id=organization_id,

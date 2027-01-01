@@ -10,14 +10,21 @@ import { MICROSOFT_MAIL_ORGANIZE_SCOPES } from "@/util/microsoftScopes";
 import { useToast } from "@/components/ui/use-toast";
 import { buildOAuthRedirectUri } from "@/routes/integrations/googleOAuth";
 import { googleOAuthPopupAuthorizeUrl } from "@/routes/integrations/googleOAuthPopup";
+import { useConnectOnWebsite } from "./useConnectOnWebsite";
 import { useCredentialGetter } from "./useCredentialGetter";
 import {
   hasMicrosoftOAuthCredentialScopes,
   isMicrosoftOAuthCredentialActive,
+  microsoftAccountConnectedToast,
   microsoftCredentialsWithActionFit,
   MICROSOFT_MAIL_REQUIRED_SCOPES,
   useMicrosoftOAuthCredentials,
 } from "./useMicrosoftOAuthCredentials";
+import {
+  addedMailPermission,
+  useMicrosoftReconnectPolicy,
+  useSharesMicrosoftAccounts,
+} from "./useMicrosoftReconnectPolicy";
 
 const CHANNEL = "skyvern:microsoft-oauth-popup-result";
 const POPUP_KEY = "skyvern:microsoft-oauth-popup";
@@ -73,10 +80,11 @@ export function useMicrosoftConnectInPlace(
   const queryClient = useQueryClient();
   const credentialGetter = useCredentialGetter();
   const { toast } = useToast();
+  const connectOnWebsite = useConnectOnWebsite();
   const pending = useRef<{
     state: string;
     credentialId?: string;
-    scopeProfile: MicrosoftOAuthScopeProfile;
+    requiredScopes: readonly string[];
   } | null>(null);
   const attempt = useRef(0);
   const channelReady = useRef(false);
@@ -85,6 +93,14 @@ export function useMicrosoftConnectInPlace(
   const closeTimer = useRef<ReturnType<typeof setInterval> | null>(null);
   const failureTimer = useRef<ReturnType<typeof setTimeout> | null>(null);
   const [waiting, setWaiting] = useState(false);
+  const [unconfirmed, setUnconfirmed] = useState<{
+    credential: MicrosoftOAuthCredential;
+    scopeProfile: MicrosoftOAuthScopeProfile;
+    requiredScopes: readonly string[];
+  } | null>(null);
+  const reconnectPolicy = useMicrosoftReconnectPolicy();
+  const sharesAccounts = useRef(false);
+  sharesAccounts.current = useSharesMicrosoftAccounts();
   callback.current = onConnected;
   reconnectUnavailable.current = onReconnectUnavailable;
 
@@ -122,7 +138,7 @@ export function useMicrosoftConnectInPlace(
           result.credentialId !== pending.current.credentialId)
       )
         return;
-      const { scopeProfile } = pending.current;
+      const { requiredScopes, credentialId: reconnectedId } = pending.current;
       pending.current = null;
       const credentialId = result.credentialId;
       const currentAttempt = attempt.current;
@@ -140,12 +156,7 @@ export function useMicrosoftConnectInPlace(
           if (
             credential &&
             isMicrosoftOAuthCredentialActive(credential) &&
-            hasMicrosoftOAuthCredentialScopes(
-              credential,
-              scopeProfile === "outlook_mail_organize"
-                ? MICROSOFT_MAIL_ORGANIZE_SCOPES
-                : MICROSOFT_MAIL_REQUIRED_SCOPES,
-            )
+            hasMicrosoftOAuthCredentialScopes(credential, requiredScopes)
           ) {
             await queryClient.cancelQueries({
               queryKey: ["microsoftOAuthCredentials"],
@@ -161,16 +172,22 @@ export function useMicrosoftConnectInPlace(
                 query.queryKey[1] !== "includeEmail" ||
                 query.queryKey.length > 2,
             });
+            if (
+              sharesAccounts.current &&
+              credential.is_shared &&
+              !reconnectedId
+            )
+              toast(microsoftAccountConnectedToast(true));
             callback.current(credentialId, credential);
           } else {
             toast({
-              title: "Could not verify the connected Outlook account",
+              title: "Could not verify the connected Microsoft account",
               variant: "destructive",
             });
           }
         } catch {
           toast({
-            title: "Could not verify the connected Outlook account",
+            title: "Could not verify the connected Microsoft account",
             variant: "destructive",
           });
         }
@@ -186,10 +203,12 @@ export function useMicrosoftConnectInPlace(
     };
   }, [credentialGetter, queryClient, toast]);
 
-  const connect = async (
-    credentialId?: string,
-    scopeProfile: MicrosoftOAuthScopeProfile = "outlook_mail",
+  const start = async (
+    credentialId: string | undefined,
+    scopeProfile: MicrosoftOAuthScopeProfile,
+    requiredScopes: readonly string[],
   ) => {
+    if (connectOnWebsite("Microsoft")) return;
     if (!channelReady.current) {
       toast({
         title: "Microsoft sign-in is unavailable in this browser",
@@ -233,7 +252,14 @@ export function useMicrosoftConnectInPlace(
         setWaiting(false);
         return;
       }
-      pending.current = { state: response.state, credentialId, scopeProfile };
+      pending.current = {
+        state: response.state,
+        credentialId,
+        requiredScopes:
+          scopeProfile === "outlook_mail_organize"
+            ? MICROSOFT_MAIL_ORGANIZE_SCOPES
+            : requiredScopes,
+      };
       const authorizeUrl = googleOAuthPopupAuthorizeUrl(
         response.authorize_url,
         response.state,
@@ -268,5 +294,35 @@ export function useMicrosoftConnectInPlace(
       popup.close();
     }
   };
-  return { connect, waiting };
+  const connect = async (
+    credential?: MicrosoftOAuthCredential,
+    scopeProfile: MicrosoftOAuthScopeProfile = "outlook_mail",
+    requiredScopes: readonly string[] = MICROSOFT_MAIL_REQUIRED_SCOPES,
+  ) => {
+    if (credential && reconnectPolicy(credential, scopeProfile) === "confirm") {
+      setUnconfirmed({ credential, scopeProfile, requiredScopes });
+      return;
+    }
+    await start(credential?.id, scopeProfile, requiredScopes);
+  };
+  return {
+    connect,
+    waiting,
+    // Props for SharedMailboxPermissionDialog, which every caller renders.
+    confirmation: {
+      permission:
+        unconfirmed &&
+        addedMailPermission(unconfirmed.credential, unconfirmed.scopeProfile),
+      onCancel: () => setUnconfirmed(null),
+      onConfirm: () => {
+        if (!unconfirmed) return;
+        setUnconfirmed(null);
+        void start(
+          unconfirmed.credential.id,
+          unconfirmed.scopeProfile,
+          unconfirmed.requiredScopes,
+        );
+      },
+    },
+  };
 }

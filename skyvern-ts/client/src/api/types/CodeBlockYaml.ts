@@ -12,9 +12,10 @@ export interface CodeBlockYaml {
     ignore_workflow_system_prompt?: boolean;
     next_loop_on_failure?: boolean;
     code: string;
-    /** Maps each error code to the condition it reports. Raising ErrorCode("<code>", "<reason>") with a listed code ends the block terminated, and the run too unless the block continues on failure, with the code as the failure reason; an unlisted code or any other exception ends it failed */
+    /** Maps each error code to the condition it reports. Raising ErrorCode("<code>", "<reason>") with a listed code ends the block terminated, and the run too unless the block continues on failure, with the code as the failure reason; an unlisted code or any other exception the code raises ends it failed. None of these starts AI fallback. With AI fallback on, a browser action that fails uncaught in a block with a prompt does: AI takes over the page and tries to finish that goal, except in test runs from the editor or Ember */
     error_code_mapping?: Record<string, string | undefined>;
     parameter_keys?: string[];
+    /** Give every code block a `prompt`: its plain-language goal and any point where it must stop, shown as the block's Goal in the editor. With AI fallback on, when a browser action in the code fails uncaught, an AI agent takes over on the live page and follows it; without it, AI fallback cannot start and the block fails. Test runs from the editor or Ember never start AI fallback */
     prompt?: string;
     steps?: Skyvern.CodeBlockStepYaml[];
     /** JSON schema of the object this block's return produces; keys match the return keys; null when the block returns nothing */
@@ -25,6 +26,8 @@ export interface CodeBlockYaml {
     goal_needs_regeneration?: boolean;
     /** True when a person edited this block's code in the editor's code field since the Goal was last confirmed, so the Goal may no longer describe the code. Set by the editor; a value Ember submits is ignored in favour of the stored one */
     code_edited_by_hand?: boolean;
+    /** True when this block's code waits until the page has loaded before it reads the page or acts on it: up to 5 seconds after the page last changed, at most 30 seconds in one call. Set by Ember on code that it writes; a value Ember submits is ignored */
+    waits_for_page?: boolean;
     /** 2FA Verification URL: a webhook the worker asks, ahead of email/SMS sources, when otp() or credential.otp() waits for a code and when credential.magic_link(page) waits for a sign-in link, which it opens in the page. A poll whose webhook request errors skips the email/SMS sources. One URL serves every such call in the block; the helpers take no URL argument */
     totp_verification_url?: string;
 }

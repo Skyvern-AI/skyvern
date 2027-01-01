@@ -100,6 +100,7 @@ from skyvern.utils.secret_scrub import clear_session_scrub_values
 from skyvern.webeye.actions.action_types import ActionType
 from skyvern.webeye.actions.actions import Action, ActionStatus
 from skyvern.webeye.utils.captcha_solver import ChallengeOutcome, ChallengeStatus
+from skyvern.webeye.utils.challenge_signature import ChallengeRefusal, LandedPage, TurnstileState
 from tests.unit.ember_test_helpers import make_stub_html_artifact
 
 
@@ -3020,6 +3021,8 @@ async def test_completed_missing_output_complete_fact_packet_reaches_ordinary_re
         workflow_definition_sha256=None,
         credits_used=0,
         cached_credits_used=0,
+        started_at=None,
+        finished_at=None,
     )
     block = WorkflowRunBlock(
         workflow_run_block_id="wrb_completed_missing_output",
@@ -4893,7 +4896,7 @@ def test_a_not_solved_run_hands_the_model_the_recovery_levers_and_no_submission_
     assert packet["challenge"]["solver_result"] == "not_solved"
     assert packet["challenge"]["solver_attempted"] is True
     assert {"captcha_solver", "human_interaction"} <= {lever["mechanism"] for lever in packet["levers"]}
-    assert any("the solver's own report that it cleared nothing" in notice for notice in packet["challenge_notices"])
+    assert any("the solver's own report that it has no confirmed" in notice for notice in packet["challenge_notices"])
     assert packet["run"]["status"] == "failed"
     assert packet["failure"]["block_status"] == "failed"
     assert packet["registered_outputs"] == []
@@ -5641,9 +5644,19 @@ def test_the_update_lever_is_read_from_the_workflow_the_run_executed_not_a_later
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize(("vendor", "status"), [("datadome", "unsolved"), ("perimeterx", "unsupported")])
+@pytest.mark.parametrize(
+    ("vendor", "status", "landed_on"),
+    [
+        ("datadome", "unsolved", None),
+        ("perimeterx", "unsupported", None),
+        ("cloudflare", "absent", LandedPage("https://app.example/denied", 403, after_click=True)),
+        ("cloudflare", "absent", LandedPage("https://app.example/denied", 403, after_click=True, same_page=False)),
+        ("cloudflare", "absent", LandedPage("https://app.example/denied", 403, after_click=True, same_page=True)),
+        ("cloudflare", "absent", LandedPage("https://app.example/denied", None, after_click=True, unread=True)),
+    ],
+)
 async def test_a_build_test_that_met_a_hard_block_hands_the_model_the_solver_receipt(
-    monkeypatch: pytest.MonkeyPatch, vendor: str, status: str
+    monkeypatch: pytest.MonkeyPatch, vendor: str, status: str, landed_on: LandedPage | None
 ) -> None:
     receipt = ChallengeOutcome(
         ChallengeStatus(status),
@@ -5652,14 +5665,15 @@ async def test_a_build_test_that_met_a_hard_block_hands_the_model_the_solver_rec
         "challenged",
         attempts=("vendor_handler:challenged",),
         unread=("frame_scan",),
+        landed_on=landed_on,
     ).receipt()
     rows = [
         Action(
             action_type=ActionType.SOLVE_CAPTCHA,
-            status=ActionStatus.failed,
+            status=ActionStatus.completed if landed_on else ActionStatus.failed,
             task_id="tsk_probe",
             step_id="stp_probe",
-            response="CodeBlockCaptchaError",
+            response="false" if landed_on else "CodeBlockCaptchaError",
             output={"code_line": 3, "challenge": receipt},
         ),
         Action(
@@ -5710,11 +5724,19 @@ async def test_a_build_test_that_met_a_hard_block_hands_the_model_the_solver_rec
     )
 
     packet = sanitize_tool_result_for_llm("run_blocks_and_collect_debug", result)["data"][BUILD_TEST_PACKET_KEY]
-    assert packet["challenge"]["solver_receipt"] == receipt
+    assert packet["challenge"]["solver_receipt"] == {key: value for key, value in receipt.items() if value is not None}
     notices = " ".join(packet["challenge_notices"])
     assert vendor in notices
     assert status in notices
     assert "`vendor_handler:challenged`" in notices and "`frame_scan`" in notices
+    landing = ("solver clicked a checkbox", "`https://app.example/denied`")
+    assert [fact in notices for fact in landing] == [landed_on is not None] * 2
+    unread = landed_on.unread if landed_on else None
+    assert ("HTTP status `403`" in notices) is (unread is False)
+    assert ("which the solver could not check" in notices) is (unread is True)
+    same_page = landed_on.same_page if landed_on else None
+    assert ("which stayed the same" in notices) is (same_page is True)
+    assert ("The challenge was gone" in notices) is (same_page is False)
 
 
 _PX_UNSOLVED = ChallengeOutcome(
@@ -5761,8 +5783,7 @@ def test_the_packet_and_the_notice_read_the_same_governing_receipt(
     contract = _solver_contract(_ctx(), result)
 
     packet_receipt = contract.challenge.solver_receipt if contract.challenge is not None else None
-    assert (packet_receipt.model_dump(mode="json") if packet_receipt else None) == expected
-    assert attempt.get("receipt") == expected
+    assert packet_receipt == solver_receipt(attempt.get("receipt")) == solver_receipt(expected)
 
 
 def test_a_passed_run_reports_no_receipt_even_when_a_tolerated_block_met_a_hard_block() -> None:
@@ -5806,6 +5827,9 @@ def test_a_shared_solver_receipt_reads_back_whole_when_the_writer_adds_a_key(sta
         "challenged",
         attempts=("vendor_handler:challenged", "extension:found_none"),
         unread=("presence_probe",),
+        landed_on=LandedPage("https://app.example/denied", 403, after_click=True),
+        turnstiles=(TurnstileState("cf-chl-widget-0", refusal=ChallengeRefusal(400, "110200")),),
+        other_captchas=("a reCAPTCHA",),
     ).receipt()
 
     receipt = solver_receipt({**written, "added_by_a_later_writer": "x"})

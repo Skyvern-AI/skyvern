@@ -11,6 +11,7 @@ from typing import TYPE_CHECKING, Any
 from rich.panel import Panel
 from rich.prompt import Confirm
 
+from skyvern.constants import DEFAULT_MAX_STEPS_PER_RUN_FOR_ORGANIZATION
 from skyvern.forge import app
 from skyvern.forge.sdk.core import security
 from skyvern.forge.sdk.db.enums import OrganizationAuthTokenType
@@ -62,7 +63,7 @@ async def get_or_create_local_organization(database: Any | None = None) -> Organ
         organization = await database.organizations.create_organization(
             organization_name=SKYVERN_LOCAL_ORG,
             domain=SKYVERN_LOCAL_DOMAIN,
-            max_steps_per_run=10,
+            max_steps_per_run=DEFAULT_MAX_STEPS_PER_RUN_FOR_ORGANIZATION,
             max_retries_per_step=3,
         )
         api_key = _create_local_access_token(
@@ -286,7 +287,7 @@ def setup_mcp(
             browser_remote_debugging_url=browser_remote_debugging_url,
         )
 
-    if Confirm.ask("Would you like to set up MCP integration for Windsurf?", default=True):
+    if Confirm.ask("Would you like to set up MCP integration for Devin Desktop (formerly Windsurf)?", default=True):
         setup_windsurf(
             api_key=None,
             dry_run=False,

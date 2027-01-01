@@ -9,6 +9,7 @@ from unittest.mock import AsyncMock
 import pytest
 
 from skyvern.exceptions import BROWSER_CONNECTION_LOST_ERROR_CODE
+from skyvern.forge.agent_functions import AgentFunction
 from skyvern.forge.sdk.core import skyvern_context
 from skyvern.forge.sdk.core.skyvern_context import SkyvernContext
 from skyvern.forge.sdk.schemas.task_v2 import TaskV2Status
@@ -73,6 +74,7 @@ async def test_taskv2_block_forwards_browser_connection_fields_to_child(
     )
 
     fake_app = SimpleNamespace(
+        AGENT_FUNCTION=AgentFunction(),
         DATABASE=SimpleNamespace(
             organizations=SimpleNamespace(get_organization=AsyncMock(return_value=organization)),
             workflow_runs=SimpleNamespace(
@@ -123,7 +125,7 @@ async def test_taskv2_block_forwards_browser_connection_fields_to_child(
     monkeypatch.setattr(
         TaskV2Block,
         "get_workflow_run_context",
-        lambda self, workflow_run_id: SimpleNamespace(credential_totp_identifiers={}),
+        lambda self, workflow_run_id: SimpleNamespace(credential_totp_identifiers={}, awaited_run_ids=set()),
     )
     monkeypatch.setattr(TaskV2Block, "format_potential_template_parameters", lambda self, _: None)
 
@@ -192,6 +194,7 @@ async def test_taskv2_block_reports_a_child_browser_loss_from_the_child_run_entr
     )
     update_block = AsyncMock()
     fake_app = SimpleNamespace(
+        AGENT_FUNCTION=AgentFunction(),
         DATABASE=SimpleNamespace(
             organizations=SimpleNamespace(get_organization=AsyncMock(return_value=SimpleNamespace())),
             workflow_runs=SimpleNamespace(
@@ -230,7 +233,7 @@ async def test_taskv2_block_reports_a_child_browser_loss_from_the_child_run_entr
     monkeypatch.setattr(
         TaskV2Block,
         "get_workflow_run_context",
-        lambda self, workflow_run_id: SimpleNamespace(credential_totp_identifiers={}),
+        lambda self, workflow_run_id: SimpleNamespace(credential_totp_identifiers={}, awaited_run_ids=set()),
     )
     monkeypatch.setattr(TaskV2Block, "format_potential_template_parameters", lambda self, _: None)
     monkeypatch.setattr(TaskV2Block, "record_output_parameter_value", AsyncMock())
@@ -405,6 +408,7 @@ def _nested_rows(
         workflow_id="wf_child", workflow_permanent_id="wpid_child", title="child", workflow_definition=None
     )
     fake_app = SimpleNamespace(
+        AGENT_FUNCTION=AgentFunction(),
         DATABASE=SimpleNamespace(
             organizations=SimpleNamespace(get_organization=AsyncMock(return_value=organization)),
             workflow_runs=SimpleNamespace(
@@ -454,7 +458,7 @@ def _nested_rows(
     monkeypatch.setattr(
         TaskV2Block,
         "get_workflow_run_context",
-        lambda self, workflow_run_id: SimpleNamespace(credential_totp_identifiers={}),
+        lambda self, workflow_run_id: SimpleNamespace(credential_totp_identifiers={}, awaited_run_ids=set()),
     )
     monkeypatch.setattr(TaskV2Block, "format_potential_template_parameters", lambda self, _: None)
 

@@ -1,3 +1,6 @@
+import { useFeatureFlag } from "@/hooks/useFeatureFlag";
+import { DESKTOP_MACHINES_FLAG } from "@/util/featureFlags";
+
 import type { EmberDemonstrationDesktopStep } from "./emberTypes";
 
 // The Skyvern desktop app injects this handler into its own window; in a browser it is missing.
@@ -14,6 +17,17 @@ function desktopHandler(): DesktopHandler | null {
 
 function canRecordMac(): boolean {
   return desktopHandler() !== null;
+}
+
+// A demonstration here can show any app on this Mac, so its text can't say "in the browser".
+function useDemonstratesComputer(): boolean {
+  return useFeatureFlag(DESKTOP_MACHINES_FLAG) === true && canRecordMac();
+}
+
+function demonstrateTaskHint(demonstratesComputer: boolean): string {
+  return demonstratesComputer
+    ? "Show Ember how"
+    : "Show Ember how in the browser";
 }
 
 async function callDesktop<T>(action: string): Promise<T> {
@@ -45,4 +59,11 @@ async function stopMacRecording(): Promise<EmberDemonstrationDesktopStep[]> {
   return (await callDesktop<MacSteps>("stopRecordMac")).steps ?? [];
 }
 
-export { canRecordMac, startMacRecording, stopMacRecording, takeMacSteps };
+export {
+  canRecordMac,
+  demonstrateTaskHint,
+  startMacRecording,
+  stopMacRecording,
+  takeMacSteps,
+  useDemonstratesComputer,
+};

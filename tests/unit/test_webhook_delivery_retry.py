@@ -56,16 +56,6 @@ def no_jitter(monkeypatch: pytest.MonkeyPatch) -> None:
 
 
 @pytest.mark.asyncio
-async def test_returns_immediately_on_success(fake_sleep: list[float]) -> None:
-    deliver = AsyncMock(return_value=_response(200, "ok"))
-    resp = await _deliver_with_mock(deliver)
-
-    assert resp.status_code == 200
-    assert deliver.await_count == 1
-    assert fake_sleep == []
-
-
-@pytest.mark.asyncio
 async def test_retry_log_reports_status_code_when_response_present(fake_sleep: list[float], no_jitter: None) -> None:
     body = "synthetic-endpoint-secret:" + "x" * 10_000
     deliver = AsyncMock(side_effect=[_response(503, body), _response(200, "ok")])

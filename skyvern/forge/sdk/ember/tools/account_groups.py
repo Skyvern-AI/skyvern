@@ -8,7 +8,7 @@ from collections import Counter
 from collections.abc import Awaitable, Iterable
 from datetime import UTC, datetime
 from hashlib import sha256
-from typing import Literal, TypeVar
+from typing import Any, Literal, TypeVar
 from uuid import uuid4
 
 import structlog
@@ -44,7 +44,11 @@ from skyvern.forge.sdk.ember.context import EmberContext
 from skyvern.forge.sdk.ember.cost_telemetry import exclude_workflow_block_cost
 from skyvern.forge.sdk.ember.credential_resolution import load_credentials
 from skyvern.forge.sdk.ember.proposal_accept import accept_ember_proposal
-from skyvern.forge.sdk.ember.secret_scrub import scrub_secrets_from_structure, scrub_secrets_from_text
+from skyvern.forge.sdk.ember.secret_scrub import (
+    register_recorded_new_account_passwords,
+    scrub_secrets_from_structure,
+    scrub_secrets_from_text,
+)
 from skyvern.forge.sdk.ember.tools._shared import _executable_workflow_block_labels
 from skyvern.forge.sdk.ember.tools.credentials import (
     _credential_run_approval_error,
@@ -55,6 +59,7 @@ from skyvern.forge.sdk.ember.tools.credentials import (
 )
 from skyvern.forge.sdk.ember.tools.mcp_hooks import PENDING_PROPOSAL_FACT, _chat_has_pending_proposal
 from skyvern.forge.sdk.ember.tools.run_execution import (
+    _QUOTA_UNREADABLE_NOTE,
     _RUN_RESULTS_DETAIL_CHAR_BUDGET,
     _RUN_RESULTS_PAGE_CHAR_BUDGET,
     RUN_RESULTS_MAX_ROW_KEYS,
@@ -72,6 +77,7 @@ from skyvern.forge.sdk.ember.workflow_credential_utils import (
     workflow_blocks,
     workflow_connection_refs,
 )
+from skyvern.forge.sdk.ember.workflow_yaml import named_input_sensitivities
 from skyvern.forge.sdk.schemas.credentials import Credential
 from skyvern.forge.sdk.schemas.ember import (
     EmberChat,
@@ -247,8 +253,6 @@ _SINGLE_RUN_NOTE = "The run is not tied to this turn and keeps going after it en
 _SINGLE_RUN_UNCONFIRMED = (
     "Starting the run raised an error after its run id was created, so the run may or may not exist."
 )
-
-_QUOTA_UNREADABLE_NOTE = "The account's credits could not be read just now, so no credit numbers are shown."
 
 _STATUS_NOTE = (
     "Runs execute one after another. Pending and in-progress rows have no result yet; "
@@ -1642,6 +1646,7 @@ def _point_ctx_at_saved(ctx: EmberContext, saved: Workflow) -> None:
     ctx.last_good_workflow_yaml = None
     ctx.workflow_id = saved.workflow_id
     ctx.workflow_yaml = workflow_to_authoring_yaml(saved)
+    ctx.input_sensitivities.update(named_input_sensitivities(saved.model_dump(mode="json")))
     ctx.authored_private_workflow_settings = {}
     ctx.private_workflow_settings = {}
 
@@ -1739,6 +1744,8 @@ async def _save_and_start_run(
     review: AccountGroupReview,
     workflow_run_id: str,
 ) -> SingleRunSubmission | AccountGroupRefusal:
+    from skyvern.forge.sdk.routes.agent_protocol import client_visible_workflow  # circular import
+
     # Held through dispatch, so a sibling tool call cannot publish or adopt a proposal between the recheck and the run.
     async with ctx.proposal_mutation_lock:
         checked = await _recheck_draft_save(ctx, chat_id, interaction.interaction_id, review)
@@ -1780,6 +1787,13 @@ async def _save_and_start_run(
         }
     )
     if ctx.stream is not None:
+        visible: dict[str, Any] | None = None
+        # A stale version holds another chat's change under the same number, so the editor must not take it over.
+        if failure != _SINGLE_RUN_STALE_VERSION_REFUSAL:
+            try:
+                visible = (await client_visible_workflow(saved)).model_dump(mode="json")
+            except Exception:
+                LOG.warning("Failed to read a saved Ember draft for the editor", exc_info=True)
         try:
             await ctx.stream.send(
                 {
@@ -1788,6 +1802,7 @@ async def _save_and_start_run(
                         mode="json"
                     ),
                     "continued": True,
+                    "saved_workflow": visible,
                 }
             )
         except Exception:
@@ -2277,6 +2292,7 @@ async def _final_output(ctx: EmberContext, principal: RequestPrincipal, row: Run
     value = run.outputs[key]
     row.output_state = _recorded_output_state(value)
     if row.output_state != "unavailable":
+        register_recorded_new_account_passwords(ctx, run.outputs)
         row.output = scrub_secrets_from_structure(ctx, {key: value})
     return row
 

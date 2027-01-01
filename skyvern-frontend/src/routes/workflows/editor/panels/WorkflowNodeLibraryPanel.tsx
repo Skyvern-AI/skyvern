@@ -27,7 +27,7 @@ import { usePageSlots } from "@/store/PageSlots";
 import { appRows, matchingAppActions } from "./appLibrary";
 import { LibraryApps } from "./LibraryApps";
 
-const noGmailTrigger = () => false;
+const noEmailApps = () => new Set<string>();
 
 type Props = {
   onNodeClick: (props: AddNodeProps) => void;
@@ -49,9 +49,8 @@ function WorkflowNodeLibraryPanel({ onNodeClick }: Props) {
   const enableComputerUse = useFeatureFlag(DESKTOP_MACHINES_FLAG) === true;
   const { data: integrationCatalog } =
     useIntegrationCatalogQuery<IntegrationCatalogEntryWithActions>();
-  const useHasGmailTrigger =
-    usePageSlots().useWorkflowHasGmailTrigger ?? noGmailTrigger;
-  const hasGmailTrigger = useHasGmailTrigger(useWorkflowPermanentId() ?? "");
+  const useEmailApps = usePageSlots().useWorkflowEmailApps ?? noEmailApps;
+  const emailApps = useEmailApps(useWorkflowPermanentId() ?? "");
   const [search, setSearch] = useState("");
   const inputRef = useRef<HTMLInputElement>(null);
 
@@ -145,7 +144,7 @@ function WorkflowNodeLibraryPanel({ onNodeClick }: Props) {
     const builtIn =
       found && !providerBlock ? builtInBlockFor(found.action) : null;
     const inputs =
-      hasGmailTrigger && found?.entry.id === "gmail"
+      found && emailApps.has(found.entry.id)
         ? triggerEmailInputs(found.action)
         : {};
     if (builtIn)

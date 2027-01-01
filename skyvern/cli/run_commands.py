@@ -13,6 +13,7 @@ import subprocess
 import sys
 import threading
 import time
+from contextlib import suppress
 from typing import TYPE_CHECKING, Annotated, Any, Literal, cast
 
 if TYPE_CHECKING:
@@ -35,10 +36,13 @@ from skyvern._cli_bootstrap import prepare_cli_runtime
 from skyvern.cli.commands._output import output_error
 from skyvern.cli.commands._tty import is_interactive
 from skyvern.cli.console import console
+from skyvern.cli.core.ports import get_pids_on_port
 from skyvern.cli.core.result import set_concise_responses
+from skyvern.constants import SKYVERN_DIR
 from skyvern.utils import detect_os
 from skyvern.utils.env_paths import (
     EnvIntent,
+    read_backend_env_value,
     resolve_backend_env_path,
     resolve_frontend_env_path,
 )
@@ -73,12 +77,7 @@ async def _cleanup_mcp_resources() -> None:
         try:
             await close_all_sessions()
         finally:
-            try:
-                await close_skyvern()
-            finally:
-                http_auth = sys.modules.get("skyvern.cli.core.mcp_http_auth")
-                if http_auth is not None:
-                    await http_auth.close_auth_db()
+            await close_skyvern()
 
 
 def _cleanup_mcp_resources_blocking() -> None:
@@ -207,6 +206,10 @@ def _watch_stdin_eof(
 
 def _start_stdin_eof_watcher() -> tuple[threading.Event, threading.Event]:
     stop, shutdown_complete = threading.Event(), threading.Event()
+    # The MCP SDK points fd 0 at the null device while it serves, which looks like a closed client to the watcher.
+    # It serves a stdin on any other descriptor in place, so both keep reading the client's pipe.
+    with suppress(AttributeError, OSError, ValueError):
+        sys.stdin = os.fdopen(os.dup(sys.stdin.fileno()))
     threading.Thread(
         target=_watch_stdin_eof,
         args=(stop, shutdown_complete),
@@ -317,18 +320,6 @@ async def _run_mcp_with_cleanup(run_async: Any, *, browser_extension: bool = Fal
                 _mcp_main_task = None
 
 
-def get_pids_on_port(port: int) -> list[int]:
-    """Return a list of PIDs listening on the given port."""
-    pids = []
-    try:
-        for conn in psutil.net_connections(kind="inet"):
-            if conn.laddr and conn.laddr.port == port and conn.pid:
-                pids.append(conn.pid)
-    except Exception:
-        pass
-    return list(set(pids))
-
-
 def kill_pids(pids: list[int]) -> None:
     """Kill the given list of PIDs in a cross-platform way."""
     host_system = detect_os()
@@ -360,7 +351,7 @@ def run_server() -> None:
     port = settings.PORT
     console.print(Panel(f"[bold green]Starting Skyvern API Server on port {port}...", border_style="green"))
     uvicorn.run(
-        "skyvern.forge.api_app:create_api_app",
+        "skyvern.cli.local_server:create_local_api_app",
         host=_default_host(),
         port=port,
         # Omit log_level= so uvicorn.Config.configure_logging() doesn't reset setup_logger()'s uvicorn.error WARNING.
@@ -411,6 +402,12 @@ def _handle_port_conflict(port: int, *, force: bool, command_hint: str) -> bool:
     return True
 
 
+def _web_app_env() -> dict[str, str]:
+    """The artifact server that npm starts needs the folder that `skyvern run server` of this install writes to."""
+    folder = read_backend_env_value("ARTIFACT_STORAGE_PATH", intent=EnvIntent.SERVER) or f"{SKYVERN_DIR}/artifacts"
+    return {**os.environ, "ARTIFACT_STORAGE_PATH": folder}
+
+
 @run_app.command(name="ui")
 def run_ui(
     force: bool = typer.Option(False, "--force", help="Kill existing process on port 8080 without prompting."),
@@ -447,6 +444,7 @@ def run_ui(
     else:
         console.print(f"[red]ERROR: Backend .env file not found at {backend_env_path}[/red]")
 
+    web_app_env = _web_app_env()
     os.chdir(frontend_dir)
 
     try:
@@ -454,7 +452,7 @@ def run_ui(
         subprocess.run("npm install --silent", shell=True, check=True)
         console.print("✅ [green]npm install complete.[/green]")
         console.print("🚀 [bold blue]Starting npm UI server...[/bold blue]")
-        subprocess.run("npm run start", shell=True, check=True)
+        subprocess.run("npm run start", shell=True, check=True, env=web_app_env)
     except subprocess.CalledProcessError as e:
         console.print(f"[bold red]Error running UI server: {e}[/bold red]")
         return
@@ -481,6 +479,7 @@ def run_ui_dev(
 
     frontend_dir = frontend_env_path.parent
 
+    web_app_env = _web_app_env()
     os.chdir(frontend_dir)
 
     try:
@@ -488,7 +487,7 @@ def run_ui_dev(
         subprocess.run("npm ci", shell=True, check=True)
         console.print("✅ [green]npm ci complete.[/green]")
         console.print("🚀 [bold blue]Starting npm UI server (start-local)...[/bold blue]")
-        subprocess.run("npm run start-local", shell=True, check=True)
+        subprocess.run("npm run start-local", shell=True, check=True, env=web_app_env)
     except subprocess.CalledProcessError as e:
         console.print(f"[bold red]Error running UI server: {e}[/bold red]")
         return
@@ -624,6 +623,7 @@ def run_dev() -> None:
     ui_process = subprocess.Popen(
         ["npm", "run", "start-local"],
         cwd=frontend_dir,
+        env=_web_app_env(),
         stdout=subprocess.DEVNULL,
         stderr=subprocess.DEVNULL,
         start_new_session=True,
@@ -728,7 +728,8 @@ def run_mcp(
         os.environ.setdefault("BROWSER_TYPE", "extension-connect")
     profile_sweep_thread: threading.Thread | None = None
     env_started_at = time.monotonic()
-    prepare_cli_runtime(intent=EnvIntent.CLOUD)
+    # Over HTTP, each caller sends a key of their own.
+    prepare_cli_runtime(intent=EnvIntent.CLOUD, uses_saved_key=transport == "stdio")
     try:
         from skyvern.library.local_browser_profile import (  # noqa: PLC0415
             sweep_local_browser_profiles_once_in_background,

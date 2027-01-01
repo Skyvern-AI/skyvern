@@ -1,11 +1,25 @@
-Skyvern signs every webhook and TOTP request with HMAC-SHA256 and one of your organization's API keys, so you can verify the request actually came from Skyvern before acting on it. A run's webhooks are signed with the API key that started the run, or with your organization's default key. A webhook you replay through the API, or one sent because you canceled a run through the API, can be signed with the key that sent that request. Requests to your TOTP verification URL are always signed with the default key.
+Skyvern signs every webhook and TOTP request with HMAC-SHA256 and one of your organization's API keys, so you can verify the request actually came from Skyvern before acting on it. Which key signs depends on where Skyvern runs.
+
+**On Skyvern Cloud**, your organization's [default key](/cloud/account#change-the-default-key) signs every webhook and TOTP request, whichever key starts the run, cancels it or replays the webhook. If your organization has no default key, the key you cancel or replay with signs that webhook.
+
+**On a self-hosted server**, there is no default key setting:
+
+- For an agent run (run ID `wr_...`), or a task on any engine except `skyvern-2.0` (run ID `tsk_...`), the API key you start the run with signs its webhooks.
+- For a task on the `skyvern-2.0` engine (run ID `tsk_v2_...`), your organization's newest API key signs its webhooks, even if you start the task with a different key.
+- Your organization's newest API key also signs TOTP requests, webhooks for runs that no API key started (such as an agent run that another agent run triggers), and webhooks for runs that the server resumes or fails after a restart.
+- A webhook you replay through the API, or one sent because you canceled a run through the API, can be signed with the key that sent that request.
 
 **Headers sent with every request:**
 - `x-skyvern-signature`: HMAC-SHA256 signature of the raw request body, hex-encoded
-- `x-skyvern-timestamp`: Unix time when Skyvern signed the request. It is not part of the signature, so don't rely on it to detect replayed requests. Within one delivery, Skyvern tries up to 3 times with the same value; a later redelivery or a replay is signed again, with a new timestamp.
+- `x-skyvern-timestamp`: Unix time when Skyvern signed the request. It is not part of the signature, so don't rely on it to detect replayed requests. Within one delivery, Skyvern tries up to 3 times with the same value, except after a `413` on an agent run: the smaller payload it sends next is signed again, with a new timestamp. A later redelivery or a replay is signed again too.
 - `Content-Type: application/json`
 
-Copy the verifier for your language and reject the request whenever it returns false. Each verifier reads one key from `SKYVERN_API_KEY`: set it to your organization's default key, which Skyvern Cloud shows as **Default key · signs webhooks** in **Settings → API keys**. If your runs also start with other keys, check the signature with each key and accept the request when any check passes.
+Copy the verifier for your language and reject the request whenever it returns false. Each verifier reads one key from `SKYVERN_API_KEY`: set it to the key that signs your webhooks.
+
+- **Skyvern Cloud:** use the key with the **Default · signs webhooks** badge in **Settings → API keys**. While you [change the default key](/cloud/account#change-the-default-key), check both the old and the new key.
+- **Self-hosted:** if your organization has one API key, use it. If it has several, check your newest key and every key you start runs, cancel runs or replay webhooks with.
+
+When you check more than one key, accept the request if any check passes.
 
 <CodeGroup>
 ```python Python
@@ -19,7 +33,8 @@ SKYVERN_API_KEY = os.environ["SKYVERN_API_KEY"]
 
 
 def verify_skyvern_signature(raw_body: bytes, signature: str | None) -> bool:
-    if not signature:
+    # Without the key check, an empty key would sign with "" -- a key an attacker also knows.
+    if not signature or not SKYVERN_API_KEY:
         return False
     expected = hmac.new(
         SKYVERN_API_KEY.encode("utf-8"),

@@ -43,6 +43,7 @@ class SkyvernBrowser(BrowserContext):
         _browser_context: The underlying Playwright BrowserContext.
         _browser_session_id: Optional session ID for persistent browser sessions.
         _browser_address: Optional address for remote browser connections.
+        _runnable_id: The run that held the browser session when this connection was made, if any.
     """
 
     def __init__(
@@ -53,6 +54,7 @@ class SkyvernBrowser(BrowserContext):
         browser_session_id: str | None = None,
         browser_address: str | None = None,
         app_url: str | None = None,
+        runnable_id: str | None = None,
         local_cdp_port: int | None = None,
         local_user_data_dir: str | None = None,
         local_user_data_dir_owned: bool = False,
@@ -64,6 +66,7 @@ class SkyvernBrowser(BrowserContext):
         self._browser_session_id = browser_session_id
         self._browser_address = browser_address
         self._app_url = app_url
+        self._runnable_id = runnable_id
         self._local_cdp_port = local_cdp_port
         self._local_user_data_dir = local_user_data_dir
         self._local_user_data_dir_owned = local_user_data_dir_owned

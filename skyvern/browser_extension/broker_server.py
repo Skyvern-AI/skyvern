@@ -44,6 +44,7 @@ from skyvern.browser_extension.broker_protocol import (
     SHEDDABLE_EVENT_METHODS,
     TAB_REQUEST_QUEUE_WAIT_SECONDS,
     encode_frame,
+    enlarge_send_buffer,
     error_frame,
     event_frame,
     is_valid_nonce,
@@ -83,7 +84,13 @@ from skyvern.browser_extension.errors import (
     ExtensionRequestError,
 )
 from skyvern.browser_extension.package_extension import EXTENSION_DIR, compute_extension_source_hash
-from skyvern.browser_extension.protocol import ALLOWED_OPS, LEGACY_PROTOCOL_VERSION, PROTOCOL_VERSION
+from skyvern.browser_extension.protocol import (
+    ALLOWED_OPS,
+    LEGACY_PROTOCOL_VERSION,
+    PROTOCOL_VERSION,
+    is_tab_close_request,
+    supports_handback,
+)
 from skyvern.browser_extension.relay import ExtensionRelayServer
 from skyvern.browser_extension.workstation_grant import (
     WorkstationGrant,
@@ -107,7 +114,6 @@ BROKER_DRAINING_SEND_TIMEOUT_SECONDS = 2.0
 MAX_PENDING_TAB_EVENT_TABS = 64
 MAX_PENDING_TAB_EVENTS_PER_TAB = 16
 TAB_REQUEST_EXACT_TIMEOUT_TOLERANCE_SECONDS = 0.25
-_HANDBACK_MIN_EXTENSION_VERSION = (0, 2, 10)
 _LEASED_OPS = frozenset(
     {"debugger.attach", "debugger.send", "debugger.detach", "dom.evaluate", "dom.fill", "tabs.activate", "tabs.remove"}
 )
@@ -382,6 +388,8 @@ class BrowserExtensionBrokerServer:
                     limit=OPERATION_FRAME_LIMIT + 4,
                     start_serving=False,
                 )
+                for listener in self._control_server.sockets:
+                    enlarge_send_buffer(listener)
                 os.chmod(self.paths.control_socket, 0o600)
                 self._validate_control_socket()
             except BaseException:
@@ -1289,10 +1297,7 @@ class BrowserExtensionBrokerServer:
                         request_started_at=request_started_at,
                     )
                     tab_reserved = True
-                    if extension_op == "tabs.remove" or (
-                        extension_op == "debugger.send"
-                        and extension_args.get("method") in ("Page.close", "Target.closeTarget")
-                    ):
+                    if is_tab_close_request(extension_op, extension_args):
                         self._leases[tab_id].close_requested = True
                     if on_admitted is not None:
                         on_admitted()
@@ -1918,12 +1923,7 @@ class BrowserExtensionBrokerServer:
             raise BrowserExtensionNotConnectedError("Skyvern browser extension is not connected")
         self._check_extension_protocol(relay)
         self._check_extension_reset()
-        parts = (self._extension_version or "").split(".")
-        try:
-            version = tuple(map(int, parts)) if all(part.isdecimal() for part in parts) else ()
-        except ValueError:
-            version = ()
-        if version < _HANDBACK_MIN_EXTENSION_VERSION:
+        if not supports_handback(self._extension_version):
             raise BrowserExtensionBrokerError(
                 "EXTENSION_UPGRADE_REQUIRED",
                 "Reload the current Skyvern Agent extension before handing a tab back",

@@ -18,12 +18,17 @@ function diagnosticForStatus(status: string): StreamDiagnostic {
           "It reached its timeout and was shut down, so there's no browser left to stream.",
         hint: "Create a new browser session to keep working.",
       };
+    case "unreachable":
+      return {
+        title: "We can't reach this browser",
+        detail: "It may have closed or crashed. We're still trying to connect.",
+        pending: true,
+      };
     case "timeout":
       return {
-        title: "The browser's gone strangely quiet",
-        detail:
-          "The stream connected, but no active page showed up to screencast.",
-        hint: "Check backend logs for browser launch errors.",
+        title: "We can't reach this browser",
+        detail: "It may have closed, crashed, or never finished starting.",
+        hint: "Refresh the page to try again, or start a new browser session.",
       };
     case "completed":
       return {

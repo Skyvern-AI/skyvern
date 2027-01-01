@@ -62,6 +62,7 @@ def _valid_zip_bytes() -> bytes:
 
 
 _VALID_TEST_PDF = b"%PDF-1.4\n1 0 obj<<>>endobj\ntrailer<<>>\n%%EOF\n"
+_TEST_ZIP = b"PK\x05\x06" + bytes(18)
 
 
 def _make_task(
@@ -120,7 +121,7 @@ async def test_finalize_recovers_extension_from_original_name_with_dotted_prefix
     with (
         patch("skyvern.forge.agent.get_path_for_workflow_download_directory", return_value=download_dir),
         patch("skyvern.forge.agent.skyvern_context.current", return_value=context),
-        patch("skyvern.forge.agent.recover_download_extension", return_value=".xlsx") as recover_extension,
+        patch("skyvern.forge.sdk.api.files.guess_extension_from_file", {str(download_dir / target_name): ".xlsx"}.get),
     ):
         await agent._finalize_downloaded_files_for_task(
             _make_task(),
@@ -130,19 +131,35 @@ async def test_finalize_recovers_extension_from_original_name_with_dotted_prefix
             randomize_if_missing=False,
         )
 
-    recover_extension.assert_called_once_with(str(download_dir / target_name), suffix)
     assert (download_dir / f"{target_name}.xlsx").exists()
 
 
 @pytest.mark.asyncio
-async def test_finalize_preserves_explicit_suffix_extension(tmp_path) -> None:
+@pytest.mark.parametrize(
+    ("target_name", "site_name", "content", "expected"),
+    [
+        ("custom.txt", "report.pdf", _VALID_TEST_PDF, "custom.txt"),
+        ("custom.txt", "download", _VALID_TEST_PDF, "custom.txt"),
+        ("Statement 11.30.2026", "download", _VALID_TEST_PDF, "Statement 11.30.2026.pdf"),
+        ("Statement 11.30.2026", "Statement 11.30.2026", _VALID_TEST_PDF, "Statement 11.30.2026.pdf"),
+        ("Statement 11.30.2026", "Statement 12.15", _VALID_TEST_PDF, "Statement 11.30.2026.pdf"),
+        ("Statement", "GetDocument.aspx", _VALID_TEST_PDF, "Statement.pdf"),
+        ("Statement", "GetDocuments.aspx", _TEST_ZIP, "Statement.zip"),
+        ("Statement 11.30.2026", "Export.aspx", b"date,amount\n", "Statement 11.30.2026"),
+        ("Logo", "logo.ai", _VALID_TEST_PDF, "Logo.ai"),
+        ("Drawing", "drawing.sketch", _TEST_ZIP, "Drawing.sketch"),
+    ],
+)
+async def test_finalize_keeps_a_file_type_and_adds_a_missing_one(
+    tmp_path, target_name: str, site_name: str, content: bytes, expected: str
+) -> None:
+    """Catches a PDF saved without ".pdf" when a name holds a dot, and a ".sketch" file saved as ".zip"."""
     agent = ForgeAgent()
     download_dir = tmp_path / "downloads"
     download_dir.mkdir()
-    target_name = "custom.txt"
-    (download_dir / target_name).write_bytes(_VALID_TEST_PDF)
+    (download_dir / target_name).write_bytes(content)
     context = SkyvernContext(download_suffix=target_name)
-    context.download_suffix_applied_files[target_name] = ("report.pdf", target_name)
+    context.download_suffix_applied_files[target_name] = (site_name, target_name)
 
     with (
         patch("skyvern.forge.agent.get_path_for_workflow_download_directory", return_value=download_dir),
@@ -156,8 +173,7 @@ async def test_finalize_preserves_explicit_suffix_extension(tmp_path) -> None:
             randomize_if_missing=False,
         )
 
-    assert (download_dir / target_name).exists()
-    assert not (download_dir / "custom.txt.pdf").exists()
+    assert [path.name for path in download_dir.iterdir()] == [expected]
 
 
 @pytest.mark.asyncio
@@ -313,7 +329,7 @@ async def test_finalize_appends_recovered_extension_to_already_named_file(tmp_pa
     with (
         patch("skyvern.forge.agent.get_path_for_workflow_download_directory", return_value=download_dir),
         patch("skyvern.forge.agent.list_files_in_directory", return_value=[file_path]),
-        patch("skyvern.forge.agent.recover_download_extension", return_value=".xlsx"),
+        patch("skyvern.forge.sdk.api.files.guess_extension_from_file", return_value=".xlsx"),
         patch("skyvern.forge.agent.rename_file", rename_mock),
         patch(
             "skyvern.forge.agent.skyvern_context.current",
@@ -381,7 +397,7 @@ async def test_finalize_recovered_extension_dedupes_before_rename(tmp_path) -> N
     with (
         patch("skyvern.forge.agent.get_path_for_workflow_download_directory", return_value=download_dir),
         patch("skyvern.forge.agent.list_files_in_directory", return_value=[extensionless_path, existing_path]),
-        patch("skyvern.forge.agent.recover_download_extension", return_value=".xlsx"),
+        patch("skyvern.forge.sdk.api.files.guess_extension_from_file", return_value=".xlsx"),
         patch("skyvern.forge.agent.skyvern_context.current", return_value=context),
     ):
         await agent._finalize_downloaded_files_for_task(
@@ -1058,7 +1074,7 @@ async def test_cleanup_timeout_bounds_browser_download_handler_drain() -> None:
     save = AsyncMock()
 
     with (
-        patch("skyvern.forge.agent.SAVE_DOWNLOADED_FILES_TIMEOUT", 0.01),
+        patch("skyvern.forge.sdk.artifact.download_save_budget.SAVE_DOWNLOADED_FILES_TIMEOUT", 0.01),
         patch("skyvern.forge.agent.analytics.capture"),
         patch("skyvern.forge.agent.skyvern_context.current", return_value=None),
         patch.object(agent, "_finalize_downloaded_files_for_task", finalize),
@@ -1967,6 +1983,53 @@ async def test_finalize_materializes_session_download_matching_baseline_before(t
         f"new session download must be materialized under its suffix, not deduped against the baseline, got {remaining}"
     )
     assert (download_dir / "req-999.pdf").read_bytes() == shared_bytes
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("download_suffix", "later_bytes", "later_name"),
+    [
+        (None, _VALID_TEST_PDF.replace(b"1.4", b"1.5"), "statement_1.pdf"),
+        ("statement", _VALID_TEST_PDF.replace(b"1.4", b"1.5"), "statement_1.pdf"),
+        ("november", _VALID_TEST_PDF, "november.pdf"),
+    ],
+    ids=["other_bytes", "other_bytes_with_a_set_name", "equal_bytes_with_a_set_name"],
+)
+async def test_finalize_keeps_an_earlier_file_with_the_name_of_a_session_download(
+    tmp_path: Path, download_suffix: str | None, later_bytes: bytes, later_name: str
+) -> None:
+    """Catches a file of a second browser session replacing or renaming an earlier file of the same run."""
+    agent = ForgeAgent()
+    task = _make_task(workflow_run_id="wr-second-session")
+    task.browser_session_id = "pbs-2"
+    download_dir = tmp_path / "downloads"
+    download_dir.mkdir()
+    earlier = download_dir / "statement.pdf"
+    earlier.write_bytes(_VALID_TEST_PDF)
+    aws_client = MagicMock()
+    aws_client.download_file = AsyncMock(return_value=later_bytes)
+
+    with (
+        patch("skyvern.forge.agent.get_path_for_workflow_download_directory", return_value=download_dir),
+        patch("skyvern.forge.agent.skyvern_context.current", return_value=None),
+        patch("skyvern.forge.agent.get_aws_client", return_value=aws_client),
+        patch("skyvern.forge.agent.app") as mock_app,
+    ):
+        mock_app.STORAGE.list_downloaded_files_in_browser_session = AsyncMock(
+            return_value=["s3://bucket/browser_sessions/pbs-2/downloads/statement.pdf"]
+        )
+        await agent._finalize_downloaded_files_for_task(
+            task,
+            organization_id=task.organization_id,
+            download_suffix=download_suffix,
+            list_files_before=[str(earlier)],
+            randomize_if_missing=False,
+        )
+
+    assert {path.name: path.read_bytes() for path in download_dir.iterdir()} == {
+        "statement.pdf": _VALID_TEST_PDF,
+        later_name: later_bytes,
+    }
 
 
 # Shared identity for the run's current BrowserContext. The credit consumer closes a claimed popup

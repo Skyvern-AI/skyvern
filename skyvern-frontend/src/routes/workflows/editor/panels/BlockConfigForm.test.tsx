@@ -155,7 +155,6 @@ describe("BLOCK_FORMS dispatcher", () => {
           },
         ],
         activeBranchId: "branch_a",
-        mergeLabel: null,
         continueOnFailure: false,
         nextLoopOnFailure: false,
       },

@@ -2,6 +2,7 @@ import { ProxyLocation } from "@/api/types";
 import type { Node } from "@xyflow/react";
 import { AppNode } from "..";
 import {
+  UnshownDefinition,
   WorkflowModel,
   WorkflowRetryPolicy,
 } from "@/routes/workflows/types/workflowTypes";
@@ -38,6 +39,7 @@ export type WorkflowStartNodeData = {
   finallyBlockLabel: string | null;
   workflowSystemPrompt: string | null;
   errorCodeMapping: Record<string, string> | null;
+  unshown?: UnshownDefinition;
   label: "__start_block__";
   review?: StartReviewAnnotation;
 };

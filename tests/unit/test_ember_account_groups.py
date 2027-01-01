@@ -1273,7 +1273,7 @@ async def _saved_draft_update(chat: Chat) -> dict[str, Any]:
     while True:
         frame = await asyncio.wait_for(chat.frames.get(), 5)
         if frame["type"] == "question_resolved" and "saved_version" in frame["interaction"]["account_group_review"]:
-            return frame["interaction"]["account_group_review"]
+            return frame
 
 
 @pytest.mark.asyncio
@@ -1303,6 +1303,10 @@ async def test_approving_the_run_card_saves_the_draft_once_and_runs_that_version
     assert run is not None and saved is not None and run.workflow_id == saved.workflow_id
     block = saved.workflow_definition.blocks[0]
     assert isinstance(block, TaskBlock) and block.url == "https://example.com/statements"
+    # The editor takes over what this message holds, and its next save names that version.
+    reported = (await _saved_draft_update(chat))["saved_workflow"]
+    assert (reported["workflow_id"], reported["version"]) == (saved.workflow_id, 2)
+    assert reported["workflow_definition"]["blocks"][0]["url"] == "https://example.com/statements"
     row = await _chat_row(chat)
     assert row.proposed_workflow is None and row.auto_accept == auto_accept_before
     restored = (await _restored_review(chat))["account_group_review"]
@@ -1945,7 +1949,7 @@ async def test_a_draft_saved_from_the_run_card_reports_its_version_when_the_run_
         assert result.dispatched is None and await _run_count(chat) == before + 1
     else:
         assert result.dispatched is False and await _run_count(chat) == before
-    resolved = await _saved_draft_update(chat)
+    resolved = (await _saved_draft_update(chat))["interaction"]["account_group_review"]
     assert resolved["saved_version"] == 2 and "run_started" not in resolved
 
 
@@ -1969,7 +1973,7 @@ async def test_a_draft_run_card_cancelled_after_approval_still_reports_and_saves
     with pytest.raises(asyncio.CancelledError):
         await tasks[0]
 
-    resolved = await _saved_draft_update(chat)
+    resolved = (await _saved_draft_update(chat))["interaction"]["account_group_review"]
 
     assert resolved["saved_version"] == 2 and resolved["run_started"] is True
     retry = _start_single_run(chat, {"login": "cred_3"})

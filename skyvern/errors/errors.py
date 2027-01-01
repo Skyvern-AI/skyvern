@@ -5,6 +5,7 @@ from typing import Any, Literal
 from pydantic import BaseModel, Field, PrivateAttr, field_validator
 
 from skyvern.constants import ERROR_CODE_REASONING_MAX_LENGTH
+from skyvern.exceptions import MAILBOX_NEEDS_RECONNECT_REASONS, MailboxProvider
 
 
 class ErrorType(StrEnum):
@@ -183,6 +184,13 @@ class GetTOTPVerificationCodeError(SkyvernDefinedError):
     def __init__(self, *, reason: str | None = None) -> None:
         reasoning = f"Failed to get TOTP verification code. Reason: {reason}" if reason else self.reasoning
         super().__init__(reasoning=reasoning)
+
+
+class MailboxNeedsReconnectError(SkyvernDefinedError):
+    error_code: str = "OTP_ERROR"
+
+    def __init__(self, provider: MailboxProvider) -> None:
+        super().__init__(reasoning=MAILBOX_NEEDS_RECONNECT_REASONS[provider])
 
 
 class TimeoutGetTOTPVerificationCodeError(SkyvernDefinedError):

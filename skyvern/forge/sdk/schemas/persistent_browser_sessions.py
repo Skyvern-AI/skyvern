@@ -1,3 +1,4 @@
+from collections.abc import Awaitable, Callable
 from datetime import datetime, timedelta, timezone
 from decimal import Decimal
 from enum import StrEnum
@@ -5,6 +6,7 @@ from typing import Literal, TypeGuard
 
 import structlog
 from pydantic import BaseModel, ConfigDict, Field, field_validator
+from sqlalchemy.ext.asyncio import AsyncSession
 
 from skyvern.exceptions import (
     BrowserSessionClosed,
@@ -24,6 +26,9 @@ from skyvern.schemas.proxy_pinning import validate_proxy_session_id
 from skyvern.schemas.runs import GeoTarget, ProxyLocation, ProxyLocationInput
 
 LOG = structlog.get_logger(__name__)
+
+
+BeforeSessionCommit = Callable[[AsyncSession, str], Awaitable[None]]
 
 
 class PersistentBrowserSessionStatus(StrEnum):

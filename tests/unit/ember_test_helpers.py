@@ -33,7 +33,7 @@ from PIL import Image
 from playwright.async_api import Page, Route, async_playwright
 
 from skyvern.forge import app as forge_app
-from skyvern.forge.agent_functions import AgentFunction
+from skyvern.forge.agent_functions import AgentFunction, EmberOrganizationUsage
 from skyvern.forge.sdk.agents.skills import AvailableSkill, SkillOwner, SkillPackage, SkillSession
 from skyvern.forge.sdk.api.llm import api_handler_factory
 from skyvern.forge.sdk.artifact.models import ArtifactType
@@ -88,6 +88,7 @@ from skyvern.forge.sdk.ember.session_factory import (
     ember_session_input_callback,
 )
 from skyvern.forge.sdk.ember.tools import credentials as credentials_module
+from skyvern.forge.sdk.ember.tools import frontier as frontier_module
 from skyvern.forge.sdk.ember.tools import reply_ends_turn, reply_tool
 from skyvern.forge.sdk.ember.tools import run_execution as run_execution_module
 from skyvern.forge.sdk.ember.tools import scouting as scouting_module
@@ -324,6 +325,9 @@ def harness_run(
     workflow_definition_sha256: str | None = None,
     credits_used: int = 0,
     cached_credits_used: int = 0,
+    queued_at: datetime | None = None,
+    started_at: datetime | None = None,
+    finished_at: datetime | None = None,
 ) -> SimpleNamespace:
     """Naive-UTC created_at, as the database returns it."""
     return SimpleNamespace(
@@ -340,6 +344,9 @@ def harness_run(
         workflow_definition_sha256=workflow_definition_sha256,
         credits_used=credits_used,
         cached_credits_used=cached_credits_used,
+        queued_at=queued_at,
+        started_at=started_at,
+        finished_at=finished_at,
     )
 
 
@@ -359,6 +366,8 @@ def install_get_run_results_harness(
     heal_episodes: list[HealEpisode] | None = None,
     run_definition_sha256: str | None = None,
     run_credits: tuple[int, int] = (0, 0),
+    run_times: Mapping[str, datetime | None] | None = None,
+    organization_usage: EmberOrganizationUsage | Exception | None = None,
 ) -> SimpleNamespace:
     """Stub the collaborators ``_get_run_results`` reaches and return the ctx to call it with; the run pool is
     ``wr-1`` plus ``other_runs``, and run lookup and history listing honor their arguments."""
@@ -369,6 +378,7 @@ def install_get_run_results_harness(
             workflow_definition_sha256=run_definition_sha256,
             credits_used=run_credits[0],
             cached_credits_used=run_credits[1],
+            **(run_times or {}),
         ),
         *(other_runs or []),
     ]
@@ -432,6 +442,12 @@ def install_get_run_results_harness(
 
         class AGENT_FUNCTION:
             should_dispatch_ember_block_run_to_worker = AsyncMock(return_value=dispatch_to_worker)
+            may_record_runs = staticmethod(lambda _organization_id: True)
+            get_organization_usage_quota = (
+                AsyncMock(side_effect=organization_usage)
+                if isinstance(organization_usage, Exception)
+                else AsyncMock(return_value=organization_usage or EmberOrganizationUsage())
+            )
 
         WORKFLOW_SERVICE = SimpleNamespace(get_workflow_runs_for_workflow_permanent_id=list_runs)
 
@@ -637,6 +653,7 @@ async def install_run_blocks_harness(
     workflow_service.get_workflow_parameters = AsyncMock(return_value=persisted_workflow_params)
     workflow_service.execute_workflow = AsyncMock(side_effect=_execute_workflow)
     workflow_service.create_ember_dispatch_draft_version = AsyncMock(return_value=workflow)
+    workflow_service.preview_run_proxy_pin = AsyncMock(return_value=None)
     monkeypatch.setattr(forge_app, "WORKFLOW_SERVICE", workflow_service)
     monkeypatch.setattr(
         forge_app.AGENT_FUNCTION,
@@ -815,10 +832,10 @@ def refuse_seeded_origin_output_once(
 
     def _refuse_once(
         *_args: object, check_settings: bool = True, **_kwargs: object
-    ) -> OriginOutputRefusalDetail | None:
-        return refusals.pop() if check_settings == on_settings_check and refusals else None
+    ) -> dict[str, OriginOutputRefusalDetail]:
+        return {"run_search": refusals.pop()} if check_settings == on_settings_check and refusals else {}
 
-    monkeypatch.setattr(run_execution_module, "selected_output_run_refusal", _refuse_once)
+    monkeypatch.setattr(frontier_module, "selected_output_run_refusals", _refuse_once)
     origin = OriginOutputSnapshot(
         definition=workflow.workflow_definition,
         outputs={
@@ -1325,6 +1342,7 @@ def recorded_session(
     *,
     organization_id: str = "org-1",
     proxy_location: ProxyLocationInput = None,
+    proxy_session_id: str | None = None,
     browser_profile_id: str | None = None,
     browser_profile_loaded: bool = False,
 ) -> PersistentBrowserSession:
@@ -1334,6 +1352,7 @@ def recorded_session(
         created_at=ORIGIN_RUN_CREATED_AT,
         modified_at=ORIGIN_RUN_CREATED_AT,
         proxy_location=proxy_location,
+        proxy_session_id=proxy_session_id,
         browser_profile_id=browser_profile_id,
         browser_profile_loaded=browser_profile_loaded,
     )
@@ -1345,6 +1364,7 @@ def install_named_runs(
     *,
     parameters: Mapping[str, list[tuple[WorkflowParameter, WorkflowRunParameter]]] | None = None,
     sessions: Sequence[PersistentBrowserSession] = (),
+    fixed_ip: str | None = None,
 ) -> None:
     """Serve each run, its version (deleted or not) and its rows by run id."""
     by_id = {run.workflow_run_id: (run, workflow, rows) for run, workflow, rows in runs}
@@ -1360,6 +1380,7 @@ def install_named_runs(
         return None if workflow is None or (filter_deleted and workflow.deleted_at is not None) else workflow
 
     monkeypatch.setattr(forge_app.WORKFLOW_SERVICE, "get_workflow_run", get_workflow_run)
+    monkeypatch.setattr(forge_app.WORKFLOW_SERVICE, "preview_run_proxy_pin", AsyncMock(return_value=fixed_ip))
     monkeypatch.setattr(forge_app.DATABASE.workflows, "get_workflow_for_workflow_run", get_workflow_for_workflow_run)
     monkeypatch.setattr(
         forge_app.DATABASE.workflow_runs,
@@ -1398,6 +1419,7 @@ def make_ember_ctx(**overrides: object) -> EmberContext:
         workflow_yaml="",
         browser_session_id=None,
         stream=MagicMock(),
+        api_key="sk-test",
     )
     defaults.update(overrides)
     return EmberContext(**defaults)

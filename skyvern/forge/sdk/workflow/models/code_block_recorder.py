@@ -2,32 +2,42 @@ from __future__ import annotations
 
 import asyncio
 import inspect
+import re
 import sys
 import time
 from collections import deque
-from collections.abc import Awaitable, Callable
+from collections.abc import Awaitable, Callable, Coroutine, Sequence
 from contextlib import AbstractAsyncContextManager, suppress
-from dataclasses import dataclass, replace
+from dataclasses import dataclass, field, replace
 from functools import partial
 from os import PathLike, fspath
 from types import FrameType
-from typing import Any, Literal, Protocol, cast, get_args, runtime_checkable
+from typing import Any, Literal, Protocol, TypeVar, cast, get_args, runtime_checkable
 from urllib.parse import urldefrag
 
 import pydantic
 import structlog
-from playwright.async_api import BrowserContext, Frame, Locator, Page, Request, Response
+from playwright.async_api import BrowserContext, ElementHandle, Frame, Locator, Page, Request, Response
 
-from skyvern.forge.sdk.core.skyvern_context import canonical_url
+from skyvern.config import settings
+from skyvern.forge import app
+from skyvern.forge.sdk.core.skyvern_context import canonical_url, current
 from skyvern.forge.sdk.db.datetime_utils import naive_utc_now
 from skyvern.forge.sdk.db.id import generate_action_id
-from skyvern.forge.sdk.workflow.models.credential_release import CredentialReleaseGuard
+from skyvern.forge.sdk.workflow.models.credential_release import CredentialReleaseGuard, written_value
+from skyvern.schemas.steps import PageStillLoading
 from skyvern.utils.url_validators import redacted_url_origin
 from skyvern.webeye.actions.action_types import ActionType
 from skyvern.webeye.actions.actions import ACTION_TYPE_TO_CLASS, Action, ActionStatus, SelectOption
 from skyvern.webeye.actions.handler_utils import strategy_aware_input
+from skyvern.webeye.browser_driver_errors import DRIVER_ERROR_TYPES, is_driver_error, is_driver_timeout_error
 from skyvern.webeye.navigation import driver_nav_error_code, reported_nav_error_code
 from skyvern.webeye.playwright_input import PlaywrightInputDefaults
+from skyvern.webeye.utils.page import (
+    SECRET_VISUAL_MASK_KEEP_TEXT_SCRIPT,
+    apply_secret_visual_mask_to_active_element,
+    apply_secret_visual_mask_to_locator,
+)
 
 LOG = structlog.get_logger()
 
@@ -68,7 +78,12 @@ CODE_BLOCK_FILENAME = "<code_block>"
 # full_code = "\nasync def wrapper(...):\n<user code from line 3>"; user line = frame line - 2
 CODE_LINE_OFFSET = 2
 MAX_RECORDED_ACTION_VALIDATION_ERROR_FIELDS = 20
+# Parameter redaction withholds a whole recorded action once its text passes 64 Ki characters. A script is recorded twice, as
+# js_code and in the description, so two of these must fit with room for the rest.
+RECORDED_TEXT_MAX_CHARS = 24 * 1024
+RECORDED_DESCRIPTION_MAX_CHARS = 300
 PENDING_CALL_DELAY_SECONDS = 20.0
+MAX_STILL_LOADING_REQUESTS = 5
 # Shared by persistence and Copilot projection. The measured attribute-heavy click fixture's
 # first cause line ends at character 933, so 1000 retains it without forwarding the 8000-character
 # capture budget into storage, the run UI, or model context.
@@ -263,6 +278,87 @@ class NavigationObservation:
     superseded: bool | None
 
 
+TIMED_OUT_CALL_ATTRIBUTE = "_skyvern_timed_out_call"
+VISIBILITY_WAIT_EXAMINED_MATCHES = 5
+VISIBILITY_WAIT_OBSERVATION_SECONDS = 1.0
+VisibilityWaitStatus = Literal["observed", "truncated", "unavailable"]
+
+
+@dataclass(frozen=True, slots=True)
+class VisibilityWaitObservation:
+    """What a timed-out visibility wait's locator matched just after the timeout. ``truncated`` means it matched more
+    elements than were examined; ``unavailable`` carries no values."""
+
+    status: VisibilityWaitStatus
+    match_count: int | None = None
+    selected_visible: bool | None = None
+    examined_count: int | None = None
+    visible_count: int | None = None
+
+
+_VISIBILITY_WAIT_UNAVAILABLE = VisibilityWaitObservation(status="unavailable")
+
+FILL_TIMEOUT_OBSERVATION_SECONDS = 1.0
+# Includes the up to half a second the secure runner spends on its own failure reads before the block sees the error.
+FILL_TIMEOUT_BLOCK_DELAY_SECONDS = 1.0
+FillTimeoutStatus = Literal["observed", "truncated", "unavailable"]
+
+
+@dataclass(frozen=True, slots=True)
+class FillTimeoutObservation:
+    """What a timed-out ``locator.fill`` matched just after the timeout. ``truncated`` means the driver cannot say
+    whether the selected match is editable; ``unavailable`` carries no values."""
+
+    status: FillTimeoutStatus
+    match_count: int | None = None
+    selected_visible: bool | None = None
+    selected_enabled: bool | None = None
+    selected_editable: bool | None = None
+
+
+_FILL_TIMEOUT_UNAVAILABLE = FillTimeoutObservation(status="unavailable")
+
+
+@dataclass(frozen=True, slots=True)
+class _MatchSet:
+    """What a call looked at: ``picked``, chosen from ``matches`` by ``index``. A call that needs a single match picks
+    none, so ``picked`` is ``matches`` and ``index`` is None."""
+
+    picked: Locator
+    matches: Locator
+    index: int | None
+
+    def selected_position(self, total: int) -> int | None:
+        if self.index is None:
+            return 0 if total == 1 else None
+        position = self.index if self.index >= 0 else total + self.index
+        return position if 0 <= position < total else None
+
+
+@dataclass(frozen=True, slots=True)
+class _TimedOutCall:
+    match_set: _MatchSet | None
+    page: Page | None
+    activity: int
+    commit_count: int | None
+    recorder: _Recorder
+
+    def document_unchanged(self) -> bool:
+        return self.commit_count is not None and self.recorder.frame_commits.get(id(self.page)) == self.commit_count
+
+
+class _VisibilityWait(_TimedOutCall):
+    __slots__ = ()
+
+
+class _FillTimeout(_TimedOutCall):
+    __slots__ = ()
+
+
+_TimedOutCallT = TypeVar("_TimedOutCallT", bound=_TimedOutCall)
+_ReadT = TypeVar("_ReadT")
+
+
 @dataclass(slots=True)
 class _DocumentAttempt:
     attempt_id: int
@@ -308,6 +404,240 @@ def navigation_observation_from_exception(exc: BaseException) -> NavigationObser
     except Exception:
         return None
     return stamped if isinstance(stamped, NavigationObservation) else None
+
+
+# However block code picks one match (``.first``, ``.last``, ``.nth(n)``, ``.all()``), the driver's own selector ends in
+# this part. An index in any other form than a short whole number is left to the driver and matches without a group.
+_PICK = re.compile(r"\s*\*?nth\s*=(?:\s*(-?[0-9]{1,9})\s*$)?")
+
+
+def _locator_match_set(locator: Locator) -> _MatchSet | None:
+    """None when the selector does not show what ``locator`` was picked from."""
+    selector = locator._impl_obj._selector
+    matches, _, last_part = selector.rpartition(">>")
+    pick = _PICK.match(last_part)
+    # A label from ``.describe()`` follows the pick and can hold any text.
+    if "internal:describe=" in selector or (pick is not None and (pick[1] is None or not matches.strip())):
+        return None
+    if pick is None:
+        return _MatchSet(locator, locator, None)
+    return _MatchSet(locator, locator.page.locator(matches), int(pick[1]))
+
+
+def _selector_wait_match_set(
+    page: Page, recorder: _Recorder, args: tuple[Any, ...], kwargs: dict[str, Any]
+) -> _MatchSet | None:
+    locator = page.locator(kwargs.get("selector", _arg(args, 0)))
+    match_set = _locator_match_set(locator)
+    strict = kwargs.get("strict")
+    if strict is None:
+        strict = recorder.playwright_input_defaults.strict_selectors
+    return (
+        match_set
+        if strict or match_set is None or match_set.index is not None
+        else _MatchSet(locator.first, locator, 0)
+    )
+
+
+def _waits_until_visible(kwargs: dict[str, Any]) -> bool:
+    return kwargs.get("state") in (None, "visible")
+
+
+def _stamp_timed_out_call(
+    exc: BaseException,
+    kind: type[_TimedOutCall],
+    recorder: _Recorder,
+    page: Page | None,
+    match_set: Callable[[], _MatchSet | None],
+    activity: int,
+) -> None:
+    with suppress(Exception):
+        if is_driver_timeout_error(exc):
+            BaseException.__getattribute__(exc, "__dict__")[TIMED_OUT_CALL_ATTRIBUTE] = kind(
+                match_set=match_set(),
+                page=page,
+                activity=activity,
+                commit_count=recorder.frame_commits.get(id(page)),
+                recorder=recorder,
+            )
+
+
+def _stamped_timed_out_call(exc: BaseException, kind: type[_TimedOutCallT]) -> _TimedOutCallT | None:
+    try:
+        stamped = BaseException.__getattribute__(exc, "__dict__").get(TIMED_OUT_CALL_ATTRIBUTE)
+    except Exception:
+        return None
+    return stamped if isinstance(stamped, kind) else None
+
+
+def visibility_wait_superseded(exc: BaseException) -> bool:
+    """Whether the block made another call, or could have made one unseen, after the wait that raised ``exc``."""
+    wait = _stamped_timed_out_call(exc, _VisibilityWait)
+    return wait is not None and wait.activity != wait.recorder.activity
+
+
+def fill_timeout_superseded(exc: BaseException) -> bool:
+    """Whether the block made another call after the fill that raised ``exc``, still has one running, or waited."""
+    fill = _stamped_timed_out_call(exc, _FillTimeout)
+    return fill is not None and (
+        fill.activity != fill.recorder.activity or fill.recorder.open_calls > 0 or block_waited_after_fill_timeout(exc)
+    )
+
+
+def block_waited_after_fill_timeout(exc: BaseException) -> bool:
+    fill = _stamped_timed_out_call(exc, _FillTimeout)
+    return fill is not None and (
+        time.monotonic() - fill.recorder.last_call_returned_at > FILL_TIMEOUT_BLOCK_DELAY_SECONDS
+    )
+
+
+async def observe_visibility_wait(exc: BaseException, *, superseded: bool) -> VisibilityWaitObservation | None:
+    """Read the matches of the timed-out visibility wait that raised ``exc``; None when no such wait did."""
+    wait = _stamped_timed_out_call(exc, _VisibilityWait)
+    if wait is None:
+        return None
+    if superseded:
+        return _VISIBILITY_WAIT_UNAVAILABLE
+    observation = await _read_within(_read_visibility_wait(wait), VISIBILITY_WAIT_OBSERVATION_SECONDS)
+    return observation or _VISIBILITY_WAIT_UNAVAILABLE
+
+
+async def observe_fill_timeout(exc: BaseException, *, superseded: bool) -> FillTimeoutObservation | None:
+    """Read what the timed-out ``locator.fill`` that raised ``exc`` matches; None when no such fill did."""
+    fill = _stamped_timed_out_call(exc, _FillTimeout)
+    if fill is None:
+        return None
+    if superseded:
+        return _FILL_TIMEOUT_UNAVAILABLE
+    observation = await _read_within(_settled_sample(fill, _sample_fill_target), FILL_TIMEOUT_OBSERVATION_SECONDS)
+    return observation or _FILL_TIMEOUT_UNAVAILABLE
+
+
+async def _read_within(reads: Coroutine[Any, Any, _ReadT], seconds: float) -> _ReadT | None:
+    """None when ``reads`` failed or did not end in time."""
+    task = asyncio.ensure_future(reads)
+    try:
+        await asyncio.wait({task}, timeout=seconds)
+        if not task.done() or task.cancelled() or task.exception() is not None:
+            return None
+        return task.result()
+    finally:
+        if not task.done():
+            task.cancel()
+            # Retrieves a late driver error, which asyncio would otherwise log as never retrieved.
+            task.add_done_callback(lambda late: late.cancelled() or late.exception())
+
+
+async def _settled_sample(
+    timed_out: _TimedOutCall, sample: Callable[[_MatchSet], Awaitable[_ReadT | None]]
+) -> _ReadT | None:
+    match_set = timed_out.match_set
+    if match_set is None or not timed_out.document_unchanged():
+        return None
+    first = await sample(match_set)
+    # The reads of one sample are separate driver calls, so a page that is still changing shows as two that differ.
+    if first is None or await sample(match_set) != first or not timed_out.document_unchanged():
+        return None
+    return first
+
+
+async def _read_visibility_wait(wait: _VisibilityWait) -> VisibilityWaitObservation:
+    settled = await _settled_sample(wait, _sample_match_set)
+    if settled is None:
+        return _VISIBILITY_WAIT_UNAVAILABLE
+    total, examined, selected_visible = settled
+    return VisibilityWaitObservation(
+        status="truncated" if total > len(examined) else "observed",
+        match_count=total,
+        selected_visible=selected_visible,
+        examined_count=len(examined),
+        visible_count=sum(examined),
+    )
+
+
+async def _count_matches(matches: Locator, budget_seconds: float) -> int | None:
+    started = time.monotonic()
+    async with asyncio.TaskGroup() as reads:
+        count = reads.create_task(matches.count())
+        if ">> internal:control=enter-frame" in matches._impl_obj._selector:
+            # count() looks in the first matching frame only. This refuses several, as the timed-out call does.
+            reads.create_task(matches.first.is_visible())
+    # A count this slow leaves no time for the remaining reads, and the page would keep working on reads nobody
+    # waits for.
+    return None if time.monotonic() - started > budget_seconds / 4 else count.result()
+
+
+async def _sample_match_set(match_set: _MatchSet) -> tuple[int, list[bool], bool | None] | None:
+    picked, matches, index = match_set.picked, match_set.matches, match_set.index
+    total = await _count_matches(matches, VISIBILITY_WAIT_OBSERVATION_SECONDS)
+    if total is None:
+        return None
+    position = match_set.selected_position(total)
+    examined = min(total, VISIBILITY_WAIT_EXAMINED_MATCHES)
+    async with asyncio.TaskGroup() as reads:
+        picked_count = reads.create_task(picked.count()) if index is not None else None
+        visible = [reads.create_task(matches.nth(place).is_visible()) for place in range(examined)]
+        if position is not None and position >= examined:
+            visible.append(reads.create_task(picked.is_visible()))
+    # The driver is the authority on what the selector picks.
+    if picked_count is not None and picked_count.result() != (position is not None):
+        return None
+    values = [read.result() for read in visible]
+    return total, values[:examined], None if position is None else values[min(position, examined)]
+
+
+async def _sample_fill_target(match_set: _MatchSet) -> FillTimeoutObservation | None:
+    total = await _count_matches(match_set.matches, FILL_TIMEOUT_OBSERVATION_SECONDS)
+    if total is None:
+        return None
+    selected = match_set.selected_position(total) is not None
+    if match_set.index is None and not selected:
+        return FillTimeoutObservation(status="observed", match_count=total)
+    # One element for all three states, so a page that swaps the field cannot mix two of them. The singular
+    # element_handle() would first run the locator handlers the block registered, which can act on the page.
+    handles = await match_set.picked.element_handles()
+    try:
+        # The driver is the authority on what the selector picks.
+        if len(handles) != selected:
+            return None
+        return await _fill_target_states(handles[0], total) if handles else FillTimeoutObservation("observed", total)
+    finally:
+        await _dispose(handles)
+
+
+async def _fill_target_states(handle: ElementHandle, total: int) -> FillTimeoutObservation | None:
+    async with asyncio.TaskGroup() as reads:
+        visible = reads.create_task(handle.is_visible())
+        enabled = reads.create_task(handle.is_enabled())
+        editable = reads.create_task(_editable_unless_refused(handle))
+    # A disabled element is never editable, so the page changed between the two reads.
+    if editable.result() and not enabled.result():
+        return None
+    return FillTimeoutObservation(
+        status="truncated" if editable.result() is None else "observed",
+        match_count=total,
+        selected_visible=visible.result(),
+        selected_enabled=enabled.result(),
+        selected_editable=editable.result(),
+    )
+
+
+async def _editable_unless_refused(handle: ElementHandle) -> bool | None:
+    """None when the driver answers for ``handle`` but not whether it is editable, as for a button."""
+    try:
+        return await handle.is_editable()
+    except Exception as exc:
+        if not is_driver_error(exc) or is_driver_timeout_error(exc):
+            raise
+        # Raises for an element that has left the page, which is_editable() refuses with the same error type.
+        await handle.is_enabled()
+        return None
+
+
+async def _dispose(handles: Sequence[ElementHandle]) -> None:
+    for handle in handles:
+        with suppress(Exception):
+            await handle.dispose()
 
 
 def _stamp_document_failure(exc: BaseException, receipt: DocumentFailureReceipt | None) -> None:
@@ -367,19 +697,50 @@ def user_code_line_from_exception(exc: BaseException) -> int | None:
         return None
 
 
+def _recorded_text(text: str) -> str:
+    """Longer text is left out whole: a cut could split a secret, and masking would then miss it."""
+    return text if len(text) <= RECORDED_TEXT_MAX_CHARS else f"({len(text)} characters, not recorded)"
+
+
 def _describe(name: str, target: str | None, args: tuple[Any, ...]) -> str:
     arg = next((str(a) for a in args if isinstance(a, (str, int, float))), None)
     parts = [name]
     if target:
         parts.append(target)
     if arg is not None and arg != target:
-        parts.append(arg[:200])
+        parts.append(_recorded_text(arg))
     return " ".join(parts)
 
 
 def _factory_selector(name: str, args: tuple[Any, ...]) -> str:
     arg = next((str(a) for a in args if isinstance(a, (str, int, float))), None)
     return f"{name}({arg})" if arg is not None else name
+
+
+_SENDING_METHODS = frozenset({"POST", "PUT", "PATCH", "DELETE"})
+
+
+@dataclass(frozen=True)
+class CallEffect:
+    """What a call's page did before its next call, or until now: the requests it sent that can change something on a
+    site, and the address it went to."""
+
+    sent: tuple[Request, ...] = ()
+    moved_to: str | None = None
+
+
+@dataclass
+class _CallStart:
+    action_id: str
+    page: Page
+    address: str
+    sent: list[Request] = field(default_factory=list)
+
+
+def _page_address(page: Page) -> str:
+    with suppress(Exception):
+        return page.url
+    return ""
 
 
 def is_element_handle(value: Any) -> bool:
@@ -473,7 +834,8 @@ def _recorded_action_fields(
         if schema is not None:
             fields["data_extraction_schema"] = schema
     elif action_type == ActionType.EXECUTE_JS:
-        fields["js_code"] = _string_value(kwargs.get("expression", _arg(args, 0)))
+        script = _string_value(kwargs.get("expression", _arg(args, 0)))
+        fields["js_code"] = None if script is None else _recorded_text(script)
     elif action_type == ActionType.KEYPRESS:
         keys = kwargs.get("keys", _arg(args, 0))
         fields["keys"] = (
@@ -544,6 +906,79 @@ def recorded_action_from_payload(raw: dict[str, Any]) -> Action:
     )
 
 
+async def _wait_for_field(target: Any, name: str, selector: str | None, kwargs: dict[str, Any]) -> None:
+    """Wait for the field as the typing call would: a failure carries that call's name, and after a long wait the call
+    gets only the rest of its timeout."""
+    timeout, started = kwargs.get("timeout"), time.monotonic()
+    try:
+        if selector is None:
+            await target.wait_for(state="attached", timeout=timeout)
+        else:
+            await target.wait_for_selector(selector, state="attached", timeout=timeout)
+    except DRIVER_ERROR_TYPES as error:
+        text = re.sub(r"^\w+\.\w+: ", f"{type(target).__name__}.{name.partition('.')[2]}: ", str(error))
+        error.args, vars(error)["_message"] = (text,), text
+        raise
+    waited = (time.monotonic() - started) * 1000
+    if isinstance(timeout, int | float) and timeout > 0 and waited > 100:
+        kwargs["timeout"] = max(1, round(timeout - waited))
+
+
+async def _cover_typed_secret(target: Any, name: str, args: tuple[Any, ...], kwargs: dict[str, Any]) -> None:
+    """Cover the field in the step's pictures and its recording, as the other steps do: for a card number, a CVV and a
+    one-time code that a person typed in the app always, for any other secret of the run with Mask Secrets on."""
+    value = written_value(name, args, kwargs)
+    context = current()
+    if not settings.ENABLE_SECRET_VISUAL_MASKING or not isinstance(value, str) or context is None:
+        return
+    manager = app.WORKFLOW_CONTEXT_MANAGER
+    run_id = context.workflow_run_id
+    always = manager.is_card_secret_text(run_id, value)
+    if not always and not (
+        manager.mask_secrets_enabled_for_run(run_id) and manager.is_typed_secret_value(run_id, value)
+    ):
+        return
+    if name.startswith("keyboard."):
+        await apply_secret_visual_mask_to_active_element(
+            target, skip_password_input=not always, every_box=True, keep_text=True
+        )
+    elif is_element_handle(target):
+        try:
+            await target.evaluate(SECRET_VISUAL_MASK_KEEP_TEXT_SCRIPT)
+        except Exception:
+            LOG.warning("Failed to apply secret visual mask", exc_info=True)
+    else:
+        field, selector = target, None
+        if name.startswith("page."):
+            selector = kwargs.get("selector", _arg(args, 0))
+            if not isinstance(selector, str):
+                return  # The call names no field: the page object refuses it, or finds the field itself.
+            field = target.locator(selector).first
+        await _wait_for_field(target, name, selector, kwargs)
+        await apply_secret_visual_mask_to_locator(
+            field,
+            timeout=kwargs.get("timeout"),
+            skip_password_input=not always,
+            every_box=True,
+            keep_text=True,
+        )
+
+
+# How `written_value` names a call on an object of the driver that block code holds as it is. A frame names the field
+# with a selector, as a page does.
+_UNRECORDED_CALL_PREFIXES = {"ElementHandle": "locator", "Frame": "page", "Locator": "locator", "Page": "page"}
+
+
+async def cover_unrecorded_typing(target: Any, name: str, args: tuple[Any, ...], kwargs: dict[str, Any]) -> None:
+    """Cover the field before ``target.name(...)`` types, for a call that no recording proxy sees: on a child frame and
+    what it hands out, for example."""
+    if isinstance(target, RecordingFrame):
+        target = target._skyvern_page_operation_argument()
+    prefix = _UNRECORDED_CALL_PREFIXES.get(type(target).__name__)
+    if prefix is not None:
+        await _cover_typed_secret(target, f"{prefix}.{name}", args, kwargs)
+
+
 class _Recorder:
     def __init__(
         self,
@@ -564,6 +999,9 @@ class _Recorder:
         self.document_attempts: dict[int, _DocumentAttempt] = {}
         self.document_failure: tuple[BaseException, DocumentFailureReceipt] | None = None
         self.document_failure_generation = 0
+        # Documents committed in any frame of a page; a page missing here cannot tell whether its document changed.
+        self.frame_commits: dict[int, int] = {}
+        self.main_frame_commits: dict[int, int] = {}
         self._document_attempt_count = 0
         self._document_listeners: list[tuple[Page, str, Callable[..., None]]] = []
         self._pending_document_binding: deque[tuple[BaseException, int, int, _DocumentAttempt]] = deque(maxlen=8)
@@ -575,7 +1013,15 @@ class _Recorder:
         self.page_proxies: dict[int, tuple[Any, Any]] = {}
         self.claimed_popups: dict[int, Page] = {}
         self.failure_operation_generation = 0
+        # Calls the block has started and ended, and unwrapped driver objects it has taken.
+        self.activity = 0
+        self.open_calls = 0
+        # After the screenshot of the call, so only the block's own time counts from here.
+        self.last_call_returned_at = 0.0
+        self.page_still_loading: PageStillLoading | None = None
         self._next_action_order = 0
+        self._call_starts: list[_CallStart] = []
+        self._newest_calls: dict[int, _CallStart] = {}
         self._on_action = on_action
         self._on_pending_action = on_pending_action
         self.credential_release_guard = credential_release_guard
@@ -623,7 +1069,7 @@ class _Recorder:
         finally:
             pending_handle.cancel()
 
-    async def enforce_credential_release(
+    async def before_call(
         self,
         target: Any,
         name: str,
@@ -632,6 +1078,7 @@ class _Recorder:
     ) -> None:
         if self.credential_release_guard is not None:
             await self.credential_release_guard.enforce(target, name, args, kwargs)
+        await _cover_typed_secret(target, name, args, kwargs)
 
     def begin_failure_operation(self) -> int:
         self.failed_locator_exception = None
@@ -644,31 +1091,54 @@ class _Recorder:
     def begin_document_operation(self) -> int:
         """Opens a call's document-association window, leaving the last failed call in place."""
         self.failure_operation_generation += 1
+        self.activity += 1
         return self.failure_operation_generation
 
+    def hand_out(self, value: Any) -> Any:
+        """Gives block code ``value`` unwrapped. Calls on a driver object are not recorded, so taking one is activity."""
+        if not isinstance(value, str | dict | None):
+            self.activity += 1
+        return value
+
     def observe_documents(self, page: Page) -> None:
-        """Watch ``page``'s main-frame document requests; read-only, removed by detach_document_observers."""
-        handlers: dict[str, Callable[..., None]] = {
-            "request": lambda request: self._on_document_request(page, request),
-            "response": lambda response: self._on_document_response(page, response),
-            "requestfailed": lambda request: self._on_document_request_failed(page, request),
-        }
+        """Watch ``page``'s main-frame document requests and what it sends; read-only, removed by
+        detach_document_observers."""
+        handlers: list[tuple[str, Callable[..., None]]] = [
+            ("request", lambda request: self._on_sending_request(page, request)),
+            ("request", lambda request: self._on_document_request(page, request)),
+            ("response", lambda response: self._on_document_response(page, response)),
+            ("requestfailed", lambda request: self._on_document_request_failed(page, request)),
+        ]
         # The raw-CDP engine emits no load or DOMContentLoaded events, so its milestones stay unknown.
         with suppress(Exception):
             if not isinstance(page.main_frame, _FrameIdentified):
-                handlers["framenavigated"] = lambda frame: self._on_main_frame_navigated(page, frame)
-                handlers["domcontentloaded"] = lambda _page: self._on_document_milestone(page, "domcontentloaded")
-                handlers["load"] = lambda _page: self._on_document_milestone(page, "load")
-        for event, handler in handlers.items():
+                handlers += [
+                    ("framenavigated", lambda frame: self._on_frame_navigated(page, frame)),
+                    ("framenavigated", lambda frame: self._on_main_frame_navigated(page, frame)),
+                    ("domcontentloaded", lambda _page: self._on_document_milestone(page, "domcontentloaded")),
+                    ("load", lambda _page: self._on_document_milestone(page, "load")),
+                ]
+        for event, handler in handlers:
             with suppress(Exception):
                 page.on(event, handler)  # type: ignore[call-overload]
                 self._document_listeners.append((page, event, handler))
+                if event == "framenavigated":
+                    self.frame_commits.setdefault(id(page), 0)
+                    self.main_frame_commits.setdefault(id(page), 0)
 
     def detach_document_observers(self) -> None:
         listeners, self._document_listeners = self._document_listeners, []
         for page, event, handler in listeners:
             with suppress(Exception):
                 page.remove_listener(event, handler)
+
+    def _on_sending_request(self, page: Page, request: Request) -> None:
+        with suppress(Exception):
+            if request.method not in _SENDING_METHODS:
+                return
+            call = self._newest_calls.get(id(page))
+            if call is not None:
+                call.sent.append(request)
 
     def _on_document_request(self, page: Page, request: Request) -> None:
         with suppress(Exception):
@@ -735,6 +1205,11 @@ class _Recorder:
                 return
             attempt.committed_at = time.monotonic()
             self._committed_attempts[id(page)] = attempt
+
+    def _on_frame_navigated(self, page: Page, frame: Frame) -> None:
+        self.frame_commits[id(page)] += 1
+        if frame is page.main_frame:
+            self.main_frame_commits[id(page)] += 1
 
     def _on_document_milestone(self, page: Page, milestone: Literal["domcontentloaded", "load"]) -> None:
         with suppress(Exception):
@@ -842,6 +1317,18 @@ class _Recorder:
         self.document_failure_generation = generation
         _stamp_document_failure(exc, receipt)
 
+    def call_effects(self) -> dict[str, CallEffect]:
+        """By action id, for every recorded call that ran on a page."""
+        effects: dict[str, CallEffect] = {}
+        next_address: dict[int, str] = {}
+        for call in reversed(self._call_starts):
+            page_id = id(call.page)
+            after = next_address[page_id] if page_id in next_address else _page_address(call.page)
+            moved = after.partition("#")[0] != call.address.partition("#")[0]
+            effects[call.action_id] = CallEffect(tuple(call.sent), after if moved else None)
+            next_address[page_id] = call.address
+        return effects
+
     def _reserve_action_order(self) -> int:
         action_order = self._next_action_order
         self._next_action_order += 1
@@ -872,11 +1359,17 @@ class _Recorder:
         started_wall = naive_utc_now()
         code_line = _frame_user_line()
         action_order = self._reserve_action_order()
+        action_id = generate_action_id()
+        call_page = failure_page if failure_page is not None else document_page
+        if call_page is not None:
+            call_start = _CallStart(action_id, call_page, _page_address(call_page))
+            self._call_starts.append(call_start)
+            self._newest_calls[id(call_page)] = call_start
         # Input values may be credentials (incl. derived TOTP codes); never describe them.
         describe_args = () if action_type == ActionType.INPUT_TEXT else args
         common_fields = dict(
             # Stable id assigned once so the streamed write and the end-of-block batch upsert the same row.
-            action_id=generate_action_id(),
+            action_id=action_id,
             action_type=action_type,
             status=ActionStatus.completed,
             action_order=action_order,
@@ -906,6 +1399,7 @@ class _Recorder:
             if navigation_page is not None
             else None
         )
+        self.open_calls += 1
         try:
             result = await call()
             if record_boolean_response and isinstance(result, bool):
@@ -928,7 +1422,17 @@ class _Recorder:
                     captured = ""
                 action.response = captured or type(exc).__name__
             self.last_exception = exc
-            _stamp_failure_page(exc, failure_locator, failure_page if failure_page is not None else document_page)
+            _stamp_failure_page(exc, failure_locator, call_page)
+            if name == "locator.fill" and failure_locator is not None:
+                # The activity already includes this call's own end, which is counted below.
+                _stamp_timed_out_call(
+                    exc,
+                    _FillTimeout,
+                    self,
+                    call_page,
+                    partial(_locator_match_set, failure_locator),
+                    self.activity + 1,
+                )
             # A navigation's own failure is reported by its nav code, never as an associated document.
             if action_type in _NAVIGATION_ACTION_TYPES:
                 _stamp_document_failure(exc, None)
@@ -952,6 +1456,8 @@ class _Recorder:
                     )
             raise
         finally:
+            self.activity += 1
+            self.open_calls -= 1
             if navigation_page is not None and navigation_slot is not None:
                 self.close_navigation_slot(navigation_page, navigation_slot)
             if pending_handle is not None:
@@ -969,6 +1475,7 @@ class _Recorder:
                     await self._on_action(action)
                 except Exception:
                     LOG.warning("Code block action sink failed", action_type=action_type)
+            self.last_call_returned_at = time.monotonic()
         return result
 
 
@@ -1037,8 +1544,11 @@ def _bind_document_failure_on_raise(
     *,
     failed_locator: Locator | None = None,
     event_value: Callable[[Any], Any] = _unchanged,
+    visibility_match_set: Callable[[], _MatchSet | None] | None = None,
 ) -> Any:
     def fail(exc: BaseException) -> None:
+        if visibility_match_set is not None:
+            _stamp_timed_out_call(exc, _VisibilityWait, recorder, page, visibility_match_set, recorder.activity)
         recorder.bind_document_failure(exc, generation, page)
         _stamp_failure_page(exc, failed_locator, page)
         if failed_locator is not None and generation == recorder.failure_operation_generation:
@@ -1048,13 +1558,18 @@ def _bind_document_failure_on_raise(
 
     # An expect_* wait raises from __aexit__ or from its info's value, after the body's trigger began.
     if isinstance(value, AbstractAsyncContextManager):
-        return _RecordingExpectContext(value, event_value, fail)
+        return _RecordingExpectContext(value, event_value, fail, recorder)
     if not inspect.isawaitable(value):
         return value
 
     async def resolve() -> Any:
+        recorder.open_calls += 1
         try:
-            return await value
+            try:
+                return await value
+            finally:
+                recorder.activity += 1
+                recorder.open_calls -= 1
         except BaseException as exc:
             fail(exc)
             raise
@@ -1117,7 +1632,7 @@ class RecordingLocator:
             # Locator.content_frame and FrameLocator.owner are properties that continue the chain.
             if type(attr).__name__ in _RECORDABLE_HANDLE_TYPE_NAMES:
                 return RecordingLocator(attr, self.__recorder, self.__selector, self.__page)
-            return attr
+            return self.__recorder.hand_out(attr)
         if action_type is None:
 
             def forwarded(*args: Any, **kwargs: Any) -> Any:
@@ -1126,7 +1641,16 @@ class RecordingLocator:
                     attr(*args, **kwargs), self.__recorder, self.__selector, f"locator.{name}", page=self.__page
                 )
                 return _bind_document_failure_on_raise(
-                    value, self.__recorder, generation, self.__page, failed_locator=self.__locator
+                    value,
+                    self.__recorder,
+                    generation,
+                    self.__page,
+                    failed_locator=self.__locator,
+                    visibility_match_set=(
+                        partial(_locator_match_set, self.__locator)
+                        if name == "wait_for" and _waits_until_visible(kwargs)
+                        else None
+                    ),
                 )
 
             return forwarded
@@ -1135,7 +1659,7 @@ class RecordingLocator:
             async def call() -> Any:
                 if self.__recorder.strategy_aware_typing and name in ("fill", "type"):
                     inspect.signature(attr).bind(*args, **kwargs)
-                await self.__recorder.enforce_credential_release(self.__locator, f"locator.{name}", args, kwargs)
+                await self.__recorder.before_call(self.__locator, f"locator.{name}", args, kwargs)
                 if (
                     self.__recorder.strategy_aware_typing
                     and name in ("fill", "type")
@@ -1210,7 +1734,7 @@ class RecordingKeyboard:
                 generation = self.__recorder.begin_failure_operation()
 
                 async def call() -> Any:
-                    await self.__recorder.enforce_credential_release(self.__page, f"keyboard.{name}", args, kwargs)
+                    await self.__recorder.before_call(self.__page, f"keyboard.{name}", args, kwargs)
                     return await attr(*args, **kwargs)
 
                 return await _bind_document_failure_on_raise(
@@ -1255,8 +1779,11 @@ class _RecordingEventInfo:
     Only ``value`` is answered here; everything else is the real object's.
     """
 
-    def __init__(self, info: Any, wrap: Callable[[Any], Any], fail: Callable[[BaseException], None]) -> None:
+    def __init__(
+        self, info: Any, wrap: Callable[[Any], Any], fail: Callable[[BaseException], None], recorder: _Recorder
+    ) -> None:
         self.__info = info
+        self.__recorder = recorder
         self.__wrap = wrap
         self.__fail = fail
 
@@ -1268,7 +1795,7 @@ class _RecordingEventInfo:
             except BaseException as exc:
                 self.__fail(exc)
                 raise
-            return self.__wrap(value)
+            return self.__recorder.hand_out(self.__wrap(value))
 
         return resolve()
 
@@ -1284,13 +1811,15 @@ class _RecordingExpectContext:
         manager: AbstractAsyncContextManager[Any],
         wrap: Callable[[Any], Any],
         fail: Callable[[BaseException], None],
+        recorder: _Recorder,
     ) -> None:
         self.__manager = manager
+        self.__recorder = recorder
         self.__wrap = wrap
         self.__fail = fail
 
     async def __aenter__(self) -> Any:
-        return _RecordingEventInfo(await self.__manager.__aenter__(), self.__wrap, self.__fail)
+        return _RecordingEventInfo(await self.__manager.__aenter__(), self.__wrap, self.__fail, self.__recorder)
 
     async def __aexit__(self, *exc_info: Any) -> Any:
         try:
@@ -1356,7 +1885,7 @@ class RecordingBrowserContext:
 
             return wait_for_event
         if name != "set_default_timeout" or not callable(attr) or not self.__intercept_timeout:
-            return attr
+            return self.__recorder.hand_out(attr)
 
         def set_default_timeout(timeout: float) -> None:
             attr(timeout)
@@ -1407,7 +1936,7 @@ class RecordingFrame:
         # A locator factory starts no browser call, so like the page's it opens no new failure window.
         if locator_factory:
             if not wrap_for_page:
-                return attr
+                return self.__recorder.hand_out(attr)
 
             def factory(*args: Any, **kwargs: Any) -> RecordingLocator:
                 selector = args[0] if name == "locator" and args and isinstance(args[0], str) else None
@@ -1429,7 +1958,17 @@ class RecordingFrame:
                     value = _wrap_call_result(
                         value, self.__recorder, _factory_selector(name, args), f"frame.{name}", page=page
                     )
-                return _bind_document_failure_on_raise(value, self.__recorder, generation, page)
+                return _bind_document_failure_on_raise(
+                    value,
+                    self.__recorder,
+                    generation,
+                    page,
+                    visibility_match_set=(
+                        partial(_selector_wait_match_set, page, self.__recorder, args, kwargs)
+                        if name == "wait_for_selector" and wrap_for_page and _waits_until_visible(kwargs)
+                        else None
+                    ),
+                )
 
             return forwarded
 
@@ -1619,6 +2158,22 @@ class RecordingPage:
             return replace(receipt, relation="context")
         return None
 
+    def _call_effects(self) -> dict[str, CallEffect]:
+        return self.__recorder.call_effects()
+
+    def _main_frame_commits(self) -> int | None:
+        return self.__recorder.main_frame_commits.get(id(self.__page))
+
+    def _note_still_loading(self, seconds: float, requests: list[str]) -> None:
+        earlier = self.__recorder.page_still_loading or PageStillLoading(seconds=0)
+        self.__recorder.page_still_loading = PageStillLoading(
+            seconds=max(seconds, earlier.seconds),
+            requests=list(dict.fromkeys([*earlier.requests, *requests]))[:MAX_STILL_LOADING_REQUESTS],
+        )
+
+    def _still_loading(self) -> PageStillLoading | None:
+        return self.__recorder.page_still_loading
+
     def _detach_document_observers(self) -> None:
         self.__recorder.detach_document_observers()
 
@@ -1734,7 +2289,7 @@ class RecordingPage:
         # SkyvernPage API (page.extract/complete/...) with the same redaction as the locator path.
         action_type = _LOCATOR_ACTION_MAP.get(name) or _PAGE_ACTION_MAP.get(name) or _HIGH_LEVEL_ACTION_MAP.get(name)
         if not callable(attr):
-            return attr
+            return self.__recorder.hand_out(attr)
         if action_type is None:
 
             def forwarded(*args: Any, **kwargs: Any) -> Any:
@@ -1761,6 +2316,11 @@ class RecordingPage:
                     event_value=(
                         self.__claim_popup if name == "expect_popup" else partial(_wrap_if_page, self.__recording_page)
                     ),
+                    visibility_match_set=(
+                        partial(_selector_wait_match_set, self.__page, self.__recorder, args, kwargs)
+                        if name == "wait_for_selector" and _waits_until_visible(kwargs)
+                        else None
+                    ),
                 )
 
             return forwarded
@@ -1771,12 +2331,12 @@ class RecordingPage:
             if record_prompt:
                 prompt = kwargs.get("prompt", args[0] if args else None)
                 if isinstance(prompt, str) and prompt.strip():
-                    description = " ".join(prompt.split())[:200]
+                    description = _recorded_text(" ".join(prompt.split()))
 
             async def call() -> Any:
                 if self.__recorder.strategy_aware_typing and name in ("fill", "type"):
                     inspect.signature(attr).bind(*args, **kwargs)
-                await self.__recorder.enforce_credential_release(self.__page, f"page.{name}", args, kwargs)
+                await self.__recorder.before_call(self.__page, f"page.{name}", args, kwargs)
                 if (
                     self.__recorder.strategy_aware_typing
                     and name in ("fill", "type")

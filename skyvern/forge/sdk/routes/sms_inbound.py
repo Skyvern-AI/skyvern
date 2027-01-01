@@ -24,7 +24,7 @@ sms_inbound_router = APIRouter()
 
 SMS_SIGNING_URL_UNAVAILABLE = "SMS signing URL is unavailable"
 # Manual forwarders send the per-config token in this header: load balancer access logs keep full URLs, so a
-# query parameter would persist the secret in them. Keep it in SENSITIVE_HEADERS so request logs drop it too.
+# query parameter would persist the secret in them. Keep it in SENSITIVE_HEADERS, so a log field of that name is masked.
 INBOUND_SMS_TOKEN_HEADER = "X-Skyvern-SMS-Token"
 
 _EMPTY_TWIML = '<?xml version="1.0" encoding="UTF-8"?><Response></Response>'

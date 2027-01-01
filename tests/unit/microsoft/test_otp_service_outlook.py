@@ -13,11 +13,12 @@ from skyvern.services.email import outlook
 
 
 def _agent(monkeypatch: pytest.MonkeyPatch, credentials: list[SimpleNamespace]) -> AgentFunction:
-    monkeypatch.setattr(otp_email.google_oauth_service, "get_credentials_for_org", AsyncMock(return_value=[]))
+    monkeypatch.setattr(otp_email.google_oauth_service, "get_visible_credentials_for_org", AsyncMock(return_value=[]))
+    visible = [SimpleNamespace(**{"state": "active", "email_address": None, **vars(row)}) for row in credentials]
     monkeypatch.setattr(
         otp_email.microsoft_oauth_service,
-        "get_credentials_for_org",
-        AsyncMock(return_value=credentials),
+        "get_visible_credentials_for_org",
+        AsyncMock(return_value=visible),
     )
     return AgentFunction()
 
@@ -86,6 +87,7 @@ async def test_outlook_source_uses_mail_read_credential_and_persists_candidate(
         organization_id="org",
         credential_id="with_mail",
         required_scopes=["Mail.Read"],
+        force_refresh=False,
     )
     search_args = search.await_args
     assert search_args is not None
@@ -125,8 +127,14 @@ async def test_outlook_source_logs_api_error_and_scans_other_credentials(
         ],
     )
 
-    async def mint(organization_id: str, credential_id: str, required_scopes: list[str] | None = None) -> str:
-        del organization_id, required_scopes
+    async def mint(
+        organization_id: str,
+        credential_id: str,
+        required_scopes: list[str] | None = None,
+        *,
+        force_refresh: bool = False,
+    ) -> str:
+        del organization_id, required_scopes, force_refresh
         return credential_id
 
     searched: list[str] = []

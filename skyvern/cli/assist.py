@@ -20,8 +20,10 @@ from skyvern.assist.agent import (
     pick_provider,
 )
 from skyvern.assist.helper import helper_command
+from skyvern.assist.providers import PROVIDER_NAMES
 from skyvern.assist.replay import replay_client
 from skyvern.assist.serve import serve
+from skyvern.cli.commands._tty import questions_off
 
 assist_app = typer.Typer(help="Let a model use your own computer while you watch.", add_completion=False)
 
@@ -45,8 +47,9 @@ def assist_command(
         None,
         "--provider",
         envvar="SKYVERN_ASSIST_PROVIDER",
-        help="skyvern (SKYVERN_API_KEY, Skyvern's hosted model), anthropic (ANTHROPIC_API_KEY) or openrouter "
-        "(OPENROUTER_API_KEY). Default: anthropic or openrouter if its key is set, else skyvern.",
+        help=f"One of {', '.join(PROVIDER_NAMES)}. Each reads its own key, such as OPENAI_API_KEY. azure and "
+        "openai_compatible also need SKYVERN_ASSIST_BASE_URL. Default: anthropic or openrouter if its key is set, "
+        "else skyvern.",
     ),
     model: str | None = typer.Option(
         None,
@@ -66,7 +69,7 @@ def assist_command(
         "--auto-approve/--no-auto-approve",
         envvar="SKYVERN_ASSIST_AUTO_APPROVE",
         help="Allow every action the model asks to confirm (send, delete, pay, sign in) without asking you. "
-        "Starting a Skyvern run always asks.",
+        "Starting a Skyvern run always asks, unless you picked the workflow yourself.",
     ),
     ui_tree: bool = typer.Option(
         True,
@@ -118,6 +121,7 @@ def assist_command(
             Options(
                 max_steps=max_steps,
                 max_width=max_width,
+                dry_run=dry_run,
                 session_log=session_log,
                 effort=effort,
                 clear_old_screenshots=not keep_screenshots,
@@ -182,6 +186,7 @@ def assist_command(
                     auto_approve=auto_approve,
                     ui_tree=ui_tree,
                     agent_desktop=agent_desktop,
+                    questions=not questions_off(),
                 ),
                 helper_log=log,
                 client=client,

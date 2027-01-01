@@ -129,7 +129,7 @@ TOOL_DATA_FLOW: dict[str, DataFlow] = {
         ),
     ),
     "send_email": DataFlow(
-        # SMTP blind-copies the sender, and a remote attachment URL is fetched before the send.
+        # SMTP can blind-copy the sender, and a remote attachment URL is fetched before the send.
         destinations=("sender", "recipients", "cc", "bcc", "file_attachments"),
         # credential_id picks the account that sends; the recipients are where the data goes.
         other=("subject", "body", "body_format", "transport", "credential_id"),
@@ -201,6 +201,9 @@ TOOL_DATA_FLOW: dict[str, DataFlow] = {
     ),
     "google_drive__search": DataFlow(
         reads_private=True, account=True, other=("name_contains", "folder_id", "kind", "max_results", "connection_id")
+    ),
+    "google_drive__read_file": DataFlow(
+        reads_private=True, account=True, other=("file_id", "offset", "max_chars", "connection_id")
     ),
     "google_drive__download_from_drive": DataFlow(
         reads_private=True, account=True, other=("items", "recursive", "connection_id")
@@ -276,7 +279,7 @@ def _plain_name(name: object) -> str:
     return str(name).lower().replace("_", "").replace("-", "")
 
 
-# The names the redactor treats as secrets, so the two lists cannot drift, plus signed-URL parameters.
+# The redactor's exact names, so the two lists cannot drift, plus signed-URL parameters. Its header endings stay out.
 _CREDENTIAL_HEADERS = frozenset(
     _plain_name(name) for name in (*SENSITIVE_HEADER_NAMES, "api-key", "x-auth-token", "private-token")
 )
@@ -456,6 +459,7 @@ def label_outputs(
                 or (tool in ("pdf_fill", "split_pdf") and source.startswith("credential"))
                 or any(arguments.get(name) for name in _FILE_WRITING_ARGUMENTS)
             )
+        private_files |= tool == "onedrive__download_files" and block.label in ran
     # A tainted earlier step that could download from Drive may have left the owner's files in the run's directory.
     private_files |= any(
         block.block_type == BlockType.AGENT_STEP

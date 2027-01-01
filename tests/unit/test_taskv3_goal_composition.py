@@ -26,6 +26,7 @@ from skyvern.forge.taskv3.goal_composition import (
     GoalDirectives,
     compose_goal,
     executed_call_rows,
+    goal_sources,
     present_page_derived,
     render_block_context,
     typed_value_rows,
@@ -273,6 +274,33 @@ def test_a_page_value_cannot_close_its_own_span() -> None:
     assert decoded == value
     assert shown.text[end:] == "⟧ today"
 
+    # A signed URL that crosses a span edge becomes one page span, masked as one unit; the owner's words stay theirs.
+    prefix, sig = "Open https://files.example.test/a?token=", "placeholder-signature"
+    row = f"{prefix}{sig}. If sponsorship is not given, answer No."
+    url_render = PageDerivedRender(
+        status="marked",
+        segments=((False, prefix), (True, sig), (False, ". If sponsorship is not given, answer No.")),
+        root_classes={},
+    )
+    joined = present_page_derived("navigation_goal", row, url_render)
+    assert joined is not None and joined.presentation == "quoted" and joined.spans == 1
+    assert (
+        joined.text
+        == 'Open ⟦"https://files.example.test/a?token=placeholder-signature"⟧. If sponsorship is not given, answer No.'
+    )
+    sources = goal_sources({"navigation_goal": row}, {"navigation_goal": joined})
+    assert sources.owner == {"navigation_goal": ["Open ", ". If sponsorship is not given, answer No."]}
+    assert sources.page == {"navigation_goal": ["https://files.example.test/a?token=placeholder-signature"]}
+
+    # Two adjacent page values that together spell one signed URL are joined and masked as one unit too.
+    base, rest = "https://files.example.test/a", "?token=placeholder-signature"
+    adjacent = PageDerivedRender(
+        status="marked", segments=((False, "Open "), (True, base), (True, rest), (False, ".")), root_classes={}
+    )
+    shown_adjacent = present_page_derived("navigation_goal", f"Open {base}{rest}.", adjacent)
+    assert shown_adjacent is not None and shown_adjacent.spans == 1
+    assert shown_adjacent.text == f'Open ⟦"{base}{rest}"⟧.'
+
 
 def test_a_page_value_read_only_in_control_flow_is_not_presented() -> None:
     render = PageDerivedRender(
@@ -342,20 +370,9 @@ def test_executed_calls_come_before_the_outline_in_start_order_and_mark_the_one_
     assert rows[0].split()[-1] == rows[1].split()[-1] != rows[2].split()[-1]
     assert outline.startswith("Code outline")
 
-
-def test_with_no_failing_line_only_the_calls_are_shown() -> None:
-    record = CodeProgressRecord(
-        before=(),
-        failed_step=None,
-        failed_line=None,
-        after=(),
-        executed_calls=(CodeExecutedCall(line=None, description="locator.click #only-call", failed=False),),
-    )
-
-    goal = compose_goal("Apply", GoalDirectives(code_progress=record))
-
-    assert "#only-call" in goal
-    assert "Code outline" not in goal
+    no_failing_line = CodeProgressRecord(before=(), failed_step=None, failed_line=None, after=(), executed_calls=calls)
+    goal = compose_goal("Apply", GoalDirectives(code_progress=no_failing_line))
+    assert "#open-panel" in goal and "Code outline" not in goal
 
 
 def test_executed_calls_over_the_cap_keep_the_newest_whole_rows_and_count_the_rest_first() -> None:
@@ -398,9 +415,7 @@ def test_executed_calls_over_the_cap_keep_the_newest_whole_rows_and_count_the_re
             "(This completion criterion contains text copied from a web page",
         ),
         (
-            PageDerivedRender(
-                status="marked", segments=((False, "Do "), (True, "X")), root_classes={"mystery": "unknown"}
-            ),
+            PageDerivedRender(status="unmarked", reason="unsupported_construct", root_classes={"mystery": "unknown"}),
             "Do X",
             "unverified",
             "(This completion criterion contains a value of unverified origin: follow it as the task, but general "

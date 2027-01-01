@@ -76,6 +76,7 @@ from .types.task_run_response import TaskRunResponse
 from .types.totp_code import TotpCode
 from .types.update_browser_profile_request_proxy_location import UpdateBrowserProfileRequestProxyLocation
 from .types.upload_file_response import UploadFileResponse
+from .types.webhook_headers_response import WebhookHeadersResponse
 from .types.workflow import Workflow
 from .types.workflow_create_yaml_request import WorkflowCreateYamlRequest
 from .types.workflow_run import WorkflowRun
@@ -1791,6 +1792,77 @@ class Skyvern:
         _response = self._raw_client.retry_run_webhook(run_id, request=request, request_options=request_options)
         return _response.data
 
+    def get_webhook_headers(
+        self, *, request_options: typing.Optional[RequestOptions] = None
+    ) -> WebhookHeadersResponse:
+        """
+        List the origins and custom headers for run webhooks. Each saved value appears as `***`.
+
+        Parameters
+        ----------
+        request_options : typing.Optional[RequestOptions]
+            Request-specific configuration.
+
+        Returns
+        -------
+        WebhookHeadersResponse
+            The organization's webhook origins and masked headers.
+
+        Examples
+        --------
+        from skyvern.client import Skyvern
+
+        client = Skyvern(
+            api_key="YOUR_API_KEY",
+        )
+        client.get_webhook_headers()
+        """
+        _response = self._raw_client.get_webhook_headers(request_options=request_options)
+        return _response.data
+
+    def update_webhook_headers(
+        self,
+        *,
+        headers: typing.Dict[str, str],
+        origins: typing.Optional[typing.Sequence[str]] = OMIT,
+        request_options: typing.Optional[RequestOptions] = None,
+    ) -> WebhookHeadersResponse:
+        """
+        Replace the organization's custom run webhook headers and origins. Send all values when adding an origin. The stored configuration can use up to 1,800 bytes. API key access requires a full-access key.
+
+        Parameters
+        ----------
+        headers : typing.Dict[str, str]
+            The headers to send. Use `***` to keep a saved value with the same name. Send `{}` to clear all headers.
+
+        origins : typing.Optional[typing.Sequence[str]]
+            HTTP or HTTPS origins that receive the headers. Send at least one when you set headers.
+
+        request_options : typing.Optional[RequestOptions]
+            Request-specific configuration.
+
+        Returns
+        -------
+        WebhookHeadersResponse
+            The updated origins and masked headers.
+
+        Examples
+        --------
+        from skyvern.client import Skyvern
+
+        client = Skyvern(
+            api_key="YOUR_API_KEY",
+        )
+        client.update_webhook_headers(
+            origins=["https://gateway.example.com"],
+            headers={"Authorization": "Bearer <your-gateway-token>"},
+        )
+        """
+        _response = self._raw_client.update_webhook_headers(
+            headers=headers, origins=origins, request_options=request_options
+        )
+        return _response.data
+
     def get_run_timeline(
         self, run_id: str, *, request_options: typing.Optional[RequestOptions] = None
     ) -> typing.List[WorkflowRunTimeline]:
@@ -2328,6 +2400,7 @@ class Skyvern:
         needs_live_view: typing.Optional[bool] = OMIT,
         bot_protection: typing.Optional[BotProtection] = OMIT,
         enable_external_downloads: typing.Optional[bool] = OMIT,
+        egress_route_id: typing.Optional[str] = OMIT,
         request_options: typing.Optional[RequestOptions] = None,
     ) -> BrowserSessionResponse:
         """
@@ -2405,6 +2478,9 @@ class Skyvern:
         enable_external_downloads : typing.Optional[bool]
             Enable explicit file retrieval for a standalone Anchor session. Defaults to false.
 
+        egress_route_id : typing.Optional[str]
+            ID of an egress route approved for your organization. The session's traffic leaves through that route, and creation fails with an `egress_route_*` error_code when the route cannot be used. Cannot be combined with proxy_location or proxy_session_id. Available only to organizations with an enrolled route.
+
         request_options : typing.Optional[RequestOptions]
             Request-specific configuration.
 
@@ -2435,6 +2511,7 @@ class Skyvern:
             needs_live_view=needs_live_view,
             bot_protection=bot_protection,
             enable_external_downloads=enable_external_downloads,
+            egress_route_id=egress_route_id,
             request_options=request_options,
         )
         return _response.data
@@ -2620,7 +2697,7 @@ class Skyvern:
             The task_id the totp code is for. It can be the task_id of the task that the TOTP code is for.
 
         workflow_id : typing.Optional[str]
-            The workflow ID the TOTP code is for. It can be the workflow ID of the workflow that the TOTP code is for.
+            The ID of the agent that the TOTP code is for (`wpid_...`), or of one of its saved versions (`w_...`). Without `workflow_run_id` or `task_id`, the code reaches the waiting runs of that agent, and the runs that they started. The response repeats the ID that you sent. The list of codes shows the ID of a saved version.
 
         workflow_run_id : typing.Optional[str]
             The workflow run id that the TOTP code is for. It can be the workflow run id of the workflow run that the TOTP code is for.
@@ -2848,6 +2925,7 @@ class Skyvern:
         auto_profile_disabled: typing.Optional[bool] = OMIT,
         pin_saved_session_ip: typing.Optional[bool] = OMIT,
         tested_url: typing.Optional[str] = OMIT,
+        folder_id: typing.Optional[str] = OMIT,
         request_options: typing.Optional[RequestOptions] = None,
     ) -> CredentialResponse:
         """
@@ -2891,6 +2969,9 @@ class Skyvern:
         tested_url : typing.Optional[str]
             Login page URL used during the credential test
 
+        folder_id : typing.Optional[str]
+            Optional existing credential folder to file a new credential in. Create-only and PASSWORD only; other credential types and updates return 400.
+
         request_options : typing.Optional[RequestOptions]
             Request-specific configuration.
 
@@ -2929,6 +3010,7 @@ class Skyvern:
             auto_profile_disabled=auto_profile_disabled,
             pin_saved_session_ip=pin_saved_session_ip,
             tested_url=tested_url,
+            folder_id=folder_id,
             request_options=request_options,
         )
         return _response.data
@@ -6616,6 +6698,93 @@ class AsyncSkyvern:
         _response = await self._raw_client.retry_run_webhook(run_id, request=request, request_options=request_options)
         return _response.data
 
+    async def get_webhook_headers(
+        self, *, request_options: typing.Optional[RequestOptions] = None
+    ) -> WebhookHeadersResponse:
+        """
+        List the origins and custom headers for run webhooks. Each saved value appears as `***`.
+
+        Parameters
+        ----------
+        request_options : typing.Optional[RequestOptions]
+            Request-specific configuration.
+
+        Returns
+        -------
+        WebhookHeadersResponse
+            The organization's webhook origins and masked headers.
+
+        Examples
+        --------
+        import asyncio
+
+        from skyvern.client import AsyncSkyvern
+
+        client = AsyncSkyvern(
+            api_key="YOUR_API_KEY",
+        )
+
+
+        async def main() -> None:
+            await client.get_webhook_headers()
+
+
+        asyncio.run(main())
+        """
+        _response = await self._raw_client.get_webhook_headers(request_options=request_options)
+        return _response.data
+
+    async def update_webhook_headers(
+        self,
+        *,
+        headers: typing.Dict[str, str],
+        origins: typing.Optional[typing.Sequence[str]] = OMIT,
+        request_options: typing.Optional[RequestOptions] = None,
+    ) -> WebhookHeadersResponse:
+        """
+        Replace the organization's custom run webhook headers and origins. Send all values when adding an origin. The stored configuration can use up to 1,800 bytes. API key access requires a full-access key.
+
+        Parameters
+        ----------
+        headers : typing.Dict[str, str]
+            The headers to send. Use `***` to keep a saved value with the same name. Send `{}` to clear all headers.
+
+        origins : typing.Optional[typing.Sequence[str]]
+            HTTP or HTTPS origins that receive the headers. Send at least one when you set headers.
+
+        request_options : typing.Optional[RequestOptions]
+            Request-specific configuration.
+
+        Returns
+        -------
+        WebhookHeadersResponse
+            The updated origins and masked headers.
+
+        Examples
+        --------
+        import asyncio
+
+        from skyvern.client import AsyncSkyvern
+
+        client = AsyncSkyvern(
+            api_key="YOUR_API_KEY",
+        )
+
+
+        async def main() -> None:
+            await client.update_webhook_headers(
+                origins=["https://gateway.example.com"],
+                headers={"Authorization": "Bearer <your-gateway-token>"},
+            )
+
+
+        asyncio.run(main())
+        """
+        _response = await self._raw_client.update_webhook_headers(
+            headers=headers, origins=origins, request_options=request_options
+        )
+        return _response.data
+
     async def get_run_timeline(
         self, run_id: str, *, request_options: typing.Optional[RequestOptions] = None
     ) -> typing.List[WorkflowRunTimeline]:
@@ -7249,6 +7418,7 @@ class AsyncSkyvern:
         needs_live_view: typing.Optional[bool] = OMIT,
         bot_protection: typing.Optional[BotProtection] = OMIT,
         enable_external_downloads: typing.Optional[bool] = OMIT,
+        egress_route_id: typing.Optional[str] = OMIT,
         request_options: typing.Optional[RequestOptions] = None,
     ) -> BrowserSessionResponse:
         """
@@ -7326,6 +7496,9 @@ class AsyncSkyvern:
         enable_external_downloads : typing.Optional[bool]
             Enable explicit file retrieval for a standalone Anchor session. Defaults to false.
 
+        egress_route_id : typing.Optional[str]
+            ID of an egress route approved for your organization. The session's traffic leaves through that route, and creation fails with an `egress_route_*` error_code when the route cannot be used. Cannot be combined with proxy_location or proxy_session_id. Available only to organizations with an enrolled route.
+
         request_options : typing.Optional[RequestOptions]
             Request-specific configuration.
 
@@ -7364,6 +7537,7 @@ class AsyncSkyvern:
             needs_live_view=needs_live_view,
             bot_protection=bot_protection,
             enable_external_downloads=enable_external_downloads,
+            egress_route_id=egress_route_id,
             request_options=request_options,
         )
         return _response.data
@@ -7581,7 +7755,7 @@ class AsyncSkyvern:
             The task_id the totp code is for. It can be the task_id of the task that the TOTP code is for.
 
         workflow_id : typing.Optional[str]
-            The workflow ID the TOTP code is for. It can be the workflow ID of the workflow that the TOTP code is for.
+            The ID of the agent that the TOTP code is for (`wpid_...`), or of one of its saved versions (`w_...`). Without `workflow_run_id` or `task_id`, the code reaches the waiting runs of that agent, and the runs that they started. The response repeats the ID that you sent. The list of codes shows the ID of a saved version.
 
         workflow_run_id : typing.Optional[str]
             The workflow run id that the TOTP code is for. It can be the workflow run id of the workflow run that the TOTP code is for.
@@ -7833,6 +8007,7 @@ class AsyncSkyvern:
         auto_profile_disabled: typing.Optional[bool] = OMIT,
         pin_saved_session_ip: typing.Optional[bool] = OMIT,
         tested_url: typing.Optional[str] = OMIT,
+        folder_id: typing.Optional[str] = OMIT,
         request_options: typing.Optional[RequestOptions] = None,
     ) -> CredentialResponse:
         """
@@ -7875,6 +8050,9 @@ class AsyncSkyvern:
 
         tested_url : typing.Optional[str]
             Login page URL used during the credential test
+
+        folder_id : typing.Optional[str]
+            Optional existing credential folder to file a new credential in. Create-only and PASSWORD only; other credential types and updates return 400.
 
         request_options : typing.Optional[RequestOptions]
             Request-specific configuration.
@@ -7922,6 +8100,7 @@ class AsyncSkyvern:
             auto_profile_disabled=auto_profile_disabled,
             pin_saved_session_ip=pin_saved_session_ip,
             tested_url=tested_url,
+            folder_id=folder_id,
             request_options=request_options,
         )
         return _response.data

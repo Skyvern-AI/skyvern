@@ -25,7 +25,7 @@ from skyvern.forge.sdk.artifact.storage import base as storage_base_module
 from skyvern.forge.sdk.artifact.storage import local as local_storage_module
 from skyvern.forge.sdk.artifact.storage.local import LocalStorage
 from skyvern.forge.sdk.core import skyvern_context
-from skyvern.forge.sdk.core.skyvern_context import PendingFileChooserListener, SkyvernContext
+from skyvern.forge.sdk.core.skyvern_context import PendingFileChooserListener, SkyvernContext, _file_identity
 from skyvern.forge.sdk.schemas.files import FileInfo
 from skyvern.forge.sdk.workflow import code_block_authorized_files
 from skyvern.forge.sdk.workflow.code_block_authorized_files import (
@@ -52,6 +52,7 @@ from skyvern.forge.sdk.workflow.models.parameter import OutputParameter, Paramet
 from skyvern.webeye.actions.action_types import ActionType
 from skyvern.webeye.browser_artifacts import DownloadBinding
 from skyvern.webeye.cdp_download_interceptor import CDPDownloadInterceptor
+from skyvern.webeye.native_downloads import NativeDownloads, SavedDownload, record_listener_save
 from tests.unit._file_chooser_fakes import FakeChooserPage, FakeRawCDPChooserPage
 from tests.unit.conftest import SESSION_DOWNLOAD_BYTES as _SESSION_BYTES
 from tests.unit.conftest import make_claimed_download_mock
@@ -505,10 +506,13 @@ def _context_with(interceptor: object) -> SimpleNamespace:
     return SimpleNamespace(_skyvern_cdp_download_interceptor=interceptor)
 
 
-def _browser_download_log() -> tuple[BlockDownloadLog, Callable[[Any], Any]]:
+def _browser_download_log(interceptor: object | None = None) -> tuple[BlockDownloadLog, Callable[[Any], Any]]:
     """A log over a fake tab, and a hook that emits a download on it the way the browser does."""
     tab = _EventSource()
-    log = BlockDownloadLog(_EventContext(tab))
+    context = _EventContext(tab)
+    if interceptor is not None:
+        context._skyvern_cdp_download_interceptor = interceptor  # type: ignore[attr-defined]
+    log = BlockDownloadLog(context)
 
     def started(download: Any) -> Any:
         tab.emit("download", download)
@@ -536,9 +540,14 @@ def _bind_claimed_download_attach(page: _FakePage, run_dir: Path) -> Callable[..
     return attach_started
 
 
+def _with_listener_save(download: Download, saved: SavedDownload | None) -> Download:
+    record_listener_save(download, asyncio.create_task(asyncio.sleep(0, result=saved)))
+    return download
+
+
 @pytest.mark.asyncio
 async def test_a_run_directory_file_is_only_taken_for_a_download_the_browser_completed(tmp_path: Path) -> None:
-    """Without Playwright's own path the file is located by name, so every other signal has to hold."""
+    """A fresh file with the right name can belong to a different download."""
     run_dir = tmp_path / "downloads" / "wr_claimed"
     run_dir.mkdir(parents=True)
     stale = run_dir / "earlier.pdf"
@@ -548,12 +557,19 @@ async def test_a_run_directory_file_is_only_taken_for_a_download_the_browser_com
     page = _FakePage()
     attach = _bind_claimed_download_attach(page, run_dir)
     fresh = run_dir / "certificate.pdf"
+    fresh.write_bytes(b"original")
+    replaced = SavedDownload(fresh, _file_identity(str(fresh)))
     fresh.write_bytes(b"settled certificate bytes")
+    unrecorded = make_claimed_download_mock(path=None, suggested_filename="certificate.pdf", context=_EventContext())
+    NativeDownloads(unrecorded.page.context, None, covered=True).listeners_registered()
     monitor = MagicMock(spec=CDPDownloadInterceptor)
     monitor.is_monitoring_browser_downloads.return_value = True
     monitor.settle_browser_downloads.side_effect = _quiet_settle
 
     for download in (
+        unrecorded,
+        _with_listener_save(make_claimed_download_mock(path=None, suggested_filename="certificate.pdf"), None),
+        _with_listener_save(make_claimed_download_mock(path=None, suggested_filename="certificate.pdf"), replaced),
         make_claimed_download_mock(path=None, suggested_filename="certificate.pdf", failure="canceled"),
         make_claimed_download_mock(path=None, suggested_filename="certificate.pdf", failure_error=RuntimeError("gone")),
         make_claimed_download_mock(path=None, suggested_filename="earlier.pdf"),
@@ -640,6 +656,20 @@ async def test_a_lookalike_download_cannot_upload_an_earlier_block_s_file(tmp_pa
 
     with pytest.raises(AuthorizedFileAccessError, match="could not be materialized"):
         await attach(page, make_claimed_download_mock(path=fresh, suggested_filename="this-block.pdf"), "#file")
+    unseen = _with_listener_save(
+        make_claimed_download_mock(path=None, suggested_filename=fresh.name),
+        SavedDownload(fresh, _file_identity(str(fresh))),
+    )
+    with pytest.raises(AuthorizedFileAccessError, match="could not be materialized"):
+        await capture_claimed_download(
+            unseen,
+            download_root=run_dir.parent,
+            download_run_id=run_dir.name,
+            organization_id="org_authorized",
+            max_bytes=1024,
+            inherited_files=frozenset(),
+            download_log=log,
+        )
     with pytest.raises(AuthorizedFileAccessError, match="could not be materialized"):
         await attach(page, started(make_claimed_download_mock(path=earlier, suggested_filename="payroll.pdf")), "#file")
     assert page.attached == []
@@ -985,7 +1015,7 @@ def _registered_downloads(
     )
 
 
-def _remote_download(*, failure: str | None = None, context: object | None = None) -> Download:
+def _remote_download(*, failure: str | None = None, context: object | None = None, guid: str | None = None) -> Download:
     """A download on a remote browser: its path() cannot be read from this worker."""
     return make_claimed_download_mock(
         path=None,
@@ -993,6 +1023,7 @@ def _remote_download(*, failure: str | None = None, context: object | None = Non
         path_error=RuntimeError("remote"),
         failure=failure,
         context=context,
+        guid=guid,
     )
 
 
@@ -1000,9 +1031,9 @@ SessionAttach = Callable[[_FakePage, str | Download, str], Awaitable[dict[str, s
 
 
 def _session_attach(
-    page: _FakePage, run_dir: Path, registered: RegisteredDownloadSource
+    page: _FakePage, run_dir: Path, registered: RegisteredDownloadSource, interceptor: object | None = None
 ) -> tuple[SessionAttach, Callable[[Download], Download]]:
-    log, started = _browser_download_log()
+    log, started = _browser_download_log(interceptor)
     attach = bind_inline_attach_authorized_file(
         page,
         {},
@@ -1083,15 +1114,16 @@ async def test_a_session_download_uploads_from_the_registered_artifact_not_the_l
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize(
-    ("failure", "outcome"),
+    ("failure", "own_save", "outcome"),
     [
-        ("canceled", "authorized_registered_artifact"),
-        (None, "authorized_registered_artifact"),
-        ("network failed", "refused_browser_reported_failure"),
+        ("canceled", False, "authorized_registered_artifact"),
+        (None, False, "authorized_registered_artifact"),
+        ("network failed", False, "refused_browser_reported_failure"),
+        ("canceled", True, "authorized"),
     ],
 )
 async def test_a_monitor_owned_download_uploads_from_its_registered_artifact_unless_it_failed(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, failure: str | None, outcome: str
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, failure: str | None, own_save: bool, outcome: str
 ) -> None:
     """The monitor denies the browser's own transfer, so Playwright calls it cancelled even when it arrived."""
     run_dir = tmp_path / "downloads" / "wr_session"
@@ -1101,13 +1133,24 @@ async def test_a_monitor_owned_download_uploads_from_its_registered_artifact_unl
     monitor.is_monitoring_browser_downloads.return_value = True
     monitor.settle_browser_downloads.side_effect = _quiet_settle
     page = _FakePage()
-    attach, _ = _session_attach(page, run_dir, _registered_downloads(monkeypatch, [_registered_row()]))
+    registered = _registered_downloads(monkeypatch, [_registered_row()])
+    attach, started = _session_attach(page, run_dir, registered, monitor if own_save else None)
+    own_bytes = b"this download's own certificate"
+    if own_save:
+        own_file = run_dir / "certificate (1).pdf"
+        own_file.write_bytes(own_bytes)
+        monitor.saved_browser_download = {"own": own_file}.get
+        started(_remote_download(context=_context_with(monitor)))
 
     with capture_logs() as logs, suppress(AuthorizedFileAccessError):
-        await attach(page, _remote_download(failure=failure, context=_context_with(monitor)), "#file")
+        download = _remote_download(failure=failure, context=_context_with(monitor), guid="own" if own_save else None)
+        await attach(page, download, "#file")
 
     assert _decisions(logs) == [outcome]
     expected = [_SESSION_BYTES] if outcome == "authorized_registered_artifact" else []
+    if own_save:
+        expected = [own_bytes]
+        assert page.attached[0][1]["name"] == "certificate.pdf"
     assert [files["buffer"] for _, files in page.attached] == expected
 
 

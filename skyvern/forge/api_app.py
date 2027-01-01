@@ -29,6 +29,7 @@ from starlette.types import ASGIApp, Message, Receive, Scope, Send
 from starlette_context.middleware import RawContextMiddleware
 from starlette_context.plugins.base import Plugin
 
+from skyvern.cli.core.client import set_serves_api
 from skyvern.config import _ensure_sqlite_dir, settings
 from skyvern.cors import cors_middleware_kwargs
 from skyvern.exceptions import SkyvernHTTPException
@@ -54,7 +55,9 @@ from skyvern.forge.sdk.routes.routers import base_router, legacy_base_router, le
 from skyvern.forge.sdk.routes.sms_inbound import sms_inbound_router
 from skyvern.forge.sdk.routes.twilio_integration import twilio_integration_router
 from skyvern.forge.sdk.services import oauth_redirect_uri, org_auth_service
+from skyvern.forge.sdk.services.browser_embeds import start_embed_sweep, stop_embed_sweep
 from skyvern.forge.sdk.services.local_org_auth_token_service import (
+    add_address_to_saved_api_key,
     ensure_local_api_key,
     ensure_local_org,
     fingerprint_token,
@@ -218,7 +221,15 @@ def add_credentialed_cors_middleware(fastapi_app: FastAPI) -> None:
         **cors_middleware_kwargs(
             settings.ALLOWED_ORIGINS,
             settings.ALLOWED_ORIGIN_REGEX,
-            expose_headers=["X-Next-Cursor", "Retry-After", "X-Has-More", "X-Total-Count", "X-Total-Count-Capped"],
+            expose_headers=[
+                "X-Next-Cursor",
+                "Retry-After",
+                "X-Has-More",
+                "X-Total-Count",
+                "X-Total-Count-Capped",
+                "X-Evidence-Omitted-Count",
+                "X-Schedule-Limit",
+            ],
         ),
     )
 
@@ -410,6 +421,7 @@ async def _bootstrap_sqlite() -> None:
                 organization_id=org_id,
                 api_key_fingerprint=fingerprint_token(api_key),
             )
+            add_address_to_saved_api_key(api_key)
             return
 
         LOG.warning(
@@ -444,6 +456,7 @@ async def lifespan(fastapi_app: FastAPI) -> AsyncGenerator[None, Any]:
     """Lifespan context manager for FastAPI app startup and shutdown."""
 
     LOG.info("Server started")
+    set_serves_api(True)
     oauth_redirect_uri.warn_removed_redirect_host_settings()
 
     # Initialize tracing eagerly so OTel spans (`@traced(...)`) ship from the
@@ -492,6 +505,7 @@ async def lifespan(fastapi_app: FastAPI) -> AsyncGenerator[None, Any]:
 
     start_temp_artifact_sweep()
     start_hosted_driver_sweep()
+    start_embed_sweep()
 
     workflow_schedule_task = start_workflow_schedule_scheduler()
     if workflow_schedule_task:
@@ -546,6 +560,7 @@ async def lifespan(fastapi_app: FastAPI) -> AsyncGenerator[None, Any]:
     await stop_workflow_schedule_scheduler()
     await stop_cleanup_scheduler()
     await stop_temp_artifact_sweep()
+    await stop_embed_sweep()
     await stop_hosted_driver_sweep()
 
     if forge_app.api_app_shutdown_event:
@@ -554,6 +569,7 @@ async def lifespan(fastapi_app: FastAPI) -> AsyncGenerator[None, Any]:
             await forge_app.api_app_shutdown_event()
         except Exception:
             LOG.exception("Failed to execute api app shutdown event")
+    set_serves_api(False)
     LOG.info("Server shutting down")
 
 
@@ -721,8 +737,28 @@ def create_api_app() -> FastAPI:
         if path == "/api/v1/users/me/onboarding":
             # Both validation messages and unknown field names can contain reported contact details.
             return JSONResponse(status_code=422, content={"detail": "invalid_onboarding_data"})
-        sensitive_prefixes = ("/v1/credentials", "/api/v1/credentials", "/v1/browser_sessions/external")
-        sensitive_paths = ("/v1/agent_feedback", "/v1/workflow/copilot/chat-post", "/v1/ember/chat-post")
+        sensitive_prefixes = (
+            "/v1/credentials",
+            "/api/v1/credentials",
+            "/v1/employees",
+            "/api/v1/employees",
+            "/v1/employee-questions",
+            "/api/v1/employee-questions",
+            "/v1/browser_sessions/external",
+            "/v1/triggers",
+            "/api/v1/triggers",
+            "/api/v1/integrations/actions",
+            "/v1/integrations/mcp-servers",
+            "/api/v1/integrations/mcp-servers",
+        )
+        sensitive_paths = (
+            "/v1/agent_feedback",
+            "/v1/webhooks/headers",
+            "/v1/workflow/copilot/chat-post",
+            "/v1/ember/chat-post",
+            "/v1/workflow/copilot/credential-response",
+            "/v1/ember/credential-response",
+        )
         if path not in sensitive_paths and not any(
             path == prefix or path.startswith(f"{prefix}/") for prefix in sensitive_prefixes
         ):

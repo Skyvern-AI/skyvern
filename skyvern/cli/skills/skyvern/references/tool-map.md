@@ -85,6 +85,12 @@ with its own browser. Use these only when the user names Ember or Copilot.
 | `skyvern_finding_apply_fix` | Apply a Finding's prepared fix to its agent, passing both revisions; this changes the agent |
 | `skyvern_finding_automatic_changes` | Read or set whether Skyvern applies its fixes to an agent, or to every agent, itself; turn it on only when the user asks |
 
+## Use a connected app
+
+| Tool | Purpose |
+|------|---------|
+| `skyvern_integration` | List the connected apps with their actions and accounts, describe one action, or run it; no browser needed. An MCP server that was added to Skyvern shows its tools when you list it by its ID. Run a write only when the user asked for it |
+
 ## Workflow blocks
 
 | Tool | Purpose |

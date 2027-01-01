@@ -133,6 +133,8 @@ class RegisteredArtifactEntry:
     char_count: int | None = None
     truncated: bool | None = None
     text_layer_problem: str | None = None
+    row_count: int | None = None
+    empty_columns: tuple[str, ...] | None = None
     error: RegisteredDownloadTextError | None = None
 
 
@@ -398,6 +400,8 @@ class AgentContext:
     # cannot be resumed, the stored order is not the run order, or it refills credentials. The
     # chat's browser is not a safe target for any of those. Consumed and cleared by that run.
     frontier_requires_own_browser: bool = False
+    # The plan left steps of the request out, but no browser is known to hold what they leave.
+    frontier_needs_whole_request: bool = False
     # Where the planned run starts from, stamped once per plan and consumed by that run. Only a
     # non-``unanchored`` start can credit its labels as composition-verified.
     frontier_start_provenance: FrontierStartProvenance | None = None
@@ -532,6 +536,10 @@ class AgentContext:
     # Block-label keyed metadata describing authored code artifacts. This layer
     # only normalizes and carries the metadata; sufficiency checks live elsewhere.
     code_artifact_metadata: dict[str, CodeArtifactMetadataPayload] = field(default_factory=dict)
+    # The part of the draft's contract that this metadata made. A refused edit changes the metadata, not the draft.
+    draft_declared_contract: dict[str, object] | None = None
+    # The sensitivity that each input was given last: by the saved workflow, an offer, the editor, or a draft.
+    input_sensitivities: dict[str, str] = field(default_factory=dict)
     raw_code_artifact_metadata: object | None = None
     submitted_code_artifact_metadata_snapshot: Any = None
     # Hydrated at turn start from StructuredContext.observed_acted_pages; lets the
@@ -563,6 +571,10 @@ class AgentContext:
     # carries; recorded at credential resolve time and rehydrated from FillCarry across turns.
     scouted_credential_field_inventory_by_credential_id: dict[str, frozenset[str]] = field(default_factory=dict)
     credential_fill_lock: asyncio.Lock = field(default_factory=asyncio.Lock)
+    # The fixed IP address of the login this turn signs in with; every browser the chat starts gets it.
+    login_fixed_ip: str | None = field(default=None, repr=False)
+    # Logins that already had their one browser restart, or question about it, this turn.
+    login_ip_restarts: set[str] = field(default_factory=set)
     browser_code_host: BrowserCodeHost = field(default_factory=BrowserCodeHost)
     # One lock per browser session: the model can issue parallel tool calls, and two of them acting on
     # the same page at once interleave their clicks, reads and evidence.
@@ -589,6 +601,8 @@ class AgentContext:
     repair_origin_input_values: tuple[tuple[WorkflowParameter, WorkflowRunParameter], ...] = field(
         default=(), repr=False
     )
+    # The names of those inputs that an event filled, so that a test run doesn't take them for the customer's own words.
+    repair_origin_event_inputs: frozenset[str] = frozenset()
     repair_origin_is_copilot_run: bool = False
     # Block outputs the same run recorded, or why they cannot be used; loaded only when a run was named.
     repair_origin_outputs: OutputCarrier = field(default=None, repr=False)
@@ -598,6 +612,7 @@ class AgentContext:
     frontier_origin_reused_labels: list[str] = field(default_factory=list)
     frontier_origin_output_refusal: OriginOutputRefusalDetail | None = None
     frontier_named_output_refusal: OriginOutputRefusalDetail | None = None
+    frontier_output_refusals: dict[str, OriginOutputRefusalDetail] = field(default_factory=dict)
     # Source page of an in-flight scout action, captured before it may navigate away.
     pending_scout_source_url: str | None = None
     pending_scout_selector_candidates: list[ScoutedSelectorCandidate] | None = None
@@ -664,12 +679,15 @@ class AgentContext:
     secret_field_values: list[str] = field(default_factory=list)
     codeblock_redaction_parameters: dict[str, Any] = field(default_factory=dict)
     origin_run_redaction_registry: OriginRunRedactionRegistry | None = None
-    # Browsers a run carrying secrets executed in this turn. Only run_browser_code reads it, to keep
-    # screenshots, scripts and fetches (ways to carry a value off the page) out of its cells there.
+    # Browsers a run carrying secrets executed in this turn, or where a run made a password for an account. Only
+    # run_browser_code reads it, to keep screenshots, scripts and fetches (ways to carry a value off the page) out of
+    # its cells there.
     secret_run_browser_session_ids: set[str] = field(default_factory=set)
-    # Keyed by (browser session, run): how to fetch the secrets that run has not handed over yet. A run
-    # that paused or was stopped at the ceiling returns before the worker publishes them.
-    awaited_run_secret_handoffs: dict[tuple[str, str], Callable[[], Awaitable[None]]] = field(default_factory=dict)
+    # Keyed by (browser session, run): how to fetch the secrets that run has not handed over yet, because it paused or
+    # was stopped at the ceiling. A browser call goes on once its entry is gone or the fetch returned True.
+    awaited_run_secret_handoffs: dict[tuple[str, str], Callable[[], Awaitable[bool | None]]] = field(
+        default_factory=dict
+    )
     # Browsers this turn minted, each mapped to the last run dispatched into it. A client's
     # browser_session_id is honoured only when it names a studio debug session, so these are
     # reachable by this turn alone and are closed when it ends rather than left to bill out their

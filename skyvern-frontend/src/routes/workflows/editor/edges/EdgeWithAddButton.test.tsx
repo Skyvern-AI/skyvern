@@ -163,7 +163,6 @@ describe("EdgeWithAddButton", () => {
           activeBranchId: "branch-a",
           branches: [{ id: "branch-a" }],
           label: "conditional",
-          mergeLabel: null,
         },
       },
       {
@@ -173,7 +172,6 @@ describe("EdgeWithAddButton", () => {
         data: {
           conditionalBranchId: "branch-a",
           conditionalLabel: "conditional",
-          conditionalMergeLabel: null,
           conditionalNodeId: "conditional",
           label: "block_8",
         },
@@ -212,7 +210,6 @@ describe("EdgeWithAddButton", () => {
           activeBranchId: "branch-a",
           branches: [{ id: "branch-a" }],
           label: "conditional",
-          mergeLabel: null,
         },
       },
     ]);

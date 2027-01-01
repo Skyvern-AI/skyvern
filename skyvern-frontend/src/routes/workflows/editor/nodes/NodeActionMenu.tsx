@@ -128,7 +128,7 @@ function NodeActionMenu({
                     </DropdownMenuItem>
                   </span>
                 </TooltipTrigger>
-                <TooltipContent side="left">
+                <TooltipContent side="left" className="max-w-sm">
                   {demonstrateDisabledReason}
                 </TooltipContent>
               </Tooltip>

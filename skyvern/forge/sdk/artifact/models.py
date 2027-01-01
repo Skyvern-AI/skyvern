@@ -68,16 +68,21 @@ class ArtifactType(StrEnum):
     # Step archive: one ZIP per step containing all step artifacts (text + screenshots)
     STEP_ARCHIVE = "step_archive"
 
-    # Task archive: one ZIP per task containing task-level cleanup artifacts (HAR, console log, trace, final screenshot)
+    # Task archive: one ZIP per task containing task-level cleanup artifacts (HAR, trace)
     TASK_ARCHIVE = "task_archive"
 
     SEARCH_RESPONSE = "search_response"
+    BLOCK_INPUTS = "block_inputs"
 
     # Files downloaded by the browser during a run (stored in the uploads bucket, not the artifacts bucket).
     DOWNLOAD = "download"
 
     # Read-side sentinel for a row written by a newer image; never written.
     UNKNOWN = "unknown"
+
+
+# What a run delivers. Every other type is a record of the run, which an organization can choose not to store.
+ALWAYS_STORED_ARTIFACT_TYPES = frozenset({ArtifactType.SCRIPT_FILE, ArtifactType.PDF, ArtifactType.DOWNLOAD})
 
 
 class Artifact(BaseModel):

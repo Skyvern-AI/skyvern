@@ -37,12 +37,15 @@ import skyvern.forge.sdk.workflow.document_text as document_text
 import skyvern.forge.sdk.workflow.models.block as block_module
 from skyvern.config import settings
 from skyvern.exceptions import CODE_BLOCK_BROWSER_NOT_ACQUIRED_ERROR_CODE
+from skyvern.forge.sdk.core import skyvern_context
+from skyvern.forge.sdk.core.skyvern_context import SkyvernContext
 from skyvern.forge.sdk.db.enums import WorkflowRunStatus
 from skyvern.forge.sdk.schemas.totp_codes import OTPType
 from skyvern.forge.sdk.workflow.code_block_authorized_files import (
     MaterializedAuthorizedFile,
     capture_authorized_file,
 )
+from skyvern.forge.sdk.workflow.code_block_page_operations import UnsupportedPageOperation
 from skyvern.forge.sdk.workflow.code_block_safety import (
     ALWAYS_DENIED_BUILTINS,
     SANDBOX_ONLY_BUILTINS,
@@ -268,6 +271,83 @@ def datetime_facade_defects(namespace: SimpleNamespace, sandbox_builtins: Mappin
             if type(shifted) in RAW_DATETIME_TYPES:
                 defects.append(f"{label} {symbol} timedelta returned a raw {type(shifted).__name__}")
     return defects
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("code", "expected"),
+    [
+        ("page.context.browser", None),
+        ("page.context.new_cdp_session", None),
+        ("page.download.save_as", None),
+        ("page.screenshot(**{'path': 'image.png'})", None),
+        ("page.goto(' Fi\\nLe:///example')", None),
+        ("page.set_input_files('input', ['file.txt'])", None),
+        ("page.locator('input').set_input_files('file.txt')", None),
+        ("page.locator('input').drop({'files': ['file.txt']})", None),
+        ("page.context.set_storage_state('state.json')", None),
+        ("page.saved.read_text", None),
+        ("page.extension.evaluate", None),
+        ("page.url = 'about:blank'", None),
+        ("match page:\n    case object(context=context):\n        pass", None),
+        (
+            "@(lambda made: object)\nclass Any:\n    pass\nmatch page:\n    case Any(context=context):\n        pass",
+            None,
+        ),
+        ("class Row:\n    size = 3\nmatch Row():\n    case Row(size=size):\n        return size", 3),
+        ("return page.goto('https://example.org')", "https://example.org"),
+        ("return page.goto('localhost:3000/cart')", "localhost:3000/cart"),
+        ("return page.goto == page.goto", True),
+        ("return page.on('popup', print)", "popup"),
+        ("return page.context.new_page()", "new page"),
+        ("return page.context.clear_cookies(path='/account')", "/account"),
+        ("return page.context.request.get('url')", "url"),
+        ("return page.context.request.post('url')", "url"),
+        ("return page.context.set_storage_state({'cookies': []})", {"cookies": []}),
+        ("return page.locator('input').drop({'data': {'text/plain': 'a'}})", {"data": {"text/plain": "a"}}),
+        ("return page.screenshot(path=None)", b"image"),
+        ("return page.saved.name", "saved.pdf"),
+        ("return page.extension.url", "chrome-extension://id/page.html"),
+        (
+            "return page.locator('input').set_input_files(({'name': 'a', 'mimeType': 'text/plain', 'buffer': b'x'},))",
+            [{"name": "a", "mimeType": "text/plain", "buffer": b"x"}],
+        ),
+    ],
+)
+async def test_code_block_page_operations(code: str, expected: object) -> None:
+    """In-process code blocks used to accept page operations that the isolated runner refuses."""
+
+    def driver(kind: str, **members: Any) -> Any:
+        return type(kind, (), {"__module__": "playwright.async_api._generated", **members})()
+
+    page = driver(
+        "Page",
+        url="about:blank",
+        saved=Path("saved.pdf"),
+        extension=driver("Worker", url="chrome-extension://id/page.html"),
+        download=driver("Download"),
+        goto=lambda self, url: url,
+        on=lambda self, event, handler: event,
+        screenshot=lambda self, **kwargs: b"image",
+        set_input_files=lambda self, selector, files: files,
+        locator=lambda self, selector: driver(
+            "Locator", drop=lambda self, payload: payload, set_input_files=lambda self, files: files
+        ),
+        remove_listener=lambda self, event, handler: None,
+        context=driver(
+            "BrowserContext",
+            new_page=lambda self: "new page",
+            clear_cookies=lambda self, path: path,
+            set_storage_state=lambda self, storage_state: storage_state,
+            request=driver("APIRequestContext", get=lambda self, url: url, post=lambda self, url: url),
+        ),
+    )
+    block = CodeBlock.model_construct(label="code", code=code, parameters=[], output_parameter=MagicMock())
+    if expected is None:
+        with pytest.raises(UnsupportedPageOperation):
+            await block.generate_async_user_function(code, page)()
+    else:
+        assert await block.generate_async_user_function(code, page)() == expected
 
 
 # ---------------------------------------------------------------------------
@@ -1367,11 +1447,13 @@ async def wrapper({default_args}):
             workflow_run_id = "wrid_test"
             browser_session_id = None
             workflow_run_outputs: list[object] = []
+            blocks_metadata: dict[str, object] = {}
             workflow = None
 
             reject_platform_smtp_template_references = WorkflowRunContext.reject_platform_smtp_template_references
             agent_unmasked_platform_secret_ids = staticmethod(set)
             login_identifier_secret_ids: frozenset[str] = frozenset()
+            username_secret_ids: frozenset[str] = frozenset()
 
             def __init__(self) -> None:
                 self.parameters: dict[str, object] = {}
@@ -1384,6 +1466,8 @@ async def wrapper({default_args}):
 
             def mask_secrets_in_data(self, data: object, mask: str = "*****") -> object:
                 return data
+
+            mask_secrets_in_output = mask_secrets_in_data
 
         async def validate_code_block(*args: object, **kwargs: object) -> None:
             return None
@@ -1458,11 +1542,13 @@ async def wrapper({default_args}):
             workflow_run_id = "wrid_test"
             browser_session_id = "pbs_test"
             workflow_run_outputs: list[object] = []
+            blocks_metadata: dict[str, object] = {}
             workflow = None
 
             reject_platform_smtp_template_references = WorkflowRunContext.reject_platform_smtp_template_references
             agent_unmasked_platform_secret_ids = staticmethod(set)
             login_identifier_secret_ids: frozenset[str] = frozenset()
+            username_secret_ids: frozenset[str] = frozenset()
 
             def __init__(self) -> None:
                 self.parameters: dict[str, object] = {}
@@ -1475,6 +1561,8 @@ async def wrapper({default_args}):
 
             def mask_secrets_in_data(self, data: object, mask: str = "*****") -> object:
                 return data
+
+            mask_secrets_in_output = mask_secrets_in_data
 
         state = TablessBrowserState()
 
@@ -2552,13 +2640,13 @@ class TestCodeBlockOtpBudget:
             (
                 "otp@example.com",
                 _no_inboxes,
-                ["No Gmail or Outlook inbox is connected", "no code has been stored"],
+                ["no Gmail or Outlook inbox is available", "No code has been stored"],
                 [],
             ),
             (
                 "otp@example.com",
                 _gmail_never_loaded,
-                ["Gmail inbox list never loaded", "no Outlook inbox connected"],
+                ["Gmail inbox list never loaded", "no Outlook inbox available"],
                 ["no Gmail inbox"],
             ),
             ("otp@example.com", _one_gmail_inbox_seven_messages, ["1 Gmail inbox connected, 7 messages checked"], []),
@@ -2613,8 +2701,8 @@ class TestCodeBlockOtpBudget:
             (
                 "otp@example.com",
                 _gmail_list_went_stale,
-                ["Gmail inbox list not refreshed", "no Outlook inbox connected"],
-                ["no Gmail inbox connected", "No Gmail or Outlook inbox is connected"],
+                ["Gmail inbox list not refreshed", "no Outlook inbox available"],
+                ["no Gmail inbox available", "no Gmail or Outlook inbox is available"],
             ),
             (
                 "otp@example.com",
@@ -2638,25 +2726,25 @@ class TestCodeBlockOtpBudget:
                 "otp@example.com",
                 _extra_source_is_the_only_inbox,
                 ["1 Extra inbox connected, 1 message checked"],
-                ["No Gmail or Outlook inbox is connected", "inbox list never loaded"],
+                ["no Gmail or Outlook inbox is available", "inbox list never loaded"],
             ),
             (
                 "otp@example.com",
                 _extra_source_has_no_inbox,
-                ["No Gmail, Outlook or Extra inbox is connected", "no code has been stored"],
-                ["No Gmail or Outlook inbox is connected"],
+                ["no Gmail, Outlook or Extra inbox is available", "No code has been stored"],
+                ["no Gmail or Outlook inbox is available"],
             ),
             (
                 "otp@example.com",
                 _extra_source_without_permission,
                 ["Extra not available to this Login step"],
-                ["No Gmail, Outlook or Extra inbox is connected", "no Extra inbox connected"],
+                ["no Gmail, Outlook or Extra inbox is available", "no Extra inbox available"],
             ),
             (
                 "otp@example.com",
                 _nothing_consulted,
                 ["No delivery source was checked before the wait ended."],
-                ["No Gmail or Outlook inbox is connected", "no code has been stored"],
+                ["no Gmail or Outlook inbox is available", "No code has been stored"],
             ),
             (
                 "+15555550147",
@@ -3343,14 +3431,17 @@ class TestCodeBlockMagicLink:
         original_navigate = block_module.navigate_with_retry
 
         async def capture_navigation(**kwargs: Any) -> Any:
-            browser_contexts.append(kwargs["browser_context"])
+            browser_contexts.append(kwargs["page"].context)
             return await original_navigate(**kwargs)
 
         monkeypatch.setattr(block_module, "navigate_with_retry", capture_navigation)
 
         magic_link = _bind_code_block_magic_link(_CREDENTIAL_KEY, _ORG_ID, _WORKFLOW_RUN_ID)
-        await magic_link(page)
+        context = SkyvernContext()
+        with skyvern_context.scoped(context):
+            await magic_link(page)
 
+        assert context.holds_sign_in_link
         assert captured["expected_otp_type"] is OTPType.MAGIC_LINK
         assert captured["task_url"] == page.url
         assert navigations == [link]
@@ -4070,7 +4161,6 @@ class TestReadDocumentTextHelperBinding:
             download_root=tmp_path,
             download_run_id="wr_read",
             organization_id="o_read",
-            inherited_files=frozenset(),
         )
 
         result = await TestSearchWebHelperBinding._block().generate_async_user_function(
@@ -4163,6 +4253,7 @@ class TestReadDocumentTextHelperBinding:
         assert "click_and_claim_download" in result["error"]
 
 
+@pytest.mark.usefixtures("public_dns")
 class TestOpenPageHelperBinding:
     @staticmethod
     def _block() -> CodeBlock:
@@ -5008,6 +5099,8 @@ class TestInertSlotRenderIsTheSpliceReference:
                 True,
                 id="value-comments-out-authored-statement",
             ),
+            pytest.param("    result = {{ payload }}\n", {"payload": _EXFIL}, True, id="indented-code"),
+            pytest.param("    total = {{ count }} + 1\n", {"count": 41}, False, id="indented-number-slot"),
             pytest.param("total = {{ count }} + 1\n", {"count": 41}, False, id="number-slot"),
             pytest.param('url = "{{ base }}/x"\n', {"base": "https://a.example"}, False, id="slot-inside-string"),
             pytest.param("flag = {{ on }}\n", {"on": True}, False, id="bool-slot"),

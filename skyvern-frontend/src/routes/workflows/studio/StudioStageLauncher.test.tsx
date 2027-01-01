@@ -8,11 +8,13 @@ import { TooltipProvider } from "@/components/ui/tooltip";
 import { useStudioBrowserStore } from "@/store/useStudioBrowserStore";
 
 import { StudioPaneDefaultsProvider } from "./StudioPaneDefaults";
-import { useStudioPanes } from "./useStudioPanes";
+import { useAgentsWithRunsStore, useStudioPanes } from "./useStudioPanes";
 import { StudioStageLauncher } from "./StudioStageLauncher";
 
+const { runsQueryMock } = vi.hoisted(() => ({ runsQueryMock: vi.fn() }));
+
 vi.mock("../hooks/useWorkflowRunsQuery", () => ({
-  useWorkflowRunsQuery: () => ({ data: [] }),
+  useWorkflowRunsQuery: () => runsQueryMock(),
 }));
 
 vi.mock("../hooks/useInfiniteWorkflowRunsQuery", () => ({
@@ -68,6 +70,8 @@ function currentPanes(): string | null {
 afterEach(cleanup);
 beforeEach(() => {
   useStudioBrowserStore.setState(initialBrowserState, true);
+  useAgentsWithRunsStore.setState({}, true);
+  runsQueryMock.mockReturnValue({ data: [{ workflow_run_id: "wr_1" }] });
 });
 
 describe("StudioStageLauncher", () => {
@@ -80,12 +84,10 @@ describe("StudioStageLauncher", () => {
     }
   });
 
-  test("the Past Runs tile is enabled even with no runs", () => {
+  test("leaves out the Past Runs tile while the agent has never run", () => {
+    runsQueryMock.mockReturnValue({ data: [] });
     renderAt();
-    const tile = screen.getByRole("button", {
-      name: /^Past Runs/,
-    }) as HTMLButtonElement;
-    expect(tile.disabled).toBe(false);
+    expect(screen.queryByRole("button", { name: /^Past Runs/ })).toBeNull();
   });
 
   test("clicking the Past Runs tile opens the selector, not the pane", async () => {

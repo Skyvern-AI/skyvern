@@ -22,9 +22,25 @@ import { cn } from "@/util/utils";
 type Props = {
   rowClassName?: string;
   collapsed: boolean;
-  billingLink?: { href: string; label: string; icon: ReactNode };
+  billingLink?: {
+    href: string;
+    label: string;
+    icon: ReactNode;
+    tone?: keyof typeof billingLinkTones;
+  };
   // A site that is not the app passes the demo form's address without the app's source tags.
   demoUrl?: string;
+};
+
+const billingLinkTones = {
+  default: {
+    link: "border-green-500/30 bg-green-500/10 text-green-700 hover:bg-green-500/15 hover:text-green-800 dark:border-green-400/35 dark:bg-green-400/10 dark:text-green-300 dark:hover:bg-green-400/20 dark:hover:text-green-200",
+    icon: "text-green-700 group-hover:text-green-800 dark:text-green-300 dark:group-hover:text-green-200",
+  },
+  warning: {
+    link: "border-amber-500/30 bg-amber-500/10 text-amber-700 hover:bg-amber-500/15 hover:text-amber-800 dark:border-amber-400/35 dark:bg-amber-400/10 dark:text-amber-300 dark:hover:bg-amber-400/20 dark:hover:text-amber-200",
+    icon: "text-amber-700 group-hover:text-amber-800 dark:text-amber-300 dark:group-hover:text-amber-200",
+  },
 };
 
 const links = [
@@ -81,7 +97,8 @@ function SidebarResourceLinks({
             to={billingLink.href}
             title={collapsed ? billingLink.label : undefined}
             className={cn(
-              "group flex h-7 items-center rounded-md border border-green-500/30 bg-green-500/10 text-[13px] font-medium leading-5 text-green-700 antialiased shadow-[inset_0_1px_0_rgba(255,255,255,0.65)] transition-colors duration-100 hover:bg-green-500/15 hover:text-green-800 dark:border-green-400/35 dark:bg-green-400/10 dark:text-green-300 dark:shadow-[inset_0_1px_0_rgba(255,255,255,0.08)] dark:hover:bg-green-400/20 dark:hover:text-green-200",
+              "group flex h-7 items-center rounded-md border text-[13px] font-medium leading-5 antialiased shadow-[inset_0_1px_0_rgba(255,255,255,0.65)] transition-colors duration-100 dark:shadow-[inset_0_1px_0_rgba(255,255,255,0.08)]",
+              billingLinkTones[billingLink.tone ?? "default"].link,
               {
                 "w-7 justify-center": collapsed,
                 "w-full gap-2.5 px-2": !collapsed,
@@ -89,7 +106,12 @@ function SidebarResourceLinks({
               rowClassName,
             )}
           >
-            <span className="flex size-4 shrink-0 items-center justify-center text-green-700 transition-colors duration-100 group-hover:text-green-800 dark:text-green-300 dark:group-hover:text-green-200">
+            <span
+              className={cn(
+                "flex size-4 shrink-0 items-center justify-center transition-colors duration-100",
+                billingLinkTones[billingLink.tone ?? "default"].icon,
+              )}
+            >
               {billingLink.icon}
             </span>
             {!collapsed ? (

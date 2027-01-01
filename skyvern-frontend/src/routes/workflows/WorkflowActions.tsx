@@ -1,4 +1,4 @@
-import { useState } from "react";
+import { useRef, useState } from "react";
 import { Link } from "react-router-dom";
 
 import { DisabledReasonMenuItem } from "@/components/DisabledReasonMenuItem";
@@ -25,7 +25,10 @@ import {
   DownloadIcon,
   MixerHorizontalIcon,
 } from "@radix-ui/react-icons";
-import { WorkflowFindingsButton } from "@/components/WorkflowFindingsSlot";
+import {
+  WorkflowFindingsButton,
+  WorkflowFindingsMenuItem,
+} from "@/components/WorkflowFindingsSlot";
 import { useWorkflowDeleteAccess } from "./hooks/useWorkflowDeleteAccess";
 import { useWorkflowRowActions } from "./hooks/useWorkflowRowActions";
 import { WorkflowApiResponse } from "./types/workflowTypes";
@@ -56,6 +59,8 @@ function WorkflowActions({
     isTogglingTemplate,
   } = useWorkflowRowActions(workflow);
   const [deleteOpen, setDeleteOpen] = useState(false);
+  const [issueLogOpen, setIssueLogOpen] = useState(false);
+  const menuButtonRef = useRef<HTMLButtonElement>(null);
   const deleteAccess = useWorkflowDeleteAccess();
   const canDelete = deleteAccess.canDelete(workflow.original_created_by);
 
@@ -64,9 +69,11 @@ function WorkflowActions({
       <DropdownMenu>
         <DropdownMenuTrigger asChild>
           <Button
+            ref={menuButtonRef}
             size="icon"
             variant="ghost"
             className="text-muted-foreground hover:text-foreground"
+            aria-label="More actions"
           >
             <DotsHorizontalIcon className="h-4 w-4" />
           </Button>
@@ -97,6 +104,11 @@ function WorkflowActions({
                   Analytics
                 </Link>
               </DropdownMenuItem>
+              <WorkflowFindingsMenuItem
+                workflowPermanentId={workflow.workflow_permanent_id}
+                onSelect={() => setIssueLogOpen(true)}
+                className="p-2"
+              />
               <DropdownMenuSeparator />
             </>
           ) : null}
@@ -173,6 +185,9 @@ function WorkflowActions({
         title={workflow.title}
         surface="list"
         placement="header"
+        open={issueLogOpen}
+        onOpenChange={setIssueLogOpen}
+        returnFocus={() => menuButtonRef.current?.focus()}
       />
     </>
   );

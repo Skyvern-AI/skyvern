@@ -19,8 +19,9 @@ logs, though a test run's own output can echo one like any run input.
 
 from __future__ import annotations
 
-from collections.abc import AsyncIterator, Iterable
-from contextlib import asynccontextmanager
+import uuid
+from collections.abc import AsyncIterator, Iterable, Iterator
+from contextlib import asynccontextmanager, contextmanager
 from contextvars import ContextVar
 from copy import deepcopy
 from dataclasses import dataclass, field, replace
@@ -35,9 +36,16 @@ from skyvern.exceptions import WorkflowRunNotFound
 from skyvern.forge import app
 from skyvern.forge.failure_classifier import without_output_only_labels
 from skyvern.forge.sdk.api.files import is_uploaded_file_id
+from skyvern.forge.sdk.db.enums import BrowserSeedSource
 from skyvern.forge.sdk.schemas.persistent_browser_sessions import PersistentBrowserSession
 from skyvern.forge.sdk.schemas.workflow_runs import WorkflowRunBlock
+from skyvern.forge.sdk.workflow.models.block import (
+    WorkflowTriggerBlock,
+    can_make_new_account_password,
+    get_all_blocks,
+)
 from skyvern.forge.sdk.workflow.models.parameter import WorkflowParameter
+from skyvern.forge.sdk.workflow.models.tags import EVERY_INPUT, event_input_names, event_inputs_of_run
 from skyvern.forge.sdk.workflow.models.workflow import (
     EMBER_TEST_WORKFLOW_CREATOR,
     Workflow,
@@ -48,7 +56,7 @@ from skyvern.forge.sdk.workflow.models.workflow import (
     WorkflowRunStatus,
     workflow_definition_sha256,
 )
-from skyvern.schemas.proxy_location import ResolvedProxyLocationInput, runtime_proxy_location
+from skyvern.schemas.proxy_location import ProxyLocation, ResolvedProxyLocationInput, runtime_proxy_location
 from skyvern.services.uploaded_file_service import resolve_file_reference
 
 LOG = structlog.get_logger()
@@ -84,6 +92,7 @@ class OriginOutputRefusal(StrEnum):
     CHANGED_INPUT = "changed_input"
     CHANGED_EXECUTION_SETTINGS = "changed_execution_settings"
     OUTPUT_UNAVAILABLE = "output_unavailable"
+    EARLIER_RUN_FILE_PATH = "earlier_run_file_path"
 
 
 OriginInputValue = bool | int | float | str | dict | list
@@ -104,6 +113,14 @@ class OriginBlockOutput:
     value: dict | list | str | None = field(default=None, repr=False)
 
 
+def _run_was_told_its_profile(workflow: Workflow, run: WorkflowRun) -> bool:
+    """Run setup also stamps the row with profiles nobody asked for, such as the workflow's own saved memory."""
+    if run.browser_seed_source == BrowserSeedSource.picked:
+        # A pick by key is a rendered id, which the version's own id column never holds.
+        return workflow.browser_profile_key is None
+    return run.browser_seed_source in (None, BrowserSeedSource.override)
+
+
 @dataclass(frozen=True, slots=True)
 class OriginExecutionSettings:
     """The workflow-level settings a run executes under: the run's own override where it set one, else its version's."""
@@ -117,7 +134,9 @@ class OriginExecutionSettings:
     @classmethod
     def of(cls, workflow: Workflow, run: WorkflowRun | None = None) -> OriginExecutionSettings:
         run_proxy = run.proxy_location if run is not None else None
-        run_profile_id = run.browser_profile_id if run is not None else None
+        run_profile_id = (
+            run.browser_profile_id if run is not None and _run_was_told_its_profile(workflow, run) else None
+        )
         run_headers = run.extra_http_headers if run is not None else None
         # Saving through Copilot turns absent headers into {}, which sends the same request.
         headers = (run_headers if run_headers is not None else workflow.extra_http_headers) or None
@@ -144,6 +163,18 @@ class OriginOutputSnapshot:
     settings: OriginExecutionSettings | None = None
     # Every input value the run recorded, unfiltered: an output is only reusable with the inputs it was computed from.
     input_values: dict[str, OriginInputValue] = field(default_factory=dict, repr=False)
+    # What the run's own browser had, reported beside a reused output and never a reason to refuse it.
+    browser_settings: OriginExecutionSettings | None = field(default=None, repr=False)
+    # Someone other than Ember chose the browser, so ``settings`` is what that browser had.
+    settings_from_browser: bool = False
+    # The profile stamped on the run's row, for a run whose own browser was not read.
+    run_profile_id: str | None = None
+    # The workflow's own profile that the run saved its browser to; later runs of the same account load it.
+    run_sink_profile_id: str | None = None
+
+    @property
+    def loaded_profile_id(self) -> str | None:
+        return self.browser_settings.browser_profile_id if self.browser_settings is not None else self.run_profile_id
 
 
 @dataclass(frozen=True, slots=True)
@@ -167,12 +198,25 @@ class SelectedOutputSource:
     def value(self) -> dict | list | str | None:
         return self.snapshot.outputs[self.block_label].value
 
-    def as_payload(self) -> dict[str, str]:
-        return {
+    def as_payload(self, browser: OriginExecutionSettings | None = None) -> dict[str, str | list[str]]:
+        payload: dict[str, str | list[str]] = {
             "block_label": self.block_label,
             "source_workflow_run_id": self.workflow_run_id,
             "source": self.source,
         }
+        recorded = self.snapshot.browser_settings
+        if browser is not None and recorded is not None:
+            differing = [
+                name
+                for name, current, earlier in (
+                    ("proxy_location", browser.proxy_location, recorded.proxy_location),
+                    ("browser_profile_id", browser.browser_profile_id, recorded.browser_profile_id),
+                )
+                if current != earlier
+            ]
+            if differing:
+                payload["different_browser_settings"] = differing
+        return payload
 
 
 @dataclass(frozen=True, slots=True)
@@ -199,8 +243,13 @@ def current_named_output_source() -> CompletedOutputSource | RefusedOutputSource
     return _named_output_source.get()
 
 
-def drop_named_output_source() -> None:
-    _named_output_source.set(None)
+@contextmanager
+def without_named_output_source() -> Iterator[None]:
+    token = _named_output_source.set(None)
+    try:
+        yield
+    finally:
+        _named_output_source.reset(token)
 
 
 OutputCarrier = RunOutputCarrier | OriginOutputSnapshot | OriginOutputRefusal | None
@@ -221,6 +270,7 @@ def bank_completed_outputs(
     seeded_only_labels: frozenset[str],
     input_values: dict[str, OriginInputValue] | None = None,
     settings: OriginExecutionSettings | None = None,
+    browser_settings: OriginExecutionSettings | None = None,
 ) -> RunOutputCarrier:
     state = carrier if isinstance(carrier, RunOutputCarrier) else RunOutputCarrier(origin=deepcopy(carrier))
     rows = [row for row in run_blocks if row.workflow_run_id == workflow_run_id and row.label not in seeded_only_labels]
@@ -230,6 +280,7 @@ def bank_completed_outputs(
         [row for row in output_parameter_rows if row.workflow_run_id == workflow_run_id],
         input_values=input_values,
         settings=settings,
+        browser_settings=browser_settings,
     )
     previous = state.sources.get(workflow_run_id)
     if previous is not None:
@@ -276,6 +327,7 @@ def origin_block_outputs_from_rows(
     output_parameter_rows: Iterable[WorkflowRunOutputParameter],
     input_values: dict[str, OriginInputValue] | None = None,
     settings: OriginExecutionSettings | None = None,
+    browser_settings: OriginExecutionSettings | None = None,
 ) -> OriginOutputSnapshot:
     """Values each block the way verified recording does: its registered output parameter first, even
     when that value is None, else the row's own output."""
@@ -302,6 +354,7 @@ def origin_block_outputs_from_rows(
         outputs=deepcopy(outputs),
         settings=deepcopy(settings),
         input_values=deepcopy(input_values or {}),
+        browser_settings=deepcopy(browser_settings),
     )
 
 
@@ -323,6 +376,7 @@ class RepairTurnContext(Protocol):
     last_run_browser_workflow_run_id: str | None
     last_run_binding_unavailable_reason: str | None
     repair_origin_input_values: tuple[tuple[WorkflowParameter, WorkflowRunParameter], ...]
+    repair_origin_event_inputs: frozenset[str]
     repair_origin_is_copilot_run: bool
     repair_origin_outputs: OutputCarrier
     repair_origin_outputs_run_id: str | None
@@ -459,8 +513,60 @@ def _named_version_refusal(run_workflow: Workflow, run: WorkflowRun) -> OriginOu
     return None if _row_unchanged_since_run(run_workflow, run) else OriginOutputRefusal.OUTPUT_UNAVAILABLE
 
 
+async def origin_run_can_make_password(binding: RepairOriginBinding) -> bool:
+    """Whether the inherited run, or a run that it started, could make a password for an account. It counts as one
+    that could if it is not over yet, if another run started it, or if the blocks that it executed are not known."""
+    run = binding.run
+    # Until a run is over, its workflow can be saved again with other blocks. A run that another run started shares the
+    # passwords of that run, and its outputs can hold them.
+    if run is None or not binding.finished or run.parent_workflow_run_id is not None:
+        return True
+    try:
+        workflow = await app.DATABASE.workflows.get_workflow_for_workflow_run(
+            workflow_run_id=run.workflow_run_id, organization_id=run.organization_id, filter_deleted=False
+        )
+        if workflow is None or _named_version_refusal(workflow, run) is not None:
+            return True
+    except Exception as exc:
+        # No exc_info: a row that fails to parse is quoted in its own exception message.
+        LOG.warning(
+            "ember_repair_origin_workflow_unavailable",
+            workflow_run_id=run.workflow_run_id,
+            error_type=type(exc).__name__,
+        )
+        return True
+    # Each attempt of a retry policy loads the workflow again. A Task V2 run keeps pointing at its first, empty version.
+    blocks = get_all_blocks(workflow.workflow_definition.blocks)
+    return (
+        workflow.workflow_definition.retry_policy is not None
+        or not blocks
+        or can_make_new_account_password(blocks)
+        or any(isinstance(block, WorkflowTriggerBlock) for block in blocks)
+    )
+
+
+def build_test_preview_run(workflow: Workflow, organization_id: str) -> WorkflowRun:
+    now = datetime.now(UTC)
+    return WorkflowRun(
+        workflow_run_id=f"copilot_seed_preview_{uuid.uuid4().hex}",
+        workflow_id=workflow.workflow_id,
+        workflow_permanent_id=workflow.workflow_permanent_id,
+        organization_id=organization_id,
+        status=WorkflowRunStatus.created,
+        extra_http_headers=workflow.extra_http_headers,
+        proxy_location=workflow.proxy_location,
+        created_at=now,
+        modified_at=now,
+    )
+
+
 async def browser_session_settings(
-    workflow: Workflow, organization_id: str, session_id: str, run: WorkflowRun | None = None
+    workflow: Workflow,
+    organization_id: str,
+    session_id: str,
+    run: WorkflowRun | None = None,
+    *,
+    fixed_ip: str | None = None,
 ) -> OriginExecutionSettings | None:
     """The proxy and loaded profile of the browser itself; absent or unreadable session facts remain unproven."""
     try:
@@ -474,22 +580,46 @@ async def browser_session_settings(
         or session.persistent_browser_session_id != session_id
     ):
         return None
+    settings = OriginExecutionSettings.of(workflow, run)
+    proxy_location = runtime_proxy_location(session.proxy_location)
+    # Neither the saved login's fixed IP nor an outside browser's NONE for an unset proxy is a changed setting.
+    if fixed_ip is not None and (
+        session.proxy_session_id == fixed_ip
+        or (workflow.proxy_location is None and proxy_location == ProxyLocation.NONE)
+    ):
+        proxy_location = runtime_proxy_location(workflow.proxy_location)
     return replace(
-        OriginExecutionSettings.of(workflow, run),
-        proxy_location=runtime_proxy_location(session.proxy_location),
+        settings,
+        proxy_location=proxy_location,
         browser_profile_id=session.browser_profile_id if session.browser_profile_loaded else None,
     )
 
 
-async def _named_run_settings(
-    run_workflow: Workflow, run: WorkflowRun, organization_id: str
+async def _named_run_browser_settings(
+    run_workflow: Workflow, run: WorkflowRun, organization_id: str, input_values: dict[str, OriginInputValue]
+) -> OriginExecutionSettings | None:
+    if run.browser_session_id is None:
+        return None
+    # Asked as the new test asks: this run's own record can hold a login picked from a pool, which a test that
+    # has not started cannot know.
+    fixed_ip = await app.WORKFLOW_SERVICE.preview_run_proxy_pin(
+        workflow=run_workflow,
+        workflow_run=build_test_preview_run(run_workflow, organization_id),
+        parameter_values=input_values,
+    )
+    return await browser_session_settings(run_workflow, organization_id, run.browser_session_id, run, fixed_ip=fixed_ip)
+
+
+def _named_run_settings(
+    run_workflow: Workflow, run: WorkflowRun, browser_settings: OriginExecutionSettings | None
 ) -> OriginExecutionSettings | None:
     # The digest proves only the definition; the version's settings columns can be rewritten in place.
     if not _row_unchanged_since_run(run_workflow, run):
         return None
-    # A session-bound run's row repeats the version's proxy, not the one its browser was launched with.
     if run.browser_session_id is not None:
-        return await browser_session_settings(run_workflow, organization_id, run.browser_session_id, run)
+        # Ember picks the browser of its own test runs, so what that browser had says nothing about the workflow.
+        # Any other run's row repeats the version's proxy, not the one its browser was launched with.
+        return browser_settings if run.copilot_session_id is None else OriginExecutionSettings.of(run_workflow, run)
     # A test version's soft delete re-stamps modified_at and hides any earlier settings write; a version profile the
     # run row did not record is unproven.
     if (
@@ -555,16 +685,29 @@ async def _load_origin_outputs(
         output_parameter_rows = await app.DATABASE.workflow_runs.get_workflow_run_output_parameters(
             workflow_run_id=workflow_run_id
         )
-        return origin_block_outputs_from_rows(
+        input_values = {parameter.key: run_parameter.value for parameter, run_parameter in run_parameters}
+        browser_settings = (
+            await _named_run_browser_settings(origin_workflow, binding.run, organization_id, input_values)
+            if named
+            else None
+        )
+        snapshot = origin_block_outputs_from_rows(
             origin_workflow.workflow_definition,
             run_blocks,
             output_parameter_rows,
-            input_values={parameter.key: run_parameter.value for parameter, run_parameter in run_parameters},
+            input_values=input_values,
             settings=(
-                await _named_run_settings(origin_workflow, binding.run, organization_id)
+                _named_run_settings(origin_workflow, binding.run, browser_settings)
                 if named
                 else OriginExecutionSettings.of(origin_workflow, binding.run)
             ),
+            browser_settings=browser_settings,
+        )
+        return replace(
+            snapshot,
+            settings_from_browser=browser_settings is not None and binding.run.copilot_session_id is None,
+            run_profile_id=binding.run.browser_profile_id,
+            run_sink_profile_id=binding.run.browser_sink_profile_id,
         )
     except Exception as exc:
         # No exc_info: a row that fails to parse is quoted in its own exception message.
@@ -630,6 +773,21 @@ async def use_named_output_source(ctx: RepairTurnContext, workflow_run_id: str |
         _named_output_source.reset(token)
 
 
+async def _event_inputs_of_origin(run: WorkflowRun) -> str | None:
+    """The tag that names the inputs of the run that an event filled, for the test runs that take its inputs over."""
+    # What a parent run passed on can come from a page, and a test run has no parent to tell so.
+    if run.parent_workflow_run_id is not None:
+        return EVERY_INPUT
+    try:
+        tags = await app.DATABASE.tags.get_active_grouped_tags_for_run(
+            workflow_run_id=run.workflow_run_id, organization_id=run.organization_id
+        )
+    except Exception:
+        LOG.warning("ember_repair_origin_event_inputs_unavailable", workflow_run_id=run.workflow_run_id, exc_info=True)
+        return EVERY_INPUT
+    return event_inputs_of_run(tags, run.trigger_type)
+
+
 async def seed_repair_origin_run(ctx: RepairTurnContext, *, workflow_run_id: str | None) -> RepairOriginBinding:
     """Seed the turn's last-run identity from the run it was opened about, before it acts.
 
@@ -671,6 +829,11 @@ async def seed_repair_origin_run(ctx: RepairTurnContext, *, workflow_run_id: str
                 error_type=type(exc).__name__,
             )
     ctx.repair_origin_input_values = origin_input_values
+    ctx.repair_origin_event_inputs = frozenset()
+    if origin_input_values and binding.run is not None:
+        ctx.repair_origin_event_inputs = event_input_names(
+            await _event_inputs_of_origin(binding.run), (parameter.key for parameter, _ in origin_input_values)
+        )
     ctx.repair_origin_is_copilot_run = binding.ember_run
     # A Copilot test run or a debugger block run may itself have been seeded, so neither is ever an
     # output origin and the turn plans exactly as with no origin.

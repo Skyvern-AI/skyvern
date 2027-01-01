@@ -1,7 +1,9 @@
 import { useQuery, type QueryClient } from "@tanstack/react-query";
 import { isAxiosError } from "axios";
 import { getClient } from "@/api/AxiosClient";
+import type { Status } from "@/api/types";
 import { useCredentialGetter } from "@/hooks/useCredentialGetter";
+import { statusIsNotFinalized } from "@/routes/tasks/types";
 import {
   getActiveOrgQueryKeyScope,
   getOrgScopedQueryKey,
@@ -17,7 +19,7 @@ interface GroupItem {
   key: string;
   position: number;
   workflow_run_id: string;
-  run_status: string | null;
+  run_status: Status | null;
   outcome: AccountGroupOutcome;
 }
 
@@ -50,6 +52,21 @@ const UNFINISHED_OUTCOMES: ReadonlySet<AccountGroupOutcome> = new Set([
   "in_progress",
 ]);
 
+// The server can call a started run "unknown" while that run still goes on.
+function goesOn({ outcome, run_status }: GroupItem): boolean {
+  return (
+    UNFINISHED_OUTCOMES.has(outcome) ||
+    (outcome === "unknown" &&
+      run_status !== null &&
+      statusIsNotFinalized({ status: run_status }))
+  );
+}
+
+// The server can close a group while one of its runs still goes on.
+function isOver({ status, items }: Group): boolean {
+  return status === "finished" && !items.some(goesOn);
+}
+
 function plural(count: number, noun: string): string {
   return count === 1 ? `1 ${noun}` : `${count} ${noun}s`;
 }
@@ -71,11 +88,11 @@ function isClientError(error: unknown): boolean {
   return status !== undefined && status >= 400 && status < 500;
 }
 
-function useGroup(groupId: string | null) {
+function useGroup(groupId: string | null, scopeKey = "workflowRunGroup") {
   const credentialGetter = useCredentialGetter();
   const scope = getActiveOrgQueryKeyScope(useActiveOrgId());
   return useQuery<Group>({
-    queryKey: getOrgScopedQueryKey(["workflowRunGroup", groupId], scope),
+    queryKey: getOrgScopedQueryKey([scopeKey, groupId], scope),
     enabled: groupId !== null,
     queryFn: async () => {
       const client = await getClient(credentialGetter);
@@ -85,11 +102,8 @@ function useGroup(groupId: string | null) {
       return response.data;
     },
     retry: (failureCount, error) => !isClientError(error) && failureCount < 3,
-    refetchInterval: (query) =>
-      query.state.data?.status === "finished" ||
-      isClientError(query.state.error)
-        ? false
-        : POLL_MS,
+    refetchInterval: ({ state: { data, error } }) =>
+      (data && isOver(data)) || isClientError(error) ? false : POLL_MS,
   });
 }
 
@@ -107,6 +121,9 @@ function chatShowsRunGroup(client: QueryClient): boolean {
 
 export {
   chatShowsRunGroup,
+  goesOn,
+  isClientError,
+  isOver,
   OUTCOME_CLASS,
   OUTCOME_LABEL,
   OUTCOME_ORDER,

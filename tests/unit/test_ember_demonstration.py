@@ -1239,7 +1239,9 @@ async def test_demonstration_upload_takes_only_the_expected_file_types(
         SimpleNamespace(
             CACHE=cache,
             AGENT_FUNCTION=SimpleNamespace(
-                enforce_folder_access=AsyncMock(), ember_turn_control_allowed=AsyncMock(return_value=True)
+                enforce_folder_access=AsyncMock(),
+                ember_turn_control_allowed=AsyncMock(return_value=True),
+                may_record_runs=lambda _organization_id: True,
             ),
             SETTINGS_MANAGER=SimpleNamespace(MAX_UPLOAD_FILE_SIZE=1024 * 1024),
         ),
@@ -1669,13 +1671,14 @@ async def test_expired_replay_cannot_finalize_a_newer_lease() -> None:
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize(
-    ("disconnected", "page_closed", "max_seconds", "event_count", "typed_value", "expected_reason"),
+    ("disconnected", "page_closed", "max_seconds", "event_count", "typed_value", "computer", "expected_reason"),
     [
-        (True, False, recorder_module.DEMONSTRATION_MAX_SECONDS, 0, None, "disconnected"),
-        (False, True, recorder_module.DEMONSTRATION_MAX_SECONDS, 0, None, "browser_gone"),
-        (False, False, 0, 0, None, "time_limit"),
-        (False, False, recorder_module.DEMONSTRATION_MAX_SECONDS, 2, None, "event_limit"),
-        (False, False, recorder_module.DEMONSTRATION_MAX_SECONDS, 0, "long notes", "event_limit"),
+        (True, False, recorder_module.DEMONSTRATION_MAX_SECONDS, 0, None, False, "disconnected"),
+        (False, True, recorder_module.DEMONSTRATION_MAX_SECONDS, 0, None, False, "browser_gone"),
+        (False, False, 0, 0, None, False, "time_limit"),
+        (False, True, 0, 0, None, True, "time_limit"),
+        (False, False, recorder_module.DEMONSTRATION_MAX_SECONDS, 2, None, False, "event_limit"),
+        (False, False, recorder_module.DEMONSTRATION_MAX_SECONDS, 0, "long notes", False, "event_limit"),
     ],
 )
 async def test_recorder_stops_for_terminal_reason(
@@ -1685,6 +1688,7 @@ async def test_recorder_stops_for_terminal_reason(
     max_seconds: int,
     event_count: int,
     typed_value: str | None,
+    computer: bool,
     expected_reason: str,
 ) -> None:
     cache = _SharedCache()
@@ -1744,7 +1748,7 @@ async def test_recorder_stops_for_terminal_reason(
         organization_id="org-1",
         workflow_permanent_id="wfp-1",
         browser_session_id="pbs-1",
-        claim=DemonstrationClaim(demonstration_id, owner, False, 0),
+        claim=DemonstrationClaim(demonstration_id, owner, False, 0, computer=computer),
         stream=stream,
     )
 
@@ -2574,7 +2578,7 @@ async def test_single_process_server_without_shared_cache_records_and_keeps_a_fu
     monkeypatch.setattr(app, "CACHE", LocalCache())
     monkeypatch.setattr(recorder_module, "_PROCESS_DEMONSTRATION_CACHE", ProcessLocalCache(maxsize=25_000))
     monkeypatch.delenv("WEB_CONCURRENCY", raising=False)
-    cache = await ember_routes._demonstration_cache()
+    cache = await ember_routes._demonstration_cache("org-1")
     claim = await claim_demonstration_recording(
         cache,
         organization_id="org-1",

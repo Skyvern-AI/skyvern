@@ -83,6 +83,7 @@ from .types.task_run_response import TaskRunResponse
 from .types.totp_code import TotpCode
 from .types.update_browser_profile_request_proxy_location import UpdateBrowserProfileRequestProxyLocation
 from .types.upload_file_response import UploadFileResponse
+from .types.webhook_headers_response import WebhookHeadersResponse
 from .types.workflow import Workflow
 from .types.workflow_create_yaml_request import WorkflowCreateYamlRequest
 from .types.workflow_run import WorkflowRun
@@ -2609,6 +2610,129 @@ class RawSkyvern:
             raise ApiError(status_code=_response.status_code, headers=dict(_response.headers), body=_response.text)
         raise ApiError(status_code=_response.status_code, headers=dict(_response.headers), body=_response_json)
 
+    def get_webhook_headers(
+        self, *, request_options: typing.Optional[RequestOptions] = None
+    ) -> HttpResponse[WebhookHeadersResponse]:
+        """
+        List the origins and custom headers for run webhooks. Each saved value appears as `***`.
+
+        Parameters
+        ----------
+        request_options : typing.Optional[RequestOptions]
+            Request-specific configuration.
+
+        Returns
+        -------
+        HttpResponse[WebhookHeadersResponse]
+            The organization's webhook origins and masked headers.
+        """
+        _response = self._client_wrapper.httpx_client.request(
+            "v1/webhooks/headers",
+            method="GET",
+            request_options=request_options,
+        )
+        try:
+            if 200 <= _response.status_code < 300:
+                _data = typing.cast(
+                    WebhookHeadersResponse,
+                    parse_obj_as(
+                        type_=WebhookHeadersResponse,  # type: ignore
+                        object_=_response.json(),
+                    ),
+                )
+                return HttpResponse(response=_response, data=_data)
+            if _response.status_code == 422:
+                raise UnprocessableEntityError(
+                    headers=dict(_response.headers),
+                    body=typing.cast(
+                        typing.Optional[typing.Any],
+                        parse_obj_as(
+                            type_=typing.Optional[typing.Any],  # type: ignore
+                            object_=_response.json(),
+                        ),
+                    ),
+                )
+            _response_json = _response.json()
+        except JSONDecodeError:
+            raise ApiError(status_code=_response.status_code, headers=dict(_response.headers), body=_response.text)
+        raise ApiError(status_code=_response.status_code, headers=dict(_response.headers), body=_response_json)
+
+    def update_webhook_headers(
+        self,
+        *,
+        headers: typing.Dict[str, str],
+        origins: typing.Optional[typing.Sequence[str]] = OMIT,
+        request_options: typing.Optional[RequestOptions] = None,
+    ) -> HttpResponse[WebhookHeadersResponse]:
+        """
+        Replace the organization's custom run webhook headers and origins. Send all values when adding an origin. The stored configuration can use up to 1,800 bytes. API key access requires a full-access key.
+
+        Parameters
+        ----------
+        headers : typing.Dict[str, str]
+            The headers to send. Use `***` to keep a saved value with the same name. Send `{}` to clear all headers.
+
+        origins : typing.Optional[typing.Sequence[str]]
+            HTTP or HTTPS origins that receive the headers. Send at least one when you set headers.
+
+        request_options : typing.Optional[RequestOptions]
+            Request-specific configuration.
+
+        Returns
+        -------
+        HttpResponse[WebhookHeadersResponse]
+            The updated origins and masked headers.
+        """
+        _response = self._client_wrapper.httpx_client.request(
+            "v1/webhooks/headers",
+            method="PUT",
+            json={
+                "origins": origins,
+                "headers": headers,
+            },
+            headers={
+                "content-type": "application/json",
+            },
+            request_options=request_options,
+            omit=OMIT,
+        )
+        try:
+            if 200 <= _response.status_code < 300:
+                _data = typing.cast(
+                    WebhookHeadersResponse,
+                    parse_obj_as(
+                        type_=WebhookHeadersResponse,  # type: ignore
+                        object_=_response.json(),
+                    ),
+                )
+                return HttpResponse(response=_response, data=_data)
+            if _response.status_code == 403:
+                raise ForbiddenError(
+                    headers=dict(_response.headers),
+                    body=typing.cast(
+                        typing.Optional[typing.Any],
+                        parse_obj_as(
+                            type_=typing.Optional[typing.Any],  # type: ignore
+                            object_=_response.json(),
+                        ),
+                    ),
+                )
+            if _response.status_code == 422:
+                raise UnprocessableEntityError(
+                    headers=dict(_response.headers),
+                    body=typing.cast(
+                        typing.Optional[typing.Any],
+                        parse_obj_as(
+                            type_=typing.Optional[typing.Any],  # type: ignore
+                            object_=_response.json(),
+                        ),
+                    ),
+                )
+            _response_json = _response.json()
+        except JSONDecodeError:
+            raise ApiError(status_code=_response.status_code, headers=dict(_response.headers), body=_response.text)
+        raise ApiError(status_code=_response.status_code, headers=dict(_response.headers), body=_response_json)
+
     def get_run_timeline(
         self, run_id: str, *, request_options: typing.Optional[RequestOptions] = None
     ) -> HttpResponse[typing.List[WorkflowRunTimeline]]:
@@ -3453,6 +3577,7 @@ class RawSkyvern:
         needs_live_view: typing.Optional[bool] = OMIT,
         bot_protection: typing.Optional[BotProtection] = OMIT,
         enable_external_downloads: typing.Optional[bool] = OMIT,
+        egress_route_id: typing.Optional[str] = OMIT,
         request_options: typing.Optional[RequestOptions] = None,
     ) -> HttpResponse[BrowserSessionResponse]:
         """
@@ -3530,6 +3655,9 @@ class RawSkyvern:
         enable_external_downloads : typing.Optional[bool]
             Enable explicit file retrieval for a standalone Anchor session. Defaults to false.
 
+        egress_route_id : typing.Optional[str]
+            ID of an egress route approved for your organization. The session's traffic leaves through that route, and creation fails with an `egress_route_*` error_code when the route cannot be used. Cannot be combined with proxy_location or proxy_session_id. Available only to organizations with an enrolled route.
+
         request_options : typing.Optional[RequestOptions]
             Request-specific configuration.
 
@@ -3558,6 +3686,7 @@ class RawSkyvern:
                 "needs_live_view": needs_live_view,
                 "bot_protection": bot_protection,
                 "enable_external_downloads": enable_external_downloads,
+                "egress_route_id": egress_route_id,
             },
             headers={
                 "content-type": "application/json",
@@ -3982,7 +4111,7 @@ class RawSkyvern:
             The task_id the totp code is for. It can be the task_id of the task that the TOTP code is for.
 
         workflow_id : typing.Optional[str]
-            The workflow ID the TOTP code is for. It can be the workflow ID of the workflow that the TOTP code is for.
+            The ID of the agent that the TOTP code is for (`wpid_...`), or of one of its saved versions (`w_...`). Without `workflow_run_id` or `task_id`, the code reaches the waiting runs of that agent, and the runs that they started. The response repeats the ID that you sent. The list of codes shows the ID of a saved version.
 
         workflow_run_id : typing.Optional[str]
             The workflow run id that the TOTP code is for. It can be the workflow run id of the workflow run that the TOTP code is for.
@@ -4265,6 +4394,7 @@ class RawSkyvern:
         auto_profile_disabled: typing.Optional[bool] = OMIT,
         pin_saved_session_ip: typing.Optional[bool] = OMIT,
         tested_url: typing.Optional[str] = OMIT,
+        folder_id: typing.Optional[str] = OMIT,
         request_options: typing.Optional[RequestOptions] = None,
     ) -> HttpResponse[CredentialResponse]:
         """
@@ -4308,6 +4438,9 @@ class RawSkyvern:
         tested_url : typing.Optional[str]
             Login page URL used during the credential test
 
+        folder_id : typing.Optional[str]
+            Optional existing credential folder to file a new credential in. Create-only and PASSWORD only; other credential types and updates return 400.
+
         request_options : typing.Optional[RequestOptions]
             Request-specific configuration.
 
@@ -4335,6 +4468,7 @@ class RawSkyvern:
                 "auto_profile_disabled": auto_profile_disabled,
                 "pin_saved_session_ip": pin_saved_session_ip,
                 "tested_url": tested_url,
+                "folder_id": folder_id,
             },
             headers={
                 "content-type": "application/json",
@@ -9350,6 +9484,129 @@ class AsyncRawSkyvern:
             raise ApiError(status_code=_response.status_code, headers=dict(_response.headers), body=_response.text)
         raise ApiError(status_code=_response.status_code, headers=dict(_response.headers), body=_response_json)
 
+    async def get_webhook_headers(
+        self, *, request_options: typing.Optional[RequestOptions] = None
+    ) -> AsyncHttpResponse[WebhookHeadersResponse]:
+        """
+        List the origins and custom headers for run webhooks. Each saved value appears as `***`.
+
+        Parameters
+        ----------
+        request_options : typing.Optional[RequestOptions]
+            Request-specific configuration.
+
+        Returns
+        -------
+        AsyncHttpResponse[WebhookHeadersResponse]
+            The organization's webhook origins and masked headers.
+        """
+        _response = await self._client_wrapper.httpx_client.request(
+            "v1/webhooks/headers",
+            method="GET",
+            request_options=request_options,
+        )
+        try:
+            if 200 <= _response.status_code < 300:
+                _data = typing.cast(
+                    WebhookHeadersResponse,
+                    parse_obj_as(
+                        type_=WebhookHeadersResponse,  # type: ignore
+                        object_=_response.json(),
+                    ),
+                )
+                return AsyncHttpResponse(response=_response, data=_data)
+            if _response.status_code == 422:
+                raise UnprocessableEntityError(
+                    headers=dict(_response.headers),
+                    body=typing.cast(
+                        typing.Optional[typing.Any],
+                        parse_obj_as(
+                            type_=typing.Optional[typing.Any],  # type: ignore
+                            object_=_response.json(),
+                        ),
+                    ),
+                )
+            _response_json = _response.json()
+        except JSONDecodeError:
+            raise ApiError(status_code=_response.status_code, headers=dict(_response.headers), body=_response.text)
+        raise ApiError(status_code=_response.status_code, headers=dict(_response.headers), body=_response_json)
+
+    async def update_webhook_headers(
+        self,
+        *,
+        headers: typing.Dict[str, str],
+        origins: typing.Optional[typing.Sequence[str]] = OMIT,
+        request_options: typing.Optional[RequestOptions] = None,
+    ) -> AsyncHttpResponse[WebhookHeadersResponse]:
+        """
+        Replace the organization's custom run webhook headers and origins. Send all values when adding an origin. The stored configuration can use up to 1,800 bytes. API key access requires a full-access key.
+
+        Parameters
+        ----------
+        headers : typing.Dict[str, str]
+            The headers to send. Use `***` to keep a saved value with the same name. Send `{}` to clear all headers.
+
+        origins : typing.Optional[typing.Sequence[str]]
+            HTTP or HTTPS origins that receive the headers. Send at least one when you set headers.
+
+        request_options : typing.Optional[RequestOptions]
+            Request-specific configuration.
+
+        Returns
+        -------
+        AsyncHttpResponse[WebhookHeadersResponse]
+            The updated origins and masked headers.
+        """
+        _response = await self._client_wrapper.httpx_client.request(
+            "v1/webhooks/headers",
+            method="PUT",
+            json={
+                "origins": origins,
+                "headers": headers,
+            },
+            headers={
+                "content-type": "application/json",
+            },
+            request_options=request_options,
+            omit=OMIT,
+        )
+        try:
+            if 200 <= _response.status_code < 300:
+                _data = typing.cast(
+                    WebhookHeadersResponse,
+                    parse_obj_as(
+                        type_=WebhookHeadersResponse,  # type: ignore
+                        object_=_response.json(),
+                    ),
+                )
+                return AsyncHttpResponse(response=_response, data=_data)
+            if _response.status_code == 403:
+                raise ForbiddenError(
+                    headers=dict(_response.headers),
+                    body=typing.cast(
+                        typing.Optional[typing.Any],
+                        parse_obj_as(
+                            type_=typing.Optional[typing.Any],  # type: ignore
+                            object_=_response.json(),
+                        ),
+                    ),
+                )
+            if _response.status_code == 422:
+                raise UnprocessableEntityError(
+                    headers=dict(_response.headers),
+                    body=typing.cast(
+                        typing.Optional[typing.Any],
+                        parse_obj_as(
+                            type_=typing.Optional[typing.Any],  # type: ignore
+                            object_=_response.json(),
+                        ),
+                    ),
+                )
+            _response_json = _response.json()
+        except JSONDecodeError:
+            raise ApiError(status_code=_response.status_code, headers=dict(_response.headers), body=_response.text)
+        raise ApiError(status_code=_response.status_code, headers=dict(_response.headers), body=_response_json)
+
     async def get_run_timeline(
         self, run_id: str, *, request_options: typing.Optional[RequestOptions] = None
     ) -> AsyncHttpResponse[typing.List[WorkflowRunTimeline]]:
@@ -10194,6 +10451,7 @@ class AsyncRawSkyvern:
         needs_live_view: typing.Optional[bool] = OMIT,
         bot_protection: typing.Optional[BotProtection] = OMIT,
         enable_external_downloads: typing.Optional[bool] = OMIT,
+        egress_route_id: typing.Optional[str] = OMIT,
         request_options: typing.Optional[RequestOptions] = None,
     ) -> AsyncHttpResponse[BrowserSessionResponse]:
         """
@@ -10271,6 +10529,9 @@ class AsyncRawSkyvern:
         enable_external_downloads : typing.Optional[bool]
             Enable explicit file retrieval for a standalone Anchor session. Defaults to false.
 
+        egress_route_id : typing.Optional[str]
+            ID of an egress route approved for your organization. The session's traffic leaves through that route, and creation fails with an `egress_route_*` error_code when the route cannot be used. Cannot be combined with proxy_location or proxy_session_id. Available only to organizations with an enrolled route.
+
         request_options : typing.Optional[RequestOptions]
             Request-specific configuration.
 
@@ -10299,6 +10560,7 @@ class AsyncRawSkyvern:
                 "needs_live_view": needs_live_view,
                 "bot_protection": bot_protection,
                 "enable_external_downloads": enable_external_downloads,
+                "egress_route_id": egress_route_id,
             },
             headers={
                 "content-type": "application/json",
@@ -10723,7 +10985,7 @@ class AsyncRawSkyvern:
             The task_id the totp code is for. It can be the task_id of the task that the TOTP code is for.
 
         workflow_id : typing.Optional[str]
-            The workflow ID the TOTP code is for. It can be the workflow ID of the workflow that the TOTP code is for.
+            The ID of the agent that the TOTP code is for (`wpid_...`), or of one of its saved versions (`w_...`). Without `workflow_run_id` or `task_id`, the code reaches the waiting runs of that agent, and the runs that they started. The response repeats the ID that you sent. The list of codes shows the ID of a saved version.
 
         workflow_run_id : typing.Optional[str]
             The workflow run id that the TOTP code is for. It can be the workflow run id of the workflow run that the TOTP code is for.
@@ -11006,6 +11268,7 @@ class AsyncRawSkyvern:
         auto_profile_disabled: typing.Optional[bool] = OMIT,
         pin_saved_session_ip: typing.Optional[bool] = OMIT,
         tested_url: typing.Optional[str] = OMIT,
+        folder_id: typing.Optional[str] = OMIT,
         request_options: typing.Optional[RequestOptions] = None,
     ) -> AsyncHttpResponse[CredentialResponse]:
         """
@@ -11049,6 +11312,9 @@ class AsyncRawSkyvern:
         tested_url : typing.Optional[str]
             Login page URL used during the credential test
 
+        folder_id : typing.Optional[str]
+            Optional existing credential folder to file a new credential in. Create-only and PASSWORD only; other credential types and updates return 400.
+
         request_options : typing.Optional[RequestOptions]
             Request-specific configuration.
 
@@ -11076,6 +11342,7 @@ class AsyncRawSkyvern:
                 "auto_profile_disabled": auto_profile_disabled,
                 "pin_saved_session_ip": pin_saved_session_ip,
                 "tested_url": tested_url,
+                "folder_id": folder_id,
             },
             headers={
                 "content-type": "application/json",

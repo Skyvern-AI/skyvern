@@ -342,27 +342,53 @@ async def list_forwarding_addresses(
     current_org: Organization = Depends(get_current_org_for_email_forwarding),
 ) -> list[ForwardingAddress]:
     addresses = await app.DATABASE.email_forwarding.list_addresses(current_org.organization_id)
-    credential_ids = {address.credential_id for address in addresses if address.credential_id is not None}
-    if credential_ids and await app.AGENT_FUNCTION.credential_folders_restricted(current_org.organization_id):
-        accessible_credential_ids = await app.AGENT_FUNCTION.accessible_credential_ids(
-            get_request_principal(), "credential.read", credential_ids
-        )
-        for address in addresses:
-            if address.credential_id not in accessible_credential_ids:
-                address.credential_id = None
-    return addresses
+    if not addresses or not await app.AGENT_FUNCTION.credential_folders_restricted(current_org.organization_id):
+        return addresses
+    credential_ids_by_address = await _credential_ids_by_address(addresses, current_org.organization_id)
+    allowed_credential_ids = await app.AGENT_FUNCTION.accessible_credential_ids(
+        get_request_principal(), "credential.use", set().union(*credential_ids_by_address.values())
+    )
+    return [
+        address
+        for address in addresses
+        if credential_ids_by_address[address.forwarding_address_id] <= allowed_credential_ids
+    ]
+
+
+async def _credential_ids_by_address(addresses: list[ForwardingAddress], organization_id: str) -> dict[str, set[str]]:
+    """Credentials bound to each address, plus those whose TOTP identifier is the address itself."""
+    credential_ids_by_identifier = await app.DATABASE.credentials.get_credential_ids_by_totp_identifiers(
+        {normalize_identifier(address.email_address) for address in addresses}, organization_id
+    )
+    return {
+        address.forwarding_address_id: {
+            *credential_ids_by_identifier.get(normalize_identifier(address.email_address), ()),
+            *([address.credential_id] if address.credential_id else []),
+        }
+        for address in addresses
+    }
+
+
+async def enforce_forwarding_address_credential_use(address: ForwardingAddress) -> None:
+    """Check the credentials behind an address, which the route guard cannot see from an address id."""
+    if not await app.AGENT_FUNCTION.credential_folders_restricted(address.organization_id):
+        return
+    credential_ids_by_address = await _credential_ids_by_address([address], address.organization_id)
+    await app.AGENT_FUNCTION.enforce_credential_folder_access_for_ids(
+        get_request_principal(),
+        "credential.use",
+        {
+            ("credential_id", credential_id)
+            for credential_id in credential_ids_by_address[address.forwarding_address_id]
+        },
+    )
 
 
 async def _get_address_or_404(forwarding_address_id: str, organization_id: str) -> ForwardingAddress:
     address = await app.DATABASE.email_forwarding.get_address(forwarding_address_id, organization_id)
     if address is None:
         raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Forwarding address not found")
-    if address.credential_id is not None:
-        # The guard cannot see the credential behind an address id, so every route that reaches an
-        # address by id checks the binding here before reading its inbox or changing it.
-        await app.AGENT_FUNCTION.enforce_credential_folder_access_for_ids(
-            get_request_principal(), "credential.use", {("credential_id", address.credential_id)}
-        )
+    await enforce_forwarding_address_credential_use(address)
     return address
 
 

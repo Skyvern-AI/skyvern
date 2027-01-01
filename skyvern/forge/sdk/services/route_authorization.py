@@ -9,6 +9,7 @@ from skyvern.forge import app
 from skyvern.forge.sdk.services.request_principal import (
     get_request_principal,
     pending_route_action,
+    pending_route_handler,
     pending_stream_authorization,
 )
 from skyvern.forge.sdk.services.request_reads import RequestReads, request_reads
@@ -53,10 +54,12 @@ ROUTE_ACTIONS: Mapping[str, str] = {
     "skyvern.forge.sdk.routes.agent_protocol.get_api_keys": "api_key.list",
     "skyvern.forge.sdk.routes.agent_protocol.get_artifact": "artifact.read",
     "skyvern.forge.sdk.routes.agent_protocol.get_artifact_content": "artifact.read",
+    "skyvern.forge.sdk.routes.agent_protocol.get_artifact_pages": "artifact.read",
     "skyvern.forge.sdk.routes.agent_protocol.get_artifact_signed_url": "artifact.read",
     "skyvern.forge.sdk.routes.agent_protocol.get_artifacts": "artifact.list",
     "skyvern.forge.sdk.routes.agent_protocol.get_browser_types": "browser_type.list",
     "skyvern.forge.sdk.routes.agent_protocol.get_current_organization": "organization.settings.read",
+    "skyvern.forge.sdk.routes.agent_protocol.get_file_pages": "workflow_run.read",
     "skyvern.forge.sdk.routes.agent_protocol.get_file_signed_url": "workflow.read",
     "skyvern.forge.sdk.routes.agent_protocol.get_folder": "workflow_folder.read",
     "skyvern.forge.sdk.routes.agent_protocol.get_folders": "workflow_folder.list",
@@ -119,7 +122,6 @@ ROUTE_ACTIONS: Mapping[str, str] = {
     "skyvern.forge.sdk.routes.agent_protocol.validate_saved_workflow_trailing_slash": "workflow.read",
     "skyvern.forge.sdk.routes.agent_protocol.validate_workflow": "workflow.read",
     "skyvern.forge.sdk.routes.agent_protocol.validate_workflow_trailing_slash": "workflow.read",
-    "skyvern.forge.sdk.routes.agent_protocol.webhook": "webhook.execute",
     "skyvern.forge.sdk.routes.browser_profiles.create_browser_profile": "browser_profile.create",
     "skyvern.forge.sdk.routes.browser_profiles.delete_browser_profile": "browser_profile.delete",
     "skyvern.forge.sdk.routes.browser_profiles.get_browser_profile": "browser_profile.read",
@@ -129,6 +131,13 @@ ROUTE_ACTIONS: Mapping[str, str] = {
     "skyvern.forge.sdk.routes.browser_sessions.close_browser_session": "browser_session.execute",
     "skyvern.forge.sdk.routes.browser_sessions.create_browser_session": "browser_session.create",
     "skyvern.forge.sdk.routes.browser_sessions.create_browser_session_action_logs": "browser_session.create",
+    "skyvern.forge.sdk.routes.browser_embeds.create_browser_embed": "api_key.create",
+    "skyvern.forge.sdk.routes.browser_embeds.list_browser_embeds": "api_key.create",
+    "skyvern.forge.sdk.routes.browser_embeds.turn_off_browser_embed": "api_key.create",
+    "skyvern.forge.sdk.routes.browser_embeds.update_browser_embed": "api_key.create",
+    "skyvern.forge.sdk.routes.browser_embeds.view_browser_embed": "browser_session.connect",
+    "skyvern.forge.sdk.routes.browser_embeds.start_browser_embed": "browser_session.connect",
+    "skyvern.forge.sdk.routes.browser_embeds.renew_browser_embed": "browser_session.connect",
     "skyvern.forge.sdk.routes.browser_sessions.create_browser_session_embed_token": "browser_session.connect",
     "skyvern.forge.sdk.routes.browser_sessions.exchange_browser_session_embed_token": "browser_session.connect",
     "skyvern.forge.sdk.routes.browser_sessions.extend_browser_session": "browser_session.execute",
@@ -162,6 +171,7 @@ ROUTE_ACTIONS: Mapping[str, str] = {
     "skyvern.forge.sdk.routes.credentials.get_onepassword_token_status": "vault_provider.status",
     "skyvern.forge.sdk.routes.credentials.get_test_credential_status": "credential.list",
     "skyvern.forge.sdk.routes.credentials.get_totp_codes": "credential.list",
+    "skyvern.forge.sdk.routes.credentials.get_verification_code_requests": "workflow_run.read",
     "skyvern.forge.sdk.routes.credentials.import_onepassword_credentials": "credential.create",
     "skyvern.forge.sdk.routes.credentials.list_bitwarden_items": "vault_provider.list",
     "skyvern.forge.sdk.routes.credentials.list_onepassword_items": "vault_provider.list",
@@ -201,12 +211,28 @@ ROUTE_ACTIONS: Mapping[str, str] = {
     "skyvern.forge.sdk.routes.email_forwarding.revoke_forwarding_address": "email_forwarding.delete",
     "skyvern.forge.sdk.routes.email_forwarding.rotate_email_config_secret": "email_forwarding_config.rotate_secret",
     "skyvern.forge.sdk.routes.email_forwarding.rotate_forwarding_address": "email_forwarding.update",
+    "skyvern.forge.sdk.routes.employees.answer_employee_question": "employee.use",
+    "skyvern.forge.sdk.routes.employees.archive_employee": "employee.use",
+    "skyvern.forge.sdk.routes.employees.change_employee": "employee.use",
+    "skyvern.forge.sdk.routes.employees.follow_agent": "employee.use",
+    "skyvern.forge.sdk.routes.employees.get_employee": "employee.read",
+    "skyvern.forge.sdk.routes.employees.list_employee_entries": "employee.read",
+    "skyvern.forge.sdk.routes.employees.list_employees": "employee.read",
+    "skyvern.forge.sdk.routes.employees.pause_employee": "employee.use",
+    "skyvern.forge.sdk.routes.employees.resume_employee": "employee.use",
+    "skyvern.forge.sdk.routes.employees.save_employee_responsibilities": "employee.use",
+    "skyvern.forge.sdk.routes.employees.send_employee_message": "employee.use",
+    "skyvern.forge.sdk.routes.employees.start_employee": "employee.use",
+    "skyvern.forge.sdk.routes.employees.suggest_employee_responsibilities": "employee.use",
+    "skyvern.forge.sdk.routes.employees.train_employee": "employee.use",
+    "skyvern.forge.sdk.routes.employees.unfollow_agent": "employee.use",
     "skyvern.forge.sdk.routes.feedback.get_run_feedback": "feedback.read",
     "skyvern.forge.sdk.routes.feedback.submit_agent_feedback": "feedback.create",
     "skyvern.forge.sdk.routes.feedback.submit_run_feedback": "feedback.create",
     "skyvern.forge.sdk.routes.google_drive.get_item": "google_drive.list",
     "skyvern.forge.sdk.routes.google_drive.list_files": "google_drive.list",
     "skyvern.forge.sdk.routes.google_drive.mint_drive_picker_token": "google_oauth.picker_token",
+    "skyvern.forge.sdk.routes.google_gmail.list_gmail_labels": "google_gmail.list",
     "skyvern.forge.sdk.routes.google_oauth.delete_google_oauth_client_config": "google_oauth.delete",
     "skyvern.forge.sdk.routes.google_oauth.delete_google_oauth_credential": "google_oauth.delete",
     "skyvern.forge.sdk.routes.google_oauth.get_google_oauth_client_config": "google_oauth.read",
@@ -231,9 +257,11 @@ ROUTE_ACTIONS: Mapping[str, str] = {
     "skyvern.forge.sdk.routes.internal_llms.llm_status": "model.read",
     "skyvern.forge.sdk.routes.microsoft_oauth.delete_microsoft_oauth_credential": "microsoft_oauth.delete",
     "skyvern.forge.sdk.routes.microsoft_oauth.list_microsoft_oauth_credentials": "microsoft_oauth.list",
+    "skyvern.forge.sdk.routes.microsoft_oauth.make_microsoft_oauth_credential_personal": "microsoft_oauth.make_personal",
     "skyvern.forge.sdk.routes.microsoft_oauth.microsoft_oauth_authorize": "microsoft_oauth.authorize",
     "skyvern.forge.sdk.routes.microsoft_oauth.microsoft_oauth_callback": "microsoft_oauth.callback",
     "skyvern.forge.sdk.routes.microsoft_oauth.rename_microsoft_oauth_credential": "microsoft_oauth.update",
+    "skyvern.forge.sdk.routes.microsoft_oauth.share_microsoft_oauth_credential": "microsoft_oauth.share",
     "skyvern.forge.sdk.routes.prompts.generate_workflow_title": "prompt.execute",
     "skyvern.forge.sdk.routes.prompts.improve_prompt": "prompt.execute",
     "skyvern.forge.sdk.routes.prompts.summarize_output": "prompt.execute",
@@ -286,6 +314,8 @@ ROUTE_ACTIONS: Mapping[str, str] = {
     "skyvern.forge.sdk.routes.ui_session.create_ui_session_token": "ui_session.create",
     "skyvern.forge.sdk.routes.webhooks.preview_webhook_replay": "webhook.read",
     "skyvern.forge.sdk.routes.webhooks.trigger_webhook_replay": "webhook.trigger",
+    "skyvern.forge.sdk.routes.webhooks.get_webhook_headers": "organization.settings.read",
+    "skyvern.forge.sdk.routes.webhooks.update_webhook_headers": "organization.settings.update",
     "skyvern.forge.sdk.routes.ember.list_ember_chats": EMBER_READ_ACTION,
     "skyvern.forge.sdk.routes.ember.ember_apply_proposed_workflow": "workflow.update",
     "skyvern.forge.sdk.routes.ember.ember_cancel": EMBER_MANAGE_ACTION,
@@ -304,8 +334,10 @@ ROUTE_ACTIONS: Mapping[str, str] = {
     "skyvern.forge.sdk.routes.ember.ember_disable_auto_accept": EMBER_MANAGE_ACTION,
     "skyvern.forge.sdk.routes.ember.ember_message_feedback": EMBER_MANAGE_ACTION,
     "skyvern.forge.sdk.routes.ember.ember_question_response": EMBER_MANAGE_ACTION,
+    "skyvern.forge.sdk.routes.ember.ember_run_evidence": "workflow_run.read",
     "skyvern.forge.sdk.routes.ember.ember_steer": "workflow.update",
     "skyvern.forge.sdk.routes.ember.ember_suggest_goal": EMBER_SUGGEST_ACTION,
+    "skyvern.forge.sdk.routes.ember.ember_workflow_copy": EMBER_MANAGE_ACTION,
     "skyvern.forge.sdk.routes.workflow_run_groups.cancel_workflow_run_group": "workflow_run.cancel",
     "skyvern.forge.sdk.routes.workflow_run_groups.get_workflow_run_group": "workflow_run.read",
     "skyvern.forge.sdk.routes.workflow_run_groups.submit_workflow_run_group": "workflow.run",
@@ -326,8 +358,14 @@ def register_route_actions(route_actions: Mapping[str, str]) -> None:
     _REGISTERED_ROUTE_ACTIONS.update(route_actions)
 
 
+def endpoint_handler(endpoint: Any) -> str:
+    # A functools.partial or a callable instance has no __name__: it gets no handler name, so no mapped action.
+    module, name = getattr(endpoint, "__module__", None), getattr(endpoint, "__name__", None)
+    return f"{module}.{name}" if module and name else ""
+
+
 def endpoint_action(endpoint: Any) -> str | None:
-    handler = f"{endpoint.__module__}.{endpoint.__name__}" if endpoint else ""
+    handler = endpoint_handler(endpoint)
     return _REGISTERED_ROUTE_ACTIONS.get(handler) or ROUTE_ACTIONS.get(handler)
 
 
@@ -395,6 +433,7 @@ async def observe_request_authorization(connection: HTTPConnection) -> AsyncIter
         action = None
     token = pending_route_action.set(action)
     endpoint = getattr(connection.scope.get("route"), "endpoint", None)
+    handler_token = pending_route_handler.set(endpoint_handler(endpoint) or None)
     # Task screenshots keep the ordinary role check at connect.
     task_screenshot = (
         getattr(endpoint, "__module__", None) == "skyvern.forge.sdk.routes.streaming.screenshot"
@@ -414,6 +453,7 @@ async def observe_request_authorization(connection: HTTPConnection) -> AsyncIter
     finally:
         request_reads.reset(reads_token)
         pending_stream_authorization.reset(stream_token)
+        pending_route_handler.reset(handler_token)
         pending_route_action.reset(token)
         await _authorize_connection(connection)
         if handler_returned:

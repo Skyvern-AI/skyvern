@@ -806,7 +806,7 @@ async def _case_owned_context_teardown_joins_a_page_close_from_inherited_dispatc
             held["first"] = frame
             first_close.set()
             return None
-        if frame["method"] == "Fetch.failRequest":
+        if frame["method"] == "Fetch.failRequest" and "abort" not in held:
             held["abort"] = frame
             abort.set()
             return None
@@ -838,19 +838,20 @@ async def _case_owned_context_teardown_joins_a_page_close_from_inherited_dispatc
             callers.append(asyncio.create_task(guarded.close()))
             await _settled(abort.wait())
         socket.push({"id": held["first"]["id"], "result": {"success": True}})
+        await _settled(abort.wait())
         if interference:
             done, _ = await _wait([joining])
             assert not done, "An uncancelled context joiner inherited the draining dispatch rejection"
-            socket.push({"id": held["abort"]["id"], "result": {}})
+        # The guarded target must not close before its paused request is failed: Chrome continues one still paused.
+        assert sum(frame["method"] == "Target.closeTarget" for frame in socket.sent) == 1
+        socket.push({"id": held["abort"]["id"], "result": {}})
         await _settled(asyncio.gather(*callers))
-        if not interference:
-            await _settled(abort.wait())
-            socket.push({"id": held["abort"]["id"], "result": {}})
         await asyncio.gather(dispatcher, return_exceptions=True)
         assert context._closed and not context.pages
         assert sum(frame["method"] == "Target.disposeBrowserContext" for frame in socket.sent) == 1
         assert sum(frame["method"] == "Target.closeTarget" for frame in socket.sent) == 2
         assert not owner._tasks and not connection.transport._pending
+        assert sum(frame["method"] == "Fetch.failRequest" for frame in socket.sent) == 1
     finally:
         for frame in held.values():
             socket.push({"id": frame["id"], "result": {}})

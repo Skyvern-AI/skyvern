@@ -153,7 +153,7 @@ async def test_session_create_extension_takes_precedence_over_cdp(monkeypatch: p
     get_or_start = AsyncMock(return_value=runtime)
     resolve_browser = AsyncMock(return_value=(MagicMock(), BrowserContext(mode="extension")))
     monkeypatch.setattr(mcp_session, "_should_default_to_extension", lambda: True)
-    monkeypatch.setattr(mcp_session, "_should_default_to_cdp", lambda: (True, "ws://cdp.example.test"))
+    monkeypatch.setattr(mcp_session, "configured_cdp_url", lambda: "ws://cdp.example.test")
     monkeypatch.setattr(mcp_session.BrowserExtensionRuntime, "get_or_start", get_or_start)
     monkeypatch.setattr(mcp_session, "resolve_browser", resolve_browser)
 

@@ -25,6 +25,7 @@ import {
   type OidcUserManager,
 } from "@/auth/oidc";
 import { Button } from "@/components/ui/button";
+import { clearBlockOutputs } from "@/store/BlockOutputStore";
 import { CredentialGetterContext } from "@/store/CredentialGetterContext";
 import {
   OidcAuthContext,
@@ -278,6 +279,7 @@ function OnPremOidcProvider({ children }: { children: ReactNode }) {
     await manager.removeUser().catch(() => undefined);
     removeAuthorizationHeader();
     removeApiKeyHeader();
+    clearBlockOutputs();
     updateUser(null);
     try {
       if (await manager.metadataService.getEndSessionEndpoint()) {

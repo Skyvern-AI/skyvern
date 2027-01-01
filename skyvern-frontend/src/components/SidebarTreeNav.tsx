@@ -173,7 +173,8 @@ function hasActiveChild(
   );
   return (
     item.children?.some((child) => {
-      if (child.active === false || !child.to) {
+      if (child.active !== undefined) return child.active;
+      if (!child.to) {
         return false;
       }
       const requireExactQuery =
@@ -541,7 +542,8 @@ function SidebarTreeNav({
                       hiddenChildCount > 0 &&
                       childIndex === item.initialVisibleChildren;
                     const childActive =
-                      child.active === false || !child.to || child.external
+                      child.active ??
+                      (!child.to || child.external
                         ? false
                         : isActive(
                             child.to,
@@ -550,7 +552,7 @@ function SidebarTreeNav({
                               childPathsWithQuerySiblings.has(
                                 normalizePath(child.to),
                               ),
-                          );
+                          ));
                     const childClassName = cn(
                       "group/child flex h-7 w-full items-center gap-2 rounded-md px-2 text-left text-[13px] font-medium leading-5 text-neutral-500 transition-colors duration-100 hover:bg-neutral-200/70 hover:text-neutral-950 dark:text-neutral-400 dark:hover:bg-white/[0.04] dark:hover:text-neutral-200",
                       {

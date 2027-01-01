@@ -1,5 +1,6 @@
 import { createContext } from "react";
 
+import { artifactIdFromContentUrl } from "@/api/artifactUrls";
 import { statusIsFinalized } from "@/routes/tasks/types";
 import { isRecord } from "@/util/utils";
 import {
@@ -20,10 +21,13 @@ import {
 } from "../../workflowRun/responseValueCaps";
 import {
   isMaskedValue,
+  isSecretInput,
   SECRET_PARAMETER_TYPES,
   sensitiveValueLeaves,
 } from "../../workflowRun/secretMarkers";
 import type { WorkflowRunOverviewActiveElement } from "../../workflowRun/WorkflowRunOverview";
+import { MASK } from "./blockCardPrompt";
+import { closeIfPdf, withDots } from "./filledPdf";
 
 type RunParameterEntry = [string, unknown, WorkflowParameter?];
 
@@ -47,6 +51,8 @@ type RunValueSources = {
   // Labels of the block sections the Outputs tab renders.
   outputSections?: ReadonlySet<string>;
   runOutputs?: Record<string, unknown> | null;
+  // Whether dots stand in place of what this step wrote into its file.
+  hidesValuesOf?: (workflowRunBlockId: string) => boolean;
   showValue?: (target: PillTarget) => void;
 };
 
@@ -123,17 +129,22 @@ function parseReference(reference: string): {
 
 const ABSENT = Symbol("absent");
 
-function valueAtPath(value: unknown, path: Array<PathSegment>): unknown {
-  let current = value;
+function valueAtPath(
+  value: unknown,
+  path: Array<PathSegment>,
+  // What stands in place of each part on the way.
+  shown: (part: unknown) => unknown = (part) => part,
+): unknown {
+  let current = shown(value);
   for (const segment of path) {
     if (typeof segment === "number" && Array.isArray(current)) {
       if (segment >= current.length) return ABSENT;
-      current = current[segment];
+      current = shown(current[segment]);
     } else if (
       isRecord(current) &&
       Object.prototype.hasOwnProperty.call(current, String(segment))
     ) {
-      current = current[String(segment)];
+      current = shown(current[String(segment)]);
     } else {
       return ABSENT;
     }
@@ -142,6 +153,7 @@ function valueAtPath(value: unknown, path: Array<PathSegment>): unknown {
 }
 
 const URL_PATTERN = /^(?:https?|s3|file):\/\//i;
+const UPLOADED_FILE_ID = /^file_\d{1,20}$/;
 
 function fileName(url: string): string {
   try {
@@ -155,7 +167,7 @@ function fileName(url: string): string {
 }
 
 // A stored file address carries a signature in its query string, so a link is shown by its file name only.
-function withFileNames(value: unknown): unknown {
+export function withFileNames(value: unknown): unknown {
   if (typeof value === "string") {
     return URL_PATTERN.test(value) ? fileName(value) : value;
   }
@@ -213,12 +225,6 @@ function shownValue(
 function sensitiveInputLeaves(scope: RunValueScope): Array<string> {
   return scope.inputs.flatMap(([, value, parameter]) =>
     isSecretInput(parameter) ? sensitiveValueLeaves(value) : [],
-  );
-}
-
-function isSecretInput(parameter: WorkflowParameter | undefined): boolean {
-  return (
-    parameter?.sensitivity === "secret" || parameter?.sensitivity === "redacted"
   );
 }
 
@@ -391,7 +397,18 @@ function resolveBlockOutput(
   if (asReference && isRecord(output) && "extracted_information" in output) {
     output = { ...output, output: output.extracted_information };
   }
-  return shownValue(valueAtPath(output, path), scope, { files: true });
+  const shown = shownValue(valueAtPath(output, path), scope, { files: true });
+  if (
+    shown.kind !== "value" ||
+    !scope.hidesValuesOf?.(row.workflow_run_block_id)
+  ) {
+    return shown;
+  }
+  const closed = valueAtPath(output, path, closeIfPdf);
+  // A closed PDF without form fields has other names for them.
+  return shownValue(closed === ABSENT ? MASK : withDots(closed), scope, {
+    files: true,
+  });
 }
 
 function loopItem(scope: RunValueScope): unknown {
@@ -544,6 +561,106 @@ function resolveVariableRunValue(
     : NONE;
 }
 
+type RunFile = { name: string | null; address: string };
+
+function fileInRecord(value: Record<string, unknown>): RunFile | null {
+  const address = value.url ?? value.s3uri ?? value.artifact_url;
+  const name = value.filename ?? value.file_name;
+  return typeof address === "string" && address
+    ? { address, name: typeof name === "string" && name ? name : null }
+    : null;
+}
+
+function fileInValue(value: unknown): RunFile | null {
+  if (typeof value === "string") {
+    return value.trim() ? { address: value.trim(), name: null } : null;
+  }
+  if (Array.isArray(value)) return fileInValue(value[0]);
+  if (!isRecord(value)) return null;
+  // The server reads a downloaded file before any other address in the value.
+  return (
+    fileInValue(value.downloaded_files) ??
+    fileInRecord(value) ??
+    fileInValue(value.downloaded_file_urls ?? value.value)
+  );
+}
+
+// The address of a stored file does not tell its name. The block that made the file does.
+function nameInTimeline(
+  address: string,
+  { timeline }: RunValueScope,
+): string | null {
+  const id = artifactIdFromContentUrl(address);
+  if (!id) return null;
+  return (
+    timelineRows(timeline)
+      .flatMap(({ output }) =>
+        isRecord(output)
+          ? [output, output.downloaded_files, output.documents].flat()
+          : [],
+      )
+      .map((item) => (isRecord(item) ? fileInRecord(item) : null))
+      .find((file) => artifactIdFromContentUrl(file?.address) === id)?.name ??
+    null
+  );
+}
+
+function nameInAddress(address: string): string | null {
+  const name = artifactIdFromContentUrl(address)
+    ? new URL(address).searchParams.get("artifact_name")
+    : // Our storage puts an id before the name of an uploaded file.
+      fileName(address).replace(/^file_\d+(?:_|$)/, "");
+  return name || null;
+}
+
+/** The file that a block's setting named in this run. Null when that is a secret, or no file. */
+function resolveRunFile(setting: string, scope: RunValueScope): RunFile | null {
+  if (isOutOfScope(scope)) return null;
+  const text = setting.trim();
+  const readValue = (): unknown => {
+    if (URL_PATTERN.test(text)) return text.includes("{{") ? null : text;
+    const { root, path } = parseReference(
+      /^\{\{([\s\S]*)\}\}$/.exec(text)?.[1] ?? text,
+    );
+    if (!path) return null;
+    const source = classifyRoot(root, path, scope);
+    switch (source.kind) {
+      case "input": {
+        const [, value, parameter] = source.entry;
+        return !parameter ||
+          isSecretInput(parameter) ||
+          parameter.workflow_parameter_type === "credential_id"
+          ? null
+          : valueAtPath(value, path);
+      }
+      case "block": {
+        const output = sourceRow(source.label, scope)?.output;
+        return valueAtPath(
+          source.asReference &&
+            isRecord(output) &&
+            "extracted_information" in output
+            ? { ...output, output: output.extracted_information }
+            : output,
+          path,
+        );
+      }
+      case "loop_item":
+        return valueAtPath(loopItem(scope), path);
+      default:
+        return UPLOADED_FILE_ID.test(text) ? text : null;
+    }
+  };
+  const found = fileInValue(readValue());
+  if (!found) return null;
+  const { address } = found;
+  const file = {
+    address,
+    name:
+      found.name ?? nameInTimeline(address, scope) ?? nameInAddress(address),
+  };
+  return isMaskedValue(file, sensitiveInputLeaves(scope)) ? null : file;
+}
+
 const isLoopRow = (row: WorkflowRunBlock) =>
   row.block_type === "for_loop" || row.block_type === "while_loop";
 
@@ -662,9 +779,11 @@ export {
   CONFIGURED_CREDENTIALS_HEADING,
   CONFIGURED_CREDENTIALS_NOTE,
   CREDENTIAL_HEADING,
+  nameInAddress,
   referenceRoot,
   RunValueSourcesContext,
   resolvePillTarget,
+  resolveRunFile,
   resolveVariableRunValue,
   VALUE_HEADING,
   type PillResolution,

@@ -30,9 +30,14 @@ from skyvern.forge.sdk.workflow.models.workflow import WorkflowRequestBody, Work
 from skyvern.forge.sdk.workflow.retry_policy import fail_run_without_attempt_row, queue_initial_attempt
 from skyvern.forge.sdk.workflow.schedules import as_utc, compute_previous_fire_time
 from skyvern.services.workflow_service import prepare_workflow
+from skyvern.utils.deferred_cleanup import finish_cleanup_deferring_cancellation
 from skyvern.utils.files import initialize_skyvern_state_file
 
 LOG = structlog.get_logger(__name__)
+
+BACKEND_CALL_TIMEOUT_SECONDS = 10.0
+BACKEND_SETTLE_TIMEOUT_SECONDS = 20.0
+BACKEND_RETRY_DELAY_SECONDS = 0.5
 
 FireKey = tuple[str, datetime]
 
@@ -134,8 +139,8 @@ async def pause_schedule_after_refused_fire(
     """
     if schedule.is_one_time:
         return False
-    # ponytail: a re-read narrows, but does not close, the window where a customer fixes and resumes the
-    # schedule while this fire is refused; fencing it needs a conditional backend pause.
+    # ponytail: this re-read narrows, but does not close, the window where a customer fixes and resumes the schedule
+    # before the write below; closing it needs a conditional write like the one for exhausted credits.
     current = await app.DATABASE.schedules.get_workflow_schedule_by_id(
         schedule.workflow_schedule_id, schedule.organization_id
     )
@@ -182,24 +187,7 @@ async def pause_schedule_after_refused_fire(
             reason=reason,
         )
         return False
-    if paused is None:
-        return False
-    backend_schedule_id = schedule.backend_schedule_id
-    try:
-        backend_schedule_id = backend_schedule_id or app.AGENT_FUNCTION.build_workflow_schedule_id(
-            schedule.workflow_schedule_id
-        )
-        if backend_schedule_id is None:
-            raise RuntimeError("Cannot determine backend schedule ID")
-        await app.AGENT_FUNCTION.set_workflow_schedule_enabled(backend_schedule_id, False)
-    except Exception:
-        LOG.warning(
-            "Could not confirm the execution backend schedule pause after a refused fire",
-            workflow_schedule_id=schedule.workflow_schedule_id,
-            organization_id=schedule.organization_id,
-            backend_schedule_id=backend_schedule_id,
-            exc_info=True,
-        )
+    if paused is None or not await pause_backend_schedule(paused):
         return False
     LOG.warning(
         "Paused a workflow schedule after a refused fire",
@@ -209,6 +197,111 @@ async def pause_schedule_after_refused_fire(
         reason=reason,
     )
     return True
+
+
+async def pause_schedule_after_credits_exhausted(refused_run: WorkflowRun) -> None:
+    """Pause the opted-in schedule whose fire created this run. Pass the run as it was before its refusal was stored."""
+    if (
+        refused_run.workflow_schedule_id is None
+        or refused_run.started_at is not None
+        or refused_run.retried_from_workflow_run_id is not None
+    ):
+        return
+    paused = await app.DATABASE.schedules.pause_schedule_on_credits_exhausted(
+        refused_run.workflow_schedule_id, refused_run.organization_id, refused_run.created_at
+    )
+    if paused is None:
+        return
+    backend_paused = await pause_backend_schedule(paused)
+    LOG.info(
+        "Paused a workflow schedule whose organization is out of credits",
+        workflow_schedule_id=paused.workflow_schedule_id,
+        organization_id=paused.organization_id,
+        workflow_permanent_id=paused.workflow_permanent_id,
+        workflow_run_id=refused_run.workflow_run_id,
+        backend_paused=backend_paused,
+    )
+
+
+async def pause_backend_schedule(schedule: WorkflowSchedule) -> bool:
+    """Pause the backend schedule of a row just disabled, and return whether both the row and the backend ended paused.
+    A cancel waits, because a stop half way could leave a resumed schedule paused there with no fire to repair it.
+    """
+    backend_schedule_id = schedule.backend_schedule_id or app.AGENT_FUNCTION.build_workflow_schedule_id(
+        schedule.workflow_schedule_id
+    )
+    if backend_schedule_id is None:
+        LOG.warning(
+            "Cannot determine the backend schedule ID to pause",
+            workflow_schedule_id=schedule.workflow_schedule_id,
+            organization_id=schedule.organization_id,
+        )
+        return False
+    both_paused = False
+
+    async def settle() -> None:
+        nonlocal both_paused
+        both_paused = await _settle_backend_pause(schedule, backend_schedule_id)
+
+    await finish_cleanup_deferring_cancellation(
+        settle,
+        failure_message="Could not match the execution backend to a paused schedule",
+        workflow_schedule_id=schedule.workflow_schedule_id,
+        organization_id=schedule.organization_id,
+        backend_schedule_id=backend_schedule_id,
+    )
+    return both_paused
+
+
+async def _settle_backend_pause(schedule: WorkflowSchedule, backend_schedule_id: str) -> bool:
+    enabled = False
+    async with asyncio.timeout(BACKEND_SETTLE_TIMEOUT_SECONDS):
+        while True:
+            confirmed = await _send_backend_enabled(schedule, backend_schedule_id, enabled)
+            current = await _read_schedule_until_it_answers(schedule)
+            if current is None:
+                return False
+            if confirmed and current.enabled == enabled:
+                return not enabled
+            if not confirmed:
+                if not enabled and not current.enabled:
+                    # The next tick finds the row disabled and pauses the backend again.
+                    return False
+                await asyncio.sleep(BACKEND_RETRY_DELAY_SECONDS)
+            enabled = current.enabled
+
+
+async def _send_backend_enabled(schedule: WorkflowSchedule, backend_schedule_id: str, enabled: bool) -> bool:
+    try:
+        async with asyncio.timeout(BACKEND_CALL_TIMEOUT_SECONDS):
+            await app.AGENT_FUNCTION.set_workflow_schedule_enabled(backend_schedule_id, enabled)
+    except Exception:
+        LOG.warning(
+            "Could not confirm the enabled state of an execution backend schedule",
+            workflow_schedule_id=schedule.workflow_schedule_id,
+            organization_id=schedule.organization_id,
+            backend_schedule_id=backend_schedule_id,
+            enabled=enabled,
+            exc_info=True,
+        )
+        return False
+    return True
+
+
+async def _read_schedule_until_it_answers(schedule: WorkflowSchedule) -> WorkflowSchedule | None:
+    while True:
+        try:
+            return await app.DATABASE.schedules.get_workflow_schedule_by_id(
+                schedule.workflow_schedule_id, schedule.organization_id
+            )
+        except Exception:
+            LOG.warning(
+                "Could not re-read a schedule while pausing it on the execution backend",
+                workflow_schedule_id=schedule.workflow_schedule_id,
+                organization_id=schedule.organization_id,
+                exc_info=True,
+            )
+        await asyncio.sleep(BACKEND_RETRY_DELAY_SECONDS)
 
 
 class LocalWorkflowScheduleScheduler:

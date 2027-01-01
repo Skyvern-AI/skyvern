@@ -79,7 +79,7 @@ def schedule_callback(
         help="Skyvern API key.",
     ),
 ) -> None:
-    prepare_cli_runtime(intent=EnvIntent.CLOUD)
+    prepare_cli_runtime(intent=EnvIntent.CLOUD, uses_saved_key=not api_key)
     if api_key:
         from skyvern.config import settings  # noqa: PLC0415
 

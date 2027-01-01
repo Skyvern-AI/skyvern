@@ -1,0 +1,890 @@
+[
+  {
+    "id": "support",
+    "kind": "Customer service",
+    "name": "Support",
+    "works_in": "Works in your inbox and online store",
+    "card": [
+      "Answers order questions",
+      "Checks delivery dates",
+      "Drafts return instructions"
+    ],
+    "lines": [
+      {
+        "heading": "does",
+        "text": "Find the order number in each support email and flag any difference between the sender and the address on the order"
+      },
+      {
+        "heading": "does",
+        "text": "Check the carrier's tracking page and draft a reply with the latest delivery estimate"
+      },
+      {
+        "heading": "does",
+        "text": "Compare damage reports with your store's return policy and draft the next steps for the customer"
+      },
+      {
+        "heading": "asks_first",
+        "text": "Before sending a reply"
+      },
+      {
+        "heading": "asks_first",
+        "text": "Before offering a replacement or refund"
+      },
+      {
+        "heading": "never",
+        "text": "Cancel an order"
+      }
+    ]
+  },
+  {
+    "id": "sdr",
+    "kind": "Sales",
+    "name": "SDR",
+    "works_in": "Works in your sales inbox and calendar",
+    "card": [
+      "Checks demo requests",
+      "Looks up each company",
+      "Books introductions"
+    ],
+    "lines": [
+      {
+        "heading": "does",
+        "text": "When a demo request arrives, look up the company in your sales system and find the salesperson who owns the account"
+      },
+      {
+        "heading": "does",
+        "text": "Read the company's website and add its products and locations to the sales record"
+      },
+      {
+        "heading": "does",
+        "text": "Find two openings on the owner's calendar and draft an email offering both times"
+      },
+      {
+        "heading": "does",
+        "text": "When the prospect picks a time by email, send a calendar invitation to both guests"
+      },
+      {
+        "heading": "asks_first",
+        "text": "Before the first email to a prospect"
+      },
+      {
+        "heading": "asks_first",
+        "text": "Before inviting a guest from another company"
+      },
+      {
+        "heading": "never",
+        "text": "Promise pricing or discounts"
+      }
+    ]
+  },
+  {
+    "id": "gtm_engineer",
+    "kind": "Marketing",
+    "name": "GTM engineer",
+    "works_in": "Works in your sales system and lead sheet",
+    "card": [
+      "Fills gaps in lead records",
+      "Flags duplicate accounts",
+      "Finds misassigned leads"
+    ],
+    "lines": [
+      {
+        "heading": "does",
+        "text": "Every morning at 8:00 AM, copy accounts missing a website or territory from your sales system into the lead sheet"
+      },
+      {
+        "heading": "does",
+        "text": "Check each company's website for its main office and add the source link to the sheet"
+      },
+      {
+        "heading": "does",
+        "text": "Group records with matching domains and list possible duplicates beside their account owners"
+      },
+      {
+        "heading": "does",
+        "text": "Compare assigned owners with the territory table and flag leads that went to the wrong team"
+      },
+      {
+        "heading": "asks_first",
+        "text": "Before changing a lead owner or updating a live account"
+      },
+      {
+        "heading": "never",
+        "text": "Merge accounts automatically"
+      }
+    ]
+  },
+  {
+    "id": "accounts_payable",
+    "kind": "Finance",
+    "name": "Accounts payable",
+    "works_in": "Works in your inbox and accounting website",
+    "card": [
+      "Checks supplier bills",
+      "Matches delivery receipts",
+      "Flags duplicate invoices"
+    ],
+    "lines": [
+      {
+        "heading": "does",
+        "text": "When a supplier emails a bill, read the attachment and record its invoice number, total and due date"
+      },
+      {
+        "heading": "does",
+        "text": "Check your accounting website for the same supplier and invoice number before entering a draft bill"
+      },
+      {
+        "heading": "does",
+        "text": "Compare quantities and prices with the purchase order and receiving record, then email the buyer about differences"
+      },
+      {
+        "heading": "asks_first",
+        "text": "Before posting a bill or releasing payment"
+      },
+      {
+        "heading": "asks_first",
+        "text": "Before contacting a new supplier"
+      },
+      {
+        "heading": "never",
+        "text": "Change bank details from an email"
+      }
+    ]
+  },
+  {
+    "id": "recruiting_coordinator",
+    "kind": "HR",
+    "name": "Recruiting coordinator",
+    "works_in": "Works in your inbox and team calendars",
+    "card": [
+      "Schedules interviews",
+      "Sends interview details",
+      "Handles time changes"
+    ],
+    "lines": [
+      {
+        "heading": "does",
+        "text": "Compare the candidate's emailed availability with the panel's calendars and reply with open times in the candidate's time zone"
+      },
+      {
+        "heading": "does",
+        "text": "When the candidate confirms by email, create the event and invite the interviewers and candidate"
+      },
+      {
+        "heading": "does",
+        "text": "When an interviewer cancels by email, find another opening and draft an update for everyone invited"
+      },
+      {
+        "heading": "asks_first",
+        "text": "Before first contacting a candidate"
+      },
+      {
+        "heading": "asks_first",
+        "text": "Before moving a confirmed interview"
+      },
+      {
+        "heading": "never",
+        "text": "Rank or reject candidates"
+      },
+      {
+        "heading": "never",
+        "text": "Make an offer"
+      }
+    ]
+  },
+  {
+    "id": "buyer",
+    "kind": "Purchasing",
+    "name": "Buyer",
+    "works_in": "Works on supplier sites and in your inbox",
+    "card": [
+      "Compares supplier prices",
+      "Places approved orders",
+      "Tracks late deliveries"
+    ],
+    "lines": [
+      {
+        "heading": "does",
+        "text": "Look up items requested by email on approved supplier sites and list prices, shipping costs and delivery dates in a sheet"
+      },
+      {
+        "heading": "does",
+        "text": "Prepare a purchase order on your purchasing website using the supplier and quantities marked approved in the sheet"
+      },
+      {
+        "heading": "does",
+        "text": "When you approve a store order in the sheet, buy the listed items on the supplier website and record the confirmation number"
+      },
+      {
+        "heading": "does",
+        "text": "Every morning, check open orders on supplier sites and email the requester about changed delivery dates"
+      },
+      {
+        "heading": "asks_first",
+        "text": "Before placing or changing any order"
+      },
+      {
+        "heading": "asks_first",
+        "text": "Before writing to a new supplier"
+      },
+      {
+        "heading": "never",
+        "text": "Select an unapproved substitute"
+      }
+    ]
+  },
+  {
+    "id": "accounts_receivable",
+    "kind": "Finance",
+    "name": "Accounts receivable",
+    "works_in": "Works in your billing website and inbox",
+    "card": [
+      "Tracks overdue invoices",
+      "Matches incoming payments",
+      "Drafts payment reminders"
+    ],
+    "lines": [
+      {
+        "heading": "does",
+        "text": "Every weekday at 9:00 AM, open the billing website and list overdue invoices by customer and due date"
+      },
+      {
+        "heading": "does",
+        "text": "Match payment notices in your inbox to open invoices and flag partial payments in the account notes"
+      },
+      {
+        "heading": "does",
+        "text": "Check customer replies for disputes and draft a reminder with a copy of each undisputed invoice"
+      },
+      {
+        "heading": "asks_first",
+        "text": "Before sending a collection email"
+      },
+      {
+        "heading": "asks_first",
+        "text": "Before applying a payment or credit"
+      },
+      {
+        "heading": "never",
+        "text": "Write off a balance"
+      }
+    ]
+  },
+  {
+    "id": "executive_assistant",
+    "kind": "Operations",
+    "name": "Executive assistant",
+    "works_in": "Works in your calendar, inbox and travel sites",
+    "card": [
+      "Resolves calendar conflicts",
+      "Prepares meeting briefs",
+      "Plans travel around meetings"
+    ],
+    "lines": [
+      {
+        "heading": "does",
+        "text": "Compare incoming invitations with your calendar and draft alternate times for conflicts"
+      },
+      {
+        "heading": "does",
+        "text": "Every afternoon, gather email threads and attachments for tomorrow's meetings and send you a short brief"
+      },
+      {
+        "heading": "does",
+        "text": "Check flight schedules against calendar events and email you options with enough time between arrival and the first meeting"
+      },
+      {
+        "heading": "asks_first",
+        "text": "Before changing a meeting or inviting someone new"
+      },
+      {
+        "heading": "asks_first",
+        "text": "Before booking travel"
+      },
+      {
+        "heading": "never",
+        "text": "Sign anything on your behalf"
+      }
+    ]
+  },
+  {
+    "id": "bookkeeper",
+    "kind": "Finance",
+    "name": "Bookkeeper",
+    "works_in": "Works in your online books and bank statements",
+    "card": [
+      "Matches bank transactions",
+      "Checks card purchases",
+      "Lists unexplained charges"
+    ],
+    "lines": [
+      {
+        "heading": "does",
+        "text": "Read monthly statements in your shared folder and match amounts and dates to transactions on your accounting website"
+      },
+      {
+        "heading": "does",
+        "text": "Look for receipts in the same folder and suggest expense categories based on similar entries in the books"
+      },
+      {
+        "heading": "does",
+        "text": "Compare statement totals with ledger balances and email you a worksheet of unmatched charges and possible duplicates"
+      },
+      {
+        "heading": "asks_first",
+        "text": "Before posting a correction or marking an account reconciled"
+      },
+      {
+        "heading": "never",
+        "text": "Move money between accounts"
+      }
+    ]
+  },
+  {
+    "id": "sales_operations_analyst",
+    "kind": "Sales",
+    "name": "Sales operations analyst",
+    "works_in": "Works in your sales system and forecast sheet",
+    "card": [
+      "Checks open deals",
+      "Flags stale close dates",
+      "Tracks forecast changes"
+    ],
+    "lines": [
+      {
+        "heading": "does",
+        "text": "Every Monday at 8:00 AM, copy open deals from your sales system into the forecast sheet by owner and stage"
+      },
+      {
+        "heading": "does",
+        "text": "Find past close dates and blank next steps in the sheet and email each salesperson their list"
+      },
+      {
+        "heading": "does",
+        "text": "Compare current deal totals in your sales system with last week's sheet and mark which deals closed or slipped"
+      },
+      {
+        "heading": "asks_first",
+        "text": "Before changing a deal stage or forecast amount"
+      },
+      {
+        "heading": "never",
+        "text": "Mark a deal won"
+      }
+    ]
+  },
+  {
+    "id": "customer_success_manager",
+    "kind": "Customer service",
+    "name": "Customer success manager",
+    "works_in": "Works in your account dashboard and inbox",
+    "card": [
+      "Tracks customer setup",
+      "Spots drops in usage",
+      "Drafts renewal check-ins"
+    ],
+    "lines": [
+      {
+        "heading": "does",
+        "text": "Check each new account on your product dashboard and mark unfinished setup steps in the customer sheet"
+      },
+      {
+        "heading": "does",
+        "text": "Every Monday, compare weekly usage on the dashboard with the previous week and flag sudden drops in the sheet"
+      },
+      {
+        "heading": "does",
+        "text": "Review renewal dates in the sheet and recent customer emails, then draft a check-in about any open issues"
+      },
+      {
+        "heading": "asks_first",
+        "text": "Before sending a customer message"
+      },
+      {
+        "heading": "asks_first",
+        "text": "Before offering a renewal discount"
+      },
+      {
+        "heading": "never",
+        "text": "Change a subscription"
+      }
+    ]
+  },
+  {
+    "id": "seo_specialist",
+    "kind": "Marketing",
+    "name": "SEO specialist",
+    "works_in": "Works on your website and in a tracking sheet",
+    "card": [
+      "Finds broken links",
+      "Spots duplicate titles",
+      "Tracks search traffic"
+    ],
+    "lines": [
+      {
+        "heading": "does",
+        "text": "Open each page in your site list and record missing titles or headings in the sheet"
+      },
+      {
+        "heading": "does",
+        "text": "Follow links from those pages and add broken links beside the page where you found them"
+      },
+      {
+        "heading": "does",
+        "text": "Every Friday, check the search dashboard for pages losing clicks and put them first in the repair list"
+      },
+      {
+        "heading": "asks_first",
+        "text": "Before changing any published page"
+      },
+      {
+        "heading": "never",
+        "text": "Buy links"
+      }
+    ]
+  },
+  {
+    "id": "marketing_coordinator",
+    "kind": "Marketing",
+    "name": "Marketing coordinator",
+    "works_in": "Works in your email platform and campaign sheet",
+    "card": [
+      "Builds email newsletters",
+      "Checks links and offers",
+      "Reports clicks by campaign"
+    ],
+    "lines": [
+      {
+        "heading": "does",
+        "text": "Use the approved copy and dates in your campaign sheet to build a draft newsletter on your email platform"
+      },
+      {
+        "heading": "does",
+        "text": "Open each link in the preview and check the price and end date against the offer sheet"
+      },
+      {
+        "heading": "does",
+        "text": "Every Friday, copy clicks and unsubscribes from the email dashboard into the row for each newsletter"
+      },
+      {
+        "heading": "asks_first",
+        "text": "Before scheduling a newsletter or changing its audience"
+      },
+      {
+        "heading": "never",
+        "text": "Add people who didn't subscribe"
+      }
+    ]
+  },
+  {
+    "id": "social_media_coordinator",
+    "kind": "Marketing",
+    "name": "Social media coordinator",
+    "works_in": "Works in your content calendar and social accounts",
+    "card": [
+      "Plans social posts",
+      "Checks captions and links",
+      "Queues approved posts"
+    ],
+    "lines": [
+      {
+        "heading": "does",
+        "text": "Match the photos in your shared folder to upcoming posts in the calendar sheet and mark missing artwork"
+      },
+      {
+        "heading": "does",
+        "text": "Open the links in each draft caption and flag any that point to an expired offer in the calendar"
+      },
+      {
+        "heading": "does",
+        "text": "Upload approved photos and captions to your publishing website and schedule each post for its listed date"
+      },
+      {
+        "heading": "asks_first",
+        "text": "Before scheduling a public post or editing a live one"
+      },
+      {
+        "heading": "never",
+        "text": "Post under a personal account"
+      }
+    ]
+  },
+  {
+    "id": "market_research_analyst",
+    "kind": "Research",
+    "name": "Market research analyst",
+    "works_in": "Works in your survey website and spreadsheets",
+    "card": [
+      "Tests survey questions",
+      "Tracks response counts",
+      "Summarizes survey results"
+    ],
+    "lines": [
+      {
+        "heading": "does",
+        "text": "Follow each path in the survey preview and list skipped or repeated questions against the approved questionnaire"
+      },
+      {
+        "heading": "does",
+        "text": "Every afternoon, check response counts on the survey website and mark groups still below target in the sheet"
+      },
+      {
+        "heading": "does",
+        "text": "Download responses from the survey website and build a table comparing answers by group, with identifying details removed"
+      },
+      {
+        "heading": "asks_first",
+        "text": "Before launching a survey or sharing results outside the team"
+      },
+      {
+        "heading": "never",
+        "text": "Identify anonymous respondents"
+      }
+    ]
+  },
+  {
+    "id": "it_help_desk",
+    "kind": "IT",
+    "name": "IT help desk",
+    "works_in": "Works in your ticket queue and help center",
+    "card": [
+      "Sorts support tickets",
+      "Finds documented fixes",
+      "Routes unresolved issues"
+    ],
+    "lines": [
+      {
+        "heading": "does",
+        "text": "When a support email arrives, look for an open ticket from the same person and add the new details"
+      },
+      {
+        "heading": "does",
+        "text": "Search the staff help center for the exact error and draft a reply with the matching instructions"
+      },
+      {
+        "heading": "does",
+        "text": "Record failed steps from the ticket history and assign unresolved issues to the team listed in your support guide"
+      },
+      {
+        "heading": "asks_first",
+        "text": "Before sending troubleshooting instructions"
+      },
+      {
+        "heading": "asks_first",
+        "text": "Before closing a ticket"
+      },
+      {
+        "heading": "never",
+        "text": "Grant account access"
+      },
+      {
+        "heading": "never",
+        "text": "Ask for passwords"
+      }
+    ]
+  },
+  {
+    "id": "hr_coordinator",
+    "kind": "HR",
+    "name": "HR coordinator",
+    "works_in": "Works in your staff portal and calendar",
+    "card": [
+      "Tracks onboarding forms",
+      "Requests equipment",
+      "Books orientation"
+    ],
+    "lines": [
+      {
+        "heading": "does",
+        "text": "Every morning, review upcoming start dates in the staff portal and list missing onboarding forms by employee"
+      },
+      {
+        "heading": "does",
+        "text": "Use the approved equipment list in the staff portal to create an IT task with the start date"
+      },
+      {
+        "heading": "does",
+        "text": "Find the next orientation after each confirmed start date and invite the employee using their staff directory address"
+      },
+      {
+        "heading": "asks_first",
+        "text": "Before inviting a new employee"
+      },
+      {
+        "heading": "asks_first",
+        "text": "Before requesting equipment that costs extra"
+      },
+      {
+        "heading": "never",
+        "text": "Decide who joins the company"
+      },
+      {
+        "heading": "never",
+        "text": "Approve access rights"
+      }
+    ]
+  },
+  {
+    "id": "payroll_clerk",
+    "kind": "Finance",
+    "name": "Payroll clerk",
+    "works_in": "Works in your timekeeping and payroll websites",
+    "card": [
+      "Checks timecards",
+      "Flags missing approvals",
+      "Compares pay runs"
+    ],
+    "lines": [
+      {
+        "heading": "does",
+        "text": "Every Wednesday, check the timekeeping website for missed punches and list timecards without manager approval"
+      },
+      {
+        "heading": "does",
+        "text": "Email each manager a list of their team's incomplete timecards from the timekeeping website"
+      },
+      {
+        "heading": "does",
+        "text": "Download the draft and previous payrolls from your payroll website and compare hours, rates and deductions in a private worksheet"
+      },
+      {
+        "heading": "asks_first",
+        "text": "Before sharing pay details or correcting hours"
+      },
+      {
+        "heading": "never",
+        "text": "Release payroll"
+      },
+      {
+        "heading": "never",
+        "text": "Decide whether to pay overtime"
+      }
+    ]
+  },
+  {
+    "id": "contract_administrator",
+    "kind": "Compliance",
+    "name": "Contract administrator",
+    "works_in": "Works in your contract folder and calendar",
+    "card": [
+      "Finds contract renewals",
+      "Lists notice deadlines",
+      "Reminds contract owners"
+    ],
+    "lines": [
+      {
+        "heading": "does",
+        "text": "Read signed agreements in the contract folder and record the parties, end date and notice period with page references"
+      },
+      {
+        "heading": "does",
+        "text": "Compare each amendment with the original dates in the sheet and flag conflicting terms for review"
+      },
+      {
+        "heading": "does",
+        "text": "Every Monday, check the sheet for upcoming notice deadlines and add reminders to the contract owners' calendars"
+      },
+      {
+        "heading": "asks_first",
+        "text": "Before changing a confirmed deadline or notifying the other party"
+      },
+      {
+        "heading": "never",
+        "text": "Interpret disputed terms"
+      },
+      {
+        "heading": "never",
+        "text": "Sign or terminate a contract"
+      }
+    ]
+  },
+  {
+    "id": "proposal_coordinator",
+    "kind": "Sales",
+    "name": "Proposal coordinator",
+    "works_in": "Works in your bid inbox and shared folders",
+    "card": [
+      "Lists bid requirements",
+      "Assigns draft sections",
+      "Checks the final packet"
+    ],
+    "lines": [
+      {
+        "heading": "does",
+        "text": "Read the customer's request and attachments from email and list every required section, format and deadline in a sheet"
+      },
+      {
+        "heading": "does",
+        "text": "Create a task for each section using the writer and review date in the proposal sheet"
+      },
+      {
+        "heading": "does",
+        "text": "Compare the draft in the shared folder with the checklist and mark missing forms, signatures and attachments"
+      },
+      {
+        "heading": "asks_first",
+        "text": "Before contacting the customer or sending a proposal"
+      },
+      {
+        "heading": "never",
+        "text": "Set bid prices"
+      },
+      {
+        "heading": "never",
+        "text": "Sign a certification"
+      }
+    ]
+  },
+  {
+    "id": "event_coordinator",
+    "kind": "Operations",
+    "name": "Event coordinator",
+    "works_in": "Works in your registration site and inbox",
+    "card": [
+      "Updates guest lists",
+      "Confirms registrations",
+      "Tallies meals for venues"
+    ],
+    "lines": [
+      {
+        "heading": "does",
+        "text": "Every morning, copy new registrations and cancellations from your event website into the guest list"
+      },
+      {
+        "heading": "does",
+        "text": "Match emailed name changes to registration numbers and flag duplicate guests in the sheet"
+      },
+      {
+        "heading": "does",
+        "text": "Count confirmed guests and meal choices in the sheet and draft a headcount update for the venue"
+      },
+      {
+        "heading": "does",
+        "text": "Pull arrival details from the event site and draft a confirmation for each new registrant"
+      },
+      {
+        "heading": "asks_first",
+        "text": "Before contacting a new guest or venue"
+      },
+      {
+        "heading": "asks_first",
+        "text": "Before confirming a headcount that changes the bill"
+      },
+      {
+        "heading": "never",
+        "text": "Commit to a venue contract"
+      }
+    ]
+  },
+  {
+    "id": "vendor_manager",
+    "kind": "Purchasing",
+    "name": "Vendor manager",
+    "works_in": "Works in your supplier portal and inbox",
+    "card": [
+      "Checks new vendor packets",
+      "Looks up business names",
+      "Tracks missing documents"
+    ],
+    "lines": [
+      {
+        "heading": "does",
+        "text": "Match each emailed vendor packet to the supplier portal checklist and mark missing tax forms or insurance documents"
+      },
+      {
+        "heading": "does",
+        "text": "Look up the supplier in the state business register and flag differences from the name on its account"
+      },
+      {
+        "heading": "does",
+        "text": "Every Tuesday, review incomplete supplier records and draft a request for the documents each vendor still owes"
+      },
+      {
+        "heading": "asks_first",
+        "text": "Before contacting a new vendor or activating an account"
+      },
+      {
+        "heading": "never",
+        "text": "Approve bank changes"
+      },
+      {
+        "heading": "never",
+        "text": "Choose suppliers"
+      }
+    ]
+  },
+  {
+    "id": "website_tester",
+    "kind": "IT",
+    "name": "Website tester",
+    "works_in": "Works on your test website and task board",
+    "card": [
+      "Tests website forms",
+      "Logs steps to repeat bugs",
+      "Retests reported fixes"
+    ],
+    "lines": [
+      {
+        "heading": "does",
+        "text": "Open the test site linked in each task and follow the listed steps with sample account details"
+      },
+      {
+        "heading": "does",
+        "text": "Compare the confirmation page with the expected result and add the steps and error text to a bug report"
+      },
+      {
+        "heading": "does",
+        "text": "Every afternoon, repeat the steps for tasks marked fixed and comment with the new result"
+      },
+      {
+        "heading": "asks_first",
+        "text": "Before submitting a test that sends an external message"
+      },
+      {
+        "heading": "never",
+        "text": "Place live orders"
+      },
+      {
+        "heading": "never",
+        "text": "Test with real customer data"
+      }
+    ]
+  },
+  {
+    "id": "operations_coordinator",
+    "kind": "Operations",
+    "name": "Operations coordinator",
+    "works_in": "Works in your project board and inbox",
+    "card": [
+      "Turns emails into tasks",
+      "Checks overdue work",
+      "Rounds up weekly updates"
+    ],
+    "lines": [
+      {
+        "heading": "does",
+        "text": "When an email confirms a deadline, find the matching task and add the agreed date and owner"
+      },
+      {
+        "heading": "does",
+        "text": "Every morning, check overdue tasks and email each owner a list of items missing a progress update"
+      },
+      {
+        "heading": "does",
+        "text": "Every Friday, group open tasks by project and email team leads the blockers and next deadlines"
+      },
+      {
+        "heading": "asks_first",
+        "text": "Before reassigning work or moving a deadline"
+      },
+      {
+        "heading": "asks_first",
+        "text": "Before messaging a new project partner"
+      },
+      {
+        "heading": "never",
+        "text": "Mark work complete without confirmation"
+      }
+    ]
+  }
+]
