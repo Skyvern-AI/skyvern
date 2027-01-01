@@ -151,6 +151,13 @@ def test_redact_secrets_from_text_anchors_short_secret_variants() -> None:
         "password wordpress "
         f"{REDACTED_SECRET_PLACEHOLDER} {REDACTED_SECRET_PLACEHOLDER}. ={REDACTED_SECRET_PLACEHOLDER}&"
     )
+    # An escape ends in a letter or a digit that touches the secret.
+    escaped = json.dumps("log\n{0},2\t{0}\f“{0}”\nwordpress") + " ?file=%2F{0}.pdf&user=team%5F{0}&page=%41word"
+    text = escaped.format("word")
+    assert redact_secrets_from_text(text, {"word"}) == text
+    assert redact_secrets_from_text(text, {"word"}, match_after_escapes=True) == (
+        escaped.format(REDACTED_SECRET_PLACEHOLDER)
+    )
 
 
 def test_redact_secrets_from_text_can_match_embedded_short_secret_variants() -> None:
