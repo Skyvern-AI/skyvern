@@ -103,13 +103,13 @@ async def test_extend_browser_session_reports_a_clamped_grant_as_a_warning() -> 
         return_value=SimpleNamespace(status="running", browser_vendor=None)
     )
     app_mock.PERSISTENT_SESSIONS_MANAGER.extend_session = AsyncMock(
-        return_value=BrowserSessionExtension(session=MagicMock(timeout_minutes=239), granted_minutes=20)
+        return_value=BrowserSessionExtension(session=MagicMock(), granted_minutes=20)
     )
 
     clamped = await _extend(app_mock, 90)
 
     app_mock.PERSISTENT_SESSIONS_MANAGER.extend_session.assert_awaited_once_with("pbs_1", "org_1", 90)
-    assert clamped.warning == max_lifetime_exceeded_warning(90, 20, 239)
+    assert clamped.warning == max_lifetime_exceeded_warning(90, 20)
 
     app_mock.PERSISTENT_SESSIONS_MANAGER.extend_session = AsyncMock(
         return_value=BrowserSessionExtension(session=MagicMock(), granted_minutes=90)

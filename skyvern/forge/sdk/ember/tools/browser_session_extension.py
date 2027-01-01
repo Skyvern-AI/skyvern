@@ -117,7 +117,5 @@ async def extend_browser_session(ctx: AgentContext, additional_minutes: int) -> 
         **_LIMITS,
     }
     if extension.granted_minutes < additional_minutes:
-        result["warning"] = max_lifetime_exceeded_warning(
-            additional_minutes, extension.granted_minutes, extension.session.timeout_minutes
-        )
+        result["warning"] = max_lifetime_exceeded_warning(additional_minutes, extension.granted_minutes)
     return result
