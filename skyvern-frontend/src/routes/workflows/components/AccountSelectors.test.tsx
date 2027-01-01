@@ -9,7 +9,11 @@ import {
 import { GoogleOAuthCredentialSelector } from "./GoogleOAuthCredentialSelector";
 import { GOOGLE_GMAIL_MODIFY_SCOPE } from "@/util/googleScopes";
 
-const organize = vi.hoisted(() => ({ enabled: true, includeAccounts: false }));
+const organize = vi.hoisted(() => ({
+  enabled: true,
+  includeAccounts: false,
+  empty: false,
+}));
 
 vi.mock("@/hooks/useIntegrationCatalogQuery", async (importOriginal) => ({
   ...(await importOriginal<object>()),
@@ -18,6 +22,7 @@ vi.mock("@/hooks/useIntegrationCatalogQuery", async (importOriginal) => ({
 vi.mock("@/hooks/useGoogleOAuthCredentials", async (importActual) => ({
   ...(await importActual<typeof import("@/hooks/useGoogleOAuthCredentials")>()),
   useGoogleOAuthCredentials: () => ({
+    gmailOrganizeAvailable: organize.enabled,
     credentials: [
       {
         id: "goac_synthetic",
@@ -63,7 +68,7 @@ vi.mock("@/hooks/useGoogleOAuthCredentials", async (importActual) => ({
             }),
           )
         : []),
-    ],
+    ].filter(() => !organize.empty),
     isLoading: false,
     isFetching: false,
     isSuccess: true,
@@ -74,6 +79,7 @@ afterEach(() => {
   cleanup();
   organize.enabled = true;
   organize.includeAccounts = false;
+  organize.empty = false;
 });
 
 it.each([false, true])(
@@ -124,8 +130,9 @@ it.each([false, true])(
       organize.enabled = false;
       organize.includeAccounts = true;
       const changes: string[] = [];
-      const selector = () => (
+      const selector = (retired = false) => (
         <GoogleOAuthCredentialSelector
+          savedAccountRetired={retired}
           nodeId="organize-setting"
           value=""
           onChange={(id) => changes.push(`native:${id}`)}
@@ -147,6 +154,30 @@ it.each([false, true])(
       expect(changes).toContain("native:goac_modify");
       expect(screen.getByText("Modify account")).toBeTruthy();
       expect(screen.getByText("Full mail account")).toBeTruthy();
+      view.unmount();
+
+      organize.empty = true;
+      const connect = { name: "Connect a Google account" };
+      for (const [enabled, retired] of [
+        [false, false],
+        [false, true],
+        [true, false],
+        [true, true],
+      ] as const) {
+        organize.enabled = enabled;
+        const empty = render(selector(retired));
+        if (enabled || retired) expect(screen.queryByRole("alert")).toBeNull();
+        else
+          expect(screen.getByRole("alert").textContent).toMatch(
+            /organization is unavailable/i,
+          );
+        expect(Boolean(screen.queryByRole("button", connect))).toBe(enabled);
+        fireEvent.click(screen.getByRole("combobox"));
+        expect(
+          screen.getByRole("option", connect).hasAttribute("data-disabled"),
+        ).toBe(!enabled);
+        empty.unmount();
+      }
     }
   },
 );

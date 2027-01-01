@@ -71,20 +71,28 @@ const countLeaving = (change: 1 | -1) =>
 // fails. That it is personal, and what the person may do next, comes only from a loaded list, because the answer to an
 // older choice can come last.
 async function reloadLists(queryClient: QueryClient, sharedId?: string) {
+  // The reload below replaces a load that runs only for a list that is on the screen and already has data.
+  await queryClient.cancelQueries({
+    ...ALL_LISTS,
+    predicate: (query) => !query.isActive() || query.state.data === undefined,
+  });
   if (sharedId) {
-    // The reload below replaces a load that runs, but only for a list on the screen.
-    await queryClient.cancelQueries({ ...ALL_LISTS, type: "inactive" });
-    queryClient.setQueriesData<GoogleOAuthCredential[]>(ALL_LISTS, (accounts) =>
-      accounts?.map((account) =>
-        account.id === sharedId
-          ? {
-              ...account,
-              is_shared: true,
-              can_share: false,
-              can_make_personal: false,
-            }
-          : account,
-      ),
+    queryClient.setQueriesData<GoogleOAuthCredentialListResponse>(
+      ALL_LISTS,
+      (list) =>
+        list && {
+          ...list,
+          credentials: list.credentials.map((account) =>
+            account.id === sharedId
+              ? {
+                  ...account,
+                  is_shared: true,
+                  can_share: false,
+                  can_make_personal: false,
+                }
+              : account,
+          ),
+        },
     );
   }
   await queryClient.invalidateQueries(ALL_LISTS);
@@ -134,14 +142,16 @@ export function getGoogleOAuthCredentialScopesRequested(
 // The list response keys each account's action fit and owner flag by credential id; carry them on the credential.
 export function credentialsWithActionFit(
   data: GoogleOAuthCredentialListResponse,
-): GoogleOAuthCredential[] {
-  return data.credentials.map((credential) => ({
+): { credentials: GoogleOAuthCredential[]; gmailOrganizeAvailable: boolean } {
+  const gmailOrganizeAvailable = data.gmail_organize_available === true;
+  const credentials = data.credentials.map((credential) => ({
     ...credential,
     action_fit: data.action_fit?.[credential.id],
     connected_by_you: data.connected_by_you?.[credential.id],
     shared_by: data.shared_by?.[credential.id],
-    gmail_organize_available: data.gmail_organize_available === true,
+    gmail_organize_available: gmailOrganizeAvailable,
   }));
+  return { credentials, gmailOrganizeAvailable };
 }
 
 export function oauthAccountLabel(
@@ -288,28 +298,27 @@ export function useGoogleOAuthCredentials({
   useEffect(() => listenForOtherTabs(queryClient), [queryClient]);
 
   const {
-    data: credentials,
+    data: list,
     isLoading,
     isFetching,
     isSuccess,
     error,
     refetch: refetchCredentials,
-  } = useQuery<GoogleOAuthCredential[]>({
+  } = useQuery({
     queryKey: includeEmail
       ? ["googleOAuthCredentials", "includeEmail"]
       : ["googleOAuthCredentials"],
     enabled,
     queryFn: async () => {
       const client = await getClient(credentialGetter);
-      const response = await client.get(
+      const response = await client.get<GoogleOAuthCredentialListResponse>(
         includeEmail
           ? "/google/oauth/credentials?include_email=true"
           : "/google/oauth/credentials",
       );
-      return credentialsWithActionFit(
-        response.data as GoogleOAuthCredentialListResponse,
-      );
+      return response.data;
     },
+    select: credentialsWithActionFit,
     // Moderate staleness so multiple GoogleOAuthCredentialSelector instances
     // (one per Google Sheets block in a workflow) don't all refetch on every
     // window focus. The integrations directory and the OAuth callback path
@@ -366,9 +375,7 @@ export function useGoogleOAuthCredentials({
         .then((response) => response.data as GoogleOAuthCredentialResponse);
     },
     onSuccess: () => {
-      queryClient.invalidateQueries({
-        queryKey: ["googleOAuthCredentials"],
-      });
+      void reloadLists(queryClient);
       broadcastGoogleOAuthCredentialsChanged();
     },
     onError: (error: unknown) => {
@@ -402,9 +409,7 @@ export function useGoogleOAuthCredentials({
         .then((response) => response.data as GoogleOAuthCredentialResponse);
     },
     onSuccess: (_, input) => {
-      queryClient.invalidateQueries({
-        queryKey: ["googleOAuthCredentials"],
-      });
+      void reloadLists(queryClient);
       broadcastGoogleOAuthCredentialsChanged();
       if (!input.silent)
         toast({
@@ -475,9 +480,7 @@ export function useGoogleOAuthCredentials({
       return await client.delete(`/google/oauth/credentials/${credentialId}`);
     },
     onSuccess: () => {
-      queryClient.invalidateQueries({
-        queryKey: ["googleOAuthCredentials"],
-      });
+      void reloadLists(queryClient);
       broadcastGoogleOAuthCredentialsChanged();
       toast({
         title: "Success",
@@ -497,14 +500,14 @@ export function useGoogleOAuthCredentials({
   });
 
   return {
-    credentials: credentials ?? [],
+    credentials: list?.credentials ?? [],
+    gmailOrganizeAvailable: list?.gmailOrganizeAvailable,
     isLoading,
     isFetching,
     isSuccess,
     error,
     refetchCredentials,
-    invalidateCredentials: () =>
-      queryClient.invalidateQueries({ queryKey: ["googleOAuthCredentials"] }),
+    invalidateCredentials: () => reloadLists(queryClient),
     startAuthorize: authorizeMutation.mutateAsync,
     isStartingAuthorize: authorizeMutation.isPending,
     submitOAuthCallback: oauthCallbackMutation.mutate,

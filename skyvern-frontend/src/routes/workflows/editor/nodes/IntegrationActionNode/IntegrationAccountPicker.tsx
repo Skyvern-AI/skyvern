@@ -113,6 +113,7 @@ function useOAuthAccounts(
   answers: (id: string) => boolean,
 ): {
   accounts: PickerAccount[];
+  organizeUnavailable?: boolean;
   isLoading: boolean;
   isFetching: boolean;
   isError: boolean;
@@ -151,14 +152,15 @@ function useOAuthAccounts(
     };
   }
   if (provider === "google") {
+    const organizeUnavailable =
+      GMAIL_ORGANIZE_ACTIONS.has(actionKey) &&
+      google.gmailOrganizeAvailable === false;
     return {
+      organizeUnavailable,
       isLoading: google.isLoading,
       isFetching: google.isFetching,
       isError: Boolean(google.error),
       accounts: google.credentials.map((credential) => {
-        const unavailable =
-          GMAIL_ORGANIZE_ACTIONS.has(actionKey) &&
-          credential.gmail_organize_available !== true;
         // The fit also counts gmail.modify, but a run sends only with the send scope and a confirmed address.
         const fit = triggerNeeds
           ? hasGoogleOAuthCredentialScopes(credential, triggerNeeds)
@@ -180,11 +182,11 @@ function useOAuthAccounts(
           account: credential,
           google: credential,
           active: isGoogleOAuthCredentialActive(credential),
-          fit: unavailable || cannotReadReply ? "no" : fit,
+          fit: organizeUnavailable || cannotReadReply ? "no" : fit,
           cannotReadReply,
           accountRecorded: credential.account_recorded,
-          organizeUnavailable: unavailable,
-          providerHint: unavailable
+          organizeUnavailable,
+          providerHint: organizeUnavailable
             ? "Gmail organization is unavailable for Google accounts."
             : updatesEnabled &&
                 actionKey.startsWith("google_drive.") &&
@@ -650,8 +652,7 @@ function OAuthAccountPicker({
             disabled={
               inPlace &&
               (entry.oauthProvider === "google"
-                ? !canAuthorize ||
-                  accounts.some((account) => account.organizeUnavailable)
+                ? !canAuthorize || oauth.organizeUnavailable
                 : entry.oauthProvider === "microsoft" && !canAuthorizeMicrosoft)
             }
           >
