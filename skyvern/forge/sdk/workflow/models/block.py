@@ -6261,6 +6261,7 @@ class _HealAttemptTrace:
 
 
 CODE_BLOCK_GENERIC_FAILURE_REASON = "Failed to execute code block."
+CODE_BLOCK_RUNNER_NO_RESULT_REASON = "The code block runner returned no result, so the code block failed."
 # An exception can carry a whole page's text. Bound the persisted reason below the parameter
 # scrubber's disclosure budget, past which it fails closed and returns nothing at all.
 CODE_BLOCK_FAILURE_REASON_MAX_CHARS = 2000
@@ -12450,15 +12451,16 @@ async def wrapper({default_args}):
                     workflow_run_block_id=workflow_run_block_id,
                     block_label=self.label,
                 )
-                # The downgraded block now runs inline, so a probe still labelled secure_runner
-                # would file this run's registrations under the engine that declined it.
-                download_evidence = self._bind_download_evidence_probe(
-                    engine="inline",
-                    organization_id=organization_id,
-                    workflow_run_id=workflow_run_id,
+                download_log.close()
+                await recorder.persist(recorder.recorded_actions())
+                await recorder.finalize(success=False)
+                return await self.build_block_result(
+                    success=False,
+                    failure_reason=scrub_failure_reason(CODE_BLOCK_RUNNER_NO_RESULT_REASON),
+                    output_parameter_value=None,
+                    status=BlockStatus.failed,
                     workflow_run_block_id=workflow_run_block_id,
-                    session_bound=session_download_lane_active(browser_state),
-                    resolved_download_id=resolved_download_id,
+                    organization_id=organization_id,
                 )
             try:
                 # Inline code arms Playwright's own expect_download, so there is no arm hook to snapshot from; a
