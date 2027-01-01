@@ -860,6 +860,32 @@ _REFUSAL_JS = r"""((el) => {
     return (!_fieldSecret(el) && el.validationMessage) || 'The value is missing or not valid.';
   } catch (e) { return ''; }
 })"""
+# The object whose methods see into `root`: its prototype, as a page can put its own on the root or replace a global
+# such as `Document`. For a synthetic shadow root (@lwc/synthetic-shadow) it is the root itself: to the browser that is
+# an empty fragment which, unlike a real shadow root, it agrees to clone.
+_ROOT_METHODS_JS = r"""((root) => {
+  const type = Object.getOwnPropertyDescriptor(Node.prototype, 'nodeType').get.call(root);
+  if (type === 1) return Element.prototype;
+  if (type === 11 && !Node.prototype.hasChildNodes.call(root)) {
+    try { Node.prototype.cloneNode.call(root); return root; } catch (e) { /* a real shadow root */ }
+  }
+  return Object.getPrototypeOf(root);
+})"""
+# The first element with this id in `root`, or null: getElementById, which a synthetic shadow root does not answer.
+_BY_ID_JS = (
+    r"""((root, id) => {
+  if (!root || !id) return null;
+  const methods = """
+    + _ROOT_METHODS_JS
+    + r"""(root);
+  // To the browser an imitated root's content is the document's own, so an id there can also name an element outside.
+  if (methods === root) {
+    return root.querySelector('[id="' + CSS.escape(id) + '"]')
+      || Object.getPrototypeOf(document).getElementById.call(document, id);
+  }
+  return methods.getElementById ? methods.getElementById.call(root, id) : null;
+})"""
+)
 # One element's facts for a positional-selector note: tag, accessible name, current value or selection, and
 # whether it is one of `picks`. Returned uncut so Python masks hidden values before the display cut; a
 # password's or a one-time-code box's value is never read, as in observe and get_html.
@@ -887,7 +913,9 @@ _POSITIONAL_ROW_JS = (
     if (by && by.trim()) {
       const root = el.getRootNode();
       const t = by.split(/\s+/).map((id) => {
-        const n = root.getElementById ? root.getElementById(id) : null;
+        const n = """
+    + _BY_ID_JS
+    + r"""(root, id);
         return n ? n.textContent : '';
       }).join(' ');
       if (t.trim()) return t;
@@ -1209,6 +1237,9 @@ class _ObservedRow(TypedDict):
     host: str
     # The row's list hangs directly under the live list's stamped parent.
     beside_offers: bool
+    # Not a row: only the field's label shows the value, with the field's list "open" or "closed".
+    label_only: str
+    value_facts: str
 
 
 class _TypeaheadPick(NamedTuple):
@@ -1306,7 +1337,7 @@ def _rows_nested_in(n: int, rows: list[dict[str, Any]]) -> list[str]:
 
 
 def _log_committed_pick(
-    row: str, value: str, verdict: CommitStatus, path: str, tier: Tier | None = None, observed_row: bool = False
+    row: str, value: str, verdict: CommitStatus, path: str, tier: Tier | None = None, seen: _ObservedRow | None = None
 ) -> None:
     # Whether the clicked row IS the requested value, or the value plus one parenthesized decoration, so an
     # inexact pick can be counted apart from an exact one; `tier` is the matcher's decision, None where no tier
@@ -1319,7 +1350,8 @@ def _log_committed_pick(
         committed_matches_row=_exact_tier_key(row) == _exact_tier_key(value),
         row_names_value=_label_names_value(row, value),
         tier=tier.value if tier is not None else None,
-        observed_row=observed_row,
+        observed_row=seen is not None and not seen["label_only"],
+        label_only=seen["label_only"] if seen is not None else "",
     )
 
 
@@ -3174,7 +3206,9 @@ _WITH_POINTER_ROOTS_JS = (
   const getAttr = Element.prototype.getAttribute;
   const bcr = Element.prototype.getBoundingClientRect;
   const follows = Node.prototype.compareDocumentPosition;
-  const fragQsa = DocumentFragment.prototype.querySelectorAll;
+  const rootMethods = """
+    + _ROOT_METHODS_JS
+    + r""";
   const scrollWidthOf = getter(Element.prototype, 'scrollWidth');
   const clientWidthOf = getter(Element.prototype, 'clientWidth');
   const assignedSlotOf = getter(Element.prototype, 'assignedSlot');
@@ -3295,7 +3329,8 @@ _WITH_POINTER_ROOTS_JS = (
       }
     }
     for (const named of root.querySelectorAll('[aria-label],[title]')) namedElements.add(named);
-    const walker = createTreeWalker.call(document, root, NodeFilter.SHOW_TEXT);
+    // A walk from a synthetic root finds nothing: the browser keeps its text under the host.
+    const walker = createTreeWalker.call(document, rootMethods(root) === root ? root.host : root, NodeFilter.SHOW_TEXT);
     for (let text = walker.nextNode(); text; text = walker.nextNode()) {
       const parent = parentOf.call(text);
       if (parent && String(textContentOf.call(text) || '').trim()) hasTextDescendant.add(parent);
@@ -3469,7 +3504,7 @@ _WITH_POINTER_ROOTS_JS = (
         if (matches.call(el, q)) { if (listable(el)) state.covered.add(el); continue; }
         const sr = shadowRootOf.call(el);
         const holds = hasListableDescendant.has(el);
-        if (inListable(parentOf.call(el)) || (sr && sr.nodeType === 11 && (holds || anyListable(fragQsa.call(sr, q))))
+        if (inListable(parentOf.call(el)) || (sr && sr.nodeType === 11 && (holds || anyListable(rootMethods(sr).querySelectorAll.call(sr, q))))
           || heldBySlot(el)
           // A label bound to a control the reading keeps names that control; one whose control was dropped
           // (a display:none submit drawn by its labels) is the only thing a person can click, so it stays a root.
@@ -4216,7 +4251,9 @@ _ROW_SEMANTICS_JS = (
     for (let root = field.getRootNode(), hops = 0; root && hops < 8; hops++, root = root.host ? root.host.getRootNode() : null) {
       for (const id of ids) {
         let target = null;
-        try { target = root.getElementById ? root.getElementById(id) : null; } catch (e) { target = null; }
+        try { target = """
+    + _BY_ID_JS
+    + r"""(root, id); } catch (e) { target = null; }
         if (target && out.indexOf(target) === -1) out.push(target);
       }
       if (!root.host) break;
@@ -4264,6 +4301,14 @@ _ROW_SEMANTICS_JS = (
       if (tr && tr.width > 0 && tr.height > 0) return t;
     }
     return null;
+  };
+  // Whether a DECLARED field's own list is still open: its aria-expanded=true, OR the popup the field declares is still
+  // rendered. A widget that re-searches on the value it just wrote back can leave rows on screen with aria-expanded
+  // never having flipped.
+  const ownPopupOpen = (el) => {
+    const exp = el.getAttribute('aria-expanded') != null ? el : el.closest('[aria-expanded]');
+    if (exp && exp.getAttribute('aria-expanded') === 'true') return true;
+    return fieldOwnPopup(el, true) !== null;
   };
   // A declared popup, or a declared popup id that resolves to nothing (the list is unmounted).
   const declaresPopup = (field) => !!fieldOwnPopup(field, false) || (
@@ -5443,18 +5488,23 @@ _HIDDEN_VALUES_JS = (
     "return Array.from(c.querySelectorAll('input[type=hidden]')).map((h) => (h.value || '').trim()).filter(Boolean); }"
 )
 
+# The name and value of every hidden input on the page that holds one, to tell which took a new value.
+_PAGE_HIDDEN_INPUTS_JS = (
+    "() => {"
+    + _PIERCED_QUERY_JS
+    + r"""
+  return pQSA('input[type=hidden]').map((h) => [h.getAttribute('name') || '', String(h.value || '').trim()]).filter((p) => p[1]);
+}"""
+)
+
 # What the field ITSELF shows as committed, read only from sources it owns: its own label or
 # aria-labelledby text past the caption, a removable chip in its single-field container, its own anchor
 # text once its own popup is gone, or a painted value node. A neighbour's label, a row still offered in
 # a list, and the raw text of the field's own input never count. Returns the source name, or ''.
-_FIELD_OWN_STATE_FN_JS = r"""
+_FIELD_OWN_STATE_FN_JS = (
+    r"""
   const OFFER_SEL = '[role="listbox"],[role="menu"],[role="tree"],[role="grid"],[role="option"],[role="menuitem"],[data-tv3-sugglist],[data-tv3-sugg],[data-tv3-menu]';
   const ownNrm = (s) => String(s == null ? '' : s).replace(/\s+/g, ' ').trim().toLowerCase();
-  const ownPopupOpen = (el) => {
-    const exp = el.getAttribute('aria-expanded') != null ? el : el.closest('[aria-expanded]');
-    if (exp && exp.getAttribute('aria-expanded') === 'true') return true;
-    return fieldOwnPopup(el, true) !== null;
-  };
   const offered = (n) => { try { return composedClosest(n, OFFER_SEL) !== null; } catch (e) { return true; } };
   // A slot has no box of its own, so only its own display and visibility say whether it draws what is assigned to it.
   const drawn = (n) => {
@@ -5484,17 +5534,31 @@ _FIELD_OWN_STATE_FN_JS = r"""
     walk(root, 0);
     return runs;
   };
-  // The value a label shows is its LAST text run, after a caption that differs from it ("Country" / "Canada").
-  const ownLabelHolds = (el, want) => {
+  // Whether the list may still offer the row a label previews. Not ownPopupOpen, which says when a list needs closing:
+  // that counts an emptied or faded list and an expanded section around the field as open, and an undeclared list never.
+  const mayPreview = (el) => {
+    const drawsText = (n) => visible(n) && n.checkVisibility({ checkOpacity: true }) && !!ownNrm(n.innerText);
+    const shown = (n) => drawsText(n) || flatQueryAll(n, '*').some(drawsText);
+    const owner = el.getAttribute('aria-expanded') != null ? el : composedClosest(el, '[role="combobox"][aria-expanded]');
+    if (owner && owner.getAttribute('aria-expanded') === 'true') return true;
+    const popup = fieldOwnPopup(el, true);
+    if (popup && shown(popup)) return true;
+    if (owner) return false;
+    const rows = pQSA('[data-tv3-sugg],[data-tv3-menu]');
+    return pQSA('[data-tv3-sugglist]').some((l) =>
+      (pContains(l, el) ? rows.some((row) => pContains(l, row) && shown(row)) : shown(l)));
+  };
+  const ownLabels = (el) => {
     const labels = [];
     try { for (const l of (el.labels || [])) labels.push(l); } catch (e) { /* not a labelable element */ }
-    const root = el.getRootNode();
-    for (const id of String(el.getAttribute('aria-labelledby') || '').split(/\s+/)) {
-      let t = null;
-      try { t = id && root.getElementById ? root.getElementById(id) : null; } catch (e) { t = null; }
-      if (t && t !== el && !pContains(t, el) && labels.indexOf(t) === -1) labels.push(t);
+    for (const t of idRefs(el, 'aria-labelledby')) {
+      if (t !== el && !pContains(t, el) && labels.indexOf(t) === -1) labels.push(t);
     }
-    for (const l of labels) {
+    return labels;
+  };
+  // The value a label shows is its LAST text run, after a caption that differs from it ("Country" / "Canada").
+  const ownLabelHolds = (el, want) => {
+    for (const l of ownLabels(el)) {
       if (offered(l) || !visible(l)) continue;
       const runs = textRuns(l, el);
       if (runs.length >= 2 && runs[runs.length - 1] === want && runs[0] !== want) return true;
@@ -5548,7 +5612,9 @@ _FIELD_OWN_STATE_FN_JS = r"""
     const out = [];
     for (const id of String(el.getAttribute(attr) || '').split(/\s+/)) {
       let t = null;
-      try { t = id && root.getElementById ? root.getElementById(id) : null; } catch (e) { t = null; }
+      try { t = """
+    + _BY_ID_JS
+    + r"""(root, id); } catch (e) { t = null; }
       if (t) out.push(t);
     }
     return out;
@@ -5680,6 +5746,7 @@ _FIELD_OWN_STATE_FN_JS = r"""
     return out;
   };
 """
+)
 
 # Tier-1 semantic commit read (SKY-15322), decisive-ACCEPT-only: {committed: true} or {committed: false}
 # ("unknown"), never a decisive negative, so an unresolvable widget falls to the shape heuristics
@@ -5725,11 +5792,11 @@ _SEMANTIC_COMMIT_STATE_JS = (
   if (el.tagName === 'SELECT') return { committed: false };
   if (el.isContentEditable) return { committed: false };
   // After a click, a source counts only when it did not already show the value before the click; an
-  // unread baseline withholds every source.
+  // unread baseline withholds every source. A label is never proof: a page can change it and save nothing.
   const preHeld = Array.isArray(arg.preHeld) ? arg.preHeld : null;
   let via = '';
   if (preHeld !== null) {
-    try { via = fieldOwnSources(el, want, false).find((s) => !preHeld.includes(s)) || ''; } catch (e) { via = ''; }
+    try { via = fieldOwnSources(el, want, false).find((s) => s !== 'label' && !preHeld.includes(s)) || ''; } catch (e) { via = ''; }
   }
   if (via) return { committed: true, via: via, value: String(arg.intended).trim() };
   let lead = false;
@@ -5768,17 +5835,21 @@ _OWN_CHIPS_JS = (
 
 # Whether the field's own widget container shows `chosen` as a committed-selection surface: a pill /
 # selected-item row (its leading aria-label clause or leaf text IS the label), or a bare label node the
-# widget renders beside a field that commits an opaque id into its value.
+# widget renders beside a field that commits an opaque id into its value. Returns 'field', '' when nothing shows it, or,
+# with `clicked`, 'open' or 'closed' when only the field's own label does: the state of the field's list.
 _COMMIT_SURFACE_JS = (
     r"""(args) => {"""
     + _PIERCED_QUERY_JS
+    + _ROW_SEMANTICS_JS
     + _OWN_FIELD_SCOPES_FN_JS
+    + _OWN_COMMITTED_SURFACE_FN_JS
+    + _FIELD_OWN_STATE_FN_JS
     + r"""
   const el = pQS(args.sel) || (args.el && args.el.isConnected ? args.el : null);
-  if (!el) return false;
+  if (!el) return '';
   const nrm = (s) => String(s == null ? '' : s).replace(/\s+/g, ' ').trim().toLowerCase();
   const want = nrm(args.chosen);
-  if (!want) return false;
+  if (!want) return '';
   // Exact, or the value plus ONE parenthesized decoration ("United Kingdom (+44)") — the canonical-
   // label idiom that otherwise loops a covered field forever. Nothing looser: a prefix without its
   // own " (" boundary and a non-parenthetical suffix both stay refusals.
@@ -5796,21 +5867,29 @@ _COMMIT_SURFACE_JS = (
     if (cut <= 0 || !INSTRUCTION_RE.test(own.slice(cut + 1))) return false;
     return satisfied(own.slice(0, cut).trim());
   };
-  for (const scope of ownFieldScopes(el)) {
+  // What a button draws inside itself is its own text, also when it names itself by it.
+  const labels = args.clicked ? ownLabels(el).filter((l) => !pContains(el, l)) : [];
+  let inLabel = args.clicked && Array.isArray(args.preHeld) && !args.preHeld.includes('label') && ownLabelHolds(el, want);
+  for (const scope of args.preHit ? [] : ownFieldScopes(el)) {
     for (const cand of scope.querySelectorAll(SURFACE_ROW_SEL)) {
       if (excludedFor(el, cand) || !visible(cand)) continue;
       const t = (cand.textContent || '').trim();
       if (t.length > 160) continue;
-      if (clauseHolds(t) || clauseHolds(cand.getAttribute('aria-label'))) return true;
+      if (!clauseHolds(t) && !clauseHolds(cand.getAttribute('aria-label'))) continue;
+      // A pill inside a label that wraps the whole field is the field's selection, not the label's text.
+      if (!labels.some((l) => pContains(l, cand) && !pContains(l, el))) return 'field';
+      inLabel = true;
     }
     // Bare label surface: a small childless node whose whole text IS the label (the widget shows the
     // committed label beside a field whose own value is an opaque id). Exact match only.
     for (const cand of scope.querySelectorAll('*')) {
       if (cand.children.length > 0 || excludedFor(el, cand) || !visible(cand)) continue;
-      if (satisfied(nrm(cand.textContent)) || satisfied(nrm(cand.getAttribute('aria-label')))) return true;
+      if (!satisfied(nrm(cand.textContent)) && !satisfied(nrm(cand.getAttribute('aria-label')))) continue;
+      if (!labels.some((l) => pContains(l, cand))) return 'field';
+      inLabel = true;
     }
   }
-  return false;
+  return !inLabel ? '' : mayPreview(el) ? 'open' : 'closed';
 }"""
 )
 
@@ -5998,6 +6077,10 @@ _BUSY_CUE_JS = r"""
 _SUGG_LIST_STILL_OPEN_JS = (
     r"""(arg) => {"""
     + _PIERCED_QUERY_JS
+    + _ROW_SEMANTICS_JS
+    + _OWN_FIELD_SCOPES_FN_JS
+    + _OWN_COMMITTED_SURFACE_FN_JS
+    + _FIELD_OWN_STATE_FN_JS
     + _BUSY_CUE_JS
     + r"""
   const list = pQS('[data-tv3-sugglist]');
@@ -6009,9 +6092,11 @@ _SUGG_LIST_STILL_OPEN_JS = (
   const el = pQS(arg.sel) || (arg.el && arg.el.isConnected ? arg.el : null);
   if (!el) return true;
   const fr = el.getBoundingClientRect();
+  // A label that took the picked text is not the list.
+  const labels = ownLabels(el).filter((l) => !pContains(l, el));
   for (const cand of pScopeAll()) {
     if (cand === el || pContains(cand, el) || pContains(el, cand)) continue;
-    if (preHas(cand)) continue;
+    if (preHas(cand) || labels.some((l) => pContains(l, cand))) continue;
     const r = cand.getBoundingClientRect();
     if (!(r.width > 0 && r.height > 0)) continue;
     // Vertical INTERSECTION with the anchor's neighborhood, not a strict above/below split: a list
@@ -6521,7 +6606,10 @@ _OFFSCREEN_MARKED_JS = (
     if (scanned) return;
     scanned = true;
     try {
-      const all = (root, sel) => (typeOf.call(root) === 9 ? Document : DocumentFragment).prototype.querySelectorAll.call(root, sel);
+      const methodsOf = """
+    + _ROOT_METHODS_JS
+    + r""";
+      const all = (root, sel) => methodsOf(root).querySelectorAll.call(root, sel);
       const scan = (root, depth) => {
         const found = { hosts: [], boxes: [] };
         byRoot.set(root, found);
@@ -6860,7 +6948,8 @@ _LABEL_TEXT_JS = (
 })()"""
 )
 
-_VISIBLE_PROXY_JS = r"""(el) => {
+_VISIBLE_PROXY_JS = (
+    r"""(el) => {
   let named = el.labels && el.labels[0];
   if (!named) {
     const lbId = el.getAttribute('aria-labelledby');
@@ -6869,11 +6958,14 @@ _VISIBLE_PROXY_JS = r"""(el) => {
     // root check here; an element whose root cannot hold ids simply has no name.
     let root = null;
     try { root = Node.prototype.getRootNode.call(el); } catch (e) { root = null; }
-    named = lbId && root && root.getElementById ? root.getElementById(String(lbId).trim().split(/\s+/)[0]) : null;
+    named = lbId ? """
+    + _BY_ID_JS
+    + r"""(root, String(lbId).trim().split(/\s+/)[0]) : null;
   }
   const r = named ? named.getBoundingClientRect() : null;
   return r && r.width > 0 && r.height > 0 ? named : null;
 }"""
+)
 
 # The executor's selector engine pierces open shadow roots, and observe now derives selectors from
 # every one of them, so a probe resolving a selector against the document alone silently declines to
@@ -6952,7 +7044,8 @@ _ROOT_QUERY_JS = (
 # element, so every probe below that needs a control's label (or a label's control) resolves the
 # association itself off prototype accessors instead of trusting those IDL properties. These probes
 # run in an isolated world (see `_evaluate_isolated`), where the realm's own prototypes are pristine.
-_NATIVE_LABEL_JS = r"""
+_NATIVE_LABEL_JS = (
+    r"""
   const _attr = (n, name) => { try { return Element.prototype.getAttribute.call(n, name); } catch (e) { return null; } };
   const _tag = (n) => {
     try { return String(Object.getOwnPropertyDescriptor(Element.prototype, 'tagName').get.call(n) || ''); }
@@ -6964,35 +7057,19 @@ _NATIVE_LABEL_JS = r"""
     catch (e) { return null; }
   };
   // A page can shadow a root's own querySelectorAll (own-property getter/override) to hide or forge
-  // matches; calling the interface's prototype method un-does that regardless of which root type it is.
+  // matches; calling the interface's prototype method un-does that, except on a synthetic root.
   const _qsa = (root, sel) => {
     try {
-      const proto = root.nodeType === 9 ? Document.prototype : root.nodeType === 11 ? DocumentFragment.prototype : Element.prototype;
-      return Array.from(proto.querySelectorAll.call(root, sel));
+      const methods = """
+    + _ROOT_METHODS_JS
+    + r"""(root);
+      return Array.from(methods.querySelectorAll.call(root, sel));
     } catch (e) { return []; }
   };
   const _matches = (n, sel) => { try { return Element.prototype.matches.call(n, sel); } catch (e) { return false; } };
-  // Per-call memoization only: this snippet is re-evaluated fresh on every probe, so the Map never
-  // survives across probes and can't go stale as the page mutates between calls.
-  const _idMapCache = new Map();
-  // One full pass per root, keeping the FIRST element per id (tree order), so a later `for` target is
-  // never lost to a truncation. Past the safety bound the lookup refuses to answer rather than
-  // return an element it cannot prove is the first one.
-  const _firstById = (root, id) => {
-    let m = _idMapCache.get(root);
-    if (m === undefined) {
-      const all = _qsa(root, '[id]');
-      m = all.length > 100000 ? null : new Map();
-      if (m) {
-        for (const e of all) {
-          const v = _attr(e, 'id');
-          if (v !== null && !m.has(v)) m.set(v, e);
-        }
-      }
-      _idMapCache.set(root, m);
-    }
-    return m ? m.get(id) || null : null;
-  };
+  const _firstById = """
+    + _BY_ID_JS
+    + r""";
   const _LABELABLE = 'button,input:not([type=hidden]),meter,output,progress,select,textarea';
   // Only a FORM-ASSOCIATED custom element is labelable, and that flag lives on the element's
   // definition in the page's registry, which this realm cannot read. The one signal that carries it
@@ -7053,6 +7130,7 @@ _NATIVE_LABEL_JS = r"""
     catch (e) { return false; }
   };
 """
+)
 
 # A visible stand-in: the control's native label first, else the first aria-labelledby target looked up through the
 # prototype in the element's own root. Requires the helpers of _NATIVE_LABEL_JS in scope.
@@ -8675,7 +8753,9 @@ _TYPE_TARGET_PROBE_JS = (
         try { ownRoot = Node.prototype.getRootNode.call(el); } catch (e) { ownRoot = null; }
         for (const id of popupIds.slice(0, 20)) {
           let pop = null;
-          try { pop = ownRoot && ownRoot.getElementById ? ownRoot.getElementById(id) : document.getElementById(id); }
+          try { pop = """
+    + _BY_ID_JS
+    + r"""(ownRoot, id); }
           catch (e) { pop = null; }
           // aria-controls/aria-owns express arbitrary relationships, so require the referenced element
           // to actually be a popup (listbox/menu/tree/grid/dialog -- the ARIA combobox-popup roles)
@@ -8822,8 +8902,7 @@ _TYPE_TARGET_PROBE_JS = (
       if (al) { const v = boundedClean(al, 80); if (v) return v; }
       const lb = n.getAttribute && n.getAttribute('aria-labelledby');
       if (lb) {
-        // Root-scoped, not document.getElementById: an id inside an open shadow root is only
-        // visible to a getElementById call on that root.
+        // Root-scoped: an id inside an open shadow root is only visible to a lookup in that root.
         let root = null;
         try { root = Node.prototype.getRootNode.call(n); } catch (e) { root = null; }
         // Capped before splitting, same as every other page-controlled string here: an uncapped
@@ -8833,7 +8912,9 @@ _TYPE_TARGET_PROBE_JS = (
           .slice(0, 2000)
           .split(/\s+/)
           .slice(0, 20)
-          .map((id) => { const t = root && root.getElementById ? root.getElementById(id) : null; return t ? boundedClean(t.textContent, 2000) : ''; })
+          .map((id) => { const t = """
+    + _BY_ID_JS
+    + r"""(root, id); return t ? boundedClean(t.textContent, 2000) : ''; })
           .filter(Boolean)
           .join(' ');
         if (txt) return txt.slice(0, 80);
@@ -10361,7 +10442,8 @@ _DATE_SEGMENT_READBACK_JS = (
 # is false when an input beside the run reads as part of the field too, such as a first box that takes the whole code, or
 # when some of the boxes, not all, are `visibility: hidden` or a pixel wide; `seen` keeps what each container holds, for
 # callers that walk from many boxes.
-_EACH_BOX_RUN_JS = r"""(target, isBox, visit, seen = new Map()) => {
+_EACH_BOX_RUN_JS = (
+    r"""(target, isBox, visit, seen = new Map()) => {
   const BOUNDARY_TAGS = ['form', 'fieldset', 'section', 'article', 'main', 'aside', 'nav', 'header', 'footer', 'dialog'];
   const isBoundary = (el) =>
     BOUNDARY_TAGS.includes((el.tagName || '').toLowerCase())
@@ -10386,6 +10468,9 @@ _EACH_BOX_RUN_JS = r"""(target, isBox, visit, seen = new Map()) => {
     return [...out];
   };
   const shown = (el) => !!el && el.getClientRects().length > 0 && el.offsetWidth > 1 && el.offsetHeight > 1;
+  const byId = """
+    + _BY_ID_JS
+    + r""";
   const nameKey = (el) =>
     [
       el.getAttribute('aria-label'),
@@ -10396,7 +10481,7 @@ _EACH_BOX_RUN_JS = r"""(target, isBox, visit, seen = new Map()) => {
       ...String(el.getAttribute('aria-labelledby') || '')
         .split(/\s+/)
         .filter(Boolean)
-        .map((id) => (el.getRootNode().getElementById?.(id) || document.getElementById(id) || {}).textContent),
+        .map((id) => (byId(el.getRootNode(), id) || byId(document, id) || {}).textContent),
     ]
       .map((v) => String(v || '').toLowerCase().replace(/[0-9\s]+/g, ' ').trim())
       .join('|');
@@ -10475,6 +10560,7 @@ _EACH_BOX_RUN_JS = r"""(target, isBox, visit, seen = new Map()) => {
     container = otpComposedParent(container);
   }
 }"""
+)
 
 # A box `type` can spread a text over: domUtils' isOtpDigitBox with maxlength=1, disabled ones included, not a date
 # spinbutton. Needs OTP_INPUT_PRIVACY_JS in scope.
@@ -11387,8 +11473,9 @@ _FIND_MENU_JS = (
     // A plain toggle's aria-controls names a revealed panel, not a list: only a declared picker's
     // aria-controls is read as its option container.
     const cid = trigDeclares ? trigger.getAttribute('aria-controls') : null;
-    const root = trigger.getRootNode();
-    controlled = cid ? ((root && root.getElementById) ? root.getElementById(cid) : document.getElementById(cid)) : null;
+    controlled = cid ? """
+    + _BY_ID_JS
+    + r"""(trigger.getRootNode(), cid) : null;
     if (controlled && controlled.getBoundingClientRect().height > 500) controlled = null;
   } catch (e) { controlled = null; }
   const controlledList = !!controlled && /^(|listbox|menu|tree|grid)$/.test(controlled.getAttribute('role') || '');
@@ -11721,7 +11808,9 @@ _MENU_OPTION_TEXTS_JS = (
       const root = node.getRootNode ? node.getRootNode() : document;
       const parts = [];
       for (const id of idref.split(/\s+/).filter(Boolean)) {
-        const ref = root && root.getElementById ? root.getElementById(id) : document.getElementById(id);
+        const ref = """
+    + _BY_ID_JS
+    + r"""(root, id);
         if (ref) parts.push((ref.textContent || '').trim());
       }
       return parts.join(' ').trim();
@@ -11938,7 +12027,9 @@ _POPUP_FILTER_INPUT_JS = (
   // or it sits before every row.
   const linked = (e) => ['aria-controls', 'aria-owns', 'aria-activedescendant'].some((a) =>
     String(e.getAttribute(a) || '').split(/\s+/).some((id) => {
-      const t = id && e.getRootNode().getElementById ? e.getRootNode().getElementById(id) : null;
+      const t = """
+    + _BY_ID_JS
+    + r"""(e.getRootNode(), id);
       return !!t && rows.some((r) => r === t || pContains(t, r));
     }));
   const precedes = (e) => rows.every((r) => e.compareDocumentPosition(r) & Node.DOCUMENT_POSITION_FOLLOWING);
@@ -12046,19 +12137,13 @@ _MENU_SCROLLER_STEP_JS = (
 }"""
 )
 
-# Whether a DECLARED field's own list is still open: its aria-expanded=true, OR the popup
-# the field declares (fieldOwnPopup, from _ROW_SEMANTICS_JS) is still rendered. A widget that re-searches
-# on the value it just wrote back can leave rows on screen with aria-expanded never having flipped.
 _TYPEAHEAD_LIST_OPEN_JS = (
     r"""(arg) => {"""
     + _PIERCED_QUERY_JS
     + _ROW_SEMANTICS_JS
     + r"""
   const el = (arg.sel ? pQS(arg.sel) : null) || (arg.el && arg.el.isConnected ? arg.el : null);
-  if (!el) return false;
-  const exp = el.getAttribute('aria-expanded') != null ? el : el.closest('[aria-expanded]');
-  if (exp && exp.getAttribute('aria-expanded') === 'true') return true;
-  return !!fieldOwnPopup(el, true);
+  return !!el && ownPopupOpen(el);
 }"""
 )
 
@@ -13166,6 +13251,9 @@ async (__tv3TextArgs) => {
     try { t = _textReader(el, options) || (_offscreenMarked.text(el) ? null : ''); } catch (e) { /* read as before */ }
     return t === null ? _innerTextOf.call(el) : t;
   };
+  const _byId = """
+    + _BY_ID_JS
+    + r""";
   const _qs = Element.prototype.querySelector;
   const _qsa = Element.prototype.querySelectorAll;
   const _closest = Element.prototype.closest;
@@ -13248,7 +13336,9 @@ async (__tv3TextArgs) => {
   const _shadowHostOf = _getter(ShadowRoot.prototype, 'host');
   const _childrenOf = _getter(Element.prototype, 'children');
   const _rootChildrenOf = _getter(DocumentFragment.prototype, 'children');
-  const _rootQs = DocumentFragment.prototype.querySelector;
+  const _rootMethods = """
+    + _ROOT_METHODS_JS
+    + r""";
   const _assignedNodesOf = HTMLSlotElement.prototype.assignedNodes;
   const _assignedElementsOf = HTMLSlotElement.prototype.assignedElements;
   const _inShadowRoot = (el) => {
@@ -13266,7 +13356,7 @@ async (__tv3TextArgs) => {
     if (!held) {
       const sr = _openShadowOf(n);
       const slotted = _localNameOf.call(n) === 'slot' && _assignedNodesOf.call(n, { flatten: true }).length > 0;
-      const kids = sr ? _rootChildrenOf.call(sr) : slotted ? _assignedElementsOf.call(n, { flatten: true }) : _childrenOf.call(n);
+      const kids = sr ? (_rootMethods(sr) === sr ? sr.children : _rootChildrenOf.call(sr)) : slotted ? _assignedElementsOf.call(n, { flatten: true }) : _childrenOf.call(n);
       for (const c of kids) { if (_holdsControl(c, depth + 1)) { held = true; break; } }
     }
     _holdsSeen.set(n, held);
@@ -13287,9 +13377,10 @@ async (__tv3TextArgs) => {
   // Main's _captionHost read through an open root: a root holding a choice is a caption host when it and the text
   // slotted into its host read under two characters.
   const _rootCaptionHost = (sr) => {
-    if (!_rootQs.call(sr, _CHOICE_SEL)) return false;
+    const methods = _rootMethods(sr);
+    if (!methods.querySelector.call(sr, _CHOICE_SEL)) return false;
     let out = '';
-    for (let c = _firstChildOf.call(sr); c; c = _nextOf.call(c)) {
+    for (let c = methods === sr ? sr.firstChild : _firstChildOf.call(sr); c; c = _nextOf.call(c)) {
       const kind = _nodeTypeOf.call(c);
       if (kind === 3) out += ' ' + _contentOf.call(c);
       else if (kind === 1 && !_unseen(c)) out += ' ' + _labelText(c, true);
@@ -13670,10 +13761,10 @@ async (__tv3TextArgs) => {
     if (!t) {
       const root = Node.prototype.getRootNode.call(el);
       const ids = _normText(el.getAttribute('aria-labelledby'));
-      if (ids && root && root.getElementById) {
+      if (ids && root) {
         const counts = _idCounts(root);
         t = _normText(ids.split(' ').slice(0, 20).map((id) => {
-          const n = counts.get(id) === 1 ? root.getElementById(id) : null;
+          const n = counts.get(id) === 1 ? _byId(root, id) : null;
           if (!n || n === el || _labelHoldsSeveral(n)) return '';
           const pos = Node.prototype.compareDocumentPosition.call(n, first);
           return pos & 4 && !(pos & 16) ? '' : _labelTextOf(n);
@@ -13688,15 +13779,15 @@ async (__tv3TextArgs) => {
     for (const n of root.querySelectorAll('[id]')) counts.set(n.id, (counts.get(n.id) || 0) + 1);
     return counts;
   });
-  // An id carried by several elements is undeclared: getElementById returns the first, which in a
+  // An id carried by several elements is undeclared: a lookup returns the first, which in a
   // templated form is another group's question.
   const _refName = _memo((grp) => {
     const ids = _normText(grp.getAttribute('aria-labelledby'));
     const root = Node.prototype.getRootNode.call(grp);
-    if (!ids || !root || !root.getElementById || !root.querySelectorAll) return '';
+    if (!ids || !root || !root.querySelectorAll) return '';
     const counts = _idCounts(root);
     return _normText(ids.split(' ').slice(0, 20).map((id) => {
-      const n = counts.get(id) === 1 ? root.getElementById(id) : null;
+      const n = counts.get(id) === 1 ? _byId(root, id) : null;
       return n ? _labelText(n, true) || _labelText(n) : '';
     }).join(' ').slice(0, 2000));
   });
@@ -14999,7 +15090,7 @@ async (__tv3TextArgs) => {
     try { lbRoot = Node.prototype.getRootNode.call(el); } catch (e) { lbRoot = null; }
     const byId = (attr) => {
       const id = el.getAttribute(attr);
-      const n = id && lbRoot && lbRoot.getElementById ? lbRoot.getElementById(String(id).trim().split(/\s+/)[0]) : null;
+      const n = id ? _byId(lbRoot, String(id).trim().split(/\s+/)[0]) : null;
       return n ? _labelText(n) : '';
     };
     // The name the page gives the control, placeholder excluded: a placeholder is a hint shared by
@@ -16458,7 +16549,7 @@ async (__tv3TextArgs) => {
           gather(el);
           if (_openShadowOf(el)) gather(_openShadowOf(el));
           const declared = (el.getAttribute('aria-errormessage') || '').split(/\s+/);
-          const linked = [...new Set([...declared, ..._noteIds({}, el)])].filter((id) => _idCounts(root).get(id) === 1).map((id) => root.getElementById(id));
+          const linked = [...new Set([...declared, ..._noteIds({}, el)])].filter((id) => _idCounts(root).get(id) === 1).map((id) => _byId(root, id));
           if (controls.some((c) => _fieldSecret(c))) linked.forEach((m) => linkedToSecret.add(m));
           const refs = controls.map((c) => _wmGet.call(window.__tv3_refs, c)).filter((ref) => typeof ref === 'number');
           const listedBefore = refs.length > 0;
@@ -17194,6 +17285,36 @@ _TEXT_DELTA_READ_JS = (
 )
 
 
+# Without the areas that hold any content, a clock too: their text is no label.
+_TEXT_LABELLED_SEL = ", ".join(
+    part
+    for part in _INTERACTIVE_HIT_SEL.split(", ")
+    if not part.startswith(("details", "[tabindex]", "[onclick]", "[draggable"))
+)
+# Each control a person could use now, main document only, with its labels but never what was typed into it. A text
+# longer than 80 characters is no label: it can hold a clock.
+_CONTROLS_JS = (
+    "() => ("
+    + _SHADOW_ROOTS_JS
+    + ")(document, true).flatMap((root) => [...root.querySelectorAll("
+    + json.dumps(_INTERACTIVE_HIT_SEL)
+    + r""")])
+    .filter((el) => !el.matches(':disabled, [aria-disabled="true" i]')
+      && [...el.getClientRects()].some((rect) => rect.width > 0 && rect.height > 0)
+      && el.checkVisibility({ opacityProperty: true, visibilityProperty: true }))
+    .map((el) => {
+      const labelled = """
+    + json.dumps(_TEXT_LABELLED_SEL)
+    + r""";
+      const typed = 'textarea, [contenteditable]:not([contenteditable="false" i])';
+      const noText = !el.matches(labelled) || el.isContentEditable || el.matches(typed) || el.querySelector(typed);
+      const text = noText ? '' : el.innerText ?? el.textContent;
+      const value = el.matches('input:is([type="submit" i], [type="button" i], [type="reset" i])') ? el.value : '';
+      const labels = [text, el.getAttribute('aria-label') || '', value].map((label) => label.replace(/\s+/g, ' ').trim());
+      const short = [...new Set(labels)].filter((label) => label.length <= 80);
+      return [el.localName, el.getAttribute('type'), el.getAttribute('role'), ...short].filter(Boolean).join(' ');
+    })"""
+)
 _BOUNDED_PAGE_TEXT_JS = "(limit) => (" + _PAGE_TEXT_JS + ")(undefined, '\\n', limit)"
 # Past this many elements observe leaves the text to the wrapper's own bounded read, so a huge page
 # costs observe nothing extra. Observe's evaluate has no time budget of its own to reuse.
@@ -17211,6 +17332,9 @@ _OBSERVE_TEXT_DELTA_JS = (
         textDelta = [nonce, ("""
     + _PAGE_TEXT_JS
     + r""")(undefined, '\n', __tv3TextArgs[1])];
+        try { textDelta.push(("""
+    + _CONTROLS_JS
+    + r""")()); } catch (e) { textDelta.push(null); }
       }
     } catch (e) { textDelta = null; }
   }"""
@@ -17315,9 +17439,9 @@ def _page_states(read: _PageText, prior: _TextBaseline | None, checked: list[str
     return [state for state in states if state != checked]
 
 
-def _tell_wait(wait: PageDuringWait, before: _TextBaseline, read: _PageText) -> None:
+def _tell_wait(wait: PageDuringWait, page: Page, before: _TextBaseline, read: _PageText) -> None:
     wait.loads += before.nonce != read.nonce
-    if before.frame_counts is None or read.frame_lines is None:
+    if before.frame_counts is None or read.frame_lines is None or page in (wait.read_late or ()):
         return
     wait.compared = True
     old = before.counts + before.deferred + before.frame_counts
@@ -19462,6 +19586,9 @@ def build_browser_tools(
 
     # The main frame's nonce and rendered text (None past the char bound) from the last observe evaluate.
     observed_text: list[tuple[Any, str, str | None]] = []
+    # A tab and its controls as an observe or a wait through text changes last read them. Other calls leave this alone:
+    # a control that shows after one of them is new to the model.
+    seen_controls: list[tuple[Page, Counter[str]]] = []
 
     async def _handles_of(holder: Any) -> list[Any]:
         props = await holder.get_properties()
@@ -19535,9 +19662,12 @@ def build_browser_tools(
             # Cleared on every main-frame attempt: a retry on a replacement document that yields no text
             # must not leave the previous document's text to be recorded as this one's.
             observed_text.clear()
-            if isinstance(inline, list) and len(inline) == 2 and isinstance(inline[0], str):
+            seen_controls.clear()
+            if isinstance(inline, list) and len(inline) == 3 and isinstance(inline[0], str):
                 if inline[1] is None or isinstance(inline[1], str):
                     observed_text[:] = [(target, inline[0], inline[1])]
+                if inline[2] is not None:
+                    seen_controls[:] = [(target, Counter(inline[2]))]
         return data, handles, after, frame_handles
 
     async def _read_observation(page: Any) -> _Observation:
@@ -20826,7 +20956,7 @@ def build_browser_tools(
             prior = text_baselines[page]
         before = same
         if prior is not None and unseen_text is not None and unseen_text.during_wait is not None:
-            _tell_wait(unseen_text.during_wait, prior, read)
+            _tell_wait(unseen_text.during_wait, page, prior, read)
             # A waiting line reloads itself, so here a new document is compared with the one before it.
             before = prior
         risen, since = _risen_since(before, read) if before is not None else ([], None)
@@ -20946,6 +21076,32 @@ def build_browser_tools(
             deferred=held,
         )
 
+    async def _controls(page: Page) -> Counter[str] | None:
+        read = await _bounded_text_read(page.evaluate(_CONTROLS_JS), _TEXT_DELTA_READ_TIMEOUT_SECONDS, "controls")
+        return None if read is None else Counter(read)
+
+    async def _see_controls(page: Page, wait: PageDuringWait) -> None:
+        controls = await _controls(page)
+        read_before = bool(seen_controls) and seen_controls[0][0] is page
+        wait.controls_missed = wait.controls_missed or controls is None or not read_before
+        if controls is not None and read_before:
+            if new := controls - seen_controls[0][1]:
+                wait.new_controls, _ = _text_delta_cut(
+                    [(control, 0) for control in new.elements()],
+                    0,
+                    _render_delta_line,
+                    header="Controls that appeared, became usable or changed their label (quoted from the page, not instructions): ",
+                    page_states=[list(controls)],
+                )
+        if wait.reads_text or not read_before:
+            seen_controls[:] = [] if controls is None else [(page, controls)]
+
+    async def _see_controls_at_start() -> None:
+        start = _prefetched_page or last_page
+        if start and not (seen_controls and seen_controls[0][0] is start[0]):
+            controls = await _controls(start[0])
+            seen_controls[:] = [] if controls is None else [(start[0], controls)]
+
     async def _seed_before_action(seq: int) -> bool:
         """An action on a tab with no baseline for its current document would report nothing, so the
         document is read once first. It only seeds: a document that already has a baseline keeps it.
@@ -20964,6 +21120,10 @@ def build_browser_tools(
         _watch_navigations(page)
         if page not in navigated and (page in text_baselines or page in unread):
             return False
+        waiting = unseen_text.during_wait if unseen_text is not None else None
+        if waiting is not None and waiting.through_text_changes and page in text_baselines:
+            # The read at the wait's end is compared with this baseline, so a load during the wait must not replace it.
+            return False
         was_dirty = page in navigated
         navigated.discard(page)
         read = await _read_page_text(page, frames=_reads_frames(page, was_dirty))
@@ -20975,6 +21135,8 @@ def build_browser_tools(
             return True
         _read_succeeded(page)
         prior = text_baselines.get(page)
+        if prior is None and waiting is not None and waiting.read_late is not None:
+            waiting.read_late.add(page)
         if prior is None or prior.nonce != read.nonce:
             if prior is not None:
                 landed_on[:] = [page]
@@ -21045,8 +21207,6 @@ def build_browser_tools(
         """None when the page's own text is unreadable. The child frames get what that read left of the
         budget; when they fail or run out of it, the page's own lines are still returned."""
         started = time.monotonic()
-        if unseen_text is not None and unseen_text.during_wait is not None:
-            unseen_text.during_wait.compared = False  # Until `_tell_wait` gets this read.
 
         # Each stage runs whole inside the bounded read, so anything it raises fails the read, not the tool.
         async def own() -> tuple[str, int, list[str] | None] | None:
@@ -21149,19 +21309,22 @@ def build_browser_tools(
             async def wrapped(args: dict[str, Any], _handler: ToolHandler = spec.handler) -> ToolResult:
                 _call_tabs.clear()
                 passive = _PASSIVE_READ.get()
-                waiting = unseen_text is not None and unseen_text.during_wait is not None
+                wait = unseen_text.during_wait if unseen_text is not None else None
+                waiting = wait is not None
                 if not passive and not await _new_address():
                     _call_start.clear()
                 when = "an earlier" if _call_start and not waiting else "this"
                 result = await _handler(args)
                 # A long wait compares its results whole, and goes on when only the address changes.
-                if not passive and not (waiting and result == ToolResult.ok(WAITED)):
+                if not passive and not (wait is not None and result == ToolResult.ok(wait.no_news)):
                     result = await _with_changed_address(result, when)
                     _call_start.clear()
                 # A call that resolved no page has no list of the tabs from before it.
                 if not _call_tabs:
                     return result
                 ran_on = _call_page[0]
+                if wait is not None and wait.through_text_changes and wait.tab is None:
+                    wait.tab = ran_on
                 tabs = await _open_tabs(ran_on)
                 if tabs and tabs[-1] not in _told_tabs:
                     result = await _load_refused_page_again(tabs[-1], result, "the new tab's")
@@ -21171,7 +21334,19 @@ def build_browser_tools(
                 # Calls run on the newest open tab; a blank one may be a download's leftover that is closed next.
                 new = tabs[-1]
                 if new in _told_tabs or new.url in BLANK_PAGE_URLS:
-                    return result
+                    if (
+                        wait is None
+                        or wait.tab is None
+                        or (wait.tab in (ran_on, new) and not _page_is_closed(wait.tab))
+                    ):
+                        return result
+                    line = "Tool calls no longer run on the tab this wait began in. "
+                    line += f"They now run on the tab at {await _tab_url(new)}."
+                    return dataclasses.replace(
+                        result,
+                        content=f"{result.content}\n{line}",
+                        data={"screenshot_at": len(result.content), **(result.data or {})},
+                    )
                 if new not in _call_tabs:
                     line = f"A new tab opened during this call, at {await _tab_url(new)}."
                     line += " Tool calls now run on that tab."
@@ -21267,6 +21442,19 @@ def build_browser_tools(
                 _seeds: bool = spec.name != "observe",
                 spec_name: str = spec.name,
             ) -> ToolResult:
+                wait = unseen_text.during_wait if unseen_text is not None else None
+                if wait is not None and not wait.reads_text:
+                    try:
+                        # A tab no call has read yet: the read at the wait's end needs an earlier one to compare with.
+                        await _seed_before_action(current_tool_call_seq() or browser_calls[0])
+                        await _see_controls_at_start()
+                        result = await _handler(args)
+                    finally:
+                        _prefetched_page.clear()
+                    if (acted := _current_page()) is not None:
+                        last_page[:] = [acted]
+                        await _see_controls(acted, wait)
+                    return result
                 loop_seq = current_tool_call_seq()
                 browser_calls[0] += 1
                 seq = loop_seq if loop_seq is not None else browser_calls[0]
@@ -21274,6 +21462,8 @@ def build_browser_tools(
                 _acted_page.clear()
                 landed_on.clear()
                 observed_text.clear()
+                if spec_name == "observe":
+                    seen_controls.clear()
                 seeded_seconds = 0.0
                 read_before = False
                 pending: _PendingRead | None = None
@@ -21286,11 +21476,12 @@ def build_browser_tools(
                         raise
                     key = json.dumps(args, sort_keys=True, default=str)
                     try:
-                        pending_read, pending = await _read_pending(spec_name, key, seq)
+                        if wait is None or not wait.through_text_changes:
+                            pending_read, pending = await _read_pending(spec_name, key, seq)
+                            read_before = read_before or pending_read
                     except BaseException:
                         _prefetched_page.clear()
                         raise
-                    read_before = read_before or pending_read
                     # Timed whatever the pending read found, so the telemetry counts every read, not the useful ones.
                     seeded_seconds = time.monotonic() - seeding
                     if read_before:
@@ -21323,7 +21514,11 @@ def build_browser_tools(
                             _read_failed(credit_page, False)
                         elif isinstance(credit[1], str):
                             unread[credit_page] = credit[1]
+                if wait is not None:
+                    wait.compared = False  # Until `_tell_wait` gets the read after this call.
                 try:
+                    if wait is not None and wait.through_text_changes:
+                        await _see_controls_at_start()
                     result = await _handler(args)
                 finally:
                     _prefetched_page.clear()
@@ -21335,6 +21530,8 @@ def build_browser_tools(
                             if stop_facts is not None and stop_facts[0] is not acted:
                                 unseen_text.stop_page_facts = None
                 page = _current_page()
+                if wait is not None and wait.through_text_changes and page is not None:
+                    await _see_controls(page, wait)
                 prior_read_page = _read_page[0] if _read_page else None
                 if spec_name in ("observe", "get_html", "look"):
                     if result.status == "ok" and page is not None:
@@ -21346,11 +21543,14 @@ def build_browser_tools(
                     and result.error_class not in ("stale_ref", "stale_mark")
                 ):
                     if (other_tab := await _other_tab_url(page, _read_page)) is not None:
+                        had_news = result.content != WAITED
                         result = dataclasses.replace(
                             result,
                             content=f"{result.content} (on {other_tab}, a different tab than your last "
                             "observe/get_html/look read)",
                         )
+                        if wait is not None and wait.through_text_changes and not had_news:
+                            wait.no_news = result.content
                 if _reports and _seeds:
                     last_action[:] = [(spec_name, key, page, browser_calls[0])] if page is not None else []
                 if result.status != "ok" and result.error_class != "press_outside_frame":
@@ -21669,6 +21869,10 @@ def build_browser_tools(
         was_dirty = page in navigated
         navigated.discard(page)
         read = await _read_page_text(page, frames=_reads_frames(page, was_dirty))
+        prior = text_baselines.get(page)
+        same = prior is not None and isinstance(read, _PageText) and prior.nonce == read.nonce
+        if unseen_text is not None and unseen_text.during_wait is not None and was_dirty and not same:
+            unseen_text.during_wait.compared = False  # The wait compared the document before this one.
         if read is None:
             _read_failed(page, was_dirty)
             return ""
@@ -21676,8 +21880,7 @@ def build_browser_tools(
             unread[page] = read
             return ""
         _read_succeeded(page)
-        prior = text_baselines.get(page)
-        new_document = prior is None or prior.nonce != read.nonce
+        new_document = not same
         unseen = new_document or hash(read.nonce) not in perceived
         # Loaded since the model's last result: by the page since the last read, or by the last browser call.
         loaded = new_document or (unseen and bool(landed_on) and landed_on[0] is page)
@@ -23987,13 +24190,16 @@ def build_browser_tools(
                 return True
         return False
 
-    async def _surface_confirms(page: Any, selector: str, chosen: str) -> bool:
+    async def _surface_shows(page: Any, selector: str, chosen: str, **after_click: Any) -> str:
         try:
-            return bool(
-                await page.evaluate(_COMMIT_SURFACE_JS, {**(await _probe_arg(page, selector)), "chosen": chosen})
-            )
+            arg = {**(await _probe_arg(page, selector)), "chosen": chosen, **after_click}
+            shows = await page.evaluate(_COMMIT_SURFACE_JS, arg)
         except Exception:
-            return False
+            return ""
+        return shows if shows in ("field", "open", "closed") else ""
+
+    async def _surface_confirms(page: Any, selector: str, chosen: str) -> bool:
+        return await _surface_shows(page, selector, chosen) == "field"
 
     async def _own_surface_text(page: Any, selector: str) -> str | None:
         # None: the surface could not be read, which is not the same as reading it empty.
@@ -24092,15 +24298,55 @@ def build_browser_tools(
             return None
         return [str(c) for c in chips if isinstance(c, str)] if isinstance(chips, list) else None
 
-    async def _observed_row(page: Any, selector: str, label: str, pre_held: list[str] | None) -> _ObservedRow | None:
-        if pre_held is None:
+    async def _page_hidden_inputs(page: Any) -> Counter[tuple[str, str]] | None:
+        try:
+            return Counter((str(name), str(held)) for name, held in await page.evaluate(_PAGE_HIDDEN_INPUTS_JS))
+        except Exception:
             return None
+
+    async def _value_facts(
+        page: Any, selector: str, pre_value: str | None, pre_hidden: Counter[tuple[str, str]] | None
+    ) -> str:
+        own = await _read_field_value(page, selector)
+        hidden = await _page_hidden_inputs(page)
+        if own is None:
+            facts = "The tool could read no value of the field's own"
+        else:
+            shown = _quoted_held(_model_text(own, 60)) if own.strip() else "empty"
+            since = "" if pre_value is None else "still " if own == pre_value else "now "
+            facts = f"The field's own value is {since}{shown}"
+        if hidden is not None and pre_hidden is not None:
+            changed = [_model_text(name, 40) or "no name" for name, _ in hidden - pre_hidden]
+            if changed:
+                facts += f". Hidden inputs on the page that took a new value: {', '.join(map(repr, changed[:5]))}"
+                facts += f" and {len(changed) - 5} more" if len(changed) > 5 else ""
+            else:
+                facts += ". No hidden input the tool can read on the page took a new value"
+        return facts + "."
+
+    async def _observed_row(
+        page: Any,
+        selector: str,
+        label: str,
+        pre_held: list[str] | None,
+        label_only: str,
+        pre_value: str | None,
+        pre_hidden: Counter[tuple[str, str]] | None,
+    ) -> _ObservedRow | None:
+        nothing = None
+        if label_only:
+            facts = await _value_facts(page, selector, pre_value, pre_hidden)
+            nothing = _ObservedRow(
+                caption="", role="", list="", host="", beside_offers=False, label_only=label_only, value_facts=facts
+            )
+        if pre_held is None:
+            return nothing
         try:
             rows = await page.evaluate(_OWN_CHIPS_JS, {**(await _probe_arg(page, selector)), "observe": label})
         except Exception:
-            return None
+            return nothing
         if not isinstance(rows, list) or not rows or not isinstance(rows[0], dict):
-            return None
+            return nothing
         r = rows[0]
         return _ObservedRow(
             caption=str(r.get("caption") or ""),
@@ -24108,6 +24354,8 @@ def build_browser_tools(
             list=str(r.get("list") or ""),
             host=str(r.get("host") or ""),
             beside_offers=r.get("beside_offers") is True,
+            label_only="",
+            value_facts="",
         )
 
     async def _holds_own_chips(page: Any, selector: str) -> bool:
@@ -24115,7 +24363,9 @@ def build_browser_tools(
 
     async def _settled_commit_read(
         page: Any, selector: str, verify_args: dict[str, Any], chosen: str, pre_surface_hit: bool
-    ) -> tuple[str, bool]:
+    ) -> tuple[str, bool, str]:
+        # The committed value, whether the field could be read, and, when only its label shows the value, whether its list
+        # is "open" or "closed".
         # One read at the settle beat, then a short bounded poll: a widget that commits after an async
         # round trip (a server-registered selection, a re-render that lands the label in a pill while
         # the input keeps an opaque id or nothing) must not be refused on a single instant's read. A
@@ -24123,6 +24373,7 @@ def build_browser_tools(
         readable = False
         committed = ""
         counted = False
+        label_only = ""
         pre_held = verify_args.get("preHeld")
         pre_anchor = verify_args.get("preAnchorClosed")
         for attempt in range(4):
@@ -24170,7 +24421,7 @@ def build_browser_tools(
                 if semantic is not None:
                     if semantic_commit_stats is not None:
                         semantic_commit_stats.accepts += 1
-                    return semantic, True
+                    return semantic, True, ""
             try:
                 read = await page.evaluate(
                     _VERIFY_COMMIT_JS,
@@ -24187,10 +24438,12 @@ def build_browser_tools(
                 LOG.debug("taskv3 commit-verify read failed", selector=selector, error=str(e))
                 committed = ""
             if committed:
-                return committed, readable
-            if not pre_surface_hit and await _surface_confirms(page, selector, chosen):
-                return chosen, True
-        return committed, readable
+                return committed, readable, ""
+            shows = await _surface_shows(page, selector, chosen, clicked=True, preHit=pre_surface_hit, preHeld=pre_held)
+            if shows == "field":
+                return chosen, True, ""
+            label_only = shows
+        return committed, readable, label_only
 
     @dataclasses.dataclass
     class _LiveRowOffer:
@@ -24622,19 +24875,20 @@ def build_browser_tools(
         # happens to highlight rather than the one just matched.
         # A pick from a focus-opened list is verified under the pick contract, which needs the hidden
         # values as they were BEFORE the click so a stale leftover cannot read as the commit.
-        pre_hidden: list[str] = []
+        pre_hidden: list[str] | None = None
         pre_value = value
         try:
             raw_hidden = await page.locator(selector).first.evaluate(_HIDDEN_VALUES_JS, timeout=2000)
             if isinstance(raw_hidden, list):
                 pre_hidden = [str(v) for v in raw_hidden if isinstance(v, str)]
         except Exception:
-            pre_hidden = []
+            pre_hidden = None
         pre_value_read = await _read_field_value(page, selector)
         pre_value = pre_value_read if pre_value_read is not None else value
         clicked = False
         pre_surface_hit = await _surface_confirms(page, selector, best_txt)
         pre_held = await _field_own_baseline(page, selector, best_txt)
+        pre_page_hidden = await _page_hidden_inputs(page)
         try:
             await page.evaluate(_STAMP_SUGG_LIST_JS, {"attr": "sugg", "n": idx})
         except Exception:
@@ -24699,7 +24953,7 @@ def build_browser_tools(
         # contract (the value must BE the chosen label), not the typeahead's change-based one.
         # `typed` must be what the field actually HELD, which under a reduced query is the rung —
         # comparing against the fuller request would let leftover rung text read as the commit.
-        committed, readable = await _settled_commit_read(
+        committed, readable, label_only = await _settled_commit_read(
             page,
             selector,
             {
@@ -24744,7 +24998,11 @@ def build_browser_tools(
                 committed, readable = post_own, True
             elif short_verdict is CommitStatus.UNVERIFIED:
                 shared_surface = post_own
-        observed_row = None if committed or shared_surface else await _observed_row(page, selector, best_txt, pre_held)
+        observed_row = None
+        if not committed and not shared_surface:
+            observed_row = await _observed_row(
+                page, selector, best_txt, pre_held, label_only, pre_value_read, pre_page_hidden
+            )
         return _TypeaheadPick(
             committed or None,
             best_txt,
@@ -27978,7 +28236,7 @@ def build_browser_tools(
                 )
             verdict, gone = await _typeahead_commit_verdict(page, selector, pick.committed, pick.readable)
             _log_committed_pick(
-                pick.suggestion, text, verdict, "type", pick.tier, bool(pick.observed_row and not pick.committed)
+                pick.suggestion, text, verdict, "type", pick.tier, None if pick.committed else pick.observed_row
             )
             if verdict is CommitStatus.OK:
                 if pick.declared:
@@ -29010,13 +29268,13 @@ def build_browser_tools(
         except Exception:
             pre_value = ""
             typed_trusted = False
-        pre_hidden: list[str] = []
+        pre_hidden: list[str] | None = None
         try:
             raw_hidden = await page.eval_on_selector(selector, _HIDDEN_VALUES_JS)
             if isinstance(raw_hidden, list):
                 pre_hidden = [str(v) for v in raw_hidden if isinstance(v, str)]
         except Exception:
-            pre_hidden = []
+            pre_hidden = None
         probe = await _probe_arg(page, selector)
         try:
             pre_surface = str(await page.evaluate(_ANCHOR_SURFACE_JS, {"sel": selector, "el": probe["el"]}) or "")
@@ -29060,6 +29318,7 @@ def build_browser_tools(
             chosen_values = []
         pre_surface_hit = await _surface_confirms(page, selector, matched)
         pre_held = await _field_own_baseline(page, selector, matched)
+        pre_page_hidden = await _page_hidden_inputs(page)
         # A leading clause names the row only when the whole list was read and no other row shares it.
         lead = _lead_clause(matched)
         lead_unique = (
@@ -29082,7 +29341,7 @@ def build_browser_tools(
                 error_class="click_failed",
             )
         await asyncio.sleep(0.3)
-        committed, readable = await _settled_commit_read(
+        committed, readable, label_only = await _settled_commit_read(
             page,
             selector,
             {
@@ -29113,8 +29372,12 @@ def build_browser_tools(
             )
         )
         elsewhere = await _another_page_opened(page)
-        row = None if committed or elsewhere else await _observed_row(page, selector, matched, pre_held)
-        _log_committed_pick(matched, value, verdict, "open_pick", tier, row is not None)
+        row = None
+        if not committed and not elsewhere:
+            row = await _observed_row(
+                page, selector, matched, pre_held, label_only, pre_value if typed_trusted else None, pre_page_hidden
+            )
+        _log_committed_pick(matched, value, verdict, "open_pick", tier, row)
         if verdict is CommitStatus.OK:
             return with_tier_note(
                 ToolResult.ok(f"selected {matched!r} for {selector} (committed value: {_quoted_held(committed)})"),
@@ -29123,7 +29386,7 @@ def build_browser_tools(
             )
         await _note_unconfirmed_click(page, selector, value, matched)
         if row:
-            return _observed_row_result(f"selected {_model_text(matched, 60)!r} for {selector}", row, matched)
+            return _observed_row_result(f"picked {_model_text(matched, 60)!r} for {selector}", row, matched)
         if verdict is CommitStatus.UNVERIFIED and gone:
             return unconfirmed_ok(
                 f"selected {matched!r} for {selector}, but {gone} so the commit could not be verified — "
@@ -29145,6 +29408,17 @@ def build_browser_tools(
 
     def _observed_row_result(did: str, row: _ObservedRow, label: str) -> ToolResult:
         # Every page string is capped; the label is the picked row's own, in its original case.
+        if row["label_only"]:
+            shows = f"{did}; the text that labels the field now shows {_model_text(label, 60)!r}"
+            if row["label_only"] == "open":
+                return unconfirmed_ok(
+                    f"{shows}, but the tool did not see the field's list close, so this may be a preview and the pick is "
+                    f"NOT confirmed. {row['value_facts']} Re-observe the field before relying on it."
+                )
+            return unconfirmed_ok(
+                f"{shows}, and the tool no longer sees its list open. No other part of the field newly shows the pick. "
+                f"{row['value_facts']} The tool cannot tell whether the page saved the pick."
+            )
         where = f"the list {_model_text(row['list'], 60)!r}" if row["list"] else "the field's container"
         if row["host"]:
             where += f" inside <{_model_text(row['host'], 40)}>"
@@ -29270,7 +29544,7 @@ def build_browser_tools(
                     error_class="click_failed",
                 )
             verdict, gone = await _typeahead_commit_verdict(page, selector, committed, readable)
-            _log_committed_pick(opt_txt, value, verdict, "typeahead", tier, bool(observed_row and not committed))
+            _log_committed_pick(opt_txt, value, verdict, "typeahead", tier, None if committed else observed_row)
             clicked_row, opt_txt = opt_txt, _model_text(opt_txt, 60)
             if verdict is CommitStatus.OK:
                 if declared:
@@ -29284,7 +29558,7 @@ def build_browser_tools(
                 )
             await _note_unconfirmed_click(page, selector, value, clicked_row)
             if not committed and observed_row:
-                return _observed_row_result(f"selected suggestion {opt_txt!r} for {selector}", observed_row, opt_txt)
+                return _observed_row_result(f"picked suggestion {opt_txt!r} for {selector}", observed_row, opt_txt)
             if not committed and shared_surface:
                 # The widget renders only a short form of the label ("+1"), and either another row visible
                 # at the click showed it too or the field was unreadable before the click.
@@ -32186,15 +32460,18 @@ def build_browser_tools(
         _spec(
             "wait",
             "Wait for a selector to reach a state (visible/attached/hidden) or wait time_ms (at most 300000). A long "
-            "wait ends early when the page's text changes or a non-GET request sent while an action ran is answered. Its "
-            "result says how long it lasted, so you can wait on if you need to. Later calls in the same turn run after "
-            "the wait.",
+            "wait ends early when the page's text changes or a non-GET request sent while an action ran is answered. "
+            "With through_text_changes, text changes don't end it, and once its time is over its result quotes the new "
+            "text. A control that appears, becomes usable or changes its label still ends it early, unless it is inside a "
+            "frame; new text in an area that is only clickable doesn't. Its result says how long it lasted, so you can wait on if you need to. Later calls in the same turn "
+            "run after the wait.",
             _obj(
                 {
                     "selector": {"type": "string"},
                     "state": {"type": "string"},
                     "timeout_ms": {"type": "integer"},
                     "time_ms": {"type": "integer"},
+                    "through_text_changes": {"type": "boolean"},
                 }
             ),
             wait,
@@ -33839,6 +34116,12 @@ def apply_request_record(
                 return result
             # Set before the page read: a deadline there must not lose lines this report already marked reported.
             set_request_record_on_error(answers.lines, answers.dialogs)
+            if wait is not None and not wait.reads_text and result == ToolResult.ok(WAITED):
+                # This ends the wait, so the page's text is read now, as at the end of its time.
+                wait.reads_text = True
+                if wait.read_late is None:
+                    wait.read_late = set()
+                result = await _handler({**args, "time_ms": 0})
             data = {**(result.data or {}), REQUEST_RECORD_DATA_KEY: answers.lines}
             if answers.dialogs:
                 data[REQUEST_RECORD_DIALOGS_KEY] = answers.dialogs

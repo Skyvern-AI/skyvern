@@ -761,6 +761,9 @@ class Settings(BaseSettings):
     # A check_incomplete solve_captcha result also says when every measured captcha-vendor frame is off screen.
     # Force-on term only: runs are randomized per run by the flag of the same name (INVISIBLE_CAPTCHA_ABSENT_FLAG).
     TASK_V3_INVISIBLE_CAPTCHA_ABSENT: bool = False
+    # solve_captcha's per-task counts of failed solves and image reads stop refusing calls. Force-on term only:
+    # runs are randomized per run by the flag of the same name (CAPTCHA_LIMITS_OFF_FLAG).
+    TASK_V3_CAPTCHA_LIMITS_OFF: bool = False
     # file_upload reports a definite result when the input's change handler navigates the page, and names an accept
     # attribute that excludes the file's type. Force-on term only: runs are randomized per run by the flag of the same
     # name (UPLOAD_READBACK_FLAG).
