@@ -68,6 +68,7 @@ from skyvern.forge.sdk.artifact.models import ArtifactType
 from skyvern.forge.sdk.core import skyvern_context
 from skyvern.forge.sdk.core.http_request_authorization import CALL_REDIRECT_POLICY, with_call_redirect_policy
 from skyvern.forge.sdk.db import unstored_run_texts
+from skyvern.forge.sdk.employees.prompt import EmployeePrompt
 from skyvern.forge.sdk.executor.run_liveness import run_write_authority
 from skyvern.forge.sdk.integrations.account_fit import block_fit, block_needs, connection_fit
 from skyvern.forge.sdk.integrations.catalog import IntegrationAction, IntegrationEntry, action_released
@@ -1800,6 +1801,7 @@ async def run_agent_step(
     browser_session_id: str | None,
     block_row: WorkflowRunBlock,
     error_code_mapping: dict[str, str] | None = None,
+    employee: EmployeePrompt | None = None,
 ) -> BlockResult:
     run_context = block.get_workflow_run_context(workflow_run_id)
     state = _RunState(
@@ -1818,7 +1820,7 @@ async def run_agent_step(
         opted_in=block.allow_open_destinations_after_private_read,
     )
     with contained_effect("agent step data flow", workflow_run_block_id=workflow_run_block_id):
-        state.data_flow_shadow = await app.EXPERIMENTATION_PROVIDER.is_feature_enabled_cached(
+        state.data_flow_shadow = employee is None and await app.EXPERIMENTATION_PROVIDER.is_feature_enabled_cached(
             DATA_FLOW_FLAG, workflow_run_id, properties={"organization_id": organization_id}
         )
         if state.data_flow_shadow and lists_account_read(block.tools):
@@ -1942,6 +1944,10 @@ async def run_agent_step(
         )
         # Only a step that reads an account, by its own tools or through an output, is enforced.
         state.data_flow_enforcing = bool(state.account_read) and state.enforce_flag
+    if employee is not None:
+        # An employee's case is private from the start, so the rule holds in every run of theirs, without the flags.
+        state.data_flow_shadow = state.data_flow_enforcing = state.enforce_flag = True
+        state.private_read = PROMPT
     listed = [name for name in block.tools or () if name in CATALOG_TOOL_NAMES]
     withheld: list[str] = []
     # Saving refuses unknown names, but a stored step keeps a name the catalog later dropped without a legacy entry.
@@ -1981,18 +1987,19 @@ async def run_agent_step(
         tool_not_found_behavior="return_error_to_model",
         tool_error_formatter=_tool_not_found_formatter(state, _run_block_types(state), [tool.name for tool in tools]),
     )
+    now = employee.now if employee else f"Step started at (UTC): {datetime.now(UTC).isoformat(timespec='seconds')}"
     agent = Agent(
         name=block.label,
         # LiteLLM's chat-to-Responses bridge drops the served service tier, which leaves GPT calls unpriced;
         # Cacheable instructions take the model's direct Responses path, which keeps it.
         # web_search needs today's date, which follows the cached prefix and stays fixed for the run.
         instructions=CacheableSystemInstructions(
-            _INSTRUCTIONS,
-            f"\n\nStep started at (UTC): {datetime.now(UTC).isoformat(timespec='seconds')}"
+            employee.instructions if employee else _INSTRUCTIONS,
+            f"\n\n{now}"
             + (f"\n\n{block.workflow_system_prompt}" if block.workflow_system_prompt else "")
             + (f"\n\n{state.skill_list}" if state.skill_list else "")
             + _withheld_note(withheld),
-            cache_namespace=workflow_run_block_id,
+            cache_namespace=employee.employee_id if employee else workflow_run_block_id,
         ),
         tools=tools,
         model=model,
@@ -2124,7 +2131,7 @@ async def run_agent_step(
         with model_usage_observer(lambda event: costs.append(event.cost or 0.0)), model_attempt_telemetry_scope():
             result = await Runner.run(
                 agent,
-                prompt,
+                employee.case if employee else prompt,
                 max_turns=block.max_turns,
                 run_config=run_config,
                 hooks=hooks,

@@ -31,6 +31,7 @@ from skyvern.forge.sdk.db.repositories.credential_folders import CredentialFolde
 from skyvern.forge.sdk.db.repositories.credentials import CredentialRepository
 from skyvern.forge.sdk.db.repositories.debug import DebugRepository
 from skyvern.forge.sdk.db.repositories.email_forwarding import EmailForwardingRepository
+from skyvern.forge.sdk.db.repositories.employees import EmployeesRepository
 from skyvern.forge.sdk.db.repositories.folders import FoldersRepository
 from skyvern.forge.sdk.db.repositories.google_oauth import GoogleOAuthRepository
 from skyvern.forge.sdk.db.repositories.microsoft_oauth import MicrosoftOAuthRepository
@@ -196,6 +197,7 @@ class AgentDB(BaseAlchemyDB):
         self.uploaded_files = UploadedFilesRepository(self.Session, debug_enabled, self.is_retryable_error)
         self.run_feedback = RunFeedbackRepository(self.Session, debug_enabled, self.is_retryable_error)
         self.agent_feedback = AgentFeedbackRepository(self.Session, debug_enabled, self.is_retryable_error)
+        self.employees = EmployeesRepository(self.Session, debug_enabled, self.is_retryable_error)
         self.google_oauth = GoogleOAuthRepository(self.Session, debug_enabled, self.is_retryable_error)
         self.microsoft_oauth = MicrosoftOAuthRepository(self.Session, debug_enabled, self.is_retryable_error)
         self.schedules = SchedulesRepository(

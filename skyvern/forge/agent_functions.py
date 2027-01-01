@@ -4615,6 +4615,15 @@ class AgentFunction:
         del organization_id
         return False
 
+    async def employees_enabled(self, organization_id: str) -> bool:
+        del organization_id
+        return False
+
+    async def can_change_employee(self, principal: RequestPrincipal, created_by: str) -> bool:
+        """Whether this person may change, start, pause, or remove an employee that `created_by` trained."""
+        del principal, created_by
+        return True
+
     async def ember_desktop_machines_enabled(self, organization_id: str | None) -> bool:
         """Whether Ember may author `computer_use` blocks, which run only on the org's desktop machines."""
         del organization_id

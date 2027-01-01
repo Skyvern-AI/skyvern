@@ -739,6 +739,8 @@ def create_api_app() -> FastAPI:
         sensitive_prefixes = (
             "/v1/credentials",
             "/api/v1/credentials",
+            "/v1/employees",
+            "/api/v1/employees",
             "/v1/browser_sessions/external",
             "/v1/triggers",
             "/api/v1/triggers",

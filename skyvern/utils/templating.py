@@ -32,6 +32,11 @@ def whole_field_input(value: object) -> str | None:
     return match.group(1) or match.group(2) if match else None
 
 
+def literal_text(text: str) -> str:
+    """Text for a field that is a template, with the braces that a person typed kept from reading as one."""
+    return re.sub(r"\{(?=[{%#])", "{ ", text)
+
+
 class Constants:
     MissingVariablePattern = var_pattern = r"\{\{\s*([a-zA-Z_][a-zA-Z0-9_.\[\]'\"]*)\s*\}\}"
 
