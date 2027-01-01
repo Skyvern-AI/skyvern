@@ -536,6 +536,8 @@ async def test_only_a_minted_workflow_run_is_marked_synthetic_on_context(
     assert replaced_context.workflow_run_is_synthetic is is_synthetic
     # The caller drives either run inline, so its allocation must classify client_owned (never an early-reap input).
     assert replaced_context.is_sdk_inline_action is True
+    # An SDK script's actions follow a click into the tab that it opened; only the hosted MCP server names its tab.
+    assert replaced_context.inline_action_url is None
 
 
 @pytest.mark.asyncio

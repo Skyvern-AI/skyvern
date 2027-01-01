@@ -5,10 +5,14 @@ from __future__ import annotations
 import asyncio
 import socket
 import time
+from collections.abc import Awaitable, Callable
 from types import SimpleNamespace
+from typing import Any
 from unittest.mock import AsyncMock, MagicMock
 
 import pytest
+from sqlalchemy import select, update
+from sqlalchemy.ext.asyncio import AsyncEngine, async_sessionmaker
 
 from skyvern.browser_extension.cdp_adapter import ExtensionCdpAdapter
 from skyvern.browser_extension.errors import ExtensionRequestError
@@ -17,7 +21,13 @@ from skyvern.cli.core import ember_sessions, session_manager
 from skyvern.cli.core.browser_ops import NavigateResult
 from skyvern.cli.core.result import BrowserContext
 from skyvern.cli.core.session_manager import SessionState
+from skyvern.cli.mcp_tools import browser as mcp_browser
 from skyvern.cli.mcp_tools import tabs as mcp_tabs
+from skyvern.forge import app
+from skyvern.forge.sdk.cache.factory import CacheFactory
+from skyvern.forge.sdk.cache.local import LocalCache
+from skyvern.forge.sdk.db.models import PersistentBrowserSessionModel
+from skyvern.forge.sdk.db.repositories.browser_sessions import BrowserSessionsRepository
 from skyvern.webeye import action_deadline
 from tests.unit._mcp_browser_fakes import EventTabPage, RecordingTabRelay
 
@@ -1256,12 +1266,9 @@ async def test_tab_wait_for_new_arrives_async(monkeypatch: pytest.MonkeyPatch) -
 
 
 class TestResolveTab:
-    def test_resolve_out_of_range(self) -> None:
-        page_a = _make_mock_page()
-        assert mcp_tabs._resolve_tab([page_a], index=5) is None
-
-    def test_resolve_no_args(self) -> None:
-        assert mcp_tabs._resolve_tab([]) is None
+    @pytest.mark.parametrize("asked", [{"index": 5}, {}])
+    def test_resolve_finds_no_tab(self, asked: dict[str, int]) -> None:
+        assert mcp_tabs._resolve_tab([_make_mock_page()], **asked) is None
 
 
 # ═══════════════════════════════════════════════════
@@ -1273,17 +1280,10 @@ class TestTabStatePersistenceGuards:
     """Tab tools that mutate session state refuse a caller whose state dies with the call."""
 
     @pytest.mark.asyncio
-    async def test_tab_switch_rejects_per_request_state(self, monkeypatch: pytest.MonkeyPatch) -> None:
-        session_manager.set_stateless_http_mode(True)
-        _patch_get_page(monkeypatch, _make_mock_page(), BrowserContext(mode="cloud_session", session_id="pbs_req"))
-        result = await mcp_tabs.skyvern_tab_switch(tab_id="123")
-        assert result["ok"] is False
-        assert result["error"]["code"] == "ACTION_FAILED"
-
-    @pytest.mark.asyncio
     @pytest.mark.parametrize(
         "scenario",
         [
+            "switch",
             "close",
             "stateless",
             "local",
@@ -1300,11 +1300,14 @@ class TestTabStatePersistenceGuards:
     )
     async def test_tab_close_rejects_per_request_state(self, monkeypatch: pytest.MonkeyPatch, scenario: str) -> None:
         """An ineligible hand-back must never create, close or detach a tab."""
-        if scenario == "close":
+        if scenario in ("switch", "close"):
             session_manager.set_stateless_http_mode(True)
             _patch_get_page(monkeypatch, _make_mock_page(), BrowserContext(mode="cloud_session", session_id="pbs_req"))
             session_manager.set_current_session(SessionState(browser=MagicMock()))
-            result = await mcp_tabs.skyvern_tab_close()
+            if scenario == "switch":
+                result = await mcp_tabs.skyvern_tab_switch(tab_id="123")
+            else:
+                result = await mcp_tabs.skyvern_tab_close()
             assert result["ok"] is False
             assert result["error"]["code"] == "ACTION_FAILED"
             return
@@ -1398,6 +1401,223 @@ class TestTabStatePersistenceGuards:
         assert result["ok"] is True
         assert owned.tab_state_persists is True
         assert owned._active_page is page_b
+
+
+class _HostedSession:
+    """A cloud browser session with its database row. Every hosted call makes a connection of its own to it."""
+
+    def __init__(self, monkeypatch: pytest.MonkeyPatch, engine: AsyncEngine) -> None:
+        self.openers: dict[str, str | None] = {"tab-9": None}
+        self.silent: set[str] = set()
+        self.front: list[str] = []
+        self.closed: list[str] = []
+        self.close_hangs = False
+        self.runnable_id: str | None = None
+        self.runs_started_in: list[str | None] = []
+        self.cache = LocalCache()
+        self._rows = async_sessionmaker(engine, expire_on_commit=False)
+        self._agent = SimpleNamespace(run_task=self._start_run, login=self._start_run)
+        skyvern = SimpleNamespace(connect_to_cloud_browser_session=self._connect)
+        monkeypatch.setattr(session_manager, "get_skyvern", lambda: skyvern)
+        monkeypatch.setattr(CacheFactory, "get_cache", lambda: self.cache)
+        sessions = BrowserSessionsRepository(session_factory=self._rows)
+        monkeypatch.setattr(app, "DATABASE", SimpleNamespace(browser_sessions=sessions))
+        session_manager.set_stateless_http_mode(True)
+
+    def page(self, tab_id: str) -> MagicMock:
+        page = _make_mock_page(f"https://example.com/{tab_id}", tab_id)
+        page.bring_to_front = AsyncMock(side_effect=lambda: self.front.append(tab_id))
+
+        async def close() -> None:
+            if self.close_hangs:
+                await asyncio.Event().wait()
+            self.closed.append(tab_id)
+            del self.openers[tab_id]
+            assert self.openers, "Chrome exits with its last tab"
+            page.is_closed.return_value = True
+
+        page.close = close
+        answer = {"targetInfo": {"targetId": tab_id, "openerId": self.openers[tab_id]}}
+        cdp_session = MagicMock(send=AsyncMock(return_value=answer))
+        page.context.new_cdp_session = AsyncMock(
+            return_value=cdp_session, side_effect=TimeoutError if tab_id in self.silent else None
+        )
+        return page
+
+    def _open(self, context: MagicMock) -> MagicMock:
+        # Its ID sorts below the ones of all older tabs.
+        tab_id = f"tab-0{9 - len(self.openers)}"
+        self.openers[tab_id] = None
+        context.pages.append(self.page(tab_id))
+        return context.pages[-1]
+
+    async def _connect(self, _session_id: str) -> MagicMock:
+        # Each connection gets page objects of its own, in the order of Chrome's random tab IDs.
+        pages = [self.page(tab_id) for tab_id in sorted(self.openers)]
+        browser = _make_mock_browser(*pages)
+        browser._runnable_id = self.runnable_id
+        for page in pages:
+            page.context.pages = browser._browser_context.pages
+        browser._browser_context.new_page = AsyncMock(side_effect=lambda: self._open(browser._browser_context))
+        browser.browser.close = AsyncMock()
+        browser.get_page_for = AsyncMock(side_effect=lambda page: SimpleNamespace(page=page, agent=self._agent))
+        browser.get_working_page = AsyncMock(return_value=SimpleNamespace(page=pages[-1], agent=self._agent))
+        return browser
+
+    async def _start_run(self, **_arguments: object) -> SimpleNamespace:
+        self.runs_started_in.append(await self.recorded_tab())
+        return SimpleNamespace(
+            run_id="wr_1", status="completed", output=None, failure_reason=None, recording_url=None, app_url=None
+        )
+
+    async def create_row(self) -> None:
+        async with self._rows() as session:
+            session.add(
+                PersistentBrowserSessionModel(
+                    persistent_browser_session_id="pbs_tabs", organization_id="org_tabs", status="running"
+                )
+            )
+            await session.commit()
+
+    async def recorded_tab(self) -> str | None:
+        async with self._rows() as session:
+            return await session.scalar(select(PersistentBrowserSessionModel.current_target_id))
+
+    async def end_run_in(self, tab_id: str) -> None:
+        async with self._rows() as session:
+            await session.execute(update(PersistentBrowserSessionModel).values(current_target_id=tab_id))
+            await session.commit()
+
+    async def call(self, tool: Callable[..., Awaitable[Any]], **arguments: Any) -> Any:
+        async def scoped() -> Any:
+            with session_manager.request_session_scope("org_tabs"):
+                async with session_manager.stateless_call_connection_scope():
+                    return await tool(session_id="pbs_tabs", **arguments)
+
+        return await asyncio.create_task(scoped())
+
+    async def works_in(self) -> str:
+        page, _ = await self.call(session_manager.get_page)
+        return page.page.url.rsplit("/", 1)[-1]
+
+
+@pytest.mark.asyncio
+async def test_stateless_call_works_in_the_chosen_tab_else_in_the_newest(
+    monkeypatch: pytest.MonkeyPatch, sqlite_engine: AsyncEngine
+) -> None:
+    """Catches a hosted call or run in a random open tab after a link opened one or the client switched tabs, a call
+    that takes the front from a run, and a close that ends the browser with its only tab."""
+    session = _HostedSession(monkeypatch, sqlite_engine)
+    await session.create_row()
+
+    assert await session.works_in() == "tab-9"
+    session.openers["tab-4"] = None
+    assert await session.works_in() == "tab-4"
+
+    listed = await session.call(mcp_tabs.skyvern_tab_list)
+    assert [tab["tab_id"] for tab in listed["data"]["tabs"]] == ["tab-9", "tab-4"]
+    assert await session.recorded_tab() is None
+    assert (await session.call(mcp_tabs.skyvern_tab_switch, tab_id="tab-9"))["ok"] is True
+    assert await session.recorded_tab() == "tab-9"
+
+    session.openers["tab-2"] = "tab-9"
+    await session.end_run_in("tab-2")
+    session.front.clear()
+    assert await session.works_in() == "tab-9"
+    assert session.front == ["tab-9"]
+    assert await session.recorded_tab() == "tab-2"
+    assert (await session.call(mcp_browser.skyvern_run_task, prompt="Read the title"))["ok"] is True
+    await session.end_run_in("tab-2")
+    assert (await session.call(mcp_browser.skyvern_login, credential_id="cred_1"))["ok"] is True
+    assert session.runs_started_in == ["tab-9", "tab-9"]
+
+    del session.openers["tab-9"]
+    session.front.clear()
+    assert await session.works_in() == "tab-2"
+    assert session.front == ["tab-2"]
+
+    session.runnable_id = "wr_2"
+    session.openers["tab-5"] = "tab-2"
+    session.front.clear()
+    assert await session.works_in() == "tab-5"
+    assert (await session.call(mcp_tabs.skyvern_tab_switch, tab_id="tab-2"))["ok"] is True
+    assert await session.works_in() == "tab-2"
+    assert session.front == []
+
+    for tab_id in list(session.openers):
+        assert (await session.call(mcp_tabs.skyvern_tab_close, tab_id=tab_id))["ok"] is True
+    assert list(session.openers) == ["tab-08"]
+
+
+@pytest.mark.asyncio
+@pytest.mark.usefixtures("public_dns")
+async def test_stateless_call_that_knows_too_little_keeps_the_tabs(
+    monkeypatch: pytest.MonkeyPatch, sqlite_engine: AsyncEngine
+) -> None:
+    """Catches a hosted call that closes a tab the client does not mean, makes the next one work in an old tab or
+    reports a switch that is lost, when a tab or the cache fails, two calls overlap or the connection is lost."""
+    session = _HostedSession(monkeypatch, sqlite_engine)
+    await session.create_row()
+    session.openers["tab-4"] = "tab-9"
+    assert await session.works_in() == "tab-4"
+
+    async def names_no_tab() -> bool:
+        listed = await session.call(mcp_tabs.skyvern_tab_list)
+        switched = await session.call(mcp_tabs.skyvern_tab_switch, index=0)
+        closed = await session.call(mcp_tabs.skyvern_tab_close, index=0)
+        return [(answer["error"] or {}).get("code") for answer in (listed, switched, closed)] == ["RETRY_LATER"] * 3
+
+    session.silent.add("tab-9")
+    assert await names_no_tab()
+    session.silent.clear()
+    with monkeypatch.context() as broken:
+        broken.setattr(session.cache, "get", AsyncMock(side_effect=ConnectionError))
+        assert await names_no_tab()
+    assert session.closed == [] and await session.recorded_tab() is None
+    assert await session.works_in() == "tab-4"
+
+    async def opens_a_tab_while_another_call_sees_one(session_id: str) -> None:
+        await session_manager.get_page(session_id=session_id)
+        session.openers["tab-8"] = None
+        assert await session.works_in() == "tab-8"
+        session.openers["tab-1"] = None
+        session_manager.get_current_session().browser._browser_context.pages.append(session.page("tab-1"))
+
+    await session.call(opens_a_tab_while_another_call_sees_one)
+    assert await session.works_in() == "tab-1"
+
+    async def loses_the_connection(session_id: str) -> None:
+        await session_manager.get_page(session_id=session_id)
+        for page in session_manager.get_current_session().browser._browser_context.pages:
+            page.is_closed.return_value = True
+
+    await session.call(loses_the_connection)
+    assert await session.works_in() == "tab-1"
+
+    tabs = list(session.openers)
+    with monkeypatch.context() as broken:
+        broken.setattr(session.cache, "set", AsyncMock(side_effect=ConnectionError))
+        switched = await session.call(mcp_tabs.skyvern_tab_switch, tab_id="tab-9")
+        opened = await session.call(mcp_tabs.skyvern_tab_new)
+        assert [(answer["error"] or {}).get("code") for answer in (switched, opened)] == ["RETRY_LATER"] * 2
+        assert list(session.openers) == tabs
+        assert await session.works_in() == "tab-1"
+        several = await session.call(mcp_tabs.skyvern_open_tabs, urls=["https://example.com"], screenshot=False)
+        assert several["ok"] is True and several["warnings"]
+        broken.setattr(mcp_tabs, "_TAB_CLOSE_TIMEOUT_SECONDS", 0.01)
+        session.close_hangs = True
+        async with asyncio.timeout(5):
+            assert (await session.call(mcp_tabs.skyvern_tab_new))["error"]["code"] == "RETRY_LATER"
+    opened = await session.call(mcp_tabs.skyvern_tab_new)
+    assert await session.works_in() == opened["data"]["tab_id"]
+
+    async def opens_several_while_another_call_switches(session_id: str) -> None:
+        await session_manager.get_page(session_id=session_id)
+        assert (await session.call(mcp_tabs.skyvern_tab_switch, tab_id="tab-9"))["ok"] is True
+        await mcp_tabs.skyvern_open_tabs(urls=["https://example.com"], session_id=session_id, screenshot=False)
+
+    await session.call(opens_several_while_another_call_switches)
+    assert await session.works_in() == "tab-9"
 
 
 # ═══════════════════════════════════════════════════
