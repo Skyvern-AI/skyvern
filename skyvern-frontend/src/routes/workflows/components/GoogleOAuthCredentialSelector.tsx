@@ -74,6 +74,7 @@ function GoogleOAuthCredentialSelector({
   const disabled = disabledByStep || readOnly;
   const {
     credentials: allCredentials,
+    gmailOrganizeAvailable,
     isLoading,
     isFetching,
     isSuccess,
@@ -84,11 +85,13 @@ function GoogleOAuthCredentialSelector({
     string | null
   >(null);
   const requiresOrganize = requiredScopes.includes(GOOGLE_GMAIL_MODIFY_SCOPE);
+  // Then the server refuses a sign-in for it as well.
+  const organizeOff = requiresOrganize && gmailOrganizeAvailable === false;
   const credentials = allCredentials.filter(
     (credential) =>
+      !organizeOff &&
       isGoogleOAuthCredentialActive(credential) &&
       hasGoogleOAuthCredentialScopes(credential, requiredScopes) &&
-      (!requiresOrganize || credential.gmail_organize_available === true) &&
       (!gmailSendOnly || credential.gmail_send_ready === true),
   );
 
@@ -123,13 +126,6 @@ function GoogleOAuthCredentialSelector({
   const savedAccount = allCredentials.find(
     (credential) => credential.id === value,
   );
-  // Then the server refuses a sign-in for it as well.
-  const organizeOff =
-    requiresOrganize &&
-    allCredentials.length > 0 &&
-    !allCredentials.some(
-      (credential) => credential.gmail_organize_available === true,
-    );
   const organizeUnavailable = organizeOff && !savedAccountRetired;
   const savedAccountMissingOrganize =
     requiresOrganize &&
@@ -456,9 +452,7 @@ function GoogleOAuthCredentialSelector({
               ) : null}
             </SelectContent>
           </Select>
-          {noUsableAccount &&
-          !showOrganizeAccessHint &&
-          !organizeUnavailable ? (
+          {noUsableAccount && !showOrganizeAccessHint && !organizeOff ? (
             <p className="text-xs text-muted-foreground">
               {allCredentials.some(isGoogleOAuthCredentialActive)
                 ? "None of your Google accounts has the access this block needs."

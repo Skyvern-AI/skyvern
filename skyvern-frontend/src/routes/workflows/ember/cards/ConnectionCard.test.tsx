@@ -28,7 +28,7 @@ const {
 } = vi.hoisted(() => ({
   messages: [] as unknown[],
   googleCredentials: { current: [] as Partial<GoogleOAuthCredential>[] },
-  googleReload: { next: null as "error" | "replaced" | null },
+  googleReload: { next: null as "error" | "replaced" | "cancelled" | null },
   microsoftCredentials: { current: [] as Record<string, unknown>[] },
   microsoftListResponse: { current: new Promise<unknown>(() => {}) },
   startAuthorize: vi.fn(),
@@ -52,8 +52,13 @@ vi.mock("@/hooks/useGoogleOAuthCredentials", async (importOriginal) => ({
     refetchCredentials: async () => {
       const { next } = googleReload;
       googleReload.next = null;
+      if (next === "cancelled")
+        return { data: undefined, isError: false, fetchStatus: "idle" };
       return {
-        data: next ? [] : googleCredentials.current,
+        data: {
+          credentials: next ? [] : googleCredentials.current,
+          gmailOrganizeAvailable: true,
+        },
         isError: next === "error",
         fetchStatus: next === "replaced" ? "fetching" : "idle",
       };
@@ -352,6 +357,7 @@ describe("ConnectionCard", () => {
     ["the shared account its own sign-in created", [], "goac_new", "shared"],
     ["the account that only a later reload shows", [], "goac_new", "late"],
     ["the account after a replaced reload", [], "goac_new", "replaced"],
+    ["the account after a cancelled first load", [], "goac_new", "cancelled"],
     ["the account made in a personal workspace", [], "goac_new", "workspace"],
     ["the personal account its own sign-in created", [], "goac_new", "owner"],
     // Connect stays enabled while the list loads, so the click-time snapshot can be empty.
@@ -397,7 +403,8 @@ describe("ConnectionCard", () => {
         : []),
     ];
     if (access === "late") googleReload.next = "error";
-    if (access === "replaced") googleReload.next = "replaced";
+    if (access === "replaced" || access === "cancelled")
+      googleReload.next = access;
     popup.closed = true;
 
     await waitFor(

@@ -341,10 +341,12 @@ function ConnectionCardBody({
       // Changes in other tabs replaced this load twice, so this is still the old list.
       if (fetchStatus !== "idle") return checkLater(POPUP_POLL_MS);
       if (isError) return checkLater(RELOAD_RETRY_MS);
+      // Such a change stopped the first load, and the next one has not begun.
+      if (!data) return checkLater(POPUP_POLL_MS);
       popupRef.current = null;
       const result = googleConnectionOutcome(
         snapshotRef.current,
-        data ?? [],
+        data.credentials,
         attemptRef.current,
         requiredScopesKey.split(" ").filter(Boolean),
       );
