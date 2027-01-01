@@ -24,7 +24,7 @@ import re
 import secrets
 import time
 import weakref
-from collections import deque
+from collections import defaultdict, deque
 from contextvars import ContextVar
 from dataclasses import dataclass, field
 from enum import Enum
@@ -4381,8 +4381,10 @@ class _PerceptionEntry:
     # makes an unchanged read look changed, and carried verbatim through every placeholder and marker.
     delta: str = ""
     shown: bool = True
-    # Characters of the lines of `PAGE_TEXT_LINES` that an elided observe still shows.
+    # Characters of the lines under the budget that an elided observe still shows.
     quoted: int = 0
+    # How an observe names its page: `url=… title='…'`.
+    page_name: str = ""
 
     @property
     def key(self) -> tuple[str, str, str]:
@@ -4397,9 +4399,10 @@ class _PerceptionStore:
     epochs, so between epochs each request is a byte prefix of the next. Tools that issue handles
     (`observe`, `look`) keep exactly one body and elide the older one at once: the next call renumbers
     refs/marks, so a stale legend addresses the wrong control and fails open. An elided `observe` keeps the page's
-    texts: without them, a hint that always stood on the page reads as its answer to the last action. Each stays once,
-    where the agent first read it, and once more where it first lay on the screen. Those that say where they lie can be
-    a whole page, so the budget covers them too, and they go before any read that the agent asked for.
+    texts: without them, a hint that always stood on the page reads as its answer to the last action. Each stays once
+    for each page, where the agent first read it, and once more where it first lay on the screen. The budget covers those
+    that say where they lie, because they can be a whole page, and a short text that another page keeps already. They go
+    before any read that the agent asked for.
 
     A re-read whose bytes equal a body still shown becomes a marker citing it. Nothing is predicted: the
     read ran, and this compares what it returned. A marker is not an entry, and an epoch moves a cited
@@ -4409,8 +4412,10 @@ class _PerceptionStore:
     entries: dict[int, _PerceptionEntry] = field(default_factory=dict)
     # marker message index -> (cited body index, turn the marker's read was taken, the marker's own delta)
     markers: dict[int, tuple[int, int, str]] = field(default_factory=dict)
-    kept_texts: set[str] = field(default_factory=set)
-    quoted_texts: set[str] = field(default_factory=set)
+    # short text -> name of the page that keeps it for the whole run
+    kept_texts: dict[str, str] = field(default_factory=dict)
+    # By the page's name, because two pages can hold the same row.
+    quoted_texts: defaultdict[str, set[str]] = field(default_factory=lambda: defaultdict(set))
     unchanged_marks: int = 0
     epoch_rewrites: int = 0
     retained_chars_peak: int = 0
@@ -4438,6 +4443,7 @@ class _PerceptionStore:
             turn=turn,
             handles=handles,
             delta=delta,
+            page_name=head.partition("\n")[0].rpartition(" (")[0],
         )
         if not handles:
             prior_index = max((i for i, e in self.entries.items() if e.key == entry.key), default=None)
@@ -4491,10 +4497,14 @@ class _PerceptionStore:
         if charged > PERCEPTION_RETAIN_CHARS_HIGH and quoted:
             # These lines make the room first, so that an explicit read goes only where such reads alone are too many.
             self.epoch_rewrites += 1
+            shortened = []
             for i in quoted:
                 if charged <= PERCEPTION_RETAIN_CHARS_LOW:
                     break
                 charged -= self._charge(messages, i)
+                shortened.append(i)
+            # Newest first: the earlier observe that a note points to still lists the text then.
+            for i in reversed(shortened):
                 self._elide(messages, i)
             read = self._read_bodies(last_assistant_idx)
         # Two full-size reads (window plus its continuation notice) exceed HIGH, so without a floor an epoch
@@ -4539,31 +4549,49 @@ class _PerceptionStore:
     def _elide(self, messages: list[dict[str, Any]], index: int) -> None:
         entry = self.entries[index]
         body = messages[index]["content"].removesuffix(entry.delta)
-        texts = self._page_texts(entry, body) if entry.tool == "observe" else ""
+        texts = self._page_texts(messages, entry, body) if entry.tool == "observe" else ""
         messages[index]["content"] = self._placeholder(entry) + texts + entry.delta
         entry.shown = False
 
-    def _page_texts(self, entry: _PerceptionEntry, body: str) -> str:
+    def _page_texts(self, messages: list[dict[str, Any]], entry: _PerceptionEntry, body: str) -> str:
         lines = body.split("\n")
         # By the text alone: after a scroll the same text lies somewhere else.
         texts = {i: line.partition(": ")[2] for i, line in enumerate(lines) if line.startswith(PAGE_TEXT_LINE)}
         quoted = {
             i: line.partition(": ")[2] for i, line in enumerate(lines) if line.startswith((*PAGE_TEXT_LINES.values(),))
         }
+        # A short text that another page keeps stays here too, within the budget.
+        for i in [i for i, text in texts.items() if self.kept_texts.get(text, entry.page_name) != entry.page_name]:
+            quoted[i] = texts.pop(i)
         # On the screen by the whole line: that a scroll reached a text is news, though an earlier line held its words.
-        known_by = {i: lines[i] if lines[i].startswith(PAGE_TEXT_LINES["on"]) else text for i, text in quoted.items()}
+        on_screen = (PAGE_TEXT_LINE, PAGE_TEXT_LINES["on"])
+        known_by = {i: lines[i] if lines[i].startswith(on_screen) else text for i, text in quoted.items()}
+        quoted_texts = self.quoted_texts[entry.page_name]
         if entry.quoted:
             # An epoch: a later observe may keep these again, and the amounts of what was not listed no longer hold.
-            self.quoted_texts.difference_update(quoted.values(), known_by.values())
+            quoted_texts.difference_update(quoted.values(), known_by.values())
             entry.quoted = 0
             kept = [line for i, line in enumerate(lines) if i and i not in quoted]
+            starts = (PAGE_TEXT_LINE, *PAGE_TEXT_LINES.values())
+            on_other_pages = {
+                line.partition(": ")[2]
+                for i, other in self.entries.items()
+                if other.tool == "observe" and other.page_name != entry.page_name
+                for line in messages[i]["content"].split("\n")
+                if line.startswith(starts)
+            }
+            if EARLIER_PAGE_TEXTS_LINE not in kept and not on_other_pages.isdisjoint(quoted.values()):
+                kept.append(EARLIER_PAGE_TEXTS_LINE)
             return "".join(f"\n{line}" for line in kept if not line.startswith(UNLISTED_TEXT_LINE))
         new = {i for i, text in texts.items() if text not in self.kept_texts}
         new_quoted = {
-            i for i, text in quoted.items() if text not in self.kept_texts and known_by[i] not in self.quoted_texts
+            i
+            for i, text in quoted.items()
+            if self.kept_texts.get(text) != entry.page_name and known_by[i] not in quoted_texts
         }
-        self.kept_texts.update(texts.values())
-        self.quoted_texts.update(quoted.values(), known_by.values())
+        for text in texts.values():
+            self.kept_texts.setdefault(text, entry.page_name)
+        quoted_texts.update(quoted.values(), known_by.values())
         entry.quoted = sum(len(lines[i]) for i in new_quoted)
         kept = [lines[i] for i in sorted(new | new_quoted)]
         if len(kept) < len(texts) + len(quoted):

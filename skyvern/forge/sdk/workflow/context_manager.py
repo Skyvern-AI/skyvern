@@ -2326,6 +2326,9 @@ class WorkflowRunContext:
             if not isinstance(fields, dict) or not self.is_registered_credential_parameter_key(parameter_key):
                 continue
             for field, secret_id in fields.items():
+                # The output of a step named like this input stands among the fields too.
+                if not isinstance(secret_id, str) or secret_id not in self.secrets:
+                    continue
                 # The id under `totp` holds a marker; the authenticator key has an id of its own.
                 value_id = self.totp_secret_value_key(secret_id) if field == "totp" else secret_id
                 type_by_id.setdefault(value_id, _VALUE_TYPE_BY_SAVED_FIELD.get(field.lower(), "other_saved_field"))
