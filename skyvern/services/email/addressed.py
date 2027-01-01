@@ -39,6 +39,8 @@ class AddressedMessage:
     text: str = field(repr=False)
     from_spam: bool = False
     has_list_unsubscribe: bool = False
+    id: str = ""
+    partial: bool = False
 
 
 @dataclass

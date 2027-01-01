@@ -145,6 +145,8 @@ If you submitted before, click **New submission** first.
 
     If no Gmail account is connected yet, the Gmail page of **Integrations** opens in a new tab. Click **Connect** there, leave **Read inbox** selected, and click **Continue to Google**. Approve the permissions on Google's screen. Then return to this tab and click **Connect Gmail** again. If the page lists several accounts, click the address that you want. When the page shows "Gmail connected:" and your address, click **Pick directories**.
 
+    With a Gmail account that you connected, you can tick **Archive the directories' emails when Skyvern is done with them** to keep your inbox clean.
+
     **Connect Outlook** works the same way, with the Outlook page of **Integrations** and Microsoft's screen. An Outlook account needs no new permission for this recipe. When the page shows "Outlook connected:" and your address, click **Pick directories**.
   </Step>
   <Step title="Pick directories">
@@ -184,6 +186,8 @@ You connect the Gmail account on **Integrations**, as [Google and Microsoft acco
 
 If one Gmail account with read access is already connected, **Connect Gmail** selects it. Google asks for nothing new.
 
+If you tick **Archive the directories' emails when Skyvern is done with them**, Google also asks for `gmail.modify`. It allows reading, organizing and sending email. The recipe uses it only to read and to archive.
+
 In an Outlook account, the search uses the permission to read mail (`Mail.Read`) that the account already has. Skyvern asks Microsoft for nothing new.
 
 ### What Skyvern reads in your mailbox
@@ -206,7 +210,7 @@ After a submission, Skyvern looks for the directory's answer and for your listin
 - Fixed rules sort these emails. No language model reads them. Skyvern saves the result and its date, not the email.
 - Skyvern also opens the listing's public page. A listing is **Live** only when that page shows your product.
 
-Skyvern does not send, change or delete email in your account.
+For this recipe, Skyvern does not send or delete email in your account. It archives the directories' emails only when you tick **Archive the directories' emails when Skyvern is done with them** on **Email**.
 
 How Skyvern handles your email: see the Gmail paragraph of the [Privacy policy](https://www.skyvern.com/privacy).
 
