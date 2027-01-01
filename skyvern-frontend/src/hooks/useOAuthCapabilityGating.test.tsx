@@ -62,6 +62,14 @@ const memberPermissions: PermissionsState = {
   },
 };
 
+const withCapability = (capability: string): PermissionsState => ({
+  status: "ready",
+  data: {
+    ...memberPermissions.data!,
+    capabilities: [{ capability, allowed: true, reason: "role" }],
+  },
+});
+
 function makeWrapper(
   permissions: PermissionsState = memberPermissions,
   queryClient = new QueryClient({
@@ -85,6 +93,7 @@ afterEach(() => {
   postMock.mockReset();
   patchMock.mockReset();
   deleteMock.mockReset();
+  useConnectedAccountStore.setState({ openId: null, leaving: 0 });
 });
 
 it.each([
@@ -261,19 +270,6 @@ it.each([
         authorize_url: "https://example.test/authorize?state=popup-state",
       },
     });
-    const adminPermissions: PermissionsState = {
-      status: "ready",
-      data: {
-        ...memberPermissions.data!,
-        capabilities: [
-          {
-            capability: "microsoft_oauth.authorize",
-            allowed: true,
-            reason: "role",
-          },
-        ],
-      },
-    };
     let selected = "";
     let cacheWhenSelected: unknown;
     const connected = renderHook(
@@ -292,7 +288,12 @@ it.each([
         });
         return { accounts, organizeAccounts, signIn };
       },
-      { wrapper: makeWrapper(adminPermissions, queryClient) },
+      {
+        wrapper: makeWrapper(
+          withCapability("microsoft_oauth.authorize"),
+          queryClient,
+        ),
+      },
     );
     await waitFor(() =>
       expect(connected.result.current.accounts.credentials).toEqual([
@@ -442,7 +443,10 @@ it.each([
     await expect(result.current.startAuthorize({} as never)).rejects.toThrow(
       "Organization admin access is required",
     );
-    expect(useConnectedAccountStore.getState().openId).toBe("goac_waits");
+    expect(useConnectedAccountStore.getState()).toMatchObject({
+      openId: "goac_waits",
+      leaving: 0,
+    });
     await expect(
       result.current.submitOAuthCallbackAsync({ code: "code", state: "state" }),
     ).rejects.toThrow("Organization admin access is required");
@@ -459,5 +463,20 @@ it.each([
     expect(postMock).not.toHaveBeenCalled();
     expect(patchMock).not.toHaveBeenCalled();
     expect(deleteMock).not.toHaveBeenCalled();
+    if (_provider === "Microsoft") return;
+
+    postMock.mockResolvedValue({ data: {} });
+    for (const signInWindow of [true, false]) {
+      const { result: admin } = renderHook(
+        () => useGoogleOAuthCredentials({ enabled: false, signInWindow }),
+        { wrapper: makeWrapper(withCapability("google_oauth.authorize")) },
+      );
+      await act(() => admin.current.startAuthorize({} as never));
+      // A sign-in without its own window takes this page, so the card waits.
+      expect(useConnectedAccountStore.getState()).toMatchObject({
+        openId: "goac_waits",
+        leaving: signInWindow ? 0 : 1,
+      });
+    }
   },
 );

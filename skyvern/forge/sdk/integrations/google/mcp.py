@@ -32,6 +32,8 @@ GoogleMCPServer = Literal["calendar", "drive", "gmail", "sheets"]
 
 # Somebody waits for the answer, so when Google asks for a longer pause they hear that instead.
 _MAX_WAIT_SECONDS = 2.0
+# How Google refuses an owner's answer that it has taken before. It sends no error code with it.
+_ANSWER_USED = "Precondition check failed"
 
 
 class GoogleMCPError(GoogleAPIError):
@@ -77,6 +79,10 @@ class GoogleAnswerTooLargeError(GoogleMCPError):
         )
 
 
+def _call_key(server: GoogleMCPServer, tool: str, arguments: Mapping[str, Any]) -> str:
+    return hashlib.sha256(json.dumps([server, tool, arguments], sort_keys=True).encode()).hexdigest()
+
+
 @dataclass(frozen=True, slots=True)
 class GoogleMCPClient:
     """One account's calls to Google's MCP servers."""
@@ -87,23 +93,48 @@ class GoogleMCPClient:
     answers: Mapping[str, tuple[str, str]] = field(default_factory=dict)
     # Google takes an answer only for the same arguments, so an action that starts again must not read the clock again.
     started_at: datetime = field(default_factory=lambda: datetime.now(UTC))
+    # Google takes an answer once, so an action that reads the same thing twice could not finish without this.
+    _already_read: dict[str, dict[str, Any]] = field(default_factory=dict, init=False, repr=False)
 
     async def read(self, server: GoogleMCPServer, tool: str, arguments: Mapping[str, Any]) -> dict[str, Any]:
-        return await self._call(server, tool, arguments, write=False)
+        """The same read gives the same answer until the action changes something."""
+        call = _call_key(server, tool, arguments)
+        if call not in self._already_read:
+            self._already_read[call] = await self._read(server, tool, arguments, call)
+        return self._already_read[call]
+
+    async def _read(
+        self, server: GoogleMCPServer, tool: str, arguments: Mapping[str, Any], call: str
+    ) -> dict[str, Any]:
+        try:
+            return await self._call(server, tool, arguments, write=False)
+        except GoogleMCPError as error:
+            if _ANSWER_USED not in error.message or call not in self.answers:
+                raise
+        # Google takes an answer once. An action that starts again after a second question still holds the first one.
+        return await self._call(server, tool, arguments, write=False, with_answer=False)
 
     async def write(self, server: GoogleMCPServer, tool: str, arguments: Mapping[str, Any]) -> dict[str, Any]:
         """Sent once: Google may have made the change even when its answer was lost."""
         self.before_write()
+        self._already_read.clear()
         return await self._call(server, tool, arguments, write=True)
 
     async def _call(
-        self, server: GoogleMCPServer, tool: str, arguments: Mapping[str, Any], *, write: bool
+        self,
+        server: GoogleMCPServer,
+        tool: str,
+        arguments: Mapping[str, Any],
+        *,
+        write: bool,
+        with_answer: bool = True,
     ) -> dict[str, Any]:
         started = time.monotonic()
         outcome, reason = "stopped", None
-        call = hashlib.sha256(json.dumps([server, tool, arguments], sort_keys=True).encode()).hexdigest()
+        call = _call_key(server, tool, arguments)
+        owners_answer = self.answers.get(call) if with_answer else None
         try:
-            response = await _post(server, tool, arguments, self.access_token, write, self.answers.get(call))
+            response = await _post(server, tool, arguments, self.access_token, write, owners_answer)
             answer = _answer(response, write, call)
             outcome = "answered"
             return answer

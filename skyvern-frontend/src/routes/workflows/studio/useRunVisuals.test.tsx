@@ -7,7 +7,7 @@ import { afterEach, beforeEach, describe, expect, test, vi } from "vitest";
 import { type ReactNode, useState } from "react";
 
 import { Status } from "@/api/types";
-import { useRunViewStore } from "@/store/RunViewStore";
+import { fileKey, useRunViewStore } from "@/store/RunViewStore";
 import type {
   WorkflowRunBlock,
   WorkflowRunTimelineItem,
@@ -266,6 +266,71 @@ describe("useRunVisuals loop-iteration threading", () => {
       kind: "block",
       workflowRunBlockId: "wrb_iter1",
     });
+  });
+});
+
+describe("useRunVisuals with a marked input", () => {
+  test("covers a filled PDF's values until a click, and a Secret input's after it", () => {
+    // Catches a run page that shows a marked input's value beside a PDF that nobody has opened.
+    const filled = {
+      fill_mode: "acroform",
+      fields: {
+        Name: "Rowan Vale",
+        Member: "placeholder_Ab12",
+        Account: "************4321",
+      },
+      skipped_fields: [{ anchor_id: 4, reason: "No room", value: "Ward 9" }],
+    };
+    mocks.timeline = [
+      buildBlockItem(
+        buildBlock({
+          workflow_run_block_id: "wrb_fill",
+          block_type: "pdf_fill",
+          output: filled,
+        }),
+      ),
+      buildBlockItem(
+        buildBlock({
+          workflow_run_block_id: "wrb_agent",
+          block_type: "workflow_trigger",
+          output: { workflow_run_id: "wr_2", outputs: { fill_output: filled } },
+        }),
+      ),
+    ];
+    mocks.workflowRun = {
+      workflow_run_id: "wr_1",
+      status: Status.Completed,
+      workflow: {
+        workflow_definition: {
+          blocks: [],
+          parameters: [
+            {
+              key: "member",
+              parameter_type: "workflow",
+              sensitivity: "secret",
+            },
+          ],
+        },
+      },
+    };
+    const madeBy = (blockId: string) => {
+      const { result } = renderHook(() => useRunVisuals("wr_1", true), {
+        wrapper: mockedQueryWrapper([`/?active=${blockId}`]),
+      });
+      return JSON.stringify(result.current.blockResult?.view?.made);
+    };
+
+    for (const blockId of ["wrb_fill", "wrb_agent"]) {
+      expect(madeBy(blockId)).toContain("••••");
+      expect(madeBy(blockId)).not.toMatch(/Rowan|4321|Ward|placeholder/);
+    }
+    useRunViewStore.getState().openFile(fileKey("wrb_fill", 0));
+    const opened = madeBy("wrb_fill");
+    expect(opened).toContain('["Name","Rowan Vale"]');
+    expect(opened).toContain('["Member","••••"]');
+    expect(opened).toContain('["Account","************4321"]');
+    expect(opened).toContain("Ward 9");
+    expect(opened).not.toContain("placeholder");
   });
 });
 

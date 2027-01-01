@@ -176,7 +176,7 @@ const isLoggedIn = await page.validate("The user is logged in")
 | `prompt` | `str` | Yes | Condition to check |
 | `model` | `dict \| str` | No | Override the LLM: a model config such as `{"model_name": "..."}`, or a model name as a string. In TypeScript a string is not applied; pass the object |
 
-**Returns:** `bool`
+**Returns:** `bool`. `False` means the check ran and the answer is no. When the check can't run or doesn't finish, the call raises instead of returning `False`: the API answers `422` with the reason, such as `The validation did not run`.
 
 **SDK reference:** [validate](/sdk-reference/browser-automation/page#page-validate)
 

@@ -2,6 +2,7 @@ import asyncio
 import base64
 import binascii
 import json
+import math
 import re
 import unicodedata
 import uuid
@@ -38,7 +39,6 @@ from skyvern.schemas.emails import (
 from skyvern.services.email.gmail_client import (
     GMAIL_API_BASE,
     GmailAPIError,
-    _newer_than_query,
     body_text,
     decode,
     get_json,
@@ -787,8 +787,7 @@ async def _mcp_filters(
         folder_words,
         f"-{skip_words}" if skip_words else "",
         _build_folder_query(sender, inputs.get("subject"), days, unread_only=unread_only),
-        # Google's after: takes only whole days.
-        _newer_than_query(received_after, google.started_at) if received_after else "",
+        received_after_query(received_after, google.started_at) if received_after else "",
     )
     sender_words = _words(sender or "")
 
@@ -842,40 +841,53 @@ async def _mcp_search(
             except GoogleMCPError as error:
                 if error.status in _MCP_STOPS:
                     raise
-                reason = f"Skyvern saw only some emails of this conversation. {error.message}"
-                skipped.append({"thread_id": thread["id"], "reason": reason})
+                if all(each.get("thread_id") != thread["id"] for each in skipped):
+                    reason = f"Skyvern saw only some emails of this conversation. {error.message}"
+                    skipped.append({"thread_id": thread["id"], "reason": reason})
         return [{**message, "threadId": thread["id"]} for message in messages]
 
     found: dict[str, dict[str, Any]] = {}
-    left_out: Counter[str] = Counter()
-    looked_at, page_token, rest = 0, None, oldest
-    for _ in range(_MCP_MAX_PAGES):
-        page = await google.read(
-            "gmail",
-            "search_threads",
-            {
-                "query": query,
-                "pageSize": _MCP_PAGE_SIZE,
-                "includeTrash": folder.upper() == "TRASH",
-                **({"pageToken": page_token} if page_token else {}),
-            },
-        )
-        for omitted in (page.get("omittedContent") or {}).get("omittedReasonCounts") or []:
-            left_out[omitted.get("reason") or "no reason given"] += int(omitted.get("omittedCount") or 0)
-        conversations = await run_side_by_side(conversation, page.get("threads") or [], at_once=_READS_AT_ONCE)
-        looked_at += len(conversations)
-        found.update({message["id"]: message for each in conversations for message in pick(each)})
-        latest = [max(map(received, each), default=oldest) for each in conversations]
-        # The conversations with the newest emails come first, so the later pages hold no email from after `rest`.
-        rest = min(latest, default=rest)
-        enough = sum(received(message) >= rest for message in found.values()) >= max_results
-        too_old = received_after is not None and max(latest, default=received_after) < received_after
-        page_token = page.get("nextPageToken")
-        if not page_token or enough or too_old:
-            break
-    else:
-        reason = f"Skyvern looked through the first {looked_at} conversations. Narrow the filters to find older emails."
+
+    async def look(words: str, enough: float) -> tuple[bool, Counter[str]]:
+        """Adds what fits to `found`. Returns whether Google has more conversations, and what it left out."""
+        left_out: Counter[str] = Counter()
+        looked_at, page_token = 0, None
+        for _ in range(_MCP_MAX_PAGES):
+            page = await google.read(
+                "gmail",
+                "search_threads",
+                {
+                    "query": words,
+                    "pageSize": _MCP_PAGE_SIZE,
+                    "includeTrash": folder.upper() == "TRASH",
+                    **({"pageToken": page_token} if page_token else {}),
+                },
+            )
+            for omitted in (page.get("omittedContent") or {}).get("omittedReasonCounts") or []:
+                left_out[omitted.get("reason") or "no reason given"] += int(omitted.get("omittedCount") or 0)
+            conversations = await run_side_by_side(conversation, page.get("threads") or [], at_once=_READS_AT_ONCE)
+            looked_at += len(conversations)
+            found.update({message["id"]: message for each in conversations for message in pick(each)})
+            page_token = page.get("nextPageToken")
+            if not page_token or len(found) >= enough:
+                return bool(page_token), left_out
+        reason = f"Skyvern looked through the first {looked_at} conversations. Narrow the filters to find other emails."
         skipped.append({"reason": reason})
+        return False, left_out
+
+    more, left_out = await look(query, max_results)
+    dates = sorted(filter(None, map(_mcp_received, found.values())), reverse=True)[:max_results]
+    if more and dates:
+        # Google lists a conversation by its oldest email that fits, so a new reply can be on any later page.
+        last = dates[-1]
+        try:
+            # Both searches can leave out the same conversation, so the counts are not added up.
+            left_out |= (await look(f"{query} {received_after_query(last, google.started_at)}", math.inf))[1]
+        except GoogleMCPError as error:
+            if error.status in _MCP_STOPS:
+                raise
+            reason = "Skyvern did not look for all new replies in older conversations. Set newer_than_days to do that."
+            skipped.append({"reason": f"{reason} {error.message}"})
     for reason, count in left_out.items():
         conversations_left_out = "1 conversation" if count == 1 else f"{count} conversations"
         skipped.append({"reason": f"Google left out {conversations_left_out} that AI clients may not read ({reason})."})

@@ -2095,21 +2095,22 @@ describe("RunView failure presentation", () => {
       draft: "edited",
       commit: async () => committed,
     });
+    const { setWorkflowPanelState, workflowPanelState: initialPanel } =
+      useWorkflowPanelStore.getState();
     onTestFinished(() => {
       useWorkflowBlockSearchStore.getState().registerHandle(null);
       useWorkflowYamlEditorStore.setState(
         useWorkflowYamlEditorStore.getInitialState(),
       );
       useLocateBlockStore.getState().clearLocate();
+      setWorkflowPanelState(initialPanel);
     });
-    const { setWorkflowPanelState } = useWorkflowPanelStore.getState();
-    act(() =>
-      setWorkflowPanelState({
-        active: false,
-        content: "history",
-        data: { showComparison: true, mode: "ember" },
-      }),
-    );
+    const emberReview = {
+      active: false,
+      content: "history",
+      data: { showComparison: true, mode: "ember" },
+    } as const;
+    act(() => setWorkflowPanelState(emberReview));
     expect(failure.queryByText("Choose account")).toBeNull();
     act(() => setWorkflowPanelState({ active: false, content: "history" }));
     const choose = failure.getByRole("button", { name: "Choose account" });
@@ -2136,6 +2137,23 @@ describe("RunView failure presentation", () => {
     );
     const { workflowPanelState } = useWorkflowPanelStore.getState();
     expect(workflowPanelState.data?.showComparison).toBeFalsy();
+
+    useLocateBlockStore.getState().clearLocate();
+    useWorkflowYamlEditorStore.setState({
+      commit: async () => {
+        setWorkflowPanelState(emberReview);
+        return true;
+      },
+    });
+    fireEvent.click(choose);
+    await act(async () => {
+      await new Promise((resolve) => requestAnimationFrame(resolve));
+      await new Promise((resolve) => requestAnimationFrame(resolve));
+    });
+    expect(useLocateBlockStore.getState().request).toBeNull();
+    expect(useWorkflowPanelStore.getState().workflowPanelState).toEqual(
+      emberReview,
+    );
   });
 
   test("an unlabeled failed block remains the deep-link and strip recovery target", () => {

@@ -2118,6 +2118,19 @@ class WorkflowRunContext:
 
         return _mask_values(data, shown, placeholders, placeholders)
 
+    def with_secret_inputs(self, data: Any) -> Any:
+        """`data` with the value in place of each Secret input's placeholder, for a file that a block writes."""
+        secret_inputs = secret_input_placeholders(self)
+        if not secret_inputs:
+            return data
+        placeholders = {secret_id for secret_id in self.secrets if secret_id.startswith(RANDOM_SECRET_ID_PREFIX)}
+        return _mask_values(
+            data,
+            lambda placeholder: self.secrets[placeholder] if placeholder in secret_inputs else placeholder,
+            placeholders,
+            placeholders,
+        )
+
     async def mask_secrets_in_data_off_loop(
         self,
         data: Any,

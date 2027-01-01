@@ -24,9 +24,10 @@ import {
   keptFields,
   keptItems,
 } from "../../workflowRun/responseValueCaps";
+import { SECRET_ID_PATTERN } from "../../workflowRun/secretMarkers";
 import { getConditionalEvaluationError } from "../../workflowRun/workflowTimelineUtils";
 import { isEmptyRunValue } from "../runProjections";
-import { maskAddress, STORAGE_LABEL } from "./blockCardPrompt";
+import { MASK, maskAddress, STORAGE_LABEL } from "./blockCardPrompt";
 import { failureOf, requestedHost } from "./blockFailure";
 import {
   type BlockReader,
@@ -76,8 +77,11 @@ function textPart(text: string | null, label?: string): ResultPart | null {
 function valuesPart(
   values: Array<[string, unknown]>,
   total = values.length,
+  withSecret?: boolean,
 ): ResultPart | null {
-  return values.length > 0 ? { kind: "values", values, total } : null;
+  return values.length > 0
+    ? { kind: "values", values, total, withSecret }
+    : null;
 }
 
 /** A block's output can hold any address; only one of the web becomes a link. */
@@ -408,21 +412,31 @@ export const readExport: BlockReader = (source) => {
 };
 
 export const readFilledPdf: BlockReader = (source) => {
-  const { block, hidesValues } = source;
+  const { block, hidesValues, parameters } = source;
   const filled = recordOf(block.output);
   const output = hidesValues ? closedPdf(filled) : filled;
   const { entries, total } = keptFields(recordOf(output.fields));
   const skipped = listOf(output.skipped_fields).filter(isRecord);
   const file = ownFile(source);
   const name = file?.name ?? source.file?.name ?? "the PDF";
+  // The PDF has a Secret input's value and the output its placeholder, so the dots stay once the PDF is open.
+  const withSecret = parameters.some(
+    ({ sensitivity }) => sensitivity === "secret",
+  );
+  const covered = (value: unknown) =>
+    withSecret && SECRET_ID_PATTERN.test(String(value)) ? MASK : value;
   const made = partsOf(
     file && filesPart([file]),
-    valuesPart(entries, total),
+    valuesPart(
+      entries.map(([key, value]) => [key, covered(value)]),
+      total,
+      withSecret,
+    ),
     rowsPart(
       skipped.map((field) => ({
         title:
           textOf(field.field_name) ??
-          textOf(field.value) ??
+          textOf(covered(field.value)) ??
           (typeof field.anchor_id === "number"
             ? `Anchor ${field.anchor_id}`
             : "A field without a name"),

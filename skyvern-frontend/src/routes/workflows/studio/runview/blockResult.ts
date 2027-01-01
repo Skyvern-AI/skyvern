@@ -8,7 +8,10 @@ import type {
   WorkflowRunBlock,
   WorkflowRunTimelineItem,
 } from "../../types/workflowRunTypes";
-import type { WorkflowBlock } from "../../types/workflowTypes";
+import type {
+  WorkflowBlock,
+  WorkflowParameterSensitivity,
+} from "../../types/workflowTypes";
 import {
   isTruncationMarker,
   keptFields,
@@ -64,7 +67,13 @@ export type ResultRow = {
 };
 
 export type ResultPart = { label?: string } & (
-  | { kind: "values"; values: Array<[string, unknown]>; total: number }
+  | {
+      kind: "values";
+      values: Array<[string, unknown]>;
+      total: number;
+      // Dots stand for a Secret input's value, too, and no click shows it.
+      withSecret?: boolean;
+    }
   | { kind: "text"; text: string }
   | {
       kind: "code";
@@ -117,7 +126,10 @@ export type BlockSource = {
   action: { app: string; name: string } | null;
   // The run's own download addresses, which are signed anew on every load.
   runFileUrls: ReadonlyArray<string>;
-  parameters: ReadonlyArray<{ key: string }>;
+  parameters: ReadonlyArray<{
+    key: string;
+    sensitivity?: WorkflowParameterSensitivity;
+  }>;
   // The run lost the inbox that its login code goes to, so no advice on the code can help.
   mailboxNeedsReconnect: boolean;
   // How the run went online. Null for a block that is shown without its run.

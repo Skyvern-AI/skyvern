@@ -124,6 +124,11 @@ const rowDefinitions: Record<TrackKey, RowDefinition> = {
     why: "Install the MCP server and run agents from your AI tools",
     links: [{ label: "Set up MCP", href: DOCS_MCP_URL }],
   },
+  mcp_connected: {
+    title: "Connect Claude or ChatGPT",
+    why: "Run agents from your chats",
+    links: [{ label: "Connect", to: "/integrations/mcp" }],
+  },
   teammate_invited: {
     title: "Bring a teammate",
     why: "Share agents and runs with your team",

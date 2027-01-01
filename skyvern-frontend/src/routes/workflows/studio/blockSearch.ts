@@ -205,7 +205,8 @@ export function waitForNodeSettle(
 // "centered" centers the block in the pane and zooms in, which is what Locate
 // needs on the legacy canvas: its header floats *over* the canvas, so a
 // top-anchored target lands underneath it.
-// "full-width" shows the block in its whole width from its top edge, where its first fields are, also on a phone.
+// "full-width" fits the block's width and anchors its top unless that would
+// cut off the account field.
 export type FocusFraming = "top-anchored" | "centered" | "full-width";
 
 export type FocusBlockDeps = {
@@ -218,6 +219,10 @@ export type FocusBlockDeps = {
   // Measured per call, never assumed: the legacy header collapses, expands, and
   // animates between the two, so a fixed offset would be wrong most of the time.
   getPaneTopInset?: () => number;
+  // Offsets from the block's top edge in canvas pixels.
+  getAccountFieldBounds?: (
+    nodeId: string,
+  ) => { top: number; bottom: number } | null;
   framing?: FocusFraming;
   viewportZoom: number;
   duration: number;
@@ -273,20 +278,28 @@ function fullWidthViewport(
   width: number,
 ): { x: number; y: number; zoom: number } | null {
   const internal = deps.getInternalNode(node.id);
+  const paneHeight = deps.getPaneHeight?.() ?? 0;
   const viewport = startAnchoredViewport({
-    pane: { width: deps.getPaneWidth(), height: deps.getPaneHeight?.() ?? 0 },
+    pane: { width: deps.getPaneWidth(), height: paneHeight },
     bounds: {
       ...position,
       width,
       height: internal?.measured?.height ?? node.measured?.height ?? 0,
     },
   });
-  return (
-    viewport && {
-      ...viewport,
-      y: viewport.y + Math.max(deps.getPaneTopInset?.() ?? 0, 0),
-    }
-  );
+  if (!viewport) return null;
+  const topInset = Math.max(deps.getPaneTopInset?.() ?? 0, 0);
+  const y = viewport.y + topInset;
+  const field = deps.getAccountFieldBounds?.(node.id);
+  if (
+    !field ||
+    y + (position.y + field.bottom) * viewport.zoom <=
+      paneHeight - START_ANCHOR_TOP_PX
+  )
+    return { ...viewport, y };
+  const bandCenterY = topInset + (paneHeight - topInset) / 2;
+  const fieldCenterY = position.y + (field.top + field.bottom) / 2;
+  return { ...viewport, y: bandCenterY - fieldCenterY * viewport.zoom };
 }
 
 // Horizontally centers the block but anchors its TOP edge at the

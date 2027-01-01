@@ -113,10 +113,21 @@ export function usePickerConnection({
     picked,
     // For each account in the list: the select reports a change only, not that a person chose the same one again.
     itemProps: {
-      onPointerUp: picked,
-      onClick: picked,
-      onKeyDown: ({ key: pressed }: { key: string }) => {
-        if (pressed === "Enter" || pressed === " ") picked();
+      onPointerUp: (event: React.PointerEvent) => {
+        if (event.pointerType === "mouse" && !event.defaultPrevented) picked();
+      },
+      onClick: (event: React.MouseEvent) => {
+        if (!event.defaultPrevented) picked();
+      },
+      onKeyDown: (event: React.KeyboardEvent) => {
+        if (event.defaultPrevented) return;
+        if (event.key === "Enter") picked();
+        // Radix runs next and prevents Space only when it selects an item.
+        if (event.key === " ") {
+          queueMicrotask(() => {
+            if (event.defaultPrevented) picked();
+          });
+        }
       },
     },
     // No automatic change now.

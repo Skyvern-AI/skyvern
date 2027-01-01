@@ -26,6 +26,7 @@ class FakeWorkflowRunContext:
         self.secrets = secrets or {}
         self.login_identifier_secret_ids: set[str] = set()
         self.username_secret_ids: set[str] = set()
+        self.inherited_secret_input_placeholders: frozenset[str] = frozenset()
         self._platform_smtp_secret_ids: dict[str, str] = {}
         self.include_secrets_in_templates = include_secrets_in_templates
         self.blocks_metadata: dict[str, dict[str, Any]] = {
@@ -102,3 +103,4 @@ class FakeWorkflowRunContext:
     mask_secrets_in_data = WorkflowRunContext.mask_secrets_in_data
     mask_secrets_in_output = WorkflowRunContext.mask_secrets_in_output
     secrets_hidden_in_output = WorkflowRunContext.secrets_hidden_in_output
+    with_secret_inputs = WorkflowRunContext.with_secret_inputs

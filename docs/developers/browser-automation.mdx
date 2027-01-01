@@ -127,7 +127,7 @@ const answer = await page.prompt("Classify this support ticket as billing, bug o
 ```
 </CodeGroup>
 
-Use `validate` for yes/no checks. It returns a plain boolean. `act` performs one action per call; for a multi-step goal, make several calls or use [`page.agent`](#hand-a-goal-to-the-agent).
+Use `validate` for yes/no checks. It returns a plain boolean, where `False` means the check ran and the answer is no; when the check can't run or doesn't finish, the call raises instead. `act` performs one action per call; for a multi-step goal, make several calls or use [`page.agent`](#hand-a-goal-to-the-agent).
 
 ## Mix selectors and AI
 

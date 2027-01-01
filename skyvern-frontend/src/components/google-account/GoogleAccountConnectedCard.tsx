@@ -131,15 +131,16 @@ function AccountForm({
 }
 
 export function GoogleAccountConnectedCard() {
-  const { openId, shownId, close } = useConnectedAccountStore();
+  const { openId, shownId, leaving, close } = useConnectedAccountStore();
   const { credentials, isFetching, isSuccess, error, renameCredentialAsync } =
     useGoogleOAuthCredentials({ includeEmail: true, enabled: openId !== null });
   const credential = credentials.find((item) => item.id === openId);
   const modalOpen = useSyncExternalStore(subscribeToModal, isModalOpen);
-  // The card comes after a dialog that is open. Once it is there, it stays.
+  // The card waits for an open dialog, and for a sign-in that is about to take the page. Once it is there, it stays.
   useEffect(() => {
-    if (!modalOpen) useConnectedAccountStore.setState({ shownId: openId });
-  }, [modalOpen, openId]);
+    if (!modalOpen && leaving === 0)
+      useConnectedAccountStore.setState({ shownId: openId });
+  }, [modalOpen, leaving, openId]);
   const shown = openId !== null && shownId === openId;
   const phone = useIsBelowMd();
   const [offset, setOffset] = useState(0);

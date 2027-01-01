@@ -5,9 +5,11 @@ import csv
 import io
 import json
 import os
+import re
 import shutil
 import tempfile
 import time
+from collections.abc import Callable, Iterable
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, ClassVar, Literal, cast
@@ -46,7 +48,11 @@ from skyvern.forge.sdk.utils.pdf_parser import (
     validate_pdf_file,
 )
 from skyvern.forge.sdk.utils.tesseract_languages import DEFAULT_FLAT_FILL_OCR_LANGUAGES
-from skyvern.forge.sdk.workflow.context_manager import WorkflowRunContext
+from skyvern.forge.sdk.workflow.context_manager import (
+    RANDOM_SECRET_ID_PREFIX,
+    WorkflowRunContext,
+    secret_input_placeholders,
+)
 from skyvern.forge.sdk.workflow.loop_download_filter import filter_downloaded_files_for_current_iteration
 from skyvern.forge.sdk.workflow.models._jinja import render_templates_in_json_value
 from skyvern.forge.sdk.workflow.models.block import (
@@ -117,6 +123,23 @@ def _flat_value_band_px(position: str, anchor: FlatPdfAnchor, scale_y: float, fo
     return baseline_px - ascent_px, baseline_px + descent_px
 
 
+def _holds_placeholder_piece(texts: list[str], secret_inputs: frozenset[str]) -> bool:
+    """Whether a Secret input's placeholder was changed, or split over several fields such as the boxes of a date."""
+
+    def plain(text: str) -> str:
+        return re.sub(r"[\W_]", "", text)
+
+    pieces = [plain(text) for text in texts]
+    joined = {"".join(pieces[i:j]) for i in range(len(pieces)) for j in range(i + 1, i + 9)}
+    # MM, DD, and YY are the shortest boxes that one value fills together, so a split has six letters or more.
+    return any(RANDOM_SECRET_ID_PREFIX in text.lower() for text in texts) or any(
+        name.removeprefix(RANDOM_SECRET_ID_PREFIX) in text
+        or (len(text) >= 6 and plain(name).lower().startswith(text.lower()))
+        for name in secret_inputs
+        for text in joined
+    )
+
+
 @dataclass(frozen=True)
 class PdfFieldInventory:
     name: str
@@ -146,6 +169,8 @@ class FlatPlacement:
     anchor: FlatPdfAnchor
     value: str
     position: str
+    # The model's own text, where `value` holds a Secret input. The block's output shows this one.
+    output_value: str | None = None
 
 
 @dataclass(frozen=True)
@@ -473,6 +498,31 @@ class PdfFillBlock(Block):
             )
         return parsed
 
+    def _check_secret_inputs(self, answers: Iterable[Any], workflow_run_context: WorkflowRunContext) -> None:
+        secret_inputs = secret_input_placeholders(workflow_run_context)
+        if not secret_inputs:
+            return
+        named = False
+        rests: list[str] = []
+        for answer in answers:
+            rest = str(answer)
+            for name in workflow_run_context.find_embedded_placeholder_tokens(rest):
+                named = named or name in secret_inputs
+                rest = rest.replace(name, " ", 1)
+            rests.append(rest)
+        changed = _holds_placeholder_piece(rests, secret_inputs)
+        # The agent's model could read the filled PDF or send it to any address.
+        if self._agent_smtp_isolation and (named or changed):
+            raise ValueError(
+                "An Agent block started this step, so it can't put a Secret input into the PDF. "
+                "Use a separate PDF Fill block."
+            )
+        if changed:
+            raise ValueError(
+                "A Secret input can only be written as a whole, and its placeholder was split or changed. "
+                "No PDF was saved. If the form has several boxes for this value, use one Secret input for each box."
+            )
+
     @staticmethod
     def _checked_state(allowed_values: list[str]) -> str | None:
         for value in allowed_values:
@@ -494,6 +544,7 @@ class PdfFillBlock(Block):
         self,
         raw_response: dict[str, Any],
         inventory: dict[str, PdfFieldInventory],
+        reveal: Callable[[Any], Any] = lambda answer: answer,
     ) -> tuple[dict[str, str], list[dict[str, Any]]]:
         raw_fields = raw_response.get("fields")
         if not isinstance(raw_fields, dict):
@@ -501,12 +552,13 @@ class PdfFillBlock(Block):
 
         sanitized: dict[str, str] = {}
         skipped: list[dict[str, Any]] = []
-        for field_name, value in raw_fields.items():
+        for field_name, answer in raw_fields.items():
             if field_name not in inventory:
-                skipped.append({"field_name": field_name, "reason": "Field is not present in the PDF", "value": value})
+                skipped.append({"field_name": field_name, "reason": "Field is not present in the PDF", "value": answer})
                 continue
 
             field = inventory[field_name]
+            value = reveal(answer)
             if field.field_type == "checkbox":
                 checked_state = self._checked_state(field.allowed_values)
                 value_str = str(value).strip().lower()
@@ -514,7 +566,7 @@ class PdfFillBlock(Block):
                 wants_unchecked = value is False or value_str in {"false", "no", "n", "0", "off", "/off", "unchecked"}
                 if wants_checked and not checked_state:
                     skipped.append(
-                        {"field_name": field_name, "reason": "Checkbox has no known checked state", "value": value}
+                        {"field_name": field_name, "reason": "Checkbox has no known checked state", "value": answer}
                     )
                     continue
                 if wants_checked:
@@ -527,7 +579,7 @@ class PdfFillBlock(Block):
                 if allowed:
                     sanitized[field_name] = allowed
                     continue
-                skipped.append({"field_name": field_name, "reason": "Invalid checkbox value", "value": value})
+                skipped.append({"field_name": field_name, "reason": "Invalid checkbox value", "value": answer})
                 continue
 
             if field.field_type in {"radio", "choice"}:
@@ -541,7 +593,7 @@ class PdfFillBlock(Block):
                         {
                             "field_name": field_name,
                             "reason": "Value is not one of the allowed options",
-                            "value": value,
+                            "value": answer,
                             "allowed_values": field.allowed_values,
                         }
                     )
@@ -722,6 +774,7 @@ class PdfFillBlock(Block):
     def _sanitize_placements(
         raw_response: dict[str, Any],
         anchors: list[FlatPdfAnchor],
+        reveal: Callable[[Any], Any] = lambda answer: answer,
     ) -> tuple[list[FlatPlacement], list[dict[str, Any]]]:
         raw_placements = raw_response.get("placements")
         if not isinstance(raw_placements, list):
@@ -747,9 +800,10 @@ class PdfFillBlock(Block):
             if anchor_id in used_anchor_ids:
                 skipped.append({"anchor_id": anchor_id, "reason": "Duplicate placement for the same anchor"})
                 continue
-            value = item.get("value")
+            answer = item.get("value")
+            value = reveal(answer)
             if not isinstance(value, str) or not value.strip():
-                skipped.append({"anchor_id": anchor_id, "reason": "Missing or empty value", "value": value})
+                skipped.append({"anchor_id": anchor_id, "reason": "Missing or empty value", "value": answer})
                 continue
             try:
                 value.encode("latin-1")
@@ -758,7 +812,7 @@ class PdfFillBlock(Block):
                     {
                         "anchor_id": anchor_id,
                         "reason": "Value contains characters the flat-PDF overlay font cannot render",
-                        "value": value,
+                        "value": answer,
                     }
                 )
                 continue
@@ -766,7 +820,14 @@ class PdfFillBlock(Block):
             if position not in ("right", "below"):
                 position = "right"
             used_anchor_ids.add(anchor_id)
-            placements.append(FlatPlacement(anchor=anchor, value=value.strip(), position=position))
+            placements.append(
+                FlatPlacement(
+                    anchor=anchor,
+                    value=value.strip(),
+                    position=position,
+                    output_value=None if value == answer else str(answer).strip(),
+                )
+            )
         return placements, skipped
 
     @staticmethod
@@ -944,7 +1005,7 @@ class PdfFillBlock(Block):
                         overflow_records.append(
                             {
                                 "anchor_id": placement.anchor.anchor_id,
-                                "value": resolved.value,
+                                "value": placement.output_value or resolved.value,
                                 "reason": "Placement overflowed the available space; value may overlap adjacent content",
                             }
                         )
@@ -1145,6 +1206,8 @@ class PdfFillBlock(Block):
             fill_mode = "acroform" if inventory else "flat_overlay"
             skipped_fields: list[dict[str, Any]] = []
             overflowed_placements: list[dict[str, Any]] = []
+            reveal = workflow_run_context.with_secret_inputs
+            writes_secret_input = False
             try:
                 output_path = self._output_path(workflow_run_id, workflow_run_block_id)
                 if inventory:
@@ -1154,7 +1217,10 @@ class PdfFillBlock(Block):
                         workflow_run_block_id,
                         organization_id,
                     )
-                    fields, skipped_fields = self._sanitize_mapping(raw_mapping, inventory)
+                    proposed_fields = raw_mapping.get("fields")
+                    answers = proposed_fields if isinstance(proposed_fields, dict) else {}
+                    self._check_secret_inputs(answers.values(), workflow_run_context)
+                    fields, skipped_fields = self._sanitize_mapping(raw_mapping, inventory, reveal)
                     if not fields:
                         skipped_summary = "; ".join(
                             f"{item.get('field_name')}: {item.get('reason')}" for item in skipped_fields[:5]
@@ -1168,7 +1234,12 @@ class PdfFillBlock(Block):
                             f"Skipped: {skipped_summary or 'no fields proposed'}",
                             output_parameter_value={"fields": {}, "skipped_fields": skipped_fields},
                         )
+                    placeholders = {
+                        name: str(answers[name]) for name in fields if reveal(answers[name]) != answers[name]
+                    }
+                    writes_secret_input = bool(placeholders)
                     pdf_bytes = await self._fill_with_skyvern(reader, fields, output_path)
+                    fields = {**fields, **placeholders}
                 else:
                     if len(reader.pages) > FLAT_FILL_MAX_PAGES:
                         return await self._record_failure(
@@ -1194,7 +1265,14 @@ class PdfFillBlock(Block):
                         workflow_run_block_id,
                         organization_id,
                     )
-                    placements, skipped_fields = self._sanitize_placements(raw_placements, anchors)
+                    proposed_placements = raw_placements.get("placements")
+                    self._check_secret_inputs(
+                        [item.get("value") for item in proposed_placements if isinstance(item, dict)]
+                        if isinstance(proposed_placements, list)
+                        else [],
+                        workflow_run_context,
+                    )
+                    placements, skipped_fields = self._sanitize_placements(raw_placements, anchors, reveal)
                     if not placements:
                         skipped_summary = "; ".join(
                             f"{item.get('anchor_id')}: {item.get('reason')}" for item in skipped_fields[:5]
@@ -1208,7 +1286,10 @@ class PdfFillBlock(Block):
                             f"Skipped: {skipped_summary or 'no placements proposed'}",
                             output_parameter_value={"fields": {}, "skipped_fields": skipped_fields},
                         )
-                    fields = {placement.anchor.text: placement.value for placement in placements}
+                    fields = {
+                        placement.anchor.text: placement.output_value or placement.value for placement in placements
+                    }
+                    writes_secret_input = any(placement.output_value for placement in placements)
                     pdf_bytes = await self._fill_flat_overlay(
                         reader,
                         placements,
@@ -1217,12 +1298,22 @@ class PdfFillBlock(Block):
                         overflow_records=overflowed_placements,
                     )
             except Exception as e:
+                reason = str(e)
+                if writes_secret_input:
+                    # pypdf's error can quote the text that it was given.
+                    reason = "The PDF could not be written. The file may be damaged. Try another copy of it."
+                    LOG.warning(
+                        "PdfFillBlock failed to write the PDF",
+                        workflow_run_id=workflow_run_id,
+                        workflow_run_block_id=workflow_run_block_id,
+                        error_type=type(e).__name__,
+                    )
                 return await self._record_failure(
                     workflow_run_context,
                     workflow_run_id,
                     workflow_run_block_id,
                     organization_id,
-                    f"PDF Fill failed: {str(e)}",
+                    f"PDF Fill failed: {reason}",
                 )
 
             artifact_uri, artifact_url = await self._upload_pdf_artifact(
