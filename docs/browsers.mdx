@@ -138,7 +138,7 @@ Use a session when you need a browser right now. Use a profile when you want to 
     | Parameter | Values |
     |---|---|
     | `timeout` | Minutes, 5 to 240. Default 60. Larger values are capped at 240. |
-    | `proxy_location` | A country, such as `RESIDENTIAL` (US). See [Proxies and geo-targeting](/developers/production#proxies-and-geo-targeting) for the list. |
+    | `proxy_location` | A country, such as `RESIDENTIAL` (US), or a city. See [Proxies and geo-targeting](/developers/production#proxies-and-geo-targeting) for the list. |
     | `egress_route_id` | Leave through a proxy of your own that Skyvern enrolled for your organization, instead of a Skyvern region (Skyvern Cloud only). Can't be combined with `proxy_location` or `proxy_session_id`. |
     | `browser_type` | `chrome`, `msedge` or `stealth-chromium`. If you omit it, Skyvern picks a managed default that may not be Chrome. |
     | `extensions` | `ad-blocker`, `captcha-solver` (Skyvern Cloud only; the app marks it **Enterprise**) |
