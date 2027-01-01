@@ -18,7 +18,7 @@ from skyvern.forge.sdk.api.llm.api_handler_factory import (
 )
 from skyvern.forge.sdk.api.llm.config_registry import LLMConfigRegistry
 from skyvern.forge.sdk.api.llm.custom_llm_registry import prepare_org_llm_runtime
-from skyvern.forge.sdk.employees.prompt import quoted
+from skyvern.forge.sdk.employees.questions import one_line, quoted
 from skyvern.forge.sdk.schemas.employees import (
     LastChange,
     LineChange,
@@ -56,7 +56,7 @@ def _handler() -> LLMAPIHandler:
     return get_org_aware_primary_llm_api_handler(default=default)
 
 
-async def _ask(organization_id: str, prompt_name: str, read: Callable[[object], _T], **values: str | bool) -> _T:
+async def ask_model(organization_id: str, prompt_name: str, read: Callable[[object], _T], **values: str | bool) -> _T:
     try:
         async with asyncio.timeout(45):
             await prepare_org_llm_runtime(app.DATABASE, organization_id)
@@ -65,7 +65,7 @@ async def _ask(organization_id: str, prompt_name: str, read: Callable[[object], 
             return read(answer)
     except Exception as error:
         LOG.warning(
-            "Could not get an answer about employee responsibilities",
+            "Could not get an answer about what somebody typed to or about an employee",
             prompt_name=prompt_name,
             organization_id=organization_id,
             error_type=type(error).__name__,
@@ -83,7 +83,7 @@ async def understand(organization_id: str, description: str, first_name: str) ->
         ]
         return understood
 
-    return await _ask(
+    return await ask_model(
         organization_id,
         "employee-responsibilities-from-description",
         read,
@@ -100,7 +100,7 @@ async def suggest(employee: StoredEmployee, request: SuggestRequest) -> Suggesti
         changes = _real_changes(result.changes, request.lines)
         return Suggestion(changes=changes, said=_said(changes, result.answer, first_name))
 
-    return await _ask(
+    return await ask_model(
         employee.organization_id,
         "employee-responsibilities-change",
         read,
@@ -112,10 +112,6 @@ async def suggest(employee: StoredEmployee, request: SuggestRequest) -> Suggesti
         training=employee.status == "training",
         no_task=not any(line.heading == "does" for line in request.lines),
     )
-
-
-def one_line(text: str) -> str:
-    return " ".join(text.split())
 
 
 def _heading_names(first_name: str) -> dict[LineHeading, str]:

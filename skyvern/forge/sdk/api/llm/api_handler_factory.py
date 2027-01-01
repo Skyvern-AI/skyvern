@@ -484,10 +484,11 @@ VISION_FALLBACK_PROMPT_NAMES = {
 }
 # Prompts that carry a document's content: OCR of a page image, parsed file text, a PDF to split or fill,
 # the text prompt block that workflows hand parsed file text to, an email that a prompt reads, and what
-# somebody types about the work of an AI employee.
+# somebody types to an AI employee or about their work.
 DOCUMENT_CONTENT_PROMPT_NAMES = frozenset(
     {
         "email-filter-daily-summary",
+        "employee-question-answer",
         "employee-responsibilities-change",
         "employee-responsibilities-from-description",
         "extract-forwarding-identifier",

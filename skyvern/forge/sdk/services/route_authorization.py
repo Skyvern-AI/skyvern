@@ -211,6 +211,7 @@ ROUTE_ACTIONS: Mapping[str, str] = {
     "skyvern.forge.sdk.routes.email_forwarding.revoke_forwarding_address": "email_forwarding.delete",
     "skyvern.forge.sdk.routes.email_forwarding.rotate_email_config_secret": "email_forwarding_config.rotate_secret",
     "skyvern.forge.sdk.routes.email_forwarding.rotate_forwarding_address": "email_forwarding.update",
+    "skyvern.forge.sdk.routes.employees.answer_employee_question": "employee.use",
     "skyvern.forge.sdk.routes.employees.archive_employee": "employee.use",
     "skyvern.forge.sdk.routes.employees.change_employee": "employee.use",
     "skyvern.forge.sdk.routes.employees.get_employee": "employee.read",

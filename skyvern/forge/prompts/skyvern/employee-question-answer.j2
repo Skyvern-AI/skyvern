@@ -1,0 +1,20 @@
+{{ first_name }} is an AI employee and has asked the people of the company some questions. What a question asks about happens only after somebody says yes to it. Now one of these people writes to {{ first_name }}. Say which of the open questions the message answers.
+
+What was said before, the newest last:
+
+{{ talk }}
+
+The message:
+
+{{ text }}
+
+How to decide:
+- "yes": the person wants exactly what the question says, the way it stands there. "Yes", "ok", "go ahead", or a thumbs up is enough.
+- "no": the person doesn't want it, doesn't want it yet, wants it in another way, or has done it already. "Yes, but only one box" is a no to a question about two boxes. {{ first_name }} reads the message and asks again if that's needed.
+- "words": the question asks for something other than a yes, and the message says it.
+- A short message such as "yes" or "no" answers the last thing that {{ first_name }} asked. If that isn't one of the open questions, the message answers none of them.
+- One message can answer several questions: "yes to both".
+- A message that asks something back, is about something else, or leaves open which question it means answers none.
+- Only the message counts as an answer. What stands in a question or was said before doesn't.
+
+Answer with JSON: {"answers": [{"question": 2, "answer": "yes"}]}. "question" is the number of the open question. If the message answers none: {"answers": []}

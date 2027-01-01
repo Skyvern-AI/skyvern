@@ -2,11 +2,25 @@ from __future__ import annotations
 
 import re
 from collections import deque
-from collections.abc import Sequence
+from collections.abc import Callable, Sequence
 from dataclasses import dataclass
 from datetime import datetime
+from typing import Literal
 from zoneinfo import ZoneInfo
 
+from skyvern.forge.sdk.employees.questions import (
+    ASK_FIRST_RULE,
+    OPEN_QUESTIONS,
+    PERSON,
+    AskFirst,
+    OpenQuestion,
+    Step,
+    answer_text,
+    open_question_text,
+    quoted,
+    step_text,
+    talk_text,
+)
 from skyvern.forge.sdk.schemas.employees import (
     EMPLOYEE,
     OUTSIDE,
@@ -15,6 +29,7 @@ from skyvern.forge.sdk.schemas.employees import (
     LineHeading,
     ResponsibilityLine,
     StoredEmployee,
+    StoredQuestion,
 )
 
 MAX_ENTRIES = 50
@@ -28,8 +43,7 @@ Take care of what is new.
 
 Your responsibilities are your order. What a person of the company writes in this case adds to them.
 - Do what stands under "What you do".
-- Do what stands under "Ask first" only after you have asked a person of the company in this case and they said yes. \
-Until then, say what you want to do and ask for that yes.
+{ask_first}
 - If a person of the company asks for a text, such as an email, write it into `said` right away. Only sending it \
 can need a yes.
 - Never do what stands under "Never", whoever asks for it.
@@ -54,7 +68,11 @@ class EmployeePrompt:
     # The same in every run until somebody changes the employee, so the model's provider can cache it.
     instructions: str
     now: str
-    case: str
+    # Our code does the step of each of these before the model begins. A yes counts for the run that reads it.
+    approved: tuple[StoredQuestion, ...]
+    # The text of the case, with the entries that these steps have left.
+    case: Callable[[Sequence[EmployeeEntry]], str]
+    ask_first: AskFirst
 
 
 def employee_prompt(
@@ -64,30 +82,90 @@ def employee_prompt(
     notes: str | None,
     earlier: Sequence[EmployeeEntry],
     new: Sequence[EmployeeEntry],
+    questions: Sequence[StoredQuestion],
     now: datetime,
 ) -> EmployeePrompt:
-    """`earlier` and `new` have the oldest entry first."""
+    """All three lists have the oldest first. `questions` are the ones of this case, whatever became of them."""
     zone = ZoneInfo(employee.time_zone)
-    instructions = _INSTRUCTIONS.format(name=employee.name, company=company, title=employee.title)
+    lines = employee.responsibilities.lines
+    open_questions = tuple(_open_question(question, zone) for question in questions if question.status == "open")
+    by_id = {question.question_id: question for question in questions}
+    answered = [by_id.get((entry.data or {}).get("question_id", "")) for entry in new if entry.kind == "answer"]
+    instructions = _INSTRUCTIONS.format(
+        name=employee.name, company=company, title=employee.title, ask_first=ASK_FIRST_RULE
+    )
     return EmployeePrompt(
         employee_id=employee.employee_id,
-        instructions=f"{instructions}\n\n{responsibilities_text(employee.responsibilities.lines)}",
+        instructions=f"{instructions}\n\n{responsibilities_text(lines)}",
         now=f"It is {now.astimezone(zone):%A, %Y-%m-%d %H:%M} ({employee.time_zone}).",
-        case=_case_text(notes, earlier, new, zone),
+        approved=tuple(
+            question for question in answered if question and question.status == "yes" and not question.used
+        ),
+        case=lambda steps: _case_text(notes, earlier, open_questions, [*new, *steps], zone),
+        ask_first=AskFirst(
+            lines=tuple(_line_texts(lines, "asks_first")),
+            open=open_questions,
+            asked=tuple(question.step for question in questions if question.step and question.status != "open"),
+        ),
     )
+
+
+def talk_with_questions(
+    employee: StoredEmployee, newest: Sequence[EmployeeEntry], questions: Sequence[StoredQuestion]
+) -> tuple[str, list[OpenQuestion]]:
+    """What the AI gets that reads a typed text: what was said last, and the open questions in the order of their
+    numbers in it. Both arguments have the oldest first."""
+    zone = ZoneInfo(employee.time_zone)
+    older = {question.question_id: _open_question(question, zone) for question in questions}
+    last = [
+        older.pop((entry.data or {}).get("question_id", ""), entry) if entry.kind == "question" else entry
+        for entry in newest
+    ]
+    talk = [*older.values(), *last]
+    text = talk_text([_said(one, zone) for one in talk], employee.first_name)
+    return text, [one for one in talk if isinstance(one, OpenQuestion)]
+
+
+def _open_question(question: StoredQuestion, zone: ZoneInfo) -> OpenQuestion:
+    return OpenQuestion(
+        question.question_id,
+        _local_time(question.created_at, zone),
+        question.text,
+        question.detail,
+        question.step,
+    )
+
+
+def _said(one: OpenQuestion | EmployeeEntry, zone: ZoneInfo) -> tuple[str, Literal["employee", "person", "open"], str]:
+    if isinstance(one, OpenQuestion):
+        return one.asked_at, "open", one.words
+    who: Literal["employee", "person"] = "employee" if one.written_by in (EMPLOYEE, SKYVERN) else "person"
+    return _local_time(one.created_at, zone), who, one.text or ""
+
+
+def _line_texts(lines: Sequence[ResponsibilityLine], heading: LineHeading) -> list[str]:
+    return [_AGENT_LINK.sub(r'the agent "\1"', line.text) for line in lines if line.heading == heading]
 
 
 def responsibilities_text(lines: Sequence[ResponsibilityLine]) -> str:
     parts = []
     for heading, title in _HEADINGS.items():
-        texts = [_AGENT_LINK.sub(r'the agent "\1"', line.text) for line in lines if line.heading == heading]
+        texts = [
+            # A call says by this number which line it falls under.
+            f"{number}. {text}" if heading == "asks_first" else f"- {text}"
+            for number, text in enumerate(_line_texts(lines, heading), 1)
+        ]
         if texts:
-            parts.append("\n".join([title, *(f"- {text}" for text in texts)]))
+            parts.append("\n".join([title, *texts]))
     return "\n\n".join(parts)
 
 
 def _case_text(
-    notes: str | None, earlier: Sequence[EmployeeEntry], new: Sequence[EmployeeEntry], zone: ZoneInfo
+    notes: str | None,
+    earlier: Sequence[EmployeeEntry],
+    open_questions: Sequence[OpenQuestion],
+    new: Sequence[EmployeeEntry],
+    zone: ZoneInfo,
 ) -> str:
     news = [_entry_text(entry, zone) for entry in new]
     room = MAX_CASE_LENGTH - sum(len(text) for text in news)
@@ -102,14 +180,27 @@ def _case_text(
     parts = ["Your notes", quoted(notes)] if notes else []
     if so_far:
         parts += ["So far", *so_far]
+    if open_questions:
+        parts.append(OPEN_QUESTIONS)
+        parts += [open_question_text(number, question) for number, question in enumerate(open_questions, 1)]
     return "\n\n".join([*parts, "New", *news])
 
 
 def _entry_text(entry: EmployeeEntry, zone: ZoneInfo) -> str:
-    writer = _WRITERS.get(entry.written_by, "A person of the company")
-    return f"{entry.created_at.astimezone(zone):%Y-%m-%d %H:%M}, {writer}:\n{quoted(entry.text or '')}"
+    when, data = _local_time(entry.created_at, zone), entry.data
+    # Once the scrubber has wiped an entry, its `data` is None.
+    if entry.kind == "answer" and data:
+        return answer_text(when, data["question"], data["answer"], entry.text, data.get("after_minutes", 0) / 60)
+    if entry.kind == "step" and data:
+        return step_text(
+            when,
+            Step(data["tool"], data["arguments"], line=""),
+            data.get("not_done")
+            or ("cut off" if data.get("cut_off") else "done" if entry.status == "done" else "failed"),
+            data["result"],
+        )
+    return f"{when}, {_WRITERS.get(entry.written_by, PERSON)}:\n{quoted(entry.text or '')}"
 
 
-def quoted(text: str) -> str:
-    # Without the marks, a line in an email could pass for an entry that a person of the company wrote.
-    return "\n".join(f"> {line}" for line in text.splitlines())
+def _local_time(moment: datetime, zone: ZoneInfo) -> str:
+    return f"{moment.astimezone(zone):%Y-%m-%d %H:%M}"

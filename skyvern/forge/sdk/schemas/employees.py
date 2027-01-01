@@ -4,6 +4,7 @@ from uuid import UUID
 
 from pydantic import AfterValidator, BaseModel, ConfigDict, Field, model_validator
 
+from skyvern.forge.sdk.employees.questions import Step
 from skyvern.forge.sdk.workflow.schedules import as_utc
 
 # Who wrote an entry or saved responsibilities. A person is there with their user id.
@@ -104,7 +105,17 @@ class Employee(_EmployeeFields):
     can_change: bool
 
 
-class EmployeeQuestion(BaseModel):
+class NewQuestion(BaseModel):
+    """What a run asks. The step is the exact call that waits for a yes, and None if the answer is words."""
+
+    text: str
+    detail: str | None
+    yes_label: str | None
+    link_label: str | None
+    step: Step | None
+
+
+class _QuestionFields(BaseModel):
     question_id: str
     employee_id: str
     case_id: str
@@ -113,13 +124,30 @@ class EmployeeQuestion(BaseModel):
     detail: str | None
     yes_label: str | None
     link_label: str | None
-    step: dict[str, Any] | None
     status: Literal["open", "yes", "no", "answered", "expired", "replaced"]
-    can_answer: bool
     created_at: UTCDatetime
     expires_at: UTCDatetime | None
     answered_by: str | None
     answered_at: UTCDatetime | None
+
+
+class StoredQuestion(_QuestionFields):
+    organization_id: str
+    step: Step | None
+    # A yes counts once. It's used from right before its step runs, or when it's over.
+    used: bool
+
+
+class ShownStep(BaseModel):
+    tool: str
+    arguments: dict[str, Any]
+
+
+class EmployeeQuestion(_QuestionFields):
+    """A question as a page gets it."""
+
+    step: ShownStep | None
+    can_answer: bool
 
 
 class EmployeeCase(BaseModel):
@@ -170,8 +198,8 @@ class ChangeEmployeeRequest(BaseModel):
     name: str | None = None
     title: str | None = None
     picture_key: str | None = None
-    monthly_budget_credits: int | None = None
-    reminder_minutes: int | None = None
+    monthly_budget_credits: Annotated[int, Field(ge=0)] | None = None
+    reminder_minutes: Annotated[int, Field(gt=0)] | None = None
     cancel_minutes: int | None = None
     time_zone: str | None = None
     signature_says_ai: bool | None = None
@@ -220,8 +248,15 @@ class Suggestion(BaseModel):
 
 
 class MessageRequest(BaseModel):
+    """With `question_id`, the text answers this question."""
+
     text: str
     client_id: UUID
+    question_id: str | None = None
+
+
+class AnswerRequest(BaseModel):
+    answer: Literal["yes", "no"]
 
 
 class EmployeesResponse(BaseModel):

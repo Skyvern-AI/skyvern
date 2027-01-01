@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 import asyncio
-from typing import Any
+from typing import Any, Literal
 from uuid import uuid4
 
 import structlog
@@ -14,9 +14,12 @@ from skyvern.forge.sdk.core import skyvern_context
 from skyvern.forge.sdk.core.permissions.permission_checker_factory import PermissionCheckerFactory
 from skyvern.forge.sdk.core.run_submission_gate import run_submission_slot
 from skyvern.forge.sdk.db.enums import WorkflowRunTriggerType
+from skyvern.forge.sdk.db.repositories.employees import AddedEntry
 from skyvern.forge.sdk.employees.agent import organization_of, save_agent
-from skyvern.forge.sdk.employees.responsibilities import one_line, skyverns_line, understand
-from skyvern.forge.sdk.employees.run import CASE_INPUT, EMPLOYEE_INPUT
+from skyvern.forge.sdk.employees.prompt import talk_with_questions
+from skyvern.forge.sdk.employees.questions import answers, one_line, quoted
+from skyvern.forge.sdk.employees.responsibilities import ask_model, skyverns_line, understand
+from skyvern.forge.sdk.employees.run import CASE_INPUT, EMPLOYEE_INPUT, wait_for_budget
 from skyvern.forge.sdk.schemas.employees import (
     EMPLOYEE,
     OUTSIDE,
@@ -33,12 +36,14 @@ from skyvern.forge.sdk.schemas.employees import (
     ResponsibilityLine,
     SaveResponsibilitiesRequest,
     StoredEmployee,
+    StoredQuestion,
     TrainRequest,
 )
 from skyvern.forge.sdk.services.request_principal import RequestPrincipal
 from skyvern.forge.sdk.workflow.models.workflow import WorkflowRequestBody
 from skyvern.forge.sdk.workflow.schedules import validate_timezone_name
 from skyvern.services import run_service, workflow_service
+from skyvern.utils.contained_effects import contained_effect
 
 LOG = structlog.get_logger()
 
@@ -92,6 +97,9 @@ async def change(employee: StoredEmployee, request: ChangeEmployeeRequest) -> No
         changes["name"] = one_line(request.name) or employee.name
     if request.title is not None:
         changes["title"] = one_line(request.title) or employee.title
+    changed = employee.model_copy(update=changes)
+    if changed.reminder_minutes >= changed.cancel_minutes:
+        raise HTTPException(422, f"The reminder has to come before {changed.first_name} cancels the task.")
     await app.DATABASE.employees.change_employee(employee, changes)
     try:
         await start_due_cases(employee)
@@ -166,7 +174,25 @@ async def archive(employee: StoredEmployee, principal: RequestPrincipal) -> None
         await run_service.cancel_workflow_run(workflow_run_id, employee.organization_id, audit_actor=principal)
 
 
-async def send_message(employee: StoredEmployee, user_id: str, request: MessageRequest) -> EmployeeEntry:
+async def send_message(
+    employee: StoredEmployee, user_id: str, request: MessageRequest, *, may_answer: bool
+) -> EmployeeEntry:
+    """What the text has become: an answer to something that the employee has asked, or a message."""
+    found = await _what_it_answers(employee, request) if may_answer else []
+    if found:
+        added = await app.DATABASE.employees.answer_in_words(
+            employee,
+            found,
+            user_id,
+            text=request.text,
+            client_id=str(request.client_id),
+            picked=request.question_id is not None,
+        )
+        # One text can answer questions of several cases, and each of them goes on.
+        for one in {one.entry.case_id: one for one in added}.values():
+            await _start_run_for(employee, one)
+        if added:
+            return added[0].entry
     return await wake(
         employee,
         # Erasing one person's data finds their chat by this key (cloud_docs/data-retention/PER_SUBJECT_ERASURE.md).
@@ -181,6 +207,44 @@ async def send_message(employee: StoredEmployee, user_id: str, request: MessageR
     )
 
 
+async def _what_it_answers(
+    employee: StoredEmployee, request: MessageRequest
+) -> list[tuple[str, Literal["yes", "no", "words"]]]:
+    """The open questions that this text answers, by id. If the person hasn't picked one, an AI finds out, but never the
+    one that works in a run: what it reads there could then write a yes."""
+    employees = app.DATABASE.employees
+    questions = await employees.open_questions(employee.organization_id, [employee.employee_id])
+    if request.question_id:
+        picked = [question for question in questions if question.question_id == request.question_id]
+        return [(question.question_id, "no" if question.step else "words") for question in picked]
+    if not questions or await employees.has_entry(employee, f"message:{request.client_id}"):
+        return []
+    talk, numbered = talk_with_questions(employee, await employees.newest_talk(employee, limit=10), questions)
+    try:
+        found = await ask_model(
+            employee.organization_id,
+            "employee-question-answer",
+            lambda answer: answers(answer, numbered),
+            first_name=employee.first_name,
+            talk=talk,
+            text=quoted(request.text),
+        )
+    except HTTPException:
+        return []
+    return [(question.question_id, said) for question, said in found]
+
+
+async def answer(
+    employee: StoredEmployee, question: StoredQuestion, said: Literal["yes", "no"], user_id: str
+) -> tuple[StoredQuestion, bool]:
+    """The question as it is now, and whether this answer counts. If its run can't start, the answer counts all the
+    same, and the job tries again."""
+    newest, added = await app.DATABASE.employees.answer_question(question, said, user_id)
+    if added:
+        await _start_run_for(employee, added)
+    return newest, added is not None
+
+
 async def wake(
     employee: StoredEmployee,
     *,
@@ -193,7 +257,7 @@ async def wake(
     dedupe_key: str,
 ) -> EmployeeEntry:
     """Put something new into a case, and start a run that reads it. An employee who isn't active reads it later."""
-    entry, is_new, is_active = await app.DATABASE.employees.add_entry(
+    added = await app.DATABASE.employees.add_entry(
         employee,
         case_key=case_key,
         case_kind=case_kind,
@@ -203,18 +267,40 @@ async def wake(
         data=data,
         dedupe_key=dedupe_key,
     )
-    if is_active and (
-        is_new
+    await _start_run_for(employee, added)
+    return added.entry
+
+
+async def _start_run_for(employee: StoredEmployee, added: AddedEntry) -> None:
+    entry = added.entry
+    if added.employee_is_active and (
+        added.is_new
         # The first try may have ended before its run could start.
         or (entry.read_by_run_id is None and not await app.DATABASE.employees.open_run_ids(employee, entry.case_id))
     ):
-        person = None if written_by in (EMPLOYEE, SKYVERN, OUTSIDE) else written_by
+        person = None if entry.written_by in (EMPLOYEE, SKYVERN, OUTSIDE) else entry.written_by
         await _start_run(employee, entry.case_id, created_by=person)
-    return entry
+
+
+async def follow_up_on_questions() -> int:
+    """For the job: cancel what nobody has answered in time, and remind of the rest once, or again a minute later if the
+    email fails. Returns for how many employees there was something to remind of."""
+    employees = app.DATABASE.employees
+    reminders = 0
+    for organization_id, employee_id in await employees.with_due_questions():
+        with contained_effect("follow up on questions", organization_id=organization_id, employee_id=employee_id):
+            employee = await employees.get_employee(organization_id, employee_id)
+            if employee is None or not await app.AGENT_FUNCTION.employees_enabled(organization_id):
+                continue
+            if questions := await employees.take_due_questions(employee):
+                await app.AGENT_FUNCTION.remind_of_employee_questions(employee, questions)
+                await employees.set_reminded(employee, questions)
+                reminders += 1
+    return reminders
 
 
 async def start_due_cases(employee: StoredEmployee | None = None) -> dict[str, int]:
-    """Go on with what has waited for the budget and is due, for one employee or for all."""
+    """Go on with what waits for a run and is due, for one employee or for all."""
     cases = await app.DATABASE.employees.take_due_cases(employee)
     ten_at_once = asyncio.Semaphore(10)
 
@@ -230,7 +316,7 @@ async def start_due_cases(employee: StoredEmployee | None = None) -> dict[str, i
                     await _start_run(owner, case.case_id, created_by=None)
             except Exception:
                 LOG.warning(
-                    "Failed to start an employee's case that waited for the budget",
+                    "Failed to start an employee's case that waits for a run",
                     organization_id=case.organization_id,
                     employee_id=case.employee_id,
                     case_id=case.case_id,
@@ -244,7 +330,7 @@ async def start_due_cases(employee: StoredEmployee | None = None) -> dict[str, i
 
 
 async def _start_run(employee: StoredEmployee, case_id: str, *, created_by: str | None) -> None:
-    if await app.DATABASE.employees.wait_for_budget(employee, case_id):
+    if await wait_for_budget(employee, case_id):
         return
     organization_id = employee.organization_id
     try:
@@ -268,5 +354,5 @@ async def _start_run(employee: StoredEmployee, case_id: str, *, created_by: str 
     except Exception:
         await app.DATABASE.employees.set_case_failed(employee, case_id)
         raise
-    # Not earlier: if this process dies before the run is taken, a case that waited for the budget is still due.
+    # Not earlier: if this process dies before the run is taken, a case that waits for one is still due.
     await app.DATABASE.employees.set_case_working(employee, case_id, run.workflow_run_id)

@@ -2,12 +2,11 @@
 
 from __future__ import annotations
 
-from typing import Any
-
 from skyvern.exceptions import OrganizationNotFound
 from skyvern.forge import app
 from skyvern.forge.sdk.db.enums import WorkflowBuildSource
 from skyvern.forge.sdk.employees.prompt import responsibilities_text
+from skyvern.forge.sdk.employees.questions import ANSWER
 from skyvern.forge.sdk.employees.run import CASE_INPUT, EMPLOYEE_INPUT
 from skyvern.forge.sdk.schemas.employees import StoredEmployee
 from skyvern.forge.sdk.schemas.organizations import Organization
@@ -23,23 +22,6 @@ from skyvern.schemas.workflows import (
     WorkflowStatus,
 )
 from skyvern.utils.templating import literal_text
-
-_ANSWER: dict[str, Any] = {
-    "type": "object",
-    "properties": {
-        "outcome": {"type": "string", "enum": ["done", "nothing_to_do", "could_not"]},
-        "said": {
-            "type": "string",
-            "description": "What you tell the person. They see nothing else that you write. One or two sentences, "
-            "unless they asked for a text.",
-        },
-        "notes": {
-            "type": "string",
-            "description": "What you need to know when this case goes on. At most 1,000 characters. Empty if nothing.",
-        },
-    },
-    "required": ["outcome", "said", "notes"],
-}
 
 _AGENT_FIELDS = (
     "title",
@@ -59,6 +41,8 @@ _STEP_FIELDS = (AgentStepBlockYAML.model_fields.keys() & AgentStepBlock.model_fi
 
 
 def tools_for(employee: StoredEmployee) -> list[str]:
+    # A step waits for a yes only if the model names its line. So a tool that writes to somebody also needs our own code
+    # to check whom it writes to.
     return ["web_search"]
 
 
@@ -85,7 +69,7 @@ def _agent(employee: StoredEmployee) -> WorkflowCreateYAMLRequest:
                     trailing_notes=None,
                     prompt=literal_text(responsibilities_text(employee.responsibilities.lines)),
                     parameter_keys=[EMPLOYEE_INPUT, CASE_INPUT],
-                    data_schema=_ANSWER,
+                    data_schema=ANSWER,
                     max_turns=25,
                     tools=tools_for(employee),
                     model={"model_name": employee.model} if employee.model else None,

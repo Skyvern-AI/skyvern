@@ -538,7 +538,6 @@ RUN_TEXT_COLUMNS: frozenset[str] = frozenset(
         "employee_cases.approved_sender",
         "employee_run_history.text",
         "employee_run_history.data",
-        "employee_run_history.asked_step",
     }
 )
 

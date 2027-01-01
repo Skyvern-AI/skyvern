@@ -158,6 +158,7 @@ if TYPE_CHECKING:
 
     from skyvern.forge.sdk.db.enums import WorkflowRunTriggerType
     from skyvern.forge.sdk.db.models import FolderModel, WorkflowRunModel
+    from skyvern.forge.sdk.employees.budget import Month
     from skyvern.forge.sdk.integrations.action_runners import ActionRunner
     from skyvern.forge.sdk.integrations.catalog import (
         AccountsById,
@@ -166,6 +167,7 @@ if TYPE_CHECKING:
         IntegrationUnavailableReason,
     )
     from skyvern.forge.sdk.schemas.ember import EmberTurnControl
+    from skyvern.forge.sdk.schemas.employees import StoredEmployee, StoredQuestion
     from skyvern.forge.sdk.schemas.persistent_browser_sessions import PersistentBrowserSession
     from skyvern.forge.sdk.schemas.totp_codes import OTPType
     from skyvern.forge.sdk.services.credential.credential_vault_service import CredentialVaultService
@@ -4623,6 +4625,15 @@ class AgentFunction:
         """Whether this person may change, start, pause, or remove an employee that `created_by` trained."""
         del principal, created_by
         return True
+
+    async def remind_of_employee_questions(self, employee: StoredEmployee, questions: Sequence[StoredQuestion]) -> None:
+        """Tell the person who trained this employee, or the account's admins once that person has left it, that these
+        questions wait for an answer. After an error, the next job calls it again."""
+        del employee, questions
+
+    def employee_budget_used_up(self, employee: StoredEmployee, month: Month) -> None:
+        """The budget has just kept a run from starting. The caller doesn't wait for what this does."""
+        del employee, month
 
     async def ember_desktop_machines_enabled(self, organization_id: str | None) -> bool:
         """Whether Ember may author `computer_use` blocks, which run only on the org's desktop machines."""

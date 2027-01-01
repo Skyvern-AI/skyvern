@@ -168,7 +168,7 @@ _SENSITIVE_ENDPOINT_PATTERNS = (
     re.compile(r"^(?:POST|PUT) /(?:api/)?v1/(?:otp-bound/)?credentials(?:/.*)?$"),
     re.compile(r"^(?:GET|POST|PUT|DELETE) /(?:api/)?v1/email-forwarding(?:/.*)?$"),
     # What people and their AI employees write to each other.
-    re.compile(r"^(?:GET|POST|PUT|PATCH) /(?:api/)?v1/employees(?:/.*)?$"),
+    re.compile(r"^(?:GET|POST|PUT|PATCH) /(?:api/)?v1/employee(?:s|-questions)(?:/.*)?$"),
     re.compile(r"^POST /(?:api/)?v1/email/(?:inbound/[^/]+|sns-inbound)$"),
     # Twilio credentials and inbound SMS codes must stay opaque even with malformed bodies.
     re.compile(r"^(?:POST|PUT|PATCH|DELETE) /(?:api/)?v1/(?:integrations/twilio|sms)(?:/.*)?$"),

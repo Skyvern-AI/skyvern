@@ -741,6 +741,8 @@ def create_api_app() -> FastAPI:
             "/api/v1/credentials",
             "/v1/employees",
             "/api/v1/employees",
+            "/v1/employee-questions",
+            "/api/v1/employee-questions",
             "/v1/browser_sessions/external",
             "/v1/triggers",
             "/api/v1/triggers",
