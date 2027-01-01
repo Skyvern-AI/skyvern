@@ -161,9 +161,9 @@ Once you approve, the card in the chat links **Open results**, which opens the *
 | **Inputs** | The input values that run used |
 | **Outcome** | **Waiting**, **Running**, **Completed**, **Failed before acting**, **Unknown, may have acted** or **Canceled** |
 | **Run** | A link to the run, or **Not started** |
-| **Final output** | The output of the run's last block |
+| **Final output** | The output of the run's last block. For a browser block such as **Browser Task** or **Extraction**, only the data it read: its written answer when it read no data, else the names of the files it saved, else blank. |
 
-The table pages 25 rows at a time. **Download CSV** exports every row in the group, not just the page you are on. While runs are still going, **Stop** cancels the ones that haven't finished; confirm with **Stop runs**. Runs that already finished keep their results. The chat's own **Stop** button does not stop these runs, so use **Stop** here or ask Ember to cancel the group.
+The table pages 25 rows at a time. **Download CSV** exports every row in the group, not just the page you are on. A row whose last block is a **Loop** that holds a browser block takes one line per record, each carrying the loop's item in `output:loop_value`, and the item of a loop inside it in `output:loop_value_2`. While runs are still going, **Stop** cancels the ones that haven't finished; confirm with **Stop runs**. Runs that already finished keep their results. The chat's own **Stop** button does not stop these runs, so use **Stop** here or ask Ember to cancel the group.
 
 ## Schedule an agent
 

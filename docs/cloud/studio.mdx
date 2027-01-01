@@ -318,7 +318,7 @@ The trigger fills an input named `email` with the whole email. Blocks read its f
 - An email that a Skyvern **Send email** step sent from the watched mailbox is skipped, so an agent that emails its own inbox doesn't start itself again. To have one agent start another, use an **Agent Trigger** block.
 - Turning it off and on again skips the email that arrived while it was off.
 - The sender and subject are written by whoever sends the email. A filter on them proves nothing about who sent it.
-- With **Include email body** on, the body is stored with each run as an input, and every member who can open the run can read it.
+- With **Include email body** on, the body is stored with each run as an input, and every member who can open the run can read it. `{{ email.body }}` holds the text, and `{{ email.body_incomplete }}` is `true` when that text was shortened, missing or unreadable.
 
 ### Outlook trigger
 
@@ -344,7 +344,7 @@ The trigger fills an input named `email` with the whole email. Blocks read its f
 - If you delete the watched folder and make a new one with the same name, turn the trigger off and on again.
 - If you rename the watched folder, the trigger goes on. To change the trigger or turn it on again after that, delete it and add it again with the new name.
 - The sender and subject are written by whoever sends the email. A filter on them proves nothing about who sent it.
-- With **Include email body** on, the body is stored with each run as an input, and every member who can open the run can read it.
+- With **Include email body** on, the body is stored with each run as an input, and every member who can open the run can read it. `{{ email.body }}` holds the text, and `{{ email.body_incomplete }}` is `true` when that text was shortened, missing or unreadable.
 
 ### SFTP trigger
 
