@@ -287,7 +287,7 @@ def setup_mcp(
             browser_remote_debugging_url=browser_remote_debugging_url,
         )
 
-    if Confirm.ask("Would you like to set up MCP integration for Windsurf?", default=True):
+    if Confirm.ask("Would you like to set up MCP integration for Devin Desktop (formerly Windsurf)?", default=True):
         setup_windsurf(
             api_key=None,
             dry_run=False,

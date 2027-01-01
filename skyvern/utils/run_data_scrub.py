@@ -514,6 +514,12 @@ RUN_TEXT_COLUMNS: frozenset[str] = frozenset(
         "task_generations.llm_response",
         "task_runs.searchable_text",
         "script_fallback_episodes.error_message",
+        "employee_cases.title",
+        "employee_cases.notes",
+        "employee_cases.approved_sender",
+        "employee_run_history.text",
+        "employee_run_history.data",
+        "employee_run_history.asked_step",
     }
 )
 

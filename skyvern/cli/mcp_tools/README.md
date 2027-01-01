@@ -1,6 +1,6 @@
 # Skyvern MCP Server
 
-The Skyvern MCP server gives AI assistants (Claude, Cursor, Windsurf, Codex) full browser control -- clicking, filling forms, extracting data, navigating pages, uploading files, managing workflows, and more. 75+ tools, one server.
+The Skyvern MCP server gives AI assistants (Claude, Cursor, Devin Desktop, Codex) full browser control -- clicking, filling forms, extracting data, navigating pages, uploading files, managing workflows, and more. 75+ tools, one server.
 
 ## Quickstart
 
@@ -36,12 +36,11 @@ claude mcp add-json skyvern '{"type":"http","url":"https://api.skyvern.com/mcp/"
 }
 ```
 
-**Windsurf** (`~/.codeium/windsurf/mcp_config.json`):
+**Devin Desktop**, formerly Windsurf (`~/.config/devin/mcp_config.json`, on Windows `%APPDATA%\devin\mcp_config.json`):
 ```json
 {
   "mcpServers": {
     "skyvern": {
-      "type": "streamable-http",
       "url": "https://api.skyvern.com/mcp/",
       "headers": { "x-api-key": "YOUR_API_KEY" }
     }

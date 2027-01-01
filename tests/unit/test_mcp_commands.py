@@ -658,6 +658,7 @@ def test_discover_switch_targets_finds_claude_code_and_codex(
         "skyvern.cli.mcp_commands._claude_desktop_config_path", lambda: tmp_path / "missing-claude.json"
     )
     monkeypatch.setattr("skyvern.cli.mcp_commands._cursor_config_path", lambda: tmp_path / "missing-cursor.json")
+    monkeypatch.setattr("skyvern.cli.mcp_commands._devin_config_path", lambda: tmp_path / "missing-devin.json")
     monkeypatch.setattr("skyvern.cli.mcp_commands._windsurf_config_path", lambda: tmp_path / "missing-windsurf.json")
     monkeypatch.setattr("skyvern.cli.mcp_commands._codex_config_path", lambda: codex_config)
     monkeypatch.setattr("skyvern.cli.mcp_commands._openclaw_config_path", lambda: openclaw_config)
@@ -675,4 +676,11 @@ def test_discover_switch_targets_finds_claude_code_and_codex(
     assert discovered_by_name["Codex"].entry_key == "skyvern"
     assert discovered_by_name["OpenClaw"].entry_key == "skyvern"
     assert discovered_by_name["OpenClaw"].entry_path == ["mcp", "servers"]
-    assert {name for name, _ in missing} == {"Claude Desktop", "Cursor", "Windsurf", "OpenCode", "Hermes"}
+    assert {name for name, _ in missing} == {
+        "Claude Desktop",
+        "Cursor",
+        "Devin Desktop",
+        "Windsurf",
+        "OpenCode",
+        "Hermes",
+    }
