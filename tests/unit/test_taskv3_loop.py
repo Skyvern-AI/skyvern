@@ -5890,30 +5890,58 @@ def test_perception_store_elides_superseded_handle_reads_and_names_them() -> Non
         EARLIER_PAGE_TEXTS_LINE,
         MORE_PAGE_TEXTS_LINE,
         PAGE_TEXT_LINE,
+        PAGE_TEXT_LINES,
+        UNLISTED_TEXT_LINE,
         _PerceptionStore,
     )
 
     store = _PerceptionStore()
     messages: list[dict[str, Any]] = [{"role": "system", "content": "sys"}, {"role": "user", "content": "goal"}]
-    texts = f"\n{PAGE_TEXT_LINE}'Please fill in every field.'\n{MORE_PAGE_TEXTS_LINE}"
-    first = f"OBSERVE_1 {'x' * 300}{texts}\niframes: none\nref=1 button 'Send'"
+    texts = f"\n{PAGE_TEXT_LINE}'Please fill in every field.'"
+    below = "".join(f"\n{PAGE_TEXT_LINES['below']}'Row {n}'" for n in (3, 4, 5))
+    # After a scroll two of these rows lie on the screen, and an elided observe still says so.
+    reached = f"\n{PAGE_TEXT_LINE}'Row 3'\n{PAGE_TEXT_LINES['on']}'Row 4'"
+    further = f"\n{PAGE_TEXT_LINES['below']}'Row 5'"
+    more = f"\n{MORE_PAGE_TEXTS_LINE}"
+    notes = f"{more}\n{UNLISTED_TEXT_LINE} about 90 characters below the screen"
+    first = f"OBSERVE_1 {'x' * 300}{texts}{below}{notes}\niframes: none\nref=1 button 'Send'"
     _store_round(store, messages, 1, [("observe", "{}", first)])
     messages.append(_tool_msg("click", "click", "clicked #x"))
     sent = f"\n{PAGE_TEXT_LINE}'Sent.'"
-    _store_round(store, messages, 2, [("observe", "{}", f"OBSERVE_2{texts}{sent}")])
+    _store_round(store, messages, 2, [("observe", "{}", f"OBSERVE_2{texts}{sent}{reached}{further}{notes}")])
     _store_round(store, messages, 3, [("observe", "{}", "OBSERVE_3 " + "z" * 300)])
     _store_round(store, messages, 4, [])
     store.compact(messages)
     by_id = {m["tool_call_id"]: m["content"] for m in messages if m.get("role") == "tool"}
     elided = "[superseded observe output elided to bound context]"
-    assert by_id["c1_0"] == f"{elided}{texts}"
+    assert by_id["c1_0"] == f"{elided}{texts}{below}{notes}"
     assert by_id["click"] == "clicked #x"
-    assert by_id["c2_0"] == f"{elided}{sent}\n{EARLIER_PAGE_TEXTS_LINE}\n{MORE_PAGE_TEXTS_LINE}"
+    assert by_id["c2_0"] == f"{elided}{sent}{reached}\n{EARLIER_PAGE_TEXTS_LINE}{notes}"
     assert by_id["c3_0"].startswith("OBSERVE_3")
 
     snapshot = [m.get("content") for m in messages]
     store.compact(messages)
     assert [m.get("content") for m in messages] == snapshot
+
+    # The texts from outside the screen can be a whole page, so the older ones go as older reads do, and only they.
+    for turn in range(5, 10):
+        page = f"{texts}\n{PAGE_TEXT_LINES['below']}'{turn} {'r' * 12_000}'"
+        _store_round(store, messages, turn, [("observe", "{}", f"OBSERVE_{turn}{page}")])
+        store.compact(messages)
+    by_id = {m["tool_call_id"]: m["content"] for m in messages if m.get("role") == "tool"}
+    assert [call_id for call_id, content in by_id.items() if "r" * 12_000 in content] == ["c8_0", "c9_0"]
+    assert by_id["c1_0"] == f"{elided}{texts}{more}"
+
+    # They go before the reads that the agent asked for, which alone fit here.
+    for turn in range(10, 14):
+        rows = f"{turn} {'r' * 9_000}"
+        page = f"OBSERVE_{turn}\n{PAGE_TEXT_LINES['below']}'{rows}'"
+        _store_round(store, messages, turn, [("observe", "{}", page), ("get_html", f'{{"n": {turn}}}', rows)])
+        store.compact(messages)
+    _store_round(store, messages, 14, [])
+    store.compact(messages)
+    by_id = {m["tool_call_id"]: m["content"] for m in messages if m.get("role") == "tool"}
+    assert all("r" * 9_000 in by_id[f"c{turn}_1"] for turn in range(10, 14))
 
 
 def test_perception_store_keeps_unread_latest_round() -> None:

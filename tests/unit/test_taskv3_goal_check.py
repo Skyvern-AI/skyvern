@@ -33,6 +33,7 @@ from skyvern.forge.taskv3.goal_check import (
     run_unlisted_reask,
 )
 from skyvern.forge.taskv3.loop import (
+    PAGE_TEXT_LINES,
     ActivityRecency,
     SubmitWatch,
     ToolResult,
@@ -230,6 +231,15 @@ def test_the_page_read_is_capped() -> None:
 
     assert "p" * 16000 in prompt
     assert "PAGE-TAIL" not in prompt
+
+    # The judge needs the state of the fields, which stands after a page's own texts.
+    rows = "".join(f"\n{PAGE_TEXT_LINES['below']}'Row {n}'" for n in range(1000))
+    field = "ref=1 checkbox 'I agree' checked=false"
+    trail.record(
+        TrailEntry(tool="observe", status="ok", content=f"url=x{rows}\n{field}", perception=True, page_changing=False)
+    )
+    prompt, _ = render_goal_check_prompt("g", trail)
+    assert field in prompt and "Row 0" in prompt and "Row 999" not in prompt
 
 
 _SECRET = "Qz7Wk2Pm9Rt4"

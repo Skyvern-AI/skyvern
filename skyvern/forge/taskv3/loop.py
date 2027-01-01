@@ -1356,11 +1356,12 @@ NO_TOOL_CALL_NUDGE = (
 # compactable tools count: an action tool returns the same string every call, so it never shows the page is unchanged.
 PERCEPTION_STALL_NUDGE_AFTER = 6
 
-# SKY-17222. Read bodies (tools without handles) the model has already seen are retained by SIZE, not
-# count: once they sum past HIGH, the oldest are elided down to LOW in one rewrite (an epoch). HIGH is
-# the previous ceiling (two get_html windows, `tools.HTML_MAX_CHARS` each), so the worst case does not
-# move. Between epochs the transcript only grows at the end, which is what a provider prefix cache
-# needs: it hits only when the whole previous request is a byte prefix of the next one.
+# SKY-17222. Read bodies (tools without handles) the model has already seen, and the texts with a place that
+# an elided observe still shows, are retained by SIZE, not count: once they sum past HIGH, the oldest are
+# elided down to LOW in one rewrite (an epoch). HIGH is the previous ceiling (two get_html windows,
+# `tools.HTML_MAX_CHARS` each), so the worst case does not move. Between epochs the transcript only grows at
+# the end, which is what a provider prefix cache needs: it hits only when the whole previous request is a
+# byte prefix of the next one.
 PERCEPTION_RETAIN_CHARS_LOW = 20_000
 PERCEPTION_RETAIN_CHARS_HIGH = 2 * PERCEPTION_RETAIN_CHARS_LOW
 # However large they are, the newest reads the model has seen that an epoch keeps: two paged windows.
@@ -2714,6 +2715,8 @@ OBSERVE_SUMMARY_FIELDS = frozenset(
         "text_dropped",
         "short_texts_listed",
         "short_text_chars",
+        "more_text_chars",
+        "unlisted_text_chars",
         "hidden_listed",
         "hidden_dropped",
         "hidden_dropped_off_canvas",
@@ -4318,9 +4321,22 @@ def _read_label(tool_name: str, args_key: str) -> str:
 
 
 _COMPACTED_PREFIX = "[superseded "
-# How `observe` starts a line that quotes a text of the page, and the line that says it left some out.
+# How `observe` starts a line that quotes a text of the page, and the lines that say it left some out.
 PAGE_TEXT_LINE = "text: "
 MORE_PAGE_TEXTS_LINE = "note: the page shows more short texts than are listed here"
+UNLISTED_TEXT_LINE = "note: the page has text that is not listed here:"
+# Where a text lies, as observe's page script names it and as the model reads it.
+PAGE_TEXT_PLACES = {
+    "on": "on the screen",
+    "below": "below the screen",
+    "above": "above the screen",
+    "beside": "to the side of the screen",
+    "boxBelow": "further down in a box that scrolls",
+    "boxAbove": "further up in a box that scrolls",
+    "boxBeside": "to the side in a box that scrolls",
+    "locked": "outside the screen while the page does not scroll",
+}
+PAGE_TEXT_LINES = {at: f"text {where}: " for at, where in PAGE_TEXT_PLACES.items()}
 EARLIER_PAGE_TEXTS_LINE = "note: the page also showed texts that an earlier observe listed"
 
 
@@ -4337,6 +4353,8 @@ class _PerceptionEntry:
     # makes an unchanged read look changed, and carried verbatim through every placeholder and marker.
     delta: str = ""
     shown: bool = True
+    # Characters of the lines of `PAGE_TEXT_LINES` that an elided observe still shows.
+    quoted: int = 0
 
     @property
     def key(self) -> tuple[str, str, str]:
@@ -4352,7 +4370,8 @@ class _PerceptionStore:
     (`observe`, `look`) keep exactly one body and elide the older one at once: the next call renumbers
     refs/marks, so a stale legend addresses the wrong control and fails open. An elided `observe` keeps the page's
     texts: without them, a hint that always stood on the page reads as its answer to the last action. Each stays once,
-    where the agent first read it.
+    where the agent first read it, and once more where it first lay on the screen. Those that say where they lie can be
+    a whole page, so the budget covers them too, and they go before any read that the agent asked for.
 
     A re-read whose bytes equal a body still shown becomes a marker citing it. Nothing is predicted: the
     read ran, and this compares what it returned. A marker is not an entry, and an epoch moves a cited
@@ -4363,6 +4382,7 @@ class _PerceptionStore:
     # marker message index -> (cited body index, turn the marker's read was taken, the marker's own delta)
     markers: dict[int, tuple[int, int, str]] = field(default_factory=dict)
     kept_texts: set[str] = field(default_factory=set)
+    quoted_texts: set[str] = field(default_factory=set)
     unchanged_marks: int = 0
     epoch_rewrites: int = 0
     retained_chars_peak: int = 0
@@ -4438,7 +4458,17 @@ class _PerceptionStore:
                 self._elide(messages, i)
 
         read = self._read_bodies(last_assistant_idx)
-        charged = sum(len(messages[i]["content"]) for i in read)
+        charged = sum(self._charge(messages, i) for i in read)
+        quoted = [i for i in read if self.entries[i].quoted]
+        if charged > PERCEPTION_RETAIN_CHARS_HIGH and quoted:
+            # These lines make the room first, so that an explicit read goes only where such reads alone are too many.
+            self.epoch_rewrites += 1
+            for i in quoted:
+                if charged <= PERCEPTION_RETAIN_CHARS_LOW:
+                    break
+                charged -= self._charge(messages, i)
+                self._elide(messages, i)
+            read = self._read_bodies(last_assistant_idx)
         # Two full-size reads (window plus its continuation notice) exceed HIGH, so without a floor an epoch
         # would break paging, which the count window kept at two. The floor never triggers an epoch on its own.
         if charged > PERCEPTION_RETAIN_CHARS_HIGH and len(read) > len(self._floor(read, newest)):
@@ -4449,7 +4479,7 @@ class _PerceptionStore:
                 if self.entries[i].shown:
                     newest[self.entries[i].key] = i
             read = self._read_bodies(last_assistant_idx)
-            charged = sum(len(messages[i]["content"]) for i in read)
+            charged = sum(self._charge(messages, i) for i in read)
             floor = self._floor(read, newest)
             older = [i for i in read if newest[self.entries[i].key] != i]
             current = [i for i in read if newest[self.entries[i].key] == i]
@@ -4458,7 +4488,7 @@ class _PerceptionStore:
                     break
                 if i in floor:
                     continue
-                charged -= len(messages[i]["content"])
+                charged -= self._charge(messages, i)
                 self._elide(messages, i)
         self.retained_chars_peak = max(self.retained_chars_peak, charged)
         return next((i for i, content in enumerate(before) if messages[i].get("content") != content), None)
@@ -4468,7 +4498,12 @@ class _PerceptionStore:
         return set([i for i in read if newest[self.entries[i].key] == i][-PERCEPTION_RETAIN_MIN_READS:])
 
     def _read_bodies(self, last_assistant_idx: int) -> list[int]:
-        return sorted(i for i, e in self.entries.items() if e.shown and not e.handles and i < last_assistant_idx)
+        return sorted(
+            i for i, e in self.entries.items() if (e.quoted or (e.shown and not e.handles)) and i < last_assistant_idx
+        )
+
+    def _charge(self, messages: list[dict[str, Any]], index: int) -> int:
+        return self.entries[index].quoted or len(messages[index]["content"])
 
     def _placeholder(self, entry: _PerceptionEntry) -> str:
         return f"{_COMPACTED_PREFIX}{_read_label(entry.tool, entry.args)} output elided to bound context]"
@@ -4476,19 +4511,36 @@ class _PerceptionStore:
     def _elide(self, messages: list[dict[str, Any]], index: int) -> None:
         entry = self.entries[index]
         body = messages[index]["content"].removesuffix(entry.delta)
-        texts = self._page_texts(body) if entry.tool == "observe" else ""
+        texts = self._page_texts(entry, body) if entry.tool == "observe" else ""
         messages[index]["content"] = self._placeholder(entry) + texts + entry.delta
         entry.shown = False
 
-    def _page_texts(self, body: str) -> str:
+    def _page_texts(self, entry: _PerceptionEntry, body: str) -> str:
         lines = body.split("\n")
-        texts = [line for line in lines if line.startswith(PAGE_TEXT_LINE)]
-        kept = [line for line in texts if line not in self.kept_texts]
-        self.kept_texts.update(kept)
-        if len(kept) < len(texts):
+        # By the text alone: after a scroll the same text lies somewhere else.
+        texts = {i: line.partition(": ")[2] for i, line in enumerate(lines) if line.startswith(PAGE_TEXT_LINE)}
+        quoted = {
+            i: line.partition(": ")[2] for i, line in enumerate(lines) if line.startswith((*PAGE_TEXT_LINES.values(),))
+        }
+        # On the screen by the whole line: that a scroll reached a text is news, though an earlier line held its words.
+        known_by = {i: lines[i] if lines[i].startswith(PAGE_TEXT_LINES["on"]) else text for i, text in quoted.items()}
+        if entry.quoted:
+            # An epoch: a later observe may keep these again, and the amounts of what was not listed no longer hold.
+            self.quoted_texts.difference_update(quoted.values(), known_by.values())
+            entry.quoted = 0
+            kept = [line for i, line in enumerate(lines) if i and i not in quoted]
+            return "".join(f"\n{line}" for line in kept if not line.startswith(UNLISTED_TEXT_LINE))
+        new = {i for i, text in texts.items() if text not in self.kept_texts}
+        new_quoted = {
+            i for i, text in quoted.items() if text not in self.kept_texts and known_by[i] not in self.quoted_texts
+        }
+        self.kept_texts.update(texts.values())
+        self.quoted_texts.update(quoted.values(), known_by.values())
+        entry.quoted = sum(len(lines[i]) for i in new_quoted)
+        kept = [lines[i] for i in sorted(new | new_quoted)]
+        if len(kept) < len(texts) + len(quoted):
             kept.append(EARLIER_PAGE_TEXTS_LINE)
-        if MORE_PAGE_TEXTS_LINE in lines:
-            kept.append(MORE_PAGE_TEXTS_LINE)
+        kept += [line for line in lines if line.startswith((MORE_PAGE_TEXTS_LINE, UNLISTED_TEXT_LINE))]
         return "".join(f"\n{line}" for line in kept)
 
     def _move_cited_bodies(self, messages: list[dict[str, Any]]) -> None:

@@ -91,6 +91,7 @@ from skyvern.forge.taskv3.loop import (
     EFFECT_UNKNOWN_DATA_KEY,
     PICKED_OPTION_DATA_KEY,
     REQUEST_RECORD_DATA_KEY,
+    UNLISTED_TEXT_LINE,
     SemanticCommitStats,
     ToolRefusal,
     ToolResult,
@@ -5191,6 +5192,8 @@ async def test_observe_result_carries_count_only_summary_for_the_call_record() -
         "text_dropped",
         "short_texts_listed",
         "short_text_chars",
+        "more_text_chars",
+        "unlisted_text_chars",
         "hidden_listed",
         "hidden_dropped",
         "hidden_dropped_off_canvas",
@@ -8260,6 +8263,7 @@ async def test_observe_digest_surfaces_status_alert_and_heading_text() -> None:
 
 
 _CONFIRMATION = "We have received your request. Your reference is QX-4471."
+_SIGNED_LINK = f"https://files.example.test/report.pdf?X-Amz-Signature={'5f' * 32}"
 
 
 @_skip_no_browser
@@ -8297,6 +8301,66 @@ _CONFIRMATION = "We have received your request. Your reference is QX-4471."
         (f"<div style='height:0;overflow:hidden'><p>{_CONFIRMATION}</p></div>", None),
         (f"<div style='position:absolute;left:-9999px'>{_CONFIRMATION}</div>", None),
         (f"<div style='-webkit-text-security:disc'>{_CONFIRMATION}</div>", None),
+        (
+            (
+                f"<div>{_CONFIRMATION}</div><div style='height:90px;overflow:auto'><div style='height:90px'></div>"
+                "<p data-at='further down in a box that scrolls'>Row 3</p></div>"
+            ),
+            _CONFIRMATION,
+        ),
+        (
+            (
+                "<style>html, body { height: 100%; margin: 0; overflow-x: hidden }</style>"
+                f"<div>{_CONFIRMATION}</div><div style='height:900px'></div><p data-at='below the screen'>Row 3</p>"
+            ),
+            _CONFIRMATION,
+        ),
+        (
+            (
+                "<style>body { overflow: hidden }</style>"
+                f"<div>{_CONFIRMATION}</div><div style='height:900px'></div>"
+                "<p data-at='outside the screen while the page does not scroll'>Row 3</p>"
+            ),
+            _CONFIRMATION,
+        ),
+        (f"<div>{_CONFIRMATION}</div><p data-at='on the screen'>{_CONFIRMATION * 20}</p>", _CONFIRMATION),
+        (
+            (
+                f"<div>{_CONFIRMATION}</div><div><label><input type=checkbox>Call me</label>"
+                "<i style='display:inline-block;width:100%;height:2000px'></i><b data-at='below the screen'>Row 3</b></div>"
+            ),
+            _CONFIRMATION,
+        ),
+        (
+            f"<div>{_CONFIRMATION}</div><div style='position:absolute;top:2000px'>"
+            + "<p style='cursor:pointer'>Row</p>" * 250
+            + "</div>"
+            + "".join(f"<p style='cursor:pointer'>Row {n} {'and so on ' * 25}</p>" for n in range(4))
+            + f"<p style='cursor:pointer' data-at='on the screen'>Row 4 {'and so on ' * 25}</p>",
+            _CONFIRMATION,
+        ),
+        (
+            (
+                f"<div>{_CONFIRMATION}</div><div style='height:3000px'></div>"
+                "<section style='content-visibility:auto;contain-intrinsic-size:600px'>"
+                "<p data-at='below the screen'>Row 3</p></section>"
+            ),
+            _CONFIRMATION,
+        ),
+        (
+            f"<div>{_CONFIRMATION}</div><style>pre {{ width: 200px; height: 40px; white-space: pre-wrap; "
+            "overflow-wrap: anywhere }</style>"
+            + "".join(
+                f"<pre style='overflow:{overflow}'>File {link} {'and so on ' * 100}</pre>"
+                for overflow, link in (
+                    ("auto", _SIGNED_LINK),
+                    ("auto", _SIGNED_LINK.replace("5f5f", "5f<wbr>5f")),
+                    ("auto", _SIGNED_LINK.replace("?", "?<br>")),
+                    ("hidden", _SIGNED_LINK),
+                )
+            ),
+            _CONFIRMATION,
+        ),
         (
             (
                 f"<div>{_CONFIRMATION}</div><pre>Hn4  Wd8\nBz6</pre><button>Hn4 Wd8 Bz6</button>"
@@ -8351,6 +8415,14 @@ _CONFIRMATION = "We have received your request. Your reference is QX-4471."
         "collapsed",
         "off-screen",
         "drawn-as-dots",
+        "beside-a-box-that-scrolls",
+        "in-a-body-that-scrolls",
+        "on-a-page-that-does-not-scroll",
+        "in-a-text-of-more-than-900-characters",
+        "beside-a-block-with-only-a-label-on-the-screen",
+        "beside-rows-that-take-clicks-past-the-element-limit",
+        "beside-a-section-that-is-not-laid-out-yet",
+        "beside-signed-links-that-go-on-outside-the-screen",
         "beside-hidden-values-with-gaps",
         "beside-hidden-values-over-several-blocks",
         "beside-a-hidden-value-spelled-three-ways",
@@ -8361,24 +8433,34 @@ _CONFIRMATION = "We have received your request. Your reference is QX-4471."
     ],
 )
 async def test_observe_lists_a_message_that_no_markup_names(body: str, told: str | None) -> None:
-    """Catches observe leaving out a plain confirmation, or printing a hidden value that the page shows in pieces."""
+    """Catches observe hiding a plain confirmation or a text outside the screen, or printing a hidden value."""
     context = SkyvernContext()
     for value in ("Vk7Rm2Xq9Lt4", "Hn4  Wd8\nBz6 ", "739373", "V k 7 R m 2 X", "Zz" + "a" * 300):
         context.register_secret_value(value, hide_from_model=True)
     with skyvern_context.scoped(context):
         async with _content_page(f"<!doctype html><html><body hidden>{body}</body></html>") as page:
-            observe = _tool(build_browser_tools(_fixed_page_provider(page)), "observe")
+            tools = build_browser_tools(_fixed_page_provider(page), opaque_refs=_refs_for(_SIGNED_LINK))
+            observe = _tool(tools, "observe")
             await observe.handler({})
             await page.evaluate("document.body.hidden = false")
             result = await observe.handler({})
+            scrolls = await page.evaluate(
+                "[...document.querySelectorAll('*')].some((e) => e.scrollHeight > e.clientHeight"
+                " && (e === document.documentElement || getComputedStyle(e).overflowY === 'auto'))"
+            )
+            outside = await page.evaluate(
+                "[...document.querySelectorAll('[data-at]')].map((e) => `text ${e.dataset.at}: '${e.textContent.trim()}'`)"
+            )
     assert result.status == "ok"
+    listed = [line for line in result.content.splitlines() if line.startswith("text ")]
+    assert bool(listed) is (scrolls or bool(outside)) and set(outside) <= set(listed), result.content
     lines = [line for line in result.content.splitlines() if line.startswith("text:")]
     if told is None:
         assert not lines, result.content
     else:
         assert lines and lines[0] == f"text: {told!r}" and told not in "".join(lines[1:]), result.content
-    parts = r"Vk7|Rm2|Xq9|Lt4|Hn|4W|d8|z6|\b73\W?9|3\W?73\b|\b[79]3\b|'\d'|aaa"
-    assert not re.search(parts, result.content), result.content
+    parts = r"Vk7|Rm2|Xq9|Lt4|Hn|4W|d8|z6|\b73\W?9|3\W?73\b|\b[79]3\b|'\d'|aaa|5f5f"
+    assert not re.search(parts, re.sub(r"(?m)^ref=\d+", "", result.content)), result.content
 
 
 @_skip_no_browser
@@ -8971,14 +9053,14 @@ async def test_observe_digest_states_a_floor_only_when_the_page_script_cut_first
 @pytest.mark.asyncio
 async def test_observe_clip_count_alone_does_not_read_as_a_page_change() -> None:
     # The unchanged-page warning fingerprints observe's content. A tail that grows past the display width changes
-    # only the count, which shows the model nothing new; changed visible text, or a field that stops being
-    # clipped, still has to register.
+    # only the count, and more text that is not listed only its amount, which shows the model nothing new; changed
+    # visible text, a field that stops being clipped, or text in another place still has to register.
     # The minted URL in the title, ahead of every count, shrinks only in the final whole-result mask, so
     # the reported offsets must be the masked content's.
     url = _minted_url("a", 400)
     refs = _refs_for(url)
 
-    async def fingerprint(message: str, tail: str) -> str:
+    async def fingerprint(message: str, tail: str, at: str = "below") -> str:
         # Exactly the display width before `tail`, so an empty tail is the complete, unclipped reading.
         text = f"{message} ".ljust(OBSERVE_DISPLAY_WIDTHS["text"], "x") + tail
         label = "Log ".ljust(OBSERVE_DISPLAY_WIDTHS["label"], "y") + tail
@@ -8988,16 +9070,21 @@ async def test_observe_clip_count_alone_does_not_read_as_a_page_change() -> None
                 "title": f"Report {url}",
                 "text": [text[: OBSERVE_DISPLAY_WIDTHS["text"]]],
                 "textFull": [text],
+                "moreTextChars": {at: 1200 + 100 * len(tail)},
                 "elements": [element],
             }
         )
         r = await _tool(build_browser_tools(_fixed_page_provider(page), opaque_refs=refs), "observe").handler({})
         assert r.status == "ok" and "opaque_url_" in r.content, r.content
         assert r.content.count(" chars]") == (2 if tail else 0), r.content
+        assert f"{UNLISTED_TEXT_LINE} about {1200 + 100 * len(tail):,} characters {at} the screen\n" in r.content, (
+            r.content
+        )
         return taskv3_loop._content_only_perception(r.content, is_observe=True, clip_spans=r.data["clip_spans"])
 
     assert await fingerprint("Saved", "z") == await fingerprint("Saved", " and then some more")
     assert await fingerprint("Saved", "z") != await fingerprint("Error", "z")
+    assert await fingerprint("Saved", "z") != await fingerprint("Saved", "z", at="above")
     # Same visible text, but the field now fits whole: the model can see it is complete.
     assert await fingerprint("Saved", "z") != await fingerprint("Saved", "")
 

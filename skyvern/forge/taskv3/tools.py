@@ -122,6 +122,8 @@ from skyvern.forge.taskv3.loop import (
     MORE_PAGE_TEXTS_LINE,
     OPENED_LIST_ERROR_CLASSES,
     PAGE_TEXT_LINE,
+    PAGE_TEXT_LINES,
+    PAGE_TEXT_PLACES,
     PAGE_UNAVAILABLE_ERROR,
     PICKED_OPTION_DATA_KEY,
     REF_SELECTOR_RE,
@@ -136,6 +138,7 @@ from skyvern.forge.taskv3.loop import (
     TARGET_LABEL_IS_PLACEHOLDER_DATA_KEY,
     TARGET_QUESTION_DATA_KEY,
     TARGET_SHOWN_TEXT_DATA_KEY,
+    UNLISTED_TEXT_LINE,
     WAIT_CALL_SECONDS,
     WAITED,
     BlockingLayer,
@@ -12340,9 +12343,15 @@ OBSERVE_DISPLAY_WIDTHS = {
 # call so the longest payload-minted URL fits whole after the widest display window.
 OBSERVE_RETAIN_WIDTH_MIN = 2000
 OBSERVE_FIELD_DISPLAY_MAX = max(OBSERVE_DISPLAY_WIDTHS.values())
-# A clipped field carries its clip in-band between NULs until the line is final, and so do a hidden toggle's note that
-# follows the scroll position, the ref of what is drawn for a hidden select and the refs around fields in error that are
-# not shown. repr escapes every control character, so page bytes can never contain one.
+# What the lines take that hold the readable texts of no other line, of the page and its frames together: as much as one
+# get_html read. What is left is counted.
+OBSERVE_MORE_TEXT_MAX_CHARS = HTML_MAX_CHARS
+# How many of them go to the page's last texts when not all fit: a total, a page number or a date often stands there.
+OBSERVE_MORE_TEXT_END_CHARS = 2_000
+# A clipped field carries its clip in-band between NULs until the line is final, and so do a hidden toggle's note and
+# the amounts of text that is not listed, which follow the scroll position, the ref of what is drawn for a hidden select
+# and the refs around fields in error that are not shown. repr escapes every control character, so page bytes can never
+# contain one.
 _OBSERVE_CLIP_SPAN_RE = re.compile("\x00([^\x00]*)\x00")
 # A slot name is printed bare inside near=[slot:text, ...], so only name characters survive.
 _NEAR_SLOT_STRIP_RE = re.compile(r"[^\w.-]")
@@ -12406,6 +12415,70 @@ def _names_not_shown(e: dict[str, Any]) -> tuple[str, ...]:
     return tuple(name for name in e.get("around") or () if not any(f" {name[:width]} " in text for text in shown))
 
 
+def _spelled_length(made_of: Iterable[str]) -> int:
+    return len(" ".join("".join(made_of).replace("\x00", " ").split()))
+
+
+class _MoreText(NamedTuple):
+    at: str
+    made_of: list[str]
+    # Characters to show of it, None for all, and whether the page script cut it already.
+    width: int | None
+    cut: bool
+
+
+def _more_texts(data: dict[str, Any]) -> tuple[list[_MoreText], list[_MoreText], Counter[str]]:
+    """The texts that no other line holds, as far as they fit, those at the page's end apart, and how many characters
+    are left, by where they lie. What is on the screen goes first and what lies above it last, as pages are read."""
+    texts = data.get("moreTexts") or []
+    left = Counter({at: int(n) for at, n in (data.get("moreTextChars") or {}).items()})
+    ranks = [_more_text_rank(at) for at, *_ in texts]
+    # The words in front of a text, its quotes and the line end.
+    around = [len(PAGE_TEXT_LINES[at]) + 3 for at, *_ in texts]
+    costs = [n + _spelled_length(made_of) + int(unsent) for n, (_, made_of, unsent, _) in zip(around, texts)]
+    room = OBSERVE_MORE_TEXT_MAX_CHARS
+    last: dict[int, _MoreText] = {}
+    down = [i for i, rank in enumerate(ranks) if rank < 2]
+    if sum(costs[i] for i in down) > room or any(n and _more_text_rank(at) < 2 for at, n in left.items()):
+        end = OBSERVE_MORE_TEXT_END_CHARS
+        for i in reversed(down):
+            at, made_of, _, is_last = texts[i]
+            if costs[i] > OBSERVE_MORE_TEXT_END_CHARS:
+                continue
+            if not is_last or costs[i] > end:
+                break
+            last[i] = _MoreText(at, made_of, None, False)
+            end -= costs[i]
+            room -= costs[i]
+    first: dict[int, _MoreText] = {}
+    for i in sorted(range(len(texts)), key=ranks.__getitem__):
+        if i in last:
+            continue
+        at, made_of, unsent, _ = texts[i]
+        if costs[i] <= room:
+            first[i] = _MoreText(at, made_of, None, False)
+            room -= costs[i]
+            continue
+        # A text is cut only where a good part of it fits. The first one that does not fit ends the list.
+        length = _spelled_length(made_of)
+        if room >= OBSERVE_DISPLAY_WIDTHS["text"]:
+            width = min(room - around[i], length)
+            first[i] = _MoreText(at, made_of, width, unsent > 0)
+            length -= width
+        left[at] += length + int(unsent)
+        room = 0
+    return [first[i] for i in sorted(first)], [last[i] for i in sorted(last)], left
+
+
+def _more_text_rank(at: str) -> int:
+    return 0 if at == "on" else 2 if at in ("above", "boxAbove") else 1
+
+
+def _unlisted_amounts(left: Mapping[str, int]) -> str:
+    counts = [(left.get(at) or 0, where) for at, where in PAGE_TEXT_PLACES.items()]
+    return ",".join(f"\x00 about {round(n, 2 - len(str(n))):,}\x00 characters {where}" for n, where in counts if n)
+
+
 def _observe_line_identity(line: str) -> str:
     # Two lines that differ only in how much their clipped text ran on print nothing the model can
     # tell apart, so they are still the same line. A bracketed note stays as a constant, so a hidden control is still
@@ -12428,7 +12501,7 @@ def _observe_render_clip_spans(text: str) -> tuple[str, list[list[int]]]:
         out.append(text[last : match.start()])
         length += match.start() - last
         held = match.group(1)
-        marker = held if held.startswith((" [", " ref=")) else f" …[+{held} chars]"
+        marker = held if held.startswith((" [", " ref=", " about ")) else f" …[+{held} chars]"
         out.append(marker)
         spans.append([length, length + len(marker)])
         length += len(marker)
@@ -13080,6 +13153,7 @@ async (__tv3TextArgs) => {
   const _shadowRootOf = _getter(Element.prototype, 'shadowRoot');
   const _scrollHeightOf = _getter(Element.prototype, 'scrollHeight');
   const _scrollWidthOf = _getter(Element.prototype, 'scrollWidth');
+  const _scrollTopOf = _getter(Element.prototype, 'scrollTop');
   const _clientHeightOf = _getter(Element.prototype, 'clientHeight');
   const _clientWidthOf = _getter(Element.prototype, 'clientWidth');
   const _prevOf = _getter(Node.prototype, 'previousSibling');
@@ -15879,6 +15953,11 @@ async (__tv3TextArgs) => {
   // The page's texts that are on screen, and all that it draws, in its order: it can draw a hidden value over several.
   let onScreenTexts = [], drawnTexts = [];
   let shortTextFull = false;
+  // The readable texts that no line above holds, in the page's order: where each lies, the page's own texts that it is
+  // made of, how many of its characters are left out here, and whether it is one of the last. And the characters of
+  // those left out whole, by place.
+  const moreTexts = [];
+  let moreTextChars = {};
   try {
     const styleOf = _memo((el) => window.getComputedStyle(el));
     const overlap = (a, b) => ({
@@ -15887,26 +15966,46 @@ async (__tv3TextArgs) => {
     });
     const drawn = (b) => b.right - b.left >= 2 && b.bottom - b.top >= 2;
     const view = { left: 0, right: window.innerWidth, top: 0, bottom: window.innerHeight };
-    // The part of the viewport that the content of `el` can show in.
-    const clipOf = _memo((el) => {
+    const contentOf = (el, left, top) => ({
+      left, right: left + _scrollWidthOf.call(el), top, bottom: top + _scrollHeightOf.call(el),
+    });
+    const html = document.documentElement;
+    const wholePage = contentOf(document.scrollingElement || html, -window.scrollX, -window.scrollY);
+    // A page that does not scroll sideways keeps its closed panels there.
+    if ([html, document.body].some((el) => el && /hidden|clip/.test(styleOf(el).overflowX))) {
+      Object.assign(wholePage, { left: view.left, right: view.right });
+    }
+    // The part of the viewport that the content of `el` can show in; if `scrolled`, all that scrolling can bring there,
+    // or for 'page' all that scrolling the page alone can.
+    const clipOf = _memo((el, scrolled) => {
       const cs = styleOf(el);
       const applies = _overflowApplies(el);
       let up = _layoutParentOf(el);
       while (up && !applies(up, styleOf(up))) up = _layoutParentOf(up);
-      const box = { ...(up ? clipOf(up) : view) };
-      if (el === document.body || el === document.documentElement || cs.display === 'contents') return box;
+      const box = { ...(up ? clipOf(up, scrolled) : scrolled && cs.position !== 'fixed' ? wholePage : view) };
+      // The overflow of body is the viewport's, unless html has one too: then body scrolls by itself.
+      const ofViewport = el === html || (el === document.body && !(scrolled && styleOf(html).overflowY !== 'visible'));
+      if (ofViewport || cs.display === 'contents') return box;
       const r = _bcr.call(el);
-      if (cs.overflowX !== 'visible') { box.left = Math.max(box.left, r.left); box.right = Math.min(box.right, r.right); }
-      if (cs.overflowY !== 'visible') { box.top = Math.max(box.top, r.top); box.bottom = Math.min(box.bottom, r.bottom); }
+      const content = (scrolled === true || (scrolled && el === document.body)) && drawn(overlap(r, box))
+        && contentOf(el, r.left - _scrollLeftOf.call(el), r.top - _scrollTopOf.call(el));
+      for (const [overflow, low, high] of [[cs.overflowX, 'left', 'right'], [cs.overflowY, 'top', 'bottom']]) {
+        if (overflow === 'visible') continue;
+        const moves = content && /auto|scroll|overlay/.test(overflow);
+        box[low] = moves ? content[low] : Math.max(box[low], r[low]);
+        box[high] = moves ? content[high] : Math.min(box[high], r[high]);
+      }
       return box;
     });
     const placeOf = _memo((el) => {
       const up = _layoutParentOf(el);
       const at = up ? placeOf(up) : {};
       const is = (sel) => _matches.call(el, sel);
+      const control = at.control || is(q) || (is('label') && !!el.control);
       return {
+        control,
         // Listed as a control, or a drawing's label: no line of its own, but part of the line around it.
-        partOnly: at.partOnly || is(q) || is('svg') || (is('label') && !!el.control),
+        partOnly: at.partOnly || control || is('svg'),
         row: is(_ROW) ? el : at.row,
         landmark: at.landmark || is('nav,header,footer,aside,[role=navigation],[role=banner],[role=contentinfo],[role=complementary]'),
         over: at.over || styleOf(el).position === 'fixed',
@@ -15918,9 +16017,7 @@ async (__tv3TextArgs) => {
     });
     // `display: contents` has no box of its own, which checkVisibility reads as not rendered.
     const rendered = _memo((el) => (styleOf(el).display === 'contents' ? rendered(_layoutParentOf(el))
-      : Element.prototype.checkVisibility.call(el, {
-        opacityProperty: true, visibilityProperty: true, contentVisibilityAuto: true,
-      })));
+      : Element.prototype.checkVisibility.call(el, { opacityProperty: true, visibilityProperty: true })));
     // A text drawn as dots is one that the page hides.
     const readable = _memo((el) => rendered(el) && styleOf(el).webkitTextSecurity === 'none');
     const pieces = [];
@@ -15931,10 +16028,14 @@ async (__tv3TextArgs) => {
       let blank = false;
       for (let n = walker.nextNode(); n && nodesLeft-- > 0; n = walker.nextNode()) {
         const el = n.assignedSlot || _layoutParentOf(n);
+        // A closed section hides its own text, whose box still has a size.
+        if (_matches.call(el, 'details:not([open])')) continue;
         if (n.data.length > 20000) { pieces.push({ n, el, long: true }); continue; }
         if (!/\S/.test(n.data)) { blank = true; continue; }
         range.selectNodeContents(n);
-        const box = range.getBoundingClientRect();
+        let box = range.getBoundingClientRect();
+        // The first look into a section with `content-visibility: auto` only makes the browser lay it out.
+        if (!drawn(box) && rendered(el)) box = range.getBoundingClientRect();
         if (!drawn(box)) continue;
         pieces.push({ n, el, box, blank, on: drawn(overlap(box, view)) && readable(el) && drawn(overlap(box, clipOf(el))) });
         blank = false;
@@ -15964,9 +16065,15 @@ async (__tv3TextArgs) => {
       for (const t of [r.group || '', ...(r.around || [])]) said.add(low(t.slice(0, 200)));
       for (const n of r.near || []) said.add(low(n.text));
     }
-    const isTold = (t) => {
+    const isTold = (t, among = said) => {
       const words = low(t);
-      return said.has(words) || (words.includes(' ') && lines.some((s) => ` ${s} `.includes(` ${words} `)));
+      return among.has(words) || (words.includes(' ') && lines.some((s) => ` ${s} `.includes(` ${words} `)));
+    };
+    // A gap or a new line between two texts that only the screen shows is a \0.
+    const gapOf = (p, before) => {
+      const last = before ? before.box : p.box;
+      const gap = p.box.top >= last.bottom - 1 || Math.max(p.box.left - last.right, last.left - p.box.right) > 1;
+      return p === before ? '' : p.blank ? ' ' : gap ? '\0' : '';
     };
     const onScreen = new Set(shown.map((p) => blockOf(p.el)));
     const runs = [];
@@ -15984,13 +16091,8 @@ async (__tv3TextArgs) => {
     const found = [];
     for (const { block, parts } of runs) {
       const long = parts.some((p) => p.long);
-      // As the page spells it, because Python masks it before it tidies the spaces. A gap or a new line that only the
-      // screen shows is a \0.
-      const made = long ? [] : parts.flatMap((p, k) => {
-        const last = k ? parts[k - 1].box : p.box;
-        const gap = p.box.top >= last.bottom - 1 || Math.max(p.box.left - last.right, last.left - p.box.right) > 1;
-        return [p.blank ? ' ' : gap ? '\0' : '', p.n.data];
-      });
+      // As the page spells it, because Python masks it before it tidies the spaces.
+      const made = long ? [] : parts.flatMap((p, k) => [gapOf(p, parts[k - 1]), p.n.data]);
       const t = _normText(made.join('').replace(/\0?\s+\0?/g, ' '));
       const news = t.length <= 900 && /[\p{L}\p{N}]/u.test(t) && !isTold(t)
         && parts.some((p) => p.on && !placeOf(p.el).partOnly);
@@ -16000,21 +16102,156 @@ async (__tv3TextArgs) => {
         prev.text += ' ' + t;
         prev.made.push(' ', ...made);
         prev.news = prev.news || news;
+        prev.parts.push(...parts);
       } else {
         const rank = t.length > 300 ? 3 : landmark ? 2 : over ? 0 : row ? 2 : 1;
-        found.push({ text: t, made, news, over, rank, row: long ? null : row });
+        found.push({ text: t, made, news, over, rank, row: long ? null : row, parts: [...parts] });
       }
     }
     let room = Math.max(300, 900 - textTotal);
-    for (const { text, made } of found.filter((f) => f.news).sort((a, b) => a.rank - b.rank)) {
-      if (isTold(text)) continue;
-      const cost = Math.min(text.length, 300);
-      if (cost > room) { shortTextFull = true; continue; }
-      room -= cost;
-      shortTexts.push(made);
-      said.add(low(text));
+    // What the lines above tell, without the short texts: one that stands twice on the page is two texts.
+    const saidAbove = new Set(said);
+    const inLines = new Set();
+    for (const { text, made, parts } of found.filter((f) => f.news).sort((a, b) => a.rank - b.rank)) {
+      if (!isTold(text)) {
+        const cost = Math.min(text.length, 300);
+        if (cost > room) continue;
+        room -= cost;
+        shortTexts.push(made);
+        said.add(low(text));
+      }
+      for (const p of parts) inLines.add(p);
     }
-  } catch (e) { shortTexts.length = 0; }
+    try {
+      // A control's text stands in its own line, or in the note on those not listed. The line of another region that
+      // takes clicks shows only how its text begins, and one past the element limit has no line.
+      const listed = new Set(out.map((r) => elOfRec.get(r)));
+      const takesClicks = (el) => _pointerState.roots.has(el) && _lineText(el).length <= 300;
+      const inListed = _memo((el) => !!el && (placeOf(el).control || inListed(_layoutParentOf(el))
+        || (listed.has(el) && takesClicks(el))));
+      const inCut = _memo((el) => !!el && (takesClicks(el) || inCut(_layoutParentOf(el))));
+      const overflowIs = (kind) => [html, document.body].some((el) => el && kind.test(styleOf(el).overflowY));
+      const locked = overflowIs(/hidden|clip/) && !overflowIs(/auto|scroll|overlay/);
+      // Where the content of `el` at `box` lies now; null if no scrolling shows it.
+      const whereIs = (el, box) => {
+        const now = clipOf(el), paged = clipOf(el, 'page');
+        if (drawn(overlap(box, now))) return 'on';
+        const ofPage = drawn(overlap(box, paged));
+        if (!ofPage && !drawn(overlap(box, clipOf(el, true)))) return null;
+        const clip = ofPage ? now : paged;
+        const side = box.top > clip.bottom - 2 ? 'below' : box.bottom < clip.top + 2 ? 'above' : 'beside';
+        return !ofPage ? 'box' + side[0].toUpperCase() + side.slice(1) : locked && side !== 'beside' ? 'locked' : side;
+      };
+      // The first character of `n` from `low` on whose line passes.
+      const firstAt = (n, low, passes) => {
+        let high = n.data.length;
+        while (low < high) {
+          const mid = (low + high) >> 1;
+          range.setStart(n, mid);
+          range.setEnd(n, Math.min(mid + 2000, n.data.length));
+          const line = Array.from(range.getClientRects()).find(drawn);
+          if (line && passes(line)) high = mid; else low = mid + 1;
+        }
+        return low;
+      };
+      // A long text can begin above the screen and end below it.
+      const placesOf = ({ n, el, box }) => {
+        const at = whereIs(el, box), { top, bottom } = clipOf(el), { left, right } = box;
+        const inside = box.top > top - 2 && box.bottom < bottom + 2;
+        if (at !== 'on' || n.data.length <= 300 || inside) return [[at, n.data]];
+        const from = firstAt(n, 0, (line) => line.bottom > top + 2);
+        const to = firstAt(n, from, (line) => line.top > bottom - 2);
+        return [
+          [whereIs(el, { left, right, top: box.top, bottom: top }), n.data.slice(0, from)],
+          ['on', n.data.slice(from, to)],
+          [whereIs(el, { left, right, top: bottom, bottom: box.bottom }), n.data.slice(to)],
+        ];
+      };
+      const rest = [];
+      // Python masks a signed address only when it reads all of it: a link that goes on elsewhere stays in one line.
+      const endsInLink = /(?:\bht{0,2}|\bhttps?:?\/?|https?:\/\/[^\s<>"`]*)$/i;
+      let before = null;
+      for (const p of pieces) {
+        const { n, el } = p, block = blockOf(el);
+        if (inLines.has(p) || !readable(el)) continue;
+        if (!p.box) { range.selectNodeContents(n); p.box = range.getBoundingClientRect(); }
+        for (let [at, data] of placesOf(p)) {
+          const same = before && before.block === block, gap = same ? gapOf(p, before.p) : '';
+          const [link] = same && before.link && gap !== ' ' ? /^[^\s<>"`]*/.exec(data) : [''];
+          if (link && before.at !== at) {
+            data = data.slice(link.length);
+            before.made.push(gap, link);
+            before.p = p;
+            before.link = !data;
+          }
+          if (!/\S/.test(data)) continue;
+          let last = at && rest[rest.length - 1];
+          if (last && last.block === block && last.at === at) last.made.push(gapOf(p, last.p), data);
+          else {
+            last = { block, at, made: [data], own: 0, row: placeOf(block).row };
+            if (at) rest.push(last);
+          }
+          last.p = p;
+          // 0: a line above shows it. 1: a region without a line, off the screen, so it only counts. 2: it gets a line.
+          const told = inListed(el) || saidAbove.has(low(data));
+          last.own = Math.max(last.own, told ? 0 : at !== 'on' && inCut(el) ? 1 : 2);
+          last.link = endsInLink.test(data) || link === data;
+          before = last;
+        }
+      }
+      const lengthOf = (made) => _normText(made.join('').replace(/\0/g, ' ')).length;
+      const more = [];
+      for (const { at, made, own, row } of rest) {
+        const text = _normText(made.join('').replace(/\0/g, ' '));
+        const news = /[\p{L}\p{N}]/u.test(text) && !isTold(text, saidAbove) ? own : 0;
+        const prev = more[more.length - 1];
+        if (row && prev && prev.row === row && prev.at === at && prev.length + text.length < 300) {
+          prev.length += text.length + 1;
+          prev.made.push(' ', ...made);
+          prev.news = Math.max(prev.news, news);
+        } else more.push({ at, made, news, row, length: text.length });
+      }
+      const most = __OBSERVE_MORE_TEXT_MAX_CHARS__, mostAtEnd = __OBSERVE_MORE_TEXT_END_CHARS__;
+      const rankOf = (at) => (at === 'on' ? 0 : /above/i.test(at) ? 2 : 1);
+      const atEnd = new Set();
+      let end = mostAtEnd;
+      for (const text of [...more].reverse()) {
+        if (text.news < 2 || rankOf(text.at) === 2 || text.length > mostAtEnd) continue;
+        if (text.length > end) break;
+        atEnd.add(text);
+        end -= text.length;
+      }
+      const sent = new Set(atEnd);
+      let left = most;
+      for (const rank of [0, 1, 2]) {
+        for (const text of more) {
+          if (!text.news || rankOf(text.at) !== rank) continue;
+          if (left > 0 && text.news > 1) sent.add(text);
+          if (sent.has(text)) left -= text.length;
+          else moreTextChars[text.at] = (moreTextChars[text.at] || 0) + text.length;
+        }
+      }
+      for (const text of more) {
+        if (!sent.has(text)) continue;
+        // Past what Python can show, so that it masks a hidden value that stands where it cuts.
+        const made = [];
+        let some = most + 1000;
+        for (const t of text.made) {
+          if (some <= 0) break;
+          // Spaces in a row count once, as in the lengths.
+          let end = 0;
+          while (some > 0 && end < t.length) if (/\S/.test(t[end++]) || /\S/.test(t[end] || '')) some--;
+          made.push(t.slice(0, end));
+        }
+        moreTexts.push([text.at, made, Math.max(0, text.length - lengthOf(made)), atEnd.has(text)]);
+      }
+    } catch (e) {
+      // What the page broke here is not worth the texts above.
+      moreTexts.length = 0;
+      moreTextChars = {};
+      shortTextFull = true;
+    }
+  } catch (e) { shortTexts.length = 0; shortTextFull = true; }
   // Iframe PRESENCE, run in every realm observe reads: host, path, signature, origin and viewport-fill
   // per frame, plus the element itself so the frame can be given a ref. It reports attributes only,
   // never the frame's document; the census below reads same-origin frames only to count them.
@@ -16340,7 +16577,7 @@ async (__tv3TextArgs) => {
   } catch (e) { /* a count the page broke is not worth the reading */ }
   let readyState = '';
   try { readyState = String(_getter(Document.prototype, 'readyState').call(document)); } catch (e) { readyState = ''; }
-  const payload = _ownStringify({ unshownErrors: unshownErrors, unshownScanFailed: unshownScanFailed, textDelta: textDelta, refsFresh: refsFresh, unnamedNotIcon: _pointerState.notIcon, flutter: __OBSERVE_FLUTTER__, url: location.href, title: document.title, text: texts, textFull: texts.map((t) => { const f = fullText.get(t); return f && f !== t ? f : null; }), shortText: shortTexts, onScreenTexts: onScreenTexts, drawnTexts: drawnTexts, shortTextTruncated: shortTextFull, textTruncated: textFull, textDropped: textDropped, iframes: iframeInfo, frameCensus: frameCensus, dropped: dropped, truncated: truncated, iconsTruncated: iconsTruncated + _pointerState.iconOverflow, truncatedInComponents: truncatedInComponents, addedCapped: addedCapped, pointerCapped: pointerCapped, pointerTruncated: pointerTruncated, pointerDropped: pointerDropped, pointerListed: pointerListed, pointerScanStopped: _pointerState.scanStopped ? 1 : 0, pointerScanFailed: _pointerState.scanFailed ? 1 : 0, unreadableRoot: sawUnreadableRoot, undiscoveredRoots: undiscoveredRoots, rootCount: allRoots.length - 1, hiddenListed: hiddenListed, hiddenDropped: hiddenDropped, hiddenDroppedOffCanvas: hiddenDroppedOffCanvas, hiddenDroppedVisibility: hiddenDroppedVisibility, hiddenDroppedZeroRect: hiddenDroppedZeroRect, hiddenDroppedOffViewport: hiddenDroppedOffViewport, offViewportUnreachableUnnamed: offViewportUnreachableUnnamed, offViewportUnnamedHostExempt: offViewportUnnamedHostExempt, phantomDropped: phantomDropped, offScreenMarkedDropped: offScreenMarkedDropped, markersMinted: markersWritten, markersReused: markersReused, pageMutated: mutated, modalOpen: modalOpen, modalListed: modalListed, modalTruncated: modalTruncated, readyState: readyState, elements: out });
+  const payload = _ownStringify({ unshownErrors: unshownErrors, unshownScanFailed: unshownScanFailed, textDelta: textDelta, refsFresh: refsFresh, unnamedNotIcon: _pointerState.notIcon, flutter: __OBSERVE_FLUTTER__, url: location.href, title: document.title, text: texts, textFull: texts.map((t) => { const f = fullText.get(t); return f && f !== t ? f : null; }), shortText: shortTexts, onScreenTexts: onScreenTexts, drawnTexts: drawnTexts, shortTextTruncated: shortTextFull, moreTexts: moreTexts, moreTextChars: moreTextChars, textTruncated: textFull, textDropped: textDropped, iframes: iframeInfo, frameCensus: frameCensus, dropped: dropped, truncated: truncated, iconsTruncated: iconsTruncated + _pointerState.iconOverflow, truncatedInComponents: truncatedInComponents, addedCapped: addedCapped, pointerCapped: pointerCapped, pointerTruncated: pointerTruncated, pointerDropped: pointerDropped, pointerListed: pointerListed, pointerScanStopped: _pointerState.scanStopped ? 1 : 0, pointerScanFailed: _pointerState.scanFailed ? 1 : 0, unreadableRoot: sawUnreadableRoot, undiscoveredRoots: undiscoveredRoots, rootCount: allRoots.length - 1, hiddenListed: hiddenListed, hiddenDropped: hiddenDropped, hiddenDroppedOffCanvas: hiddenDroppedOffCanvas, hiddenDroppedVisibility: hiddenDroppedVisibility, hiddenDroppedZeroRect: hiddenDroppedZeroRect, hiddenDroppedOffViewport: hiddenDroppedOffViewport, offViewportUnreachableUnnamed: offViewportUnreachableUnnamed, offViewportUnnamedHostExempt: offViewportUnnamedHostExempt, phantomDropped: phantomDropped, offScreenMarkedDropped: offScreenMarkedDropped, markersMinted: markersWritten, markersReused: markersReused, pageMutated: mutated, modalOpen: modalOpen, modalListed: modalListed, modalTruncated: modalTruncated, readyState: readyState, elements: out });
   return __OBSERVE_RETURN__;
 }
 """
@@ -16358,6 +16595,8 @@ def _observe_js_returning(expression: str, retain_width: int, may_mark: bool = T
         .replace("__OBSERVE_WIDGET_ROLES__", json.dumps(roles), 1)
         .replace("__OBSERVE_MAY_MARK__", json.dumps(may_mark), 1)
         .replace("__OBSERVE_HIDES_VALUES__", json.dumps(hides_values), 1)
+        .replace("__OBSERVE_MORE_TEXT_MAX_CHARS__", str(OBSERVE_MORE_TEXT_MAX_CHARS), 1)
+        .replace("__OBSERVE_MORE_TEXT_END_CHARS__", str(OBSERVE_MORE_TEXT_END_CHARS), 1)
         .replace("__OBSERVE_BASE_SEL__", _control_selector(_BASE_ROLES), 1)
         .replace("__OBSERVE_CONTROL_SEL__", _control_selector(roles), 1)
         .replace("__OBSERVE_RETURN__", expression, 1)
@@ -18033,7 +18272,7 @@ def _realm_reading(raw: Any) -> dict[str, Any]:
     if not isinstance(data, dict):
         raise _RealmUnreadable(f"reading is a {type(data).__name__}")
     iframes = data.get("iframes")
-    keys = ("elements", "text", "textFull", "shortText", "onScreenTexts", "drawnTexts")
+    keys = ("elements", "text", "textFull", "shortText", "onScreenTexts", "drawnTexts", "moreTexts")
     lists = {key: data.get(key) for key in keys}
     if isinstance(iframes, dict):
         lists["iframes.entries"] = iframes.get("entries")
@@ -18052,10 +18291,21 @@ def _realm_reading(raw: Any) -> dict[str, Any]:
         t is None or isinstance(t, str) for t in lists["textFull"] or []
     ):
         raise _RealmUnreadable("text holds a non-string entry")
-    for key in _OBSERVE_SUMMED_KEYS:
-        count = data.get(key) or 0
+    more_chars = data.get("moreTextChars") or {}
+    if not isinstance(more_chars, dict):
+        raise _RealmUnreadable(f"moreTextChars is a {type(more_chars).__name__}")
+    counts = [*((key, data.get(key) or 0) for key in _OBSERVE_SUMMED_KEYS), *more_chars.items()]
+    for entry in lists["moreTexts"] or []:
+        match entry:
+            case [str(at), list(made_of), unsent, bool()] if at in PAGE_TEXT_PLACES and all(
+                isinstance(t, str) for t in made_of
+            ):
+                counts.append(("moreTexts", unsent))
+            case _:
+                raise _RealmUnreadable("moreTexts holds an entry that is no text with its place")
+    for key, count in counts:
         if not isinstance(count, (int, float)) or not math.isfinite(count):
-            raise _RealmUnreadable(f"{key} is a {type(data.get(key)).__name__}")
+            raise _RealmUnreadable(f"{key} is a {type(count).__name__}")
     return data
 
 
@@ -18133,6 +18383,10 @@ _READY_STATE_CODES = {"loading": 1, "interactive": 2, "complete": 3}
 OBSERVE_MERGED_TEXT_MAX = 12
 # Characters of short texts the merged digest keeps: the main document's own, at most 900, and as many from its frames.
 OBSERVE_MERGED_SHORT_TEXT_MAX_CHARS = 1_800
+
+
+# A frame scrolls by itself, whatever part of the page is on the screen.
+_PLACE_IN_FRAME = {"below": "boxBelow", "above": "boxAbove", "beside": "boxBeside"}
 
 
 def _short_text_chars(texts: Iterable[str]) -> int:
@@ -18236,7 +18490,13 @@ def _merge_realm(into: dict[str, Any], other: dict[str, Any]) -> list[int]:
             short.append(made_of)
             short_room -= chars
         else:
-            into["shortTextTruncated"] = True
+            into.setdefault("moreTexts", []).append(["on", made_of, 0, True])
+    for at, *text in other.get("moreTexts") or []:
+        into.setdefault("moreTexts", []).append([_PLACE_IN_FRAME.get(at, at), *text])
+    more_chars = Counter(into.get("moreTextChars") or {})
+    for at, n in (other.get("moreTextChars") or {}).items():
+        more_chars[_PLACE_IN_FRAME.get(at, at)] += n
+    into["moreTextChars"] = dict(more_chars)
     for key in _OBSERVE_SUMMED_KEYS:
         into[key] = int(into.get(key) or 0) + int(other.get(key) or 0)
     into["textDropped"] = int(into.get("textDropped") or 0) + dropped_by_cap
@@ -19799,15 +20059,33 @@ def build_browser_tools(
             full = texts_full[i] if i < len(texts_full) else None
             lines.append(f"{PAGE_TEXT_LINE}{_field(full or t, OBSERVE_DISPLAY_WIDTHS['text'])}")
         page_texts = [data.get(key) or [] for key in ("onScreenTexts", "drawnTexts")]
-        short_texts = _parts_hidden_from_model(data.get("shortText") or [], *page_texts)
-        for t in short_texts:
+        short_made_of = data.get("shortText") or []
+        first_texts, last_texts, unlisted = _more_texts(data)
+        more_texts = [*first_texts, *last_texts]
+        # In one call, because what a text tells of a hidden value depends on all the others that are shown.
+        shown_texts = _parts_hidden_from_model([*short_made_of, *(more.made_of for more in more_texts)], *page_texts)
+        short_texts = shown_texts[: len(short_made_of)]
+
+        def _spelled(t: str, *, cut: bool = False) -> str:
             # A NUL is a gap that only the screen shows: a signed address is looked for without it.
             spelled = t.replace("\x00", "")
-            masked = _mask_refs(spelled)
-            printed = masked if masked != spelled else t.replace("\x00", " ")
-            lines.append(f"{PAGE_TEXT_LINE}{_field(' '.join(printed.split()), OBSERVE_DISPLAY_WIDTHS['text'])}")
+            masked = _mask_refs(spelled, cut=cut)
+            return " ".join((masked if masked != spelled else t.replace("\x00", " ")).split())
+
+        for t in short_texts:
+            lines.append(f"{PAGE_TEXT_LINE}{_field(_spelled(t), OBSERVE_DISPLAY_WIDTHS['text'])}")
+        more_lines = []
+        for more, t in zip(more_texts, shown_texts[len(short_made_of) :]):
+            text = _hidden_from_model(_spelled(t, cut=more.cut))
+            quoted = _observe_quoted_field(text, more.width or len(text), cut_before=more.cut)
+            more_lines.append(f"{PAGE_TEXT_LINES[more.at]}{quoted}")
+        lines += more_lines[: len(first_texts)]
         if data.get("shortTextTruncated"):
             lines.append(MORE_PAGE_TEXTS_LINE)
+        # Where the texts are missing: what follows it is the end of the page.
+        if amounts := _unlisted_amounts(unlisted):
+            lines.append(f"{UNLISTED_TEXT_LINE}{amounts}")
+        lines += more_lines[len(first_texts) :]
         text_dropped = data.get("textDropped") or 0
         if text_dropped:
             # A capped digest must say it was capped: silently showing the first N reads as "that is all".
@@ -20250,6 +20528,8 @@ def build_browser_tools(
             "text_dropped": text_dropped,
             "short_texts_listed": len(short_texts),
             "short_text_chars": _short_text_chars(short_texts),
+            "more_text_chars": sum(more.width or _spelled_length(more.made_of) for more in more_texts),
+            "unlisted_text_chars": sum(unlisted.values()),
             "hidden_listed": hidden_kept,
             "hidden_dropped": hidden_dropped,
             "hidden_dropped_off_canvas": int(data.get("hiddenDroppedOffCanvas") or 0),
