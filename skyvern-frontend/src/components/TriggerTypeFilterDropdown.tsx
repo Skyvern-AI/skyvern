@@ -54,6 +54,10 @@ const triggerTypeDropdownItems: Array<TriggerTypeDropdownItem> = [
     label: "Integration action",
     value: TriggerType.IntegrationAction,
   },
+  {
+    label: "Employee",
+    value: TriggerType.Employee,
+  },
 ];
 
 type Props = {

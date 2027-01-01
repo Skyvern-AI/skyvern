@@ -59,6 +59,7 @@ class WorkflowRunTriggerType(StrEnum):
     - job_recipe_apply: Launched by a job recipe apply request
     - seo_recipe_submit: Launched by an SEO recipe directory submission
     - integration_action: One integration action run on its own, with no saved workflow of the caller's
+    - employee: An AI employee works on something new, such as a person's message
     """
 
     manual = "manual"
@@ -71,6 +72,7 @@ class WorkflowRunTriggerType(StrEnum):
     job_recipe_apply = "job_recipe_apply"
     seo_recipe_submit = "seo_recipe_submit"
     integration_action = "integration_action"
+    employee = "employee"
 
 
 PERSON_STARTED_TRIGGER_TYPES = frozenset(
@@ -101,6 +103,7 @@ MANUAL_LIKE_WORKFLOW_RUN_TRIGGER_TYPES = frozenset(
     {
         WorkflowRunTriggerType.manual,
         WorkflowRunTriggerType.mcp,
+        WorkflowRunTriggerType.employee,
     }
 )
 

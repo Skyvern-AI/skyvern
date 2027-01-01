@@ -11,6 +11,7 @@ from skyvern.forge.sdk.api.llm.config_registry import LLMConfigRegistry
 from skyvern.forge.sdk.api.llm.custom_llm_registry import is_custom_llm_key
 from skyvern.forge.sdk.api.llm.exceptions import USOnlyModelRequiredError
 from skyvern.forge.sdk.api.llm.us_only import run_us_only_llm_key, us_only_twin
+from skyvern.forge.sdk.employees.run import CASE_INPUT, open_employee_case
 from skyvern.forge.sdk.workflow.block_inputs import store_block_inputs
 from skyvern.forge.sdk.workflow.models.block import Block, render_failure_reason
 from skyvern.forge.sdk.workflow.models.parameter import PARAMETER_TYPE
@@ -155,6 +156,10 @@ class AgentStepBlock(Block):
                 organization_id,
             )
         await store_block_inputs(workflow_run_block_id, organization_id, {"prompt": prompt}, run_context)
+        employee = None
+        # Spares every other agent block the look-up. Whether a run is an employee's, only its trigger decides.
+        if any(parameter.key == CASE_INPUT for parameter in self.parameters):
+            employee = await open_employee_case(workflow_run_id, organization_id)
         # openai-agents is a server-only dependency, and embedded local mode imports every block class.
         from skyvern.forge.sdk.workflow.models.agent_step_loop import run_agent_step
 
@@ -168,4 +173,5 @@ class AgentStepBlock(Block):
             browser_session_id,
             block_row,
             error_code_mapping,
+            employee,
         )

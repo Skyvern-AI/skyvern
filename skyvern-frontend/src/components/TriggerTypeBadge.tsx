@@ -10,6 +10,7 @@ import {
   LightningBoltIcon,
   Link2Icon,
   MixIcon,
+  PersonIcon,
 } from "@radix-ui/react-icons";
 import { Tip } from "@/components/Tip";
 
@@ -60,6 +61,10 @@ const triggerConfig: Record<
   [TriggerType.IntegrationAction]: {
     icon: <MixIcon className="size-3.5 text-sky-400" />,
     label: "Integration action",
+  },
+  [TriggerType.Employee]: {
+    icon: <PersonIcon className="size-3.5 text-pink-400" />,
+    label: "Employee",
   },
 };
 

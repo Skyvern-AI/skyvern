@@ -26,7 +26,13 @@ from skyvern.forge.sdk.workflow.models.workflow import (
 )
 from skyvern.forge.sdk.workflow.service import WorkflowService
 from skyvern.schemas.runs import WorkflowRunRequest
-from skyvern.schemas.workflows import BlockResult, BlockStatus, WorkflowCreateYAMLRequest, WorkflowDefinitionYAML
+from skyvern.schemas.workflows import (
+    BlockResult,
+    BlockStatus,
+    WorkflowCreateYAMLRequest,
+    WorkflowDefinitionYAML,
+    WorkflowStatus,
+)
 from tests.unit.force_stub_app import make_workflow_run_attempts_fake
 from tests.unit.scoped_time import ScopedTime
 
@@ -179,6 +185,7 @@ async def test_execute_workflow_runs_finally_once_when_limit_passed_before_block
         workflow_permanent_id="wp_1",
         title="Timeout workflow",
         organization_id="org_1",
+        status=WorkflowStatus.published,
         generate_script_on_terminal=False,
         model=None,
         workflow_definition=SimpleNamespace(
@@ -320,6 +327,7 @@ async def test_execute_workflow_runs_finally_once_after_slow_pre_block_script_lo
         workflow_permanent_id="wp_1",
         title="Timeout workflow",
         organization_id="org_1",
+        status=WorkflowStatus.published,
         generate_script_on_terminal=False,
         model=None,
         workflow_definition=SimpleNamespace(
@@ -431,6 +439,7 @@ async def test_execute_workflow_preserves_timed_out_status_after_non_terminal_po
         workflow_permanent_id="wp_1",
         title="Timeout workflow",
         organization_id="org_1",
+        status=WorkflowStatus.published,
         generate_script_on_terminal=False,
         model=None,
         workflow_definition=SimpleNamespace(
@@ -560,6 +569,7 @@ async def test_execute_workflow_runs_finally_once_when_post_run_budget_is_exhaus
         workflow_permanent_id="wp_1",
         title="Timeout workflow",
         organization_id="org_1",
+        status=WorkflowStatus.published,
         generate_script_on_terminal=False,
         model=None,
         workflow_definition=SimpleNamespace(
@@ -785,6 +795,7 @@ async def test_execute_workflow_refreshes_failed_status_after_finally_write_time
         workflow_permanent_id="wp_1",
         title="Timeout workflow",
         organization_id="org_1",
+        status=WorkflowStatus.published,
         generate_script_on_terminal=False,
         model=None,
         workflow_definition=SimpleNamespace(
@@ -883,6 +894,7 @@ async def test_execute_workflow_preserves_escaped_failure_cause_before_terminal(
         workflow_permanent_id="wp_1",
         title="Interrupted workflow",
         organization_id="org_1",
+        status=WorkflowStatus.published,
         generate_script_on_terminal=False,
         model=None,
         workflow_definition=SimpleNamespace(
@@ -1056,6 +1068,7 @@ async def test_execute_workflow_skips_interrupted_finalize_for_cancellation(
         workflow_permanent_id="wp_1",
         title="Cancelled workflow",
         organization_id="org_1",
+        status=WorkflowStatus.published,
         generate_script_on_terminal=False,
         model=None,
         workflow_definition=SimpleNamespace(

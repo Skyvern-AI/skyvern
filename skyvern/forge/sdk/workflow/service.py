@@ -189,6 +189,7 @@ from skyvern.forge.sdk.db.repositories.workflow_runs import (
     WorkflowRunDispatchFinalization,
     lock_workflow_run_for_dispatch,
 )
+from skyvern.forge.sdk.employees.run import refusal_of_employee_run, settle_employee_run
 from skyvern.forge.sdk.enterprise_features import collect_enterprise_gated_run_features
 from skyvern.forge.sdk.executor.run_liveness import (
     RunExecution,
@@ -3801,6 +3802,8 @@ class WorkflowService:
 
     @staticmethod
     async def run_workflow_run_settled_hook(workflow_run: WorkflowRun, *, unless_cleanup_settles: bool = False) -> None:
+        if workflow_run.trigger_type == WorkflowRunTriggerType.employee:
+            await settle_employee_run(workflow_run.workflow_run_id, workflow_run.organization_id)
         try:
             await app.AGENT_FUNCTION.on_workflow_run_settled(
                 workflow_run_id=workflow_run.workflow_run_id,
@@ -10054,6 +10057,24 @@ class WorkflowService:
             and not workflow_run.browser_address
             else None
         )
+        if refusal := await refusal_of_employee_run(workflow, workflow_run):
+            canceled_run = await self.mark_workflow_run_as_canceled_if_not_final(
+                workflow_run_id=workflow_run_id, failure_reason=refusal, **attempt_fence_kwargs
+            )
+            if canceled_run is None:
+                return await self.get_workflow_run(workflow_run_id, organization_id)
+            workflow_run = canceled_run
+            await self.clean_up_workflow(
+                workflow=workflow,
+                workflow_run=workflow_run,
+                api_key=api_key,
+                browser_session_id=browser_session_id,
+                close_browser_on_completion=close_browser_on_completion,
+                need_call_webhook=need_call_webhook,
+                attempt_number=attempt_number,
+                final_diagnostic_owner=final_diagnostic_owner,
+            )
+            return workflow_run
         desktop_targeted = False
         try:
             await app.AGENT_FUNCTION.before_workflow_run_start(
