@@ -79,6 +79,8 @@ from skyvern.webeye.native_downloads import new_downloads
 from skyvern.webeye.navigation import clear_task_nav_error_code, redact_url_secrets
 
 if TYPE_CHECKING:
+    from playwright.async_api import Page
+
     from skyvern.webeye.dialog_handler import DialogHistoryEntry
 
 LOG = structlog.get_logger()
@@ -1004,15 +1006,35 @@ def _with_more_failures(lines: list[str], extra: int) -> list[str]:
     return [*lines, f"+{extra} more failures"] if extra else list(lines)
 
 
+# What one `wait` handler call returns when nothing around it had news.
+WAITED = "waited"
+
+
 @dataclass
 class PageDuringWait:
     """What the browser tools' reads of the page's text tell a long wait."""
 
-    # Whether the last read reached the page and all its frames, and could be compared with an earlier one.
+    # Whether the last read reached the page and all its frames, and could be compared with an earlier one. A wait
+    # through text changes speaks of its whole time, so there a tab in `read_late` has no earlier one.
     compared: bool = False
     # Documents that replaced the one read before in the same tab; several between two reads count once.
     loads: int = 0
     text_changed: bool = False
+    through_text_changes: bool = False
+    # False in the calls before the last of a wait through text changes, so that its result quotes how the page changed
+    # over the whole wait.
+    reads_text: bool = True
+    # Names the controls a wait through text changes met that the page didn't show like that when the model last saw it.
+    new_controls: str = ""
+    # Whether a check for new controls failed or had no earlier read of the tab to compare with, so that a control could
+    # come and go unseen.
+    controls_missed: bool = False
+    # The tab that a wait through text changes began in.
+    tab: Page | None = None
+    # The tabs whose text was first read after the first call of a wait through text changes; None before its end.
+    read_late: set[Page] | None = None
+    # What a call without news returns: a wait through text changes can add there which tab it ran on.
+    no_news: str = WAITED
     started: float = field(default_factory=time.monotonic)
 
 
@@ -1892,9 +1914,8 @@ def _tool_call_budget_ms(deadline_at: float | None) -> int | None:
     return round((max(deadline_at - time.monotonic(), 0.0) + TOOL_CALL_DEADLINE_MARGIN_SECONDS) * 1000)
 
 
-# How long one `wait` handler call sleeps at most, and what it returns when nothing around it had news.
+# How long one `wait` handler call sleeps at most.
 WAIT_CALL_SECONDS = 20.0
-WAITED = "waited"
 LONG_WAIT_SECONDS = 300.0
 # Of the run's time, kept free of a long wait: for its last call, which can overshoot, then to read the page and finish.
 LONG_WAIT_RESERVE_SECONDS = 110.0
@@ -5009,28 +5030,41 @@ async def run_agent_tool_loop(
         return None
 
     async def _long_wait(one_wait: ToolHandler, args: dict[str, Any]) -> ToolResult:
-        """The same `wait` call again and again, as if the model had sent it again each time, until the page has news."""
+        """The same `wait` call again and again, as if the model had sent it again each time, until the page has news.
+        With `through_text_changes`, a change of its text isn't news, but new controls are."""
         started_at = time.monotonic()
-        asked = min(float(args["time_ms"]) / 1000.0, LONG_WAIT_SECONDS)
+        asked = min(float(args.get("time_ms", 1000)) / 1000.0, LONG_WAIT_SECONDS)
         room = _run_seconds_left(deadline_at) - LONG_WAIT_RESERVE_SECONDS
         ends_at = started_at + min(asked, room)
-        page = PageDuringWait()
+        page = PageDuringWait(through_text_changes=args.get("through_text_changes") is True)
         if unseen_text is not None:
             unseen_text.during_wait = page
+
+        async def one_call() -> ToolResult:
+            if not page.through_text_changes:
+                return await one_wait(args)
+            # One call at least, so that a wait near the run's time limit doesn't return at once.
+            left = max(max(ends_at, started_at + min(asked, WAIT_CALL_SECONDS)) - time.monotonic(), 0.0)
+            if page.new_controls:
+                left = 0.0  # Only to read the page.
+            page.reads_text = left <= WAIT_CALL_SECONDS
+            return await one_wait({**args, "time_ms": left * 1000})
+
         try:
-            result = await one_wait(args)
+            result = await one_call()
+            if page.through_text_changes:
+                page.read_late = set()
             # The result is compared whole: a request's answer comes as `data` only.
-            while (
-                result == ToolResult.ok(WAITED)
-                and page.compared
-                and not page.text_changed
-                and time.monotonic() < ends_at
+            while result == ToolResult.ok(WAITED) and (
+                not page.reads_text
+                or (page.compared and not page.text_changed and not page.new_controls and time.monotonic() < ends_at)
             ):
                 if should_cancel is not None and await should_cancel():
                     st.outcome = LoopOutcome("canceled", "run canceled")
                     break
-                if time.monotonic() < ends_at:  # The question itself can take long.
-                    result = await one_wait(args)
+                # The question itself can take long. A wait through text changes still reads the page once.
+                if not page.reads_text or time.monotonic() < ends_at:
+                    result = await one_call()
         finally:
             if unseen_text is not None:
                 unseen_text.during_wait = None
@@ -5038,15 +5072,30 @@ async def run_agent_tool_loop(
             return result
         ended_at = time.monotonic()
         said = f"The wait lasted {ended_at - started_at:.0f} s"
-        said += ": the run's time limit is close." if room < asked and ended_at >= ends_at else "."
+        said += ": the run's time limit is close." if ends_at <= ended_at < started_at + asked else "."
+        if page.new_controls:
+            said += f" {page.new_controls}."
+        if page.controls_missed:
+            other = "another" if page.new_controls else "a"
+            said += (
+                f" It is not known whether {other} control appeared, became usable or changed its label: "
+                "the page's controls could not be compared over the whole wait."
+            )
         if page.loads:
-            times = f" at least {page.loads} times" if page.loads > 1 else ""
+            once = " at least once" if page.through_text_changes else ""
+            times = f" at least {page.loads} times" if page.loads > 1 else once
             said += f" Since the page was last read, a page loaded in this tab{times}."
-        if result.content == WAITED:  # Else its news says what the page did.
-            if not page.compared:
-                said += " It is not known whether the page changed: its text could not be read in full."
-            elif page.text_changed:
+        if not page.reads_text:
+            said += " The wait ended before it checked the page's text for changes."
+        elif not page.compared and (result.content == page.no_news or page.through_text_changes):
+            what = "the page" if result.content == page.no_news else "anything else on the page"
+            said += f" It is not known whether {what} changed: its text could not be read in full."
+        # Else its news, or the page quoted with an answer, says what the page did.
+        elif result.content == page.no_news and not (result.data or {}).get(REQUEST_RECORD_PAGE_TEXT_KEY):
+            if page.text_changed:
                 said += " Some text left the page, and no new text shows."
+            elif page.through_text_changes:
+                said += " The page's text reads the same as before the wait."
             else:
                 said += " The page still reads the same."
         return dataclasses.replace(
@@ -6549,7 +6598,10 @@ async def run_agent_tool_loop(
                         elif (
                             tool_name == "wait"
                             and not args.get("selector")
-                            and float(args.get("time_ms", 1000)) > WAIT_CALL_SECONDS * 1000
+                            and (
+                                float(args.get("time_ms", 1000)) > WAIT_CALL_SECONDS * 1000
+                                or args.get("through_text_changes") is True
+                            )
                         ):
                             result = await _long_wait(spec.handler, args)
                         else:

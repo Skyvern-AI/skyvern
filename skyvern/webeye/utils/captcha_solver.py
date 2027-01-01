@@ -224,8 +224,7 @@ class ChallengeOutcome:
         # A deployment's extension can click a checkbox itself, so only one that found nothing, or nothing to click,
         # rules a click out.
         extension_may_have_clicked = any(
-            arm == "extension"
-            and result not in ("found_none", "no_target", "no_target_spent", "passed_by_itself", "challenge_remains")
+            arm == "extension" and result not in ("found_none", "no_target", "passed_by_itself", "challenge_remains")
             for arm, _sep, result in ladder
         )
         if ladder and not {"dom_checkbox", "recaptcha_anchor_frame"} & ladder_arms and not extension_may_have_clicked:
@@ -244,7 +243,7 @@ class ChallengeOutcome:
                     f"The solver extension found a full-page {self.extension_label or 'challenge'} check, and it is "
                     "still there."
                 )
-            elif arm == "extension" and result in ("no_target", "no_target_spent"):
+            elif arm == "extension" and result == "no_target":
                 sentences.append(
                     f"The solver extension found a {self.extension_label or 'challenge'} frame but no checkbox or "
                     "widget on screen to act on."
@@ -874,8 +873,9 @@ async def _await_owned_challenge(
 
 
 CAPTCHA_IMAGE_TAGS = ("img", "svg", "canvas")
-# Each read ships one element's screenshot to a paid OCR vendor, so every caller caps reads per task or block.
-# v1 averages about three reads per run on image-captcha forms.
+# Each read ships one element's screenshot to a paid OCR vendor, so code blocks, Ember and Task V3 cap reads per task or
+# block, except Task V3 runs on the TASK_V3_CAPTCHA_LIMITS_OFF treatment arm, which only count them. v1 averages about
+# three reads per run on image-captcha forms.
 MAX_IMAGE_CAPTCHA_READS = 8
 
 
@@ -926,13 +926,11 @@ async def solve_challenge(
     click: ChallengeClick | None = None,
     click_handle: ChallengeHandleClick | None = None,
     report_no_target: bool = False,
-    describe_no_target: bool = False,
 ) -> ChallengeOutcome:
     """Solve a detected challenge inside one captcha-solver lifecycle scope and report what happened. A vendor page
     goes only to its handler and counts as cleared only when a fresh probe finds neither the vendor nor a widget.
     ``report_no_target`` records an extension check that found a challenge with nothing on screen to act on as
-    ``extension:no_target``, which is not an act, instead of ``extension:not_solved``; ``describe_no_target`` records it
-    as ``extension:no_target_spent``, an act that still says nothing was on screen."""
+    ``extension:no_target``, which is not an act, instead of ``extension:not_solved``."""
     async with app.AGENT_FUNCTION.captcha_solver_lifecycle_scope(page):
         start = time.monotonic()
         log = _SolveLog()
@@ -981,7 +979,6 @@ async def solve_challenge(
                     click=click or _click_directly,
                     click_handle=click_handle or _click_directly,
                     report_no_target=report_no_target,
-                    describe_no_target=describe_no_target,
                 )
         except TimeoutError:
             LOG.info("CAPTCHA ladder stopped at its budget", arm="ladder")
@@ -1138,7 +1135,6 @@ async def _solve_challenge_ladder_impl(
     click: ChallengeClick = _click_directly,
     click_handle: ChallengeHandleClick = _click_directly,
     report_no_target: bool = False,
-    describe_no_target: bool = False,
 ) -> tuple[ChallengeArm, RecaptchaTarget | None] | None:
     """The arm that solved a detected widget and, for the anchor arm, the variant of the widget it clicked; None when
     the cheap probes find none and no solver is called, or when the challenge left before a solver acted. Raises
@@ -1384,8 +1380,6 @@ async def _solve_challenge_ladder_impl(
                     )
                     if report_no_target:
                         result = "no_target"
-                    elif describe_no_target:
-                        result = "no_target_spent"
                 log.end(result)
         except CaptchaSolveError as exc:
             # A deployment's extension raises this when a challenge it found outlived its wait.

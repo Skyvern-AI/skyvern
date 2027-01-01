@@ -45,6 +45,7 @@ from skyvern.forge.taskv3.loop import (
     current_tool_call_seq,
 )
 from skyvern.forge.taskv3.run_arms import (
+    CAPTCHA_LIMITS_OFF_FLAG,
     GPT6_MIGRATION_FLAG,
     INVISIBLE_CAPTCHA_ABSENT_FLAG,
     run_arm_enabled,
@@ -77,13 +78,14 @@ _EnterRecording = Callable[[AbstractContextManager[ChallengeSolveRecord]], Chall
 # ceiling (accepted; v1's cascade blocks up to 600s).
 _SOLVE_CAPTCHA_CEILING_SECONDS = 120
 
-# A pathological loop must not keep running the solver on an unsolvable gate. Bounds CONSECUTIVE FAILED
-# solve attempts per task, reset by any successful solve — so a task with several real captchas is not
-# disabled by earlier failures. Mirrors v1's consecutive-timeout circuit breaker intent.
+# Bounds failed solves in a row per task, and separately failed image reads in a row; a success resets its count.
+# Counted on every arm, but the CAPTCHA_LIMITS_OFF_FLAG treatment arm refuses nothing.
 _MAX_SOLVE_ATTEMPTS = 3
-# An extension check with nothing on screen to act on spends no cap, so a detector that misses a real widget could
-# loop; past this many per task the check is recorded as no_target_spent, which spends the cap but keeps the text.
+# An extension check with nothing on screen to act on is no failed solve, so a detector that misses a real widget could
+# loop; past this many per task each one counts as a failed solve, with the same text to the model.
 _MAX_NO_TARGET_REPORTS = 2
+# No page observation follows these failures, unlike an unsolved challenge.
+_FAILED_SOLVE_SKIP = "queued behind a captcha call that failed; the page has not been read again since"
 
 _PAGE_UNAVAILABLE = "browser page unavailable; cannot attempt a captcha solve right now"
 
@@ -224,6 +226,19 @@ def build_captcha_tools(
     next_image_token = 1
     # Without a solver the argument is not offered at all, so the tool and prompt are exactly the widget-only ones.
     reads_images = app.AGENT_FUNCTION.supports_image_captcha_ocr()
+
+    def _refuses(limit: str, count: int, cap: int) -> bool:
+        if count < cap:
+            return False
+        refused = not run_arm_enabled(CAPTCHA_LIMITS_OFF_FLAG, settings.TASK_V3_CAPTCHA_LIMITS_OFF)
+        LOG.info(
+            "taskv3 captcha call past limit",
+            captcha_limit=limit,
+            count=count,
+            refused=refused,
+            tool_call_seq=current_tool_call_seq(),
+        )
+        return refused
 
     def _too_many(selector: str, count: int) -> ToolResult:
         return ToolResult.error(
@@ -442,7 +457,7 @@ def build_captcha_tools(
                 "the captcha as blocking.",
                 error_class="other",
             )
-        if image_reads >= MAX_IMAGE_CAPTCHA_READS:
+        if _refuses("image_reads", image_reads, MAX_IMAGE_CAPTCHA_READS):
             return ToolResult.ok(
                 "the captcha image has been read the maximum number of times for this task; do not pass "
                 "image_selector again -- report the captcha as blocking or try another approach.",
@@ -463,6 +478,7 @@ def build_captcha_tools(
         # visible to the model rather than silently typed.
         described = await _describe_element(target)
         png = await target.screenshot(timeout=settings.BROWSER_SCREENSHOT_TIMEOUT_MS)
+        LOG.info("taskv3 captcha image sent", image_reads=image_reads, tool_call_seq=current_tool_call_seq())
         text = await app.AGENT_FUNCTION.read_image_captcha_text(png, organization_id=organization_id, url=page.url)
         record.image_text_read = bool(text)
         if not text:
@@ -470,7 +486,8 @@ def build_captcha_tools(
             image_failures += 1
             return ToolResult.error(
                 "the solver could not read the captcha image; read it yourself from a screenshot, or load a new "
-                "image and try once more."
+                "image and try once more.",
+                {"stop_batch": _FAILED_SOLVE_SKIP},
             )
         image_failures = 0
         return ToolResult.ok(
@@ -481,7 +498,7 @@ def build_captcha_tools(
 
     async def _solve_image(image_selector: str) -> ToolResult:
         nonlocal image_failures
-        if image_failures >= _MAX_SOLVE_ATTEMPTS:
+        if _refuses("failed_image_reads", image_failures, _MAX_SOLVE_ATTEMPTS):
             return ToolResult.ok(
                 "reading the captcha image has already failed the maximum number of times for this task; do not "
                 "pass image_selector again -- read the image yourself or report the captcha as blocking.",
@@ -504,6 +521,7 @@ def build_captcha_tools(
             return ToolResult.error(
                 f"reading the captcha image timed out after {_SOLVE_CAPTCHA_CEILING_SECONDS}s; re-check the "
                 "page, or report the captcha as blocking.",
+                {"stop_batch": _FAILED_SOLVE_SKIP},
                 error_class="solve_timed_out",
             )
         except Exception:
@@ -511,6 +529,7 @@ def build_captcha_tools(
             LOG.warning("task_v3 image captcha read failed", task_id=task.task_id, exc_info=True)
             return ToolResult.error(
                 "reading the captcha image failed unexpectedly; re-observe the page and continue.",
+                {"stop_batch": _FAILED_SOLVE_SKIP},
                 error_class="solve_raised",
             )
 
@@ -522,12 +541,13 @@ def build_captcha_tools(
         image_selector = args.get("image_selector") if reads_images else None
         if isinstance(image_selector, str) and image_selector.strip():
             return await _solve_image(image_selector.strip())
-        if failed_attempts >= _MAX_SOLVE_ATTEMPTS:
+        if _refuses("failed_solves", failed_attempts, _MAX_SOLVE_ATTEMPTS):
             return ToolResult.ok(
                 "captcha solve has already failed the maximum number of times for this task; do not call "
                 "solve_captcha again — report the captcha as blocking or try another approach.",
                 ok_class="attempts_exhausted",
             )
+        failed_solves_before = failed_attempts
         try:
             page = await page_provider()
         except Exception:
@@ -553,6 +573,7 @@ def build_captcha_tools(
                 **fields,
                 vendor_frame_present=vendor_frame_present,
                 recaptcha_response_present=recaptcha_response_present,
+                failed_solves_before=failed_solves_before,
                 tool_call_seq=current_tool_call_seq(),
             )
 
@@ -570,8 +591,7 @@ def build_captcha_tools(
                         probe_child_frames=True,
                         click=functools.partial(input_dispatch.click, page),
                         click_handle=functools.partial(input_dispatch.click_handle, page),
-                        report_no_target=no_target_reports < _MAX_NO_TARGET_REPORTS,
-                        describe_no_target=True,
+                        report_no_target=True,
                     )
                 solve_record.challenge = outcome
         except TimeoutError:
@@ -580,6 +600,7 @@ def build_captcha_tools(
             return ToolResult.error(
                 f"captcha solve timed out after {_SOLVE_CAPTCHA_CEILING_SECONDS}s; the widget may need a "
                 "moment or is unsolvable — re-check the page, or report the captcha as blocking.",
+                {"stop_batch": _FAILED_SOLVE_SKIP},
                 error_class="solve_timed_out",
             )
         except Exception:
@@ -587,7 +608,9 @@ def build_captcha_tools(
             LOG.warning("task_v3 solve_captcha failed", task_id=task.task_id, exc_info=True)
             record({"status": "raised"})
             return ToolResult.error(
-                "captcha solve failed unexpectedly; re-observe the page and continue.", error_class="solve_raised"
+                "captcha solve failed unexpectedly; re-observe the page and continue.",
+                {"stop_batch": _FAILED_SOLVE_SKIP},
+                error_class="solve_raised",
             )
         response_present = await _recaptcha_response_present(page) if outcome.status is ChallengeStatus.SOLVED else None
         record(outcome.receipt(), response_present)
@@ -596,11 +619,11 @@ def build_captcha_tools(
         recorded = f"\nRecorded challenge solves for this task: {evidence}" if evidence else ""
 
         if outcome.status in (ChallengeStatus.UNSOLVED, ChallengeStatus.UNSUPPORTED):
-            # A call where no solver acted on a challenge is a no-op, like absent, and does not spend the cap.
-            if outcome.acted:
-                failed_attempts += 1
             no_target = "extension:no_target" in outcome.attempts
-            nothing_on_screen = no_target or "extension:no_target_spent" in outcome.attempts
+            # A call where no solver acted on a challenge is a no-op, like absent, and does not count, unless it is a
+            # "nothing on screen" report past the ones a task gets for free.
+            if outcome.acted or (no_target and no_target_reports >= _MAX_NO_TARGET_REPORTS):
+                failed_attempts += 1
             check_remains = "extension:challenge_remains" in outcome.attempts
             page_unread = "document" in outcome.unread
             no_target_reports += no_target
@@ -618,7 +641,7 @@ def build_captcha_tools(
             # verification before its first submit.
             if (
                 _levers_on()
-                and not (nothing_on_screen or check_remains or page_unread)
+                and not (no_target or check_remains or page_unread)
                 and (
                     not outcome.acted
                     or (
@@ -631,7 +654,9 @@ def build_captcha_tools(
                 unsolved += _UNSOLVED_SUBMIT_HINT
             # Three literal returns rather than one with a computed class: the error-class census reads literals.
             if outcome.status is ChallengeStatus.UNSUPPORTED:
-                return ToolResult.error(unsolved, error_class="challenge_unsupported")
+                return ToolResult.error(
+                    unsolved, {"stop_batch": _FAILED_SOLVE_SKIP}, error_class="challenge_unsupported"
+                )
             # Both unsolved branches need a fresh page read before the next model decision.
             followup = {
                 PASSIVE_OBSERVATION_DATA_KEY: True,

@@ -336,6 +336,7 @@ from skyvern.forge.taskv3.recovery_capture_tools import RecoveryCapturePublisher
 from skyvern.forge.taskv3.run_arms import (
     ANSWER_AUDIT_LOG_ONLY_FLAG,
     APPLICATION_CONTEXT_FLAG,
+    CAPTCHA_LIMITS_OFF_FLAG,
     CHOICE_GROUP_READBACK_FLAG,
     DATE_SEGMENT_AIM_FLAG,
     GPT6_MIGRATION_FLAG,
@@ -3732,6 +3733,13 @@ class ForgeAgent:
                 distinct_id=task.workflow_run_id or task.task_id,
                 organization_id=task.organization_id,
                 forced=settings.TASK_V3_INVISIBLE_CAPTCHA_ABSENT,
+            )
+            await resolve_run_arm(
+                context,
+                CAPTCHA_LIMITS_OFF_FLAG,
+                distinct_id=task.workflow_run_id or task.task_id,
+                organization_id=task.organization_id,
+                forced=settings.TASK_V3_CAPTCHA_LIMITS_OFF,
             )
             await resolve_run_arm(
                 context,
