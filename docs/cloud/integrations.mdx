@@ -1,6 +1,6 @@
 ---
 title: Integrations
-description: Connect Google Sheets, Google Drive, Gmail, Outlook, Asana, password vaults and MCP clients to Skyvern, and run your agents from Zapier, Make, n8n or Workato.
+description: Connect Google Sheets, Google Drive, Gmail, Outlook, Asana, password vaults, AI clients and your own MCP servers to Skyvern, and run your agents from Zapier, Make, n8n or Workato.
 keywords:
   - integrations
   - Google Sheets
@@ -22,7 +22,7 @@ keywords:
 
 Open **Integrations** in the sidebar to connect outside services to your agents. Integrations you sign in to, such as Google or Microsoft accounts and Asana, move to the top, under **Connected**, once they have an account. Every other integration, including a password vault you have configured, stays under **Available**. An integration with no working account appears in **Needs attention**, above **Connected**, and the **Connected** count includes only working accounts. Each section is one list. A row shows the integration's logo, name, category and, where it has one, a status badge. Rows under **Available** carry their button; rows under **Connected** open to the accounts on them. Search by an app's name or description, or by the name of one of its actions or triggers, or filter with the category chips, such as **Workspace**, **Communication** or **Credentials**.
 
-<img src="/images/cloud/cloud-integrations-page.png" alt="Integrations page with the search box, category filters, connected Google Sheets and Gmail cards, and the Available grid" />
+<img src="/images/cloud/cloud-integrations-page.png" alt="Integrations page with the search box, category filters, Google Sheets and DeepWiki under Connected, and the Available list" />
 
 Every integration with a **Connect**, **Configure** or **Set up →** button is self-serve: you connect it yourself, with no sales call. The sidebar's **Integrations** group also has shortcuts to **API keys**, **MCP**, **1Password**, **Gmail** and **All Integrations**.
 
@@ -40,13 +40,13 @@ Every integration with a **Connect**, **Configure** or **Set up →** button is 
 | Bitwarden | Credentials | Use logins from your Bitwarden vault | **Configure** |
 | Azure Key Vault | Credentials | Read secrets from Azure Key Vault | **Configure** |
 | Custom Credential Service | Credentials | Fetch credentials from your own HTTP API | **Configure** |
-| MCP | Agent Orchestrators | Connect Claude, Cursor, Codex and other AI clients | **Set up →** |
+| MCP | Agent Orchestrators | Connect Claude, ChatGPT, Codex and other AI clients | **Set up →** |
 | n8n, Zapier, Make, Workato | Agent Orchestrators | Run Skyvern agents from those platforms | **Learn more** |
 
-Don't see what you need? Click **Request →** on the **Request another integration** row. The **Request an integration** dialog completes app names as you type: press Tab to accept the suggestion, or type any name, then click **Submit request**. Apps Skyvern has not built yet, such as Google Docs and Notion, are suggestions in this dialog rather than rows on the page.
+Don't see what you need? To use an app from Claude, ChatGPT or another AI client, [add its MCP server](#add-your-own-mcp-server). To use it in your agents, click **Request →** on the **Request another integration** row. The **Request an integration** dialog completes app names as you type: press Tab to accept the suggestion, or type any name, then click **Submit request**. Apps Skyvern has not built yet, such as Google Docs and Notion, are suggestions in this dialog rather than rows on the page.
 
 <Note>
-Every Admin and Member can connect a Google or Microsoft account or configure a password vault, unless your organization enables [role-based access control](/cloud/account#roles). With it on, these follow what the person's role has been granted, and by default only the **Admin** role has them. Without the grant, the Google Sheets, Google Drive, Google Calendar, Gmail and Outlook rows show **Admin required** in place of **Connect**, and the **Credentials** rows show it in place of **Configure** or **Edit**. The button is disabled; hovering it shows **Organization admin access is required for this action.** A Member can still pick an account they can see in an agent's blocks.
+Every Admin and Member can connect a Google or Microsoft account, add an MCP server or configure a password vault, unless your organization enables [role-based access control](/cloud/account#roles). With it on, these follow what the person's role has been granted. By default, only an **Admin** can connect those accounts or configure a vault, and an **Admin**, **Developer** or **Builder** can add an MCP server. Without the grant, the Google Sheets, Google Drive, Google Calendar, Gmail and Outlook rows show **Admin required** in place of **Connect**, and the **Credentials** rows show it in place of **Configure** or **Edit**. The button is disabled; hovering it shows **Organization admin access is required for this action.** The **Add an MCP server** button isn't on the page. A Member can still pick an account they can see in an agent's blocks.
 </Note>
 
 ## Google and Microsoft accounts
@@ -365,7 +365,7 @@ How agents pick a vault item at run time, and how to reference items in an agent
 
 ## MCP
 
-Click **Set up →** on the **MCP** row, or **Integrations → MCP** in the sidebar, to open **Connect Skyvern with MCP** at `/integrations/mcp`. Pick your client: **Claude Code**, **Cursor**, **Codex CLI**, **ChatGPT**, **Claude Desktop**, **Windsurf**, **Hermes** or **OpenClaw**. The page shows the recommended setup for that client, with commands you can copy. Browser sign-in (OAuth) methods need no API key. API key methods come pre-filled with your key, unless your organization enables [role-based access control](/cloud/account#roles) and withholds **API keys: View** from your role. You then read **An organization admin manages API keys. Use an OAuth method for this client, or ask an admin for a key.**
+Click **Set up →** on the **MCP** row, or **Integrations → MCP** in the sidebar, to open **Connect Skyvern with MCP** at `/integrations/mcp`. Pick your client, such as **Claude Code**, **ChatGPT** or **Codex CLI**. The page shows the recommended setup for that client, with commands you can copy. Browser sign-in (OAuth) methods need no API key. API key methods come pre-filled with your key, unless your organization enables [role-based access control](/cloud/account#roles) and withholds **API keys: View** from your role. You then read **An organization admin manages API keys. Use an OAuth method for this client, or ask an admin for a key.**
 
 <img src="/images/cloud/cloud-integrations-mcp.png" alt="Connect Skyvern with MCP with Claude Code selected and the Browser sign-in steps" />
 
@@ -379,6 +379,45 @@ Your AI client can also use the accounts connected on this page directly, withou
 In a personal workspace, both can use every Google and Microsoft account connected there. With [role-based access control](/cloud/account#roles) on, your role must let you create and run agents, view their runs, and view connected accounts.
 
 Per-client details, tool scopes and troubleshooting are on [MCP and coding agents](/developers/getting-started/mcp).
+
+## Add your own MCP server
+
+An MCP server gives AI clients the tools of one app, such as your issue tracker or your company's database. Add it to Skyvern once, and your AI clients [connected to Skyvern](/developers/getting-started/mcp) can use its tools. A client needs Skyvern's full tool list, which is the default, or the `operate` or `build` [scope](/developers/getting-started/mcp#limit-the-tool-list-with-scopes).
+
+<Steps>
+  <Step title="Open the form">
+    Open **Integrations** in the sidebar and click **Add an MCP server**.
+  </Step>
+  <Step title="Enter the address">
+    You find it in the app's docs. It starts with `https://`. DeepWiki, for example, answers questions about public GitHub repositories at `https://mcp.deepwiki.com/mcp`.
+  </Step>
+  <Step title="Choose who can use it">
+    In an organization, pick **Only me** or **Everyone in my organization**. AI clients connected with an API key can use only shared servers.
+  </Step>
+  <Step title="Click Add server">
+    If the server has a sign-in page, it opens now. If the server needs a key, paste it into **Key** and click **Add server** again.
+  </Step>
+</Steps>
+
+<img src="/images/cloud/cloud-integrations-add-mcp-server.png" alt="The form Add an MCP server with DeepWiki's address and Only me chosen" />
+
+The server's page opens and shows its tools. Now ask your AI client for what you need, such as "Which topics does DeepWiki have for the GitHub repository modelcontextprotocol/python-sdk?"
+
+<img src="/images/cloud/cloud-integrations-mcp-server.png" alt="DeepWiki's page in Skyvern with its three tools and the buttons Share with organization, Rename and Remove" />
+
+To share, rename or remove a server later, click **Manage** on its row under **Connected**. Only the person who added it, or an Admin, can do that.
+
+If something doesn't work:
+
+| What you see | What to do |
+|---|---|
+| The address **didn't answer like an MCP server** | Check it in the app's docs. It often ends in `/mcp`. |
+| The server **didn't accept this key** | Check the key. If the app's docs name a header other than `Authorization`, change **Header**. |
+| **Needs reconnect** on the server's row | The person who added the server clicks **Manage**, then signs in again or replaces the key. |
+| Your AI client doesn't find the server | Sign in to Skyvern again in the client, or share the server. If the client has the `browser` or `lean` scope, as the [Grok Build plugin](/developers/getting-started/mcp#grok-build) does, connect it with the full tool list. |
+| No **Add an MCP server** button | Your [role](/cloud/account#roles) doesn't include it. Ask an Admin. |
+
+Skyvern can't use a server that runs only on your own computer or in a private network, lists more than 1,000 tools or sends more than 1 MB at a time.
 
 ## Automation platforms
 
@@ -418,6 +457,6 @@ Watch progress in the Skyvern app while you test. Every run started from a platf
     Find and rotate the key the platforms need
   </Card>
   <Card title="MCP and coding agents" icon="robot" href="/developers/getting-started/mcp">
-    Drive Skyvern from Claude, Cursor or Codex
+    Drive Skyvern from Claude, ChatGPT or Codex
   </Card>
 </CardGroup>
