@@ -5887,8 +5887,8 @@ def _store_round(
 
 def test_perception_store_elides_superseded_handle_reads_and_names_them() -> None:
     # A newer observe disposes the refs of the older one, so the older one elides at once, its placeholder names the
-    # read, and an untracked result or a second pass changes nothing. The page's texts stay, each once: without them the
-    # agent takes a hint that always stood there for a refusal, and sends a form twice.
+    # read, and an untracked result or a second pass changes nothing. The page's texts stay, each once for each page:
+    # without them the agent takes a hint that always stood there for a refusal, and sends a form twice.
     from skyvern.forge.taskv3.loop import (
         EARLIER_PAGE_TEXTS_LINE,
         MORE_PAGE_TEXTS_LINE,
@@ -5945,6 +5945,29 @@ def test_perception_store_elides_superseded_handle_reads_and_names_them() -> Non
     store.compact(messages)
     by_id = {m["tool_call_id"]: m["content"] for m in messages if m.get("role") == "tool"}
     assert all("r" * 9_000 in by_id[f"c{turn}_1"] for turn in range(10, 14))
+
+    # Two pages can hold the same row. Each keeps it once, and once more where it first lay on the screen.
+    store, messages = _PerceptionStore(), []
+    row, off = "'Visit 48 Missed'", PAGE_TEXT_LINES["below"]
+    visits = [("May", PAGE_TEXT_LINE), ("June", off), ("July", PAGE_TEXT_LINE), ("June", off), ("June", PAGE_TEXT_LINE)]
+    for turn, (month, line) in enumerate([*visits, ("May", off), ("August", off)]):
+        page = f"url=https://portal.test/visits title='{month}' (9 interactive elements)\n{line}{row}"
+        _store_round(store, messages, turn, [("observe", "{}", page)])
+    _store_round(store, messages, 7, [])
+    store.compact(messages)
+    shown = [row in m["content"] for m in messages if m.get("role") == "tool"]
+    assert shown == [True, True, True, False, True, False, True]
+
+    # The budget takes the second page's rows, and its note says that another page still lists one of them.
+    store, messages = _PerceptionStore(), []
+    for turn in range(30):
+        rows = [f"{off}'Room {turn}.{n} {'r' * 30}'" for n in range(30)]
+        rows += [f"{line}{row}" for line in (PAGE_TEXT_LINE, off)[turn : turn + 1]]
+        page = "\n".join([f"url=https://portal.test/{turn} title='Visits' (9 interactive elements)", *rows])
+        _store_round(store, messages, turn, [("observe", "{}", page)])
+        store.compact(messages)
+    shortened = [m["content"] for m in messages if m.get("role") == "tool"][:2]
+    assert shortened == [f"{elided}\n{PAGE_TEXT_LINE}{row}", f"{elided}\n{EARLIER_PAGE_TEXTS_LINE}"]
 
 
 def test_perception_store_keeps_unread_latest_round() -> None:
