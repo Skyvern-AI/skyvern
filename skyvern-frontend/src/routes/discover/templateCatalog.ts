@@ -72,6 +72,16 @@ const REDACTED_EXAMPLES: Readonly<
     ],
   },
   wpid_614300810853449952: { member: "Maria Ortega" }, // Check eligibility
+  // List unpaid claims
+  wpid_614658385065933532: {
+    account_numbers: [
+      "BAT-31206",
+      "BAT-31219",
+      "BAT-31224",
+      "BAT-31240",
+      "BAT-31251",
+    ],
+  },
 };
 
 function categorizeTemplate(title: string): TemplateCategory | null {
@@ -127,6 +137,13 @@ function redactedExample(
   return type === fits ? example : undefined;
 }
 
+/** Whether a Redacted input with this name takes a list. A copy of our agent has the input, but not the example. */
+function takesList(key: string): boolean {
+  return Object.values(REDACTED_EXAMPLES).some((examples) =>
+    Array.isArray(examples[key]),
+  );
+}
+
 export {
   CATEGORY_ORDER,
   TEMPLATE_CATEGORIES,
@@ -134,6 +151,7 @@ export {
   firstSentence,
   redactedExample,
   splitTemplateTitle,
+  takesList,
   templateRank,
 };
 export type { TemplateCategory };

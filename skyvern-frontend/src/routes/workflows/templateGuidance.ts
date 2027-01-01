@@ -1,8 +1,11 @@
+import { isBrowserFetchableUrl } from "@/components/fileUploadLink";
+
 import {
   WorkflowParameterValueType,
   type Parameter,
   type WorkflowApiResponse,
 } from "./types/workflowTypes";
+import { filenameForDownloadedFileUrl } from "./workflowRun/blockDownloadedFiles";
 
 export const TEMPLATE_VIA = "template";
 export const TEMPLATE_GUIDANCE_MESSAGE_ID = "template-guidance";
@@ -51,6 +54,46 @@ export function isTextList(value: unknown): value is string[] {
   return (
     Array.isArray(value) && value.every((item) => typeof item === "string")
   );
+}
+
+export function fileNameOf(address: string): string {
+  // These three storages keep a name as it was, so a "#" belongs to it. Any other address encodes it.
+  const name = /^(s3|azure|gs):\/\//.test(address)
+    ? address.slice(address.lastIndexOf("/") + 1)
+    : filenameForDownloadedFileUrl(address);
+  // Our upload puts an id in front.
+  return name.replace(/^([\da-f-]{36}_)?file_\d+_/, "");
+}
+
+const PHOTO = /\.(avif|bmp|gif|heic|jfif|jpe?g|png|tiff?|webp)$/i;
+const OTHER_FILE = /\.(csv|docx?|pdf|pptx?|txt|xlsx?|zip)$/i;
+const PHOTOS_NAME = /(^|_)(images|photos|pictures)$/i;
+const FILES_NAME = /(^|_)(attachments|documents|files|receipts)$/i;
+
+function isFile(address: string): boolean {
+  if (/^(s3|azure|gs|file):\/\//.test(address)) return true;
+  const name = fileNameOf(address);
+  return (
+    isBrowserFetchableUrl(address) &&
+    (PHOTO.test(name) || OTHER_FILE.test(name))
+  );
+}
+
+export type FilesKind = "photos" | "files";
+
+// A list of files, unlike one of web pages. Once they're all taken out, only the input's name still tells.
+export function filesKind(
+  key: string,
+  addresses: string[],
+): FilesKind | undefined {
+  if (!addresses.every(isFile)) return undefined;
+  if (addresses.length === 0) {
+    if (PHOTOS_NAME.test(key)) return "photos";
+    return FILES_NAME.test(key) ? "files" : undefined;
+  }
+  return addresses.every((address) => PHOTO.test(fileNameOf(address)))
+    ? "photos"
+    : "files";
 }
 
 // "https://" alone is the start of an address, not one.

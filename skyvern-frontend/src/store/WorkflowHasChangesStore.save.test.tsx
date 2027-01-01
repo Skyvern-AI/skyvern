@@ -1301,7 +1301,7 @@ describe("workflow save reservation", () => {
       return true;
     });
     useWorkflowHasChangesStore.getState().setSaidOkToCodeCacheDeletion(true);
-    let first!: Promise<void>;
+    let first!: Promise<unknown>;
     act(() => {
       first = hook.result.current.save();
     });
@@ -1333,7 +1333,7 @@ describe("workflow save reservation", () => {
         return false;
       });
       useWorkflowHasChangesStore.getState().setSaidOkToCodeCacheDeletion(true);
-      let first!: Promise<void | boolean>;
+      let first!: Promise<unknown>;
       act(() => {
         first =
           entry === "confirmation"
@@ -2038,7 +2038,7 @@ describe("workflow save reservation", () => {
   });
 
   it("saves a corrected required Action Instruction before the debounce without a destructive toast", async () => {
-    let saving!: Promise<void>;
+    let saving!: Promise<unknown>;
     function BufferedAction() {
       const [instruction, setInstruction] = useState("");
       const save = useSaveWorkflow();

@@ -1,5 +1,8 @@
-import { getClient } from "@/api/AxiosClient";
-import { useCredentialGetter } from "@/hooks/useCredentialGetter";
+import {
+  FILE_SIZE_LIMIT_IN_BYTES,
+  type UploadedFile,
+  useUploadFile,
+} from "@/hooks/useUploadFile";
 import { getErrorDetail } from "@/util/getErrorDetail";
 import { cn } from "@/util/utils";
 import { Cross2Icon, FileIcon, ReloadIcon } from "@radix-ui/react-icons";
@@ -12,21 +15,13 @@ import { toast } from "./ui/use-toast";
 import { isBrowserFetchableUrl } from "./fileUploadLink";
 import { Tabs, TabsContent, TabsList, TabsTrigger } from "./ui/tabs";
 
-export type FileInputValue =
-  | {
-      s3uri: string;
-      presignedUrl: string;
-    }
-  | string
-  | null;
+export type FileInputValue = UploadedFile | string | null;
 
 type Props = {
   value: FileInputValue;
   onChange: (value: FileInputValue) => void;
   required?: boolean;
 };
-
-const FILE_SIZE_LIMIT_IN_BYTES = 30 * 1024 * 1024; // 30 MB
 
 function showFileSizeError() {
   toast({
@@ -38,35 +33,13 @@ function showFileSizeError() {
 }
 
 function FileUpload({ value, onChange, required }: Props) {
-  const credentialGetter = useCredentialGetter();
+  const uploadFile = useUploadFile();
   const [file, setFile] = useState<File | null>(null);
   const inputId = useId();
 
   const uploadFileMutation = useMutation({
-    mutationFn: async (file: File) => {
-      const client = await getClient(credentialGetter);
-      const formData = new FormData();
-      formData.append("file", file);
-      return client.post<
-        FormData,
-        {
-          data: {
-            s3_uri: string;
-            presigned_url: string;
-          };
-        }
-      >("/upload_file", formData, {
-        headers: {
-          "Content-Type": "multipart/form-data",
-        },
-      });
-    },
-    onSuccess: (response) => {
-      onChange({
-        s3uri: response.data.s3_uri,
-        presignedUrl: response.data.presigned_url,
-      });
-    },
+    mutationFn: uploadFile,
+    onSuccess: (uploaded) => onChange(uploaded),
     onError: (error) => {
       setFile(null);
       toast({
@@ -166,7 +139,6 @@ function FileUpload({ value, onChange, required }: Props) {
               type="file"
               onChange={handleFileChange}
               aria-required={required || undefined}
-              accept=".csv,.pdf"
               className="hidden"
             />
             <div className="flex max-w-full gap-2 px-2">
