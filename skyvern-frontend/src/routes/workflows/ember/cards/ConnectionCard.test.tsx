@@ -28,7 +28,7 @@ const {
 } = vi.hoisted(() => ({
   messages: [] as unknown[],
   googleCredentials: { current: [] as Partial<GoogleOAuthCredential>[] },
-  googleReload: { failures: 0 },
+  googleReload: { next: null as "error" | "replaced" | null },
   microsoftCredentials: { current: [] as Record<string, unknown>[] },
   microsoftListResponse: { current: new Promise<unknown>(() => {}) },
   startAuthorize: vi.fn(),
@@ -49,10 +49,15 @@ vi.mock("@/hooks/useGoogleOAuthCredentials", async (importOriginal) => ({
   useGoogleOAuthCredentials: () => ({
     credentials: googleCredentials.current,
     isLoading: false,
-    refetchCredentials: async () =>
-      googleReload.failures-- > 0
-        ? { data: [], isError: true }
-        : { data: googleCredentials.current, isError: false },
+    refetchCredentials: async () => {
+      const { next } = googleReload;
+      googleReload.next = null;
+      return {
+        data: next ? [] : googleCredentials.current,
+        isError: next === "error",
+        fetchStatus: next === "replaced" ? "fetching" : "idle",
+      };
+    },
     startAuthorize,
   }),
 }));
@@ -135,7 +140,7 @@ afterEach(() => {
   useConnectedAccountStore.getState().close();
   messages.length = 0;
   googleCredentials.current = [];
-  googleReload.failures = 0;
+  googleReload.next = null;
   microsoftCredentials.current = [];
   startAuthorize.mockReset();
   sessionStorage.clear();
@@ -346,6 +351,7 @@ describe("ConnectionCard", () => {
   it.each([
     ["the shared account its own sign-in created", [], "goac_new", "shared"],
     ["the account that only a later reload shows", [], "goac_new", "late"],
+    ["the account after a replaced reload", [], "goac_new", "replaced"],
     ["the account made in a personal workspace", [], "goac_new", "workspace"],
     ["the personal account its own sign-in created", [], "goac_new", "owner"],
     // Connect stays enabled while the list loads, so the click-time snapshot can be empty.
@@ -390,7 +396,8 @@ describe("ConnectionCard", () => {
           ]
         : []),
     ];
-    if (access === "late") googleReload.failures = 1;
+    if (access === "late") googleReload.next = "error";
+    if (access === "replaced") googleReload.next = "replaced";
     popup.closed = true;
 
     await waitFor(
@@ -401,7 +408,8 @@ describe("ConnectionCard", () => {
         // The card's own list can show the account before the reload that decides.
         expect(useConnectedAccountStore.getState().openId).toBe(picked ?? null);
       },
-      { timeout: 4000 },
+      // Only a reload that failed waits two seconds before the next one.
+      { timeout: access === "late" ? 4000 : 2000 },
     );
     expect(onSelect.mock.calls).toEqual(picked ? [[picked]] : []);
     expect(messages).toEqual([]);

@@ -256,6 +256,7 @@ function ConnectionCardBody({
     enabled: isGoogle,
     includeEmail: true,
     refetchOnMount: "always",
+    signInWindow: true,
   });
   const outlookBoth = card.scopeProfile === "outlook_mail_send_organize";
   const outlookOrganize =
@@ -324,14 +325,21 @@ function ConnectionCardBody({
     if (attempt !== "open") return;
     let cancelled = false;
     let timer = 0;
+    let cancelRefetch = true;
     const checkLater = (delay: number) => {
       timer = window.setTimeout(() => void check(), delay);
     };
-    const check = async () => {
+    const check = async (): Promise<void> => {
       if (!popupRef.current?.closed) return checkLater(POPUP_POLL_MS);
-      const { data, isError } = await refetchGoogle();
+      const { data, isError, fetchStatus } = await refetchGoogle({
+        cancelRefetch,
+      });
       if (cancelled) return;
-      // A list that did not load does not show how the sign-in ended.
+      // The next try joins a running load, so that several cards do not stop each other's. A pause gets a new load,
+      // because one that was stopped can leave it behind for good.
+      cancelRefetch = fetchStatus === "paused";
+      // Changes in other tabs replaced this load twice, so this is still the old list.
+      if (fetchStatus !== "idle") return checkLater(POPUP_POLL_MS);
       if (isError) return checkLater(RELOAD_RETRY_MS);
       popupRef.current = null;
       const result = googleConnectionOutcome(
