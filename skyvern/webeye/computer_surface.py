@@ -57,13 +57,21 @@ class ComputerSurface(Protocol):
 
 
 class ComputerSurfaceError(Exception):
-    """A surface refused one call. `code` says why; `stops_run` means the run must send the surface nothing more, and
-    `reason`, when set, is the run's failure reason."""
+    """A surface refused one call. `code` says why, with the numbers in `facts`; `stops_run` means the run must send the
+    surface nothing more, and `reason`, when set, is the run's failure reason."""
 
-    def __init__(self, code: str, *, stops_run: bool = False, reason: str | None = None) -> None:
+    def __init__(
+        self,
+        code: str,
+        *,
+        stops_run: bool = False,
+        reason: str | None = None,
+        facts: dict[str, int] | None = None,
+    ) -> None:
         self.code = code
         self.stops_run = stops_run
         self.reason = reason
+        self.facts = facts or {}
         super().__init__(code)
 
     @property

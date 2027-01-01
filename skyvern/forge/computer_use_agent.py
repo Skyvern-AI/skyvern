@@ -108,7 +108,7 @@ TASK_AFTER_SUMMARY = (
 )
 # The machine's OS, by the name its client reports, so the model uses that OS's shortcuts (Cmd on a Mac).
 OPERATING_SYSTEMS = {"darwin": "macOS", "windows": "Windows", "linux": "Linux"}
-# What the model reads when a surface refuses a call, by the surface's reason code.
+# What the model reads when a surface refuses a call, by the surface's reason code. The braces take the refusal's facts.
 REFUSALS = {
     "input_blocked": "The screen changed since your last screenshot, or a person has control of it, so nothing was "
     "sent. Take a new screenshot.",
@@ -122,6 +122,10 @@ REFUSALS = {
     "held_keys_unsupported": "This machine cannot hold keys during a click, so nothing was sent.",
     "held_key_not_modifier": "This machine cannot hold one of those keys during a click, since only its modifier "
     "keys can be held, so nothing was sent.",
+    "password_unfocused": "The password field didn't have the keyboard, so nothing was typed into it or after it. "
+    "Take a new screenshot.",
+    "password_incomplete": "{arrived} of {typed} characters arrived in the password field, so nothing was typed after "
+    "it. The field now holds {arrived} characters from this text. Take a new screenshot.",
 }
 SECRET_REFUSAL = "This surface cannot mask a secret value, so it was not typed."
 # Members that send no input to the screen. Every other member does, so the last of a turn's is answered with a frame;
@@ -323,7 +327,7 @@ def recorded(member: Callable[..., Awaitable[Any]]) -> Callable[..., Awaitable[A
             if refused.stops_run:
                 self.stop = refused
             words = REFUSALS.get(refused.code, f"The machine refused this action ({refused.code}).")
-            raise ToolError(words) from None
+            raise ToolError(words.format(**refused.facts)) from None
 
     return call
 

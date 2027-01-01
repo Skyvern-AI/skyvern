@@ -35,8 +35,10 @@ async def detect_user_defined_errors_for_task(
     step: Step,
     browser_state: BrowserState | None = None,
     failure_reason: str | None = None,
+    match_reasoning: bool = True,
 ) -> list[UserDefinedError]:
-    """Uses the page when it can be read, otherwise the failure context; returns [] when detection fails."""
+    """Uses the page when it can be read, otherwise the failure context; returns [] when detection fails.
+    With match_reasoning=False the model still reads the failure reason, but no code is matched by its name there."""
     # Skip detection if no error_code_mapping defined
     if not task.error_code_mapping:
         LOG.debug(
@@ -66,7 +68,7 @@ async def detect_user_defined_errors_for_task(
                 step_id=step.step_id,
                 url=page.url,
             )
-            from_page = await _detect_errors_from_page(task, step, page, browser_state, failure_reason)
+            from_page = await _detect_errors_from_page(task, step, page, browser_state, failure_reason, match_reasoning)
             if from_page is None:
                 LOG.info(
                     "Page could not be read for error detection, using context-based error detection",
@@ -99,7 +101,7 @@ async def detect_user_defined_errors_for_task(
             step_id=step.step_id,
             exc_info=True,
         )
-    if not detected and failure_reason:
+    if match_reasoning and not detected and failure_reason:
         # Also overrides a model that read the reason and answered no code, as the page path's own match already does.
         # Only a single code named verbatim counts; a description substring is too loose to stand on its own.
         detected = _match_user_defined_error_from_reasoning(task, step, failure_reason, codes_only=True)
@@ -112,6 +114,7 @@ async def _detect_errors_from_page(
     page: Page,
     browser_state: BrowserState,
     failure_reason: str | None,
+    match_reasoning: bool,
 ) -> list[UserDefinedError] | None:
     """Returns None when the page could not be read; [] when the detector read it and named no code."""
     LOG.info(
@@ -160,6 +163,7 @@ async def _detect_errors_from_page(
             step=step,
             scraped_page=scraped_page,
             reasoning=failure_reason,
+            match_reasoning=match_reasoning,
         )
 
         LOG.info(

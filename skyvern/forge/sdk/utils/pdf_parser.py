@@ -31,6 +31,7 @@ from skyvern.constants import (
 from skyvern.exceptions import PDFParsingError
 from skyvern.forge.sdk.utils import docx_child, pdfplumber_child, pypdf_child
 from skyvern.forge.sdk.utils.capped_subprocess import CappedSubprocessError, run_in_capped_subprocess
+from skyvern.forge.sdk.utils.pdf_form_fields import FormScan, scan_form
 from skyvern.forge.sdk.utils.pypdf_limits import hit_pypdf_page_tree_depth_limit, hit_pypdf_size_limit
 from skyvern.forge.sdk.utils.sanitization import sanitize_postgres_text
 from skyvern.utils.token_counter import count_tokens
@@ -254,6 +255,19 @@ def _join_within_token_limit(page_texts: list[str], max_tokens: int) -> tuple[st
     return extracted_text, None
 
 
+def _scan_form(reader: PdfReader | None, log_identifier: str) -> FormScan:
+    if reader is not None:
+        try:
+            return scan_form(reader)
+        except Exception as exc:
+            LOG.warning(
+                "Could not read the form fields of a PDF",
+                file_identifier=log_identifier,
+                error_type=type(exc).__name__,
+            )
+    return FormScan(pages_filled_in=None, stopped=False)
+
+
 def extract_pdf_file(
     file_path: str,
     file_identifier: str | None = None,
@@ -293,6 +307,7 @@ def extract_pdf_file(
     stats = stats if stats is not None else PdfExtractStats()
 
     # Try pypdf first
+    reader: PdfReader | None = None
     try:
         reader = PdfReader(file_path)
         extracted_text = ""
@@ -325,10 +340,13 @@ def extract_pdf_file(
         # Sanitize text to remove characters that cannot be stored in PostgreSQL
         extracted_text = sanitize_postgres_text(extracted_text)
 
+        form_scan = _scan_form(reader, log_identifier)
         LOG.info(
             "Successfully parsed PDF with pypdf",
             file_identifier=log_identifier,
             page_count=page_count,
+            pages_filled_in=form_scan.pages_filled_in,
+            form_scan_stopped=form_scan.stopped,
             text_length=len(extracted_text),
         )
         return extracted_text
@@ -416,11 +434,14 @@ def extract_pdf_file(
                 # Sanitize text to remove characters that cannot be stored in PostgreSQL
                 extracted_text = sanitize_postgres_text(extracted_text)
 
+                form_scan = _scan_form(reader, log_identifier)
                 LOG.info(
                     "Successfully parsed PDF with a fallback parser",
                     fallback=fallback,
                     file_identifier=log_identifier,
                     page_count=page_count,
+                    pages_filled_in=form_scan.pages_filled_in,
+                    form_scan_stopped=form_scan.stopped,
                     text_length=len(extracted_text),
                 )
                 return extracted_text

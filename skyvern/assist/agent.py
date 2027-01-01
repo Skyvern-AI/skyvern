@@ -156,6 +156,10 @@ REFUSALS = {
     "stale_frame": "The screen changed since your last screenshot, so nothing was sent. Take a new screenshot.",
     "invalid_action": "The computer refused this action as invalid, so nothing was sent.",
     "outcome_uncertain": "It is not known whether this action happened. Take a screenshot to check.",
+    "password_unfocused": "The password field didn't have the keyboard, so nothing was typed into it or after it. "
+    "Take a new screenshot.",
+    "password_incomplete": "{arrived} of {typed} characters arrived in the password field, so nothing was typed after "
+    "it. The field now holds {arrived} characters from this text. Take a new screenshot.",
     "paused": "The person took control, so nothing was sent. Take a new screenshot before you go on.",
     "after_confirm": "Nothing was sent: an action that follows confirm_action must wait for its answer. Call it "
     "again in your next turn if the person allowed it.",
@@ -722,8 +726,10 @@ class AssistDesk(BetaAsyncAbstractComputerToolset20260801):
         self.check()
         self.control.status(label)
         started = time.monotonic()
-        await self.input_request("input", action)
+        reply = await self.input_request("input", action) or {}
         self.timing.action(label, time.monotonic() - started, action)
+        if "typed" in reply:
+            raise ToolError(REFUSALS["password_incomplete"].format(arrived=reply["arrived"], typed=reply["typed"]))
 
     async def input_request(self, op: str, action: dict[str, Any]) -> dict[str, Any] | None:
         try:

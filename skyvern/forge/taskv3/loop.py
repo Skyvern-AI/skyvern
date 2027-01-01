@@ -1272,6 +1272,8 @@ class LoopOutcome:
     error_code: str | None = None
     # The model explicitly answered that none of the user's codes describes the failure.
     error_code_declined: bool = False
+    # Whether `finish` required one of the user's codes: only then is a missing answer the model's own.
+    error_code_required: bool = False
     # The status the model finished with, when the completion gate replaced it inside the loop.
     model_status: str | None = None
     target_site_failure_status: int | None = None
@@ -3137,6 +3139,7 @@ def make_finish_tool(
     terminate_premise: TerminatePremiseCheck | None = None,
     download_facts: DownloadFailureFacts | None = None,
     error_code_mapping: dict[str, str] | None = None,
+    error_code_required: bool = True,
     intercepted_submissions: Callable[[], Sequence[InterceptedSubmission]] | None = None,
     justify_stops: bool = False,
     skills_listed: bool = False,
@@ -3216,6 +3219,7 @@ def make_finish_tool(
     the model never saw land.
     """
     error_code_mapping = _offered_error_codes(error_code_mapping)
+    error_code_required = error_code_required and error_code_mapping is not None
     deferrals = 0
     stale_holds = 0
     stop_news_held = False
@@ -3455,6 +3459,7 @@ def make_finish_tool(
                 "converted_from_reason": reason,
                 "error_code": error_code,
                 "error_code_declined": error_code_declined,
+                "error_code_required": error_code_required,
             },
         )
 
@@ -4242,6 +4247,7 @@ def make_finish_tool(
                 "gate_passed": gate_passed,
                 "error_code": error_code,
                 "error_code_declined": error_code_declined,
+                "error_code_required": error_code_required,
             },
         )
 
@@ -4270,7 +4276,7 @@ def make_finish_tool(
                     else {}
                 ),
             },
-            "required": ["status", "reason"],
+            "required": ["status", "reason"] + (["error_code"] if error_code_required else []),
         },
         handler=handler,
         terminal=True,
@@ -7131,6 +7137,7 @@ async def run_agent_tool_loop(
                     gate_passed=bool(data.get("gate_passed")),
                     error_code=data.get("error_code"),
                     error_code_declined=bool(data.get("error_code_declined")),
+                    error_code_required=bool(data.get("error_code_required")),
                     model_status=data.get("model_status"),
                     guard=data.get("guard"),
                     # The model's own verdict wins whether or not it landed on the granted final turn;
