@@ -4,6 +4,10 @@ import { runsApiBaseUrl } from "@/util/env";
 export type BrowserEmbed = {
   browser_embed_id: string;
   parent_origin: string;
+  allowed_browsing_hosts: string[];
+  allow_file_uploads: boolean;
+  max_open_browsers: number;
+  browser_minutes: number;
 };
 
 export const browserEmbedsBaseUrl =
@@ -62,14 +66,16 @@ export function parentOrigin(value: string) {
 }
 
 export function browsingHosts(value: string) {
-  const hosts = [];
+  const hosts: string[] = [];
   for (const part of value.split(/[,\n]/)) {
-    if (!part.trim()) continue;
-    const host = parseAddress(part)?.hostname.replace(/\.+$/, "");
-    if (!host || !validHost(host.replace(/^\*\./, ""))) return null;
+    const address = part.trim();
+    if (!address) continue;
+    const host = parseAddress(address)?.hostname.replace(/\.+$/, "");
+    if (!host || !validHost(host.replace(/^\*\./, "")))
+      return { hosts, wrong: address };
     hosts.push(host);
   }
-  return hosts;
+  return { hosts };
 }
 
 export function embedError(error: unknown) {

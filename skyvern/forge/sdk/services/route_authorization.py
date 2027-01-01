@@ -134,6 +134,7 @@ ROUTE_ACTIONS: Mapping[str, str] = {
     "skyvern.forge.sdk.routes.browser_embeds.create_browser_embed": "api_key.create",
     "skyvern.forge.sdk.routes.browser_embeds.list_browser_embeds": "api_key.create",
     "skyvern.forge.sdk.routes.browser_embeds.turn_off_browser_embed": "api_key.create",
+    "skyvern.forge.sdk.routes.browser_embeds.update_browser_embed": "api_key.create",
     "skyvern.forge.sdk.routes.browser_embeds.view_browser_embed": "browser_session.connect",
     "skyvern.forge.sdk.routes.browser_embeds.start_browser_embed": "browser_session.connect",
     "skyvern.forge.sdk.routes.browser_embeds.renew_browser_embed": "browser_session.connect",

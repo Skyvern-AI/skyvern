@@ -10,8 +10,10 @@ import { embedFrame, embedQueryKey, type BrowserEmbed } from "./browserEmbeds";
 import { copyRowAction } from "./copyRowAction";
 
 export function BrowserEmbedRows({
+  onEdit,
   onTurnOff,
 }: {
+  onEdit: (embed: BrowserEmbed) => void;
   onTurnOff: (embed: BrowserEmbed) => void;
 }) {
   const credentials = useCredentialGetter();
@@ -28,6 +30,7 @@ export function BrowserEmbedRows({
     const { browser_embed_id: id, parent_origin: address } = embed;
     const place = `Embedded in ${new URL(address).host}`;
     const copy = copyRowAction("Copy line", embedFrame(id).line);
+    const edit = () => onEdit(embed);
     const turnOff = () => onTurnOff(embed);
     return phone ? (
       <PhoneCard
@@ -40,6 +43,7 @@ export function BrowserEmbedRows({
             ariaLabel={`Actions for ${address}`}
             items={[
               copy,
+              { kind: "item", label: "Edit", onSelect: edit },
               {
                 kind: "item",
                 label: "Turn off",
@@ -57,6 +61,9 @@ export function BrowserEmbedRows({
         </span>
         <Button size="sm" variant="secondary" onClick={copy.onSelect}>
           Copy line
+        </Button>
+        <Button size="sm" variant="ghost" onClick={edit}>
+          Edit
         </Button>
         <Button
           size="sm"

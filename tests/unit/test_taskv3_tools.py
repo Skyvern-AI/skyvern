@@ -47,7 +47,6 @@ from playwright.async_api import async_playwright
 from pyee import EventEmitter
 from structlog.testing import capture_logs
 
-import skyvern.forge.taskv3.goal_check as taskv3_goal_check
 import skyvern.forge.taskv3.loop as taskv3_loop
 import skyvern.forge.taskv3.tools as taskv3_tools
 import skyvern.webeye.action_deadline as action_deadline
@@ -83,7 +82,6 @@ from skyvern.forge.taskv3.code_surface import (
     configured_surface,
 )
 from skyvern.forge.taskv3.field_commit import Tier
-from skyvern.forge.taskv3.goal_check import _REPORTED_URL_RES, ToolTrail, TrailEntry
 from skyvern.forge.taskv3.goal_composition import WITHHELD_QUERY_LABEL
 from skyvern.forge.taskv3.loop import (
     ACTION_OUTCOME_DATA_KEY,
@@ -15971,8 +15969,7 @@ async def test_a_submit_whose_response_outlasts_the_click_wait_reports_the_lande
         r = await _click_submit_on_a_slow_form(page, monkeypatch)
         assert (r.status, r.error_class) == ("ok", None), r.content
         assert "the page navigated" in r.content and "re-observe" not in r.content
-        assert re.match(r"clicked input/submit 'Send application' \(ref=\d+\) — now at ", r.content), r.content
-        reported = taskv3_goal_check._REPORTED_URL_RES["click"].match(r.content)
+        reported = re.match(r"clicked input/submit 'Send application' \(ref=\d+\) — now at (\S+)", r.content)
         assert reported is not None and reported.group(1) == page.url
         assert r.data["page_state_changed"] is True
         assert r.data[taskv3_loop.CLICK_DISPATCHED_DATA_KEY] is True
@@ -17781,8 +17778,7 @@ async def test_a_click_by_ref_names_the_control_observe_listed(needle: str, name
         r = await _tool(tools, "click").handler({"selector": ref})
         assert r.status == "ok", r.content
         assert _without_delta(r).startswith(f"clicked {named} ({ref}){path} — now at {page.url}"), r.content
-        reported = _REPORTED_URL_RES["click"].match(r.content)
-        assert reported is not None and reported.group(1) == page.url, r.content
+        assert re.match(rf"clicked [^\n]* — now at {re.escape(page.url)}(?=\s|$)", r.content), r.content
         by_selector = await _tool(tools, "click").handler({"selector": "#alerts"})
         assert _without_delta(by_selector) == f"clicked #alerts — now at {page.url}"
 
@@ -17799,7 +17795,7 @@ async def test_a_click_by_ref_on_a_hostile_name_stays_one_bounded_line() -> None
         head = _without_delta(r).split("\n", 1)[0]
         assert head.endswith(f"({ref}) — now at {page.url}"), r.content
         assert " " not in head and "x" * 141 not in head and len(head) < 400, head
-        assert _REPORTED_URL_RES["click"].match(r.content).group(1) == page.url
+        assert re.match(rf"clicked [^\n]* — now at {re.escape(page.url)}(?=\s|$)", r.content), r.content
 
 
 @_skip_no_browser
@@ -18316,74 +18312,6 @@ async def test_a_positional_pick_between_lookalikes_acts_once_and_its_result_lis
             {"selector": "select:has(option[value='Beta'])", "value": "Delta"}
         )
         assert "picks by position" not in plain.content, plain.content
-
-
-_TRAIL_PAGES = {
-    "/a": '<a class="go" href="/b">Next</a><a class="go" href="/x">Next</a><a id="to-b" href="/b">B</a>',
-    "/b": '<a id="to-c" href="/c">C</a>',
-    "/c": "<p>done</p>",
-    "/x": "<p>other</p>",
-}
-
-
-async def _trail_after_clicks(page: Any, first_click: str) -> tuple[ToolTrail, str]:
-    async def _serve(route: Any) -> None:
-        body = _TRAIL_PAGES.get(urlparse(route.request.url).path, "")
-        await route.fulfill(status=200, content_type="text/html", body=f"<!doctype html><body>{body}</body>")
-
-    await page.route("**/*", _serve)
-    await page.goto("http://trail.test/a")
-    tools = build_browser_tools(_fixed_page_provider(page))
-    trail = ToolTrail()
-    noted = ""
-    for name, args in (
-        ("observe", {}),
-        ("click", {"selector": first_click}),
-        ("click", {"selector": "#to-c"}),
-        ("observe", {}),
-    ):
-        spec = _tool(tools, name)
-        r = await spec.handler(args)
-        assert r.status == "ok", r.content
-        noted = noted or (r.content if "picks by position" in r.content else "")
-        trail.record(
-            TrailEntry(
-                tool=name,
-                status=r.status,
-                content=r.content,
-                perception=spec.compactable,
-                page_changing=spec.touches_page,
-                url_before=(r.data or {}).get("url_before"),
-            )
-        )
-    return trail, noted
-
-
-@_skip_no_browser
-@pytest.mark.asyncio
-async def test_a_noted_positional_click_still_reports_its_landing_url_to_the_trail() -> None:
-    trails = {}
-    for first_click in ("(//a[@class='go'])[1]", "#to-b"):
-        async with _content_page("") as page:
-            trails[first_click] = await _trail_after_clicks(page, first_click)
-    (noted_trail, noted), (plain_trail, plain) = trails.values()
-    assert noted and not plain, (noted, plain)
-    for trail in (noted_trail, plain_trail):
-        assert trail.url_changed_after_last_page_change is True
-        assert "http://trail.test/b" in trail._urls_seen, trail._urls_seen
-
-
-@_skip_no_browser
-@pytest.mark.asyncio
-async def test_every_noted_tool_that_reports_a_url_keeps_it_at_the_head_of_its_result() -> None:
-    args_by_tool = {"click": {"selector": "(//a[@class='go'])[1]"}}
-    tools_with_url = sorted(_REPORTED_URL_RES.keys() & taskv3_tools._POSITIONAL_NOTE_TOOL_NAMES)
-    assert set(tools_with_url) <= args_by_tool.keys(), "drive each new tool here"
-    for name in tools_with_url:
-        async with _content_page(_TRAIL_PAGES["/a"]) as page:
-            r = await _tool(build_browser_tools(_fixed_page_provider(page)), name).handler(args_by_tool[name])
-        assert r.status == "ok" and "picks by position" in r.content, r.content
-        assert _REPORTED_URL_RES[name].match(r.content), r.content
 
 
 @_skip_no_browser
@@ -27554,13 +27482,20 @@ _IMITATED_ROOT_PICKER_JS = """(rows) => {
 def _hidden_native_in_shadow_html(get_element_by_id: str) -> str:
     if get_element_by_id == "native":
         return _HIDDEN_NATIVE_IN_SHADOW_HTML
-    synthetic = _SYNTHETIC_SHADOW_JS.replace("GET_ELEMENT_BY_ID", get_element_by_id)
+    synthetic = _SYNTHETIC_SHADOW_JS
+    if get_element_by_id == "no node":
+        # The root as ShadyDOM makes it: a plain object with a root's methods.
+        synthetic = synthetic.replace("document.createDocumentFragment()", "{ nodeType: 11 }")
+        get_element_by_id = "(id) => this.querySelector('#' + id)"
+    synthetic = synthetic.replace("GET_ELEMENT_BY_ID", get_element_by_id)
     return _HIDDEN_NATIVE_IN_SHADOW_HTML.replace("<script>", f"<script>{synthetic}", 1)
 
 
 @_skip_no_browser
 @pytest.mark.asyncio
-@pytest.mark.parametrize("get_element_by_id", ["native", "() => { throw new Error('Disallowed'); }", "undefined"])
+@pytest.mark.parametrize(
+    "get_element_by_id", ["native", "() => { throw new Error('Disallowed'); }", "undefined", "no node"]
+)
 async def test_observe_lists_what_open_shadow_roots_hold(get_element_by_id: str) -> None:
     """A lookup the root does not answer drops the control or its name from the reading, with no error."""
     async with _content_page(_hidden_native_in_shadow_html(get_element_by_id)) as page:

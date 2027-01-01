@@ -2516,34 +2516,6 @@ async def _v3_page_left_blank(
     return None if page is None or not page_is_dead_blank(page) else page
 
 
-def _v3_restore_vetoed_conversion(
-    outcome: LoopOutcome, completion_rejection: str | None, task_id: str
-) -> tuple[LoopOutcome, str | None]:
-    """A post-loop veto of a re-ask conversion restores the model's own verdict: the model never claimed
-    completion, so failing the task would report a status it did not choose."""
-    if completion_rejection is None or outcome.converted_from is None:
-        return outcome, completion_rejection
-    LOG.info(
-        "taskv3 unlisted reask conversion vetoed after the loop",
-        task_id=task_id,
-        restored_status=outcome.converted_from,
-        rejection=completion_rejection,
-    )
-    restored = replace(
-        outcome,
-        status=outcome.converted_from,
-        reason=outcome.converted_from_reason,
-        converted_from=None,
-        converted_from_reason="",
-        unlisted_reask=(
-            {**outcome.unlisted_reask, "converted": False, "veto": "post_loop_gate"}
-            if outcome.unlisted_reask is not None
-            else None
-        ),
-    )
-    return restored, None
-
-
 def _v3_task_status(
     outcome: LoopOutcome, *, completion_rejection: str | None, extraction_requested: bool
 ) -> tuple[TaskStatus, bool]:
@@ -3609,9 +3581,7 @@ class ForgeAgent:
         from skyvern.forge.taskv3.opaque_refs import mask_opaque_urls
         from skyvern.forge.taskv3.tools import (
             NO_ONE_TIME_CODE_SOURCE,
-            _document_unidentifiable,
             _observable_child_frames,
-            _realm_document_id,
             _recorded_work_frames,
             downloaded_line,
             pending_marker,
@@ -3874,7 +3844,7 @@ class ForgeAgent:
             notes_label = (task_block._notes_label or task_block.label) if task_block is not None else None
             system_prompt_render = workflow_run_context.system_prompt_render(task.workflow_system_prompt, notes_label)
         # Only the answer audit and the password tool read the goal by author. The acting model and the task row keep the
-        # raw goal; the completion judge and the re-ask read `checks_goal`.
+        # raw goal; the completion judge and the premise check read `checks_goal`.
         audit_goal_sources = goal_sources(goal_fields, presented_fields) if presented_fields else None
         if presented_fields or system_prompt_page_roots:
             withheld = {
@@ -4807,26 +4777,6 @@ class ForgeAgent:
             nonce = await peek.evaluate(_DOCUMENT_NONCE_JS)
             return f"{peek.url}|{nonce}"
 
-        # _page_probe plus every child document the run acted in, where a form can submit with the main
-        # document unchanged. Each realm pairs the browser-owned loaderId (unforgeable) with the nonce (which still
-        # catches a reload if the CDP session degrades to the url); a realm that cannot be identified raises, and
-        # the finish gate reads that as an unreadable identity.
-        async def _document_identity() -> str | None:
-            peek = await _fingerprint_page()
-            if peek is None:
-                return None
-
-            async def _realm_part(realm: Any) -> str:
-                realm_id = await _realm_document_id(realm)
-                if _document_unidentifiable(realm_id):
-                    raise RuntimeError("taskv3 document identity: a realm could not be identified")
-                return f"{realm_id}|{await realm.evaluate(_DOCUMENT_NONCE_JS)}"
-
-            parts = [await _realm_part(peek)]
-            for frame in _recorded_work_frames(peek):
-                parts.append("detached" if frame.is_detached() else await _realm_part(frame))
-            return "\n".join(parts)
-
         async def _reload_page() -> None:
             # Observed by the action policy like the legacy internal refresh; the loop records it in
             # the action round.
@@ -4931,7 +4881,7 @@ class ForgeAgent:
             block_type = str(task_block.block_type) if task_block is not None else None
             extraction_requested = bool(task.data_extraction_goal or task.extracted_information_schema)
             # Not on validation: there the criterion is the question itself, and its terminate is the answer.
-            unlisted_reask_criteria = (
+            stop_check_criteria = (
                 (goal_fields["complete_criterion"] or "", goal_fields["terminate_criterion"])
                 if task.task_type != TaskType.validation
                 else None
@@ -5031,7 +4981,6 @@ class ForgeAgent:
                 settle_fingerprint=_settle_fingerprint,
                 action_effect_fingerprint=_action_effect_fingerprint,
                 page_probe=_page_probe,
-                document_identity=_document_identity,
                 reload_page=_reload_page,
                 restore_page_url=_restore_page_url,
                 download_attempts=_download_attempts,
@@ -5046,14 +4995,14 @@ class ForgeAgent:
                 goal_instructions=task.workflow_system_prompt or "",
                 goal_check_redactor=(
                     (lambda: _task_v3_goal_check_redactor(task, context))
-                    if block_completion_judge is not None or unlisted_reask_criteria is not None
+                    if block_completion_judge is not None or stop_check_criteria is not None
                     else None
                 ),
-                unlisted_reask_criteria=unlisted_reask_criteria,
-                unlisted_reask_criteria_untrusted=bool(
+                stop_check_criteria=stop_check_criteria,
+                stop_check_criteria_untrusted=bool(
                     presented_fields.keys() & {"complete_criterion", "terminate_criterion"}
                 ),
-                unlisted_reask_instructions_untrusted=bool(system_prompt_page_roots),
+                goal_instructions_untrusted=bool(system_prompt_page_roots),
                 goal_sources=audit_goal_sources,
                 customer_texts=customer_texts(
                     {**goal_fields, "workflow_system_prompt": task.workflow_system_prompt},
@@ -5177,8 +5126,8 @@ class ForgeAgent:
             and get_browser_connection_loss(browser_state) is None
         ):
             await _save_block_end_dom(browser_state, step, task.task_id)
-        # The model's own verdict, before a completion gate or a re-ask conversion rewrote the status.
-        model_verdict = outcome.model_status or outcome.converted_from or outcome.status
+        # The model's own verdict before a completion gate rewrote the status.
+        model_verdict = outcome.model_status or outcome.status
         LOG.info(
             "Task V3 loop finished",
             task_id=task.task_id,
@@ -5203,7 +5152,7 @@ class ForgeAgent:
             LOG.warning("task_v3 completion rejected after a browser connection loss", task_id=task.task_id)
         elif outcome.status == "completed":
             # The deployment gate for a completion the finish tool could not put to it (no headroom left to
-            # act on a refusal, a re-ask conversion, or a gate error). The loop has returned, so a veto fails.
+            # act on a refusal or a gate error). The loop has returned, so a veto fails.
             gate_page = None
             try:
                 gate_page = await browser_state.get_working_page()
@@ -5219,14 +5168,7 @@ class ForgeAgent:
             except CompletionGateTerminationError as termination:
                 outcome = replace(outcome, status="terminated", reason=termination.reason, guard=COMPLETION_GATE_GUARD)
             except StepTerminationError as exhausted:
-                if outcome.converted_from is not None:
-                    # A vetoed re-ask conversion restores the model's own verdict below, whatever the veto count.
-                    completion_rejection = exhausted.message or "the deployment completion gate rejected it"
-                    rejection_guard = COMPLETION_GATE_GUARD
-                else:
-                    outcome = replace(
-                        outcome, status="failed", reason=exhausted.message or "", guard=COMPLETION_GATE_GUARD
-                    )
+                outcome = replace(outcome, status="failed", reason=exhausted.message or "", guard=COMPLETION_GATE_GUARD)
             except Exception:
                 LOG.warning(
                     "task_v3 completion gate errored; accepting completion", task_id=task.task_id, exc_info=True
@@ -5273,9 +5215,6 @@ class ForgeAgent:
                     LOG.warning(
                         "task_v3 completion rejected on a blank page", task_id=task.task_id, page_url=blank_page.url
                     )
-        outcome, completion_rejection = _v3_restore_vetoed_conversion(outcome, completion_rejection, task.task_id)
-        if completion_rejection is None:
-            rejection_guard = None
         task_status, missing_extraction = _v3_task_status(
             outcome, completion_rejection=completion_rejection, extraction_requested=extraction_requested
         )
@@ -5489,13 +5428,12 @@ class ForgeAgent:
         )
         coded_failure = bool(task.error_code_mapping) and task_status in (TaskStatus.failed, TaskStatus.terminated)
         model_answered = outcome.error_code is not None or outcome.error_code_declined
-        # A demoted completion or a standing conversion is not the model's own failure verdict.
+        # A demoted completion is not the model's own failure verdict.
         model_decides = False
         if (
             coded_failure
             and outcome.status in ("failed", "terminated")
             and outcome.guard is None
-            and outcome.converted_from is None
             and (model_answered or outcome.error_code_required)
         ):
             try:

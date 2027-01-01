@@ -194,6 +194,8 @@ function NavigableUrlBar({
       className={cn(
         "flex h-8 w-full items-center gap-2 rounded-t-md bg-slate-800 px-2",
         className,
+        navigateError &&
+          "max-md:h-auto max-md:flex-wrap max-md:gap-y-0 max-md:rounded-2xl max-md:py-0.5",
       )}
       onSubmit={(e) => {
         e.preventDefault();
@@ -233,7 +235,11 @@ function NavigableUrlBar({
         className="h-6 flex-1 border-none bg-transparent px-1 text-xs text-slate-100 shadow-none focus-visible:ring-1 focus-visible:ring-slate-500"
       />
       {navigateError && (
-        <span className="flex-shrink-0 truncate text-xs text-red-400">
+        <span
+          role="status"
+          title={navigateError}
+          className="min-w-0 max-w-[70%] truncate text-xs text-red-400 max-md:max-w-none max-md:basis-full max-md:whitespace-normal max-md:pb-1 max-md:text-[13px] max-md:[overflow-wrap:anywhere]"
+        >
           {navigateError}
         </span>
       )}
@@ -459,7 +465,7 @@ function InteractiveStreamView({
     // the stack), so they stay enabled rather than needing a pushed can-go-back state.
     const navDisabled = !userIsControlling;
     const browserChrome = showUrlBar ? (
-      <div className="relative flex w-full flex-shrink-0 items-center gap-1 bg-slate-800 px-2 py-1.5">
+      <div className="relative flex w-full flex-shrink-0 items-center gap-1 bg-slate-800 px-2 py-1.5 max-md:items-start">
         {onHistoryNavigate && (
           <TooltipProvider delayDuration={200}>
             <NavButton

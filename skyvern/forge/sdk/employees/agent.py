@@ -143,7 +143,8 @@ async def save_agent(employee: StoredEmployee) -> Workflow:
             saved = await app.WORKFLOW_SERVICE.create_workflow_from_request(
                 organization=await organization_of(newest),
                 request=agent,
-                workflow_permanent_id=saved.workflow_permanent_id if saved else None,
+                # Also after somebody deleted the agent, because a month's credits are counted by this id.
+                workflow_permanent_id=newest.workflow_permanent_id,
                 resolved_title=agent.title,
                 created_by=newest.created_by,
                 edited_by=newest.created_by,

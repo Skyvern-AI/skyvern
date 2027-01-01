@@ -4,6 +4,7 @@ The model reads these values; only stored copies, logs and the screen are covere
 """
 
 import base64
+import bisect
 import calendar
 import functools
 import html
@@ -11,10 +12,10 @@ import itertools
 import json
 import re
 import urllib.parse
-from collections import Counter
-from collections.abc import Callable, Collection, Iterable, Iterator
+from collections import Counter, defaultdict
+from collections.abc import Callable, Collection, Iterable, Iterator, Sequence
 from datetime import datetime
-from typing import Any
+from typing import Any, NamedTuple
 
 from skyvern.utils.raw_secret_redaction import percent_decoded
 from skyvern.utils.secret_redaction import (
@@ -25,8 +26,9 @@ from skyvern.utils.secret_redaction import (
 )
 from skyvern.utils.strings import page_tree_forms
 
-# ponytail: one regex, so cost grows with the number of values; a token index if runs need more.
 MAX_REDACTED_VALUES_PER_RUN = 100
+# Behind a value that counts only as a whole, not each of its words. No text holds this sign.
+WHOLE_TEXT_MARK = "\uffff"
 _MIN_VALUE_LENGTH = 2
 _MIN_PHONE_DIGITS = 7
 _MIN_NAME_WORD_LENGTH = 2
@@ -35,7 +37,6 @@ _MAX_NAME_WORDS = 4
 _MIN_INNER_LENGTH = 4
 # A yes/no input written as text is not personal data, and stored text holds these words as verdicts that are read back.
 _NEVER_MATCHED = frozenset({"true", "false"})
-
 _DIGITS_AND_PUNCTUATION_RE = re.compile(r"[\d\s().+\-]+")
 # A browser writes a non-breaking space in page HTML as "&nbsp;", and a file name often has "_" for a space. Only one
 # "_", because with more a value such as "a _ _ b" could match a line of them in many ways, which takes very long.
@@ -45,11 +46,23 @@ _DIGIT_SEPARATOR = r"(?:[\s().+\-_]|%20|%28|%29|&nbsp;){0,3}"
 _DATE_FORMATS = ("%Y-%m-%d", "%Y/%m/%d", "%m/%d/%Y", "%m-%d-%Y", "%B %d, %Y", "%b %d, %Y", "%B %d %Y", "%d %B %Y")
 _DATE_SEPARATOR = r"(?:[-/._]|%2F)"
 _ORDINAL = r"(?:st|nd|rd|th)?"
+_OF = rf"(?:of{_SPACE})?"
 _NAME_WORD_RE = re.compile(r"[^\W\d_]+(?:['’.\-][^\W\d_]+)*\.?")
 # A value can follow a JSON escape or a URL escape, whose last character would read as part of a word, and a
 # date can be followed by the "T" of a timestamp.
 _START = r"(?:(?<![^\W_])|(?<=\\[nrt])|(?<=%[0-9A-Fa-f]{2}))"
 _END = r"(?:(?![^\W_])|(?=T\d\d(?::|%3A)))"
+_NO_UNDERSCORE_BEFORE, _NO_UNDERSCORE_AFTER = "(?<!_)", "(?!_)"
+# How much of the spellings is read to tell whether a value can begin at a place: more where many begin alike.
+_BEGINNING_PIECES, _MOST_BEGINNING_PIECES = 8, 40
+_FEW_SPELLINGS = 4
+# One piece of the source of a spelling: a sign, which can be optional, or one of the groups above.
+_PIECE_RE = re.compile(
+    r"(?P<sign>\\.|[^\\()\[\]|])(?P<optional>\?)?|"
+    + "|".join(map(re.escape, (_SPACE, _DIGIT_SEPARATOR, _DATE_SEPARATOR, _ORDINAL, _OF)))
+)
+# The other letters that ignoring case makes equal to these.
+_EQUAL_LETTERS = {"i": "İı", "k": "\u212a", "s": "ſ"}
 # A string in which the text breaks off counts up to the end, else each quote in it would start a new search.
 _JSON_STRING_OR_PLACEHOLDER_RE = re.compile(
     rf'"[^"\\]*+(?:\\.[^"\\]*+)*+(?:"|\\?\Z)|{re.escape(REDACTED_SECRET_PLACEHOLDER)}', re.DOTALL
@@ -108,6 +121,7 @@ _HAR_DROPPED_KEYS = frozenset({"_webSocketMessages", "encoding"})
 _HAR_ADDRESS_KEYS = frozenset({"redirectURL", "url"})
 # Without brackets, which a path cannot hold, and not the word that `redact_har_bytes` numbers from 1 as well.
 _HAR_ADDRESS_PLACEHOLDER = "REDACTED_INPUT"
+_HAR_NUMBERED_RE = re.compile(rf"{_HAR_ADDRESS_PLACEHOLDER}_(\d{{1,9}})")
 # Scheme, "//", host with port, first "/", path, query, fragment. Every text matches as a whole.
 _HAR_ADDRESS_RE = re.compile(
     r"((?:https?|wss?):)?(?:(//)(?:[^/?#]*@)?([\w.:\[\]\-]*)(?=[/?#]|\Z))?(/?)([^?#]*)(\?[^#]*)?(#.*)?",
@@ -144,6 +158,7 @@ _TYPED_PART_IN_TEXT_RE = re.compile(_HAR_TYPED_PART_RE.pattern + r"|^[\W_]*\d[\W
 _FIELD_VALUE_IN_TEXT_RE = re.compile(rf"=[^=&{_SIGNS_AFTER_ADDRESS}]")
 # A piece of an address and, if it has to go, what its placeholder stands for.
 _AddressPiece = tuple[str, tuple[str | int, ...] | None]
+_Finder = Callable[[str], Sequence[tuple[int, int]]]
 _MAX_TEXTS_REMEMBERED = 10_000
 
 
@@ -201,20 +216,27 @@ def _date_patterns(value: str) -> Iterable[str]:
         year, month, day = parsed.year, f"0?{parsed.month}", f"0?{parsed.day}"
         short_year = f"(?:{year}|{year % 100:02d})"
         month_name = calendar.month_name[parsed.month]
-        named_month = rf"(?:{month_name}|{month_name[:3]})\.?"
         yield f"{year}{_DATE_SEPARATOR}{month}{_DATE_SEPARATOR}{day}"
         yield f"{month}{_DATE_SEPARATOR}{day}{_DATE_SEPARATOR}{short_year}"
         yield f"{day}{_DATE_SEPARATOR}{month}{_DATE_SEPARATOR}{short_year}"
-        yield rf"{named_month}{_SPACE}{day}{_ORDINAL},?{_SPACE}{year}"
-        yield rf"{day}{_ORDINAL}{_SPACE}(?:of{_SPACE})?{named_month},?{_SPACE}{year}"
+        for name in (month_name, month_name[:3]):
+            yield rf"{name}\.?{_SPACE}{day}{_ORDINAL},?{_SPACE}{year}"
+            yield rf"{day}{_ORDINAL}{_SPACE}{_OF}{name}\.?,?{_SPACE}{year}"
         return
+
+
+def name_words(value: str) -> list[str]:
+    """The words of a value that counts as a name. Of two or more, the matcher hides each one alone too."""
+    words = [word.strip(",") for word in value.split()]
+    is_name = len(words) <= _MAX_NAME_WORDS and all(_NAME_WORD_RE.fullmatch(word) for word in words)
+    return words if is_name else []
 
 
 def _name_word_patterns(value: str) -> Iterable[str]:
     # ponytail: any two to four plain words count as a name, so "New York" also blanks "New"; a name-typed
     # input if that costs too much debugging detail.
-    words = [word.strip(",") for word in value.split()]
-    if not 2 <= len(words) <= _MAX_NAME_WORDS or not all(_NAME_WORD_RE.fullmatch(word) for word in words):
+    words = name_words(value)
+    if len(words) < 2:
         return
     for word in words:
         word = word.rstrip(".")
@@ -224,10 +246,10 @@ def _name_word_patterns(value: str) -> Iterable[str]:
 
 def _not_beside_underscore(pattern: str) -> str:
     """For a word or a short value: field names such as "first_name" hold these."""
-    return f"(?<!_){pattern}(?!_)"
+    return f"{_NO_UNDERSCORE_BEFORE}{pattern}{_NO_UNDERSCORE_AFTER}"
 
 
-def _value_patterns(value: str) -> Iterator[set[str]]:
+def _value_patterns(value: str, each_word: bool) -> Iterator[set[str]]:
     """The value as it is, then the other ways to write it, which can end before a sign that the value ends with."""
     encodings = {
         value,
@@ -241,7 +263,7 @@ def _value_patterns(value: str) -> Iterator[set[str]]:
     if value.isalpha() or len(_solid(value)) < _MIN_INNER_LENGTH:
         literals = {_not_beside_underscore(literal) for literal in literals}
     yield literals
-    yield {*_phone_patterns(value), *_date_patterns(value), *_name_word_patterns(value)}
+    yield {*_phone_patterns(value), *_date_patterns(value), *(_name_word_patterns(value) if each_word else ())}
 
 
 def _any_of(patterns: Iterable[str]) -> str:
@@ -249,79 +271,144 @@ def _any_of(patterns: Iterable[str]) -> str:
     return f"(?:{alternatives}){_END}"
 
 
+def _spellings(values: Iterable[str]) -> Iterator[tuple[str, set[str]]]:
+    """Each value with the patterns of the ways to write it, one set after the other."""
+    for value in sorted(values):
+        text = value.removesuffix(WHOLE_TEXT_MARK)
+        bare = _without_outer_spaces(text)
+        if len(bare) >= _MIN_VALUE_LENGTH and bare.lower() not in _NEVER_MATCHED:
+            yield from ((value, patterns) for patterns in _value_patterns(bare, text == value) if patterns)
+
+
+def _group(patterns: Iterable[str]) -> str:
+    """Looks ahead without taking any text. Where its value isn't, it holds too, and leaves its group empty."""
+    return f"(?=({_any_of(patterns)})|)"
+
+
+class _Matcher(NamedTuple):
+    # Finds where a value can begin. It reads only the first pieces of each spelling.
+    beginnings: re.Pattern[str]
+    # By the sign that they begin with: values, and a pattern with a group for each. So a value that begins like
+    # another one or overlaps it is found as well.
+    by_first_sign: dict[str, tuple[tuple[str, ...], re.Pattern[str]]]
+
+
+def _without_case(sign: str) -> str:
+    """The same for all signs that are equal when case is ignored, such as "i", "I", "İ" and "ı"."""
+    return sign.lower().upper()[0]
+
+
+def _first_signs(spelling: str) -> set[str]:
+    piece = _PIECE_RE.match(spelling)
+    if piece is None or not piece["sign"]:
+        raise ValueError("A spelling has to begin with a sign")
+    signs = {_without_case(piece["sign"][-1])}
+    return signs | _first_signs(spelling[piece.end() :]) if piece["optional"] else signs
+
+
+def _beginnings(spellings: set[str], read: int = 0) -> str:
+    """Matches where one of the spellings can begin. Equal beginnings are read once, so hundreds of spellings take
+    little longer than one. ``read`` is how many pieces these spellings have in common."""
+    enough = read >= (_BEGINNING_PIECES if len(spellings) <= _FEW_SPELLINGS else _MOST_BEGINNING_PIECES)
+    branches: defaultdict[str, set[str]] = defaultdict(set)
+    for spelling in filter(None, spellings):
+        piece = None if enough else _PIECE_RE.match(spelling)
+        if piece is None:
+            return ""
+        branches[piece[0].lower() if piece[0].isascii() else piece[0]].add(spelling[piece.end() :])
+    alternatives = []
+    for sign, rest in sorted(branches.items()):
+        if sign.isascii() and sign.isalpha():
+            # Python skips a branch at once only if it begins with a sign or a set that doesn't ignore case.
+            sign = f"(?-i:[{sign}{sign.upper()}{_EQUAL_LETTERS.get(sign, '')}])"
+        alternatives.append(sign + _beginnings(rest, read + 1))
+    if "" in spellings:
+        alternatives.append(_END)
+    return alternatives[0] if len(alternatives) == 1 else f"(?:{'|'.join(alternatives)})"
+
+
 @functools.lru_cache(maxsize=512)
-def _compiled_pattern(values: frozenset[str]) -> re.Pattern[str] | None:
-    """Matches at each place where a value begins, without taking any text. Its groups hold the values that begin
-    there, so one that begins like another one or overlaps it is found as well."""
-    alternatives = [
-        patterns
-        for value in sorted({_without_outer_spaces(value) for value in values})
-        if len(value) >= _MIN_VALUE_LENGTH and value.lower() not in _NEVER_MATCHED
-        for patterns in _value_patterns(value)
-        if patterns
-    ]
-    if not alternatives:
+def _matcher(values: frozenset[str]) -> _Matcher | None:
+    bare_spellings: set[str] = set()
+    by_first_sign: defaultdict[str, list[tuple[str, str]]] = defaultdict(list)
+    for value, patterns in _spellings(values):
+        bare = {pattern.replace(_NO_UNDERSCORE_BEFORE, "").replace(_NO_UNDERSCORE_AFTER, "") for pattern in patterns}
+        bare_spellings |= bare
+        for sign in set().union(*map(_first_signs, bare)):
+            by_first_sign[sign].append((value, _group(patterns)))
+    if not bare_spellings:
         return None
-    # Each lookahead also holds where its value isn't, and then leaves its group empty.
-    groups = "".join(f"(?=({_any_of(patterns)})|)" for patterns in alternatives)
-    return re.compile(f"{_START}(?={_any_of(set().union(*alternatives))}){groups}", re.IGNORECASE)
+    return _Matcher(
+        re.compile(_START + _beginnings(bare_spellings), re.IGNORECASE),
+        {
+            sign: (tuple(value for value, _ in found), re.compile("".join(group for _, group in found), re.IGNORECASE))
+            for sign, found in by_first_sign.items()
+        },
+    )
 
 
-def _value_spans(pattern: re.Pattern[str], text: str, start: int = 0) -> Iterator[tuple[int, int]]:
+def _found_values(matcher: _Matcher, text: str) -> Iterator[tuple[int, list[tuple[str, str]]]]:
+    """Each place where values begin, and there each value with the text that it takes."""
+    for beginning in every_match(matcher.beginnings, text):
+        position = beginning.start()
+        values, pattern = matcher.by_first_sign[_without_case(text[position])]
+        groups = pattern.match(text, position)
+        if groups and (found := [(value, written) for value, written in zip(values, groups.groups()) if written]):
+            yield position, found
+
+
+def _value_spans(matcher: _Matcher, text: str) -> Iterator[tuple[int, int]]:
     """From each place where a value begins to the end of the longest one there. Two can overlap, but none lies inside
     another one."""
     covered = 0
-    for match in every_match(pattern, text, start):
-        end = max(match.end(group) for group in range(1, pattern.groups + 1))
+    for position, found in _found_values(matcher, text):
+        end = position + max(len(written) for _, written in found)
         if end > covered:
             covered = end
-            yield match.start(), end
+            yield position, end
 
 
-def redacted_value_finder(values: Collection[str]) -> Callable[[str], Iterator[tuple[int, int]]] | None:
-    """Finds where the values stand in a text."""
-    pattern = _compiled_pattern(frozenset(values))
-    return functools.partial(_value_spans, pattern) if pattern is not None else None
+def redacted_value_finder(values: Collection[str]) -> _Finder | None:
+    """Finds where the values stand in a text. It remembers the texts, because a stored copy is searched several times."""
+    matcher = _matcher(frozenset(values))
+    if matcher is None:
+        return None
+    return functools.lru_cache(maxsize=_MAX_TEXTS_REMEMBERED)(lambda text: tuple(_value_spans(matcher, text)))
+
+
+@functools.lru_cache(maxsize=512)
+def _pattern_source(values: frozenset[str]) -> str | None:
+    alternatives = [patterns for _, patterns in _spellings(values)]
+    if not alternatives:
+        return None
+    return f"{_START}(?={_any_of(set().union(*alternatives))}){''.join(map(_group, alternatives))}"
 
 
 def redacted_value_pattern_source(values: Collection[str]) -> str | None:
-    """The matcher as regex source a browser also runs, as ``RegExp(source, "gi")``: keep it valid there.
+    """What the matcher finds, as the source of one regex for a browser, ``RegExp(source, "gi")``: keep it valid there.
     A match is empty, and its longest group is the text to hide.
     There ``\\w`` and ``\\d`` are ASCII-only, so next to a non-ASCII letter the browser can match more than Python.
     """
-    pattern = _compiled_pattern(frozenset(values))
-    return pattern.pattern if pattern is not None else None
+    return _pattern_source(frozenset(values))
 
 
 def redacted_values_sent(text: str, values: Collection[str]) -> set[tuple[str, str]]:
     """Each value the matcher finds in ``text``, paired with every stretch of ``text`` that matched it."""
-    pattern = _compiled_pattern(frozenset(values))
-    if pattern is None or not pattern.search(text):
-        return set()
-    return {
-        (value, written)
-        for value in values
-        if (single := _compiled_pattern(frozenset({value})))
-        for match in every_match(single, text)
-        for written in filter(None, match.groups())
-    }
+    matcher = _matcher(frozenset(values))
+    return {pair for _, found in _found_values(matcher, text) for pair in found} if matcher else set()
 
 
-def redacted_value_text_scrubber(
-    values: Collection[str], *, saved_values: Collection[str] = ()
-) -> Callable[[str], str] | None:
-    """One of ``saved_values`` that a value cuts goes with it, so their own scrub can come later."""
-    pattern = _compiled_pattern(frozenset(values))
-    if pattern is None:
-        return None
-
+def _text_scrubber(find: _Finder, saved_values: Collection[str] = ()) -> Callable[[str], str]:
     def scrub(text: str) -> str:
-        match = pattern.search(text)
-        if match is None:
-            return text
-        return replace_spans(text, _value_spans(pattern, text, match.start()), saved_values)
+        places = find(text)
+        return replace_spans(text, places, saved_values) if places else text
 
     return scrub
+
+
+def redacted_value_text_scrubber(values: Collection[str]) -> Callable[[str], str] | None:
+    find = redacted_value_finder(values)
+    return _text_scrubber(find) if find else None
 
 
 def unique_json_keys(pairs: list[tuple[str, Any]]) -> dict[str, Any]:
@@ -405,27 +492,35 @@ def _scrub_html_tag(tag: re.Match[str], scrub: Callable[[str], str]) -> str:
     return "".join(parts)
 
 
-def _scrub_html(text: str, scrub: Callable[[str], str]) -> str:
+def _scrub_html(text: str, scrub: Callable[[str], str], places: Sequence[tuple[int, int]]) -> str:
+    """``places`` are where the scrub finds something in the whole text. The rest of it stays as it is."""
+    ends = [end for _, end in places]
     parts, position = [], 0
     for tag in _HTML_TAG_RE.finditer(text):
         name = tag.group(1).lstrip("</")
         # An unknown name is a tag only if it has the hyphen every custom element's name has.
         if name.lower() not in _HTML_TAG_NAMES and ("-" not in name or scrub(name) != name):
             continue
-        parts += [scrub(text[position : tag.start()]), _scrub_html_tag(tag, scrub)]
+        place = bisect.bisect_right(ends, position)
+        if place < len(places) and places[place][0] < tag.end():
+            parts += [scrub(text[position : tag.start()]), _scrub_html_tag(tag, scrub)]
+        else:
+            parts.append(text[position : tag.end()])
         position = tag.end()
     parts.append(scrub(text[position:]))
     return "".join(parts)
 
 
-def scrub_text_bytes(data: bytes, scrub: Callable[[str], str], *, html_document: bool) -> bytes:
+def scrub_text_bytes(
+    data: bytes, scrub: Callable[[str], str], *, html_document: bool, find: _Finder | None = None
+) -> bytes:
     """An HTML document keeps its element and attribute names, so it still parses."""
     text = data.decode("utf-8", errors="replace")
     scrubbed = scrub(text)
     if scrubbed == text:
         return data
     if html_document:
-        scrubbed = _scrub_html(text, scrub)
+        scrubbed = _scrub_html(text, scrub, find(text) if find else [(0, len(text))])
     return scrubbed.encode("utf-8", "backslashreplace")
 
 
@@ -436,12 +531,15 @@ def scrub_redacted_values_from_bytes(
     json_document: bool = False,
     html_document: bool = False,
     saved_values: Collection[str] = (),
+    find: _Finder | None = None,
 ) -> bytes:
     """Replace the values in stored text. A JSON document is scrubbed string by string and an HTML one keeps
-    its element and attribute names, so both still parse."""
-    scrub = redacted_value_text_scrubber(values, saved_values=saved_values)
-    if scrub is None:
+    its element and attribute names, so both still parse. One of ``saved_values`` that a value cuts goes with it, so
+    their own scrub can come later. ``find`` is the finder of the values, if it has read the text already."""
+    find = find or redacted_value_finder(values)
+    if find is None:
         return data
+    scrub = _text_scrubber(find, saved_values)
     if json_document and not html_document:
         try:
             parsed = json.loads(data.decode("utf-8", errors="replace"), object_pairs_hook=unique_json_keys)
@@ -452,7 +550,7 @@ def scrub_redacted_values_from_bytes(
             if walked == parsed:
                 return data
             return json.dumps(walked, ensure_ascii=False).encode("utf-8", "backslashreplace")
-    return scrub_text_bytes(data, scrub, html_document=html_document)
+    return scrub_text_bytes(data, scrub, html_document=html_document, find=find)
 
 
 def _solid(text: str) -> str:
@@ -470,7 +568,7 @@ def _holds_json(text: str) -> bool:
 
 def _value_finder(values_by_run: Iterable[Collection[str]]) -> Callable[[str], Counter[str]]:
     """The returned function tells how often each value stands in a text. A text that holds JSON is one as a whole."""
-    patterns: list[re.Pattern[str]] = []
+    matchers: list[_Matcher] = []
     inner_values: set[str] = set()
     for values in values_by_run:
         marked = {_without_outer_spaces(value) for value in values}
@@ -481,8 +579,8 @@ def _value_finder(values_by_run: Iterable[Collection[str]]) -> Callable[[str], C
         inner_values |= {solid for value in marked if len(solid := _solid(value)) >= _MIN_INNER_LENGTH}
         marked |= {_HAR_GAP_RE.sub("-", value).strip("-") for value in marked}
         # Compiled patterns stay in memory, so a new run in a browser session must not change those of the others.
-        if pattern := _compiled_pattern(frozenset(marked)):
-            patterns.append(pattern)
+        if matcher := _matcher(frozenset(marked)):
+            matchers.append(matcher)
     inner_values -= _NEVER_MATCHED
 
     @functools.lru_cache(maxsize=_MAX_TEXTS_REMEMBERED)
@@ -494,8 +592,8 @@ def _value_finder(values_by_run: Iterable[Collection[str]]) -> Callable[[str], C
         forms = Counter((text, decoded, words)).items()
         found: Counter[str] = Counter()
         for form, times in forms:
-            for pattern in patterns:
-                for start, end in _value_spans(pattern, form):
+            for matcher in matchers:
+                for start, end in _value_spans(matcher, form):
                     found[form[start:end]] += times
         for solid, times in Counter((_solid(decoded), _solid(words))).items():
             # Beside letters too, as in "U123456789".
@@ -582,6 +680,8 @@ def scrub_redacted_values_from_har(data: bytes, values: Collection[str]) -> byte
     cookie value is taken out, and the matcher covers the rest. Raises for a recording that is not JSON."""
     finds = _value_finder([values])
     numbers: dict[tuple[str | int, ...], int] = {}
+    # A recording that went through here before keeps its numbers.
+    used = max(map(int, re.findall(_HAR_NUMBERED_RE.pattern.encode(), data)), default=0)
 
     def clean(text: str) -> str:
         return REDACTED_SECRET_PLACEHOLDER if finds(text) else text
@@ -589,7 +689,9 @@ def scrub_redacted_values_from_har(data: bytes, values: Collection[str]) -> byte
     def numbered(pieces: Iterable[_AddressPiece]) -> str:
         # Two addresses stay two, and a redirect's target still equals its request.
         return "".join(
-            f"{_HAR_ADDRESS_PLACEHOLDER}_{numbers.setdefault(key, len(numbers) + 1)}" if piece and key else piece
+            f"{_HAR_ADDRESS_PLACEHOLDER}_{numbers.setdefault(key, used + len(numbers) + 1)}"
+            if piece and key and not _HAR_NUMBERED_RE.fullmatch(piece)
+            else piece
             for piece, key in pieces
         )
 

@@ -141,6 +141,7 @@ from skyvern.utils.redacted_input_values import (
     longest_redacted_values,
     redacted_value_leaves,
 )
+from skyvern.utils.redacted_value_parts import MAX_VALUE_PARTS_PER_RUN, read_value_parts
 from skyvern.utils.secret_redaction import (
     MIN_NUMERIC_SECRET_LENGTH,
     MIN_SECRET_LENGTH,
@@ -1079,6 +1080,15 @@ class WorkflowRunContext:
                 kept=MAX_REDACTED_VALUES_PER_RUN,
             )
         workflow_run_context.redacted_values = longest_redacted_values(redacted_values)
+        value_parts = read_value_parts(workflow_run_context.redacted_values)
+        if value_parts.found > MAX_VALUE_PARTS_PER_RUN or value_parts.error_type:
+            LOG.warning(
+                "Run has more parts of redacted input values than the scrub matches",
+                workflow_run_id=workflow_run_id,
+                part_count=value_parts.found,
+                kept=MAX_VALUE_PARTS_PER_RUN,
+                error_type=value_parts.error_type,
+            )
 
         # An at-will credential (credential_id type, no default) that was not provided has
         # no run-parameter row (the value column is NOT NULL), so backfill it as explicit
@@ -4283,6 +4293,11 @@ class WorkflowContextManager:
         """Values of the run's inputs marked redacted, for the stored-text, log and on-screen covers only."""
         context = self.redaction_inputs_for_run(workflow_run_id)
         return context.redacted_values if context is not None else frozenset()
+
+    def redacted_values_for_run_browsers(self, workflow_run_id: str | None) -> set[frozenset[str]]:
+        """Those of the run and of every run that used one of its browsers, one set for each."""
+        runs = (run for use in self._browser_uses_of_run(workflow_run_id) for run in use.runs)
+        return {self.redacted_values_for_run(workflow_run_id), *(run.redacted_values for run in runs)}
 
     def redacted_values_for_browser(
         self, browser_state: "BrowserState", workflow_run_id: str | None

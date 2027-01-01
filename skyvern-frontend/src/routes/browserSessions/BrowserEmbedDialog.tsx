@@ -1,5 +1,9 @@
 import { ChevronRightIcon } from "@radix-ui/react-icons";
-import { useMutation, useQueryClient } from "@tanstack/react-query";
+import {
+  useIsMutating,
+  useMutation,
+  useQueryClient,
+} from "@tanstack/react-query";
 import { useEffect, useRef, useState } from "react";
 
 import { getClient } from "@/api/AxiosClient";
@@ -40,21 +44,27 @@ import {
 
 type EmbedField = "address" | "sites" | "limit" | "minutes";
 
+const saveKey = ["save_browser_embed"];
+
 function EmbedForm({
-  onCreated,
+  embed,
+  onSaved,
 }: {
-  onCreated: (embed: BrowserEmbed) => void;
+  embed: BrowserEmbed | null;
+  onSaved: (embed: BrowserEmbed) => void;
 }) {
   const credentials = useCredentialGetter();
   const queryClient = useQueryClient();
   const [address, setAddress] = useState("");
-  const [sites, setSites] = useState("");
-  const [uploads, setUploads] = useState(true);
-  const [limit, setLimit] = useState("25");
-  const [minutes, setMinutes] = useState(
-    String(BROWSER_SESSION_MAX_TIMEOUT_MINUTES),
+  const [sites, setSites] = useState(
+    embed?.allowed_browsing_hosts.join("\n") ?? "",
   );
-  const [limitsOpen, setLimitsOpen] = useState(false);
+  const [uploads, setUploads] = useState(embed?.allow_file_uploads ?? true);
+  const [limit, setLimit] = useState(String(embed?.max_open_browsers ?? 25));
+  const [minutes, setMinutes] = useState(
+    String(embed?.browser_minutes ?? BROWSER_SESSION_MAX_TIMEOUT_MINUTES),
+  );
+  const [limitsOpen, setLimitsOpen] = useState(!!embed);
   const [error, setError] = useState<{
     field?: EmbedField;
     message: string;
@@ -91,42 +101,67 @@ function EmbedForm({
     );
   }
 
-  const create = useMutation({
+  const save = useMutation({
+    mutationKey: saveKey,
     mutationFn: async (settings: {
-      parent_origin: string;
+      parent_origin?: string;
       allowed_browsing_hosts: string[];
       allow_file_uploads: boolean;
       max_open_browsers: number;
       browser_minutes: number;
     }) => {
       const client = await getClient(credentials, "sans-api-v1");
+      if (embed) {
+        // Another admin may have changed the other settings meanwhile.
+        const changes = Object.entries(settings).filter(
+          ([name, value]) =>
+            String(value) !== String(embed[name as keyof BrowserEmbed]),
+        );
+        if (!changes.length) return embed;
+        const id = encodeURIComponent(embed.browser_embed_id);
+        return (
+          await client.patch<BrowserEmbed>(
+            `/browser_embeds/${id}`,
+            Object.fromEntries(changes),
+          )
+        ).data;
+      }
       return (await client.post<BrowserEmbed>("/browser_embeds", settings))
         .data;
     },
-    onSuccess: (embed) => {
-      queryClient.setQueryData<BrowserEmbed[]>(embedQueryKey, (rows) =>
-        rows ? [embed, ...rows] : undefined,
-      );
-      void queryClient.invalidateQueries({ queryKey: embedQueryKey });
+    onSuccess: (saved) => {
+      queryClient.setQueryData<BrowserEmbed[]>(embedQueryKey, (rows) => {
+        if (!rows) return undefined;
+        if (!embed) return [saved, ...rows];
+        return rows.map((row) =>
+          row.browser_embed_id === saved.browser_embed_id ? saved : row,
+        );
+      });
+      if (embed && saved !== embed)
+        toast({ title: "Changes saved", variant: "success" });
     },
     onError: (cause) => setError({ message: embedError(cause) }),
+    onSettled: () => {
+      void queryClient.invalidateQueries({ queryKey: embedQueryKey });
+    },
   });
 
   function submit(event: React.FormEvent) {
     event.preventDefault();
-    const origin = parentOrigin(address);
-    const hosts = browsingHosts(sites);
+    const origin = embed?.parent_origin ?? parentOrigin(address);
+    const { hosts, wrong } = browsingHosts(sites);
     if (!origin)
       return invalid(
         "address",
         "Enter a website address that uses HTTPS, such as https://tool.example.com.",
       );
-    if (!hosts)
+    if (wrong)
       return invalid(
         "sites",
-        "Enter a website such as example.com or *.example.com.",
+        `"${wrong}" isn't a website such as example.com or *.example.com.`,
       );
-    if (hosts.length > 50) return invalid("sites", "Enter up to 50 websites.");
+    if (hosts.length > 200)
+      return invalid("sites", "Enter up to 200 websites.");
     if (!Number.isInteger(+limit) || +limit < 1)
       return invalid(
         "limit",
@@ -142,15 +177,15 @@ function EmbedForm({
         `Enter a whole number from ${BROWSER_SESSION_MIN_TIMEOUT_MINUTES} to ${BROWSER_SESSION_MAX_TIMEOUT_MINUTES} for minutes.`,
       );
     setError(null);
-    create.mutate(
+    save.mutate(
       {
-        parent_origin: origin,
+        ...(embed ? {} : { parent_origin: origin }),
         allowed_browsing_hosts: hosts,
         allow_file_uploads: uploads,
         max_open_browsers: +limit,
         browser_minutes: +minutes,
       },
-      { onSuccess: onCreated },
+      { onSuccess: onSaved },
     );
   }
 
@@ -162,32 +197,36 @@ function EmbedForm({
       className="space-y-4"
     >
       <fieldset
-        disabled={create.isPending}
+        disabled={save.isPending}
         className="min-w-0 space-y-3 max-md:[&_input]:h-11"
       >
-        <div className="space-y-2">
-          <Label htmlFor="embed-address">Your website's address</Label>
-          <Input
-            {...fieldProps("address")}
-            value={address}
-            onChange={(event) => setAddress(event.target.value)}
-            placeholder="https://tool.example.com"
-            autoCapitalize="none"
-            inputMode="url"
-          />
-          {errorLine("address")}
-        </div>
+        {!embed && (
+          <div className="space-y-2">
+            <Label htmlFor="embed-address">Your website's address</Label>
+            <Input
+              {...fieldProps("address")}
+              value={address}
+              onChange={(event) => setAddress(event.target.value)}
+              placeholder="https://tool.example.com"
+              autoCapitalize="none"
+              inputMode="url"
+            />
+            {errorLine("address")}
+          </div>
+        )}
         <Collapsible open={limitsOpen} onOpenChange={setLimitsOpen}>
-          <CollapsibleTrigger asChild>
-            <button
-              type="button"
-              className="group flex items-center gap-1 text-sm text-muted-foreground hover:text-foreground max-md:min-h-11"
-            >
-              <ChevronRightIcon className="size-4 group-data-[state=open]:rotate-90" />
-              Limits
-            </button>
-          </CollapsibleTrigger>
-          <CollapsibleContent className="space-y-4 pt-3">
+          {!embed && (
+            <CollapsibleTrigger asChild>
+              <button
+                type="button"
+                className="group flex items-center gap-1 text-sm text-muted-foreground hover:text-foreground max-md:min-h-11"
+              >
+                <ChevronRightIcon className="size-4 group-data-[state=open]:rotate-90" />
+                Limits
+              </button>
+            </CollapsibleTrigger>
+          )}
+          <CollapsibleContent className={`space-y-4 ${embed ? "" : "pt-3"}`}>
             <div className="space-y-2">
               <Label htmlFor="embed-sites">Websites people may open</Label>
               <Textarea
@@ -195,10 +234,13 @@ function EmbedForm({
                 value={sites}
                 onChange={(event) => setSites(event.target.value)}
                 placeholder="Leave blank for any website."
+                className={embed ? "h-60" : undefined}
               />
               {errorLine("sites")}
               <p className="text-sm text-muted-foreground">
                 Use commas or put each website on a separate line.
+                {embed &&
+                  " An open browser uses the new list after its page is reloaded."}
               </p>
             </div>
             <div className="flex items-center justify-between max-md:min-h-11">
@@ -243,8 +285,8 @@ function EmbedForm({
       </fieldset>
       {errorLine()}
       <DialogFooter>
-        <Button type="submit" disabled={create.isPending}>
-          Create
+        <Button type="submit" disabled={save.isPending}>
+          {embed ? "Save" : "Create"}
         </Button>
       </DialogFooter>
     </form>
@@ -284,14 +326,14 @@ function CopyLine({ line }: { line: string }) {
 }
 
 type Props = {
-  open: boolean;
+  form: "new" | BrowserEmbed | null;
   onClose: () => void;
   target: BrowserEmbed | null;
   setTarget: (value: BrowserEmbed | null) => void;
 };
 
 export function BrowserEmbedDialog({
-  open,
+  form,
   onClose,
   target,
   setTarget,
@@ -302,8 +344,10 @@ export function BrowserEmbedDialog({
   const frame = created && embedFrame(created.browser_embed_id);
   const lastOrigin = useRef("");
   if (target) lastOrigin.current = target.parent_origin;
-  const openRef = useRef(open);
-  openRef.current = open;
+  const saving = useIsMutating({ mutationKey: saveKey }) > 0;
+  const lastForm = useRef(form);
+  if (form) lastForm.current = form;
+  const embed = lastForm.current === "new" ? null : lastForm.current;
   const turnOff = useMutation({
     mutationFn: async (embed: BrowserEmbed) => {
       const client = await getClient(credentials, "sans-api-v1");
@@ -327,14 +371,16 @@ export function BrowserEmbedDialog({
   }
   return (
     <>
-      <Dialog open={open} onOpenChange={onClose}>
+      <Dialog open={!!form} onOpenChange={() => !saving && onClose()}>
         <DialogContent
           aria-describedby={undefined}
           onCloseAutoFocus={() => setCreated(null)}
           className={`max-h-[92dvh] grid-cols-1 overflow-y-auto ${created ? "max-w-5xl" : ""}`}
         >
           <DialogTitle className="pr-6 leading-snug">
-            Put a Skyvern browser into your own page
+            {embed
+              ? `Edit the browser for ${embed.parent_origin}`
+              : "Put a Skyvern browser into your own page"}
           </DialogTitle>
           {created && frame ? (
             <>
@@ -362,9 +408,9 @@ export function BrowserEmbedDialog({
             </>
           ) : (
             <EmbedForm
-              onCreated={(embed) => {
-                if (openRef.current) setCreated(embed);
-              }}
+              key={embed?.browser_embed_id}
+              embed={embed}
+              onSaved={embed ? onClose : setCreated}
             />
           )}
         </DialogContent>

@@ -1092,6 +1092,7 @@ _SecretScrubSymbols = tuple[
     Callable[[str], list[str]],
     Callable[[], tuple[list[str], frozenset[str]]],
     Callable[[frozenset[str]], Callable[[str], str] | None],
+    Callable[[frozenset[str]], frozenset[str]],
 ]
 _secret_scrub_symbols_cache: _SecretScrubSymbols | None = None
 
@@ -1106,6 +1107,7 @@ def _secret_scrub_symbols() -> _SecretScrubSymbols:
     global _secret_scrub_symbols_cache  # noqa: PLW0603
     if _secret_scrub_symbols_cache is None:
         from skyvern.utils.redacted_input_values import redacted_value_text_scrubber
+        from skyvern.utils.redacted_value_parts import with_value_parts
         from skyvern.utils.secret_scrub import REDACTED_SECRET_PLACEHOLDER, encoded_secret_variants, log_scrub_values
 
         _secret_scrub_symbols_cache = (
@@ -1113,6 +1115,7 @@ def _secret_scrub_symbols() -> _SecretScrubSymbols:
             encoded_secret_variants,
             log_scrub_values,
             redacted_value_text_scrubber,
+            with_value_parts,
         )
     return _secret_scrub_symbols_cache
 
@@ -1120,7 +1123,9 @@ def _secret_scrub_symbols() -> _SecretScrubSymbols:
 def _registered_secret_scrubber(
     *, logging_envelope: bool = False, protocol_level: str | None = None
 ) -> Callable[[Any, int], Any] | None:
-    placeholder, encoded_secret_variants, log_scrub_values, redacted_value_text_scrubber = _secret_scrub_symbols()
+    placeholder, encoded_secret_variants, log_scrub_values, redacted_value_text_scrubber, with_value_parts = (
+        _secret_scrub_symbols()
+    )
     redacted_scrub: Callable[[str], str] | None = None
     ember_values, short_values = log_scrub_values()
     ember_variants = set(ember_values)
@@ -1150,7 +1155,7 @@ def _registered_secret_scrubber(
                     registered.update(
                         value for value in run_context.secrets.values() if isinstance(value, str) and value
                     )
-                    redacted_scrub = redacted_value_text_scrubber(run_context.redacted_values)
+                    redacted_scrub = redacted_value_text_scrubber(with_value_parts(run_context.redacted_values))
     run_variants: set[str] = set()
     for value in registered:
         if isinstance(value, str) and value:

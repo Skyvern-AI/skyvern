@@ -22,7 +22,7 @@ DEFAULT_EMBED_TOKEN_TTL = timedelta(minutes=5)
 MIN_EMBED_TOKEN_TTL = timedelta(seconds=30)
 MAX_EMBED_TOKEN_TTL = timedelta(minutes=15)
 EMBED_BOOTSTRAP_TOKEN_TTL = timedelta(seconds=60)
-MAX_EMBED_BROWSING_HOSTS = 50
+MAX_EMBED_BROWSING_HOSTS = 200
 _HOST_LABEL = re.compile(r"^(?!-)[a-z0-9-]{1,63}(?<!-)$")
 _SIGNING_KEY_CONTEXT = b"skyvern-stream-embed-token-v1\0"
 _LOOPBACK_HOSTS = frozenset({"localhost", "127.0.0.1", "[::1]"})

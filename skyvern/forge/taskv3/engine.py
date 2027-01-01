@@ -50,19 +50,14 @@ from skyvern.forge.taskv3.goal_check import (
     GOAL_CHECK_TIMEOUT_SECONDS,
     INSTRUCTIONS_MAX_CHARS,
     TERMINATE_PREMISE_PROMPT_NAME,
-    UNLISTED_REASK_PROMPT_NAME,
     GoalJudge,
     GoalVerdict,
-    NonCompletedStatus,
     Redactor,
     TerminatePremise,
     ToolTrail,
-    UnlistedReask,
     goal_check_eligible,
-    reask_entered_values,
     run_goal_check,
     run_terminate_premise,
-    run_unlisted_reask,
 )
 from skyvern.forge.taskv3.goal_composition import (
     CodeTypedValue,
@@ -138,7 +133,6 @@ from skyvern.forge.taskv3.tools import (
 from skyvern.forge.taskv3.turn_dom import TurnDomCapture
 from skyvern.schemas.llm import LLMConfig, LLMRouterConfig
 from skyvern.schemas.workflows import BlockType
-from skyvern.services.otp_service import iter_totp_from_navigation_inputs
 from skyvern.utils.prompt_engine import PROMPT_HARD_CEILING_TOKENS
 from skyvern.utils.token_counter import approx_count_tokens, count_tokens
 from skyvern.webeye.cdp_download_interceptor import DownloadTally
@@ -484,7 +478,6 @@ async def run_task_v3_agent_loop(
     swapped_literal_tokens: frozenset[str] = frozenset(),
     login_budget_exempt_tokens: Callable[[], Collection[str]] | None = None,
     page_probe: Callable[[], Awaitable[str | None]] | None = None,
-    document_identity: Callable[[], Awaitable[str | None]] | None = None,
     reload_page: Callable[[], Awaitable[None]] | None = None,
     settle_reload_signal: Callable[[bool], Awaitable[bool | None]] | None = None,
     submission_evidence: Callable[[], Awaitable[str | None]] | None = None,
@@ -503,14 +496,13 @@ async def run_task_v3_agent_loop(
     # Called once per goal check; the redactor it returns is applied to every judge input before
     # truncation. The caller owns the run's secret set.
     goal_check_redactor: Callable[[], Redactor] | None = None,
-    # (complete_criterion, terminate_criterion) for a block whose terminated finish is checked against the page, and
-    # whose failed or terminated finish may be re-asked once when it has a completion criterion; None means neither.
-    unlisted_reask_criteria: tuple[str, str | None] | None = None,
-    # The criteria may carry page-derived text, so the re-ask shows them as untrusted data.
-    unlisted_reask_criteria_untrusted: bool = False,
-    # The workflow system prompt reads a page-derived value: the re-ask shows it as untrusted data, and the answer
-    # audit reads it with the page text, never as the owner's instructions.
-    unlisted_reask_instructions_untrusted: bool = False,
+    # (complete_criterion, terminate_criterion) for a block whose terminated finish is checked against the page.
+    stop_check_criteria: tuple[str, str | None] | None = None,
+    # The criteria may carry page-derived text, so the premise check shows them as untrusted data.
+    stop_check_criteria_untrusted: bool = False,
+    # The workflow system prompt reads a page-derived value. The premise check shows it as untrusted data, and the
+    # answer audit reads it with the page text, never as the owner's instructions.
+    goal_instructions_untrusted: bool = False,
     # The goal by author, for the answer audit, when a goal field read a page-derived value.
     goal_sources: GoalSources | None = None,
     # What the customer surely wrote in each field of the goal and, as `workflow_system_prompt`, in `goal_instructions`:
@@ -545,8 +537,7 @@ async def run_task_v3_agent_loop(
     only. `max_settle_deferrals=0` disables that completed-side re-verification while leaving the
     failure-evidence gate, which shares the sampler, intact. `page_probe` is a separate sampler (URL
     plus document nonce) the loop uses to detect whether a failed batched call moved the page.
-    `document_identity` also covers the child frames the run acted in; the finish tool uses it to veto a re-ask
-    conversion whose document changed. A page-free run has no page to probe."""
+    A page-free run has no page to probe."""
     loop_started_at = time.monotonic()
     # Presigned file URLs in the payload carry an HMAC token the model would otherwise have to
     # retype verbatim into a tool call; masking them here and resolving inside the tool handlers
@@ -570,9 +561,9 @@ async def run_task_v3_agent_loop(
             error_code_mapping = {code: refs.mint_in_text(str(text)) for code, text in error_code_mapping.items()}
         if skills:
             skills.mint_urls(refs.mint_in_text)
-        if unlisted_reask_criteria is not None:
-            complete, terminate = unlisted_reask_criteria
-            unlisted_reask_criteria = (
+        if stop_check_criteria is not None:
+            complete, terminate = stop_check_criteria
+            stop_check_criteria = (
                 refs.mint_in_text(complete),
                 refs.mint_in_text(terminate) if terminate is not None else None,
             )
@@ -767,10 +758,9 @@ async def run_task_v3_agent_loop(
         download_gated=download_settle is not None,
         extraction_requested=extraction_requested,
     )
-    reask_on = unlisted_reask_criteria is not None and bool(unlisted_reask_criteria[0]) and judge_eligible
-    premise_on = unlisted_reask_criteria is not None and not page_free
+    premise_on = stop_check_criteria is not None and not page_free
     justify_on = (
-        unlisted_reask_criteria is not None
+        stop_check_criteria is not None
         and not page_free
         and await app.AGENT_FUNCTION.task_v3_justify_hold_enabled(
             task_id=ctx.task_id if ctx is not None else None, organization_id=organization_id
@@ -785,8 +775,7 @@ async def run_task_v3_agent_loop(
         organization_id=organization_id,
     )
     block_check_on = single_action_block and block_completion_judge is not None and judge_eligible
-    tool_trail = ToolTrail() if reask_on or premise_on or block_check_on else None
-    reasks: list[UnlistedReask] = []
+    tool_trail = ToolTrail() if premise_on or block_check_on else None
 
     def _instructions() -> str:
         return "\n\n".join(text for text in (goal_instructions, *(skills.loaded if skills else ())) if text)
@@ -826,12 +815,12 @@ async def run_task_v3_agent_loop(
             failure_log="taskv3 block completion judge failed",
         )
 
-    async def _reask_judge(reask_caller: LLMCaller, prompt_name: str, prompt: str) -> dict[str, Any] | None:
+    async def _stop_check_judge(caller: LLMCaller, prompt: str) -> dict[str, Any] | None:
         # The run's own model, on its non-flex twin when one exists: flex queueing outlasts the 20s limit.
         # No message history, so the loop's transcript is untouched.
-        return await reask_caller.call(
+        return await caller.call(
             prompt=prompt,
-            prompt_name=prompt_name,
+            prompt_name=TERMINATE_PREMISE_PROMPT_NAME,
             step=step,
             organization_id=organization_id,
             use_message_history=False,
@@ -856,40 +845,8 @@ async def run_task_v3_agent_loop(
             skip = "instructions_too_long"
         return timeout, redact, caller, skip
 
-    async def _unlisted_reask(status: NonCompletedStatus, reason: str) -> UnlistedReask:
-        assert unlisted_reask_criteria is not None and tool_trail is not None
-        timeout, redact, reask_caller, skip = _stop_check_setup()
-        if skip is not None:
-            result = UnlistedReask(status, converts=False, skipped_reason=skip, latency_s=0.0)
-        else:
-            entered = reask_entered_values(
-                tool_trail.entered_values,
-                is_secret=(lambda value: redact(value) != value) if redact is not None else (lambda value: False),
-                excluded={otp.value for otp in iter_totp_from_navigation_inputs(parameters)} if parameters else (),
-            )
-            result = await run_unlisted_reask(
-                # The goal as the loop's model read it, minus earlier blocks and typed rows; the re-ask fences it whole.
-                goal=judged_goal,
-                complete_criterion=unlisted_reask_criteria[0],
-                terminate_criterion=unlisted_reask_criteria[1],
-                status=status,
-                reason=reason,
-                trail=tool_trail,
-                judge=functools.partial(_reask_judge, reask_caller, UNLISTED_REASK_PROMPT_NAME),
-                timeout_seconds=timeout,
-                entered_values=entered,
-                instructions=_instructions(),
-                redact=redact,
-                criteria_untrusted=unlisted_reask_criteria_untrusted,
-                instructions_untrusted=unlisted_reask_instructions_untrusted,
-            )
-        result.llm_key = llm_caller.llm_key
-        result.reask_llm_key = reask_caller.llm_key
-        reasks.append(result)
-        return result
-
     async def _terminate_premise(reason: str, prior_checks: int) -> None:
-        assert unlisted_reask_criteria is not None and tool_trail is not None
+        assert stop_check_criteria is not None and tool_trail is not None
         # The run's context object is shared and the next block rewrites its ids; a check that outlives the run must
         # log and attribute under this run's. Set before the first await, inside the check's own context copy.
         if (run_context := skyvern_context.current()) is not None:
@@ -903,17 +860,17 @@ async def run_task_v3_agent_loop(
             else:
                 result = await run_terminate_premise(
                     goal=judged_goal,
-                    complete_criterion=unlisted_reask_criteria[0],
-                    terminate_criterion=unlisted_reask_criteria[1],
+                    complete_criterion=stop_check_criteria[0],
+                    terminate_criterion=stop_check_criteria[1],
                     reason=reason,
                     trail=tool_trail,
-                    judge=functools.partial(_reask_judge, caller, TERMINATE_PREMISE_PROMPT_NAME),
+                    judge=functools.partial(_stop_check_judge, caller),
                     timeout_seconds=timeout,
                     prior_checks=prior_checks,
                     instructions=_instructions(),
                     redact=redact,
-                    criteria_untrusted=unlisted_reask_criteria_untrusted,
-                    instructions_untrusted=unlisted_reask_instructions_untrusted,
+                    criteria_untrusted=stop_check_criteria_untrusted,
+                    instructions_untrusted=goal_instructions_untrusted,
                 )
             # Shadow: logged and never acted on. Never the quote or the judge's sentence: both carry page text.
             LOG.info(
@@ -921,7 +878,7 @@ async def run_task_v3_agent_loop(
                 **dataclasses.asdict(result),
                 why=result.why,
                 llm_key=caller.llm_key,
-                has_complete_criterion=bool(unlisted_reask_criteria[0]),
+                has_complete_criterion=bool(stop_check_criteria[0]),
             )
         except Exception:
             LOG.warning("taskv3 terminate premise failed", exc_info=True)
@@ -958,9 +915,7 @@ async def run_task_v3_agent_loop(
         download_wait=download_wait,
         staged_downloads=staged_downloads,
         verification_blocker=verification_blocker,
-        unlisted_reask=_unlisted_reask if reask_on else None,
         terminate_premise=_terminate_premise if premise_on else None,
-        document_identity=None if page_free else document_identity,
         completion_gate=None if page_free else completion_gate,
         download_facts=download_facts,
         error_code_mapping=error_code_mapping,
@@ -1050,7 +1005,7 @@ async def run_task_v3_agent_loop(
     def _audit_goal_sources() -> GoalSources | None:
         # Page text a goal field or the workflow system prompt read is not the owner's word: the judge reads it apart
         # from the instructions, where it can state a fact but never direct or allow an answer.
-        if goal_sources is None and not (unlisted_reask_instructions_untrusted and goal_instructions):
+        if goal_sources is None and not (goal_instructions_untrusted and goal_instructions):
             return None
         owner = (
             {name: [refs.mint_in_text(part) for part in parts] for name, parts in goal_sources.owner.items()}
@@ -1063,7 +1018,7 @@ async def run_task_v3_agent_loop(
             else {}
         )
         if goal_instructions:
-            (page if unlisted_reask_instructions_untrusted else owner)["workflow_system_prompt"] = [goal_instructions]
+            (page if goal_instructions_untrusted else owner)["workflow_system_prompt"] = [goal_instructions]
         return GoalSources(owner, page)
 
     audit_sources = None if page_free else _audit_goal_sources()
@@ -1082,9 +1037,7 @@ async def run_task_v3_agent_loop(
         else await app.AGENT_FUNCTION.task_v3_answer_basis_audit(
             refs.masked,
             goal="\n\n".join(
-                part
-                for part in (judged_goal, "" if unlisted_reask_instructions_untrusted else goal_instructions)
-                if part
+                part for part in (judged_goal, "" if goal_instructions_untrusted else goal_instructions) if part
             ),
             organization_id=organization_id,
             step=step,
@@ -1106,7 +1059,7 @@ async def run_task_v3_agent_loop(
         # After the wrappers above: a skill call touches no page, and the request record would stop at it.
         tools += skills.tools
         defaults_text = "\n\n".join(text for text in (defaults_text, skills.list_text) if text)
-    # Only the acting model gets typed rows: the judge and re-ask read `judged_goal` on their own model, and an
+    # Only the acting model gets typed rows. The judges read `judged_goal` on their own model, and an
     # oversized judge prompt fails open. Rows stay unminted because resolve_typed_text was chained to refs above.
     prompt_goal = model_goal
     if code_typed_values:
@@ -1253,26 +1206,10 @@ async def run_task_v3_agent_loop(
         finally:
             # Last and unconditionally, so neither its failure nor an interrupted cleanup above skips the other.
             await display.close()
-    if reask_on:
-        # Present on every eligible block, so exposure is the share of loops carrying it, asked or not.
-        last_reask = reasks[-1] if reasks else None
-        outcome.unlisted_reask = {
-            "asked": last_reask is not None,
-            "original_status": last_reask.original_status if last_reask else None,
-            "verdict": last_reask.verdict if last_reask else None,
-            "terminate_criterion_holds": last_reask.terminate_criterion_holds if last_reask else None,
-            "converts": bool(last_reask and last_reask.converts),
-            "converted": bool(last_reask and last_reask.converted),
-            "veto": last_reask.veto if last_reask else None,
-            "skipped_reason": last_reask.skipped_reason if last_reask else None,
-            "latency_s": last_reask.latency_s if last_reask else None,
-        }
     if refs.refs:
         outcome.reason = refs.resolve(outcome.reason)
-        outcome.converted_from_reason = refs.resolve(outcome.converted_from_reason)
         outcome.extracted_output = refs.resolve_deep(outcome.extracted_output)
     outcome.reason = skyvern_context.redact_new_account_passwords_as_note(outcome.reason)
-    outcome.converted_from_reason = skyvern_context.redact_new_account_passwords_as_note(outcome.converted_from_reason)
     outcome.extracted_output = skyvern_context.show_new_account_passwords(outcome.extracted_output)
     LOG.info(
         "taskv3 engine loop finished",
@@ -1331,10 +1268,8 @@ async def run_task_v3_agent_loop(
             if declaration_only_audit
             else "payload"
         ),
-        # The run's model, so exposure rates on this line split per model like the re-ask line's.
         llm_key=llm_caller.llm_key,
         llm_route_arm=llm_route_arm,
-        unlisted_reask=outcome.unlisted_reask,
         # The loop's progress signals ride here rather than on records of their own: this line
         # already fires exactly once per run and already carries block_type, so collapsing removes a
         # per-run indexed event and makes the join to block_type free instead of a second lookup.

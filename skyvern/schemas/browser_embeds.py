@@ -1,21 +1,35 @@
 from datetime import UTC, datetime
 from ipaddress import IPv6Address
+from typing import Self
 from urllib.parse import urlsplit
 
 import idna
-from pydantic import BaseModel, ConfigDict, Field, field_validator
+from pydantic import BaseModel, ConfigDict, Field, field_validator, model_validator
 
 from skyvern.forge.sdk.services.stream_embed_token import normalize_browsing_hosts, normalize_parent_origin
 
 
-class CreateBrowserEmbedRequest(BaseModel):
+class BrowserEmbedSettings(BaseModel):
     # A misspelled limit must fail, because its default allows more.
     model_config = ConfigDict(extra="forbid")
-    parent_origin: str
     allowed_browsing_hosts: list[str] = Field(default_factory=list)
     allow_file_uploads: bool = True
-    max_open_browsers: int = Field(default=25, ge=1)
+    max_open_browsers: int = Field(default=25, ge=1, le=2_147_483_647)
     browser_minutes: int = Field(default=240, ge=5, le=240)
+
+    _validate_hosts = field_validator("allowed_browsing_hosts")(normalize_browsing_hosts)
+
+
+class UpdateBrowserEmbedRequest(BrowserEmbedSettings):
+    @model_validator(mode="after")
+    def require_a_change(self) -> Self:
+        if not self.model_fields_set:
+            raise ValueError("Send at least one setting to change.")
+        return self
+
+
+class CreateBrowserEmbedRequest(BrowserEmbedSettings):
+    parent_origin: str
 
     @field_validator("parent_origin")
     @classmethod
@@ -32,8 +46,6 @@ class CreateBrowserEmbedRequest(BaseModel):
             host = idna.encode(host, uts46=True).decode("ascii")
         port = f":{parts.port}" if parts.port is not None else ""
         return f"{parts.scheme}://{host}{port}"
-
-    _validate_hosts = field_validator("allowed_browsing_hosts")(normalize_browsing_hosts)
 
 
 class BrowserEmbed(CreateBrowserEmbedRequest):

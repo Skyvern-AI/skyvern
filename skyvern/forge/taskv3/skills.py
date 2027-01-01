@@ -37,7 +37,7 @@ class TaskV3Skills:
             f"Skills saved for this account, for any of its tasks. {SKILL_LIST_HEADER}\n"
             f"{render_skills_catalog(session, records=True)}"
         )
-        # What the model has read so far of the skills a person wrote or applied. The completion judge, the re-ask and the
+        # What the model has read so far of the skills a person wrote or applied. The completion judge and the
         # terminate check read it as the customer's instructions, so page-derived text nobody has read stays out.
         self.loaded: list[str] = []
         self._mint: Callable[[str], str] = str

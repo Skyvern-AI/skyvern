@@ -2,9 +2,11 @@
 
 from __future__ import annotations
 
+import asyncio
 from typing import Any
 from uuid import uuid4
 
+import structlog
 from fastapi import HTTPException
 
 from skyvern.forge import app
@@ -21,6 +23,7 @@ from skyvern.forge.sdk.schemas.employees import (
     SKYVERN,
     CaseKind,
     ChangeEmployeeRequest,
+    EmployeeCase,
     EmployeeEntry,
     EmployeeStatus,
     EntryKind,
@@ -36,6 +39,8 @@ from skyvern.forge.sdk.services.request_principal import RequestPrincipal
 from skyvern.forge.sdk.workflow.models.workflow import WorkflowRequestBody
 from skyvern.forge.sdk.workflow.schedules import validate_timezone_name
 from skyvern.services import run_service, workflow_service
+
+LOG = structlog.get_logger()
 
 
 def _persons_line(heading: LineHeading, text: str, line_id: str | None = None) -> ResponsibilityLine:
@@ -88,6 +93,16 @@ async def change(employee: StoredEmployee, request: ChangeEmployeeRequest) -> No
     if request.title is not None:
         changes["title"] = one_line(request.title) or employee.title
     await app.DATABASE.employees.change_employee(employee, changes)
+    try:
+        await start_due_cases(employee)
+    except Exception:
+        # The change is saved, and the job starts these cases within a minute.
+        LOG.warning(
+            "Failed to start what waited for an employee's budget",
+            organization_id=employee.organization_id,
+            employee_id=employee.employee_id,
+            exc_info=True,
+        )
 
 
 async def save_responsibilities(
@@ -198,9 +213,40 @@ async def wake(
     return entry
 
 
+async def start_due_cases(employee: StoredEmployee | None = None) -> dict[str, int]:
+    """Go on with what has waited for the budget and is due, for one employee or for all."""
+    cases = await app.DATABASE.employees.take_due_cases(employee)
+    ten_at_once = asyncio.Semaphore(10)
+
+    async def start_case(case: EmployeeCase) -> bool:
+        async with ten_at_once:
+            try:
+                owner = await app.DATABASE.employees.get_employee(case.organization_id, case.employee_id)
+                if (
+                    owner
+                    and owner.status == "active"
+                    and await app.AGENT_FUNCTION.employees_enabled(case.organization_id)
+                ):
+                    await _start_run(owner, case.case_id, created_by=None)
+            except Exception:
+                LOG.warning(
+                    "Failed to start an employee's case that waited for the budget",
+                    organization_id=case.organization_id,
+                    employee_id=case.employee_id,
+                    case_id=case.case_id,
+                    exc_info=True,
+                )
+                return False
+            return True
+
+    started = await asyncio.gather(*(start_case(case) for case in cases))
+    return {"due": len(cases), "failed": started.count(False)}
+
+
 async def _start_run(employee: StoredEmployee, case_id: str, *, created_by: str | None) -> None:
+    if await app.DATABASE.employees.wait_for_budget(employee, case_id):
+        return
     organization_id = employee.organization_id
-    await app.DATABASE.employees.set_case_state(employee, case_id, "working")
     try:
         agent = await save_agent(employee)
         organization = await organization_of(employee)
@@ -208,7 +254,7 @@ async def _start_run(employee: StoredEmployee, case_id: str, *, created_by: str 
         await app.RATE_LIMITER.rate_limit_submit_run(organization_id)
         async with run_submission_slot(organization_id):
             with skyvern_context.scoped(skyvern_context.SkyvernContext()):
-                await workflow_service.run_workflow(
+                run = await workflow_service.run_workflow(
                     workflow_id=agent.workflow_permanent_id,
                     # Another version may be newer, but only this one is what the employee's order says.
                     version=agent.version,
@@ -220,5 +266,7 @@ async def _start_run(employee: StoredEmployee, case_id: str, *, created_by: str 
                     created_by=created_by,
                 )
     except Exception:
-        await app.DATABASE.employees.set_case_state(employee, case_id, "error")
+        await app.DATABASE.employees.set_case_failed(employee, case_id)
         raise
+    # Not earlier: if this process dies before the run is taken, a case that waited for the budget is still due.
+    await app.DATABASE.employees.set_case_working(employee, case_id, run.workflow_run_id)

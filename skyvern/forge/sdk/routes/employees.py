@@ -5,6 +5,7 @@ from fastapi import Depends, HTTPException, Query, Response
 
 from skyvern.forge import app
 from skyvern.forge.sdk.employees import responsibilities, service
+from skyvern.forge.sdk.employees.budget import is_used_up, next_budget_at, this_month
 from skyvern.forge.sdk.routes.routers import base_router
 from skyvern.forge.sdk.schemas.employees import (
     ChangeEmployeeRequest,
@@ -69,35 +70,50 @@ async def _to_change(person: _Person, employee_id: str) -> StoredEmployee:
     return employee
 
 
-def _shown(employee: StoredEmployee, company_name: str, can_change: bool) -> Employee:
+def _activity(employee: StoredEmployee, credits_used: int) -> EmployeeActivity:
     if employee.status == "training":
-        activity = EmployeeActivity(state="training")
-    elif employee.status == "active":
-        activity = EmployeeActivity(state="working" if employee.working else "asleep")
-    else:
-        activity = EmployeeActivity(state="paused")
-    return Employee(
-        **employee.model_dump(), activity=activity, needs=[], company_name=company_name, can_change=can_change
-    )
+        return EmployeeActivity(state="training")
+    if employee.working:
+        return EmployeeActivity(state="working")
+    if employee.status != "active":
+        return EmployeeActivity(state="paused")
+    if is_used_up(credits_used, employee.monthly_budget_credits):
+        return EmployeeActivity(
+            state="waiting",
+            text="Waiting for a higher budget",
+            until=next_budget_at(employee.monthly_budget_credits, this_month(employee.time_zone)),
+        )
+    return EmployeeActivity(state="asleep")
+
+
+async def _shown(person: _Person, employees: list[StoredEmployee]) -> list[Employee]:
+    can_change = {
+        user_id: await app.AGENT_FUNCTION.can_change_employee(person.principal, user_id)
+        for user_id in {employee.created_by for employee in employees}
+    }
+    credits_used = await app.DATABASE.employees.credits_used_this_month(person.organization_id, employees)
+    return [
+        Employee(
+            **employee.model_dump(),
+            activity=_activity(employee, credits_used.get(employee.employee_id, 0)),
+            needs=[],
+            credits_used_this_month=credits_used.get(employee.employee_id),
+            company_name=person.company_name,
+            can_change=can_change[employee.created_by],
+        )
+        for employee in employees
+    ]
 
 
 async def _newest(person: _Person, employee_id: str) -> Employee:
-    employee = await _stored(person, employee_id)
-    can_change = await app.AGENT_FUNCTION.can_change_employee(person.principal, employee.created_by)
-    return _shown(employee, person.company_name, can_change)
+    [employee] = await _shown(person, [await _stored(person, employee_id)])
+    return employee
 
 
 @base_router.get("/employees", include_in_schema=False)
 async def list_employees(person: Person) -> EmployeesResponse:
     employees = await app.DATABASE.employees.list_employees(person.organization_id)
-    can_change = {
-        user_id: await app.AGENT_FUNCTION.can_change_employee(person.principal, user_id)
-        for user_id in {employee.created_by for employee in employees}
-    }
-    return EmployeesResponse(
-        employees=[_shown(employee, person.company_name, can_change[employee.created_by]) for employee in employees],
-        questions=[],
-    )
+    return EmployeesResponse(employees=await _shown(person, employees), questions=[])
 
 
 @base_router.post("/employees", include_in_schema=False)
@@ -128,7 +144,8 @@ async def save_employee_responsibilities(
         raise HTTPException(409, {"message": message, "employee": newest.model_dump(mode="json")})
     # The newest version may be a colleague's by now, and the page would take it for its own.
     employee.responsibilities = saved
-    return _shown(employee, person.company_name, can_change=True)
+    [shown] = await _shown(person, [employee])
+    return shown
 
 
 @base_router.post("/employees/{employee_id}/responsibilities/suggest", include_in_schema=False)

@@ -1305,6 +1305,7 @@ def test_json_artifact_masks_decoded_code_spellings(monkeypatch, spelling: str, 
         SimpleNamespace(
             WORKFLOW_CONTEXT_MANAGER=SimpleNamespace(
                 artifact_redaction_enabled=Mock(return_value=False),
+                redacted_values_for_run_browsers=Mock(return_value=set()),
                 runtime_secret_values_for_artifacts=Mock(return_value=set()),
             )
         ),

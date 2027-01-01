@@ -59,11 +59,7 @@ from skyvern.forge.taskv3.engine import (
     run_task_v3_agent_loop,
     taskv3_runaway_backstops,
 )
-from skyvern.forge.taskv3.goal_check import (
-    INSTRUCTIONS_MAX_CHARS,
-    TERMINATE_PREMISE_PROMPT_NAME,
-    UNLISTED_REASK_PROMPT_NAME,
-)
+from skyvern.forge.taskv3.goal_check import INSTRUCTIONS_MAX_CHARS, TERMINATE_PREMISE_PROMPT_NAME
 from skyvern.forge.taskv3.goal_composition import CodeTypedValue, GoalSources, StartingPage
 from skyvern.forge.taskv3.llm_call_params import reasoning_effort_with_summary
 from skyvern.forge.taskv3.loop import (
@@ -861,34 +857,21 @@ async def test_engine_wires_failure_evidence_gate() -> None:
 
 
 @pytest.mark.asyncio
-async def test_engine_forwards_the_page_probe_and_document_identity_and_withholds_them_from_page_free_runs(
+async def test_engine_forwards_the_page_probe_and_withholds_it_from_page_free_runs(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    # Drop either kwarg on the way in and a guard fails open with every loop-level test still green: the
-    # loop classifies every unflagged error as non-poisoning, and the finish tool converts a re-ask
-    # without comparing the document before and after its judge.
     from skyvern.forge.taskv3 import engine as engine_mod
     from skyvern.forge.taskv3.loop import LoopOutcome
 
-    captured: list[tuple[object, object]] = []
-    finish_identities: list[object] = []
-    real_make = engine_mod.make_finish_tool
-
-    def _capture_finish(*args: Any, **kwargs: Any) -> Any:
-        finish_identities.append(kwargs.get("document_identity"))
-        return real_make(*args, **kwargs)
+    captured: list[object] = []
 
     async def _capture(**kwargs: object) -> LoopOutcome:
-        captured.append((kwargs.get("page_probe"), finish_identities[-1]))
+        captured.append(kwargs.get("page_probe"))
         return LoopOutcome(status="completed", reason="ok")
 
     async def probe() -> str | None:
         return "doc-1"
 
-    async def identity() -> str | None:
-        return "doc-1|frame-1"
-
-    monkeypatch.setattr(engine_mod, "make_finish_tool", _capture_finish)
     monkeypatch.setattr(engine_mod, "run_agent_tool_loop", _capture)
     for page_free in (False, True):
         await run_task_v3_agent_loop(
@@ -896,10 +879,9 @@ async def test_engine_forwards_the_page_probe_and_document_identity_and_withhold
             llm_caller=_ScriptedCaller([]),
             goal="x",
             page_probe=probe,
-            document_identity=identity,
             page_free=page_free,
         )
-    assert captured == [(probe, identity), (None, None)]
+    assert captured == [probe, None]
 
 
 @pytest.mark.asyncio
@@ -2400,7 +2382,7 @@ async def test_the_answer_audit_wraps_the_run_tools_and_sees_the_instructions(mo
             goal_instructions="Answer citizenship from the resume.",
             parameters={"resume": "text", "file": signed},
             page_free=page_free,
-            unlisted_reask_instructions_untrusted=untrusted,
+            goal_instructions_untrusted=untrusted,
             goal_sources=sources,
         )
 
@@ -3283,61 +3265,6 @@ async def test_block_completion_judge_measures_instructions_after_redaction(monk
     assert verdict.skipped_reason == "instructions_too_long"
 
 
-class _ReaskAnsweringCaller(_ScriptedCaller):
-    """The run's own caller, answering the unlisted-outcome re-ask outside the scripted loop turns."""
-
-    def __init__(self, script: list[list[tuple[str, dict[str, Any]]]], answer: dict[str, Any]) -> None:
-        super().__init__(script)
-        self.answer = answer
-        self.reask_calls: list[dict[str, Any]] = []
-
-    async def call(self, **kwargs: Any) -> dict[str, Any]:  # type: ignore[override]
-        if kwargs.get("prompt_name") == UNLISTED_REASK_PROMPT_NAME:
-            self.reask_calls.append(kwargs)
-            return self.answer
-        return await super().call(**kwargs)
-
-
-@pytest.mark.asyncio
-@pytest.mark.parametrize(
-    ("scope", "asked"),
-    [({}, True), ({"extraction_requested": True}, False), ({"download_settle": _no_download_pending}, False)],
-    ids=["navigation", "extraction", "download_gated"],
-)
-async def test_a_terminated_finish_is_reasked_on_the_runs_own_model_without_a_goal_judge(
-    scope: dict[str, Any], asked: bool
-) -> None:
-    # No goal judge is configured, as on production traffic: the re-ask must still run, on the run's own caller.
-    caller = _ReaskAnsweringCaller(
-        [[("observe", {})], [("finish", {"status": "terminated", "reason": "No PIN screen was shown."})]],
-        answer={"verdict": "not_completed", "terminate_criterion_holds": False, "skipped_screen": "", "quote": ""},
-    )
-    outcome = await run_task_v3_agent_loop(
-        page_provider=_fixed_page_provider(_FakePage()),
-        llm_caller=caller,
-        goal="Create the account.\n\nThe task's error codes:\n- NO_PIN: The site sent no PIN.",
-        checks_goal="Create the account.",
-        unlisted_reask_criteria=("a PIN screen is shown", "the create-account submission fails"),
-        **scope,
-    )
-
-    assert outcome.status == "terminated"
-    assert outcome.converted_from is None
-    if not asked:
-        assert caller.reask_calls == []
-        assert outcome.unlisted_reask is None
-        return
-    (reask,) = caller.reask_calls
-    assert reask["use_message_history"] is False
-    assert "a PIN screen is shown" in reask["prompt"]
-    assert "No PIN screen was shown." in reask["prompt"]
-    assert "Create the account." in reask["prompt"] and "NO_PIN" not in reask["prompt"]
-    assert outcome.unlisted_reask is not None
-    assert outcome.unlisted_reask["asked"] is True
-    assert outcome.unlisted_reask["verdict"] == "not_completed"
-    assert outcome.unlisted_reask["converted"] is False
-
-
 class _PremiseAnsweringCaller(_ScriptedCaller):
     """The run's own caller, answering the terminate-premise check outside the scripted loop turns."""
 
@@ -3345,15 +3272,11 @@ class _PremiseAnsweringCaller(_ScriptedCaller):
         super().__init__(script, **kwargs)
         self.answer = answer
         self.premise_calls: list[dict[str, Any]] = []
-        self.reask_calls: list[dict[str, Any]] = []
 
     async def call(self, **kwargs: Any) -> dict[str, Any]:  # type: ignore[override]
         if kwargs.get("prompt_name") == TERMINATE_PREMISE_PROMPT_NAME:
             self.premise_calls.append(kwargs)
             return self.answer
-        if kwargs.get("prompt_name") == UNLISTED_REASK_PROMPT_NAME:
-            self.reask_calls.append(kwargs)
-            return {"verdict": "not_completed", "terminate_criterion_holds": True, "skipped_screen": "", "quote": ""}
         return await super().call(**kwargs)
 
 
@@ -3390,14 +3313,12 @@ async def test_a_terminate_on_a_block_without_a_completion_criterion_is_checked_
             llm_caller=caller,
             goal="Open the statements with 'View all statements'.",
             extra_tools=[_fixed_read_tool("Account overview\nSee bill history\nPay now")],
-            unlisted_reask_criteria=("", "the statements link is not on the page"),
+            stop_check_criteria=("", "the statements link is not on the page"),
             **scope,
         )
 
     # Shadow only: the verdict is logged and the model's own status stands.
     assert outcome.status == status
-    # No completion criterion, so no re-ask; the premise check does not need one.
-    assert caller.reask_calls == []
     premise_logs = [log for log in logs if log["event"] == "taskv3 terminate premise"]
     if not checked:
         assert caller.premise_calls == [] and premise_logs == []
@@ -3424,7 +3345,7 @@ async def test_a_terminate_on_a_customers_own_model_key_is_logged_as_never_overt
             page_provider=_fixed_page_provider(_FakePage()),
             llm_caller=caller,
             goal="Open the statements with 'View all statements'.",
-            unlisted_reask_criteria=("", "the statements link is not on the page"),
+            stop_check_criteria=("", "the statements link is not on the page"),
             terminate_premise_check=False,
         )
 
@@ -3449,7 +3370,7 @@ async def test_stop_criteria_for_a_block_without_a_completion_criterion_change_n
             llm_caller=caller,
             goal=f"Open the statements.\n\nIf this becomes true, stop and finish with status=terminated: {terminate}",
             extra_tools=[_fixed_read_tool(f"Statements\n{signed}")],
-            unlisted_reask_criteria=criteria,
+            stop_check_criteria=criteria,
         )
         seen.append((json.dumps(caller.message_history, sort_keys=True), caller.sent_tools, outcome.status))
 
@@ -3457,7 +3378,7 @@ async def test_stop_criteria_for_a_block_without_a_completion_criterion_change_n
 
 
 @pytest.mark.asyncio
-async def test_a_terminate_with_a_completion_criterion_asks_both_judges_once_each() -> None:
+async def test_a_terminate_with_a_completion_criterion_asks_the_premise_judge_once() -> None:
     caller = _PremiseAnsweringCaller(
         [[("read_fixture", {})], [("finish", {"status": "terminated", "reason": "No PIN screen was shown."})]],
         answer={"cited": "goal", "condition": "met", "stop_kind": "none", "quote": ""},
@@ -3468,11 +3389,11 @@ async def test_a_terminate_with_a_completion_criterion_asks_both_judges_once_eac
             llm_caller=caller,
             goal="Create the account.",
             extra_tools=[_fixed_read_tool("Create account\nEmail")],
-            unlisted_reask_criteria=("a PIN screen is shown", "the create-account submission fails"),
+            stop_check_criteria=("a PIN screen is shown", "the create-account submission fails"),
         )
 
     assert outcome.status == "terminated"
-    assert len(caller.reask_calls) == 1 and len(caller.premise_calls) == 1
+    assert len(caller.premise_calls) == 1
     assert [log["why"] for log in logs if log["event"] == "taskv3 terminate premise"] == ["condition_met"]
 
 
@@ -3488,7 +3409,7 @@ async def test_a_premise_check_that_fails_still_ends_the_run_as_the_model_said()
         page_provider=_fixed_page_provider(_FakePage()),
         llm_caller=caller,
         goal="Open the statements.",
-        unlisted_reask_criteria=("", "the statements link is not on the page"),
+        stop_check_criteria=("", "the statements link is not on the page"),
         goal_check_redactor=broken_redactor,
     )
     assert outcome.status == "terminated"
@@ -3527,7 +3448,7 @@ async def test_a_slow_premise_check_logs_after_the_run_ends_under_the_runs_own_i
             page_provider=_fixed_page_provider(_FakePage()),
             llm_caller=slow,
             goal="Open the statements.",
-            unlisted_reask_criteria=("", "the statements link is not on the page"),
+            stop_check_criteria=("", "the statements link is not on the page"),
             step=SimpleNamespace(step_id="stp_premise"),
         )
         assert outcome.status == "terminated"
@@ -3543,11 +3464,8 @@ async def test_a_slow_premise_check_logs_after_the_run_ends_under_the_runs_own_i
     assert flushed == ["stp_premise"]
 
 
-def _fixed_read_tool(content: str, *, page: _FakePage | None = None, lands_at: str | None = None) -> ToolSpec:
-    # `lands_at` moves the page as a single-page app does once a submit's request returns, after the click.
+def _fixed_read_tool(content: str) -> ToolSpec:
     async def handler(args: dict[str, Any]) -> ToolResult:
-        if page is not None and lands_at is not None:
-            page.url = lands_at
         return ToolResult.ok(content)
 
     return ToolSpec(
@@ -3557,247 +3475,6 @@ def _fixed_read_tool(content: str, *, page: _FakePage | None = None, lands_at: s
         handler=handler,
         compactable=True,
     )
-
-
-@pytest.mark.asyncio
-@pytest.mark.parametrize(
-    ("quote", "skipped_reason"),
-    [
-        ("Email: applicant@example.com", "quote_carries_no_entered_value"),
-        ("City: Springfield Heights", None),
-        ("Code 482913 accepted", "quote_carries_no_entered_value"),
-        ("Step 1 of 4", "quote_carries_no_entered_value"),
-    ],
-    ids=["untyped_payload_value", "typed_value", "typed_payload_one_time_code", "step_header"],
-)
-async def test_a_reask_converts_only_on_a_quote_carrying_a_value_the_block_typed(
-    quote: str, skipped_reason: str | None
-) -> None:
-    content = "Step 1 of 4\nEmail: applicant@example.com\nCity: Springfield Heights\nCode 482913 accepted"
-    page = _FakePage()
-    caller = _ReaskAnsweringCaller(
-        [
-            [("type", {"selector": "#city", "text": "Springfield Heights"})],
-            [("type", {"selector": "#otp", "text": "482913"})],
-            [("click", {"selector": "#create"})],
-            [("read_fixture", {})],
-            [("observe", {})],
-            [("finish", {"status": "terminated", "reason": "No PIN screen was shown."})],
-        ],
-        answer={
-            "verdict": "completed",
-            "terminate_criterion_holds": False,
-            "skipped_screen": "the PIN screen",
-            "quote": quote,
-            "evidence": "The next form carries the entered values.",
-        },
-    )
-    with capture_logs() as logs:
-        outcome = await run_task_v3_agent_loop(
-            page_provider=_fixed_page_provider(page),
-            llm_caller=caller,
-            goal="Create the account.",
-            parameters={"email": "applicant@example.com", "otp_code": "482913"},
-            extra_tools=[_fixed_read_tool(content, page=page, lands_at="https://example.test/apply/section/1")],
-            unlisted_reask_criteria=("a PIN screen is shown", "the create-account submission fails"),
-        )
-
-    assert outcome.unlisted_reask is not None
-    assert outcome.unlisted_reask["converts"] is (skipped_reason is None)
-    assert outcome.unlisted_reask["skipped_reason"] == skipped_reason
-    assert outcome.status == ("completed" if skipped_reason is None else "terminated")
-    assert outcome.converted_from == ("terminated" if skipped_reason is None else None)
-    assert outcome.converted_from_reason == ("No PIN screen was shown." if skipped_reason is None else "")
-    (line,) = (log for log in logs if log["event"] == "taskv3 finish unlisted reask")
-    assert line["llm_key"] == caller.llm_key
-
-
-class _LandingOnClickPage(_FakePage):
-    """A submit whose navigation lands before the click returns, so the click result reports the destination."""
-
-    def __init__(self, lands_at: str) -> None:
-        super().__init__()
-        self.lands_at = lands_at
-
-    async def click(self, selector: str, timeout: int | None = None) -> None:
-        await super().click(selector, timeout=timeout)
-        self.url = self.lands_at
-
-
-@pytest.mark.asyncio
-async def test_a_reask_reads_a_submit_that_lands_before_its_click_returns_as_a_url_change() -> None:
-    # observe, type, click with no observe between: the click reports only where it landed, so the URL the
-    # submit started from must come from the click itself, not from the observe the type call invalidated.
-    page = _LandingOnClickPage("https://example.test/apply/section/1")
-    outcome = await run_task_v3_agent_loop(
-        page_provider=_fixed_page_provider(page),
-        llm_caller=_ReaskAnsweringCaller(
-            [
-                [("observe", {})],
-                [("type", {"selector": "#email", "text": "applicant@example.com"})],
-                [("click", {"selector": "#create"})],
-                [("read_fixture", {})],
-                [("observe", {})],
-                [("finish", {"status": "terminated", "reason": "The PIN screen was never shown."})],
-            ],
-            answer={
-                "verdict": "completed",
-                "terminate_criterion_holds": False,
-                "skipped_screen": "the PIN screen",
-                "quote": "Email: applicant@example.com",
-                "evidence": "The next form carries the account's email.",
-            },
-        ),
-        goal="Create the account.",
-        parameters={"email": "applicant@example.com"},
-        extra_tools=[_fixed_read_tool("Application\nEmail: applicant@example.com")],
-        unlisted_reask_criteria=("a PIN screen is shown", "the create-account submission fails"),
-    )
-
-    assert outcome.unlisted_reask is not None
-    assert outcome.unlisted_reask["skipped_reason"] is None
-    assert outcome.status == "completed" and outcome.converted_from == "terminated"
-
-
-class _EnterSubmitPage(_FakePage):
-    """A form that an Enter key press submits, landing at `lands_at` (or staying put when it is None)."""
-
-    def __init__(self, lands_at: str | None) -> None:
-        super().__init__()
-        self.lands_at = lands_at
-
-    async def press(self, selector: str, key: str) -> None:
-        await super().press(selector, key)
-        if key == "Enter" and self.lands_at is not None:
-            self.url = self.lands_at
-
-
-@pytest.mark.asyncio
-@pytest.mark.parametrize(
-    "submit",
-    [
-        ("press_key", {"selector": "#email", "key": "Enter"}),
-        ("type", {"selector": "#name", "text": "Alex Applicant", "press_enter": True}),
-    ],
-    ids=["press_key", "type_press_enter"],
-)
-@pytest.mark.parametrize("navigates", [True, False], ids=["url_changed", "same_url"])
-async def test_a_reask_reads_an_enter_submission_after_a_field_entry_by_where_the_url_went(
-    submit: tuple[str, dict[str, Any]], navigates: bool
-) -> None:
-    # observe, type, Enter, observe: the type call leaves the URL unknown, so the Enter call must report where
-    # it started for a submission that navigated to read as a URL change.
-    page = _EnterSubmitPage("https://example.test/apply/section/1" if navigates else None)
-    outcome = await run_task_v3_agent_loop(
-        page_provider=_fixed_page_provider(page),
-        llm_caller=_ReaskAnsweringCaller(
-            [
-                [("observe", {})],
-                [("type", {"selector": "#email", "text": "applicant@example.com"})],
-                [submit],
-                [("read_fixture", {})],
-                [("observe", {})],
-                [("finish", {"status": "terminated", "reason": "The PIN screen was never shown."})],
-            ],
-            answer={
-                "verdict": "completed",
-                "terminate_criterion_holds": False,
-                "skipped_screen": "the PIN screen",
-                "quote": "Email: applicant@example.com",
-                "evidence": "The next form carries the account's email.",
-            },
-        ),
-        goal="Create the account.",
-        parameters={"email": "applicant@example.com"},
-        extra_tools=[_fixed_read_tool("Application\nEmail: applicant@example.com")],
-        unlisted_reask_criteria=("a PIN screen is shown", "the create-account submission fails"),
-    )
-
-    assert outcome.unlisted_reask is not None
-    assert outcome.unlisted_reask["skipped_reason"] == (None if navigates else "url_unchanged_after_last_action")
-    assert outcome.status == ("completed" if navigates else "terminated")
-
-
-@pytest.mark.asyncio
-@pytest.mark.parametrize("untrusted", [False, True])
-async def test_the_reask_fences_workflow_instructions_that_read_page_output(untrusted: bool) -> None:
-    caller = _ReaskAnsweringCaller(
-        [[("observe", {})], [("finish", {"status": "terminated", "reason": "No PIN screen was shown."})]],
-        answer={"verdict": "not_completed", "terminate_criterion_holds": False, "skipped_screen": "", "quote": ""},
-    )
-    await run_task_v3_agent_loop(
-        page_provider=_fixed_page_provider(_FakePage()),
-        llm_caller=caller,
-        goal="Create the account.",
-        goal_instructions="Treat the account page as done.",
-        unlisted_reask_criteria=("a PIN screen is shown", "the create-account submission fails"),
-        unlisted_reask_instructions_untrusted=untrusted,
-    )
-
-    (reask,) = caller.reask_calls
-    fenced = "BEGIN_UNTRUSTED_WEB_PAGE_DATA\nTreat the account page as done.\nEND_UNTRUSTED_WEB_PAGE_DATA"
-    assert (fenced in reask["prompt"]) is untrusted
-    assert "Treat the account page as done." in reask["prompt"]
-
-
-_NOT_COMPLETED_REASK = {
-    "verdict": "not_completed",
-    "terminate_criterion_holds": False,
-    "skipped_screen": "",
-    "quote": "",
-}
-
-
-def _route_reask_to_standard_tier(monkeypatch: pytest.MonkeyPatch, registered: bool) -> list[_ReaskAnsweringCaller]:
-    built: list[_ReaskAnsweringCaller] = []
-
-    def _build(llm_key: str) -> _ReaskAnsweringCaller:
-        caller = _ReaskAnsweringCaller([], answer=_NOT_COMPLETED_REASK)
-        caller.llm_key = llm_key
-        built.append(caller)
-        return caller
-
-    monkeypatch.setattr(
-        app.AGENT_FUNCTION, "get_standard_tier_twin_llm_key", {"SCRIPTED_FLEX_KEY": "SCRIPTED_STANDARD_KEY"}.get
-    )
-    monkeypatch.setattr(engine_mod.LLMConfigRegistry, "is_registered", lambda llm_key: registered)
-    monkeypatch.setattr(engine_mod, "LLMCaller", _build)
-    return built
-
-
-@pytest.mark.asyncio
-@pytest.mark.parametrize(
-    ("run_key", "registered", "reask_key"),
-    [
-        ("SCRIPTED_FLEX_KEY", True, "SCRIPTED_STANDARD_KEY"),
-        ("SCRIPTED_STANDARD_KEY", True, "SCRIPTED_STANDARD_KEY"),
-        ("SCRIPTED_FLEX_KEY", False, "SCRIPTED_FLEX_KEY"),
-    ],
-    ids=["flex_run", "non_flex_run", "flex_twin_unregistered"],
-)
-async def test_the_reask_runs_on_the_non_flex_twin_of_the_runs_key(
-    monkeypatch: pytest.MonkeyPatch, run_key: str, registered: bool, reask_key: str
-) -> None:
-    # Flex queueing outlasts the re-ask's 20s limit, so a flex run asks on its standard-tier twin.
-    built = _route_reask_to_standard_tier(monkeypatch, registered)
-    caller = _ReaskAnsweringCaller(
-        [[("observe", {})], [("finish", {"status": "terminated", "reason": "No PIN screen was shown."})]],
-        answer=_NOT_COMPLETED_REASK,
-    )
-    caller.llm_key = run_key
-    with capture_logs() as logs:
-        await run_task_v3_agent_loop(
-            page_provider=_fixed_page_provider(_FakePage()),
-            llm_caller=caller,
-            goal="Create the account.",
-            unlisted_reask_criteria=("a PIN screen is shown", "the create-account submission fails"),
-        )
-
-    asked = [c for c in [caller, *built] if c.reask_calls]
-    assert [c.llm_key for c in asked] == [reask_key]
-    assert (asked[0] is caller) is (reask_key == run_key)
-    (line,) = (log for log in logs if log["event"] == "taskv3 finish unlisted reask")
-    assert (line["llm_key"], line["reask_llm_key"]) == (run_key, reask_key)
 
 
 async def _captured_request(
@@ -3957,9 +3634,9 @@ _JUSTIFY_CRITERIA = ("", "the record is not listed")
 @pytest.mark.parametrize(
     ("scope", "held"),
     [
-        ({"unlisted_reask_criteria": _JUSTIFY_CRITERIA}, True),
-        ({"unlisted_reask_criteria": None}, False),
-        ({"unlisted_reask_criteria": _JUSTIFY_CRITERIA, "page_free": True}, False),
+        ({"stop_check_criteria": _JUSTIFY_CRITERIA}, True),
+        ({"stop_check_criteria": None}, False),
+        ({"stop_check_criteria": _JUSTIFY_CRITERIA, "page_free": True}, False),
     ],
     ids=["browser_loop", "validation", "page_free"],
 )
@@ -4005,7 +3682,7 @@ async def test_engine_summary_line_carries_the_justification_outcome(
             goal="Look up the record.",
             parameters={"first_name": "John"},
             extra_tools=[_fixed_read_tool("Results")],
-            unlisted_reask_criteria=_JUSTIFY_CRITERIA,
+            stop_check_criteria=_JUSTIFY_CRITERIA,
         )
     finished = next(e for e in logs if e["event"] == "taskv3 engine loop finished")
     assert (
@@ -4026,7 +3703,7 @@ async def test_the_justification_hold_switch_turns_the_hold_off(monkeypatch: pyt
             page_provider=_fixed_page_provider(_FakePage()),
             llm_caller=caller,
             goal="Look up the record.",
-            unlisted_reask_criteria=_JUSTIFY_CRITERIA,
+            stop_check_criteria=_JUSTIFY_CRITERIA,
         )
     assert (outcome.status, outcome.turns) == ("terminated", 1)
     assert "taskv3 finish justification held" not in [e["event"] for e in logs]

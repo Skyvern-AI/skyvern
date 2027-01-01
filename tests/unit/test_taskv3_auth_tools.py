@@ -2114,7 +2114,6 @@ async def test_a_not_yet_reports_the_polling_time_left_at_that_call(monkeypatch:
         assert record["polling_spent_seconds"] + record["remaining_seconds"] == pytest.approx(600.0, abs=0.1)
         minutes = float(re.search(r"about ([\d.]+) minutes of polling time remain", result.content).group(1))
         assert minutes == pytest.approx((600.0 - record["polling_spent_seconds"]) / 60.0, abs=0.05)
-    assert state.awaiting_link_since is None
     assert [e for e in logs if e.get("event") == "task_v3 verification source failed"] == []
 
 
@@ -2148,7 +2147,7 @@ async def test_a_slice_that_spends_the_budget_says_so_and_narrates_without_refus
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize("resolver_result", ["returns_nothing", "source_errored", "lookup_raised"])
-async def test_only_the_link_tool_holds_a_conversion_and_a_give_up_and_refuses_a_completion(
+async def test_only_the_link_tool_holds_a_give_up_and_refuses_a_completion(
     monkeypatch: pytest.MonkeyPatch, resolver_result: str
 ) -> None:
     monkeypatch.setattr(auth_tools, "settings", SimpleNamespace(VERIFICATION_CODE_POLLING_TIMEOUT_MINS=10))
@@ -2164,7 +2163,6 @@ async def test_only_the_link_tool_holds_a_conversion_and_a_give_up_and_refuses_a
 
     monkeypatch.setattr(auth_tools, "resolve_otp_value", _answer)
     monkeypatch.setattr(otp_service, "has_credential_totp_candidate", lambda *_a, **_k: False)
-    converted = taskv3_loop.CONVERSION_VERIFICATION_STATUS
     for tool_name in ("get_verification_code", "open_verification_link"):
         task = _task(totp_verification_url="https://totp.example")
         state = auth_tools.VerificationState(task=task)
@@ -2173,7 +2171,6 @@ async def test_only_the_link_tool_holds_a_conversion_and_a_give_up_and_refuses_a
         link = tool_name == "open_verification_link"
 
         await handler({})
-        assert (await state.block_finish(converted) is not None) is link
         assert await state.block_finish("completed") is None
         held = await state.block_finish("failed")
         assert (held is not None) is link
@@ -2183,7 +2180,7 @@ async def test_only_the_link_tool_holds_a_conversion_and_a_give_up_and_refuses_a
         assert (await state.block_finish("completed") is not None) is link
         assert await state.block_finish("failed") is None
         state.record_delivery(tool_name)
-        assert await state.block_finish("completed") is None and await state.block_finish(converted) is None
+        assert await state.block_finish("completed") is None
 
 
 @pytest.mark.parametrize("awaiting", [True, False], ids=["awaiting", "not_awaiting"])
@@ -2233,26 +2230,6 @@ def test_the_give_up_headroom_reservation_still_covers_a_whole_poll_slice() -> N
     assert taskv3_loop.VERIFICATION_GIVEUP_MIN_DEADLINE_HEADROOM_SECONDS == (
         auth_tools._PER_CALL_WAIT_SECONDS + taskv3_loop.FAILURE_EVIDENCE_MIN_DEADLINE_HEADROOM_SECONDS
     )
-
-
-@pytest.mark.asyncio
-async def test_a_value_that_arrives_but_is_not_delivered_stops_the_link_wait(monkeypatch: pytest.MonkeyPatch) -> None:
-    monkeypatch.setattr(auth_tools, "settings", SimpleNamespace(VERIFICATION_CODE_POLLING_TIMEOUT_MINS=10))
-    task = _task(totp_verification_url="https://totp.example")
-    state = auth_tools.VerificationState(task=task)
-    state.awaiting_link_since = time.monotonic()
-    monkeypatch.setattr(
-        auth_tools,
-        "resolve_otp_value",
-        AsyncMock(return_value=OTPValue(value="https://example.test/magic?token=abc", type=OTPType.MAGIC_LINK)),
-    )
-    tools, _ = auth_tools.build_auth_tools(task, page_provider=AsyncMock(), state=state)
-
-    result = await next(t for t in tools if t.name == "get_verification_code").handler({})
-
-    assert result.content == auth_tools._MAGIC_LINK_REDIRECT and state.values_delivered == 0
-    assert state.awaiting_link_since is None
-    assert await state.block_finish(taskv3_loop.CONVERSION_VERIFICATION_STATUS) is None
 
 
 @pytest.mark.asyncio

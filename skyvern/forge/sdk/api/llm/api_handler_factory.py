@@ -459,7 +459,6 @@ PROMPT_NAMES_WITHOUT_AUTOMATIC_CACHE = frozenset(
         "summarize-max-retries-reason",
         "surface-user-defined-errors",
         "taskv3-terminate-premise-check",
-        "taskv3-unlisted-outcome-check",
     }
 )
 # Prompts whose system prompt is identical across calls, so Anthropic can serve it from the prompt cache.
