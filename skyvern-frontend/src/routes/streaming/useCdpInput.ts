@@ -131,6 +131,10 @@ const NAVIGATE_ERROR_MESSAGES: Record<string, string> = {
   invalid_url: "Enter a valid http(s) URL.",
 };
 
+function hostBlockedMessage(host: string) {
+  return `${host} isn't allowed. Ask your admin to add it.`;
+}
+
 function isEditableTarget(target: EventTarget | null) {
   return (
     target instanceof HTMLInputElement ||
@@ -302,6 +306,8 @@ export function useCdpInput({
         protocols,
       );
       inputSocketRef.current = ws;
+      // Not at "ready": before it, the server can already name a website that it left.
+      setNavigateError(null);
 
       ws.addEventListener("open", () => {
         if (inputSocketRef.current !== ws) return;
@@ -322,7 +328,6 @@ export function useCdpInput({
             serverClipboardRef.current = msg.clipboard === true;
             serverNavigateDoneRef.current = msg.navigateDone === true;
             setInputReady(true);
-            setNavigateError(null);
             setPendingNavigations(0);
           }
           if (msg.kind === "console") {
@@ -369,9 +374,14 @@ export function useCdpInput({
           }
           if (msg.kind === "navigate-error") {
             setNavigateError(
-              NAVIGATE_ERROR_MESSAGES[msg.reason] ??
-                "Couldn't navigate to that URL.",
+              msg.host
+                ? hostBlockedMessage(msg.host)
+                : (NAVIGATE_ERROR_MESSAGES[msg.reason] ??
+                    "Couldn't navigate to that URL."),
             );
+          }
+          if (msg.kind === "host-blocked") {
+            setNavigateError(hostBlockedMessage(msg.host));
           }
           if (msg.kind === "navigate-done" || msg.kind === "navigate-error") {
             setPendingNavigations((count) => Math.max(0, count - 1));
@@ -507,9 +517,6 @@ export function useCdpInput({
   }, [userIsControlling]);
 
   useEffect(() => {
-    // A stale error from a prior take-control stint should not linger next to a page
-    // that has since been ceded, retaken, and possibly navigated by other means.
-    setNavigateError(null);
     setPendingNavigations(0);
     setSelectPopupState(null);
     const ws = inputSocketRef.current;
@@ -525,6 +532,9 @@ export function useCdpInput({
   }, [userIsControlling]);
 
   useEffect(() => {
+    // A stale error from a prior take-control stint should not linger next to a page
+    // that has since been ceded, retaken, and possibly navigated by other means.
+    setNavigateError(null);
     if (controlTaken) {
       containerRef.current?.focus();
     } else {

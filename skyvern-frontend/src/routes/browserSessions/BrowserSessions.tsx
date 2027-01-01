@@ -190,7 +190,7 @@ function BrowserSessionsContent() {
   const [searchParams, setSearchParams] = useSearchParams();
   const [isDrawerOpen, setIsDrawerOpen] = useState(false);
   const canEmbed = useHasCapability("api_key.create");
-  const [embedOpen, setEmbedOpen] = useState(false);
+  const [embedForm, setEmbedForm] = useState<"new" | BrowserEmbed | null>(null);
   const [turnOffTarget, setTurnOffTarget] = useState<BrowserEmbed | null>(null);
   const showCreator = useCreatorColumnEnabled();
   const columnCount = showCreator ? 7 : 6;
@@ -267,13 +267,13 @@ function BrowserSessionsContent() {
     <Button
       variant="secondary"
       className="max-md:h-11 max-md:px-3"
-      onClick={() => setEmbedOpen(true)}
+      onClick={() => setEmbedForm("new")}
     >
       Embed
     </Button>
   );
   const embedRows = canEmbed && (
-    <BrowserEmbedRows onTurnOff={setTurnOffTarget} />
+    <BrowserEmbedRows onEdit={setEmbedForm} onTurnOff={setTurnOffTarget} />
   );
   const createButton = (
     <Button
@@ -722,8 +722,8 @@ function BrowserSessionsContent() {
       )}
       {canEmbed && (
         <BrowserEmbedDialog
-          open={embedOpen}
-          onClose={() => setEmbedOpen(false)}
+          form={embedForm}
+          onClose={() => setEmbedForm(null)}
           target={turnOffTarget}
           setTarget={setTurnOffTarget}
         />
