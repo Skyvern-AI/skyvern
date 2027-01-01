@@ -651,20 +651,20 @@ def _unauthorized_response(message: str, *, include_oauth_challenge: bool = True
 
 _EMPTY_API_KEY_MESSAGE = (
     "Empty Skyvern API key. Paste your API key from https://app.skyvern.com Settings into your client's Skyvern "
-    "config (Claude Desktop: Settings -> Extensions -> Skyvern -> Configure)."
+    "config (Claude Desktop: Settings -> Desktop app -> Extensions -> Skyvern -> Configure)."
 )
 _EMPTY_BEARER_MESSAGE = (
     "Empty Bearer token. Send a valid OAuth token or use an API key from https://app.skyvern.com Settings "
-    "(Claude Desktop: Settings -> Extensions -> Skyvern -> Configure)."
+    "(Claude Desktop: Settings -> Desktop app -> Extensions -> Skyvern -> Configure)."
 )
 _MISSING_CREDENTIALS_MESSAGE = (
     "Missing credentials. Use an API key from https://app.skyvern.com Settings (Claude Desktop: Settings -> "
-    "Extensions -> Skyvern -> Configure) or connect with an OAuth-capable client. Docs: "
+    "Desktop app -> Extensions -> Skyvern -> Configure) or connect with an OAuth-capable client. Docs: "
     "https://www.skyvern.com/docs/developers/getting-started/mcp"
 )
 _INVALID_API_KEY_MESSAGE = (
     "Invalid Skyvern API key. Check the key from https://app.skyvern.com Settings in your client's Skyvern config "
-    "(Claude Desktop: Settings -> Extensions -> Skyvern -> Configure)."
+    "(Claude Desktop: Settings -> Desktop app -> Extensions -> Skyvern -> Configure)."
 )
 
 

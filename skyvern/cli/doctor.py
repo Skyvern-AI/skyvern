@@ -21,6 +21,7 @@ from pathlib import Path
 from typing import Literal, TypedDict
 
 import httpx
+import json5
 import typer
 from rich.panel import Panel
 from rich.table import Table
@@ -205,6 +206,8 @@ def _mcp_config_paths() -> list[tuple[str, Path]]:
     system = platform.system()
     appdata = os.environ.get("APPDATA", "")
 
+    roaming: Path | None = Path(appdata) if system == "Windows" and appdata else None
+
     # WSL: MCP tools write configs to the Windows user home, not the Linux home
     wsl_home: Path | None = None
     try:
@@ -229,7 +232,8 @@ def _mcp_config_paths() -> list[tuple[str, Path]]:
     # Cursor — setup_commands.py always writes to ~/.cursor/mcp.json
     paths.append(("Cursor", tool_home / ".cursor" / "mcp.json"))
 
-    # Windsurf
+    # Devin Desktop, and Windsurf's older file, which it still reads
+    paths.append(("Devin Desktop", (roaming or home / ".config") / "devin" / "mcp_config.json"))
     paths.append(("Windsurf", tool_home / ".codeium" / "windsurf" / "mcp_config.json"))
 
     # Claude Desktop
@@ -256,12 +260,13 @@ def _mcp_config_paths() -> list[tuple[str, Path]]:
     return paths
 
 
-def _has_skyvern_in_mcp_config(config_path: Path) -> bool:
+def _has_skyvern_in_mcp_config(config_path: Path, *, allow_comments: bool = False) -> bool:
     """Return True if the JSON config file has a mcpServers key containing 'skyvern'."""
     if not config_path.exists():
         return False
     try:
-        data = json.loads(config_path.read_text(encoding="utf-8"))
+        raw_text = config_path.read_text(encoding="utf-8")
+        data = json5.loads(raw_text) if allow_comments else json.loads(raw_text)
         if not isinstance(data, dict):
             return False
         servers = data.get("mcpServers", {})
@@ -277,7 +282,7 @@ def _check_mcp_config() -> CheckResult:
     configured: list[str] = []
 
     for tool_name, config_path in tool_paths:
-        if _has_skyvern_in_mcp_config(config_path):
+        if _has_skyvern_in_mcp_config(config_path, allow_comments=tool_name in ("Devin Desktop", "Windsurf")):
             configured.append(tool_name)
 
     if configured:
@@ -290,7 +295,9 @@ def _check_mcp_config() -> CheckResult:
         installed_tools.append("Claude Code")
     if (Path.home() / ".cursor").is_dir():
         installed_tools.append("Cursor")
-    if (Path.home() / ".codeium").is_dir():
+    if dict(tool_paths)["Devin Desktop"].parent.is_dir():
+        installed_tools.append("Devin Desktop")
+    elif (Path.home() / ".codeium").is_dir():
         installed_tools.append("Windsurf")
     for _, config_path in tool_paths:
         if "claude_desktop_config" in config_path.name and config_path.exists():

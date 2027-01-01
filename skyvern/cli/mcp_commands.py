@@ -27,12 +27,14 @@ from .commands._tty import questions_off
 from .console import console
 from .lazy import SkyvernTyperGroup
 from .setup_commands import (
+    _DEVIN_DESKTOP,
     _backup_config,
     _claude_code_global_config_path,
     _claude_code_project_config_path,
     _claude_desktop_config_path,
     _codex_config_path,
     _cursor_config_path,
+    _devin_config_path,
     _find_server_key,
     _get_env_credentials,
     _load_mcp_config,
@@ -47,7 +49,7 @@ from .setup_commands import (
     _save_yaml_config,
     _skyvern_user_config_dir,
     _walk_nested_path,
-    _warn_openclaw_json_normalization,
+    _warn_json_normalization,
     _windsurf_config_path,
     _write_mcp_config,
 )
@@ -78,6 +80,7 @@ _DEFAULT_BASE_URL = "https://api.skyvern.com"
 _PROFILE_FILENAME_RE = re.compile(r"[^A-Za-z0-9._-]+")
 _ANSI_ESCAPE_RE = re.compile(r"\x1B(?:[@-Z\\-_]|\[[0-?]*[ -/]*[@-~])")
 _CONFIG_FORMAT_JSON = "json"
+_CONFIG_FORMAT_JSONC = "jsonc"
 _CONFIG_FORMAT_JSON5 = "json5"
 _CONFIG_FORMAT_CODEX = "codex_toml"
 _CONFIG_FORMAT_YAML = "yaml"
@@ -312,7 +315,7 @@ def _load_switch_config(config_path: Path, config_format: str) -> tuple[dict | N
         if data is None:
             return None, f"Cannot parse {config_path}. Fix the YAML and re-run."
         return data, None
-    return _load_mcp_config(config_path)
+    return _load_mcp_config(config_path, allow_comments=config_format == _CONFIG_FORMAT_JSONC)
 
 
 def _write_codex_config(config_path: Path, config: dict, create_backup: bool = True) -> Path | None:
@@ -333,9 +336,6 @@ def _write_codex_config(config_path: Path, config: dict, create_backup: bool = T
 def _write_switch_config(config_path: Path, config: dict, config_format: str) -> Path | None:
     if config_format == _CONFIG_FORMAT_CODEX:
         return _write_codex_config(config_path, config, create_backup=True)
-    if config_format == _CONFIG_FORMAT_JSON5:
-        _warn_openclaw_json_normalization(config_path, dry_run=False)
-        return _write_mcp_config(config_path, config, create_backup=True)
     if config_format == _CONFIG_FORMAT_YAML:
         backup_path: Path | None = None
         if config_path.exists():
@@ -355,7 +355,8 @@ def _switch_target_specs() -> list[SwitchTargetSpec]:
         SwitchTargetSpec(_CLAUDE_CODE_PROJECT, _claude_code_project_config_path),
         SwitchTargetSpec(_CLAUDE_DESKTOP, _claude_desktop_config_path),
         SwitchTargetSpec("Cursor", _cursor_config_path),
-        SwitchTargetSpec("Windsurf", _windsurf_config_path),
+        SwitchTargetSpec(_DEVIN_DESKTOP, _devin_config_path, config_format=_CONFIG_FORMAT_JSONC),
+        SwitchTargetSpec("Windsurf", _windsurf_config_path, config_format=_CONFIG_FORMAT_JSONC),
         SwitchTargetSpec(_CODEX, _codex_config_path, config_format=_CONFIG_FORMAT_CODEX),
         SwitchTargetSpec(
             "OpenClaw",
@@ -460,6 +461,7 @@ def _new_entry_command(target: SwitchTarget) -> str:
         "Claude Code (global)": "claude-code --global",
         _CLAUDE_CODE_PROJECT: "claude-code --project",
         _CLAUDE_DESKTOP: "claude",
+        _DEVIN_DESKTOP: "windsurf",
     }.get(target.name, target.name.split(" ")[0].lower())
     return f"skyvern setup {app}"
 
@@ -822,7 +824,7 @@ def _patch_entry_with_profile(
         headers = dict(patched.get("headers") or {})
         headers["x-api-key"] = profile.api_key
         patched["headers"] = headers
-        if config_format != _CONFIG_FORMAT_YAML:
+        if config_format != _CONFIG_FORMAT_YAML and app != _DEVIN_DESKTOP:
             patched["type"] = "http"
         patched["url"] = target_url
         return patched
@@ -901,9 +903,9 @@ def _apply_profile_to_target(
     if patched == current:
         return False, None
 
+    if target.config_format in (_CONFIG_FORMAT_JSONC, _CONFIG_FORMAT_JSON5):
+        _warn_json_normalization(target.config_path, dry_run=dry_run)
     if dry_run:
-        if target.config_format == _CONFIG_FORMAT_JSON5:
-            _warn_openclaw_json_normalization(target.config_path, dry_run=True)
         console.print(f"\n[bold]{target.name}[/bold] -> {target.config_path}")
         console.print(_render_patched_entry(target, patched))
         return True, None
@@ -976,7 +978,7 @@ def switch_command(
     if not discovered:
         console.print(
             "[red]No supported MCP client config files were found for Claude Code, Claude Desktop, Cursor, "
-            "Windsurf, Codex, Hermes, or OpenClaw.[/red]"
+            "Devin Desktop, Windsurf, Codex, Hermes, or OpenClaw.[/red]"
         )
         raise typer.Exit(code=1)
 
@@ -1026,6 +1028,6 @@ def switch_command(
             console.print(f"[dim]- {backup}[/dim]")
 
     console.print(
-        "\n[bold yellow]Restart Claude Code, Claude Desktop, Cursor, Windsurf, or Codex. "
+        "\n[bold yellow]Restart Claude Code, Claude Desktop, Cursor, Devin Desktop, Windsurf, or Codex. "
         "If you updated a project `.mcp.json`, reopen that project too.[/bold yellow]"
     )
