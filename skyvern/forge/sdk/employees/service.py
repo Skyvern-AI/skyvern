@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+from collections.abc import Mapping
 from typing import Any, Literal
 from uuid import uuid4
 
@@ -16,10 +17,11 @@ from skyvern.forge.sdk.core.run_submission_gate import run_submission_slot
 from skyvern.forge.sdk.db.enums import WorkflowRunTriggerType
 from skyvern.forge.sdk.db.repositories.employees import AddedEntry
 from skyvern.forge.sdk.employees.agent import organization_of, save_agent
+from skyvern.forge.sdk.employees.agents import reason_text, result_text
 from skyvern.forge.sdk.employees.prompt import talk_with_questions
 from skyvern.forge.sdk.employees.questions import answers, one_line, quoted
 from skyvern.forge.sdk.employees.responsibilities import ask_model, skyverns_line, understand
-from skyvern.forge.sdk.employees.run import CASE_INPUT, EMPLOYEE_INPUT, wait_for_budget
+from skyvern.forge.sdk.employees.run import CASE_INPUT, EMPLOYEE_INPUT, wait_for_budget, why_failed
 from skyvern.forge.sdk.schemas.employees import (
     EMPLOYEE,
     OUTSIDE,
@@ -40,8 +42,11 @@ from skyvern.forge.sdk.schemas.employees import (
     TrainRequest,
 )
 from skyvern.forge.sdk.services.request_principal import RequestPrincipal
+from skyvern.forge.sdk.workflow.models.block import get_all_blocks
 from skyvern.forge.sdk.workflow.models.workflow import WorkflowRequestBody
 from skyvern.forge.sdk.workflow.schedules import validate_timezone_name
+from skyvern.forge.sdk.workflow.service import redacted_input_values_for_stored_run
+from skyvern.schemas.workflows import WorkflowStatus
 from skyvern.services import run_service, workflow_service
 from skyvern.utils.contained_effects import contained_effect
 
@@ -170,8 +175,51 @@ async def pause(employee: StoredEmployee) -> None:
 
 async def archive(employee: StoredEmployee, principal: RequestPrincipal) -> None:
     await app.DATABASE.employees.set_status(employee, "archived", only_from=["training", "active", "paused"])
+    await app.AGENT_FUNCTION.unfollow_agents(employee)
     for workflow_run_id in await app.DATABASE.employees.open_run_ids(employee):
         await run_service.cancel_workflow_run(workflow_run_id, employee.organization_id, audit_actor=principal)
+
+
+async def follow_agent(employee: StoredEmployee, principal: RequestPrincipal, workflow_permanent_id: str) -> None:
+    """From now on, the employee reads how each run of this agent ends, and what it gave back."""
+    if employee.status == "archived":
+        raise HTTPException(404, "There's no such employee.")
+    agent = await app.DATABASE.workflows.get_workflow_by_permanent_id(
+        workflow_permanent_id, organization_id=employee.organization_id
+    )
+    if agent is None or agent.status == WorkflowStatus.auto_generated:
+        raise HTTPException(404, "There's no such agent.")
+    # Before the start, the employee has no agent of its own yet.
+    employee.workflow_permanent_id = (await save_agent(employee)).workflow_permanent_id
+    await app.AGENT_FUNCTION.follow_agent(principal, employee, workflow_permanent_id)
+
+
+async def agent_finished(employee: StoredEmployee, user_id: str, run: Mapping[str, Any]) -> None:
+    """Let the employee read how a run of an agent that it follows has ended; the same run again changes nothing. `run`
+    is the event `agent_run_finished`, and `user_id` whoever had the employee follow this agent."""
+    ended = "done" if run["outcome"] == "succeeded" else run["outcome"]
+    agent = await app.DATABASE.workflows.get_workflow_for_workflow_run(
+        run["run_id"], employee.organization_id, filter_deleted=False
+    )
+    steps = get_all_blocks(agent.workflow_definition.blocks) if agent else []
+    redacted = await redacted_input_values_for_stored_run(run["run_id"])
+    await wake(
+        employee,
+        case_key=f"chat:{user_id}",
+        case_kind="chat",
+        entry_kind="agent_finished",
+        written_by=SKYVERN,
+        text=result_text(run["output"], [step.output_parameter.key for step in steps], redacted),
+        data={
+            "agent": run["workflow_title"] or "Untitled agent",
+            "workflow_permanent_id": run["workflow_permanent_id"],
+            "workflow_run_id": run["run_id"],
+            "ended": ended,
+            "reason": None if ended == "done" else reason_text(why_failed(run["failure_reason"])) or None,
+            "left_out": run["output_truncated"],
+        },
+        dedupe_key=f"agent_finished:{run['run_id']}",
+    )
 
 
 async def send_message(

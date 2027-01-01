@@ -7,7 +7,7 @@ import type {
   WorkflowScheduleListResponse,
 } from "@/routes/workflows/types/scheduleTypes";
 
-function useWorkflowSchedulesQuery() {
+function useWorkflowSchedulesQuery(options?: Readonly<{ staleTime?: number }>) {
   const workflowPermanentId = useWorkflowPermanentId();
   const credentialGetter = useCredentialGetter();
 
@@ -21,7 +21,7 @@ function useWorkflowSchedulesQuery() {
       return response.data.schedules;
     },
     enabled: !!workflowPermanentId,
-    staleTime: 30_000,
+    staleTime: options?.staleTime ?? 30_000,
   });
 }
 

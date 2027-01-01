@@ -10,7 +10,9 @@ from skyvern.forge.sdk.workflow.schedules import (
     LATEST_RUN_AT,
     MAX_INTERVAL_SECONDS,
     MIN_SCHEDULE_INTERVAL_SECONDS,
+    NEXT_RUNS_COUNT,
     as_utc,
+    calculate_next_runs,
 )
 
 _PAUSE_ON_CREDITS_EXHAUSTED_DESCRIPTION = (
@@ -72,6 +74,17 @@ class WorkflowSchedule(BaseModel):
     @property
     def is_one_time(self) -> bool:
         return self.run_at is not None
+
+    def next_runs(self, count: int = NEXT_RUNS_COUNT) -> list[datetime]:
+        if self.run_at is not None:
+            return [self.run_at] if self.dispatch_status == OneTimeDispatchStatus.pending else []
+        return calculate_next_runs(
+            self.cron_expression,
+            self.timezone,
+            count,
+            interval_seconds=self.interval_seconds,
+            first_fire_at=self.first_fire_at,
+        )
 
 
 class OrganizationScheduleItem(BaseModel):

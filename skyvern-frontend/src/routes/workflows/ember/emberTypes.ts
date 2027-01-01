@@ -334,6 +334,8 @@ export interface EmberChatRequest {
   supports_workflow_copy_card?: boolean;
   supports_connection_card?: boolean;
   supports_demonstration_offer?: boolean;
+  supports_next_step_card?: boolean;
+  browser_timezone?: string;
 }
 
 export type EmberCancelSource = "escape_key" | "stop_button" | "api";

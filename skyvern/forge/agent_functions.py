@@ -167,7 +167,7 @@ if TYPE_CHECKING:
         IntegrationUnavailableReason,
     )
     from skyvern.forge.sdk.schemas.ember import EmberTurnControl
-    from skyvern.forge.sdk.schemas.employees import StoredEmployee, StoredQuestion
+    from skyvern.forge.sdk.schemas.employees import FollowedAgent, StoredEmployee, StoredQuestion
     from skyvern.forge.sdk.schemas.persistent_browser_sessions import PersistentBrowserSession
     from skyvern.forge.sdk.schemas.totp_codes import OTPType
     from skyvern.forge.sdk.services.credential.credential_vault_service import CredentialVaultService
@@ -4634,6 +4634,24 @@ class AgentFunction:
     def employee_budget_used_up(self, employee: StoredEmployee, month: Month) -> None:
         """The budget has just kept a run from starting. The caller doesn't wait for what this does."""
         del employee, month
+
+    async def followed_agents(
+        self, organization_id: str, employees: Sequence[StoredEmployee]
+    ) -> dict[str, list[FollowedAgent]]:
+        """The agents whose results these employees read, by the id of the employee."""
+        del organization_id, employees
+        return {}
+
+    async def follow_agent(
+        self, principal: RequestPrincipal, employee: StoredEmployee, workflow_permanent_id: str
+    ) -> None:
+        """Call `agent_finished` of the employees' service after each run of this agent."""
+        del principal, employee, workflow_permanent_id
+        raise NotImplementedError
+
+    async def unfollow_agents(self, employee: StoredEmployee, workflow_permanent_id: str | None = None) -> None:
+        """Without an id, it follows no agent anymore."""
+        del employee, workflow_permanent_id
 
     async def ember_desktop_machines_enabled(self, organization_id: str | None) -> bool:
         """Whether Ember may author `computer_use` blocks, which run only on the org's desktop machines."""

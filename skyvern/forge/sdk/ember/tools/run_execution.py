@@ -193,6 +193,7 @@ from skyvern.forge.sdk.ember.nav_attribution import (
     restore_machine_codes,
     target_owns_nav_codes,
 )
+from skyvern.forge.sdk.ember.next_step import read_next_step
 from skyvern.forge.sdk.ember.outcome_verification_trace import record_gate_decision
 from skyvern.forge.sdk.ember.output_utils import (
     _BASE64_IMAGE_OMITTED_MESSAGE,
@@ -6424,6 +6425,7 @@ async def _run_blocks_with_minted_browser_claim(
         ctx.run_outcome_trace.append(interim_run_start_outcome(interim_run_id))
         ctx.open_step_run_ids.append(interim_run_id)
         await _send_run_started_update(ctx, workflow_run.workflow_run_id)
+        read_next_step(ctx)
         # Only a test copy the user's Test click approved gets a Gmail capability; other blocks record why not.
         await app.AGENT_FUNCTION.prepare_gmail_hop_tokens(workflow_run=workflow_run, workflow=snapshot.workflow)
 

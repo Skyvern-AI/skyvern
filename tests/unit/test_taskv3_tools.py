@@ -8341,7 +8341,8 @@ _SIGNED_LINK = f"https://files.example.test/report.pdf?X-Amz-Signature={'5f' * 3
             + "<p style='cursor:pointer'>Row</p>" * 250
             + "</div>"
             + "".join(f"<p style='cursor:pointer'>Row {n} {'and so on ' * 25}</p>" for n in range(4))
-            + f"<p style='cursor:pointer' data-at='on the screen'>Row 4 {'and so on ' * 25}</p>",
+            + f"<p style='cursor:pointer' data-at='on the screen'>Row 4 {'and so on ' * 25}</p>"
+            + "<p style='cursor:pointer;margin-top:3000px' data-at='below the screen'>Row 5</p>",
             _CONFIRMATION,
         ),
         (
@@ -8350,6 +8351,11 @@ _SIGNED_LINK = f"https://files.example.test/report.pdf?X-Amz-Signature={'5f' * 3
                 "<section style='content-visibility:auto;contain-intrinsic-size:600px'>"
                 "<p data-at='below the screen'>Row 3</p></section>"
             ),
+            _CONFIRMATION,
+        ),
+        (
+            f"<div>{_CONFIRMATION}</div><p data-at='on the screen'>{_CONFIRMATION * 20}</p><div style='height:900px'></div>"
+            + "".join(f"<p data-only-counted>Row {n} {'and so on ' * 20}</p>" for n in range(100, 250)),
             _CONFIRMATION,
         ),
         (
@@ -8428,6 +8434,7 @@ _SIGNED_LINK = f"https://files.example.test/report.pdf?X-Amz-Signature={'5f' * 3
         "beside-a-block-with-only-a-label-on-the-screen",
         "beside-rows-that-take-clicks-past-the-element-limit",
         "beside-a-section-that-is-not-laid-out-yet",
+        "on-a-page-too-long-to-list",
         "beside-signed-links-that-go-on-outside-the-screen",
         "beside-hidden-values-with-gaps",
         "beside-hidden-values-over-several-blocks",
@@ -8457,9 +8464,12 @@ async def test_observe_lists_a_message_that_no_markup_names(body: str, told: str
             outside = await page.evaluate(
                 "[...document.querySelectorAll('[data-at]')].map((e) => `text ${e.dataset.at}: '${e.textContent.trim()}'`)"
             )
+            too_long = await page.evaluate("!!document.querySelector('[data-only-counted]')")
     assert result.status == "ok"
     listed = [line for line in result.content.splitlines() if line.startswith("text ")]
     assert bool(listed) is (scrolls or bool(outside)) and set(outside) <= set(listed), result.content
+    # A part of what is outside the screen would read as the whole page.
+    assert not too_long or (len(listed) == 1 and UNLISTED_TEXT_LINE in result.content), result.content
     lines = [line for line in result.content.splitlines() if line.startswith("text:")]
     if told is None:
         assert not lines, result.content
@@ -26463,7 +26473,7 @@ async def test_observe_discloses_elements_dropped_by_the_budget() -> None:
             assert len(routes) == 4 and all(place in ln for ln in routes), routes
             assert ['"text"' in ln for ln in routes] == [True, True, True, False], routes
             assert ["look" in ln for ln in routes] == [place == "components"] * 2 + [False] * 2, routes
-            assert "'Card 259'" not in r.content
+            assert not any("Card 259" in ln for ln in r.content.splitlines() if ln.startswith("ref="))
             assert "Card 259" not in (await _tool(tools, "get_html").handler({})).content
             assert "Card 259" in (await _tool(tools, "get_html").handler({"format": "text"})).content
             clicked = await _tool(tools, "click").handler({"selector": 'text="Card 259"'})

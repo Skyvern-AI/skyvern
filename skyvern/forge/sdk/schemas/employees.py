@@ -64,6 +64,13 @@ class EmployeeNeed(BaseModel):
     ready: bool
 
 
+class FollowedAgent(BaseModel):
+    """An agent of the account whose results an employee reads."""
+
+    workflow_permanent_id: str
+    name: str
+
+
 class _EmployeeFields(BaseModel):
     employee_id: str
     name: str
@@ -100,6 +107,7 @@ class Employee(_EmployeeFields):
     activity: EmployeeActivity
     summary: str | None = None
     needs: list[EmployeeNeed]
+    followed_agents: list[FollowedAgent]
     credits_used_this_month: int | None = None
     company_name: str
     can_change: bool

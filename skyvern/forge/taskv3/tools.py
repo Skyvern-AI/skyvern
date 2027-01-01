@@ -12431,11 +12431,9 @@ OBSERVE_DISPLAY_WIDTHS = {
 # call so the longest payload-minted URL fits whole after the widest display window.
 OBSERVE_RETAIN_WIDTH_MIN = 2000
 OBSERVE_FIELD_DISPLAY_MAX = max(OBSERVE_DISPLAY_WIDTHS.values())
-# What the lines take that hold the readable texts of no other line, of the page and its frames together: as much as one
-# get_html read. What is left is counted.
+# What the lines take, their labels included, that hold the readable texts of no other line, of the page and its frames
+# together: as much as one get_html read. When not all fit, those outside the screen are only counted.
 OBSERVE_MORE_TEXT_MAX_CHARS = HTML_MAX_CHARS
-# How many of them go to the page's last texts when not all fit: a total, a page number or a date often stands there.
-OBSERVE_MORE_TEXT_END_CHARS = 2_000
 # A clipped field carries its clip in-band between NULs until the line is final, and so do a hidden toggle's note and
 # the amounts of text that is not listed, which follow the scroll position, the ref of what is drawn for a hidden select
 # and the refs around fields in error that are not shown. repr escapes every control character, so page bytes can never
@@ -12515,51 +12513,32 @@ class _MoreText(NamedTuple):
     cut: bool
 
 
-def _more_texts(data: dict[str, Any]) -> tuple[list[_MoreText], list[_MoreText], Counter[str]]:
-    """The texts that no other line holds, as far as they fit, those at the page's end apart, and how many characters
-    are left, by where they lie. What is on the screen goes first and what lies above it last, as pages are read."""
+def _more_texts(data: dict[str, Any]) -> tuple[list[_MoreText], Counter[str]]:
+    """The texts that no other line holds, and how many characters are left, by where they lie. Unless all of them get a
+    line, only those on the screen do: the model takes a part of the rest for the whole page."""
     texts = data.get("moreTexts") or []
     left = Counter({at: int(n) for at, n in (data.get("moreTextChars") or {}).items()})
-    ranks = [_more_text_rank(at) for at, *_ in texts]
     # The words in front of a text, its quotes and the line end.
     around = [len(PAGE_TEXT_LINES[at]) + 3 for at, *_ in texts]
-    costs = [n + _spelled_length(made_of) + int(unsent) for n, (_, made_of, unsent, _) in zip(around, texts)]
+    costs = [n + _spelled_length(made_of) + int(unsent) for n, (_, made_of, unsent) in zip(around, texts)]
     room = OBSERVE_MORE_TEXT_MAX_CHARS
-    last: dict[int, _MoreText] = {}
-    down = [i for i, rank in enumerate(ranks) if rank < 2]
-    if sum(costs[i] for i in down) > room or any(n and _more_text_rank(at) < 2 for at, n in left.items()):
-        end = OBSERVE_MORE_TEXT_END_CHARS
-        for i in reversed(down):
-            at, made_of, _, is_last = texts[i]
-            if costs[i] > OBSERVE_MORE_TEXT_END_CHARS:
-                continue
-            if not is_last or costs[i] > end:
-                break
-            last[i] = _MoreText(at, made_of, None, False)
-            end -= costs[i]
-            room -= costs[i]
-    first: dict[int, _MoreText] = {}
-    for i in sorted(range(len(texts)), key=ranks.__getitem__):
-        if i in last:
+    all_fit = not left.total() and sum(costs) <= room
+    listed: list[_MoreText] = []
+    for n, cost, (at, made_of, unsent) in zip(around, costs, texts):
+        if all_fit or (at == "on" and cost <= room):
+            listed.append(_MoreText(at, made_of, None, False))
+            room -= cost
             continue
-        at, made_of, unsent, _ = texts[i]
-        if costs[i] <= room:
-            first[i] = _MoreText(at, made_of, None, False)
-            room -= costs[i]
-            continue
-        # A text is cut only where a good part of it fits. The first one that does not fit ends the list.
         length = _spelled_length(made_of)
-        if room >= OBSERVE_DISPLAY_WIDTHS["text"]:
-            width = min(room - around[i], length)
-            first[i] = _MoreText(at, made_of, width, unsent > 0)
-            length -= width
+        if at == "on":
+            # A text is cut only where a good part of it fits. The first one that does not fit ends the list.
+            if room >= OBSERVE_DISPLAY_WIDTHS["text"]:
+                width = min(room - n, length)
+                listed.append(_MoreText(at, made_of, width, unsent > 0))
+                length -= width
+            room = 0
         left[at] += length + int(unsent)
-        room = 0
-    return [first[i] for i in sorted(first)], [last[i] for i in sorted(last)], left
-
-
-def _more_text_rank(at: str) -> int:
-    return 0 if at == "on" else 2 if at in ("above", "boxAbove") else 1
+    return listed, left
 
 
 def _unlisted_amounts(left: Mapping[str, int]) -> str:
@@ -16228,7 +16207,6 @@ async (__tv3TextArgs) => {
       const takesClicks = (el) => _pointerState.roots.has(el) && _lineText(el).length <= 300;
       const inListed = _memo((el) => !!el && (placeOf(el).control || inListed(_layoutParentOf(el))
         || (listed.has(el) && takesClicks(el))));
-      const inCut = _memo((el) => !!el && (takesClicks(el) || inCut(_layoutParentOf(el))));
       const overflowIs = (kind) => [html, document.body].some((el) => el && kind.test(styleOf(el).overflowY));
       const locked = overflowIs(/hidden|clip/) && !overflowIs(/auto|scroll|overlay/);
       // Where the content of `el` at `box` lies now; null if no scrolling shows it.
@@ -16288,13 +16266,11 @@ async (__tv3TextArgs) => {
           let last = at && rest[rest.length - 1];
           if (last && last.block === block && last.at === at) last.made.push(gapOf(p, last.p), data);
           else {
-            last = { block, at, made: [data], own: 0, row: placeOf(block).row };
+            last = { block, at, made: [data], own: false, row: placeOf(block).row };
             if (at) rest.push(last);
           }
           last.p = p;
-          // 0: a line above shows it. 1: a region without a line, off the screen, so it only counts. 2: it gets a line.
-          const told = inListed(el) || saidAbove.has(low(data));
-          last.own = Math.max(last.own, told ? 0 : at !== 'on' && inCut(el) ? 1 : 2);
+          if (!inListed(el) && !saidAbove.has(low(data))) last.own = true;
           last.link = endsInLink.test(data) || link === data;
           before = last;
         }
@@ -16304,30 +16280,22 @@ async (__tv3TextArgs) => {
       for (const { at: lies, made, own, row } of rest) {
         const at = unplaced && lies === 'on' ? 'unknown' : lies;
         const text = _normText(made.join('').replace(/\0/g, ' '));
-        const news = /[\p{L}\p{N}]/u.test(text) && !isTold(text, saidAbove) ? own : 0;
+        const news = own && /[\p{L}\p{N}]/u.test(text) && !isTold(text, saidAbove);
         const prev = more[more.length - 1];
         if (row && prev && prev.row === row && prev.at === at && prev.length + text.length < 300) {
           prev.length += text.length + 1;
           prev.made.push(' ', ...made);
-          prev.news = Math.max(prev.news, news);
+          prev.news = prev.news || news;
         } else more.push({ at, made, news, row, length: text.length });
       }
-      const most = __OBSERVE_MORE_TEXT_MAX_CHARS__, mostAtEnd = __OBSERVE_MORE_TEXT_END_CHARS__;
-      const rankOf = (at) => (at === 'on' ? 0 : /above/i.test(at) ? 2 : 1);
-      const atEnd = new Set();
-      let end = mostAtEnd;
-      for (const text of [...more].reverse()) {
-        if (text.news < 2 || rankOf(text.at) === 2 || text.length > mostAtEnd) continue;
-        if (text.length > end) break;
-        atEnd.add(text);
-        end -= text.length;
-      }
-      const sent = new Set(atEnd);
+      // Python decides what fits, in characters. Here one counts as up to two, so what fits is never cut.
+      const most = 2 * __OBSERVE_MORE_TEXT_MAX_CHARS__;
+      const sent = new Set();
       let left = most;
-      for (const rank of [0, 1, 2]) {
+      for (const onScreen of [true, false]) {
         for (const text of more) {
-          if (!text.news || rankOf(text.at) !== rank) continue;
-          if (left > 0 && text.news > 1) sent.add(text);
+          if (!text.news || (text.at === 'on') !== onScreen) continue;
+          if (left > 0) sent.add(text);
           if (sent.has(text)) left -= text.length;
           else moreTextChars[text.at] = (moreTextChars[text.at] || 0) + text.length;
         }
@@ -16344,7 +16312,7 @@ async (__tv3TextArgs) => {
           while (some > 0 && end < t.length) if (/\S/.test(t[end++]) || /\S/.test(t[end] || '')) some--;
           made.push(t.slice(0, end));
         }
-        moreTexts.push([text.at, made, Math.max(0, text.length - lengthOf(made)), atEnd.has(text)]);
+        moreTexts.push([text.at, made, Math.max(0, text.length - lengthOf(made))]);
       }
     } catch (e) {
       // What the page broke here is not worth the texts above.
@@ -16697,7 +16665,6 @@ def _observe_js_returning(expression: str, retain_width: int, may_mark: bool = T
         .replace("__OBSERVE_MAY_MARK__", json.dumps(may_mark), 1)
         .replace("__OBSERVE_HIDES_VALUES__", json.dumps(hides_values), 1)
         .replace("__OBSERVE_MORE_TEXT_MAX_CHARS__", str(OBSERVE_MORE_TEXT_MAX_CHARS), 1)
-        .replace("__OBSERVE_MORE_TEXT_END_CHARS__", str(OBSERVE_MORE_TEXT_END_CHARS), 1)
         .replace("__OBSERVE_BASE_SEL__", _control_selector(_BASE_ROLES), 1)
         .replace("__OBSERVE_CONTROL_SEL__", _control_selector(roles), 1)
         .replace("__OBSERVE_RETURN__", expression, 1)
@@ -18475,7 +18442,7 @@ def _realm_reading(raw: Any) -> dict[str, Any]:
     counts = [*((key, data.get(key) or 0) for key in _OBSERVE_SUMMED_KEYS), *more_chars.items()]
     for entry in lists["moreTexts"] or []:
         match entry:
-            case [str(at), list(made_of), unsent, bool()] if at in PAGE_TEXT_PLACES and all(
+            case [str(at), list(made_of), unsent] if at in PAGE_TEXT_PLACES and all(
                 isinstance(t, str) for t in made_of
             ):
                 counts.append(("moreTexts", unsent))
@@ -18664,7 +18631,7 @@ def _merge_realm(into: dict[str, Any], other: dict[str, Any]) -> list[int]:
             short.append(made_of)
             short_room -= chars
         else:
-            into.setdefault("moreTexts", []).append(["on", made_of, 0, True])
+            into.setdefault("moreTexts", []).append(["on", made_of, 0])
     into.setdefault("moreTexts", []).extend(other.get("moreTexts") or [])
     into["moreTextChars"] = dict(Counter(into.get("moreTextChars") or {}) + Counter(other.get("moreTextChars") or {}))
     for key in _OBSERVE_SUMMED_KEYS:
@@ -20243,8 +20210,7 @@ def build_browser_tools(
             lines.append(f"{PAGE_TEXT_LINE}{_field(full or t, OBSERVE_DISPLAY_WIDTHS['text'])}")
         page_texts = [data.get(key) or [] for key in ("onScreenTexts", "drawnTexts")]
         short_made_of = data.get("shortText") or []
-        first_texts, last_texts, unlisted = _more_texts(data)
-        more_texts = [*first_texts, *last_texts]
+        more_texts, unlisted = _more_texts(data)
         # In one call, because what a text tells of a hidden value depends on all the others that are shown.
         shown_texts = _parts_hidden_from_model([*short_made_of, *(more.made_of for more in more_texts)], *page_texts)
         short_texts = shown_texts[: len(short_made_of)]
@@ -20257,18 +20223,14 @@ def build_browser_tools(
 
         for t in short_texts:
             lines.append(f"{PAGE_TEXT_LINE}{_field(_spelled(t), OBSERVE_DISPLAY_WIDTHS['text'])}")
-        more_lines = []
         for more, t in zip(more_texts, shown_texts[len(short_made_of) :]):
             text = _hidden_from_model(_spelled(t, cut=more.cut))
             quoted = _observe_quoted_field(text, more.width or len(text), cut_before=more.cut)
-            more_lines.append(f"{PAGE_TEXT_LINES[more.at]}{quoted}")
-        lines += more_lines[: len(first_texts)]
+            lines.append(f"{PAGE_TEXT_LINES[more.at]}{quoted}")
         if data.get("shortTextTruncated"):
             lines.append(MORE_PAGE_TEXTS_LINE)
-        # Where the texts are missing: what follows it is the end of the page.
         if amounts := _unlisted_amounts(unlisted):
             lines.append(f"{UNLISTED_TEXT_LINE}{amounts}")
-        lines += more_lines[len(first_texts) :]
         text_dropped = data.get("textDropped") or 0
         if text_dropped:
             # A capped digest must say it was capped: silently showing the first N reads as "that is all".

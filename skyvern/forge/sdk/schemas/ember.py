@@ -48,6 +48,7 @@ from skyvern.forge.sdk.schemas.ember_turn_outcome import (
     TurnOutcome,
 )
 from skyvern.forge.sdk.workflow.secret_encryption import mask_workflow_definition_secrets
+from skyvern.schemas.browser_settings import iana_timezone_keys
 from skyvern.utils.header_masking import mask_literal_header_values
 from skyvern.utils.secret_headers import mask_header_values
 from skyvern.utils.yaml_loader import dump_workflow_yaml, safe_load_no_dates
@@ -674,6 +675,14 @@ class EmberChatRequest(BaseModel):
     supports_demonstration_offer: bool = Field(
         False, description="The client can display the demonstration offer card and start a demonstration from it."
     )
+    supports_next_step_card: bool = Field(
+        False, description="The client can display the card with the ways to start the tested workflow again."
+    )
+    browser_timezone: str | None = Field(
+        None,
+        description="IANA time zone of the browser that sends this message. Any other value is left out.",
+        json_schema_extra={"x-internal": True},
+    )
     credential_recovery_token: SecretStr | None = Field(
         None,
         repr=False,
@@ -748,6 +757,12 @@ class EmberChatRequest(BaseModel):
             "are both present; never sent by the product."
         ),
     )
+
+    @field_validator("browser_timezone", mode="before")
+    @classmethod
+    def _only_a_known_timezone(cls, value: object) -> str | None:
+        # It goes into the prompt, so no other text may pass; a message is never refused for it.
+        return value if isinstance(value, str) and value in iana_timezone_keys() else None
 
     @model_validator(mode="after")
     def _detached_client_can_recover_cards(self) -> "EmberChatRequest":

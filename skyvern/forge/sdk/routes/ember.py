@@ -1361,6 +1361,8 @@ async def _proposal_ownership_is_current(chat: Any, agent_result: AgentResult) -
 
 
 def _discard_superseded_proposal(agent_result: AgentResult) -> None:
+    if agent_result.narrative_payload is not None:
+        agent_result.narrative_payload.pop("nextStep", None)
     agent_result.updated_workflow = None
     agent_result.has_staged_proposal = False
     agent_result.proposal_disposition = "no_proposal"
@@ -2062,6 +2064,8 @@ async def _persist_cancel_turn(
         response_turn_id = turn_id or agent_result.turn_id
         narrative_summary = agent_result.narrative_summary
         narrative_payload = agent_result.narrative_payload
+        if narrative_payload is not None:
+            narrative_payload.pop("nextStep", None)
         workflow_applied = _staged_commit_landed()
         # An interrupted turn overwrites this notice below with its own, so composing one here
         # would build a string that never ships.
@@ -2363,6 +2367,9 @@ async def _finalise_normal_turn(
     # Only the store's write answers this: the staged commit is a turn's one canonical write, and it stays
     # applied even when a newer candidate then supersedes the proposal. Auto-accept state is not a write.
     workflow_applied = staged_commit_landed or _staged_commit_landed()
+    next_step = agent_result.narrative_payload.get("nextStep") if agent_result.narrative_payload else None
+    if updated_workflow is not None and next_step is not None and agent_result.proposal_owner_turn_id is not None:
+        next_step["draftTurnId"] = agent_result.proposal_owner_turn_id
     narrative_payload = _with_terminal_narrative_metadata(
         agent_result.narrative_payload,
         cancelled=False,

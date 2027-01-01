@@ -120,9 +120,11 @@ export function computeFollowSignature(
   isLoadingHistory: boolean,
   queuedPrompt: { id: string; reason: string } | null,
   hasProposal: boolean,
+  nextStepTurnId: string | null = null,
 ): string {
   const last = messages[messages.length - 1];
   const messagePart = `${messages.length}:${last?.id ?? ""}:${last?.content.length ?? 0}`;
   const footerPart = `${isLoading ? 1 : 0}:${isLoadingHistory ? 1 : 0}:${queuedPrompt?.id ?? ""}:${queuedPrompt?.reason ?? ""}:${hasProposal ? 1 : 0}`;
-  return `${messagePart}|${footerPart}|${JSON.stringify(narrative)}`;
+  const signature = `${messagePart}|${footerPart}|${JSON.stringify(narrative)}`;
+  return nextStepTurnId === null ? signature : `${signature}|${nextStepTurnId}`;
 }
