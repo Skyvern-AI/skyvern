@@ -26,6 +26,22 @@ const SAMPLE_COMPANIES = [
   ["finance/sanctions/", "Our sample sanctions list"],
   ["retail/vendors/", "Brindlecrate, our sample shop"],
   ["retail/people/", "Brindlecrate, our sample shop"],
+  ["county/office/", "Fennimarrow County, our sample county"],
+  ["city/hall/", "The City of Wickerford, our sample city"],
+  ["freight/tracking/", "Drovermoor Freight, our sample freight company"],
+  ["government/parking/", "The City of Port Linnet, our sample city"],
+  ["insurance/renewal/", "Fenwarrow Mutual, our sample insurer"],
+  [
+    "hiring/screening/",
+    "Quennamoor Screening, our sample company for background checks",
+  ],
+  ["sales/crm/", "Martenfold, our sample sales tool"],
+  ["utilities/power/", "Harrowmere Electric, our sample power company"],
+  [
+    "utilities/business-portal/",
+    "Harrowmere Electric, our sample power company",
+  ],
+  ["healthcare/insurer-portal/", "Cobaltline, our sample portal for doctors"],
 ] as const;
 
 // Also inside of a list, such as the products for a cart.
