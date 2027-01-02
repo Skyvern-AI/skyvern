@@ -2805,6 +2805,7 @@ OBSERVE_SUMMARY_FIELDS = frozenset(
         "short_text_chars",
         "more_text_chars",
         "unlisted_text_chars",
+        "folded_frames",
         "hidden_listed",
         "hidden_dropped",
         "hidden_dropped_off_canvas",
@@ -4277,8 +4278,8 @@ def _declared_args_key(spec: ToolSpec, args: dict[str, Any]) -> str:
     For `look` that is not merely wasted context. Every call disposes the previous handles, clears
     `_look_manifest` and renumbers the marks (`tools.py`), so a retained older legend describes numbers
     that now address different controls, and `click(mark=N)` following it acts on the wrong one. It
-    fails open: the stale legend looks perfectly valid. `look` and `observe` declare none and carry no
-    page part (`issues_handles`), so all their calls collapse to one key and exactly one survives.
+    fails open: the stale legend looks perfectly valid. So neither the page nor the arguments are in the key of a tool
+    that issues handles (`look`, `observe`): all its calls collapse to one key and exactly one survives.
     """
     declared = (spec.parameters or {}).get("properties") or {}
     return json.dumps({k: v for k, v in args.items() if k in declared}, sort_keys=True, default=str)
@@ -4287,11 +4288,10 @@ def _declared_args_key(spec: ToolSpec, args: dict[str, Any]) -> str:
 def _read_label(tool_name: str, args_key: str) -> str:
     """How an elided snapshot names the read it dropped, e.g. `get_html(selector=#rows, offset=20000)`.
 
-    A tool whose reads cannot differ is named bare, exactly as before: observe and look take no
-    arguments, so decorating them would add a token to every elision and distinguish nothing. The
-    arguments are the model's own, echoed from the assistant message that already carries them, so
-    this discloses nothing the transcript did not already hold — but it is capped anyway, because a
-    selector has no length the model cannot choose.
+    A read called without arguments is named bare: decorating it would add a token to every elision and distinguish
+    nothing. The arguments are the model's own, echoed from the assistant message that already carries them, so this
+    discloses nothing the transcript did not already hold — but it is capped anyway, because a selector has no
+    length the model cannot choose.
     """
     try:
         args = json.loads(args_key)
@@ -4329,7 +4329,7 @@ EARLIER_PAGE_TEXTS_LINE = "note: the page also showed texts that an earlier obse
 @dataclass(slots=True)
 class _PerceptionEntry:
     tool: str
-    args: str  # `_declared_args_key`; the only part of the key a placeholder or marker may name
+    args: str  # `_declared_args_key`; the only thing a placeholder or marker may name besides the tool
     page: str  # the page probe sampled before the call; "" for a tool that issues handles
     # sha256 of the model-facing bytes before `delta`, not the canonical digest: a re-minted marker is new bytes.
     raw: str
@@ -4346,7 +4346,8 @@ class _PerceptionEntry:
 
     @property
     def key(self) -> tuple[str, str, str]:
-        return (self.tool, self.page, self.args)
+        # The next call of a tool that issues handles replaces them all, whatever arguments either call had.
+        return (self.tool, self.page, "" if self.handles else self.args)
 
 
 @dataclass
