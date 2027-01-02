@@ -12,13 +12,14 @@ from enum import StrEnum
 from typing import Any, Union
 
 import jwt
-from jwt.exceptions import InvalidKeyError, PyJWTError
+from jwt.exceptions import InvalidAlgorithmError, InvalidKeyError, PyJWTError
 
 from skyvern.config import settings
 
 API_KEY_LIFETIME = timedelta(days=365 * 2)
 _API_KEY_LOOKUP_DIGEST_CONTEXT = b"skyvern-api-key-lookup-v1\0"
-_SIGNED_API_KEY = re.compile(r"[\w-]+\.([\w-]+)\.[\w-]{43}", re.ASCII)
+# An HS256 signature is 43 characters long, an HS512 signature 86.
+_SIGNED_API_KEY = re.compile(r"[\w-]+\.([\w-]+)\.(?:[\w-]{43}|[\w-]{86})", re.ASCII)
 _ORGANIZATION_ID = re.compile(r"o_[0-9]{1,20}")
 
 
@@ -53,14 +54,28 @@ def api_key_generation(payload: Mapping[str, object]) -> ApiKeyGeneration:
     return ApiKeyGeneration.v2 if isinstance(payload.get("jti"), str) and payload["jti"] else ApiKeyGeneration.legacy
 
 
+def _algorithm_and_secret(token: str) -> tuple[str, str]:
+    """Return the `alg` that a token names and the one secret that belongs to it. Raises PyJWTError for any other."""
+    algorithm = jwt.get_unverified_header(token).get("alg")
+    if algorithm == "HS512" and settings.API_KEY_SIGNING_SECRET is not None:
+        return algorithm, settings.API_KEY_SIGNING_SECRET.get_secret_value()
+    if algorithm == "HS256":
+        return algorithm, settings.SECRET_KEY
+    raise InvalidAlgorithmError("The specified alg value is not allowed")
+
+
+def decode_signed_token(token: str) -> dict[str, Any]:
+    """Return the claims of an API key or session token after checking its signature, not its expiry.
+
+    Raises PyJWTError when the token is not valid.
+    """
+    algorithm, secret = _algorithm_and_secret(token)
+    return jwt.decode(token, secret, algorithms=[algorithm], options={"verify_exp": False})
+
+
 def api_key_generation_from_token(token: str) -> ApiKeyGeneration | None:
     try:
-        payload = jwt.decode(
-            token,
-            settings.SECRET_KEY,
-            algorithms=[settings.SIGNATURE_ALGORITHM],
-            options={"verify_exp": False},
-        )
+        payload = decode_signed_token(token)
     except PyJWTError:
         return None
     return api_key_generation(payload)
@@ -99,6 +114,21 @@ def assert_signing_key_usable() -> None:
         jwt.encode({"sub": "startup-check"}, settings.SECRET_KEY, algorithm=settings.SIGNATURE_ALGORITHM)
     except InvalidKeyError as e:
         raise RuntimeError("SECRET_KEY looks like asymmetric key material; use a plain random string") from e
+    if settings.API_KEY_SIGNING_SECRET is not None:
+        _assert_api_key_signing_secret_usable(settings.API_KEY_SIGNING_SECRET.get_secret_value())
+
+
+def _assert_api_key_signing_secret_usable(secret: str) -> None:
+    if secret == settings.SECRET_KEY:
+        raise RuntimeError("API_KEY_SIGNING_SECRET must differ from SECRET_KEY")
+    if len(secret.encode()) < hashlib.sha512().digest_size:
+        raise RuntimeError("API_KEY_SIGNING_SECRET must be a random string of at least 64 bytes")
+    try:
+        jwt.encode({"sub": "startup-check"}, secret, algorithm="HS512")
+    except InvalidKeyError as e:
+        raise RuntimeError(
+            "API_KEY_SIGNING_SECRET looks like asymmetric key material; use a plain random string"
+        ) from e
 
 
 def create_access_token(
@@ -125,8 +155,9 @@ def create_access_token(
 
 
 def api_key_lookup_digest(api_key: str) -> str:
+    _, secret = _algorithm_and_secret(api_key)
     return hmac.new(
-        settings.SECRET_KEY.encode(),
+        secret.encode(),
         _API_KEY_LOOKUP_DIGEST_CONTEXT + api_key.encode(),
         hashlib.sha256,
     ).hexdigest()
@@ -135,12 +166,7 @@ def api_key_lookup_digest(api_key: str) -> str:
 def api_key_lifecycle(api_key: str) -> tuple[datetime, str] | None:
     """Return persisted lifecycle fields for a signed v2 API key."""
     try:
-        payload = jwt.decode(
-            api_key,
-            settings.SECRET_KEY,
-            algorithms=[settings.SIGNATURE_ALGORITHM],
-            options={"verify_exp": False},
-        )
+        payload = decode_signed_token(api_key)
     except PyJWTError:
         return None
     expires_at = payload.get("exp")

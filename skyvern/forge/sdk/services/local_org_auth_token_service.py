@@ -2,7 +2,6 @@ import os
 import time
 from pathlib import Path
 
-import jwt
 import structlog
 from dotenv import dotenv_values, set_key
 from jwt.exceptions import PyJWTError
@@ -97,13 +96,7 @@ async def ensure_local_org_with_id(organization_id: str) -> Organization:
 
 def _decode_local_api_key_payload(api_key: str) -> TokenPayload | None:
     try:
-        payload = jwt.decode(
-            api_key,
-            settings.SECRET_KEY,
-            algorithms=[settings.SIGNATURE_ALGORITHM],
-            options={"verify_exp": False},
-        )
-        return TokenPayload(**payload)
+        return TokenPayload(**security.decode_signed_token(api_key))
     except (PyJWTError, ValidationError):
         return None
 

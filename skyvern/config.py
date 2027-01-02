@@ -481,6 +481,9 @@ class Settings(BaseSettings):
     SECRET_KEY: str = "PLACEHOLDER"
     # Algorithm used to sign the JWT
     SIGNATURE_ALGORITHM: str = "HS256"
+    # Second secret for API keys, used for nothing else. API keys whose JWT header says HS512 are checked with it;
+    # while it is unset they are refused.
+    API_KEY_SIGNING_SECRET: SecretStr | None = None
     # Strict-Transport-Security value for API responses. Off by default: HSTS binds every port on the host,
     # so a self-hosted install serving anything else there over plain HTTP would be forced onto HTTPS.
     STRICT_TRANSPORT_SECURITY: str | None = None
@@ -1422,6 +1425,11 @@ class Settings(BaseSettings):
     @classmethod
     def _empty_workflow_secrets_directory_to_none(cls, value: object) -> object:
         return None if isinstance(value, str) and not value else value
+
+    @field_validator("API_KEY_SIGNING_SECRET", mode="before")
+    @classmethod
+    def _blank_api_key_signing_secret_to_none(cls, value: object) -> object:
+        return None if isinstance(value, str) and not value.strip() else value
 
     @field_validator("WORKER_STALL_DUMP_SECONDS", mode="before")
     @classmethod
