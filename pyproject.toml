@@ -58,6 +58,7 @@ local = [
     "json-repair>=0.63.2,<0.64",
     "pypdf>=7.4.0,<8",
     "pdfplumber>=0.11.10,<0.12",
+    "pypdfium2>=5.16.1,<6",
     "beautifulsoup4>=4.14.3,<5",
     "psutil>=7.0.0",
     "tiktoken>=0.13.0",
@@ -134,6 +135,7 @@ server = [
     "json-repair>=0.63.2,<0.64",
     "pypdf>=7.4.0,<8",
     "pdfplumber>=0.11.10,<0.12",
+    "pypdfium2>=5.16.1,<6",
     "beautifulsoup4>=4.14.3,<5",
     # Capped to a minor version because these change HTTP defaults: 3.4.3 answered 421 on public hosts.
     # Run the hosted MCP tests against a new one before raising the cap.
