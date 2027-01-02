@@ -775,6 +775,20 @@ function layout(
   };
 }
 
+// Steps that `laidOut` doesn't know keep their place and come last.
+function withPlacesFrom(
+  laidOut: Array<AppNode>,
+  current: Array<AppNode>,
+): Array<AppNode> {
+  const rest = new Map(current.map((node) => [node.id, node]));
+  const placed = laidOut.flatMap(({ id, position }) => {
+    const node = rest.get(id);
+    rest.delete(id);
+    return node ? [{ ...node, position }] : [];
+  });
+  return [...placed, ...rest.values()];
+}
+
 // A comma inside {{ }} or {% %} belongs to the template, as in {{ addresses | join(",") }}.
 export function splitEmailList(value: string): Array<string> {
   return (value.match(/(?:\{\{.*?\}\}|\{%.*?%\}|[^,])+/gs) ?? [])
@@ -7008,6 +7022,7 @@ export {
   goalTextEditPatch,
   goalChangeUndoPatch,
   keepCodeWithGoalPatch,
+  withPlacesFrom,
   codeBlockHasCode,
   codeEditedNoticeIsShown,
   freshGoalSuggestion,
