@@ -1,6 +1,6 @@
 import asyncio
 import typing as t
-from collections.abc import Awaitable, Callable
+from collections.abc import Awaitable, Callable, Collection
 from http import HTTPStatus
 
 import structlog
@@ -120,12 +120,13 @@ async def prepare_workflow(
     created_by: str | None = None,
     refuse_unusable_parameters_before_create: bool = False,
     event_inputs: str | None = None,
+    optional_file_parameter_keys: Collection[str] = (),
 ) -> WorkflowRun:
     """
     Prepare a workflow to be run.
 
     ``resolved_workflow_id`` pins the exact workflow version row; when None, resolve by
-    permanent id + version.
+    permanent id + version. ``optional_file_parameter_keys`` names the file inputs this run may start without.
     """
     workflow_run, _ = await _prepare_workflow(
         workflow_id=workflow_id,
@@ -152,6 +153,7 @@ async def prepare_workflow(
         created_by=created_by,
         refuse_unusable_parameters_before_create=refuse_unusable_parameters_before_create,
         event_inputs=event_inputs,
+        optional_file_parameter_keys=optional_file_parameter_keys,
     )
     return workflow_run
 
@@ -185,6 +187,7 @@ async def _prepare_workflow(
     integration_platform: str | None = None,
     run_parameter_values: dict[str, dict[str, t.Any]] | None = None,
     event_inputs: str | None = None,
+    optional_file_parameter_keys: Collection[str] = (),
 ) -> tuple[WorkflowRun, Workflow]:
     if template and workflow_id not in await app.STORAGE.retrieve_global_workflows():
         raise InvalidTemplateWorkflowPermanentId(workflow_permanent_id=workflow_id)
@@ -234,6 +237,7 @@ async def _prepare_workflow(
             post_dispatch_effects=post_dispatch_effects,
             run_parameter_values=run_parameter_values,
             event_inputs=event_inputs,
+            optional_file_parameter_keys=optional_file_parameter_keys,
         )
         if workflow_run.otp_request_id is not None:
             strict_run.workflow_run_id = workflow_run.workflow_run_id

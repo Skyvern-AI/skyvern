@@ -29,6 +29,7 @@ from skyvern.webeye.actions.actions import (
     HoverAction,
     InputTextAction,
     KeypressAction,
+    ReloadPageAction,
     SelectOption,
     SelectOptionAction,
     UploadFileAction,
@@ -67,6 +68,8 @@ def _build_action(tool_name: str, args: dict[str, Any]) -> Action | None:
         return UploadFileAction(element_id=selector, file_url=str(args.get("file") or ""))
     if tool_name == "navigate":
         url = args.get("url")
+        if "url" not in args:
+            return ReloadPageAction()
         return GotoUrlAction(url=str(url)) if url else None
     return None
 

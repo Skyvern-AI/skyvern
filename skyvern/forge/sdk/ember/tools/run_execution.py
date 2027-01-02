@@ -34,11 +34,12 @@ from skyvern.exceptions import (
     BrowserSessionClosed,
     BrowserSessionStartupTimeout,
     EmberInlineSequentialCredentialUnsupported,
+    MissingValueForParameter,
     PDFParsingError,
     WorkflowNotFound,
 )
 from skyvern.forge import app
-from skyvern.forge.agent_functions import RunBrowserCategory
+from skyvern.forge.agent_functions import RunBrowserCategory, RunBrowserRecord, RunProxyKind
 from skyvern.forge.failure_classifier import without_output_only_categories, without_output_only_labels
 from skyvern.forge.sdk.artifact.models import Artifact, ArtifactType
 from skyvern.forge.sdk.artifact.storage.base import artifact_filename_from_uri
@@ -129,6 +130,7 @@ from skyvern.forge.sdk.ember.build_test_outcome import (
     post_run_page_capture_from_result,
     prior_attempt_change_identity,
     record_build_test_outcome,
+    recorded_observations,
     recorded_outcome_from_run_blocks_result,
     recovered_agent_step_child_ids,
     saved_profile_not_loaded,
@@ -184,6 +186,7 @@ from skyvern.forge.sdk.ember.enforcement import (
 from skyvern.forge.sdk.ember.failure_tracking import block_shape_hashes_by_label
 from skyvern.forge.sdk.ember.frontier_provenance_dump import frontier_dump_root, trust_snapshot, write_packet
 from skyvern.forge.sdk.ember.heal_content_sanitization import build_heal_episode_detail
+from skyvern.forge.sdk.ember.input_references import file_inputs_read
 from skyvern.forge.sdk.ember.narration import _TERMINAL_BLOCK_STATUSES, NarratorState, narrator_poll_tick
 from skyvern.forge.sdk.ember.nav_attribution import (
     block_nav_error_codes,
@@ -4562,6 +4565,27 @@ def _test_start_unavailable_result(ctx: EmberContext) -> dict[str, Any]:
     }
 
 
+def _file_inputs_not_read(snapshot: EmberExecutionSnapshot, labels: Collection[str]) -> list[str]:
+    """File inputs that nothing in this run reads. A failed scan names none, so a missing file still stops the run."""
+    keys = [
+        parameter.key
+        for parameter in snapshot.workflow_parameters
+        if parameter.workflow_parameter_type == WorkflowParameterType.FILE_URL
+    ]
+    if not keys:
+        return []
+    try:
+        read = file_inputs_read(snapshot.workflow, labels, keys)
+    except Exception as exc:
+        LOG.warning(
+            "ember_file_input_scan_failed",
+            workflow_permanent_id=snapshot.workflow.workflow_permanent_id,
+            error_type=type(exc).__name__,
+        )
+        return []
+    return [key for key in keys if key not in read]
+
+
 _UNCONFIRMED_LOGIN_REASON = "The test needs a saved login you haven't confirmed in this chat yet."
 
 
@@ -6114,6 +6138,8 @@ async def _run_blocks_with_minted_browser_claim(
 
         current_context = skyvern_context.current()
         event_inputs = [key for key in reused_origin_input_keys if key in ctx.repair_origin_event_inputs]
+        # Not the dispatched copy: its goals also carry the user's message, which often names the file.
+        unread_file_keys = _file_inputs_not_read(execution.snapshot, labels_that_may_execute)
 
         def prepare_run(workflow_run_id: str | None = None) -> Awaitable[WorkflowRun]:
             return workflow_service.prepare_workflow(
@@ -6135,6 +6161,7 @@ async def _run_blocks_with_minted_browser_claim(
                 requested_by=requesting_user_id(ctx.organization_id),
                 workflow_run_id=workflow_run_id,
                 event_inputs=event_inputs_tag(event_inputs) if event_inputs else None,
+                optional_file_parameter_keys=unread_file_keys,
             )
 
         try:
@@ -6157,6 +6184,11 @@ async def _run_blocks_with_minted_browser_claim(
                 )
                 machine_used.append(machine)
             prepared_run_id = workflow_run.workflow_run_id
+        except MissingValueForParameter as missing:
+            if dispatch_draft_workflow_id is not None:
+                await _delete_dispatch_draft(dispatch_draft_workflow_id, ctx.organization_id)
+                dispatch_draft_workflow_id = None
+            return _refused_before_dispatch(ctx, f"Missing value for parameter {missing.parameter_key}")
         except EmberTestMachineUnavailable as unavailable:
             if dispatch_draft_workflow_id is not None:
                 await _delete_dispatch_draft(dispatch_draft_workflow_id, ctx.organization_id)
@@ -7292,6 +7324,16 @@ _BROWSER_NOT_RECORDED_TEXT = "This run's browser was not recorded."
 _BROWSER_CATEGORY_UNKNOWN_TEXT = (
     "This run's browser was recorded, but whether it was Skyvern-run or from an outside provider is not known."
 )
+_RUN_PROXY_TEXTS: dict[RunProxyKind, str] = {
+    "none": " It went out without a proxy.",
+    "residential": " It went out through a residential proxy.",
+    "isp": " It went out through an ISP proxy.",
+    "custom": " It went out through a custom proxy.",
+}
+_SAVED_RUNS_UNSET_PROXY_TEXT = (
+    " Saved runs of this agent already treat its unset proxy_location as RESIDENTIAL, so setting RESIDENTIAL can change"
+    " how its tests go out but changes nothing about how saved runs go out."
+)
 _BROWSER_LOOKUP_FAILED_TEXT = "This run's browser could not be looked up."
 _CHAT_TESTS_MIXED_BROWSERS_TEXT = " The build tests in this chat used more than one kind of browser."
 
@@ -7318,10 +7360,16 @@ class RunBrowserFacts(NamedTuple):
     browser_family: str
 
 
-def _run_browser_text(category: RunBrowserCategory | None, test_categories: set[RunBrowserCategory | None]) -> str:
+def _run_browser_text(record: RunBrowserRecord | None, test_categories: set[RunBrowserCategory | None]) -> str:
+    if record is None:
+        return _BROWSER_NOT_RECORDED_TEXT
+    proxy_text = _RUN_PROXY_TEXTS[record.proxy] if record.proxy else ""
+    if record.family is None:
+        return _BROWSER_NOT_RECORDED_TEXT + proxy_text
+    category = record.category
     if category is None:
-        return _BROWSER_CATEGORY_UNKNOWN_TEXT
-    text = f"This run used {_BROWSER_CATEGORY_PHRASES[category]}."
+        return _BROWSER_CATEGORY_UNKNOWN_TEXT + proxy_text
+    text = f"This run used {_BROWSER_CATEGORY_PHRASES[category]}.{proxy_text}"
     known_test_categories = {test_category for test_category in test_categories if test_category is not None}
     if len(known_test_categories) > 1:
         return text + _CHAT_TESTS_MIXED_BROWSERS_TEXT
@@ -7333,6 +7381,19 @@ def _run_browser_text(category: RunBrowserCategory | None, test_categories: set[
     return f"{text} The build tests in this chat used {_BROWSER_CATEGORY_PHRASES[test_category]}."
 
 
+async def _saved_runs_proxy_text(ctx: EmberContext) -> str:
+    if not app.AGENT_FUNCTION.saved_runs_without_proxy_go_residential():
+        return ""
+    try:
+        saved = await app.WORKFLOW_SERVICE.get_workflow_by_permanent_id(
+            ctx.workflow_permanent_id, organization_id=ctx.organization_id
+        )
+        return _SAVED_RUNS_UNSET_PROXY_TEXT if saved.proxy_location is None else ""
+    except Exception:
+        LOG.warning("Saved agent's proxy unavailable", workflow_permanent_id=ctx.workflow_permanent_id, exc_info=True)
+        return ""
+
+
 async def _runs_browser_facts(ctx: EmberContext, run_ids: list[str]) -> dict[str, RunBrowserFacts]:
     try:
         test_run_ids = list(dict.fromkeys([*ctx.chat_recorded_test_run_ids, *ctx.dispatched_run_ids_this_turn]))
@@ -7342,16 +7403,16 @@ async def _runs_browser_facts(ctx: EmberContext, run_ids: list[str]) -> dict[str
     except Exception:
         LOG.warning("Run browser records unavailable", run_ids=run_ids, exc_info=True)
         return {run_id: RunBrowserFacts(_BROWSER_LOOKUP_FAILED_TEXT, _BROWSER_FAMILY_UNAVAILABLE) for run_id in run_ids}
+    saved_runs_text = await _saved_runs_proxy_text(ctx) if set(run_ids) & set(test_run_ids) else ""
     facts: dict[str, RunBrowserFacts] = {}
     for run_id in run_ids:
-        if run_id not in records:
-            facts[run_id] = RunBrowserFacts(_BROWSER_NOT_RECORDED_TEXT, _BROWSER_FAMILY_NOT_RECORDED)
-            continue
+        record = records[run_id] if run_id in records else None
         test_categories = {
             records[test_id].category if test_id in records else None for test_id in test_run_ids if test_id != run_id
         }
         facts[run_id] = RunBrowserFacts(
-            _run_browser_text(records[run_id].category, test_categories), records[run_id].family
+            _run_browser_text(record, test_categories) + (saved_runs_text if run_id in test_run_ids else ""),
+            (record.family if record else None) or _BROWSER_FAMILY_NOT_RECORDED,
         )
     return facts
 
@@ -7853,6 +7914,8 @@ def _run_results_row_fields(row_key: str, row: Mapping[str, Any], facts: RunBloc
             entry[key] = value
     if row.get("screenshot_b64"):
         entry["screenshot_b64"] = _BASE64_IMAGE_OMITTED_MESSAGE
+    if row.get("status") == BlockStatus.failed:
+        entry.update(recorded_observations(row.get("output")))
     return entry
 
 
@@ -9892,9 +9955,7 @@ def build_test_evidence_packet(
             receiver_url=_packet_string(failure_page_state.get("receiver_url")),
             page_title=_packet_string(failure_page_state.get("page_title")),
             covering_element=_packet_string(failure_page_state.get("covering_element")),
-            navigation_observation=(
-                failed_output.get("navigation_observation") if isinstance(failed_output, Mapping) else None
-            ),
+            **recorded_observations(failed_output),
             workflow_run_block_id=(
                 _packet_string(failed_block.get("workflow_run_block_id")) if failed_block is not None else None
             ),

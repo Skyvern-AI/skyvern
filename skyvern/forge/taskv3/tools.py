@@ -34,7 +34,7 @@ import time
 import unicodedata
 import weakref
 from collections import Counter, defaultdict, deque
-from collections.abc import Collection, Iterable, Mapping, Sequence
+from collections.abc import AsyncIterator, Collection, Iterable, Mapping, Sequence
 from contextvars import ContextVar
 from datetime import datetime
 from pathlib import Path
@@ -44,7 +44,9 @@ from urllib.parse import unquote, urlparse
 
 import structlog
 from PIL import Image, ImageDraw
-from playwright.async_api import BrowserContext, ElementHandle, FileChooser, Frame, JSHandle, Page, Request, Response
+from playwright.async_api import BrowserContext, ElementHandle
+from playwright.async_api import Error as DriverError
+from playwright.async_api import FileChooser, Frame, JSHandle, Page, Request, Response
 
 from skyvern.config import settings
 from skyvern.constants import BROWSER_DOWNLOADING_SUFFIX, BROWSER_PAGE_CLOSE_TIMEOUT
@@ -64,6 +66,7 @@ from skyvern.forge.sdk.artifact.storage.base import (
 from skyvern.forge.sdk.core import skyvern_context
 from skyvern.forge.sdk.core.skyvern_context import (
     URL_IN_TEXT,
+    PageReloadRequest,
     canonical_url,
     mask_opaque_urls_in_text,
     opaque_url_echo_window,
@@ -160,6 +163,7 @@ from skyvern.forge.taskv3.loop import (
     UnseenPageText,
     _dispatch_bound_expired,
     _may_submit,
+    click_dispatched,
     current_tool_call_seq,
     current_turn,
     driver_last_reported,
@@ -170,6 +174,7 @@ from skyvern.forge.taskv3.loop import (
     record_covered_layer,
     record_entry_enter_withheld,
     record_entry_variant,
+    record_fold,
     record_hit_class,
     record_resolve_seconds,
     record_text_delta,
@@ -399,7 +404,7 @@ def _past_end_error(total: int) -> ToolResult:
     )
 
 
-_MARKER_ATTR_OPENS = ('data-tv3="', 'data-tv3-pick="')
+_MARKER_ATTR_OPENS = ('data-tv3="', 'data-tv3-menu="', 'data-tv3-pick="')
 # The value shape this engine mints, and the same test `MINTED_MARKER_RE` applies in the observe JS
 # before it will trust a `data-tv3` as a selector. A page can author the attribute too, so the value
 # is what separates ours from theirs.
@@ -539,6 +544,9 @@ def _escape_tags_in_text(text: str) -> str:
     return text.replace("<", "&lt;")
 
 
+# Every CSS spelling of a numbered menu tag: either quote, no quote, spaces inside, any case (HTML attribute names).
+_NUMBERED_MENU_SELECTOR = r'(?i:\[\s*data-tv3-menu\s*=\s*(["\']?)\s*\d+\s*\1\s*\])'
+_NUMBERED_MENU_SELECTOR_RE = re.compile(rf"^{_NUMBERED_MENU_SELECTOR}$")
 # The exact selector shapes our own enrichment mints: data-tv3 by observe(), data-tv3-menu by the
 # click menu probe, data-tv3-act by act-by-mark (written on the look-resolved element at act time and
 # kept for the life of the document, so the submit watch can still resolve it turns later), data-tv3-ctl by
@@ -546,6 +554,7 @@ def _escape_tags_in_text(text: str) -> str:
 # so one that matches nothing now cannot reappear without a fresh observe / menu-opening click / look / covered probe.
 _TV3_MARKER_SELECTOR_RE = re.compile(
     r'^\[data-tv3(?:(?:-menu|-act|-ctl)?="[^"\\]+"\]|-sugg="[^"\\]+"\](?:\[data-tv3-pick="[^"\\]+"\])?)$'
+    rf"|^{_NUMBERED_MENU_SELECTOR}$"
 )
 # Any v3 marker inside a selector, including one observe composed a host-anchored selector around.
 _TV3_MARKER_ANYWHERE_RE = re.compile(r'\[data-tv3(?:-menu|-act|-sugg|-ctl)?="')
@@ -1302,6 +1311,19 @@ class _RowSearch:
     left_before: bool = False
     document: object = None
     address: str = ""
+    # The text the call asked for, and the rows on screen while the box held it, unless the list opened with them.
+    showed: tuple[str, list[str], int] | None = None
+
+    def drop_showed_if_same(self, labels: Iterable[str], total: int) -> None:
+        if self.showed is None:
+            return
+        mine, theirs = _row_keys(self.showed[1]), _row_keys(labels)
+        # The same rows again say something new only when the typed text narrowed the list.
+        if mine == theirs or (self.showed[2] >= total and mine <= theirs):
+            self.showed = None
+
+    def picked(self) -> None:
+        self.found, self.showed = True, None
 
     def saw(self, labels: Iterable[object], value: str) -> None:
         want = _exact_tier_key(value)
@@ -1885,6 +1907,11 @@ def _quoted_label(label: str) -> str:
     return repr(text[:120]) + ("…" if len(text) > 120 else "")
 
 
+def _row_keys(labels: Iterable[str]) -> set[str]:
+    # Two readers can differ in the spaces between a row's parts and in letters a style sheet capitalizes.
+    return {"".join(label.split()).casefold() for label in labels}
+
+
 def _listed(labels: list[str], total: int) -> str:
     """The labels a reply names, saying how many rows there are when it names only some."""
     count = f" {total} rows; the first {len(labels)}" if total > len(labels) else ""
@@ -1892,12 +1919,15 @@ def _listed(labels: list[str], total: int) -> str:
 
 
 def _click_echo_line(kind: str, option: object, question: object) -> str:
-    """The line a choice click adds naming the option and the question observe bound it to."""
+    """The line a choice click adds. Only observe binds a question, and a form can reuse the control for another one, so
+    a question is given with its date."""
     width = OBSERVE_DISPLAY_WIDTHS["group"]
-    what = repr(_model_text(option, width)) if option else "this option"
-    return f"{'picked' if kind == 'radio' else 'clicked'} {what} for " + (
-        f"question {_model_text(question, width)!r}" if question else "an unknown question"
-    )
+    named = repr(_model_text(option, width)) if option else ""
+    if question:
+        return f"at the last observe, {f'option {named}' if named else 'this option'} was for question " + repr(
+            _model_text(question, width)
+        )
+    return f"{'picked' if kind == 'radio' else 'clicked'} {named or 'this option'} for an unknown question"
 
 
 # The most of a covering layer's own text a covered refusal quotes.
@@ -2323,6 +2353,7 @@ def _pointer_state_js(retain: str) -> str:
         "{ pointer: new Map(), covered: new Set(), roots: new Map(), holders: new Set(), represented: new Set(), "
         "held: new Set(), extra: new Set(), extraCount: 0, icons: new Set(), iconCount: 0, iconOverflow: 0, "
         "notIcon: 0, notIconRoots: new Set(), heldCount: 0, count: 0, "
+        "sheets: new Map(), givenBy: new Map(), handledBy: new Map(), stoodFor: new Set(), quiet: null, "
         f"retain: {retain}, ceiling: {_POINTER_ROOT_SCAN_CEILING} }}"
     )
 
@@ -2437,7 +2468,8 @@ _OVERFLOW_APPLIES_JS = (
 # not a root when the reading already covers it: it is or is inside a control `listable` keeps, or its
 # pointer parent is itself a root or covered. One that holds such a control is a holder: at most one
 # named, control-free pointer descendant is listed for it, recorded in `state.held`. A named href-less <a>
-# inside a root whose centre misses it is listed beside that root, recorded in `state.extra`.
+# inside a root whose centre misses it is listed beside that root, recorded in `state.extra`. A caller that
+# sets `state.quiet` to a Set also gets the click targets that show no pointer cursor now, recorded there as well.
 _SCROLL_GEOMETRY_JS = r"""
   const flowNegative = (cs) => {
     const wm = cs.writingMode || 'horizontal-tb';
@@ -2704,6 +2736,168 @@ _WITH_POINTER_ROOTS_JS = (
     for (let i = 0; i < a.length; i++) if (a[i] !== b[i]) return a[i] - b[i];
     return 0;
   };
+  const HOVER = /(?<!\\):hover(?![-\w\\])/g;
+  const SCOPE = /(?<!\\):scope(?![-\w\\])/g;
+  // The selector as it reads with the mouse on the element it matches: `:hover` then holds for that element and what
+  // contains it. Empty where the rule cannot apply then, since it wants the mouse elsewhere.
+  const underMouseForm = (selector) => {
+    if (selector.search(HOVER) < 0) return selector;
+    let bare = selector.replace(/\\./g, '__').replace(/\[[^\]]*\]|:nth-[\w-]+\([^)]*\)/g, '_');
+    if (/:hover(?![-\w])(?:,\s+|[^\s>+~])*\s*[+~]/.test(bare)) return '';
+    // Innermost brackets first, so a `:hover` counts for every `:not()` and `:has()` around it.
+    for (let before = ''; before !== bare;) {
+      before = bare;
+      if (/:(?:not|has)\([^()]*:hover(?![-\w])[^()]*\)/.test(bare)) return '';
+      bare = bare.replace(/\(([^()]*)\)/g, (_, inner) => (/:hover(?![-\w])/.test(inner) ? ':hover ' : '_'));
+    }
+    return selector.replace(HOVER, ':is(*)');
+  };
+  // A stylesheet's cursor rules, each with its place among all the rules there. Components share stylesheets.
+  const readSheet = (sheet) => {
+    let read = state.sheets.get(sheet);
+    if (read) return read;
+    read = { rules: [], size: 0 };
+    state.sheets.set(sheet, read);
+    let applies = true;
+    try { applies = !sheet.media?.mediaText || matchMedia(sheet.media.mediaText).matches; } catch (e) {}
+    const collect = (rules, parentSelector = '', uncertainLayerContext = '', uncertainScopeContext = '') => {
+      for (const rule of rules) {
+        // shortcut: stop after 50000 rules of a stylesheet; its later cursors are then not known.
+        if (++read.size > 50000) break;
+        try {
+          if (rule.media && rule.media.mediaText && !matchMedia(rule.media.mediaText).matches) continue;
+          if (typeof CSSSupportsRule !== 'undefined' && rule instanceof CSSSupportsRule
+              && !CSS.supports(rule.conditionText)) continue;
+          // shortcut: skip container-query cursor provenance until its condition can be matched per candidate.
+          if (typeof CSSContainerRule !== 'undefined' && rule instanceof CSSContainerRule) continue;
+          const layer = typeof CSSLayerBlockRule !== 'undefined' && rule instanceof CSSLayerBlockRule ? rule.name
+            : typeof CSSImportRule !== 'undefined' && rule instanceof CSSImportRule ? rule.layerName ?? null : null;
+          // The path of the layer a rule is in; each unnamed layer is one of its own.
+          const layerContext = layer === null ? uncertainLayerContext
+            : `${uncertainLayerContext}/${layer || `#${state.sheets.size}.${read.size}`}`;
+          const isScope = typeof CSSScopeRule !== 'undefined' ? rule instanceof CSSScopeRule
+            : !rule.selectorText && /^@scope\b/i.test(rule.cssText || '');
+          // What `:scope` names inside an @scope rule; empty outside one.
+          const scopeContext = !isScope ? uncertainScopeContext : rule.start ? `:is(${rule.start})` : ':scope';
+          const uncertainContext = !!layerContext || !!scopeContext;
+          const selector = rule.selectorText
+            ? parentSelector
+              ? splitSelectors(rule.selectorText).map((part) => part.includes('&')
+                ? part.replaceAll('&', `:is(${parentSelector})`)
+                : `:is(${parentSelector}) ${part}`).join(', ')
+              : rule.selectorText
+            : parentSelector;
+          if (rule.style && selector) {
+            const cursor = rule.style.getPropertyValue('cursor').trim();
+            if (cursor) {
+              for (const part of splitSelectors(selector)) {
+                read.rules.push({
+                  at: read.size,
+                  selector: part,
+                  underMouse: !applies ? '' : scopeContext ? part.replace(SCOPE, () => scopeContext)
+                    : underMouseForm(part.replace(SCOPE, ':root')),
+                  cursor,
+                  important: rule.style.getPropertyPriority('cursor') === 'important',
+                  specificity: [0, ...selectorSpecificity(part)],
+                  uncertainContext,
+                  uncertainLayerContext: !!layerContext,
+                  context: scopeContext ? {} : layerContext,
+                });
+              }
+            }
+          }
+          if (typeof CSSImportRule !== 'undefined' && rule instanceof CSSImportRule) {
+            collect(rule.styleSheet.cssRules, '', layerContext, scopeContext);
+          }
+          if (rule.cssRules) {
+            collect(rule.cssRules, rule.selectorText ? selector : parentSelector, layerContext, scopeContext);
+          }
+        } catch (e) { /* inaccessible or invalid rules cannot establish an independent target */ }
+      }
+    };
+    try { if (!sheet.disabled) collect(sheet.cssRules); } catch (e) { /* cross-origin stylesheet */ }
+    return read;
+  };
+  const readCursorRules = () => {
+    if (cursorRules !== null) return cursorRules;
+    cursorRules = [];
+    let sheets = [];
+    try { sheets = Array.from(root.styleSheets || []); } catch (e) {}
+    try { sheets.push(...(root.adoptedStyleSheets || [])); } catch (e) {}
+    if (root.nodeType === 11) {
+      try {
+        for (const node of root.querySelectorAll('style,link[rel~="stylesheet"]')) {
+          if (node.sheet) sheets.push(node.sheet);
+        }
+      } catch (e) {}
+    }
+    let before = 0;
+    for (const sheet of sheets) {
+      const { rules, size } = readSheet(sheet);
+      for (const rule of rules) cursorRules.push({ ...rule, at: before + rule.at, order: cursorRuleOrder++ });
+      before += size;
+    }
+    return cursorRules;
+  };
+  // A declared cursor with its variables as `el` has them now. One that no longer makes a cursor counts as unset.
+  const withVariables = (el, cursor) => {
+    if (!/\bvar\(/i.test(cursor)) return cursor;
+    const cs = getComputedStyle(el);
+    const VAR = /\bvar\(\s*(--[^\s,()]+)\s*(?:,((?:[^()]|\([^()]*\))*))?\)/gi;
+    for (let i = 0; i < 16 && cursor.search(VAR) >= 0; i++) {
+      cursor = cursor.replace(VAR, (_, name, fallback) => cs.getPropertyValue(name).trim() || fallback || '');
+    }
+    return CSS.supports('cursor', cursor) ? cursor.trim().toLowerCase() : 'unset';
+  };
+  // The declaration that sets `el`'s own cursor, among `rules` by the selector `selectorOf` gives. It is `contested`
+  // when a matched @layer or @scope rule may outrank it; `known` is then empty, unless their order is known or moot.
+  const ownCursor = (el, rules, selectorOf) => {
+    const wins = (candidate, current) => {
+      if (!current) return true;
+      if (candidate.important !== current.important) return candidate.important;
+      const specificity = compareSpecificity(candidate.specificity, current.specificity);
+      return specificity ? specificity > 0 : candidate.order > current.order;
+    };
+    let winner = null, last = null, allPointers = true;
+    const contexts = new Set();
+    let unknownContext = false, unknownImportant = false, unknownLayerImportant = false;
+    const consider = (candidate) => { if (wins(candidate, winner)) winner = candidate; };
+    for (const rule of rules) {
+      try {
+        const selector = selectorOf(rule);
+        if (selector && matches.call(el, selector)) {
+          allPointers &&= POINTER.test(withVariables(el, rule.cursor));
+          contexts.add(rule.context);
+          if (wins(rule, last)) last = rule;
+          if (rule.uncertainContext) {
+            unknownContext = true;
+            unknownImportant ||= rule.important;
+            unknownLayerImportant ||= rule.uncertainLayerContext && rule.important;
+          }
+          else consider(rule);
+        }
+      } catch (e) { /* unsupported selector */ }
+    }
+    const inline = el.style && el.style.getPropertyValue('cursor').trim();
+    const inlineCandidate = inline ? {
+      cursor: inline,
+      important: el.style.getPropertyPriority('cursor') === 'important',
+      specificity: [1, 0, 0, 0],
+      order: cursorRuleOrder,
+    } : null;
+    if (inlineCandidate) {
+      consider(inlineCandidate);
+      allPointers &&= POINTER.test(withVariables(el, inline));
+      contexts.add(inlineCandidate);
+    }
+    // Inline author styling beats uncertain normal rules; an uncertain !important rule may still win.
+    const contested = unknownContext && (!inlineCandidate || winner !== inlineCandidate
+      || (unknownImportant && !inlineCandidate.important)
+      || (unknownLayerImportant && inlineCandidate.important));
+    // Rules of one layer rank among themselves as unlayered ones do.
+    const known = !contested ? winner : allPointers || contexts.size === 1 ? last : null;
+    return { winner, contested, known };
+  };
   const directPointerCache = new WeakMap();
   const ownPointerCursor = (el) => {
     if (!isPointer(el)) return false;
@@ -2711,115 +2905,10 @@ _WITH_POINTER_ROOTS_JS = (
     if (cached !== undefined) return cached;
     let direct = false;
     try {
-      if (cursorRules === null) {
-        cursorRules = [];
-        let scanned = 0;
-        const collect = (rules, parentSelector = '', uncertainLayerContext = false, uncertainScopeContext = false) => {
-          for (const rule of rules) {
-            // shortcut: stop after 2048 rules; raise the cap if larger stylesheets hide row actions.
-            if (++scanned > 2048) break;
-            try {
-              if (rule.media && rule.media.mediaText && !matchMedia(rule.media.mediaText).matches) continue;
-              if (typeof CSSSupportsRule !== 'undefined' && rule instanceof CSSSupportsRule
-                  && !CSS.supports(rule.conditionText)) continue;
-              // shortcut: skip container-query cursor provenance until its condition can be matched per candidate.
-              if (typeof CSSContainerRule !== 'undefined' && rule instanceof CSSContainerRule) continue;
-              const layerContext = uncertainLayerContext
-                || (typeof CSSLayerBlockRule !== 'undefined' && rule instanceof CSSLayerBlockRule)
-                || (typeof CSSImportRule !== 'undefined' && rule instanceof CSSImportRule
-                    && rule.layerName !== undefined && rule.layerName !== null);
-              const scopeContext = uncertainScopeContext
-                || (typeof CSSScopeRule !== 'undefined' && rule instanceof CSSScopeRule)
-                || /^@scope\b/i.test(rule.cssText || '') && !rule.selectorText;
-              const uncertainContext = layerContext || scopeContext;
-              const selector = rule.selectorText
-                ? parentSelector
-                  ? splitSelectors(rule.selectorText).map((part) => part.includes('&')
-                    ? part.replaceAll('&', `:is(${parentSelector})`)
-                    : `:is(${parentSelector}) ${part}`).join(', ')
-                  : rule.selectorText
-                : parentSelector;
-              if (rule.style && selector) {
-                const cursor = rule.style.getPropertyValue('cursor').trim();
-                if (cursor) {
-                  const order = cursorRuleOrder++;
-                  for (const part of splitSelectors(selector)) {
-                    cursorRules.push({
-                      selector: part,
-                      cursor,
-                      important: rule.style.getPropertyPriority('cursor') === 'important',
-                      specificity: [0, ...selectorSpecificity(part)],
-                      order,
-                      uncertainContext,
-                      uncertainLayerContext: layerContext,
-                    });
-                  }
-                }
-              }
-              if (typeof CSSImportRule !== 'undefined' && rule instanceof CSSImportRule) {
-                collect(rule.styleSheet.cssRules, '', layerContext, scopeContext);
-              }
-              if (rule.cssRules) {
-                collect(rule.cssRules, rule.selectorText ? selector : parentSelector, layerContext, scopeContext);
-              }
-            } catch (e) { /* inaccessible or invalid rules cannot establish an independent target */ }
-          }
-        };
-        let sheets = [];
-        try { sheets = Array.from(root.styleSheets || []); } catch (e) {}
-        try { sheets.push(...(root.adoptedStyleSheets || [])); } catch (e) {}
-        if (root.nodeType === 11) {
-          try {
-            for (const node of root.querySelectorAll('style,link[rel~="stylesheet"]')) {
-              if (node.sheet) sheets.push(node.sheet);
-            }
-          } catch (e) {}
-        }
-        for (const sheet of sheets) {
-          try { if (!sheet.disabled) collect(sheet.cssRules); } catch (e) { /* cross-origin stylesheet */ }
-        }
-      }
-      const wins = (candidate, current) => {
-        if (!current) return true;
-        if (candidate.important !== current.important) return candidate.important;
-        const specificity = compareSpecificity(candidate.specificity, current.specificity);
-        return specificity ? specificity > 0 : candidate.order > current.order;
-      };
-      // shortcut: matched @layer/@scope rules fail closed unless the inline declaration provably outranks them.
+      // shortcut: judge by the first 2048 rules; raise the cap if larger stylesheets hide row actions.
       // Only the cascade winner establishes independent cursor styling; a losing pointer rule is not provenance.
-      let winner = null;
-      let unknownContext = false, unknownImportant = false, unknownLayerImportant = false;
-      const consider = (candidate) => { if (wins(candidate, winner)) winner = candidate; };
-      for (const rule of cursorRules) {
-        try {
-          if (matches.call(el, rule.selector)) {
-            if (rule.uncertainContext) {
-              unknownContext = true;
-              unknownImportant ||= rule.important;
-              unknownLayerImportant ||= rule.uncertainLayerContext && rule.important;
-            }
-            else consider(rule);
-          }
-        } catch (e) { /* unsupported selector */ }
-      }
-      const inline = el.style && el.style.getPropertyValue('cursor').trim();
-      const inlineCandidate = inline ? {
-        cursor: inline,
-        important: el.style.getPropertyPriority('cursor') === 'important',
-        specificity: [1, 0, 0, 0],
-        order: cursorRuleOrder,
-      } : null;
-      if (inlineCandidate) consider(inlineCandidate);
-      // Inline author styling beats uncertain normal rules; an uncertain !important rule may still win.
-      if (unknownContext && (!inlineCandidate || winner !== inlineCandidate
-          || (unknownImportant && !inlineCandidate.important)
-          || (unknownLayerImportant && inlineCandidate.important))) {
-        directPointerCache.set(el, false);
-        return false;
-      }
-      if (winner && !/^(inherit|initial|unset|revert(?:-layer)?)$/i.test(winner.cursor)) {
-        direct = true;
-      }
+      const { winner, contested } = ownCursor(el, readCursorRules(), (rule) => (rule.at <= 2048 ? rule.selector : ''));
+      direct = !contested && winner !== null && !/^(inherit|initial|unset|revert(?:-layer)?)$/i.test(winner.cursor);
     } catch (e) { direct = false; }
     directPointerCache.set(el, direct);
     return direct;
@@ -3216,6 +3305,7 @@ _WITH_POINTER_ROOTS_JS = (
   const clientWidthOf = getter(Element.prototype, 'clientWidth');
   const assignedSlotOf = getter(Element.prototype, 'assignedSlot');
   const parentNodeOf = getter(Node.prototype, 'parentNode');
+  const kidsOf = getter(Node.prototype, 'childNodes');
   const hostOf = getter(ShadowRoot.prototype, 'host');
   // Only a descendant control that the reading itself lists makes its pointer ancestor redundant: a
   // header trigger often pre-renders its menu's links hidden, and a skinned radio's wrapper is not
@@ -3419,6 +3509,24 @@ _WITH_POINTER_ROOTS_JS = (
     }
     return '';
   };
+  // An icon names itself through its graphic (an <img alt>, an <svg><title>), else through its focusable wrapper.
+  const graphicNameOf = (el) => {
+    let name = '';
+    try {
+      if (matches.call(el, 'img[alt]')) name = String(getAttr.call(el, 'alt') || '');
+      else {
+        const checkVisibility = Element.prototype.checkVisibility;
+        for (const svg of matches.call(el, 'svg') ? [el] : qsa.call(el, 'svg')) {
+          if (checkVisibility && !checkVisibility.call(svg, { opacityProperty: true, visibilityProperty: true })) continue;
+          const t = qsa.call(svg, ':scope > title')[0];
+          if (t) name = String(textContentOf.call(t) || '');
+          break;
+        }
+      }
+      if (!name.trim()) name = focusableWrapperName(el);
+    } catch (e) { name = ''; }
+    return name.trim();
+  };
   // A pointer can land on the label: its centre hit-tests to it. A point outside the viewport cannot be tested here,
   // and the click scrolls it in first, so it is not held against the label.
   const hitsItself = (l, r) => {
@@ -3469,6 +3577,11 @@ _WITH_POINTER_ROOTS_JS = (
     const best = spokesmen.get(ctl);
     return best !== null && best !== el;
   };
+  // A label bound to a control the reading keeps names that control; one whose control was dropped
+  // (a display:none submit drawn by its labels) is the only thing a person can click, so it stays a root.
+  // A disabled control's label does nothing on click, as v1 holds (domUtils.js isInteractable).
+  const labelsListed = (el, tag) => tag === 'label' && !!el.control
+    && (listable(el.control) || el.control.disabled || otherLabelSpeaks(el));
   // For stand-ins and `extra` anchors: reported as a stopped scan without ending it, so later plain roots are still found.
   const full = (count) => {
     if (count < state.ceiling) return false;
@@ -3509,10 +3622,7 @@ _WITH_POINTER_ROOTS_JS = (
         const holds = hasListableDescendant.has(el);
         if (inListable(parentOf.call(el)) || (sr && sr.nodeType === 11 && (holds || anyListable(rootMethods(sr).querySelectorAll.call(sr, q))))
           || heldBySlot(el)
-          // A label bound to a control the reading keeps names that control; one whose control was dropped
-          // (a display:none submit drawn by its labels) is the only thing a person can click, so it stays a root.
-          // A disabled control's label does nothing on click, as v1 holds (domUtils.js isInteractable).
-          || (tag === 'label' && el.control && (listable(el.control) || el.control.disabled || otherLabelSpeaks(el)))) {
+          || labelsListed(el, tag)) {
           state.covered.add(el);
           continue;
         }
@@ -3551,26 +3661,10 @@ _WITH_POINTER_ROOTS_JS = (
           state.covered.add(el);
           continue;
         }
-        // An icon names itself through its graphic (an <img alt>, an <svg><title>), else through its focusable wrapper.
         // Read only as the icon's label: as a name it would move the icon out of the icon budget and into the places
         // named roots share.
-        let graphicName = '';
-        if (icon) {
-          try {
-            if (matches.call(el, 'img[alt]')) graphicName = String(getAttr.call(el, 'alt') || '');
-            else {
-              const checkVisibility = Element.prototype.checkVisibility;
-              for (const svg of matches.call(el, 'svg') ? [el] : qsa.call(el, 'svg')) {
-                if (checkVisibility && !checkVisibility.call(svg, { opacityProperty: true, visibilityProperty: true })) continue;
-                const t = qsa.call(svg, ':scope > title')[0];
-                if (t) graphicName = String(textContentOf.call(t) || '');
-                break;
-              }
-            }
-            if (!graphicName.trim()) graphicName = focusableWrapperName(el);
-          } catch (e) { graphicName = ''; }
-        }
-        state.roots.set(el, (name || graphicName.trim()).replace(/\s+/g, ' ').slice(0, retain));
+        const graphicName = icon ? graphicNameOf(el) : '';
+        state.roots.set(el, (name || graphicName).replace(/\s+/g, ' ').slice(0, retain));
         state.covered.add(el);
         // A holder's child ranks below every other pointer root for a place in the list, so it neither
         // spends the scan ceiling nor displaces a root the reading lists without holders.
@@ -3588,6 +3682,135 @@ _WITH_POINTER_ROOTS_JS = (
       } catch (e) { /* an element that cannot be read is not listed */ }
     }
   } catch (e) { head = null; state.scanFailed = true; }
+  // Click targets that show no pointer cursor now: one that would with the mouse on it, or one with an inline handler.
+  // Listed beside what the scan above found, never instead: nothing above reads what this pass records.
+  const listQuietTargets = () => {
+    const inSemantic = new Set(semantic);
+    const isPage = (el) => /^(?:html|body)$/.test(String(localNameOf.call(el) || ''));
+    // `q` has no role=link, which observe lists as a control.
+    const isLink = (el) => getAttr.call(el, 'role') === 'link';
+    const hasHandler = (el) => !!(getAttr.call(el, 'onclick') || '').trim();
+    const takesPointer = (el) => getComputedStyle(el).pointerEvents !== 'none';
+    // The elements a cursor rule matches, with their rules, and those of them whose cursor can change with the mouse.
+    const styled = new Map();
+    const changing = new Set();
+    for (const rule of readCursorRules()) {
+      try {
+        for (const el of rootMethods(root).querySelectorAll.call(root, rule.underMouse || rule.selector)) {
+          if (styled.has(el)) styled.get(el).push(rule); else styled.set(el, [rule]);
+          if (rule.underMouse !== rule.selector) changing.add(el);
+        }
+      } catch (e) { /* unsupported selector */ }
+    }
+    // `state.givenBy` holds each element with a pointer under the mouse, and the element whose rule gives it: the cursor
+    // is inherited, into a component too.
+    const findGiver = (el, parent) => {
+      const inherited = state.givenBy.get(parent);
+      // A page-wide pointer says nothing about any one element under it.
+      if (inherited && isPage(inherited)) return inherited;
+      const hasOwnCursor = styled.has(el) || !!(el.style && el.style.getPropertyValue('cursor'));
+      if (!changing.has(el) && !(inherited && hasOwnCursor)) {
+        return inherited && getComputedStyle(parent).cursor === getComputedStyle(el).cursor ? inherited : null;
+      }
+      const { contested, known } = ownCursor(el, styled.get(el) || [], (rule) => rule.underMouse);
+      if (known === null) return contested ? null : inherited || null;
+      const cursor = withVariables(el, known.cursor);
+      if (/^(?:inherit|unset|revert)$/i.test(cursor)) return inherited || null;
+      if (!POINTER.test(cursor)) return null;
+      // `.button:hover *` shows the pointer on the button's parts for the button, so they are one target.
+      return inherited && !/:hover(?![-\w])(?:,\s+|[^\s>+~])*$/.test(known.selector) ? inherited : el;
+    };
+    // Found for the whole root first, because a wrapper is judged by the targets inside it. `state.handledBy` holds the
+    // nearest element whose inline handler a click on this one reaches.
+    for (const el of all) {
+      try {
+        if (isPointer(el)) continue;
+        const parent = parentOf.call(el) || root.host || null;
+        const giver = findGiver(el, parent);
+        if (giver) state.givenBy.set(el, giver);
+        const handler = hasHandler(el) && !isPage(el) ? el : state.handledBy.get(parent);
+        if (handler) state.handledBy.set(el, handler);
+      } catch (e) { /* an element that cannot be read is not listed */ }
+    }
+    const hasOwnSign = (el) => hasHandler(el) || state.givenBy.get(el) === el;
+    const isTarget = (d) => (matches.call(d, q) || isLink(d) ? listable(d)
+      : (isPointer(d) || hasOwnSign(d)) && takesPointer(d) && rootable(d, bcr.call(d)));
+    const openRootOf = (el) => {
+      const inner = shadowRootOf.call(el);
+      return inner && nodeTypeOf.call(inner) === 11 ? inner : null;
+    };
+    // The target found last settles each wrapper around it, and the scope last found to hold none settles what is in
+    // it, so nested wrappers don't walk the same elements again.
+    let lastHeld = null, lastClear = null;
+    const holdsTarget = (scope) => {
+      if (lastHeld && (follows.call(scope, lastHeld) & 16)) return true;
+      if (lastClear && (follows.call(lastClear, scope) & 16)) return false;
+      for (const d of rootMethods(scope).querySelectorAll.call(scope, '*')) {
+        const inner = openRootOf(d);
+        if (isTarget(d) || (inner && holdsTarget(inner))) {
+          lastHeld = d;
+          return true;
+        }
+      }
+      lastClear = scope;
+      return false;
+    };
+    const targetAt = (scope, x, y) => {
+      for (const d of rootMethods(scope).querySelectorAll.call(scope, '*')) {
+        const b = bcr.call(d);
+        const inner = openRootOf(d);
+        if ((x >= b.left && x <= b.right && y >= b.top && y <= b.bottom && isTarget(d))
+          || (inner && targetAt(inner, x, y))) return true;
+      }
+      return false;
+    };
+    const hasOwnText = (el) => Array.from(kidsOf.call(el)).some((n) => n.nodeType === 3 && n.nodeValue.trim());
+    const insideListed = (el) => {
+      if (inListable(parentOf.call(el)) || (root.host && inListable(root.host))) return true;
+      for (let a = upOf(el), i = 0; a && i < 64; a = upOf(a), i++) {
+        // A wrapper this pass listed was judged before the targets of a component inside it were known.
+        if (state.roots.has(a)) return !(state.quiet.has(a) && hasOwnSign(el));
+      }
+      return false;
+    };
+    let after = null;
+    for (const el of all) {
+      try {
+        const cards = [state.givenBy.get(el), state.handledBy.get(el)].filter((card) => card && !isPage(card));
+        if ((!hasHandler(el) && !cards.length) || isPointer(el) || inSemantic.has(el)) continue;
+        if (isPage(el) || !takesPointer(el) || closest.call(el, '[inert]')) continue;
+        // Of a card left out for what it holds, the first named part stands for the card.
+        const standIn = !hasOwnSign(el);
+        if (standIn && (cards.every((card) => state.stoodFor.has(card))
+          || closest.call(el, '[role=link], [aria-hidden="true"]')
+          || (!hasTextDescendant.has(el) && !nameOf(el)))) continue;
+        const r = bcr.call(el);
+        if (!rootable(el, r) || insideListed(el) || heldBySlot(el)) continue;
+        const label = standIn ? closest.call(el, 'label') : el;
+        if (label && labelsListed(label, String(localNameOf.call(label) || ''))) continue;
+        // A card, row or page around another target is not one itself: its centre may land on that target. One whose
+        // text is its own has no part to stand for it, so it is listed if its centre misses what it holds.
+        const sr = openRootOf(el);
+        if ((holdsTarget(el) || (sr && holdsTarget(sr))) && !(cards.includes(el) && hasOwnText(el) && !sr
+          && !targetAt(el, r.left + r.width / 2, r.top + r.height / 2))) continue;
+        const name = nameOf(el);
+        const kind = name ? null : iconKind(el, r);
+        if (!name && ((kind !== 'graphic' && kind !== 'css') || standIn)) continue;
+        if (full(state.quiet.size)) return;
+        const graphic = name ? null : qsa.call(el, ':is(svg,img,canvas,[role="img" i]):is([aria-label],[title])')[0];
+        state.roots.set(el, (name || (graphic && nameOf(graphic)) || graphicNameOf(el)).replace(/\s+/g, ' ').slice(0, retain));
+        state.extra.add(el);
+        state.quiet.add(el);
+        if (standIn) for (const card of cards) state.stoodFor.add(card);
+        // `all` is in document order, so the place to insert only moves forward.
+        for (let n = after ? after.next : head; n && (follows.call(n.el, el) & 4); n = n.next) after = n;
+        const node = { el, next: after ? after.next : head };
+        if (after) after.next = node; else head = node;
+        after = node;
+      } catch (e) { /* an element that cannot be read is not listed */ }
+    }
+  };
+  if (state.quiet) try { listQuietTargets(); } catch (e) { /* costs only this pass */ }
   let p = head;
   for (const el of semantic) {
     for (; p && (follows.call(p.el, el) & 4); p = p.next) emit(p.el);
@@ -4327,6 +4550,8 @@ _ROW_SEMANTICS_JS = (
         const hit = lists.find((l) => l === target || (target.contains && target.contains(l)) || pContains(target, l));
         if (hit) return hit;
       }
+      // The list it declares is on the page with no row in it: a nearby list is another widget's.
+      if (fieldOwnPopup(field, false)) return null;
       let fr = null;
       try { fr = field.getBoundingClientRect(); } catch (e) { fr = null; }
       if (fr) {
@@ -4853,11 +5078,25 @@ _DECLARED_LIST_ANSWER_JS = (
   };
   // The owned list's live rows, hidden ones included: Python judges which one IS the typed text.
   const owned = rowsOf(fieldOwnPopup(field, false));
-  const labels = owned.filter((row) => !dead(row)).map((row) => (row.innerText || '').trim() || composedRowText(row));
+  const label = (row) => (row.innerText || '').trim() || composedRowText(row);
+  const labels = owned.filter((row) => !dead(row)).map(label);
   const popup = fieldOwnPopup(field, true);
   const shown = rowsOf(popup).filter((row) => !dead(row) && onScreen(row));
   let state = shown.length ? 'rows' : 'none';
   if (!popup) state = (field.getAttribute('aria-expanded') || '').toLowerCase() === 'false' ? 'none' : 'rows';
+  // Without rows in the field's own list, the rows of a list that came up in this call. A field that names an element gets
+  // none from outside it, also while that id is off the page.
+  const listOf = (row) => composedClosest(row, LIST_SEL) || row.parentNode;
+  const named = field.getAttribute('aria-controls') || field.getAttribute('aria-owns');
+  const targets = declaredTargets(field);
+  const rowSel = rowSelFor(field);
+  const cameUp = owned.length || !preReady() ? [] : pScopeAll().filter((row) => row.matches(rowSel)
+    && (!named || targets.some((t) => pContains(t, row))) && (!preHas(row) || focusHas(row))
+    && !pContains(listOf(row), field) && !dead(row) && onScreen(row));
+  const ownList = fieldOwnList(field, Array.from(new Set(cameUp.map(listOf))));
+  const withText = (owned.length ? shown : cameUp.filter((row) => listOf(row) === ownList))
+    .map((row) => label(row).replace(/\s+/g, ' ')).filter(Boolean);
+  const atOpen = window.__tv3_focus_offered;
   // For a reply to name: the rows on screen. `read` is false when no row's text could be read, hidden rows included,
   // which is no evidence about what the list offers.
   return {
@@ -4867,6 +5106,8 @@ _DECLARED_LIST_ANSWER_JS = (
     read: owned.some((row) => !!offeredText(row)),
     total: shown.length,
     shown: shown.slice(0, 15).map(offeredText).filter(Boolean),
+    withText: { read: withText.length > 0, total: withText.length, labels: withText.slice(0, 15) },
+    atOpen: atOpen && atOpen.sel === arg.sel ? atOpen : null,
   };
 }"""
 )
@@ -4966,17 +5207,71 @@ _SHOWN_TEXT_JS = (
 })"""
 )
 
+# A listing gets its numbers back only when the same control shows the same rows again. Any other takes numbers this run
+# never used, from the caller's `next`; `shift` leads back to the listing whose clicked row drew the same rows again.
+_MENU_ROW_NUMBERS_JS = r"""
+  const menuRowText = (el, box) => ({
+    label: rowIdentity(el, box) || el.getAttribute('aria-label') || '',
+    own: (el.innerText || '').replace(/\s+/g, ' ').trim(),
+  });
+  const saysExpanded = (control, value) => control.isConnected && control.getAttribute('aria-expanded') === value;
+  const held = (ref) => (ref && ref.deref()) || null;
+  const numberMenuRows = (control, els, boxes, next, clickedRow) => {
+    if (!els.length) return { first: next, next };
+    const menus = window.__tv3_menus = window.__tv3_menus || [];
+    const texts = els.map((el) => menuRowText(el, boxes.get(el)));
+    const sameRows = (m) => m.texts.length === texts.length
+      && m.texts.every((t, i) => t.label === texts[i].label && t.own === texts[i].own);
+    let menu = control && menus.find((m) => held(m.control) === control && sameRows(m));
+    if (!menu) {
+      const last = menus[menus.length - 1];
+      const first = Math.max(next, last ? last.first + last.texts.length : 0);
+      const before = menus.find((m) => clickedRow >= m.first && clickedRow < m.first + m.texts.length && sameRows(m));
+      menus.push(menu = {
+        control: control ? new WeakRef(control) : null, texts, first,
+        shift: before ? first - before.first + before.shift : 0,
+      });
+    }
+    menu.boxes = els.map((el) => (boxes.get(el) ? new WeakRef(boxes.get(el)) : null));
+    menu.expanded = !!held(menu.control) && saysExpanded(held(menu.control), 'true');
+    els.forEach((el, i) => el.setAttribute('data-tv3-menu', String(menu.first + i)));
+    return { first: menu.first, next: menu.first + texts.length, shift: menu.shift, menu };
+  };
+"""
+
+# What a numbered row reads now and was listed with (null for a number no listing gave out), and whether the control that
+# showed it as open now says it is closed.
+_LISTED_MENU_ROW_JS = (
+    r"""(sel) => {"""
+    + _PIERCED_QUERY_JS
+    + _ROW_SEMANTICS_JS
+    + _MENU_ROW_NUMBERS_JS
+    + r"""
+  const el = pQS(sel);
+  if (!el) return null;
+  const n = Number(el.getAttribute('data-tv3-menu'));
+  const menu = (window.__tv3_menus || []).find((m) => n >= m.first && n < m.first + m.texts.length);
+  const box = menu ? held(menu.boxes[n - menu.first]) : null;
+  const now = menuRowText(el, box && box.isConnected && pContains(box, el) ? box : null);
+  const listed = menu ? menu.texts[n - menu.first] : null;
+  const control = menu && held(menu.control);
+  return { n, now, listed, closed: !!control && menu.expanded && saysExpanded(control, 'false') };
+}"""
+)
+
 # Classifies the currently-open list's rows as EXPANDABLE CATEGORIES rather than leaves — for the
 # no-match error path only, when _FIND_SUGGESTION_JS found nothing (a drilldown menu's leaves are
 # often hidden a level down until their category is clicked, so text-matching never sees them). Unlike
 # the reaction-gated finders above, category rows commonly PRE-EXIST the typing, so this does not gate
 # on preHas/preReady — only on geometry (the same field-rect window) and a positive expand signal:
 # aria-haspopup, aria-expanded, or (for a clickable option/menuitem/treeitem row) >=2 nested option
-# rows. Tags qualifying rows data-tv3-menu="1..N" so the model can click one via the menu-click channel;
+# rows. Tags qualifying rows with menu row numbers so the model can click one via the menu-click channel;
 # leaves data-tv3-menu untouched when it tags nothing, so it never clobbers a prior menu's tags.
 _FIND_CATEGORIES_JS = (
     r"""(args) => {"""
     + _PIERCED_QUERY_JS
+    + _ROW_SEMANTICS_JS
+    + _MENU_ROW_NUMBERS_JS
     + r"""
   const field = pQS(args.field);
   if (!field) return null;
@@ -5039,8 +5334,12 @@ _FIND_CATEGORIES_JS = (
   }
   if (!cats.length) return null;
   pQSA('[data-tv3-menu]').forEach((e) => e.removeAttribute('data-tv3-menu'));
-  cats.forEach((c, i) => c.el.setAttribute('data-tv3-menu', String(i + 1)));
-  return { count: cats.length, categories: cats.map((c, i) => (c.shows ? { n: i + 1, text: c.text, shows: c.shows } : { n: i + 1, text: c.text })) };
+  const els = cats.map((c) => c.el);
+  const { first, next, menu } = numberMenuRows(field, els, leafBoxes(els), args.next);
+  // These rows are only near the field, so its closed state says nothing about them.
+  menu.expanded = false;
+  const categories = cats.map((c, i) => ({ n: first + i, text: c.text, ...(c.shows ? { shows: c.shows } : {}) }));
+  return { count: cats.length, categories, next };
 }"""
 )
 
@@ -6766,8 +7065,6 @@ _CTL_ATTR_RE = re.compile(r' data-tv3-ctl="[^"]*"')
 _SALTED_MENU_ATTR_RE = re.compile(r'\s*data-tv3-menu="w[^"]*"')
 # Visible only: a closed menu's lingering rows are stale, not an open menu whose rows went unnumbered.
 _SALTED_MENU_SELECTOR = '[data-tv3-menu^="w"]:visible'
-# Every CSS spelling of a numbered menu tag: either quote, no quote, spaces inside, any case (HTML attribute names).
-_NUMBERED_MENU_SELECTOR_RE = re.compile(r'^\[\s*data-tv3-menu\s*=\s*(["\']?)\s*\d+\s*\1\s*\]$', re.IGNORECASE)
 _ACT_SELECTOR_PREFIX = '[data-tv3-act="'
 # Write the act-by-mark attribute on an element handle the caller already resolved (Playwright's
 # engine, which pierces open shadow). Returns whether the node is still connected; a detached handle
@@ -7155,6 +7452,123 @@ _NATIVE_PROXY_JS = r"""
   };
 """
 
+# How the page has folded the section `el` sits in: 'skipped' when the browser draws none of its contents (a closed
+# <details>, content-visibility:hidden), 'box' when an ancestor with no height or no width clips it, 'label' when it has
+# no size and only its label is in such a section, else 'none'.
+_FOLD_JS = (
+    r"""(() => {
+"""
+    + _NATIVE_LABEL_JS
+    + r"""
+  const overflowApplies = """
+    + _OVERFLOW_APPLIES_JS
+    + r""";
+  const slotOf = Object.getOwnPropertyDescriptor(Element.prototype, 'assignedSlot').get;
+  const up = (n) => { const p = slotOf.call(n) || _parentOf(n); return p && p.nodeType === 11 ? p.host || null : p; };
+  const box = (n) => { const r = Element.prototype.getBoundingClientRect.call(n); return r.width > 0 && r.height > 0; };
+  // Chromium can answer 0x0 to the first read inside contents that it skips; that read lays them out for the second.
+  const hasBox = (n) => box(n) || box(n);
+  const sizeless = new WeakMap();
+  // Spares most controls the style reads of the walk below.
+  const underSizeless = (el) => {
+    const path = [];
+    let found = false;
+    for (let a = up(el); a && a.nodeType === 1 && !found; a = up(a)) {
+      if (sizeless.has(a)) { found = sizeless.get(a); break; }
+      path.push(a);
+      found = a.clientHeight === 0 || a.clientWidth === 0;
+    }
+    for (const a of path) sizeless.set(a, found);
+    return found;
+  };
+  // `overflow: clip` with a clip margin can paint outside its box.
+  const clips = (overflow, cs, border) => overflow !== 'visible'
+    && !(overflow === 'clip' && (border ? /[1-9]|border-box/ : /[1-9]/).test(cs.overflowClipMargin));
+  const emptyBoxOf = (el) => {
+    if (!underSizeless(el)) return null;
+    const applies = overflowApplies(el);
+    for (let a = up(el); a && a.nodeType === 1; a = up(a)) {
+      const cs = getComputedStyle(a);
+      // An <svg> inside another one reads no client size, whatever it draws.
+      if (!applies(a, cs) || a instanceof SVGElement) continue;
+      const flat = a.clientHeight === 0 && clips(cs.overflowY, cs, a.offsetHeight > 0);
+      const thin = a.clientWidth === 0 && clips(cs.overflowX, cs, a.offsetWidth > 0);
+      if (flat || thin) return a;
+    }
+    return null;
+  };
+  // The driver's own test before a click, at the middle of the part in the window. Where it passes, no box clips the
+  // control, whatever the layout says.
+  const mid = (from, to, size) => (Math.max(from, 0) + Math.min(to, size)) / 2;
+  const isHit = (n) => {
+    const root = Node.prototype.getRootNode.call(n), proto = (root.nodeType === 9 ? Document : ShadowRoot).prototype;
+    return Array.from(Element.prototype.getClientRects.call(n)).some((q) => q.width > 0 && q.height > 0
+      && proto.elementsFromPoint.call(root, mid(q.left, q.right, innerWidth), mid(q.top, q.bottom, innerHeight))
+        .some((h) => Node.prototype.contains.call(n, h)));
+  };
+  const foldOf = (n) => {
+    if (!hasBox(n)) return 'none';
+    return !Element.prototype.checkVisibility.call(n) ? 'skipped' : emptyBoxOf(n) && !isHit(n) ? 'box' : 'none';
+  };
+  const fold = (el) => {
+    const select = _tag(el) === 'SELECT', toggle = _isToggle(el);
+    if (_tag(el) === 'INPUT' && String(_attr(el, 'type') || '').toLowerCase() === 'file') return 'none';
+    const own = foldOf(el), boxed = hasBox(el);
+    // The driver sets a <select> only where the browser draws it, so a label elsewhere does not help a skipped one.
+    if (!(select || toggle) || (boxed && (own === 'none' || (select && own === 'skipped')))) return own;
+    const standIns = nativeLabelsOf(el);
+    if (!boxed) {
+      const id = String(_attr(el, 'aria-labelledby') || '').trim().split(/\s+/)[0];
+      const named = id && _firstById(Node.prototype.getRootNode.call(el), id);
+      if (named) standIns.push(named);
+    }
+    const folds = standIns.filter((n) => hasBox(n) && getComputedStyle(n).visibility === 'visible').map(foldOf);
+    if (folds.includes('none')) return 'none';
+    if (boxed || !folds.length) return own;
+    let holder = up(el);
+    while (holder && holder.nodeType === 1 && !hasBox(holder)) holder = up(holder);
+    const skipped = holder && holder.nodeType === 1 && !Element.prototype.checkVisibility.call(holder);
+    return skipped ? 'skipped' : emptyBoxOf(el) ? 'box' : 'label';
+  };
+  return Object.assign(fold, { emptyBoxOf });
+})()"""
+)
+
+# The fold of the element an action lands on, with the empty box's own id and the one control whose markup points at
+# it; null when the selector finds none.
+_TARGET_FOLD_JS = (
+    r"""(arg) => {
+  const _q = """
+    + _ROOT_QUERY_JS
+    + r""";
+  const el = _q.find(arg.sel) || (arg.el && arg.el.isConnected ? arg.el : null);
+  if (!el) return null;
+  const foldOf = """
+    + _FOLD_JS
+    + r""";
+  const kind = foldOf(el), found = { kind, section: null, opener: null };
+  if (kind !== 'box') return found;
+  const box = foldOf.emptyBoxOf(el), id = box ? Element.prototype.getAttribute.call(box, 'id') || '' : '';
+  // The id reaches the model as a selector, so only a plain one that names this box alone is given.
+  if (!/^[\w:.-]{1,200}$/.test(id)) return found;
+  const only = (s) => { const all = _q.all(s); return all.length === 1 ? all[0] : null; };
+  const name = CSS.escape(id);
+  if (!only('#' + name)) return found;
+  found.section = '#' + name;
+  // One in the box itself, such as its close button, or one that is not drawn can't open it.
+  const opens = (n) => n && !Node.prototype.contains.call(box, n) && Element.prototype.checkVisibility.call(n, { visibilityProperty: true })
+    && foldOf(n) === 'none';
+  found.opener = [`[aria-controls="${name}"]`, `a[href="#${name}"]`].find((s) => opens(only(s))) || null;
+  return found;
+}"""
+)
+# For the read before an action: a page can open a section when it scrolls into the window, so a boxed target is
+# scrolled there, as the driver does before a click. Its own script, as `_probe_evaluate` drops keys added to `arg`.
+_TARGET_FOLD_SCROLLED_JS = _TARGET_FOLD_JS.replace(
+    "if (kind !== 'box') return found;",
+    "if (kind !== 'box') return found;\n  Element.prototype.scrollIntoViewIfNeeded.call(el);",
+)
+
 # The text a page shows in the smallest box around a <select> no one can see (after the label, in the box that holds
 # both), or null when it draws nothing there or another field shares the box. `own` is the box's one control when what
 # is drawn first after the select is in it, and the text is then that control's alone; `as` is for _drawn_label.
@@ -7428,13 +7842,18 @@ async def _join_canceled(tasks: Collection[asyncio.Task[Any]]) -> None:
         raise
 
 
+def _address_without_fragment(url: str) -> str:
+    return canonical_url(url).partition("#")[0]
+
+
 class _DocumentProvenance:
     """Where each document on one page came from, from Chromium's own navigation events on the page's CDP session.
 
     Display only, never attribution. A document a GET form submission committed is "submitted", whichever action or
     script submitted it; a new document any other navigation committed is "ordinary", a browser-initiated one
     included. A reload is what the document it reloads was; a back/forward cache restore is the document itself; any
-    other history restore is what its main-frame history entry was. A document with no such provenance is unknown.
+    other history restore is what its main-frame history entry was. A document with no such provenance is unknown, and
+    so is a new one at an address in `loaded_again`, which were loaded again while their query was hidden.
     Holds only the listeners it registered and its one history read; the session and its domains belong to others.
     """
 
@@ -7446,8 +7865,9 @@ class _DocumentProvenance:
         "Page.frameDetached",
     )
 
-    def __init__(self, session: Any) -> None:
+    def __init__(self, session: Any, loaded_again: set[str]) -> None:
         self._session = session
+        self._loaded_again = loaded_again
         self.frames: dict[str, _FrameNavigation] = {}
         self.main_frame: str | None = None
         self.documents: dict[str, str] = {}
@@ -7515,6 +7935,8 @@ class _DocumentProvenance:
         navigation = event.get("navigationType")
         if navigation == "differentDocument":
             kind = "submitted" if frame.requested == "formSubmissionGet" else "ordinary"
+            if self._loaded_again and _address_without_fragment(str(event.get("url") or "")) in self._loaded_again:
+                kind = "unknown"
         elif navigation in ("reload", "reloadBypassingCache"):
             kind = self.documents.get(frame.loader or "", "unknown")
         elif navigation in ("historyDifferentDocument", "restore", "restoreWithPost"):
@@ -9462,6 +9884,17 @@ _OTHER_CLICK_BLOCKERS = ("intercepts pointer events", "not visible", "not stable
 # click still lands as it did under Playwright's own wait; a control still disabled after it fails fast.
 _DISABLED_CLICK_GRACE_SECONDS = 2.0
 
+# How long after an action a collapsed section may still be opening.
+_UNFOLD_GRACE_SECONDS = 1.0
+# For a `box` the fact is the size: a drawn widget can also keep the input it reads keys from in such a container.
+_FOLD_FACTS = {
+    "skipped": "in a collapsed section",
+    "box": "its container has no size, as in a collapsed section",
+    "label": "it has no size and its label is not drawn, as in a collapsed section",
+}
+# A read of the section's state that takes longer counts as failed, and the call goes on without it.
+_FOLD_READ_TIMEOUT_SECONDS = 1.0
+
 
 async def _disabled_click_refusal(page: Any, selector: str) -> ToolResult:
     message = f"{selector} is disabled — it cannot be clicked until the page enables it"
@@ -11398,7 +11831,7 @@ _TAG_SUGG_SCROLLER_JS = (
 # is never a menu) holding >=2 new, visible, row-sized, mostly-clickable leaf rows, positioned adjacent
 # to the clicked element. Keys off reaction + geometry — no CSS-class/ARIA/site vocabulary — mirroring
 # _FIND_SUGGESTION_JS. Unlike the typeahead finder this only REPORTS (the model does the clicking), so
-# navigational rows are listed too. Tags rows data-tv3-menu="1..N" (top-to-bottom) — in-DOM tags that
+# navigational rows are listed too. Tags rows with consecutive data-tv3-menu numbers (top-to-bottom) — in-DOM tags that
 # stay valid until the menu re-renders, so the model can pick an option without a re-observe re-minting
 # ids (the staging trace's staleness trap). Every scan clears the existing tags before it looks.
 _FIND_MENU_JS = (
@@ -11423,6 +11856,7 @@ _FIND_MENU_JS = (
   const clicked = arg.sel;"""
     + _PIERCED_QUERY_JS
     + _ROW_SEMANTICS_JS
+    + _MENU_ROW_NUMBERS_JS
     + _TAG_LIST_SCROLLER_JS
     + r"""
   const MENU_ROW_ROLES = """
@@ -11725,19 +12159,22 @@ _FIND_MENU_JS = (
   pQSA('[data-tv3-menu]').forEach((e) => e.removeAttribute('data-tv3-menu'));
   // A withheld note lists no rows, so a numbered tag could only be clicked by guessing a position. `saltUnlisted`
   // callers salt those tags (still read by the click-commit checks; get_html strips them, _SALTED_MENU_ATTR_RE).
-  // One salt per document, so a rescan of an unchanged menu writes the same tags (the page fingerprint hashes them).
+  // One salt per document, so a rescan of an unchanged menu writes the same tags.
   if (withheld && arg.saltUnlisted && !window.__tv3_menu_salt) window.__tv3_menu_salt = 'w' + Math.random().toString(36).slice(2, 8) + '-';
   const salt = withheld && arg.saltUnlisted ? window.__tv3_menu_salt : '';
-  let n = 0;
-  const tagOf = new Map();
-  for (const c of best.g) {
-    n++;
-    c.el.setAttribute('data-tv3-menu', salt + String(n));
-    tagOf.set(c, n);
+  let first = 1;
+  let next = null;
+  let shift = 0;
+  const clickedRow = cascade ? Number((/data-tv3-menu\D*(\d+)/i.exec(arg.sel) || [])[1]) : NaN;
+  if (salt) {
+    best.g.forEach((c, i) => c.el.setAttribute('data-tv3-menu', salt + String(i + 1)));
+  } else {
+    ({ first, next, shift } = numberMenuRows(trigger, best.g.map((c) => c.el), boxes, arg.next, clickedRow));
   }
+  const tagOf = new Map(best.g.map((c, i) => [c, first + i]));
   const options = [];
   for (const e of listed) {
-    if (options.length >= 15) break;
+    if (options.length >= 100) break;
     const head = e.head || e.leaves[0];
     const text = e.control ? head.txt.replace(/\s+/g, ' ') : rowIdentity(head.el, boxes.get(head.el));
     options.push({ n: tagOf.get(head), text });
@@ -11766,7 +12203,7 @@ _FIND_MENU_JS = (
   // `count` is the note's rows; `tagged` is the leaves the full-text read should find, row pieces included;
   // `rows` is the distinct rendered rows those leaves sit in, the unit aria-setsize counts.
   const rendered = new Set(best.g.map((c) => declaredRowOf(c.el) || c.el)).size;
-  const out = { count, tagged: n, rows: rendered, options, scroller, whole: !withheld, withheld_reason: withheld ? withheld.reason : null };
+  const out = { count, tagged: best.g.length, next, shift, rows: rendered, options, scroller, whole: !withheld, withheld_reason: withheld ? withheld.reason : null };
   if (declared > count) out.declared = declared;
   return out;
   })(arg);
@@ -11784,8 +12221,8 @@ _FIND_MENU_JS = (
 )
 
 # Read the FULL (untruncated) label of every row tagged data-tv3-<attr>, across the same pierced reach
-# the tagger tags in. A tagger caps its returned `options` at 15 for payload size; the deterministic match
-# must see the whole list so a value beyond the 15th row is not missed. `nav`
+# the tagger tags in. A tagger caps its returned `options` for payload size; the deterministic match
+# must see the whole list so a value beyond that cap is not missed. `nav`
 # marks a row this tool must not auto-click. `arg.attr` selects which tagger's rows to read ("menu" for
 # _FIND_MENU_JS, "sugg" for _FIND_SUGGESTION_JS) so the same full-length read serves both.
 # `val` and `label` are the identity a duplicate-rendered candidate carries when its TEXT does not: a
@@ -11965,6 +12402,7 @@ _POPUP_FILTER_INPUT_JS = (
     r"""(arg) => {"""
     + _PIERCED_QUERY_JS
     + _ROW_SEMANTICS_JS
+    + _MENU_ROW_NUMBERS_JS
     + _TAG_LIST_SCROLLER_JS
     + _BUSY_CUE_JS
     + r"""
@@ -11994,7 +12432,7 @@ _POPUP_FILTER_INPUT_JS = (
     );
     const leaves = same.filter((e) => !same.some((o) => o !== e && pContains(e, o)));
     leaves.sort((a, b) => a.getBoundingClientRect().top - b.getBoundingClientRect().top);
-    leaves.forEach((e, i) => e.setAttribute('data-tv3-menu', String(i + 1)));
+    const { next } = numberMenuRows(st.trigger, leaves, leafBoxes(leaves), arg.next);
     if (arg.mark) {
       pQSA('[data-tv3-filter-base]').forEach((e) => e.removeAttribute('data-tv3-filter-base'));
       leaves.forEach((e) => e.setAttribute('data-tv3-filter-base', '1'));
@@ -12002,7 +12440,7 @@ _POPUP_FILTER_INPUT_JS = (
     const fresh = leaves.filter((e) => !e.hasAttribute('data-tv3-filter-base')).length;
     pQSA('[data-tv3-menu-scroller]').forEach((e) => e.removeAttribute('data-tv3-menu-scroller'));
     const g = leaves.map((e) => ({ el: e, r: e.getBoundingClientRect() }));
-    return { count: leaves.length, fresh, scroller: g.length ? tagListScroller(g, g[0].el) : false };
+    return { count: leaves.length, next, fresh, scroller: g.length ? tagListScroller(g, g[0].el) : false };
   }
   window.__tv3_popup_filter = null;
   pQSA('[data-tv3-popup-filter]').forEach((e) => e.removeAttribute('data-tv3-popup-filter'));
@@ -13154,6 +13592,128 @@ _TEXT_READER_JS = (
 )
 
 
+# The name observe lists a control by, with the parts observe uses on. `read` holds the caller's text readers, and
+# OTP_INPUT_PRIVACY_JS must be in scope.
+_CONTROL_NAME_JS = (
+    r"""((el, host, read) => {
+  const fieldSecret = """
+    + _FIELD_SECRET_TEST_JS
+    + r""";
+  const byId = """
+    + _BY_ID_JS
+    + r""";
+  // Tree-scoped for the same reason as _VISIBLE_PROXY_JS: the shadow walk feeds observe elements whose label id lives
+  // in their own root, not in the document.
+  let lbRoot = null;
+  try { lbRoot = Node.prototype.getRootNode.call(el); } catch (e) { lbRoot = null; }
+  const textById = (attr) => {
+    const id = el.getAttribute(attr);
+    const n = id ? byId(lbRoot, String(id).trim().split(/\s+/)[0]) : null;
+    return n ? read.label(n) : '';
+  };
+  // The name the page gives the control, placeholder excluded: a placeholder is a hint shared by
+  // every field of a template, not a name, so it does not count as one below.
+  let strongLabel = (el.getAttribute('aria-label') || '').trim();
+  let namedBy = null;
+  if (!strongLabel && el.labels) {
+    for (const l of el.labels) {
+      // A dropdown inside its own label is named by the label's words, not by its options.
+      const wraps = el.tagName === 'SELECT' && Node.prototype.contains.call(l, el)
+        && !Element.prototype.querySelectorAll.call(l, 'slot').length;
+      strongLabel = wraps ? (read.without(l, el) || '').trim() : read.label(l);
+      namedBy = l;
+      if (strongLabel) break;
+    }
+  }
+  if (!strongLabel) strongLabel = textById('aria-labelledby');
+  const boundName = strongLabel;
+  let slottedName = false;
+  if (!strongLabel) {
+    strongLabel = (el.innerText || '').trim();
+    namedBy = strongLabel ? el : null;
+  }
+  if (!strongLabel && host) { strongLabel = read.slotted(el, host); slottedName = !!strongLabel; }
+  const pageName = strongLabel;
+  const title = (el.getAttribute('title') || '').trim();
+  // A radio or checkbox component may draw its caption in its own shadow root, where innerText does
+  // not reach. A switch's drawn text is its state ('Off'), and a title outranks a drawn caption.
+  if (!strongLabel && !title
+    && Element.prototype.matches.call(el, 'input[type=checkbox],input[type=radio],[role=checkbox],[role=radio]')) {
+    try { strongLabel = read.drawn(el); } catch (e) { strongLabel = ''; }
+  }
+  const secretValue = fieldSecret(el);
+  // The placeholder ranks below every real name (strongLabel already starts with aria-label) and
+  // travels separately as a hint: a format placeholder ('dd/mm/yyyy') is what makes the value typeable.
+  const hint = el.getAttribute('placeholder');
+  const placeholder = ((secretValue ? otpSafeInputAttribute(el, 'placeholder', hint) : hint) || '').trim();
+  const label = strongLabel || placeholder || (secretValue ? '' : el.value || '').trim() || title;
+  return { strongLabel, namedBy, boundName, slottedName, pageName, secretValue, placeholder, label, textById };
+})"""
+)
+
+# Reads one control's listed name at the press: the driver may wait for the control first, and the press may rename it.
+# '' where no press was seen, the control left the page, or only a whole reading of the page can name it.
+_HOLD_CONTROL_NAME_JS = (
+    "(el, _RETAIN_WIDTH) => {"
+    + OTP_INPUT_PRIVACY_JS
+    + r"""
+  const readText = """
+    + _TEXT_READER_JS
+    + r""";
+  const slottedText = """
+    + _SLOTTED_TEXT_JS
+    + r""";
+  const controlName = """
+    + _CONTROL_NAME_JS
+    + r""";
+  let wholeOnly = false;
+  const ofWhole = () => { wholeOnly = true; return ''; };
+  const reads = {
+    label: """
+    + _LABEL_TEXT_JS
+    + r""",
+    without: (label, control) => {
+      try { return readText(label, null, control); } catch (e) { return label.innerText; }
+    },
+    slotted: (control, host) => {
+      if (control.getAttribute('role') === 'link') return ofWhole();
+      return slottedText(control, host, () => """
+    + json.dumps(_BASE_CONTROL_SEL)
+    + r""", _RETAIN_WIDTH);
+    },
+    drawn: ofWhole,
+  };
+  const nameNow = () => {
+    if (!el.isConnected) return '';
+    wholeOnly = false;
+    const root = Node.prototype.getRootNode.call(el);
+    const { label } = controlName(el, root.nodeType === 11 ? root.host : null, reads);
+    return wholeOnly ? '' : label.slice(0, _RETAIN_WIDTH);
+  };
+  const held = { name: '', pressed: false, tell: null };
+  held.read = () => {
+    try { held.name = nameNow(); } catch (e) {}
+    return held.name;
+  };
+  // Answers with the name at the next press, or at once when a press came since the last answer.
+  held.nextPress = () => new Promise((resolve) => {
+    held.tell = () => { held.tell = null; held.pressed = false; resolve(held.name); };
+    if (held.pressed) held.tell();
+  });
+  window.__tv3_named = held;
+  window.__tv3_name_hook = window.__tv3_name_hook || ((event) => {
+    const now = window.__tv3_named;
+    if (!now || !event.isTrusted) return;
+    now.read();
+    now.pressed = true;
+    if (now.tell) now.tell();
+  });
+  addEventListener('pointerdown', window.__tv3_name_hook, true);
+  return held;
+}"""
+)
+
+
 # Raw DOM perception: collect visible interactive elements with a stable selector each.
 # Elements without a natural selector get a data-tv3 marker so later actions can target them.
 _OBSERVE_JS_TEMPLATE = (
@@ -13193,7 +13753,6 @@ async (__tv3TextArgs) => {
   // that also holds text fields has an innerText naming every question in it.
   const _NONCHOICE_SEL = 'input:not([type=hidden]):not([type=checkbox]):not([type=radio]),textarea,select,[role=combobox],[role=listbox],[role=spinbutton],[contenteditable]:not([contenteditable="false" i])';
   const _CHOICE_SEL = 'input[type=checkbox],input[type=radio],[role=checkbox],[role=radio],[role=switch]';
-  const _CAPTIONED_CHOICE_SEL = 'input[type=checkbox],input[type=radio],[role=checkbox],[role=radio]';
   const _shownText = """
     + _SHOWN_TEXT_JS
     + r""";
@@ -13951,6 +14510,8 @@ async (__tv3TextArgs) => {
     if (_listedUnder) return _listedUnder.get(n) || [];
     const m = new Map();
     for (const e of els) {
+      // A plain <summary> can hold the very question that the controls beside it answer.
+      if (e.el.localName === 'summary' && !_matches.call(e.el, _qBase)) continue;
       for (let p = _composedParent(e.el); p; p = _composedParent(p)) {
         const l = m.get(p);
         if (l) l.push(e.el); else m.set(p, [e.el]);
@@ -14105,13 +14666,16 @@ async (__tv3TextArgs) => {
     + _pointer_state_js("_RETAIN_WIDTH")
     + r""";
   _pointerState.offscreen = _offscreenMarked;
+  _pointerState.quiet = new Set();
   let pointerListed = 0;
   // Of those, the ones in a component that only a live handle names, and the holders' stand-ins among the rest.
   let handleOnlyListed = 0;
   let heldListed = 0;
-  const linkRootsPast = [0, 0, 0];
+  const linkRootsPast = [0, 0, 0, 0];
   // Anchors listed beside the root that misses them (`extra`).
   let extraListed = 0;
+  // Click targets that show no pointer cursor now (`quiet`).
+  let quietListed = 0;
   // Pointer roots past their room, and those after the control that ended the listing: counted apart from
   // `truncated`, which the budget spends on semantic controls only.
   let pointerCapped = 0;
@@ -14124,6 +14688,9 @@ async (__tv3TextArgs) => {
   // the page a control.
   let addedListed = 0;
   let addedCapped = 0;
+  let summariesCapped = 0;
+  // Plain <summary> elements have a room of their own, and the openers of sections that hold a control go first.
+  const summaryListed = { opener: 0, other: 0 };
   // Roots whose host chain reaches a <form>. `closest` stops at the root it starts in, so a block
   // inside a component cannot see the form its host sits in; this is that answer, carried down.
   const inFormRoots = new Set();
@@ -14792,6 +15359,15 @@ async (__tv3TextArgs) => {
     + r""";
   const _peerSel = (c) => (c.getAttribute('role') === 'link' && !_pointerState.roots.has(c) ? q : _qBase);
   const slottedText = (el, host) => _slottedTextOf(el, host, _peerSel, _RETAIN_WIDTH);
+  const _controlName = """
+    + _CONTROL_NAME_JS
+    + r""";
+  const _nameReads = {
+    label: _labelTextOf,
+    without: _readText,
+    slotted: slottedText,
+    drawn: (el) => _shadowText(el).slice(0, _RETAIN_WIDTH),
+  };
   // Why naturalSelector could not name a control inside a component:
   //   anonymous    -- no id/name/data-testid at all
   //   duplicated   -- has one, but shadow encapsulation lets every instance reuse it, so the
@@ -15031,6 +15607,14 @@ async (__tv3TextArgs) => {
       controlCount++;
     }
   }
+  const openers = new Set();
+  for (const { el: s } of els) {
+    try {
+      if (!_matches.call(s, 'details:not([open]) > summary') || _matches.call(s, _qBase)) continue;
+      if (_pointerState.roots.has(s) || _screen(s, false).why !== null || !Element.prototype.checkVisibility.call(s)) continue;
+      if (_listedIn(_composedParent(s)).some((c) => !Node.prototype.contains.call(s, c))) openers.add(s);
+    } catch (e) { /* unreadable: listed without a place ahead of the others */ }
+  }
   let iconRoom = _ELEMENT_BUDGET - controlCount;
   let iconsListed = 0;
   for (let idx = 0; idx < els.length; idx++) {
@@ -15051,6 +15635,7 @@ async (__tv3TextArgs) => {
     if (iconRoot && iconsListed >= iconRoom) { iconsTruncated++; continue; }
     pointerRoot = _pointerState.roots.has(el) && !iconRoot;
     const extraRoot = pointerRoot && _pointerState.extra.has(el);
+    const quietRoot = pointerRoot && _pointerState.quiet.has(el);
     const heldRoot = pointerRoot && _pointerState.held.has(el);
     const addedRole = !pointerRoot && !iconRoot && !_matches.call(el, _qBase);
     const screened = _screen(el, pointerRoot);
@@ -15066,42 +15651,8 @@ async (__tv3TextArgs) => {
       if (hiddenKept >= 40) { dropped++; continue; }
       hiddenKept++;
     }
-    // Tree-scoped for the same reason as _VISIBLE_PROXY_JS: the shadow walk feeds this loop
-    // elements whose label id lives in their own root, not in the document.
-    let lbRoot = null;
-    try { lbRoot = Node.prototype.getRootNode.call(el); } catch (e) { lbRoot = null; }
-    const byId = (attr) => {
-      const id = el.getAttribute(attr);
-      const n = id ? _byId(lbRoot, String(id).trim().split(/\s+/)[0]) : null;
-      return n ? _labelText(n) : '';
-    };
-    // The name the page gives the control, placeholder excluded: a placeholder is a hint shared by
-    // every field of a template, not a name, so it does not count as one below.
-    let strongLabel = (el.getAttribute('aria-label') || '').trim();
-    let namedBy = null;
-    if (!strongLabel && el.labels) {
-      for (const l of el.labels) {
-        // A dropdown inside its own label is named by the label's words, not by its options.
-        const wraps = el.tagName === 'SELECT' && Node.prototype.contains.call(l, el) && !_qsa.call(l, 'slot').length;
-        strongLabel = wraps ? (_readText(l, el) || '').trim() : _labelTextOf(l);
-        namedBy = l;
-        if (strongLabel) break;
-      }
-    }
-    if (!strongLabel) strongLabel = byId('aria-labelledby');
-    const boundName = strongLabel;
-    let slottedName = false;
-    if (!strongLabel) {
-      strongLabel = (el.innerText || '').trim();
-      namedBy = strongLabel ? el : null;
-    }
-    if (!strongLabel && host) { strongLabel = slottedText(el, host); slottedName = !!strongLabel; }
-    const pageName = strongLabel;
-    // A radio or checkbox component may draw its caption in its own shadow root, where innerText does
-    // not reach. A switch's drawn text is its state ('Off'), and a title outranks a drawn caption.
-    if (!strongLabel && _matches.call(el, _CAPTIONED_CHOICE_SEL) && !(el.getAttribute('title') || '').trim()) {
-      try { strongLabel = _shadowText(el).slice(0, _RETAIN_WIDTH); } catch (e) { strongLabel = ''; }
-    }
+    const name = _controlName(el, host, _nameReads);
+    const { strongLabel, namedBy, boundName, slottedName, pageName, secretValue, placeholder, textById } = name;
     // A skinned native is exempt: the zero-rect carve-out above already established that the page
     // draws a visible proxy for it and that the tools drive it directly, which is the opposite
     // finding to this one.
@@ -15135,13 +15686,19 @@ async (__tv3TextArgs) => {
     }
     if (offScreen) { offScreenMarkedDropped++; continue; }
     // Counted per rank, so an early root of a later rank never costs a plain one its place; the ranks share out the room below.
-    const rank = extraRoot ? 2 : heldRoot ? 1 : 0;
-    const rankListed = [pointerListed - heldListed - handleOnlyListed, heldListed, extraListed][rank];
+    const rank = quietRoot ? 3 : extraRoot ? 2 : heldRoot ? 1 : 0;
+    const rankListed = [pointerListed - heldListed - handleOnlyListed, heldListed, extraListed, quietListed][rank];
     const rootRoom = Math.max(_POINTER_ROOT_CAP, _ELEMENT_BUDGET - semanticListed - iconsListed);
     // As many role=link ones past their room are recorded as may still get a place among the page's role=link elements.
     if (pointerRoot && rankListed >= rootRoom
       && (!_matches.call(el, q) || linkRootsPast[rank]++ >= _POINTER_ROOT_CAP)) { pointerCapped++; continue; }
-    if (addedRole && addedListed >= _POINTER_ROOT_CAP) { addedCapped++; continue; }
+    const summaryKind = !addedRole || el.localName !== 'summary' ? null : openers.has(el) ? 'opener' : 'other';
+    // One inside a closed section has no name to read and nothing to open until that section is.
+    if (summaryKind && !Element.prototype.checkVisibility.call(el)) continue;
+    const addedFull = summaryKind === 'other'
+      ? summaryListed.other >= _POINTER_ROOT_CAP - Math.min(openers.size, _POINTER_ROOT_CAP)
+      : (summaryKind ? summaryListed.opener : addedListed) >= _POINTER_ROOT_CAP;
+    if (addedRole && addedFull) { if (summaryKind) summariesCapped++; else addedCapped++; continue; }
     let selector = naturalSelector(el);
     let bind = '';
     let handleOnly = false;
@@ -15180,13 +15737,7 @@ async (__tv3TextArgs) => {
         }
       }
     }
-    const secretValue = _fieldSecret(el);
-    // The placeholder ranks below every real name (strongLabel already starts with aria-label) and
-    // travels separately as a hint: a format placeholder ('dd/mm/yyyy') is what makes the value typeable.
-    const placeholder = (secretValue ? otpSafeInputAttribute(el, 'placeholder', el.getAttribute('placeholder')) || '' : el.getAttribute('placeholder') || '').trim();
-    let label = strongLabel || placeholder;
-    if (!label) label = (secretValue ? '' : el.value || '').trim();
-    if (!label) label = (el.getAttribute('title') || '').trim();
+    let label = name.label;
     if (!label && (pointerRoot || iconRoot)) label = _pointerState.roots.get(el) || '';
     const role = el.getAttribute('role');
     // el.type is only trustworthy where the UA normalises it to a known keyword. On INPUT, BUTTON
@@ -15202,9 +15753,11 @@ async (__tv3TextArgs) => {
     if (bind) rec.bind = bind;
     if (pointerRoot) rec.pointerRoot = true;
     if (addedRole) rec.addedRole = true;
+    if (summaryKind === 'opener') rec.opener = true;
     if (iconRoot) rec.icon = true;
     if (heldRoot) rec.pointerHeld = true;
     if (extraRoot) rec.pointerExtra = true;
+    if (quietRoot) rec.pointerQuiet = true;
     if (handleOnly) rec.pointerHandleOnly = true;
     if (placeholder && placeholder !== label) rec.placeholder = placeholder.slice(0, _RETAIN_WIDTH);
     const shows = _shownText(el, label);
@@ -15293,7 +15846,7 @@ async (__tv3TextArgs) => {
       const ownGroup = !takesValue ? '' : isToggle ? _toggleQuestion(el) : _groupText(el, isChoice);
       // Every member keeps its group's question, though the digest prints it on the first member only.
       if ((isChoice || isToggle) && ownGroup) rec.question = ownGroup.slice(0, _RETAIN_WIDTH);
-      const gtFull = (ownGroup || byId('aria-describedby')).slice(0, _RETAIN_WIDTH);
+      const gtFull = (ownGroup || textById('aria-describedby')).slice(0, _RETAIN_WIDTH);
       const gt = gtFull.slice(0, 200);
       // A slotted caption is compared at the 140 width it used to be stored at. A drawn shadow caption
       // is not compared at all: it must not hide a group text the page declared.
@@ -15403,14 +15956,16 @@ async (__tv3TextArgs) => {
     // _resolve_ref, which requires the element the record NAMES to be the one carrying the act token.
     rec[__OBSERVE_EL_KEY__] = el;
     out.push(rec);
-    if (extraRoot) extraListed++;
+    if (quietRoot) quietListed++;
+    else if (extraRoot) extraListed++;
     else if (pointerRoot) {
       pointerListed++;
       if (handleOnly) handleOnlyListed++;
       else if (heldRoot) heldListed++;
     }
     if (iconRoot) iconsListed++;
-    if (addedRole) addedListed++;
+    if (summaryKind) summaryListed[summaryKind]++;
+    else if (addedRole) addedListed++;
     elOfRec.set(rec, el);
     stampOfRec.set(rec, { fp: fingerprint(el), anchor: lastAnchor && lastAnchor.sel === selector ? lastAnchor : null });
     i++;
@@ -15431,7 +15986,7 @@ async (__tv3TextArgs) => {
             else pointerCapped++;
             continue;
           }
-          if (!_matches.call(els[k].el, _qBase)) { addedCapped++; continue; }
+          if (!_matches.call(els[k].el, _qBase)) { if (els[k].el.localName === 'summary') summariesCapped++; else addedCapped++; continue; }
           truncated++;
           if (els[k].host) truncatedInComponents++;
           if (_inOpenModal(els[k].el)) modalTruncated++;
@@ -15514,6 +16069,9 @@ async (__tv3TextArgs) => {
       }
     } catch (e) { mutated = true; }
   }
+  const _foldOf = """
+    + _FOLD_JS
+    + r""";
   const droppedStillLive = [];
   for (let k = out.length - 1; k >= 0; k--) {
     const rec = out[k];
@@ -15565,6 +16123,10 @@ async (__tv3TextArgs) => {
         if (now) rec.a11yRemoved = now; else delete rec.a11yRemoved;
       }
       try {
+        const fold = _foldOf(el);
+        if (fold !== 'none') rec.folded = fold;
+      } catch (e) { /* none */ }
+      try {
         if (el.matches(':disabled') || String(el.getAttribute('aria-disabled')).toLowerCase() === 'true') rec.disabled = true;
         else delete rec.disabled;
       } catch (e) { delete rec.disabled; }
@@ -15579,7 +16141,7 @@ async (__tv3TextArgs) => {
     if (r.pointerRoot) (r.pointerExtra ? extraRecs : rootRecs).push(r);
     else if (!r.addedRole) roomForRoots--;
   }
-  const rankOf = (r) => (r.pointerHandleOnly ? 2 : 0) + (r.pointerHeld ? 1 : 0);
+  const rankOf = (r) => (r.pointerQuiet ? 4 : 0) + (r.pointerHandleOnly ? 2 : 0) + (r.pointerHeld ? 1 : 0);
   for (const recs of [rootRecs, extraRecs]) recs.sort((a, b) => rankOf(a) - rankOf(b));
   // A role=link one is left to the page-wide limit, which gives it a place the page's role=link elements leave.
   let linksPast = 0;
@@ -15592,7 +16154,7 @@ async (__tv3TextArgs) => {
   // Merging the frames can still cut a root past the minimum or of the last rank, so its line never takes the place of a
   // message or of the words that tell another line apart.
   const lateRoots = new Set([...rootRecs.slice(_POINTER_ROOT_CAP), ...extraRecs.slice(_POINTER_ROOT_CAP)]);
-  for (const r of out) if (r.pointerHandleOnly) lateRoots.add(r);
+  for (const r of out) if (r.pointerHandleOnly || r.pointerQuiet) lateRoots.add(r);
   // The field census, built here and not earlier: from the records that SURVIVED the sweep, and from
   // each one's parent read now. A registry built while records were made answers about the page as it
   // was before the observer drain, so a field the page moved into a box afterwards goes uncounted and
@@ -15678,16 +16240,20 @@ async (__tv3TextArgs) => {
     if (members) members.push(el); else unitMembers.set(us[0], [el]);
   }
   // A wider unit is kept only while it holds this one row: one that holds a second row is the list, and its text
-  // is mostly the neighbours'.
+  // is mostly the neighbours'. A row known only by its `quiet` targets never costs another control its wider text.
+  const isQuiet = (el) => _pointerState.quiet.has(el);
   const rowsUnder = new Map();
-  for (const first of unitMembers.keys()) {
+  const plainRowsUnder = new Map();
+  for (const [first, members] of unitMembers) {
+    const counts = members.every(isQuiet) ? [rowsUnder] : [rowsUnder, plainRowsUnder];
     let a = first;
-    for (let d = 0; d < 10 && a; d++, a = _parentOf.call(a)) rowsUnder.set(a, (rowsUnder.get(a) || 0) + 1);
+    for (let d = 0; d < 10 && a; d++, a = _parentOf.call(a)) for (const c of counts) c.set(a, (c.get(a) || 0) + 1);
   }
   const byUnit = new Map();
   for (const [el, us] of unitsOfEl) {
     let keep = 1;
-    while (keep < us.length && (rowsUnder.get(us[keep]) || 0) <= 1) keep++;
+    const rows = isQuiet(el) ? rowsUnder : plainRowsUnder;
+    while (keep < us.length && (rows.get(us[keep]) || 0) <= 1) keep++;
     const kept = us.slice(0, keep);
     unitsOfEl.set(el, kept);
     // Counted within the widest unit printed, so `nth=` and the widest `in=` describe the same box.
@@ -15728,7 +16294,7 @@ async (__tv3TextArgs) => {
     } else if (kindOf(rec) && rec.label && out.some((o) => o !== rec && o.label === rec.label && alike(o, rec))) {
       try {
         const holds = (w, o) => Node.prototype.contains.call(w, elOfRec.get(o) || null);
-        const same = out.filter((o) => o !== rec && o.label === rec.label);
+        const same = out.filter((o) => o !== rec && o.label === rec.label && (rec.pointerQuiet || !o.pointerQuiet));
         const row = _closest.call(el, _ROW);
         const caption = _normText(rec.label.replace(_INVISIBLE_MARKS, ''));
         // The boxes around a control that say more than the caption.
@@ -16080,7 +16646,7 @@ async (__tv3TextArgs) => {
       const up = _layoutParentOf(el);
       const at = up ? placeOf(up) : {};
       const is = (sel) => _matches.call(el, sel);
-      const control = at.control || is(q) || (is('label') && !!el.control);
+      const control = at.control || (is(q) && !is('summary')) || (is('label') && !!el.control);
       return {
         control,
         // Listed as a control, or a drawing's label: no line of its own, but part of the line around it.
@@ -16138,6 +16704,8 @@ async (__tv3TextArgs) => {
     const lines = texts.map(low);
     const said = new Set(lines);
     for (const r of out) {
+      // Merging the frames can still cut this line, so it never stands for a text.
+      if (r.pointerQuiet) continue;
       const el = elOfRec.get(r);
       const command = _isCommandControl(el) || _matches.call(el, '[role=button],[role=tab],[role^=menuitem]');
       if (!command || !placeOf(el).partOnly) for (const t of [(r.label || '').slice(0, 140), r.shows, r.drawn]) said.add(low(t));
@@ -16204,7 +16772,7 @@ async (__tv3TextArgs) => {
       // A control's text stands in its own line, or in the note on those not listed. The line of another region that
       // takes clicks shows only how its text begins, and one past the element limit has no line.
       const listed = new Set(out.map((r) => elOfRec.get(r)));
-      const takesClicks = (el) => _pointerState.roots.has(el) && _lineText(el).length <= 300;
+      const takesClicks = (el) => _pointerState.roots.has(el) && !_pointerState.quiet.has(el) && _lineText(el).length <= 300;
       const inListed = _memo((el) => !!el && (placeOf(el).control || inListed(_layoutParentOf(el))
         || (listed.has(el) && takesClicks(el))));
       const overflowIs = (kind) => [html, document.body].some((el) => el && kind.test(styleOf(el).overflowY));
@@ -16646,7 +17214,7 @@ async (__tv3TextArgs) => {
   } catch (e) { /* a count the page broke is not worth the reading */ }
   let readyState = '';
   try { readyState = String(_getter(Document.prototype, 'readyState').call(document)); } catch (e) { readyState = ''; }
-  const payload = _ownStringify({ unshownErrors: unshownErrors, unshownScanFailed: unshownScanFailed, textDelta: textDelta, refsFresh: refsFresh, unnamedNotIcon: _pointerState.notIcon, flutter: __OBSERVE_FLUTTER__, url: location.href, title: document.title, text: texts, textFull: texts.map((t) => { const f = fullText.get(t); return f && f !== t ? f : null; }), shortText: shortTexts, onScreenTexts: onScreenTexts, drawnTexts: drawnTexts, shortTextTruncated: shortTextFull, moreTexts: moreTexts, moreTextChars: moreTextChars, textTruncated: textFull, textDropped: textDropped, iframes: iframeInfo, frameCensus: frameCensus, dropped: dropped, truncated: truncated, iconsTruncated: iconsTruncated + _pointerState.iconOverflow, truncatedInComponents: truncatedInComponents, addedCapped: addedCapped, pointerCapped: pointerCapped, pointerTruncated: pointerTruncated, pointerDropped: pointerDropped, pointerListed: pointerListed, pointerScanStopped: _pointerState.scanStopped ? 1 : 0, pointerScanFailed: _pointerState.scanFailed ? 1 : 0, unreadableRoot: sawUnreadableRoot, undiscoveredRoots: undiscoveredRoots, rootCount: allRoots.length - 1, hiddenListed: hiddenListed, hiddenDropped: hiddenDropped, hiddenDroppedOffCanvas: hiddenDroppedOffCanvas, hiddenDroppedVisibility: hiddenDroppedVisibility, hiddenDroppedZeroRect: hiddenDroppedZeroRect, hiddenDroppedOffViewport: hiddenDroppedOffViewport, offViewportUnreachableUnnamed: offViewportUnreachableUnnamed, offViewportUnnamedHostExempt: offViewportUnnamedHostExempt, phantomDropped: phantomDropped, offScreenMarkedDropped: offScreenMarkedDropped, markersMinted: markersWritten, markersReused: markersReused, pageMutated: mutated, modalOpen: modalOpen, modalListed: modalListed, modalTruncated: modalTruncated, readyState: readyState, elements: out });
+  const payload = _ownStringify({ unshownErrors: unshownErrors, unshownScanFailed: unshownScanFailed, textDelta: textDelta, refsFresh: refsFresh, unnamedNotIcon: _pointerState.notIcon, flutter: __OBSERVE_FLUTTER__, url: location.href, title: document.title, text: texts, textFull: texts.map((t) => { const f = fullText.get(t); return f && f !== t ? f : null; }), shortText: shortTexts, onScreenTexts: onScreenTexts, drawnTexts: drawnTexts, shortTextTruncated: shortTextFull, moreTexts: moreTexts, moreTextChars: moreTextChars, textTruncated: textFull, textDropped: textDropped, iframes: iframeInfo, frameCensus: frameCensus, dropped: dropped, truncated: truncated, iconsTruncated: iconsTruncated + _pointerState.iconOverflow, truncatedInComponents: truncatedInComponents, addedCapped: addedCapped, summariesCapped: summariesCapped, pointerCapped: pointerCapped, pointerTruncated: pointerTruncated, pointerDropped: pointerDropped, pointerListed: pointerListed, pointerScanStopped: _pointerState.scanStopped ? 1 : 0, pointerScanFailed: _pointerState.scanFailed ? 1 : 0, unreadableRoot: sawUnreadableRoot, undiscoveredRoots: undiscoveredRoots, rootCount: allRoots.length - 1, hiddenListed: hiddenListed, hiddenDropped: hiddenDropped, hiddenDroppedOffCanvas: hiddenDroppedOffCanvas, hiddenDroppedVisibility: hiddenDroppedVisibility, hiddenDroppedZeroRect: hiddenDroppedZeroRect, hiddenDroppedOffViewport: hiddenDroppedOffViewport, offViewportUnreachableUnnamed: offViewportUnreachableUnnamed, offViewportUnnamedHostExempt: offViewportUnnamedHostExempt, phantomDropped: phantomDropped, offScreenMarkedDropped: offScreenMarkedDropped, markersMinted: markersWritten, markersReused: markersReused, pageMutated: mutated, modalOpen: modalOpen, modalListed: modalListed, modalTruncated: modalTruncated, readyState: readyState, elements: out });
   return __OBSERVE_RETURN__;
 }
 """
@@ -16666,7 +17234,7 @@ def _observe_js_returning(expression: str, retain_width: int, may_mark: bool = T
         .replace("__OBSERVE_HIDES_VALUES__", json.dumps(hides_values), 1)
         .replace("__OBSERVE_MORE_TEXT_MAX_CHARS__", str(OBSERVE_MORE_TEXT_MAX_CHARS), 1)
         .replace("__OBSERVE_BASE_SEL__", _control_selector(_BASE_ROLES), 1)
-        .replace("__OBSERVE_CONTROL_SEL__", _control_selector(roles), 1)
+        .replace("__OBSERVE_CONTROL_SEL__", "summary," + _control_selector(roles), 1)
         .replace("__OBSERVE_RETURN__", expression, 1)
         .replace("__OBSERVE_EL_KEY__", key)
         .replace("__OBSERVE_TEXT_DELTA__", _OBSERVE_TEXT_DELTA_JS, 1)
@@ -16690,6 +17258,17 @@ def observe_handles_js(
     return _observe_js_returning(
         "{ json: payload, els: outEls, frames: frameEls }", retain_width, may_mark, hides_values
     )
+
+
+def _menu_rows_shown(rows: list[dict[str, Any]]) -> int:
+    """How many rows a list of menu numbers prints: 15, and on to about as many as the text delta of the same result names.
+    From a name without a number the model counts on, and often clicks a neighbour."""
+    used = 0
+    for i, row in enumerate(rows):
+        used += len(str(row.get("text") or "")) + 3
+        if i >= 15 and used > _TEXT_DELTA_MAX_CHARS:
+            return i
+    return len(rows)
 
 
 def _menu_mark_parts(options: list[dict[str, Any]], cap: int, text_cap: int = _MENU_ROW_TEXT_MAX) -> list[str]:
@@ -16724,20 +17303,18 @@ def _menu_note_fields(found: dict[str, Any]) -> dict[str, Any]:
 
 def _menu_open_note(found: dict[str, Any], selector: str, *, clicked_row: bool = False) -> str:
     count = int(found.get("count") or 0)
-    parts = _menu_mark_parts(found.get("options") or [], 15)
+    options = found.get("options") or []
+    parts = _menu_mark_parts(options, _menu_rows_shown(options))
     overflow = f" (+{count - len(parts)} more — re-observe for the full list)" if count > len(parts) else ""
-    # Naming the raw selector would contradict the next sentence when the caller IS a menu row:
-    # this note has just renumbered every data-tv3-menu, so the selector clicked to get here is one
-    # of the ones it is about to declare stale.
+    # A clicked menu row has usually left with its list, so its selector may name nothing now.
     closer = "the row you just clicked" if clicked_row else selector
     declared = found.get("declared")
-    stale = "any data-tv3-menu selector from an earlier result now points at a different row or at nothing."
     if found.get("whole") is False:
         # A fragment listed as an option is a false list, and the count is the fragments', so neither is shown.
         return (
             "This click opened a menu, but its options could not be read as whole rows, so they are not "
             f"listed here. Re-observe to read them before picking one; clicking {closer} again or elsewhere "
-            f"closes the menu, and {stale} Opening a menu does not oblige a pick."
+            "closes the menu. Opening a menu does not oblige a pick."
         )
     if isinstance(declared, int) and not isinstance(declared, bool) and declared > count:
         overflow += f" (the list declares {declared} options; {count} are listed)"
@@ -16745,16 +17322,46 @@ def _menu_open_note(found: dict[str, Any], selector: str, *, clicked_row: bool =
         f"This click opened a menu of {count} options: {'; '.join(parts)}{overflow}. To select one, click "
         f'its [data-tv3-menu="N"] selector, as your next action if you mean to pick: clicking {closer} again or '
         f"elsewhere, or a page change, closes the menu and destroys these options. Opening a menu does not oblige a "
-        f"pick: if none of them should be chosen, leave it without selecting. These numbers are freshly assigned: "
-        f"{stale}"
+        "pick: if none of them should be chosen, leave it without selecting."
     )
 
 
-async def _categories_note(page: Any, selector: str, *, earlier_note: str = "", limit: int = 8) -> str | None:
+class _MenuRowNumbers:
+    """Hands out the numbers of listed menu rows, across every page and frame of the run."""
+
+    def __init__(self) -> None:
+        # The lowest number no listing has used yet.
+        self.next = 1
+        # The new text of rows that changed since they were listed, as the model was told it: it may still want that row.
+        self.told: dict[int, dict[str, str]] = {}
+        # The first number of a row whose list a click on it drew again: the repeat count goes on under it.
+        self._first_numbers: dict[int, int] = {}
+
+    async def list_rows(self, page: Any, script: str, arg: dict[str, Any]) -> Any:
+        found = await page.evaluate(script, {**arg, "next": self.next})
+        if isinstance(found, dict) and isinstance(found.get("next"), int):
+            self.next = max(self.next, found["next"])
+            self.told.clear()
+            if found.get("shift"):
+                rows = range(found["next"] - found["tagged"], found["next"])
+                self._first_numbers.update({n: n - found["shift"] for n in rows})
+        return found
+
+    def repeat_args(self, args: dict[str, Any]) -> dict[str, Any]:
+        selector = str(args.get("selector") or "").strip()
+        if not _NUMBERED_MENU_SELECTOR_RE.match(selector):
+            return args
+        number = int(re.findall(r"\d+", selector)[-1])
+        return {**args, "selector": f'[data-tv3-menu="{self._first_numbers.get(number, number)}"]'}
+
+
+async def _categories_note(
+    page: Any, selector: str, numbers: _MenuRowNumbers, *, earlier_note: str = "", limit: int = 8
+) -> str | None:
     # Enrichment for the typeahead no-match path only: never lets the classifier's own failure become
     # the tool's failure, since a crash here would replace a real (if unhelpful) error with a worse one.
     try:
-        found = await page.evaluate(_FIND_CATEGORIES_JS, {"field": selector, "max": limit})
+        found = await numbers.list_rows(page, _FIND_CATEGORIES_JS, {"field": selector, "max": limit})
     except Exception:
         return None
     if not found or not found.get("count"):
@@ -16773,14 +17380,15 @@ async def _categories_note(page: Any, selector: str, *, earlier_note: str = "", 
     )
     return (
         "Some rows near this field carry an expand affordance and may be categories whose options are "
-        f"nested rather than shown in the flat list: {items}.{partial}{advice} These numbers are freshly assigned and "
-        "change whenever the list re-renders: act on the newest data-tv3-menu list, not an earlier one."
+        f"nested rather than shown in the flat list: {items}.{partial}{advice}"
     )
 
 
-async def _categories_among(page: Any, selector: str, rows: list[dict[str, Any]]) -> str | None:
+async def _categories_among(
+    page: Any, selector: str, rows: list[dict[str, Any]], numbers: _MenuRowNumbers
+) -> str | None:
     """The note on category rows, when at least one of `rows` is such a row."""
-    note = await _categories_note(page, selector, limit=15)
+    note = await _categories_note(page, selector, numbers, limit=15)
     if note is None:
         return None
     try:
@@ -17738,6 +18346,10 @@ class _PageState:
     # Whether any run's browser tools already tried to follow this page's documents. Set before the attempt, so a later
     # run on the same page treats the events it missed in between as a gap rather than starting fresh.
     provenance_attempted: bool = False
+    # Addresses without their `#` part that a url-less navigate loaded while their query was hidden, so it stays hidden.
+    loaded_again: set[str] = dataclasses.field(default_factory=set)
+    # The address `_load_again` last failed to load. The error page it left has lost the `#` part.
+    failed_to_load_again: str = ""
     frame_work: dict[str, Any] = dataclasses.field(default_factory=lambda: {"submitted": {}, "documents": {}})
 
 
@@ -17855,6 +18467,10 @@ async def _isolated_world(page: Any, *, fresh: bool = False) -> tuple[Any, int] 
             # instead, which is what keeps a framed probe ISOLATED rather than dropping it into a realm
             # the page can patch.
             state["session"] = await _page_cdp_session(_realm_page(page))
+        except asyncio.CancelledError:
+            # A caller's time limit says nothing about whether the page has a session.
+            page_state.worlds.pop(page, None)
+            raise
         except Exception:
             LOG.debug("taskv3 probe isolation unavailable, falling back to the realm's own", exc_info=True)
     if state["session"] is None:
@@ -17952,6 +18568,78 @@ async def _evaluate_isolated(page: Any, js: str, selector: str) -> Any | None:
         returned = result.get("result")
         return returned.get("value") if isinstance(returned, dict) else None
     return None
+
+
+@contextlib.asynccontextmanager
+async def _load_again(
+    page: Any, last_check: Callable[[], Awaitable[None]]
+) -> AsyncIterator[Callable[..., Awaitable[Response | None]]]:
+    """A `page.goto` for the address the tab is already on, or failed to reach. The real one loads nothing if that has a
+    `#` part and rewrites the history entry that shows a next block a form's query; `page.reload` posts a form again."""
+    # Its own session, which takes the script below with it. Open until the caller is done, for a certificate retry.
+    session: Any = None
+    responses: list[Response] = []
+    landed = asyncio.Event()
+
+    def answered(response: Response) -> None:
+        if response.request.is_navigation_request() and response.request.frame == page.main_frame:
+            responses.append(response)
+
+    def navigated(frame: Frame) -> None:
+        # The old page can still move its own address before the answer comes.
+        if responses and frame == page.main_frame:
+            landed.set()
+
+    async def load(url: str, *, timeout: float, wait_until: Literal["commit"]) -> Response | None:
+        nonlocal session
+        address, _, fragment = url.partition("#")
+        try:
+            async with asyncio.timeout(timeout / 1000):
+                session = await page.context.new_cdp_session(page)
+                if fragment:
+                    # Before the page's own scripts run, which may choose what to show by the `#` part. A page that this
+                    # one forwards to has a referrer, and the error page must keep the address the browser gave it.
+                    source = (
+                        "if (window === top && location.protocol.startsWith('http') && !document.referrer && "
+                        f"!location.hash) history.replaceState(null, '', {json.dumps('#' + fragment)})"
+                    )
+                    await session.send("Page.enable")
+                    await session.send(
+                        "Page.addScriptToEvaluateOnNewDocument", {"source": source, "worldName": "tv3-probe"}
+                    )
+                # Nothing may come between this and the load, or what the page does meanwhile is thrown away unseen.
+                await last_check()
+                responses.clear()
+                landed.clear()
+                reply = await session.send("Page.navigate", {"url": address, "transitionType": "reload"})
+                if reply.get("isDownload"):
+                    raise DriverError("Page.goto: Download is starting")
+                if reply.get("errorText"):
+                    raise DriverError(f"Page.goto: {reply['errorText']}")
+            # The browser replies when the new page is there; the driver hears of it on another session, or not at all.
+            with contextlib.suppress(TimeoutError):
+                async with asyncio.timeout(_DISPLAY_IDENTITY_SECONDS):
+                    await landed.wait()
+        except TimeoutError:
+            # Otherwise the page could still arrive after the model was told that it did not.
+            with contextlib.suppress(Exception):
+                async with asyncio.timeout(_DISPLAY_IDENTITY_SECONDS):
+                    if session is not None:
+                        await session.send("Page.stopLoading")
+            raise DriverError(f"Page.goto: Timeout {timeout:.0f}ms exceeded.") from None
+        return responses[-1] if responses else None
+
+    page.on("response", answered)
+    page.on("framenavigated", navigated)
+    try:
+        yield load
+    finally:
+        page.remove_listener("response", answered)
+        page.remove_listener("framenavigated", navigated)
+        if session is not None:
+            with contextlib.suppress(Exception):
+                async with asyncio.timeout(_DISPLAY_IDENTITY_SECONDS):
+                    await session.detach()
 
 
 # The stamp a finder leaves on its matched row is a DOM attribute the page can move, so the node that
@@ -18395,9 +19083,74 @@ class _ChoicePick:
 # Set by the click echo for one call when observe grouped choices; the click path records the grouped choice control
 # its target acts on, read before the click.
 _CLICK_CHOICE_PICK: ContextVar[list[_ChoicePick | None] | None] = ContextVar("taskv3_click_choice_pick", default=None)
-# Set by the click echo for one call: names the clicked control as the latest observe did, with the ref used. Called
-# once the ref is resolved, since a control found again on a rebuilt page may sit in another row.
-_CLICK_TARGET_NAME: ContextVar[Callable[[], str] | None] = ContextVar("taskv3_click_target_name", default=None)
+
+# Lets go of the control too, so that later presses on the page do not read it again.
+_HELD_NAME_JS = """(held) => {
+  if (window.__tv3_named === held) window.__tv3_named = null;
+  return held.name;
+}"""
+
+
+class _NameAtPress:
+    """The name of a control observe listed, as it reads when it is pressed. ``describe`` turns it into the words of the
+    click result, and gets '' where it could not be read."""
+
+    def __init__(self, entry: dict[str, Any], width: int, describe: Callable[[str], str]) -> None:
+        self._entry = entry
+        self._width = width
+        self._describe = describe
+        self._held: JSHandle | None = None
+        self._name = ""
+        self._presses: asyncio.Task[None] | None = None
+
+    async def hold(self) -> None:
+        """Call right before the press."""
+        try:
+            handle: ElementHandle = self._entry["handle"]
+            held: JSHandle = await asyncio.wait_for(
+                cancellable_driver_call(lambda: handle.evaluate_handle(_HOLD_CONTROL_NAME_JS, self._width)),
+                _TARGET_NAME_TIMEOUT_SECONDS,
+            )
+        except Exception:
+            LOG.debug("taskv3 could not read a control's name before its click", exc_info=True)
+            return
+        # Asked for before the press, so the page has answered by the time the press can replace it.
+        self._held, self._presses = held, asyncio.create_task(self._follow_presses(held))
+
+    async def _follow_presses(self, held: JSHandle) -> None:
+        # The driver can send a blocked press again, so the last one counts.
+        while True:
+            self._name = await held.evaluate("(held) => held.nextPress()")
+
+    async def read_before_toggle(self) -> None:
+        """Call right before a toggle by script, which sends no press."""
+        if (held := self._held) is not None:
+            with contextlib.suppress(Exception):
+                self._name = await asyncio.wait_for(
+                    cancellable_driver_call(lambda: held.evaluate("(held) => held.read()")),
+                    _TARGET_NAME_TIMEOUT_SECONDS,
+                )
+
+    async def described(self) -> str:
+        if (held := self._held) is not None:
+            # Where the press replaced the document, the name its last press sent stands.
+            with contextlib.suppress(Exception):
+                self._name = await asyncio.wait_for(
+                    cancellable_driver_call(lambda: held.evaluate(_HELD_NAME_JS)), _TARGET_NAME_TIMEOUT_SECONDS
+                )
+        return self._describe(str(self._name))
+
+    async def release(self) -> None:
+        if self._presses is not None:
+            self._presses.cancel()
+            await asyncio.gather(self._presses, return_exceptions=True)
+        if self._held is not None:
+            with contextlib.suppress(Exception):
+                await self._held.dispose()
+
+
+# Set by the click echo for one call by ref.
+_CLICK_NAME_AT_PRESS: ContextVar[_NameAtPress | None] = ContextVar("taskv3_click_name_at_press", default=None)
 
 
 class _RealmChangedDuringRead(Exception):
@@ -18495,6 +19248,7 @@ _OBSERVE_SUMMED_KEYS = (
     "pointerCapped",
     "pointerTruncated",
     "addedCapped",
+    "summariesCapped",
     "pointerDropped",
     "pointerListed",
     "pointerScanStopped",
@@ -18532,6 +19286,16 @@ OBSERVE_MERGED_SHORT_TEXT_MAX_CHARS = 1_800
 
 def _short_text_chars(texts: Iterable[str]) -> int:
     return sum(min(len(" ".join(t.split())), OBSERVE_DISPLAY_WIDTHS["text"]) for t in texts)
+
+
+def _is_added_summary(e: Mapping[str, Any]) -> bool:
+    return bool(e.get("addedRole")) and e.get("tag") == "summary"
+
+
+def _link_room(elements: Iterable[Mapping[str, Any]]) -> int:
+    return max(
+        0, OBSERVE_POINTER_ROOT_CAP - sum(1 for e in elements if e.get("addedRole") and not _is_added_summary(e))
+    )
 
 
 def _counts_against_element_budget(e: Mapping[str, Any]) -> bool:
@@ -18586,12 +19350,12 @@ def _merge_realm(into: dict[str, Any], other: dict[str, Any]) -> list[int]:
     elements = into.setdefault("elements", [])
     incoming = other.get("elements") or []
     room = max(0, OBSERVE_MERGED_ELEMENT_MAX - sum(map(_counts_against_element_budget, elements)))
-    link_room = max(0, OBSERVE_POINTER_ROOT_CAP - sum(1 for e in elements if e.get("addedRole")))
+    link_room = _link_room(elements)
     kept: list[int] = []
     link_over_cap = 0
     over_page_cap = 0
     for i, e in enumerate(incoming):
-        if e.get("pointerRoot") or e.get("icon"):
+        if e.get("pointerRoot") or e.get("icon") or _is_added_summary(e):
             pass  # Limited by _limit_roots_and_icons_page_wide: a later frame's controls come first.
         elif e.get("addedRole"):
             if link_room == 0:
@@ -18645,10 +19409,11 @@ def _merge_realm(into: dict[str, Any], other: dict[str, Any]) -> list[int]:
 
 def _ranked_pointer_roots(elements: list[dict[str, Any]]) -> tuple[list[int], list[int]]:
     """Indices of the pointer roots, and of the anchors listed beside a root that misses them, in the order they get a
-    place: plain ones first, then holders' stand-ins, then a component's that only a live handle names."""
+    place: plain ones first, then holders' stand-ins, then a component's that only a live handle names. Click targets
+    that show no pointer cursor now come after all of those anchors."""
     ranked = sorted(
         (i for i, e in enumerate(elements) if e.get("pointerRoot")),
-        key=lambda i: (bool(elements[i].get("pointerHandleOnly")), bool(elements[i].get("pointerHeld"))),
+        key=lambda i: tuple(bool(elements[i].get(k)) for k in ("pointerQuiet", "pointerHandleOnly", "pointerHeld")),
     )
     return (
         [i for i in ranked if not elements[i].get("pointerExtra")],
@@ -18659,7 +19424,8 @@ def _ranked_pointer_roots(elements: list[dict[str, Any]]) -> tuple[list[int], li
 def _limit_roots_and_icons_page_wide(data: dict[str, Any]) -> list[int]:
     """Give icons the page-wide element budget left after every control, pointer roots what icons then leave, and the
     anchors beside them what is left after that, the last two never less than their minimum. A role=link one past that
-    room takes a place the page's other role=link elements leave. Returns the kept indices."""
+    room takes a place the page's other role=link elements leave. Plain <summary> elements have a cap of their own, and
+    the openers of closed sections that hold a control go first. Returns the kept indices."""
     elements = data.get("elements") or []
     left_for_icons = max(0, OBSERVE_MERGED_ELEMENT_MAX - sum(map(_counts_against_element_budget, elements)))
     icons = [i for i, e in enumerate(elements) if e.get("icon")]
@@ -18668,17 +19434,20 @@ def _limit_roots_and_icons_page_wide(data: dict[str, Any]) -> list[int]:
     icons_over = icons[left_for_icons:]
     roots_past = roots[max(OBSERVE_POINTER_ROOT_CAP, left_for_roots) :]
     past = [*roots_past, *extras[max(OBSERVE_POINTER_ROOT_CAP, left_for_roots - len(roots)) :]]
-    link_room = max(0, OBSERVE_POINTER_ROOT_CAP - sum(1 for e in elements if e.get("addedRole")))
+    link_room = _link_room(elements)
     for i in [i for i in past if elements[i].get("role")][:link_room]:
-        root_only = ("pointerRoot", "pointerHeld", "pointerHandleOnly", "pointerExtra")
+        root_only = ("pointerRoot", "pointerHeld", "pointerHandleOnly", "pointerExtra", "pointerQuiet")
         elements[i] = {k: v for k, v in elements[i].items() if k not in root_only} | {"addedRole": True}
     past_over = [i for i in past if not elements[i].get("addedRole")]
-    over = {*icons_over, *past_over}
+    summaries = [i for i, e in enumerate(elements) if _is_added_summary(e)]
+    summaries_over = sorted(summaries, key=lambda i: not elements[i].get("opener"))[OBSERVE_POINTER_ROOT_CAP:]
+    over = {*icons_over, *past_over, *summaries_over}
     kept = [i for i in range(len(elements)) if i not in over]
     data["elements"] = [elements[i] for i in kept]
     data["pointerCapped"] = int(data.get("pointerCapped") or 0) + len(past_over)
     data["pointerListed"] = int(data.get("pointerListed") or 0) - len(roots_past)
     data["iconsTruncated"] = int(data.get("iconsTruncated") or 0) + len(icons_over)
+    data["summariesCapped"] = int(data.get("summariesCapped") or 0) + len(summaries_over)
     return kept
 
 
@@ -18872,7 +19641,7 @@ def build_browser_tools(
     uses_cell_downloads: Callable[[], bool] | None = None,
     download_tally: Callable[[], DownloadTally | None] | None = None,
     session_downloads: SessionDownloadWatch | None = None,
-    recover_page: Callable[[Any], Awaitable[bool | None]] | None = None,
+    take_reload_request: Callable[[Any], Awaitable[PageReloadRequest | Literal[False] | None]] | None = None,
     url_display: UrlDisplay | None = None,
     open_tabs: Callable[[], Awaitable[list[Any]]] | None = None,
     file_pickers: FilePickerWatch | None = None,
@@ -19369,6 +20138,7 @@ def build_browser_tools(
     # diagnosis asks about a visible host while the hidden inner control is what timed out. Cleared in
     # _resolve_page, so it never outlives the call that recorded it.
     _acted_selector: dict[str, str] = {}
+    _menu_row_numbers = _MenuRowNumbers()
     # The child frame the current call's selector belongs to, or empty for the main frame. Written by
     # the selector-routing wrapper immediately before its handler runs and cleared in its finally, the
     # same single-slot handoff `_prefetched_page` uses and with the same prerequisite: the loop
@@ -19489,7 +20259,7 @@ def build_browser_tools(
             async with asyncio.timeout(_DISPLAY_IDENTITY_SECONDS):
                 session = await _page_cdp_session(page)
                 # Listening before enabling, so no navigation between the two goes unseen.
-                tap = _DocumentProvenance(session)
+                tap = _DocumentProvenance(session, state.loaded_again)
                 try:
                     await session.send("Page.enable")
                     await tap.adopt(scope)
@@ -20347,10 +21117,10 @@ def build_browser_tools(
                 # page of components — which means component internals are what it starves.
                 note += f", {in_components} of them inside components"
             lines.append(f"{note}; {control_route}")
-        if link_capped := int(data.get("addedCapped") or 0):
+        if added_capped := int(data.get("addedCapped") or 0) + int(data.get("summariesCapped") or 0):
             lines.append(
-                f"note: {link_capped} more [role=link] element(s) are not listed: they exceeded the cap of "
-                f"{OBSERVE_POINTER_ROOT_CAP} such elements or came after the element budget; {control_route}"
+                f"note: {added_capped} more [role=link] or <summary> element(s) are not listed: they exceeded the cap of "
+                f"{OBSERVE_POINTER_ROOT_CAP} of each kind or came after the element budget; {control_route}"
             )
         pointer_unlisted = int(data.get("pointerCapped") or 0) + int(data.get("pointerTruncated") or 0)
         pointer_scan_stopped = bool(data.get("pointerScanStopped"))
@@ -20366,7 +21136,8 @@ def build_browser_tools(
                 why.append(f"the page has more than {_POINTER_ROOT_SCAN_CEILING} and the rest were not examined")
             count = f"{pointer_unlisted}{'+' if pointer_scan_stopped else ''} " if pointer_unlisted else ""
             lines.append(
-                f"note: {count}more pointer-styled element(s) without a control role{roles} are not listed: "
+                f"note: {count}more pointer-styled element(s), or with onclick, "
+                f"without a control role{roles} are not listed: "
                 f"{'; '.join(why)}; {route}"
             )
 
@@ -20403,7 +21174,7 @@ def build_browser_tools(
         shows_parts: dict[int, str] = {}
         roots, extras = _ranked_pointer_roots(elements)
         late_roots = {*roots[OBSERVE_POINTER_ROOT_CAP:], *extras[OBSERVE_POINTER_ROOT_CAP:]}
-        late_roots.update(i for i, e in enumerate(elements) if e.get("pointerHandleOnly"))
+        late_roots.update(i for i, e in enumerate(elements) if e.get("pointerHandleOnly") or e.get("pointerQuiet"))
         # Charged at its printed width, escapes included; once one is left off, every later one is too, so the note's
         # count is a tail. Added-role records, then late roots, come last, so they never cost another control its shows=.
         for idx in sorted(range(len(elements)), key=lambda i: (i in late_roots, bool(elements[i].get("addedRole")))):
@@ -20489,6 +21260,8 @@ def build_browser_tools(
             if e.get("hidden"):
                 if e.get("type") == "file":
                     extra += " [hidden-native: styled proxy; file_upload works on it directly]"
+                elif e.get("folded") == "skipped" or (e.get("folded") and e.get("type") in ("checkbox", "radio")):
+                    extra += " [hidden-native: styled proxy]"
                 elif e.get("tag") == "select":
                     extra += " [hidden-native: styled proxy; select_option sets its hidden value]"
                 elif e.get("type") in ("checkbox", "radio") and (e.get("labelDelivers") or e.get("labelOffscreen")):
@@ -20539,6 +21312,8 @@ def build_browser_tools(
                 # system's own clickable surface apart from the native control it stands in for, when
                 # the two render the same caption and the digest lines would otherwise be identical.
                 extra += " [aria-hidden: the page keeps this out of its accessibility tree and tab order]"
+            if e.get("folded"):
+                extra += f" [not on screen: {_FOLD_FACTS[e['folded']]}]"
             # INVARIANT for this line and every line above it: no page-controlled byte reaches the
             # digest un-escaped, and the header's count and the number of element lines come from the
             # same list. Everything else here is either repr'd or a literal. `type` is the trap --
@@ -20728,8 +21503,11 @@ def build_browser_tools(
             # denominator the cap-hit rate needs, so it rides every observe, truncating or not.
             # Semantic controls only, so the rate keeps its denominator; pointer roots are counted apart.
             "elements_listed": sum(map(_counts_against_element_budget, elements)),
-            "links_listed": sum(1 for e in elements if e.get("addedRole")),
+            "links_listed": sum(1 for e in elements if e.get("addedRole") and not _is_added_summary(e)),
+            "summaries_listed": sum(map(_is_added_summary, elements)),
             "link_capped": int(data.get("addedCapped") or 0),
+            "summaries_capped": int(data.get("summariesCapped") or 0),
+            "folded_listed": sum(1 for e in elements if e.get("folded")),
             "icons_listed": sum(1 for e in elements if e.get("icon")),
             # Icons the budget left over cut, apart from `elements_truncated`, whose denominator leaves icons out.
             "icons_truncated": int(data.get("iconsTruncated") or 0),
@@ -20737,7 +21515,9 @@ def build_browser_tools(
             "unnamed_not_icon": int(data.get("unnamedNotIcon") or 0),
             "pointer_roots_listed": sum(1 for e in elements if e.get("pointerRoot") and not e.get("pointerExtra")),
             # Href-less anchors listed beside the pointer root whose click would miss them.
-            "pointer_extras_listed": sum(1 for e in elements if e.get("pointerExtra")),
+            "pointer_extras_listed": sum(1 for e in elements if e.get("pointerExtra") and not e.get("pointerQuiet")),
+            # Click targets that showed no pointer cursor at that moment.
+            "quiet_targets_listed": sum(1 for e in elements if e.get("pointerQuiet")),
             "pointer_capped": int(data.get("pointerCapped") or 0),
             "pointer_truncated": int(data.get("pointerTruncated") or 0),
             "pointer_dropped": int(data.get("pointerDropped") or 0),
@@ -22004,13 +22784,16 @@ def build_browser_tools(
             data = {**data, "notice_at": data["notice_at"] + len(line)}
         return dataclasses.replace(result, content=line + result.content, data=data)
 
-    async def _unreachable_error(selector: str, *, stand_in_checked: bool = True) -> ToolResult:
+    async def _unreachable_error(selector: str) -> ToolResult:
         # A native checkbox or <select> inside a hidden template is refused here by a visibility pre-gate, before
         # anything raises, so it is told it is in a template rather than sent to look for a trigger it does not have.
         if await _target_is_inert(selector):
             return _inert_target_error(selector)
-        tail = ", and no label or element naming it is drawn where a click could reach it" if stand_in_checked else ""
-        return ToolResult.error(f"{selector} is not rendered on screen{tail}.", error_class="unreachable")
+        return ToolResult.error(
+            f"{selector} is not rendered on screen, and no label or element naming it is drawn where a click could "
+            "reach it.",
+            error_class="unreachable",
+        )
 
     def _not_editable_error(exc: _FieldNotEditable) -> ToolResult:
         if exc.read_only:
@@ -22073,6 +22856,11 @@ def build_browser_tools(
             "invisible",
         )
 
+    # Whether the last covered reply named a layer of its own, such as a dialog, and not what is drawn at the point.
+    _covered_by_real_layer = False
+    # What the last covered reply found at the target's position, for a target in a container with no size.
+    _in_its_place = ""
+
     def _record_covered(
         occluder: dict[str, Any] | None, branch: CoveredBranch, *, controls: list[str], after_wait: bool = False
     ) -> None:
@@ -22086,6 +22874,9 @@ def build_browser_tools(
         # recomputed here: the INVISIBLE message omits controls on purpose, and it stays truthful only
         # because the probe sets `invisible` solely on a layer that had none to name.
         record_covered_layer(branch, controls=len(controls), layer_kind=layer_kind, after_wait=after_wait)
+        nonlocal _covered_by_real_layer, _in_its_place
+        _in_its_place = ""
+        _covered_by_real_layer = layer_kind == "qualified" and branch != "own_container"
 
     def _named_layer_text(occluder: dict[str, Any], parts: list[str]) -> tuple[str, str, str]:
         """A named layer's description, its controls list, and the note for when it has none."""
@@ -22113,6 +22904,7 @@ def build_browser_tools(
         offer_without_click: bool = False,
         facts_only: bool = False,
     ) -> ToolResult:
+        nonlocal _in_its_place
         # facts_only leaves out how to get past a layer: the one over an upload control can be the upload dialog itself.
         offered = offer_without_click and _covered_only_at_its_point(occluder)
         also = "" if verb == "clicked" or offered else " — a person could not click it either"
@@ -22136,6 +22928,11 @@ def build_browser_tools(
                 f"A click would press that element, so nothing was clicked or typed. {another_way} Or call type with "
                 f"without_click=true, which puts the caret in {selector} without a click, then types."
             )
+        caret = (
+            f" Calling type with without_click=true puts the caret in {selector} without a click, then types."
+            if offered
+            else ""
+        )
         if facts_only:
             another_way = ""
         if branch == "clipped":
@@ -22182,6 +22979,7 @@ def build_browser_tools(
                 f"nothing on screen, so you will not see it in a screenshot{also}."
             )
             if (occluder or {}).get("layerKind") == "hit_fallback":
+                _in_its_place = f" {layer_desc} takes the pointer in its place.{caret}"
                 return ToolResult.error(f"{invisible} {_UNQUALIFIED_HIT} {another_way}".rstrip(), error_class="covered")
             if facts_only:
                 return ToolResult.error(invisible, error_class="covered")
@@ -22198,6 +22996,7 @@ def build_browser_tools(
                 error_class="covered",
             )
         layer_desc, controls_desc, none_found = _named_layer_text(occluder or {}, parts)
+        _in_its_place = f" {layer_desc} takes the pointer in its place.{caret}"
         if branch == "challenge":
             return ToolResult.error(
                 f"{selector} is covered by {layer_desc}, which contains a challenge frame "
@@ -22208,12 +23007,14 @@ def build_browser_tools(
             kind = taker.get("kind")
             who = f"{taker.get('selector') or 'an element'} ({kind})" if kind else "a part of its own container"
             listed = f" Its controls: {controls_desc}." if parts else ""
+            _in_its_place = f" {who} takes the pointer in its place."
             return ToolResult.error(
                 f"{selector} cannot be {verb}: {who} takes the pointer at its position{also}. {layer_desc} holds "
                 f"both.{listed} {another_way}".rstrip(),
                 error_class="covered",
             )
         if branch == "own_container":
+            _in_its_place = ' [data-tv3-catcher="1"] takes the pointer in its place.'
             catcher = (
                 'That element is [data-tv3-catcher="1"].'
                 if facts_only
@@ -22279,7 +23080,7 @@ def build_browser_tools(
         return ToolResult.error(
             f"{selector} left the page before the click could land — it was replaced by a "
             "re-render; re-observe and act on fresh selectors",
-            data={"page_state_changed": True},
+            data=_stale_marker_data(selector),
             error_class="stale_selector",
         )
 
@@ -22506,6 +23307,95 @@ def build_browser_tools(
         except Exception:
             return 1  # count unavailable → do not block, mirroring _marker_matches' fail-open
 
+    def _stale_marker_data(selector: str) -> dict[str, Any]:
+        """What a refused marker tells the loop. A closed or redrawn menu is no progress, so an old row number only holds
+        back the rest of its batch and still counts as a repeat."""
+        if _NUMBERED_MENU_SELECTOR_RE.match(selector.strip()):
+            return {"stop_batch": f"not run: {selector} before this was refused — re-observe before re-queuing these"}
+        return {"page_state_changed": True}
+
+    async def _read_listed_row(page: Any, selector: str) -> dict[str, Any] | None:
+        """What `_LISTED_MENU_ROW_JS` says of a menu row number, `listed` being the text the model was last told.
+        Empty when it cannot be read, None when no row has the number."""
+        try:
+            row = await page.evaluate(_LISTED_MENU_ROW_JS, selector.strip())
+        except Exception:
+            LOG.warning("taskv3 menu row text unavailable; acting unverified", exc_info=True)
+            return {}
+        if row and row["listed"]:
+            row["listed"] = _menu_row_numbers.told.get(row["n"], row["listed"])
+        return row
+
+    def _row_was_and_now(row: dict[str, Any]) -> tuple[str, str]:
+        part = "label" if row["now"]["label"] != row["listed"]["label"] else "own"
+        return _model_text(row["listed"][part], 200), _model_text(row["now"][part], 200)
+
+    async def _listed_row_refusal(page: Any, selector: str) -> ToolRefusal | None:
+        """The refusal of a menu row number whose row its listing no longer describes, else None."""
+        if not _NUMBERED_MENU_SELECTOR_RE.match(selector.strip()):
+            return None
+        row = await _read_listed_row(page, selector)
+        if row is None:
+            return _gone_marker_refusal(selector)
+        if not row:
+            return None
+        next_step = "Re-observe and act on fresh selectors from the new observation."
+        if row["listed"] is None:
+            cause = "never_listed"
+            why = f"was not listed by any result; that row reads {_model_text(row['now']['label'] or row['now']['own'], 200)!r}"
+        elif row["closed"]:
+            cause = "control_closed"
+            why = "is a row of a list that its control now reports closed"
+        elif row["now"] != row["listed"]:
+            told = row["n"] in _menu_row_numbers.told
+            _menu_row_numbers.told[row["n"]] = row["now"]
+            cause = "text_changed"
+            was, now = _row_was_and_now(row)
+            why = f"was last reported as {was!r} and that row now reads {now!r}"
+            next_step = (
+                "Its text keeps changing: re-observe and use the row's ref."
+                if told
+                else "If that is still the row you want, use the same selector again; otherwise re-observe."
+            )
+        else:
+            return None
+        LOG.info("taskv3 menu row number refused", cause=cause)
+        return ToolRefusal(
+            f"{selector} {why}, so it was not used. {next_step}",
+            data=_stale_marker_data(selector),
+            error_class="stale_selector",
+        )
+
+    async def _require_listed_row(page: Any, selector: str) -> None:
+        if refusal := await _listed_row_refusal(page, selector):
+            raise refusal
+
+    def _gone_marker_refusal(selector: str) -> ToolRefusal:
+        if _NUMBERED_MENU_SELECTOR_RE.match(selector.strip()):
+            listed = int(re.findall(r"\d+", selector)[-1]) < _menu_row_numbers.next
+            LOG.info("taskv3 menu row number refused", cause="row_gone" if listed else "never_listed")
+            if not listed:
+                return ToolRefusal(
+                    f"{selector} names no row: no menu list has given out that number. Use a number that a result "
+                    "listed, or re-observe and click the option you want by its ref.",
+                    data=_stale_marker_data(selector),
+                    error_class="stale_selector",
+                )
+            why = (
+                "it is a row number from an earlier menu list. If a newer result lists the open menu, use the numbers "
+                "in it; otherwise re-observe and act on fresh selectors from the new observation."
+            )
+        else:
+            why = (
+                "element markers vanish when the page re-renders. Re-observe and act on fresh selectors from the new "
+                "observation."
+            )
+        return ToolRefusal(
+            f"{selector} no longer exists on the page — {why}",
+            data=_stale_marker_data(selector),
+            error_class="stale_selector",
+        )
+
     async def _require_single_target(page: Any, selector: str) -> None:
         """Raise ToolRefusal, before acting on the page, when a counted selector names no one element."""
         # A host-anchored selector straddles a shadow boundary, which the per-root marker count
@@ -22521,15 +23411,13 @@ def build_browser_tools(
             LOG.warning("taskv3 selector count unavailable; acting unverified", selector=selector)
             return
         if matches == 1:
+            await _require_listed_row(page, selector)
             return
-        names_marker = bool(_TV3_MARKER_ANYWHERE_RE.search(selector))
+        names_marker = bool(
+            _TV3_MARKER_ANYWHERE_RE.search(selector) or _NUMBERED_MENU_SELECTOR_RE.match(selector.strip())
+        )
         if matches == 0 and names_marker:
-            raise ToolRefusal(
-                f"{selector} no longer matches anything on the page — the page re-rendered since it was "
-                "observed. Re-observe and act on fresh selectors from the new observation.",
-                data={"page_state_changed": True},
-                error_class="stale_selector",
-            )
+            raise _gone_marker_refusal(selector)
         if matches == 0:
             raise ToolRefusal(
                 f"{selector} matches nothing on the page. Re-observe and act on a ref from the observation.",
@@ -22647,6 +23535,106 @@ def build_browser_tools(
 
         return wrapped
 
+    async def _fold_of(realm: Any, selector: str, *, scroll: bool = False) -> dict[str, Any]:
+        """`kind` is one of `_FOLD_FACTS` for a folded target, `none` for another one, `missing` when the selector finds
+        nothing, and `unread` when the read failed."""
+
+        js = _TARGET_FOLD_SCROLLED_JS if scroll else _TARGET_FOLD_JS
+
+        async def read() -> Any:
+            arg = await _probe_arg(realm, selector)
+            fold = await _probe_evaluate(realm, js, selector, arg)
+            if fold is None and arg["el"] is None:
+                # `text="Remove"` and the like are the driver's own, so the page's lookup finds nothing.
+                arg["el"] = await realm.query_selector(selector)
+                fold = await realm.evaluate(js, arg) if arg["el"] else None
+            return fold
+
+        try:
+            fold = await asyncio.wait_for(read(), _FOLD_READ_TIMEOUT_SECONDS)
+            return fold if isinstance(fold, dict) and "kind" in fold else {"kind": "missing"}
+        except Exception as exc:
+            LOG.info("taskv3 fold read failed", error=type(exc).__name__)
+            return {"kind": "unread"}
+
+    def _folded_text(selector: str, fold: dict[str, Any]) -> str:
+        if fold["kind"] == "skipped":
+            return f"{selector} is not on screen: it is in a collapsed section of the page."
+        if fold["kind"] == "label":
+            return f"{selector} is not on screen: {_FOLD_FACTS['label']}."
+        section, opener = fold.get("section"), fold.get("opener")
+        named = f", {section}," if section else ""
+        pointed = f" {opener} points at {section}." if opener else ""
+        return f"{selector} is not on screen: its container{named} has no size, as in a collapsed section.{pointed}"
+
+    def _stopped_text(selector: str, fold: dict[str, Any]) -> str:
+        target = "It" if fold["kind"] == "skipped" else "A control in a collapsed section"
+        return f"{_folded_text(selector, fold)} {target} can be used once the section is open."
+
+    _acted_at = float("-inf")
+
+    def _with_fold_facts(handler: ToolHandler) -> ToolHandler:
+        """The tool runs on a folded target as well, since the section may open while the driver waits; when it fails,
+        the reply names the fold."""
+
+        async def wrapped(args: dict[str, Any]) -> ToolResult:
+            nonlocal _acted_at
+            result = await on_target(args)
+            if result.status == "ok":
+                _acted_at = time.monotonic()
+            return result
+
+        async def on_target(args: dict[str, Any]) -> ToolResult:
+            nonlocal _covered_by_real_layer, _in_its_place
+            selector = args.get("selector")
+            if not isinstance(selector, str) or not selector or not _prefetched_page:
+                return await handler(args)
+            realm = _acted_realm[0] if _acted_realm else _prefetched_page[0]
+            kind = "none"
+            while True:
+                # Taken before the read, so a slow read never ends the wait on a state from before the limit.
+                began = time.monotonic()
+                fold = await _fold_of(realm, selector, scroll=True)
+                if fold["kind"] in ("none", "missing"):
+                    if fold["kind"] == "none" and kind != "none":
+                        record_fold(kind, "opened")
+                    return await handler(args)
+                kind = fold["kind"]
+                if kind == "unread" or began >= _acted_at + _UNFOLD_GRACE_SECONDS:
+                    break
+                await asyncio.sleep(0.1)
+            record_fold(*(("unknown", "unread") if kind == "unread" else (kind, "ran")))
+            _covered_by_real_layer, _in_its_place = False, ""
+            try:
+                result = await handler(args)
+            except Exception as exc:
+                reason = driver_last_reported(exc, str(exc))
+                if not is_driver_timeout_error(exc) or reason in (IN_FLIGHT_REASON, ACTION_DONE_REASON):
+                    raise
+                fold = await _fold_of(realm, selector)
+                if fold["kind"] not in _FOLD_FACTS:
+                    raise
+                record_fold(fold["kind"], "reworded")
+                reported = f" The driver last reported: {reason}." if reason else ""
+                return ToolResult.error(f"{_stopped_text(selector, fold)}{reported}", error_class="unreachable")
+            # A press that landed can close the section itself, and then the fold is not why the call failed.
+            if result.status != "error" or click_dispatched():
+                return result
+            fold = await _fold_of(realm, selector)
+            if fold["kind"] not in _FOLD_FACTS:
+                return result
+            if result.error_class == "covered" and not _covered_by_real_layer:
+                # What is drawn at a folded control's place covers nothing, but it can be the widget the control is part of.
+                record_fold(fold["kind"], "reworded")
+                text = _stopped_text(selector, fold) + (_in_its_place if fold["kind"] == "box" else "")
+                return dataclasses.replace(result, content=text, error_class="unreachable")
+            text = _folded_text(selector, fold)
+            if text in result.content:
+                return result
+            return dataclasses.replace(result, content=f"{result.content}\n{text}")
+
+        return wrapped
+
     # What the last menu-open note reported, for the click's call record; reset before each reaction read.
     menu_note_census: dict[str, Any] = {}
     menu_pick: dict[str, str] = {}
@@ -22658,7 +23646,9 @@ def build_browser_tools(
 
     async def _click_menu_scan(page: Any, arg: dict[str, Any], *, keep_open_tags: bool = False) -> Any:
         # Every menu the click tool reports goes through here, so a withheld one never keeps guessable numbers.
-        return await page.evaluate(_FIND_MENU_JS, {**arg, "saltUnlisted": True, "keepOpenTags": keep_open_tags})
+        return await _menu_row_numbers.list_rows(
+            page, _FIND_MENU_JS, {**arg, "saltUnlisted": True, "keepOpenTags": keep_open_tags}
+        )
 
     async def _click_reaction(
         page: Any, selector: str, pre: dict[str, Any], url_before: str, *, doc_planted: bool
@@ -22824,17 +23814,27 @@ def build_browser_tools(
                     return _menu_note(found, selector, clicked_row=True)
                 return None
 
+            async def _row_now_note() -> str:
+                # The click itself can change the row's text, and the number stays good for that row.
+                if not _NUMBERED_MENU_SELECTOR_RE.match(selector.strip()):
+                    return ""
+                row = await _read_listed_row(page, selector)
+                if not row or not row["listed"] or row["now"] == row["listed"]:
+                    return ""
+                _menu_row_numbers.told[row["n"]] = row["now"]
+                return f" The row now reads {_row_was_and_now(row)[1]!r}."
+
             async def _state_change_note(opt_text: str, after: dict[str, Any]) -> str:
                 # A row that did not grow cannot have expanded into itself, so nothing competes with
                 # the commit reading and the probe is not worth its page walk -- which is the
                 # ordinary multi-select click.
                 child = await _child_menu_note(bool(after.get("stillOpen"))) if _grew(after) else None
                 if not child:
-                    return f"{_selected(opt_text)} — its state changed (the menu stayed open)."
+                    return f"{_selected(opt_text)} — its state changed (the menu stayed open).{await _row_now_note()}"
                 # It grew AND opened child rows, so a selection attribute means it did both and
                 # dropping either half would be a false report. Without the "menu stayed open" clause:
-                # the child note has just renumbered the markers, so what the model was holding is
-                # precisely what did not stay.
+                # the child note has just moved the markers to the child rows, so what the model was
+                # holding is precisely what did not stay.
                 if _picked(after):
                     return f"{_selected(opt_text)} — its state changed.\n{child}"
                 return child
@@ -23092,8 +24092,6 @@ def build_browser_tools(
         selector = args.get("selector")
         if not selector:
             return ToolResult.error("click needs a selector, or mark=N from the last look().")
-        name_target = _CLICK_TARGET_NAME.get()
-        clicked_name = name_target() if name_target is not None else selector
         if (picks := _CLICK_CHOICE_PICK.get()) is not None and not picks:
             picks.append(await _choice_pick(page, selector))
         if _NUMBERED_MENU_SELECTOR_RE.match(selector.strip()) and await _rows_unlisted(page, selector):
@@ -23101,6 +24099,7 @@ def build_browser_tools(
             raise ToolRefusal(
                 f"{selector} names no row: the open menu's options could not be listed, so its rows have no "
                 "numbers. Re-observe and click the option you want by its ref.",
+                data=_stale_marker_data(selector),
                 error_class="rows_unlisted",
             )
         if _TV3_MARKER_SELECTOR_RE.match(selector.strip()):
@@ -23117,13 +24116,7 @@ def build_browser_tools(
                     if numbered and await _marker_matches(page, selector, rendered=True) == 0:
                         raise LookupError(selector)
                 except Exception:
-                    raise ToolRefusal(
-                        f"{selector} no longer exists on the page — element markers vanish when the "
-                        "page re-renders (a closed menu destroys its options). Re-observe and act on "
-                        "fresh selectors from the new observation.",
-                        data={"page_state_changed": True},
-                        error_class="stale_selector",
-                    )
+                    raise _gone_marker_refusal(selector)
                 # The re-attach may have been a re-render that cloned the row, so the count is re-read.
                 matches = await _marker_matches(page, selector)
             if matches > 1:
@@ -23133,11 +24126,13 @@ def build_browser_tools(
                     f"{selector} now matches {matches} elements — the page re-rendered and cloned the "
                     "marked element, so the marker no longer identifies one control. Re-observe and act "
                     "on fresh selectors from the new observation.",
-                    data={"page_state_changed": True},
+                    data=_stale_marker_data(selector),
                     error_class="ambiguous_selector",
                 )
+            await _require_listed_row(page, selector)
         else:
             await _require_single_target(page, selector)
+        waited = False
         pre: dict[str, Any] | None = None
         try:
             pre_raw = await page.evaluate(_CLICK_PRECHECK_JS, await _probe_arg(page, selector))
@@ -23149,8 +24144,13 @@ def build_browser_tools(
             # Playwright's click hovers first, and menus routinely restyle a row on hover — so the
             # commit baseline must be the POST-hover fingerprint, or a mere highlight would read as
             # "its state changed" commit evidence on a no-op click.
+            hover_started_at = time.monotonic()
             try:
-                await input_dispatch.hover(page, selector, timeout=2000)
+                try:
+                    await input_dispatch.hover(page, selector, timeout=2000)
+                finally:
+                    # A slow hover sat out a layer over the menu, and the page can have rewritten the rows under it.
+                    waited = time.monotonic() - hover_started_at > 0.5
                 hovered = await page.evaluate(_MENU_AFTER_JS, await _probe_arg(page, selector))
                 if isinstance(hovered, dict) and hovered.get("estUnsure"):
                     pre["optUnsure"] = True
@@ -23255,6 +24255,7 @@ def build_browser_tools(
         while await _gate_refuses():
             if time.monotonic() >= enable_deadline:
                 return await _disabled_click_refusal(_current_page(), selector)
+            waited = True
             await asyncio.sleep(0.1)
             try:
                 reach_pre = cover_pre = await _probe_evaluate(
@@ -23270,7 +24271,7 @@ def build_browser_tools(
                 return ToolResult.error(
                     f"{selector} no longer exists on the page — it was re-rendered while disabled. "
                     "Re-observe and act on fresh selectors from the new observation.",
-                    data={"page_state_changed": True},
+                    data=_stale_marker_data(selector),
                     error_class="stale_selector",
                 )
         # `slotted` only qualifies unoccluded (the composed hit landed cleanly on the control's own
@@ -23299,9 +24300,13 @@ def build_browser_tools(
                     f"{selector} is disabled — it cannot be clicked until the page enables it",
                     error_class="disabled",
                 )
+            waited = True
             await asyncio.sleep(0.1)
             # Enabling can re-render or move the control, so the probe runs again after the wait.
             pre_click_arg = await _probe_arg(page, selector)
+        if waited and (refusal := await _listed_row_refusal(page, selector)):
+            # The hover was sent, so this is no refusal before acting.
+            return ToolResult.error(str(refusal), data=refusal.data, error_class=refusal.error_class)
         # Read now: the readback probes below overwrite it.
         skin_isolated = _probe_was_isolated()
         if isinstance(skin_probe, dict) and "radio" in skin_probe and (kinds := _CLICK_CHOICE_KIND.get()) is not None:
@@ -23387,6 +24392,10 @@ def build_browser_tools(
                 checked_before = None
 
         ambiguous = await _before_ambiguous_click(page, selector)
+        name_at_press = _CLICK_NAME_AT_PRESS.get()
+        if name_at_press is not None:
+            await name_at_press.hold()
+        click_path_note = ""
         document_replaced = False
         label_clicked = False
         if skinned:
@@ -23411,9 +24420,9 @@ def build_browser_tools(
                         with contextlib.suppress(Exception):
                             await label.dispose()
                     label_clicked = True
+                    click_path_note = " via its label"
                     reported_url = await _url(page)
-                    shown = await _display_url(page, reported_url)
-                    base = f"clicked {clicked_name} via its label — now at {shown}{_withheld_note(reported_url, shown)}"
+                    landed_url = await _display_url(page, reported_url)
                 elif skin_isolated is not True:
                     # What a script toggle finds and reads back in a realm the page can patch is the page's to forge.
                     connected = None
@@ -23429,15 +24438,14 @@ def build_browser_tools(
                 else:
                     # Resolved again by the probe's rule, with the probe's element as the fallback, so a node the page
                     # replaced while the probes ran is refused rather than clicked off-document.
+                    if name_at_press is not None:
+                        await name_at_press.read_before_toggle()
                     fired = await input_dispatch.js_click(page, _ROOT_QUERY_JS, {"sel": selector, "el": target})
                     if not fired:
                         return _left_page_error(selector)
+                    click_path_note = " (hidden native control, toggled directly)"
                     reported_url = await _url(page)
-                    shown = await _display_url(page, reported_url)
-                    base = (
-                        f"clicked {clicked_name} (hidden native control, toggled directly) — now at "
-                        f"{shown}{_withheld_note(reported_url, shown)}"
-                    )
+                    landed_url = await _display_url(page, reported_url)
             finally:
                 if target is not None:
                     with contextlib.suppress(Exception):
@@ -23594,9 +24602,6 @@ def build_browser_tools(
                 # The same verified document still at the same address submitted nothing that could be shown.
                 hidden=bool(get_form_route) and not (click_urls is not None and click_urls[3]),
             )
-            base = f"clicked {clicked_name} — now at {landed_url}{_withheld_note(reported_url, landed_url)}"
-            if document_replaced:
-                base += f" — {_navigated_phrase()}"
 
         # url_after vs url_before is the real page-transition signal the shadow net-progress ledger
         # reads (loop.py _ProgressLedger). Surfaced, not newly computed: _url is the page.url property,
@@ -23612,6 +24617,12 @@ def build_browser_tools(
         page_url_after = click_urls[1] if click_urls is not None else await _url(_current_page())
         # Read once both addresses are sampled, so the reading's round trips cannot move what the result reports.
         landing = await input_dispatch.read_press_landed()
+        clicked_name = await name_at_press.described() if name_at_press is not None else selector
+        base = (
+            f"clicked {clicked_name}{click_path_note} — now at {landed_url}{_withheld_note(reported_url, landed_url)}"
+        )
+        if document_replaced:
+            base += f" — {_navigated_phrase()}"
         transition_data: dict[str, Any] = {
             "page_transitioned": bool(page_url_before and page_url_after and page_url_after != page_url_before),
             REPORTED_URL_KEY_DATA_KEY: _url_key(reported_url),
@@ -23939,8 +24950,9 @@ def build_browser_tools(
         occluded = bool(isinstance(probe, dict) and probe.get("occluded"))
         occluder = probe.get("occluder") if isinstance(probe, dict) else None
         if occluded and probe.get("unrendered"):
-            # Whatever the hit test met is drawn where the undrawn field sits, so it covers nothing.
-            raise ToolRefusal.of(await _unreachable_error(selector, stand_in_checked=False))
+            # The browser draws nothing of it, so the hit test met something that covers nothing.
+            record_fold("skipped", "refused")
+            raise ToolRefusal(_stopped_text(selector, {"kind": "skipped"}), error_class="unreachable")
         if occluded and not probe.get("skinned"):
             await _annotate_challenge_frame(page, _current_page(), occluder)
             return False, occluded, occluder
@@ -24877,7 +25889,7 @@ def build_browser_tools(
                 overflow=overflow,
                 refusal=choice if isinstance(choice, Refusal) else None,
             )
-        _row_search[0].found = True
+        _row_search[0].picked()
         best_txt = next((str(o.get("text") or "") for o in rows if o.get("n") == idx), value)
         info = await _row_info(idx)
         from_focus = bool(info.get("fromFocus"))
@@ -25210,7 +26222,7 @@ def build_browser_tools(
     async def _rows_reacted(page: Any, selector: str) -> bool:
         # Rows NEW since the pre-type snapshot: a menu opened on focus/click sits in that snapshot and does not count.
         try:
-            reacted_menu = await page.evaluate(_FIND_MENU_JS, await _probe_arg(page, selector))
+            reacted_menu = await _menu_row_numbers.list_rows(page, _FIND_MENU_JS, await _probe_arg(page, selector))
         except Exception:
             return False
         return isinstance(reacted_menu, dict) and bool(reacted_menu.get("count"))
@@ -25799,7 +26811,7 @@ def build_browser_tools(
             return _settled(pick.verdict)
         rows = pick.candidates or []
         lone = len(rows) == 1 and not pick.overflow and not pick.note
-        if lone and not await _categories_among(page, selector, rows):
+        if lone and not await _categories_among(page, selector, rows, _menu_row_numbers):
             # A lone row is either the site's empty-list text ("No Items.") or a single near match; only the
             # page's wording can tell them apart, so name the row and both next steps.
             only = _model_text(rows[0].get("text") or "", 80)
@@ -28436,7 +29448,7 @@ def build_browser_tools(
             while True:
                 await asyncio.sleep(0.4)
                 try:
-                    menu = await page.evaluate(_FIND_MENU_JS, await _probe_arg(page, selector))
+                    menu = await _menu_row_numbers.list_rows(page, _FIND_MENU_JS, await _probe_arg(page, selector))
                 except Exception as e:
                     LOG.debug("taskv3 open-observe-pick menu-find failed", selector=selector, error=str(e))
                     menu = None
@@ -28470,7 +29482,9 @@ def build_browser_tools(
             # 'any' still refuses in-flow static content, and the pick below still exact-matches and
             # commit-verifies before anything is reported filled.
             try:
-                found = await page.evaluate(_FIND_MENU_JS, {**(await _probe_arg(page, selector)), "reuse": "any"})
+                found = await _menu_row_numbers.list_rows(
+                    page, _FIND_MENU_JS, {**(await _probe_arg(page, selector)), "reuse": "any"}
+                )
             except Exception:
                 found = None
         if not isinstance(found, dict) or not found.get("count"):
@@ -28485,7 +29499,7 @@ def build_browser_tools(
                 error_class="no_option_list",
             )
         # Read the whole tagged list at full length so the match is neither missed on a >60-char label
-        # nor computed over a truncated ≤15 slice (which would let "unique in the first 15" stand in for
+        # nor computed over a truncated slice (which would let "unique in the first rows" stand in for
         # "unique in the menu").
         tagged = int(found.get("tagged") or 0)
         read: list[dict[str, Any]] = []
@@ -28519,12 +29533,13 @@ def build_browser_tools(
         if rows and not options:
             # Refusing to auto-click is not the same as having nothing to show: hand the model the marks
             # so a button-built select is one deliberate click away instead of an empty listing.
+            n_shown = _menu_rows_shown(rows)
             shown_nav = "; ".join(
-                f'[data-tv3-menu="{o.get("n")}"] {_model_text(o.get("text") or "", 60)!r}' for o in rows[:15]
+                f'[data-tv3-menu="{o.get("n")}"] {_model_text(o.get("text") or "", 60)!r}' for o in rows[:n_shown]
             )
             return ToolResult.error(
                 f"opened {selector} but every row is a link/button this tool will not auto-click ({shown_nav}"
-                f"{'; +' + str(len(rows) - 15) + ' more' if len(rows) > 15 else ''}) — {not_filled}"
+                f"{f'; +{len(rows) - n_shown} more' if len(rows) > n_shown else ''}) — {not_filled}"
                 + _advice('; if one of them is the option you want, click it by its [data-tv3-menu="N"] selector'),
                 error_class="rows_are_navigation",
             )
@@ -28536,8 +29551,8 @@ def build_browser_tools(
             # A virtualised listbox only ever holds a window of rows in the DOM, so `value` may sit
             # outside what we already read. Drive the scroller `_FIND_MENU_JS` tagged, re-enumerating
             # after each step and matching over everything accumulated so far, keyed by TEXT: the
-            # virtualiser recycles nodes and `data-tv3-menu` numbers are reassigned 1..N on every scan,
-            # so a number from an earlier window is not an identity. Any hit, exact or forward-prefix ("United
+            # virtualiser recycles nodes and every window it draws is a listing with numbers of its own,
+            # so a number from an earlier window names nothing in this one. Any hit, exact or forward-prefix ("United
             # States" -> "United States Minor Outlying Islands"), commits only through `match_choice` once the walk
             # has reached the end: a twin, or the exact row a prefix stands in for, may still be below. A label
             # read on two distinct rows (two boxes, or twice in one window) is two rows wearing one text and is
@@ -28580,7 +29595,7 @@ def build_browser_tools(
                     except Exception:
                         pass
                     try:
-                        await page.evaluate(_FIND_MENU_JS, await _probe_arg(page, selector))
+                        await _menu_row_numbers.list_rows(page, _FIND_MENU_JS, await _probe_arg(page, selector))
                         texts_raw = await page.evaluate(_MENU_OPTION_TEXTS_JS, {"attr": "menu"})
                     except Exception:
                         texts_raw = None
@@ -28787,8 +29802,8 @@ def build_browser_tools(
             definitive = reached_end and (_is_ambiguous(hit_text) if hit_text is not None else coverage != "incomplete")
             # Keep observed twins fixed during positioning; otherwise retain new rivals before filtering.
             refusal = _result(current, definitive=definitive) if want in _twin_keys() else None
-            # Restore a row the verdict names, otherwise the open-click window. Earlier menu numbers are not
-            # identities, so a cut-short scan reports only rows live in the restored window.
+            # Restore a row the verdict names, otherwise the open-click window. Earlier menu numbers name
+            # nothing now, so a cut-short scan reports only rows live in the restored window.
             restore_text = unproven or hit_text
             restore = _first_scroll_top(log.windows, restore_text) if restore_text else None
             _, current = await _scan(start_top if restore is None else restore, chain=False)
@@ -28951,7 +29966,9 @@ def build_browser_tools(
             async def _read_rows(mark: bool = False) -> tuple[list[dict[str, Any]], bool, int]:
                 tagged: Any = None
                 try:
-                    tagged = await page.evaluate(_POPUP_FILTER_INPUT_JS, {"mode": "rows", "mark": mark})
+                    tagged = await _menu_row_numbers.list_rows(
+                        page, _POPUP_FILTER_INPUT_JS, {"mode": "rows", "mark": mark}
+                    )
                     counted = isinstance(tagged, dict) and bool(tagged.get("count"))
                     raw = await page.evaluate(_MENU_OPTION_TEXTS_JS, {"attr": "menu"}) if counted else []
                 except Exception:
@@ -29164,9 +30181,9 @@ def build_browser_tools(
                 idx, options = popup_pick
                 filtered_pick = True
         if idx is None:
-            # Match over the FULL list above, but bound the error PAYLOAD: enumerate at most 15 rows,
+            # Match over the FULL list above, but bound the error PAYLOAD: enumerate only the first rows,
             # each ≤60 chars, so a miss on a 250-option country list does not ship a 15KB tool message.
-            shown = options[:15]
+            shown = options[: _menu_rows_shown(options)]
             if walk.unproven is not None and len(contenders) < 2 and not exact_twins:
                 return _unproven_row_error(
                     value, selector, str(walk.unproven["why"]), walk.unproven, earlier_note=earlier_note
@@ -29193,7 +30210,7 @@ def build_browser_tools(
                     )
                 vocab = "; ".join(repr(_model_text(o.get("text") or "", 60)) for o in shown)
                 more = f"; +{len(options) - len(shown)} more" if len(options) > len(shown) else ""
-                # Row numbers from earlier windows are not identities, so the nearest rows are named by text only.
+                # Row numbers from earlier windows name nothing now, so the nearest rows are named by text only.
                 near = _nearest_sentence(value, options, None, lambda o: "")
                 return ToolResult.error(
                     f"{value!r} matched no option in {selector}'s list — scrolled through all "
@@ -29241,7 +30258,7 @@ def build_browser_tools(
             near = _nearest_sentence(value, options, None, lambda o: f'[data-tv3-menu="{o.get("n")}"] ')
             near = f"; {near}" if near else ""
             if not_shown > 0:
-                # The match ran over every row the list rendered; only the listing is cut to 15.
+                # The match ran over every row the list rendered; only the listing is cut.
                 return ToolResult.error(
                     f"opened {selector} but none of the {len(options)} options the list rendered matched "
                     f"{value!r} (the first {len(shown)}: {listing})"
@@ -29257,7 +30274,7 @@ def build_browser_tools(
                 + near,
                 error_class="list_no_match",
             )
-        _row_search[0].found = True
+        _row_search[0].picked()
         matched = next((str(o.get("text") or "") for o in options if o.get("n") == idx), value)
         # Read the field's committable value BEFORE the click. The verifier then rests on a CHANGE from
         # this (passed as `typed`, with noSuggestionList so the always-true listClosed cannot stand in for
@@ -29505,6 +30522,15 @@ def build_browser_tools(
             live_offer=live_offer,
             earlier_note=earlier_note,
         )
+        if result.status != "ok" and (showed := _row_search[0].showed) and not await _another_page_opened(page):
+            typed, labels, total = showed
+            # A row that is the value was up and the finder passed over it, so the same search would miss it again.
+            again = "" if _has_label(labels, value) else f" (search={typed!r} brings that up again)"
+            result = dataclasses.replace(
+                result,
+                content=f"{result.content.rstrip().rstrip('.')}. With {typed!r} typed, the list showed"
+                f"{_listed(labels, total)}{again}",
+            )
         if earlier_note:
             result = _with_earlier_note(result, earlier_note)
         result = await _close_own_list_on_exit(page, selector, result, opened_by_typing=opened_by_typing)
@@ -29654,9 +30680,18 @@ def build_browser_tools(
             )
 
         # What the field's list offered when it opened, and the rows typed text (`ladder_rung`) then brought up that the
-        # finder does not count: it never enters the shadow root an option component draws its own row in.
+        # finder does not count: one that shares no whole word with that text, or that an option component draws in its
+        # own shadow root.
         on_open: tuple[list[str], int] | None = None
         brought_up: tuple[list[str], int] | None = None
+
+        def _keep_rows_with_text(declared: dict[str, Any] | None) -> None:
+            rows = _offer_read((declared or {}).get("withText"))
+            # A row can repeat a saved secret in a form that masking does not recognise, such as with dashes.
+            if rows and not {value, query} & _typed_saved_secrets.keys():
+                _row_search[0].showed = (query or value, *rows)
+                _row_search[0].saw(rows[0], value)
+                _row_search[0].drop_showed_if_same(*(_offer_read((declared or {}).get("atOpen")) or ([], 0)))
 
         async def _reduced_query_ladder() -> ToolResult | list[dict[str, Any]]:
             # Walk the rungs until one renders rows. A row whose whole label IS the requested value
@@ -29717,6 +30752,9 @@ def build_browser_tools(
                     if not press_enter and pre_value == "" and not pre_own:
                         live_token = await _live_row_token(page, selector, rung_rows, typed=typed_queries)
                         if live_token is not None:
+                            _row_search[0].drop_showed_if_same(
+                                [str(o.get("text") or "") for o in rung_rows], len(rung_rows)
+                            )
                             return _ambiguous_rows_error(
                                 selector,
                                 value,
@@ -29836,9 +30874,18 @@ def build_browser_tools(
                             selector, value, same_text, note=pick.note, earlier_note=earlier_note
                         )
                     live_token = None
+                    if not press_enter:
+                        declared = await _read_declared_list(page, selector, query or value)
+                        _keep_rows_with_text(declared)
+                        labels = [str(o.get("text") or "") for o in pick.candidates]
+                        _row_search[0].drop_showed_if_same(labels, len(labels))
                     if not press_enter and pre_value == "" and not pre_own:
                         live_token = await _live_row_token(page, selector, pick.candidates, typed=typed_queries)
-                    cats = await _categories_among(page, selector, pick.candidates) if press_enter else None
+                    cats = (
+                        await _categories_among(page, selector, pick.candidates, _menu_row_numbers)
+                        if press_enter
+                        else None
+                    )
                     # Text an earlier miss left in the box is that call's search, not a value to put back. A kept offer of
                     # that call would empty the box and send Escape at the agent's next action, so it goes too.
                     keeps_search = bool(cats) and not pre_own and (pre_value == "" or _row_search[0].left_before)
@@ -29847,7 +30894,7 @@ def build_browser_tools(
                     if live_token is None and not keeps_search:
                         await _restore_pre_type_value(page, selector, pre_value, typed_queries)
                         # The widget can drop or rebuild its rows when the old text comes back.
-                        cats = cats and await _categories_note(page, selector, limit=15)
+                        cats = cats and await _categories_note(page, selector, _menu_row_numbers, limit=15)
                     # Some widgets search only part of what is typed, so the full label can answer with
                     # other rows; what to search for instead is the caller's call, not a rule's.
                     next_step = (
@@ -29945,6 +30992,7 @@ def build_browser_tools(
                     )
                 if shown and shown[0] and shown != on_open:
                     ladder_rung, brought_up = query or value, shown
+                _keep_rows_with_text(declared)
                 # Everything below that re-asks the widget, or hands the field back, is written for a
                 # control whose rows a rule can name; a field that declares no list keeps today's path. A field
                 # in a component got here because rows of its list were read.
@@ -29953,7 +31001,7 @@ def build_browser_tools(
                 restore_on_refusal = declared_field or query is not None
                 # A drill-down widget hides its options under expandable category rows, so open→observe→pick's
                 # flat enumeration cannot reach them — surface the categories and fail loudly instead.
-                cats = await _categories_note(page, selector, earlier_note=earlier_note)
+                cats = await _categories_note(page, selector, _menu_row_numbers, earlier_note=earlier_note)
                 if cats:
                     if restore_on_refusal:
                         await _restore_pre_type_value(page, selector, pre_value, typed_queries)
@@ -30062,6 +31110,9 @@ def build_browser_tools(
                         value, [{"n": k, "text": t} for k, t in enumerate(named)], None, lambda o: ""
                     )
                     status = earlier_note or f"{_NOT_FILLED} — do not assume success or move on as if it were"
+                    if ladder_rung == (query or value):
+                        _row_search[0].showed = None
+                    _row_search[0].drop_showed_if_same(named, offered_total)
                     message = (
                         f"no autocomplete suggestion matched {value!r} for {selector}; {status}"
                         f"{offered_note}{f'; {near}' if near else ''}"
@@ -30387,7 +31438,18 @@ def build_browser_tools(
             await _refuse_on_unverified_connection(page)
         if selector:
             await _require_single_target(page, selector)
-            await input_dispatch.press(page, selector, key)
+
+            async def refuse_undrawn() -> None:
+                # The key would go to the page instead of this element, and the driver reports no error.
+                fold = await _fold_of(page, selector)
+                if fold["kind"] == "skipped":
+                    record_fold("skipped", "refused")
+                    raise ToolRefusal(_stopped_text(selector, fold), error_class="unreachable")
+
+            try:
+                await input_dispatch.press(page, selector, key, before_key=refuse_undrawn)
+            except ToolRefusal as refusal:
+                return refusal.as_result()
         else:
             # Page-level, not realm-level: a Frame has no `keyboard`, and an unaddressed keypress goes
             # to whatever holds focus regardless of which document that is. Reached only with no
@@ -30439,7 +31501,14 @@ def build_browser_tools(
             state = args.get("state", "visible")
             # Cap the model-supplied timeout so a single wait can't stall the run (mirrors the 20s sleep cap).
             timeout_ms = min(int(args.get("timeout_ms", 15000)), 30000)
-            await page.wait_for_selector(selector, state=state, timeout=timeout_ms)
+            try:
+                await page.wait_for_selector(selector, state=state, timeout=timeout_ms)
+            except Exception as exc:
+                fold = await _fold_of(page, selector) if state == "visible" and is_driver_timeout_error(exc) else {}
+                if fold.get("kind") not in _FOLD_FACTS:
+                    raise
+                waited = f"{selector} was not visible within {timeout_ms / 1000:g} s."
+                return ToolResult.error(f"{waited} {_folded_text(selector, fold)}", error_class="driver_timeout")
             return ToolResult.ok(f"{selector} is {state}")
         await asyncio.sleep(min(float(args.get("time_ms", 1000)) / 1000.0, WAIT_CALL_SECONDS))
         return ToolResult.ok(WAITED)
@@ -30483,11 +31552,30 @@ def build_browser_tools(
     async def navigate(args: dict[str, Any]) -> ToolResult:
         from skyvern.utils.url_validators import validate_fetch_url
 
+        asked = args.get("url")
+        if "url" in args and not (isinstance(asked, str) and asked.strip()):
+            raise ToolRefusal(
+                "`url` is empty, so nothing was loaded. Give the whole address, or leave `url` out to load this page again",
+                error_class="other",
+            )
         page, error = await _resolve_page()
         if error is not None:
             return error
-        requested = args["url"]
-        resolved = await _resolve_text(requested, operation="navigate", url_is_target=True)
+        before = await _url(page)
+        if asked:
+            requested = asked
+            resolved = await _resolve_text(requested, operation="navigate", url_is_target=True)
+        else:
+            resolved = before
+            if resolved.startswith("chrome-error:"):
+                entry = await certificate_retry.history_entry(page)
+                resolved = entry[1] if entry is not None else ""
+                whole = _page_state(page).failed_to_load_again
+                if resolved and resolved == whole.partition("#")[0]:
+                    resolved = whole
+            if not resolved.startswith(("http://", "https://")):
+                raise ToolRefusal("this tab has no address to load again", error_class="navigation_failed")
+            requested = await _display_url(page, resolved)
         if _may_write_secret(requested, resolved):
             await refuse_secret_url_on_unverified_host(page, resolved)
         # Payload provenance means an opaque token was resolved, not any substitution (a credential
@@ -30495,28 +31583,51 @@ def build_browser_tools(
         from_ref = opaque_refs is not None and resolved != requested and opaque_refs.resolve(requested) != requested
         url = await asyncio.to_thread(validate_fetch_url, resolved)
         target_canonical = canonical_url(url)
-        pre_nav_canonical = canonical_url(await _url(page))
+        pre_nav_canonical = canonical_url(await _url(page) if asked else before)
         same_page = pre_nav_canonical == target_canonical
-        if same_page and recover_page is not None:
-            recovered = await recover_page(_current_page())
-            if recovered is not None:
-                return (
-                    ToolResult.ok("page reloaded", {"same_url_reload": True, "page_state_changed": True})
-                    if recovered
-                    else ToolResult.error(
-                        "page recovery withheld: submission or page identity changed", error_class="navigation_failed"
-                    )
+        # Pending after the site rejected what this page submitted: it has to load anew, also at a `#` address.
+        recovery = None
+        if same_page and take_reload_request is not None:
+            recovery = await take_reload_request(_current_page())
+        withheld = ToolRefusal(
+            "page recovery withheld: submission or page identity changed", error_class="navigation_failed"
+        )
+        if recovery is False:
+            raise withheld
+
+        async def last_check() -> None:
+            if recovery and not await recovery.still_wanted(_current_page()):
+                raise withheld
+            if not asked and (now := await _url(page)) != before:
+                # A submission's answer can have led to a confirmation while this call waited for it.
+                shown = await _display_url(page, now)
+                raise ToolRefusal(
+                    f"nothing was loaded: during this call the page went to {shown}{_withheld_note(now, shown)}",
+                    error_class="navigation_failed",
+                    data={"page_state_changed": True},
                 )
+
+        load_again = not asked or recovery is not None
+        if not asked:
+            # An error page's own address is not the one it failed to load, and landing there again is a reload.
+            pre_nav_canonical = target_canonical
+            if requested != resolved:
+                _page_state(page).loaded_again.update(map(_address_without_fragment, (resolved, url)))
+        elif requested == resolved:
+            _page_state(page).loaded_again.discard(_address_without_fragment(url))
         # Commit first, then wait for readiness on THAT document, under budgets that sum to today's
         # single-attempt ceiling. A page whose bundle is starved still commits in under a second, so
         # one wait_until="load" attempt spends the whole ceiling and reports nothing about the page;
         # here the wait is bounded by the readiness budget and what it reached is reported either way.
         commit_timeout_ms, readiness_budget_ms = _navigate_budgets()
         began = time.monotonic()
+        _page_state(page).failed_to_load_again = url if load_again else ""
         try:
-            response = await certificate_retry.goto(
-                page, url, place="agent_navigate", timeout=commit_timeout_ms, wait_until="commit"
-            )
+            async with _load_again(page, last_check) if load_again else contextlib.nullcontext() as load:
+                response = await certificate_retry.goto(
+                    page, url, place="agent_navigate", timeout=commit_timeout_ms, navigate=load, wait_until="commit"
+                )
+            _page_state(page).failed_to_load_again = ""
         except Exception as exc:
             # The driver's own net:: code, which is a closed vocabulary and carries no URL, so the
             # loop's log line keeps naming why a navigation failed now that this returns rather than
@@ -30591,8 +31702,9 @@ def build_browser_tools(
             "page_state_changed": True,
             "landed_url": redact_url_secrets(shown_landed),
             REPORTED_URL_KEY_DATA_KEY: _url_key(landed),
-            "same_page": same_page,
         }
+        if asked:
+            data["same_page"] = same_page
         if reached not in ("load", "domcontentloaded"):
             # The loop's cue to stop the batch here: the rest of it was queued against a document this
             # call could not report as ready, and the model has to read that before it acts again. A
@@ -31677,9 +32789,8 @@ def build_browser_tools(
             return page, selector, None
         # The frames are checked even when the page matched. Returning early on a page hit reads as
         # "prefer the main frame", which is a silent pick between documents -- and it is most reachable
-        # for the selectors the tools themselves mint, since `[data-tv3-menu="1"]` and friends are
-        # numbered independently in every realm. A menu selector produced by an in-frame action would
-        # then click an unrelated option in the parent.
+        # for the selectors observe mints, since `[data-tv3="1"]` is numbered independently in every
+        # realm. One read inside a frame would then click an unrelated control in the parent.
         frames, skipped, unjudged = await _observable_child_frames(page)
         unreadable = 0
         for frame in frames:
@@ -31716,7 +32827,7 @@ def build_browser_tools(
         if uninspected:
             # Refused even when the page matched. Gating this on "nothing matched" made a page hit
             # ANSWER for the realms that were never looked at: a tool-minted selector like
-            # `[data-tv3-menu="1"]` is numbered independently in every realm, so the identical selector
+            # `[data-tv3="1"]` is numbered independently in every realm, so the identical selector
             # can name a different element in the frame that was capped, hidden-judged or navigating, and
             # the main-frame hit is then a wrong-document commit rather than a resolution. Costs a
             # re-observe on a page with more frames than the cap; the alternative costs the wrong click.
@@ -32137,9 +33248,7 @@ def build_browser_tools(
             near = max((e for e in before if e.get("field") or e in alike), key=lambda e: e["pos"][1], default=None)
             if near is not None and near not in alike and near.get("option"):
                 after = f"after {_listed_name(near)}{near.get('told_apart') or ''}{near.get('value') or ''}"
-        facts = ", ".join(filter(None, ((entry.get("told_apart") or "").strip(), after)))
-        # Dated, since the agent may have typed into that field after the observe.
-        return f"; at the last observe: {facts}" if facts else ""
+        return ", ".join(filter(None, ((entry.get("told_apart") or "").strip(), after)))
 
     def _with_pick_echo(handler: ToolHandler) -> ToolHandler:
         # Names the question observe bound the clicked option to, so a wrong pairing is visible in the result.
@@ -32154,15 +33263,28 @@ def build_browser_tools(
                 [] if any(isinstance(e.get("choice_group"), int) for e in _observe_manifest.values()) else None
             )
             pick_token = _CLICK_CHOICE_PICK.set(picks)
-            name_token = _CLICK_TARGET_NAME.set(
-                (lambda: f"{_listed_name(entry)} (ref={ref.group(1)}{_listed_as(entry)})") if ref and entry else None
-            )
+            number = ref.group(1) if ref else ""
+            option = listed = str(entry.get("option") or "")
+
+            def describe(name: str) -> str:
+                nonlocal option
+                now = _mask_refs(name)
+                option = now or listed
+                dated = "" if now else "; name from the last observe"
+                # Dated too, since the agent may have typed into the field before the control after the observe.
+                dated += f"; at the last observe: {facts}" if (facts := _listed_as(entry)) else ""
+                return f"{_listed_name({**entry, 'option': option})} (ref={number}{dated})"
+
+            name_at_press = _NameAtPress(entry, _observe_retain_width(), describe) if ref and entry else None
+            name_token = _CLICK_NAME_AT_PRESS.set(name_at_press)
             try:
                 result = await handler(args)
             finally:
                 _CLICK_CHOICE_KIND.reset(token)
                 _CLICK_CHOICE_PICK.reset(pick_token)
-                _CLICK_TARGET_NAME.reset(name_token)
+                _CLICK_NAME_AT_PRESS.reset(name_token)
+                if name_at_press is not None:
+                    await name_at_press.release()
             if result.status != "ok":
                 return result
             lines: list[str] = []
@@ -32171,10 +33293,11 @@ def build_browser_tools(
             # A lone checkbox is mostly a consent that names itself; an unknown question there says nothing.
             if not result.entry_unconfirmed and kind and not (kind == "checkbox" and not question):
                 mark = args.get("mark")
-                option = entry.get("option") or _mask_refs(
+                option = option or _mask_refs(
                     str(_look_manifest.get(mark, {}).get("label") or "") if isinstance(mark, int) else ""
                 )
-                lines.append(_click_echo_line(kind, option, question))
+                # The listed name beside the listed question: the name at the press may answer another question.
+                lines.append(_click_echo_line(kind, listed if question else option, question))
             # Read on both arms, so the arms log the same calls; only treatment shows it to the model.
             if picks and picks[0] is not None:
                 group = None
@@ -32482,9 +33605,11 @@ def build_browser_tools(
         ),
         _spec(
             "navigate",
-            "Navigate the browser to a URL. The result reports where it landed, the HTTP status, and "
-            "whether the page has finished loading.",
-            _obj({"url": {"type": "string"}}, ["url"]),
+            "Navigate the browser to a URL. Without `url`, load the current page again with a GET request to its own "
+            "address, also when that address is hidden or cut in what you were shown. What was entered on the page and "
+            "not sent is lost, and data that a form posted to get here is not posted again. The result reports where it "
+            "landed, the HTTP status, and whether the page has finished loading.",
+            _obj({"url": {"type": "string"}}),
             navigate,
         ),
         _spec(
@@ -32540,6 +33665,8 @@ def build_browser_tools(
             # Innermost of the selector wrappers: outside it the selector may still be a mark=N/ref=N
             # handle or an unnormalized `#id`, neither of which the probe can resolve.
             _tool_spec.handler = _with_target_label(_tool_spec.handler)
+        if _tool_spec.name in _SELECTOR_GUARD_TOOL_NAMES - _READING_TOOL_NAMES:
+            _tool_spec.handler = _with_fold_facts(_tool_spec.handler)
         if _tool_spec.name in _INERT_DIAGNOSIS_TOOL_NAMES:
             _tool_spec.handler = _with_rendered_target(
                 _tool_spec.handler, mirrored=_tool_spec.name in ("type", "select_combobox")
@@ -32569,6 +33696,7 @@ def build_browser_tools(
             _tool_spec.handler = _with_pick_echo(_tool_spec.handler)
             _tool_spec.toggle_probe = _click_targets_toggle
             _tool_spec.address_probe = _click_address
+            _tool_spec.repeat_args = _menu_row_numbers.repeat_args
         elif _tool_spec.name == "type":
             _tool_spec.answer_probe = _answer_field
             _tool_spec.layer_probe = _type_layer_check
@@ -32586,6 +33714,7 @@ def build_browser_tools(
         download_spec.billable = True
         download_spec.toggle_probe = click_spec.toggle_probe
         download_spec.address_probe = click_spec.address_probe
+        download_spec.repeat_args = click_spec.repeat_args
         tools.insert(tools.index(click_spec) + 1, download_spec)
     # Innermost, so the download wait sees a file that the second load of a refused page starts.
     _apply_certificate_retry(tools)
@@ -32743,8 +33872,8 @@ class BlankWorkingPageGuard:
     * **The tab is blanked in place**, which v1 repairs by navigating back. Kept because v1 still
       carries the code, but note it is close to dead: its log fired once in 30 days fleet-wide.
 
-    Either way the next url-less block would otherwise inherit `about:blank` and
-    `resolve_inherited_workflow_task_page` raises `InvalidWorkflowTaskURLState`.
+    Either way the next url-less block would otherwise inherit `about:blank`: a Task V3 block starts on an empty tab,
+    and for skyvern-1.0 `resolve_inherited_workflow_task_page` raises `InvalidWorkflowTaskURLState`.
 
     Checked as a condition before every tool call rather than fired on the download-detection edge:
     a download is counted once, so an edge-triggered repair can be spent on a call where the page is

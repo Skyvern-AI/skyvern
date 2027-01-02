@@ -523,12 +523,20 @@ async def type_keys(
 
 
 async def press(
-    realm: Realm, target: str | Locator | ElementHandle | None, key: str, *, timeout: float | None = None
+    realm: Realm,
+    target: str | Locator | ElementHandle | None,
+    key: str,
+    *,
+    timeout: float | None = None,
+    before_key: Callable[[], Awaitable[None]] | None = None,
 ) -> None:
-    """A key press, raw as v1's keypress is. ``target`` None presses on ``realm``, the page's, keyboard."""
+    """A key press, raw as v1's keypress is; ``target`` None presses on ``realm``, the page's, keyboard. ``before_key``
+    runs after the login wait and can raise to keep the key from being sent."""
     options = _opts(timeout=timeout)
     if key.endswith("Enter"):
         await _hold_submit(realm)
+    if before_key is not None:
+        await before_key()
     if target is None:
         await cast(Page, realm).keyboard.press(key, **options)
     elif isinstance(target, str):

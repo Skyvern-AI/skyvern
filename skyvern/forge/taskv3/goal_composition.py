@@ -23,6 +23,7 @@ from skyvern.forge.sdk.workflow.page_derived_templates import (
     PageDerivedRender,
 )
 from skyvern.forge.taskv3.customer_text import LEFT_OUT
+from skyvern.forge.taskv3.handoff_redaction import site_origin
 from skyvern.forge.taskv3.opaque_refs import is_signed_url, url_spans_in_text
 from skyvern.schemas.workflows import BlockStatus, BlockType
 from skyvern.utils.token_counter import count_tokens
@@ -38,6 +39,10 @@ if TYPE_CHECKING:
 DOWNLOAD_BLOCK_FACT = "No file has landed in this block yet."
 
 
+FILE_LANDED_AT_START_FACT = (
+    "A file finished downloading after this block started and before your first turn. It counts as this block's, and "
+    "`observe` does not list it."
+)
 START_URL_DOWNLOAD_FACT = (
     "Opening this block's start URL started a file download instead of loading a page; that download belongs "
     "to this block."
@@ -55,10 +60,13 @@ class StartUrlDownload:
 
 @dataclass(frozen=True)
 class StartingPage:
-    """What opening a task's start URL reported: an HTTP error status, or the error the load raised."""
+    """What opening a task's start URL reported: an HTTP error status, or the error the load raised. For a task
+    that starts at about:blank, what became of a load still pending there, and the page an earlier tab still holds."""
 
     status: int | None = None
     error: FailedToNavigateToUrl | None = None
+    pending_load: str | None = None
+    earlier_tab_url: str | None = None
     # A status describes the page only while the document that answered it is still showing.
     still_showing: Callable[[], Awaitable[bool]] | None = field(default=None, compare=False)
 
@@ -67,9 +75,23 @@ class StartingPage:
         return None if response is None else cls(status=response.status, still_showing=response.is_current)
 
     def fact(self, shown_error: Callable[[str], str]) -> str:
+        facts: list[str] = []
         if self.error is not None:
-            return f"The starting page did not load: {shown_error(self.error.error_message)}"
-        return f"The starting page first answered HTTP {self.status}. That is the first response only."
+            facts.append(f"The starting page did not load: {shown_error(self.error.error_message)}")
+        elif self.status is not None:
+            facts.append(f"The starting page first answered HTTP {self.status}. That is the first response only.")
+        if self.pending_load is not None:
+            facts.append(self.pending_load)
+        if self.earlier_tab_url is not None:
+            # A path can hold a session id of any shape, and the model reaches the tab without it.
+            origin = site_origin(self.earlier_tab_url)
+            where = f"at {origin}" if origin else "at about:blank, and it shows a page"
+            facts.append(
+                "Tool calls run on the newest open tab, and it is blank. "
+                f"An earlier tab is still open {where}. "
+                "Closing the newest tab puts tool calls on the tab before it."
+            )
+        return " ".join(facts)
 
 
 PAGE_FIELD_NOUNS = {
@@ -608,8 +630,10 @@ def compose_goal(navigation_goal: str, directives: GoalDirectives) -> str:
     return goal
 
 
-def _download_block_fact(start_url_download: StartUrlDownload | None) -> str:
-    return DOWNLOAD_BLOCK_FACT if start_url_download is None else START_URL_DOWNLOAD_FACT
+def _download_block_fact(start_url_download: StartUrlDownload | None, file_landed_at_start: bool) -> str:
+    if start_url_download is not None:
+        return START_URL_DOWNLOAD_FACT
+    return FILE_LANDED_AT_START_FACT if file_landed_at_start else DOWNLOAD_BLOCK_FACT
 
 
 def _place_in_run(record: BlockRecord | None, task_block: BaseTaskBlock) -> str:
@@ -630,6 +654,7 @@ def render_block_context(
     record: BlockRecord | None = None,
     page_free_validation: bool = False,
     start_url_download: StartUrlDownload | None = None,
+    file_landed_at_start: bool = False,
 ) -> str:
     """The block-kind framing (mid-flow / page-free validation / validation / action).
 
@@ -644,7 +669,7 @@ def render_block_context(
             _place_in_run(record, task_block)
             # The download settle's predicate: on these blocks finish records the files that landed.
             + (
-                f" {_download_block_fact(start_url_download)}"
+                f" {_download_block_fact(start_url_download, file_landed_at_start)}"
                 if task_block.complete_on_download and task.workflow_run_id
                 else ""
             )
@@ -668,7 +693,7 @@ def render_block_context(
             )
             # The download settle's predicate: on these blocks finish records the files that landed.
             + (
-                f" {_download_block_fact(start_url_download)}"
+                f" {_download_block_fact(start_url_download, file_landed_at_start)}"
                 if task_block.complete_on_download and task.workflow_run_id
                 else ""
             )
