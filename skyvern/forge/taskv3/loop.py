@@ -313,6 +313,8 @@ CoveredBranch = Literal[
     # The layer is the field's own container. A non-interactive element in it that takes the pointer is stamped and
     # named to click, with no controls listed; an interactive one is only named, next to the container's controls.
     "own_container",
+    # The layer is another field's open option list, so the message names that field and says what else the list holds.
+    "open_list",
 ]
 
 # WHICH ELEMENT the probe named as the layer, which the branch cannot recover. `named` with zero
@@ -361,8 +363,9 @@ class ToolResult:
     # A refused call that still dispatched input to the page first, to release a previous field's
     # suggestion list. It is charged and the page may have changed, though the requested action never ran.
     touched_page: bool = False
-    # An ok field entry whose value the field could not confirm (unreadable, or holding something else). The loop
-    # skips a later submit-shaped call in the same batch, so the model sees the field before anything submits it.
+    # An ok field entry whose value the field could not confirm (unreadable, or holding something else), or a press
+    # outside a list, which can change that list's field. The loop skips a later submit-shaped call in the same batch,
+    # so the model sees the field before anything submits it.
     entry_unconfirmed: bool = False
     attributed_download_failure_status: int | None = None
     target_site_document_check: Callable[[], Awaitable[bool]] | None = None
@@ -462,6 +465,8 @@ PICKED_OPTION_DATA_KEY = "picked_option"
 # A list the control opened but could not settle a row in: the list stays open for a pick.
 OPENED_LIST_ERROR_CLASSES = frozenset({"list_no_match", "list_unread", "list_ambiguous", "identical_rows"})
 TARGET_KIND_DATA_KEY = "target_kind"
+# The label and kind of the layer that press_outside pressed, also when the target is still covered and the call failed.
+PRESSED_LAYER_DATA_KEY = "pressed_layer"
 # Set when the target label is the field's placeholder, a hint rather than its question.
 TARGET_LABEL_IS_PLACEHOLDER_DATA_KEY = "target_label_is_placeholder"
 # The control's visible text, set only when its bound name (aria-label, <label>, aria-labelledby) lacks it.
@@ -947,6 +952,8 @@ class RoundAction(NamedTuple):
     place: ActionPlace | None = None
     field_type: str | None = None
     holds_hidden_value: bool | None = None
+    # The layer a press_outside pressed (see PRESSED_LAYER_DATA_KEY); its label is raw page text as well.
+    pressed_layer: dict[str, str] | None = None
 
 
 class ActionRoundSink(Protocol):
@@ -1428,6 +1435,24 @@ def _extract_tool_calls(response: Any) -> list[tuple[str, str, dict[str, Any]]]:
         parsed_args = arguments if isinstance(arguments, dict) else UnreadableArguments()
         tool_calls.append((tool_call_id, name, parsed_args))
     return tool_calls
+
+
+def _drop_undeclared_args(spec: ToolSpec | None, args: dict[str, Any]) -> list[str]:
+    """Take out of `args` what the tool's schema does not name, and return those names."""
+    # `finish` keeps them: output sent under a wrong name can be the only copy left of what the run read.
+    if spec is None or spec.terminal:
+        return []
+    undeclared = [name for name in args if name not in spec.parameters.get("properties", args)]
+    for name in undeclared:
+        del args[name]
+    return undeclared
+
+
+def _undeclared_args_note(tool_name: str, names: list[str]) -> str:
+    listed = ", ".join(json.dumps(name) for name in names)
+    if len(listed) > _READ_LABEL_MAX_CHARS:
+        listed = listed[:_READ_LABEL_MAX_CHARS] + "…"
+    return f"note: {tool_name} does not take {listed}; that part of the call was ignored and is removed from it above"
 
 
 NO_TOOL_CALL_NUDGE = (
@@ -2033,6 +2058,10 @@ CLICK_TOOL_NAMES = frozenset({"click", "download"})
 # Runs the page's own function for a solved captcha, from which the page can send its form.
 TELL_PAGE_TOOL_NAME = "tell_page_captcha_solved"
 
+# Why a submit or finish queued in the same batch waits, and what to do first.
+_UNCONFIRMED_ENTRY = ("a field in this batch could not confirm the value it was given", "check that field")
+_UNREAD_PRESS = ("press_outside, which can change a field, ran in this batch", "read its result")
+
 
 def _supersedes_target_site_status(result: ToolResult, spec: ToolSpec | None, *, click_dispatched: bool) -> bool:
     data = result.data or {}
@@ -2049,10 +2078,12 @@ def _may_submit(tool_name: str, args: dict[str, Any]) -> bool:
     """A click or drag, an Enter press, or a type or select_combobox that pressed Enter: the loop cannot tell a submit from any of them.
 
     The code tool counts too: its body is opaque to the loop, so it is treated as possibly having
-    submitted rather than as certainly not having.
+    submitted rather than as certainly not having. press_outside counts when it was told to press a layer.
     """
-    return tool_name in CLICK_TOOL_NAMES | {"drag", TELL_PAGE_TOOL_NAME, CODE_TOOL_NAME} or _is_enter_submit(
-        tool_name, args
+    return (
+        tool_name in CLICK_TOOL_NAMES | {"drag", TELL_PAGE_TOOL_NAME, CODE_TOOL_NAME}
+        or (tool_name == "press_outside" and bool(args.get("press_layer")))
+        or _is_enter_submit(tool_name, args)
     )
 
 
@@ -2818,6 +2849,7 @@ _TOOL_CALL_RECORD_FIELDS = frozenset(
         "type_held_by_layer",
         "page_state_stall_rounds",
         "page_state_judged",
+        "undeclared_args",
     }
 )
 
@@ -4262,26 +4294,13 @@ def make_finish_tool(
     )
 
 
-# Caps the arguments an elision placeholder echoes: a selector is model-authored and unbounded.
+# Caps the arguments that an elision placeholder or an undeclared-arguments note echoes: the model writes them, so
+# their length has no bound.
 _READ_LABEL_MAX_CHARS = 120
 
 
-def _declared_args_key(spec: ToolSpec, args: dict[str, Any]) -> str:
-    """The argument part of a read's key (`_PerceptionEntry.key`): only the arguments the tool DECLARES.
-
-    An argument the tool does not declare cannot change what it reads, so it cannot make two calls different
-    reads (the page it reads can, which is the page part of the key). The specs are not emitted strict, so a
-    provider is free to add one — and for an argumentless tool that would split the key and retain two
-    snapshots where the tool only ever describes the page as it is NOW.
-
-    For `look` that is not merely wasted context. Every call disposes the previous handles, clears
-    `_look_manifest` and renumbers the marks (`tools.py`), so a retained older legend describes numbers
-    that now address different controls, and `click(mark=N)` following it acts on the wrong one. It
-    fails open: the stale legend looks perfectly valid. So neither the page nor the arguments are in the key of a tool
-    that issues handles (`look`, `observe`): all its calls collapse to one key and exactly one survives.
-    """
-    declared = (spec.parameters or {}).get("properties") or {}
-    return json.dumps({k: v for k, v in args.items() if k in declared}, sort_keys=True, default=str)
+def _args_key(args: dict[str, Any]) -> str:
+    return json.dumps(args, sort_keys=True, default=str)
 
 
 def _read_label(tool_name: str, args_key: str) -> str:
@@ -4328,7 +4347,7 @@ EARLIER_PAGE_TEXTS_LINE = "note: the page also showed texts that an earlier obse
 @dataclass(slots=True)
 class _PerceptionEntry:
     tool: str
-    args: str  # `_declared_args_key`; the only thing a placeholder or marker may name besides the tool
+    args: str  # `_args_key`; the only thing a placeholder or marker may name besides the tool
     page: str  # the page probe sampled before the call; "" for a tool that issues handles
     # sha256 of the model-facing bytes before `delta`, not the canonical digest: a re-minted marker is new bytes.
     raw: str
@@ -4786,8 +4805,8 @@ class _ModelFacing(NamedTuple):
     record_lines: str | None
 
 
-def _model_facing(result: ToolResult, ctx: SkyvernContext | None) -> _ModelFacing:
-    """What the model may see of a tool result."""
+def _model_facing(result: ToolResult, ctx: SkyvernContext | None, call_note: str | None = None) -> _ModelFacing:
+    """What the model may see of a tool result. `call_note` is about the call, not the page."""
 
     def mask(text: str) -> str:
         return ctx.hide_from_model(text) if ctx is not None else text
@@ -4805,9 +4824,12 @@ def _model_facing(result: ToolResult, ctx: SkyvernContext | None) -> _ModelFacin
             delta_at = len(masked) - len(delta)
     record_lines = data.get(REQUEST_RECORD_DATA_KEY)
     if not (isinstance(record_lines, str) and record_lines):
-        return _ModelFacing(masked, masked, delta_at, None)
+        record_lines = None
     # The model reads these after the result; nothing that reads the result itself sees them.
-    transcript = f"{masked}\n{mask(record_lines)}"
+    after = [line for line in (mask(record_lines) if record_lines else None, call_note) if line]
+    if not after:
+        return _ModelFacing(masked, masked, delta_at, None)
+    transcript = "\n".join([masked, *after])
     return _ModelFacing(masked, transcript, len(masked) if delta_at is None else delta_at, record_lines)
 
 
@@ -4982,7 +5004,7 @@ async def run_agent_tool_loop(
             content = st.reads.admit(
                 len(st.messages),
                 tool="observe",
-                args=_declared_args_key(tool_by_name["observe"], {}),
+                args=_args_key({}),
                 page="",
                 handles=True,
                 content=content,
@@ -5902,6 +5924,9 @@ async def run_agent_tool_loop(
         text = _extract_text(response)
         reasoning_summary = _extract_reasoning_summary(response)
         tool_calls = _extract_tool_calls(response)
+        # Out of the stored call too: a page list the model made up and sent to `observe` stands beside the real one
+        # there, and the model clicks by its own numbers even when the result says the list was ignored.
+        undeclared_args = [_drop_undeclared_args(tool_by_name.get(name), args) for _, name, args in tool_calls]
         open_turn.requested = [
             (name, tool_by_name[name].billable) if name in tool_by_name else ("unknown_tool", False)
             for _, name, _ in tool_calls
@@ -5975,7 +6000,7 @@ async def run_agent_tool_loop(
             unseen_text.held = False
         # A refusal leaves its value in the field, so no click after it -- toggle or not -- may run.
         batch_had_refusal = False
-        batch_entry_unconfirmed = False
+        batch_unconfirmed: tuple[str, ...] = ()
         # Why the rest of the batch is held once a field entry opened another page. Observes queued next still run.
         page_opened_hold: str | None = None
         marks_stale: str | None = None
@@ -6171,7 +6196,7 @@ async def run_agent_tool_loop(
                 )
                 continue
             toggle_exempted = False
-            held_back = batch_had_failure or batch_entry_unconfirmed
+            held_back = batch_had_failure or batch_unconfirmed
             if held_back and not batch_had_refusal and _may_submit(tool_name, args):
                 toggle_exempted = await _is_toggle_click(tool_name, spec, args)
             if held_back and _may_submit(tool_name, args) and not toggle_exempted:
@@ -6184,8 +6209,8 @@ async def run_agent_tool_loop(
                             "skipped: a field in this batch failed and this call may submit the form; "
                             "fix the field, then re-queue it"
                             if batch_had_failure
-                            else "skipped: a field in this batch could not confirm the value it was given and this "
-                            "call may submit the form; check that field, then re-queue it"
+                            else f"skipped: {batch_unconfirmed[0]} and this call may submit the form; "
+                            f"{batch_unconfirmed[1]}, then re-queue it"
                         ),
                     }
                 )
@@ -6597,7 +6622,7 @@ async def run_agent_tool_loop(
                 ctx = skyvern_context.current()
                 if ctx is not None and reload_page is not None and ctx.refresh_working_page:
                     batch_had_failure = True
-                if batch_had_failure or batch_entry_unconfirmed or batch_unread_failure:
+                if batch_had_failure or batch_unconfirmed or batch_unread_failure:
                     # A queued verdict predates a failed page call or required refresh, so none of its statuses
                     # is grounded in the state the model would have seen afterward.
                     if ctx is not None and deadline_at is not None and time.monotonic() >= deadline_at:
@@ -6611,9 +6636,9 @@ async def run_agent_tool_loop(
                                 "skipped: a call in this batch failed before this verdict was reached; "
                                 "re-observe, then finish with a status that reflects the failure"
                                 if batch_had_failure
-                                else "skipped: a field in this batch could not confirm the value it was given before "
-                                "this verdict was reached; check that field, then finish"
-                                if batch_entry_unconfirmed
+                                else f"skipped: {batch_unconfirmed[0]} before this verdict was reached; "
+                                f"{batch_unconfirmed[1]}, then finish"
+                                if batch_unconfirmed
                                 else "skipped: a call queued before this verdict failed; read its answer, then finish with "
                                 "the status you decide on"
                             ),
@@ -6817,6 +6842,8 @@ async def run_agent_tool_loop(
             # the call actually produced, so an ok call's record keeps exactly the fields it has
             # today and `resolve_seconds` is absent (not null) on tools with no address to resolve.
             cost_fields: dict[str, Any] = {}
+            if undeclared_args[idx]:
+                cost_fields["undeclared_args"] = len(undeclared_args[idx])
             if result.status == "error":
                 # `tool_error_class` on the record, `error_class` on the result: the log key lands in a
                 # FLAT index where `error_class` is already taken -- cloud/webeye logs it as
@@ -6903,7 +6930,7 @@ async def run_agent_tool_loop(
             # The action-repeat ledger's key and the perception ledger's digest, computed here (pure) so
             # their hashes ride the record below; the ledger itself is updated further down, unchanged.
             counted_args = spec.repeat_args(args) if spec is not None and spec.repeat_args is not None else args
-            action_key = (tool_name, json.dumps(counted_args, sort_keys=True, default=str))
+            action_key = (tool_name, _args_key(counted_args))
             attribution: dict[str, Any] = {"action_key_hash": telemetry_hash(telemetry_salt, *action_key)}
             content_digest: str | None = None
             # Whether this result is markup a window cut open — the only thing that can carry a
@@ -7011,7 +7038,11 @@ async def run_agent_tool_loop(
                     )
 
             skyvern_ctx = skyvern_context.current()
-            model_facing_content, transcript_content, delta_at, record_lines = _model_facing(result, skyvern_ctx)
+            model_facing_content, transcript_content, delta_at, record_lines = _model_facing(
+                result,
+                skyvern_ctx,
+                _undeclared_args_note(tool_name, undeclared_args[idx]) if undeclared_args[idx] else None,
+            )
             record_dialogs = (result.data or {}).get(REQUEST_RECORD_DIALOGS_KEY)
             if record_lines is not None:
                 record_page_text = (result.data or {}).get(REQUEST_RECORD_PAGE_TEXT_KEY)
@@ -7025,7 +7056,7 @@ async def run_agent_tool_loop(
                 transcript_content = st.reads.admit(
                     len(st.messages),
                     tool=tool_name,
-                    args=_declared_args_key(spec, args),
+                    args=_args_key(args),
                     page=probe_before or "",
                     handles=spec.issues_handles,
                     content=transcript_content,
@@ -7098,7 +7129,8 @@ async def run_agent_tool_loop(
             if result_data.get(PASSIVE_OBSERVATION_DATA_KEY) and not st.final_turn_started:
                 passive_read_pending = True
                 st.pending_screenshots.clear()
-            batch_entry_unconfirmed = batch_entry_unconfirmed or (result.status == "ok" and result.entry_unconfirmed)
+            if result.status == "ok" and result.entry_unconfirmed and not batch_unconfirmed:
+                batch_unconfirmed = _UNREAD_PRESS if tool_name == "press_outside" else _UNCONFIRMED_ENTRY
             # The page-state stall detector (SKY-15265) re-baselines on these flags. Keeps the FIRST
             # qualifying signal this batch -- the reason field is diagnostic (telemetry), not the
             # decision itself, so a later call's signal never overwrites it.
@@ -7227,6 +7259,7 @@ async def run_agent_tool_loop(
                         result.place,
                         result.field_type,
                         result.holds_hidden_value,
+                        result_data.get(PRESSED_LAYER_DATA_KEY),
                     )
                 )
                 if spec.billable and result.status == "ok":
@@ -7395,7 +7428,7 @@ async def run_agent_tool_loop(
                     and isinstance(tool_calls[idx + 1][2], dict)
                     and _non_completed(tool_calls[idx + 1][2].get("status")) is not None
                     and not batch_had_failure
-                    and not batch_entry_unconfirmed
+                    and not batch_unconfirmed
                     and not refresh_pending
                     and page_probe is not None
                 )
