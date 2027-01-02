@@ -405,6 +405,91 @@ class _StalledPage(_FakePage):
 
 
 @pytest.mark.asyncio
+async def test_dom_and_screenshot_read_the_same_page_concurrently() -> None:
+    dom_started = asyncio.Event()
+    shot_started = asyncio.Event()
+
+    class Page(_FakePage):
+        async def evaluate(self, _js: str, max_bytes: int = 0) -> dict[str, Any]:
+            dom_started.set()
+            await shot_started.wait()
+            return await super().evaluate(_js, max_bytes)
+
+    page = Page("<form></form>")
+
+    async def _provider() -> Any:
+        return page
+
+    async def _shot(p: Any) -> bytes:
+        assert p is page
+        shot_started.set()
+        await dom_started.wait()
+        return b"png"
+
+    ring = PreSubmitCaptureRing(_provider, _shot, step_timeout_seconds=1)
+    await ring.capture("click", {})
+    (frame,) = ring.frames
+    assert frame.html == b"<form></form>"
+    assert frame.screenshot == b"png"
+
+
+@pytest.mark.asyncio
+async def test_screenshot_timeout_keeps_the_dom() -> None:
+    async def _provider() -> Any:
+        return _FakePage("<form></form>")
+
+    async def _shot(_page: Any) -> bytes:
+        await asyncio.sleep(60)
+        return b"png"
+
+    ring = PreSubmitCaptureRing(_provider, _shot, step_timeout_seconds=0.05)
+    await ring.capture("click", {})
+    (frame,) = ring.frames
+    assert frame.html == b"<form></form>"
+    assert frame.screenshot is None
+
+
+@pytest.mark.asyncio
+async def test_cancelling_a_capture_drains_both_page_reads_without_recording_a_frame() -> None:
+    dom_started = asyncio.Event()
+    shot_started = asyncio.Event()
+    stopped: set[str] = set()
+
+    class Page(_FakePage):
+        async def evaluate(self, _js: str, max_bytes: int = 0) -> dict[str, Any]:
+            dom_started.set()
+            try:
+                await asyncio.sleep(60)
+                return {}
+            finally:
+                stopped.add("dom")
+
+    async def _provider() -> Any:
+        return Page("")
+
+    async def _shot(_page: Any) -> bytes:
+        shot_started.set()
+        try:
+            await asyncio.sleep(60)
+            return b"png"
+        finally:
+            stopped.add("screenshot")
+
+    ring = PreSubmitCaptureRing(_provider, _shot)
+    task = asyncio.create_task(ring.capture("click", {}))
+    try:
+        async with asyncio.timeout(1):
+            await dom_started.wait()
+            await shot_started.wait()
+    finally:
+        task.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await task
+    assert stopped == {"dom", "screenshot"}
+    assert ring.frames == []
+
+
+@pytest.mark.asyncio
 async def test_a_wedged_page_costs_a_bounded_wait_and_keeps_the_screenshot() -> None:
     page = _StalledPage("")
 

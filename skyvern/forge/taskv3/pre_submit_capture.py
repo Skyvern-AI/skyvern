@@ -239,6 +239,16 @@ class PreSubmitCaptureRing:
     def captured(self) -> int:
         return self._captured
 
+    async def _capture_screenshot(self, page: CapturePage, tool_name: str) -> bytes | None:
+        if self._screenshot is None:
+            return None
+        try:
+            async with asyncio.timeout(self._step_timeout):
+                return await self._screenshot(page)
+        except Exception:
+            LOG.warning("taskv3 pre-submit screenshot failed", tool=tool_name, exc_info=True)
+            return None
+
     async def capture(self, tool_name: str, args: dict[str, Any]) -> None:
         if self._persisted:
             return
@@ -268,29 +278,25 @@ class PreSubmitCaptureRing:
         iframes = 0
         shadow_hosts = 0
         error: str | None = None
-        try:
-            async with asyncio.timeout(self._step_timeout):
-                serialized = await page.evaluate(SERIALIZE_FORM_STATE_JS, self._max_html_bytes)
-            if not isinstance(serialized, dict) or serialized.get("error"):
-                raise RuntimeError(f"serialisation failed: {serialized!r}")
-            filled = int(serialized.get("filled") or 0)
-            iframes = int(serialized.get("iframes") or 0)
-            shadow_hosts = int(serialized.get("shadowHosts") or 0)
-            if serialized.get("html") is None:
-                # Oversized: the DOM never crossed the browser boundary, only its size did.
-                skipped = int(serialized.get("bytes") or 0)
-            else:
-                html = mask_otp_values_in_html(str(serialized["html"])).encode("utf-8")
-        except Exception as exc:
-            error = f"{type(exc).__name__}: {exc}"[:500]
-            LOG.warning("taskv3 pre-submit DOM capture failed", tool=tool_name, exc_info=True)
-        screenshot: bytes | None = None
-        if self._screenshot is not None:
+        async with asyncio.TaskGroup() as reads:
+            shot = reads.create_task(self._capture_screenshot(page, tool_name))
             try:
                 async with asyncio.timeout(self._step_timeout):
-                    screenshot = await self._screenshot(page)
-            except Exception:
-                LOG.warning("taskv3 pre-submit screenshot failed", tool=tool_name, exc_info=True)
+                    serialized = await page.evaluate(SERIALIZE_FORM_STATE_JS, self._max_html_bytes)
+                if not isinstance(serialized, dict) or serialized.get("error"):
+                    raise RuntimeError(f"serialisation failed: {serialized!r}")
+                filled = int(serialized.get("filled") or 0)
+                iframes = int(serialized.get("iframes") or 0)
+                shadow_hosts = int(serialized.get("shadowHosts") or 0)
+                if serialized.get("html") is None:
+                    # Oversized: the DOM never crossed the browser boundary, only its size did.
+                    skipped = int(serialized.get("bytes") or 0)
+                else:
+                    html = mask_otp_values_in_html(str(serialized["html"])).encode("utf-8")
+            except Exception as exc:
+                error = f"{type(exc).__name__}: {exc}"[:500]
+                LOG.warning("taskv3 pre-submit DOM capture failed", tool=tool_name, exc_info=True)
+        screenshot = shot.result()
         if html is None and screenshot is None:
             return
         self._captured += 1
