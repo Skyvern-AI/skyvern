@@ -5,7 +5,7 @@ from __future__ import annotations
 
 import re
 import unicodedata
-from collections.abc import Callable, Collection
+from collections.abc import Callable, Collection, Mapping
 from typing import Any, NamedTuple
 
 from skyvern.utils.raw_secret_redaction import raw_secret_spans_for_prompt
@@ -159,6 +159,7 @@ TARGET_VERBS = {
     "click": "Clicked",
     "download": "Asked for a file from",
     "hover": "Hovered over",
+    "press_outside": "Pressed an empty part of the page to uncover",
     "drag": "Dragged",
     "type": "Typed into",
     "select_option": "Selected an option in",
@@ -197,6 +198,7 @@ _KIND_NOUNS: dict[str, tuple[str, str]] = {
     "heading": ("a heading", "heading"),
     "cell": ("a table cell", "cell"),
     "treeitem": ("a tree item", "item"),
+    "layer": ("a layer", "layer"),
 }
 
 # The page-side probe's `role` allowlist is built from this, not typed out a second time in JS --
@@ -222,6 +224,7 @@ _FAILED_TARGET_VERBS = {
     "click": "Tried to click",
     "download": "Tried to download from",
     "hover": "Tried to hover over",
+    "press_outside": "Tried to press an empty part of the page to uncover",
     "drag": "Tried to drag",
     "type": "Tried to type into",
     "select_option": "Tried to select an option in",
@@ -289,9 +292,14 @@ def compose_target_intention(
     *,
     succeeded: bool = True,
     shown: str | None = None,
+    layer: Mapping[str, str] | None = None,
 ) -> str | None:
-    """The LLM-free timeline label for one v3 tool call."""
+    """The LLM-free timeline label for one v3 tool call. `layer` is the one over the target that press_outside
+    pressed, empty when it was asked to press one and did not."""
     verb = (TARGET_VERBS if succeeded else _FAILED_TARGET_VERBS).get(tool)
+    if layer is not None:
+        pressed = describe_target(tool, layer.get("label"), layer.get("kind", "layer"), secret_values)
+        verb = f"{'Pressed' if layer else 'Tried to press'} {pressed} to uncover"
     if verb is None:
         return None
     return f"{verb} {describe_target(tool, name, kind, secret_values, shown)}"

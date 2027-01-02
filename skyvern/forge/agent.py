@@ -732,6 +732,7 @@ _TASKV3_TOOL_ACTION_TYPES = {
     "click": ActionType.CLICK,
     "download": ActionType.CLICK,
     "hover": ActionType.HOVER,
+    "press_outside": ActionType.CLICK,
     "drag": ActionType.DRAG,
     "type": ActionType.INPUT_TEXT,
     "select_option": ActionType.SELECT_OPTION,
@@ -788,6 +789,7 @@ def _taskv3_row_intention(
             _taskv3_label_secret_values(task, secret_values),
             succeeded=round_action.succeeded,
             shown=round_action.target_shown,
+            layer=round_action.pressed_layer or ({} if redacted_args.get("press_layer") else None),
         )
     except Exception:
         LOG.warning("task_v3 failed to compose action label", task_id=task.task_id)
@@ -962,6 +964,8 @@ def _taskv3_action_for_tool_call(
         return ClickAction(element_id=selector, download=True, target=target, sent_form=sent_form, **fields)
     if tool_name == "hover":
         return HoverAction(element_id=selector, target=target, **fields)
+    if tool_name == "press_outside":
+        return ClickAction(element_id="", **fields)
     if tool_name == "drag":
         return DragAction(element_id=selector, target=target, **fields)
     if tool_name == "type":

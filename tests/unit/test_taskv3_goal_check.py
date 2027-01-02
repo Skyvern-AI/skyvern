@@ -32,9 +32,7 @@ def _tool(name: str, content: str, **flags: bool) -> ToolSpec:
     async def handler(args: dict[str, Any]) -> ToolResult:
         return ToolResult.ok(content)
 
-    return ToolSpec(
-        name=name, description=name, parameters={"type": "object", "properties": {}}, handler=handler, **flags
-    )
+    return ToolSpec(name=name, description=name, parameters={"type": "object"}, handler=handler, **flags)
 
 
 async def _judged_prompt(*, typed: str, reason: str, output: str, prose: str) -> str:

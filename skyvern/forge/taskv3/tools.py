@@ -130,6 +130,7 @@ from skyvern.forge.taskv3.loop import (
     PAGE_TEXT_PLACES,
     PAGE_UNAVAILABLE_ERROR,
     PICKED_OPTION_DATA_KEY,
+    PRESSED_LAYER_DATA_KEY,
     REF_SELECTOR_RE,
     REQUEST_RECORD_ANSWERED_KEY,
     REQUEST_RECORD_DATA_KEY,
@@ -797,6 +798,7 @@ _SELECTOR_GUARD_TOOL_NAMES = frozenset(
         "get_html",
         "click",
         "hover",
+        "press_outside",
         "drag",
         "type",
         "select_option",
@@ -1967,19 +1969,23 @@ def _observe_url_field(url: str) -> str:
 
 
 def _without_split_hidden_tail(text: str, tidy: Callable[[str], str] | None = None) -> str:
-    """`text` less any tail that begins a hidden value (or, given `tidy`, its tidied form). A read the page script cut
-    short can end inside one, where the whole-value mask cannot see it; cutting that tail can split another value in
-    turn, so it repeats."""
+    """`text` less any tail that begins a hidden value (or, given `tidy`, its tidied form), whatever spaces are in it. A
+    read the page script cut short can end inside one, where the whole-value mask cannot see it; cutting that tail can
+    split another value in turn, so it repeats."""
     ctx = skyvern_context.current()
-    values = [value for value in (ctx.model_hidden_values if ctx is not None else ()) if value]
-    values += [tidied for value in values if tidy is not None and (tidied := tidy(value)) and tidied != value]
+    values = list(ctx.model_hidden_values) if ctx is not None else []
+    values += [tidy(value) for value in values] if tidy is not None else []
+    values = list(dict.fromkeys(filter(None, ("".join(value.split()) for value in values))))
+    places = [i for i, char in enumerate(text) if not char.isspace()]
+    shown = "".join(text[i] for i in places)
     trimmed = True
     while trimmed:
         trimmed = False
         for value in values:
-            for k in range(min(len(value) - 1, len(text)), 0, -1):
-                if text.endswith(value[:k]):
-                    text, trimmed = text[:-k], True
+            for k in range(min(len(value) - 1, len(shown)), 0, -1):
+                if shown.endswith(value[:k]):
+                    text, shown, trimmed = text[: places[-k]], shown[:-k], True
+                    del places[-k:]
                     break
     return text
 
@@ -2020,6 +2026,10 @@ def _tidied_layer_text(text: str) -> str:
     return " ".join(text.translate(_FORGEABLE_TEXT).split())
 
 
+# What the page script puts where it cut a text.
+_CUT_MARK = "\uffff"
+
+
 # The probe walks only the hit element and its ancestors, so this claims nothing about other layers.
 _UNQUALIFIED_HIT = (
     "That is the element drawn where the pointer lands; neither it nor anything containing it qualified "
@@ -2027,8 +2037,8 @@ _UNQUALIFIED_HIT = (
 )
 
 
-def _layer_text_clause(occluder: dict[str, Any] | None, layer_selector: str | None) -> str:
-    """The sentence quoting the text a layer shows, or "" when the probe read none."""
+def _layer_text_clause(occluder: dict[str, Any] | None, layer_selector: str | None, name: str = "") -> str:
+    """The sentence quoting the text a layer shows, or "" when the probe read none or `name` shows all of it."""
     nodes = (occluder or {}).get("text")
     if not isinstance(nodes, list) or not all(isinstance(node, str) for node in nodes):
         return ""
@@ -2056,6 +2066,8 @@ def _layer_text_clause(occluder: dict[str, Any] | None, layer_selector: str | No
     if cut or len(shown) > _LAYER_TEXT_MAX:
         rest = f"get_html of {layer_selector}" if layer_selector else "get_html"
         return f' It reads, cut short ({rest} with format "text" reads all of it): {quoted}.'
+    if (occluder or {}).get("titled") and "".join(shown.split()) == "".join(name.split()):
+        return ""
     return f" It reads: {quoted}."
 
 
@@ -4219,19 +4231,6 @@ _PIERCED_QUERY_JS = (
 # that appeared (or became visible) IN REACTION to typing can be treated as a suggestion — static page
 # text that merely happens to share a word with the value (a nearby card, nav item, prior answer) is
 # never eligible. This is what makes "detect by the page's reaction" rigorous rather than a claim.
-# The clause a committed-selection label may carry after its value ("…, press delete to clear
-# value.") — recognized before any comma-clause strip, so a bare comma-bearing label never loses its
-# tail to the matcher.
-# Actual instruction SYNTAX, not a keyword alone: a proper-name suffix that merely contains an
-# action word ("Austin, Clear Lake") must never read as a clearing instruction.
-_INSTRUCTION_CLAUSE_RE = re.compile(
-    r"\b(?:press|tap|click|hit)\s+(?:delete|backspace|enter|escape)\b"
-    r"|\bto\s+(?:delete|remove|clear|dismiss|deselect)\b"
-    r"|\b(?:delete|remove|clear|dismiss|deselect|backspace)\s+(?:the\s+)?"
-    r"(?:value|values|selection|selections|item|items|option|options|entry|entries|choice|choices|tag|tags|this|it|all)\b",
-    re.IGNORECASE,
-)
-
 _PRESNAPSHOT_JS = (
     r"""() => {"""
     + _PIERCED_QUERY_JS
@@ -5754,7 +5753,7 @@ _OWN_FIELD_SCOPES_FN_JS = r"""
   // widget instruction (press/delete/clear/…): an unconditional strip would let a bare "Korea" read
   // as holding a suffix-less "Korea, Republic of" label.
   // Actual instruction SYNTAX, not a keyword alone ("Austin, Clear Lake" is a place, not an
-  // instruction) — mirror of the Python _INSTRUCTION_CLAUSE_RE.
+  // instruction).
   const INSTRUCTION_RE = /\b(?:press|tap|click|hit)\s+(?:delete|backspace|enter|escape)\b|\bto\s+(?:delete|remove|clear|dismiss|deselect)\b|\b(?:delete|remove|clear|dismiss|deselect|backspace)\s+(?:the\s+)?(?:value|values|selection|selections|item|items|option|options|entry|entries|choice|choices|tag|tags|this|it|all)\b/i;
   // The stamped [data-tv3-sugglist] container is the LIVE option list of the pick in flight: its
   // rows are offers, never commits, and a re-render that strips row tags keeps the container stamp.
@@ -8666,7 +8665,7 @@ def _target_data(raw: object) -> dict[str, Any]:
 # Actions whose target has a name worth reading back. press_key and navigate are excluded: neither is
 # about an element a reader would recognize by name.
 _TARGET_LABEL_TOOL_NAMES = frozenset(
-    {"click", "hover", "drag", "type", "select_option", "select_combobox", "file_upload"}
+    {"click", "hover", "press_outside", "drag", "type", "select_option", "select_combobox", "file_upload"}
 )
 
 
@@ -9018,6 +9017,177 @@ _FILE_INPUT_FOR_JS = (
 }"""
 )
 
+# Read through the prototypes: a form answers `parentNode` with its own control of that name, and the document answers `host`
+# with a form of that name, so a climb over the plain properties can go in circles and hang the page.
+_SAFE_PARENTS_JS = r"""
+  const _readOf = (proto, name) => Object.getOwnPropertyDescriptor(proto, name).get;
+  const [_typeOfNode, _parentNodeOf, _parentElementOf] = ['nodeType', 'parentNode', 'parentElement'].map((name) => _readOf(Node.prototype, name));
+  const [_slotOfElement, _slotOfText, _hostOfRoot] = [Element, Text, ShadowRoot].map((c, i) => _readOf(c.prototype, i < 2 ? 'assignedSlot' : 'host'));
+  const _upElement = (n) => _parentElementOf.call(n);
+  const _upComposed = (n) => (n instanceof ShadowRoot ? _hostOfRoot : _parentNodeOf).call(n);
+  const _upDrawn = (n) => {
+    const slotOf = { 1: _slotOfElement, 3: _slotOfText }[_typeOfNode.call(n)];
+    return (slotOf && slotOf.call(n)) || _upComposed(n);
+  };
+"""
+# The parts of the page that show the owner's value, or every field's when the owner is not known: for each the largest part
+# around it that holds no other field and little text, not counting the open popup. A dropdown button shows its own.
+_VALUE_BOXES_JS = (
+    """([owner, popup]) => {
+  const _q = """
+    + _ROOT_QUERY_JS
+    + """;
+"""
+    + _SAFE_PARENTS_JS
+    + """
+  const own = (c) => popup && popup.contains(c);
+  const fields = _q.all('input:not([type="hidden"]),select,textarea,[role~="combobox" i],[contenteditable]:not([contenteditable="false" i])').filter((c) =>
+    !own(c) && !c.closest('[aria-hidden="true"]') && c.getClientRects().length);
+  const long = (n) => n.textContent.length - (popup && n.contains(popup) ? popup.textContent.length : 0) > 400;
+  // Counted once for the whole page: a search from each field takes seconds on a grid of thousands of them.
+  const known = new Set(fields), held = new Map();
+  for (const c of fields) for (let n = c; n; n = _upElement(n)) held.set(n, (held.get(n) || 0) + 1);
+  return (owner ? [owner] : fields).map((el) => {
+    let box = el, nested = held.get(el) || 0;
+    if (el.matches('button,[role~="button" i]')) return box;
+    for (let n = _upElement(el); n && n !== document.body; n = _upElement(n)) {
+      if (known.has(n)) nested += 1;
+      if ((held.get(n) || 0) > nested || long(n)) break;
+      box = n;
+    }
+    return box;
+  });
+}"""
+)
+# What each of them shows, without the popup, alerts (an error the field gets when left is not its value) and text only a
+# screen reader gets; null for one out of view or with a secret.
+_VALUE_BOXES_TEXT_JS = (
+    "(boxes, popup) => boxes.map((box) => {"
+    + _SAFE_PARENTS_JS
+    + OTP_INPUT_PRIVACY_JS
+    + "const secret = "
+    + _FIELD_SECRET_TEST_JS
+    + """;
+  if (!box.isConnected || !box.checkVisibility() || [box, ...box.querySelectorAll('input,textarea,select,[contenteditable]')].some(secret)) return null;
+  const tiny = (p) => p.matches('[aria-live],[role~="status" i],[role~="alert" i],[role~="log" i]') && (p.offsetWidth < 3 || p.offsetHeight < 3);
+  const labels = new Set([box, ...box.querySelectorAll('[aria-labelledby]')]
+    .flatMap((n) => (n.getAttribute('aria-labelledby') || '').split(/\\s+/)).filter(Boolean)
+    .map((id) => """
+    + _BY_ID_JS
+    + """(box.getRootNode(), id)).filter((n) => n && !n.matches('input,textarea,select,button,[role]')));
+  const shows = (n) => {
+    for (let p = n; p && p !== box; p = _upElement(p)) if (p === popup || p.matches('script,style,select,[role~="alert" i]') || tiny(p)
+      || labels.has(p) || (p.matches('label') && (p === n || !p.querySelector('input,textarea,select')))) return false;
+    return !(n === box && n.matches('label')) && n.checkVisibility();
+  };
+  const fields = [box, ...box.querySelectorAll('*')].filter((n) => n.matches('input:not([type="hidden"]),textarea,select'));
+  const values = fields.filter((n) => n.getClientRects().length && !n.closest('[aria-hidden="true"]') && !(popup && popup.contains(n)))
+    .map((n) => (n.matches('select') ? n.selectedOptions[0]?.text : n.matches('[type="checkbox"],[type="radio"]') ? '' : n.value) || '');
+  const texts = [];
+  const walker = document.createTreeWalker(box, NodeFilter.SHOW_TEXT);
+  if (!box.matches('input,textarea,select')) {
+    while (walker.nextNode()) if (shows(walker.currentNode.parentElement)) texts.push(walker.currentNode.nodeValue);
+  }
+  return [...texts, ...values].join(' ').replace(/\\s+/g, ' ').trim();
+})"""
+)
+# What was typed into an editable element. Some editors draw their placeholder inside it, as text that cannot be edited.
+_EDITABLE_TEXT_JS = r"""
+  const _editableText = (n) => {
+    const walker = document.createTreeWalker(n, NodeFilter.SHOW_TEXT);
+    let text = '';
+    while (walker.nextNode()) {
+      const fixed = walker.currentNode.parentElement.closest('[contenteditable="false" i]');
+      if (!fixed || !n.contains(fixed)) text += walker.currentNode.nodeValue;
+    }
+    return text.replace(/[\u200b\ufeff]/g, '').trim();
+  };
+"""
+# The open dialogs that do not hold the target; needs _q in scope. A field's own popup is a list, whatever its role.
+_OPEN_DIALOGS_JS = (
+    _SAFE_PARENTS_JS
+    + _EDITABLE_TEXT_JS
+    + r"""
+  // What opens a list. A dialog that one of these opens is that field's popup.
+  const _OPENS_LIST = '[role~="combobox" i],[aria-haspopup="listbox" i]';
+  const _DIALOG = 'dialog,[aria-modal="true"],[role~="dialog" i],[role~="alertdialog" i]';
+  const _holds = (n, inner) => { for (; inner; inner = _upDrawn(inner)) if (inner === n) return true; return false; };
+  const _onScreen = (n) => {
+    const b = n.getBoundingClientRect();
+    return b.width > 0 && b.height > 0 && b.right > 0 && b.bottom > 0 && b.left < innerWidth && b.top < innerHeight
+      && n.checkVisibility({ checkOpacity: true, checkVisibilityCSS: true });
+  };
+  // One that scrolls with the page, or with a part of it, is still open when it is out of view; a fixed one is a closed drawer.
+  const _scrolledAway = (d) => {
+    const b = d.getBoundingClientRect();
+    if (!b.width || !b.height || b.right <= 0 || b.left >= innerWidth) return false;
+    if (!d.checkVisibility({ checkOpacity: true, checkVisibilityCSS: true })) return false;
+    let above = 0;
+    for (let n = d; n; n = _upDrawn(n)) {
+      if (n.nodeType !== 1) continue;
+      if (n !== d) above += n.scrollTop;
+      if (getComputedStyle(n).position === 'fixed') return n !== d && _onScreen(n) && b.bottom + above > 0;
+    }
+    return b.bottom + above > 0;
+  };
+  const _inRoot = """
+    + _BY_ID_JS
+    + r""";
+  const _idNear = (from, id) => _inRoot(from.getRootNode(), id) || _inRoot(document, id);
+  const _dialogShows = (d) => d.isConnected && ([d, ...d.querySelectorAll('*'), ...(d.shadowRoot ? d.shadowRoot.querySelectorAll('*') : [])].some(_onScreen)
+    || _scrolledAway(d));
+  const _ENTRY = 'input:not([type="hidden"]),select,textarea,[contenteditable]:not([contenteditable="false" i])';
+  const _TICKED = '[aria-checked="true" i]:not([role^="menuitem" i])';
+  const _inRow = (c) => !c.matches(_ENTRY) && c.closest('[role~="listbox" i],[role~="tree" i],[role~="grid" i]');
+  // A select always shows a choice, so only a change from the page's start counts. A copy of it is back at that start.
+  const _chosen = (s) => { const start = s.cloneNode(true).options; return [...s.options].some((o, i) => o.selected !== start[i].selected); };
+  // A drawn tick box is often an invisible one with a picture over it.
+  const _filled = (within) => _q.all(_ENTRY + ',' + _TICKED).filter((c) => within(c) && c.getClientRects().length
+    && c.checkVisibility({ checkVisibilityCSS: true }) && !_inRow(c)
+    && (c.matches('[type="checkbox"],[type="radio"]') ? c.checked || c.defaultChecked : c.matches('select') ? _chosen(c) : c.matches(_TICKED)
+      || (!c.matches('input[type="button"],input[type="submit"],input[type="reset"],input[type="image"]')
+        && !!(c.matches('input,textarea') ? c.value.trim() || c.defaultValue.trim() : _editableText(c)))));
+  const _filledIn = (d) => _filled((c) => _holds(d, c));
+  const _openDialogs = (target) => {
+    const all = [...new Set([..._q.all(_DIALOG), ..._q.all('[popover]:popover-open')])];
+    const around = all.filter((d) => _holds(d, target));
+    const expanded = _q.all(_OPENS_LIST).filter((c) => c.getAttribute('aria-expanded') === 'true');
+    const pointsInto = (c, d) => ['aria-controls', 'aria-owns'].flatMap((a) => (c.getAttribute(a) || '').split(/\s+/)).filter(Boolean)
+      .some((id) => _holds(d, _idNear(c, id)));
+    // Under the target's own dialog, a dialog that is hidden or inert gets no press. One inside it lies on top of it.
+    const hider = (n) => { for (; n; n = _upDrawn(n)) if (_matches(n, '[aria-hidden="true"],[inert]')) return n; return null; };
+    const beneath = (d) => around.length > 0 && !around.some((o) => _holds(o, d)) && ((hider(d) && !hider(target))
+      || (!d.matches(':modal') && around.some((o) => o.matches(':modal'))));
+    // A popover, or the popup of a list field, is left like a list unless something is filled in: a press outside can lose that.
+    const popup = (d) => !d.matches(_DIALOG) || expanded.some((c) => !_holds(d, c) && pointsInto(c, d));
+    const open = all.filter((d) => !around.includes(d) && !beneath(d) && (!popup(d) || _filledIn(d).length) && _dialogShows(d));
+    return open.filter((d) => !open.some((o) => o !== d && _holds(o, d)));
+  };
+  // Page text is unbounded, so the regexes run on a prefix. The mark where a text was cut keeps _page_label from
+  // showing half of a value that is hidden from the model.
+  const _bounded = (raw, tidy) => {
+    const text = tidy(raw.slice(0, 20000));
+    return raw.length > 20000 || text.length > 2000 ? text.slice(0, 2000) + '\uffff' : text;
+  };
+  const _pageText = (t) => _bounded(String(t || ''), (s) => s.replace(/\s+/g, ' ').trim());
+  const _address = (n) => {
+    const id = n.getAttribute('id') || '';
+    return /^[\w-]{1,100}$/.test(id) && _q.all('#' + CSS.escape(id)).length === 1 ? '#' + CSS.escape(id) : null;
+  };
+  const _controlFact = (n) => ({ selector: _address(n), label: _pageText(n.getAttribute('aria-label')
+    || nativeLabelsOf(n).map((l) => l.textContent).join(' ') || n.getAttribute('placeholder') || (n.matches(_ENTRY) ? '' : n.textContent) || n.title)
+    || (n.matches('[contenteditable]') ? 'editable text' : n.tagName.toLowerCase()) });
+  const _filledFacts = (entries) => ({ filled: entries.slice(0, 4).map(_controlFact), moreFilled: Math.max(0, entries.length - 4) });
+  // What a refusal says of an open dialog: its name, its controls and which of its fields are filled in.
+  const _dialogFacts = (d) => {
+    const controls = _q.all(_ENTRY + ',button,a[href],[role~="button" i],iframe').filter((c) => _holds(d, c) && c.getClientRects().length
+      && c.checkVisibility({ checkOpacity: true, checkVisibilityCSS: true }) && !_inRow(c));
+    return { kind: d.matches(_DIALOG) ? 'Dialog' : 'Popover', selector: _address(d),
+      name: _pageText(d.getAttribute('aria-label') || d.querySelector('h1,h2,h3,h4,h5,h6')?.textContent),
+      controls: controls.slice(0, 8).map(_controlFact), unnamed: Math.max(0, controls.length - 8), ..._filledFacts(_filledIn(d)) };
+  };
+"""
+)
 _TYPE_TARGET_PROBE_JS = (
     r"""async function probe(arg) {
   const _q = """
@@ -9027,6 +9197,7 @@ _TYPE_TARGET_PROBE_JS = (
     + _NATIVE_LABEL_JS
     + _PAINT_VISIBLE_JS
     + _OWN_LABEL_HIT_JS
+    + _OPEN_DIALOGS_JS
     + r"""
   // The click's reading before it acts: it must not move the layout, nor clear a catcher an earlier result named.
   const COVER_ONLY = false;
@@ -9082,7 +9253,7 @@ _TYPE_TARGET_PROBE_JS = (
   // keeps its non-piercing walk (stops at a ShadowRoot).
   const isPinned = (node, pierce) => {
     if (!pierce) {
-      for (let n = node; n && n.nodeType === 1; n = n.parentNode || n.host || null) {
+      for (let n = node; n && n.nodeType === 1; n = _upComposed(n)) {
         let pos = '';
         try { pos = getComputedStyle(n).position; } catch (e) { break; }
         if (pos === 'fixed' || pos === 'sticky') return true;
@@ -9231,7 +9402,7 @@ _TYPE_TARGET_PROBE_JS = (
   // inside that block. Asking from the field's side instead stops at the field's own wrapper, and a
   // design system that puts an inner wrapper around the input then hides its own skin from us.
   let block = null;
-  for (let n = top.parentElement; n; n = n.parentElement) {
+  for (let n = _upElement(top); n; n = _upElement(n)) {
     let pos = '';
     try { pos = getComputedStyle(n).position; } catch (e) { break; }
     if (pos !== 'static') { block = n; break; }
@@ -9252,7 +9423,7 @@ _TYPE_TARGET_PROBE_JS = (
     } catch (e) { unitOwnsOnlyThisField = false; }
   }
   let declaresItselfALayer = false;
-  for (let n = top; n && n.nodeType === 1 && n !== unit; n = n.parentNode || n.host || null) {
+  for (let n = top; n && n.nodeType === 1 && n !== unit; n = _upComposed(n)) {
     if (isLayerNode(n)) {
       declaresItselfALayer = true;
       break;
@@ -9381,10 +9552,7 @@ _TYPE_TARGET_PROBE_JS = (
     const FORGEABLE = /[\x00-\x1f\x7f\u0085\u2028\u2029\u200b-\u200f\u202a-\u202e\u2066-\u2069]/;
     const FORGEABLE_G = /[\x00-\x1f\x7f\u0085\u2028\u2029\u200b-\u200f\u202a-\u202e\u2066-\u2069]/g;
     const clean = (s) => (s || '').replace(FORGEABLE_G, '').replace(/\s+/g, ' ').trim();
-    // A page-controlled string (innerText, an attribute value) is unbounded, so the regex in
-    // clean() runs on a capped prefix first -- never on the raw string -- and the result is
-    // capped again to the field's display length.
-    const boundedClean = (s, cap) => clean(String(s == null ? '' : s).slice(0, 2000)).slice(0, cap);
+    const boundedClean = (s) => _bounded(String(s == null ? '' : s), clean);
     // The mint shape observe() uses for data-tv3. A value that does not match it is not a marker
     // we minted, so it must never be interpolated into a selector -- that would let page content
     // forge a selector (e.g. break out of the quoted attribute value) that the model then acts on.
@@ -9453,7 +9621,7 @@ _TYPE_TARGET_PROBE_JS = (
     const ownName = (n) => {
       if (!n) return '';
       const al = n.getAttribute && n.getAttribute('aria-label');
-      if (al) { const v = boundedClean(al, 80); if (v) return v; }
+      if (al) { const v = boundedClean(al); if (v) return v; }
       const lb = n.getAttribute && n.getAttribute('aria-labelledby');
       if (lb) {
         // Root-scoped: an id inside an open shadow root is only visible to a lookup in that root.
@@ -9468,10 +9636,10 @@ _TYPE_TARGET_PROBE_JS = (
           .slice(0, 20)
           .map((id) => { const t = """
     + _BY_ID_JS
-    + r"""(root, id); return t ? boundedClean(t.textContent, 2000) : ''; })
+    + r"""(root, id); return t ? boundedClean(t.textContent) : ''; })
           .filter(Boolean)
           .join(' ');
-        if (txt) return txt.slice(0, 80);
+        if (txt) return boundedClean(txt);
       }
       return '';
     };
@@ -9479,7 +9647,7 @@ _TYPE_TARGET_PROBE_JS = (
     // layer (a hidden template, a not-yet-shown step) is not what a person actually sees naming it.
     const headingNameOf = (n) => {
       const h = deepAll(n, 'h1,h2,h3,h4,h5,h6', (h) => visible(h, true))[0];
-      return h ? boundedClean(h.textContent, 80) : '';
+      return h ? boundedClean(h.textContent) : '';
     };
     // Does an element draw a surface a person can see -- a non-transparent background, an image, a
     // border, or a shadow? The alpha-0 forms of a color (`transparent`, `rgba(...,0)`) paint nothing.
@@ -9523,7 +9691,7 @@ _TYPE_TARGET_PROBE_JS = (
       for (
         let n = root2;
         n && n.nodeType === 1 && n !== document.body && n !== document.documentElement;
-        n = n.parentNode || n.host || null
+        n = _upComposed(n)
       ) {
         let s;
         try { s = getComputedStyle(n); } catch (e) { break; }
@@ -9569,19 +9737,68 @@ _TYPE_TARGET_PROBE_JS = (
       const big = area(n.getBoundingClientRect()) > 0.6 * viewport;
       return isHit ? big : pos === 'absolute' && big;
     };
+    // The option list that covers the target, by its role, and its field: the control the page declares for it, else the
+    // one that has the focus. With the focus in the target the list can be the target's own.
+    const LISTS = '[role~="listbox" i],[role~="menu" i],[role~="tree" i],[role~="grid" i]';
+    const FIELD = 'input:not([type="hidden"]),select,textarea,[contenteditable]:not([contenteditable="false"])';
+    const BUTTON = 'button,[role~="button" i],a[href],input[type="button"],input[type="submit"],input[type="reset"],input[type="image"]';
+    // The outermost dialog that lies over the target, or holds the list that does, without holding the target.
+    let dialog = null;
+    const openListOverTarget = (from) => {
+      const up = _upDrawn;
+      let list = null;
+      let branch = null;
+      for (let n = from; n && n !== document.body && !related(n, el); n = up(n)) {
+        branch = n;
+        if (!list && _matches(n, LISTS)) list = n;
+        if (_matches(n, _DIALOG)) dialog = n;
+      }
+      let active = document.activeElement;
+      while (active && active.shadowRoot && active.shadowRoot.activeElement) active = active.shadowRoot.activeElement;
+      if (!branch || (active && related(el, active))) return null;
+      let declares = null;
+      for (const c of _q.all('[aria-controls],[aria-owns]').filter((c) => _attr(c, 'aria-expanded') === 'true')) {
+        const pointedAt = ['aria-controls', 'aria-owns'].flatMap((a) => (_attr(c, a) || '').split(/\s+/)).filter(Boolean)
+          .map((id) => _idNear(c, id)).filter((n) => n && !related(n, el));
+        // The popup's search box can lie over the target instead of the list.
+        const its = list ? pointedAt.some((n) => related(n, list)) && list
+          : pointedAt.filter((n) => related(branch, n)).map((n) => [n, ...n.querySelectorAll(LISTS)].find((l) => _matches(l, LISTS) && l.checkVisibility())).find(Boolean);
+        if (its && !related(its, c)) { [declares, list] = [c, its]; break; }
+      }
+      if (!list) return null;
+      for (let n = list; n && n !== document.body && !related(n, el); n = up(n)) if (_matches(n, _DIALOG)) dialog = n;
+      // A list drawn inside a field, where nothing declares it open, is often that field's chosen values.
+      if (declares ? related(declares, el) : dialog || branch.parentNode !== document.body) return null;
+      const inDialog = !!dialog && !(_matches(declares, _OPENS_LIST) && !related(dialog, declares));
+      const focused = active && !related(list, active) && _matches(active, FIELD + ',button,[role~="button" i],[role~="combobox" i]');
+      const owner = declares || (focused ? active : null);
+      let shown = list;
+      for (let n = list; n && n !== document.body && !related(n, el) && !(owner && related(n, owner)); n = up(n)) if (n.nodeType === 1) shown = n;
+      if (inDialog) shown = dialog;
+      const ROW = ['option', 'menuitem', 'menuitemcheckbox', 'menuitemradio', 'treeitem', 'row', 'gridcell'].map((r) => `[role~="${r}" i]`).join();
+      const rows = new Set(_q.all(ROW).filter((n) => related(list, n)));
+      const inRow = (n) => { for (; n && n !== list; n = up(n)) if (rows.has(n)) return true; return false; };
+      // A row's own button or tick box is part of the row; a text field in it can hold work.
+      const held = _q.all(FIELD + ',' + BUTTON).filter((n) => related(shown, n) && visible(n)
+        && (!inRow(n) || (_matches(n, FIELD) && !_matches(n, '[type="checkbox"],[type="radio"],' + BUTTON))));
+      return { list, owner, declared: !!declares, held, marked: rows.size > 0, shown, inDialog };
+    };
+    const openList = openListOverTarget(hitResult.top);
     let layer = null;
     // Which element ends up named, which the message itself cannot express: a qualifying layer and
     // the hit element the walk fell back to render the same sentence.
     let layerKind = 'unnamed';
-    for (let n = top; n && n.nodeType === 1 && n !== document.body; n = n.parentNode || n.host || null) {
+    for (let n = top; n && n.nodeType === 1 && n !== document.body; n = _upComposed(n)) {
       if (isLayer(n, n === top)) { layer = n; layerKind = 'qualified'; break; }
     }
+    // A list inside a dialog is part of it, and its rows are no way out.
+    if (dialog && !openList && layer && _matches(layer, LISTS)) layer = dialog;
     if (!layer) {
       // Nothing in the walk qualified, and top is merely an ancestor/clipping container of the
       // field -- there is no honest occluder to name (the field is clipped, not covered). Reported
       // as its own verdict rather than as an unset occluder, so the caller can say that and name
       // the container instead of naming a layout wrapper and listing every unrelated button on it.
-      if (related(top, el)) {
+      if (related(top, el) && !openList) {
         // One exception: a view-sized ancestor that paints NOTHING, over a field that is itself
         // un-clipped and visible, is not a clip -- it is a ghost cover (a leftover full-page consent
         // shield that still intercepts the pointer). Report it as invisible so the model is not told
@@ -9694,7 +9911,8 @@ _TYPE_TARGET_PROBE_JS = (
         }
         return out;
       }
-      layer = top;
+      // In a component the light-DOM hit is the host, which holds the target too, so the list itself is named.
+      layer = related(top, el) ? openList.list : top;
       layerKind = 'hit_fallback';
     }
     // Own name, then whichever names the DIALOG this layer wraps (deepAll pierces into the layer's
@@ -9712,7 +9930,7 @@ _TYPE_TARGET_PROBE_JS = (
     const layerText = [];
     let layerTextCut = false;
     const given = layerName;
-    if (!layerName) layerName = boundedClean(layer.textContent, 60);
+    if (!layerName) layerName = boundedClean(layer.textContent);
     if (layerName && layerKind === 'qualified') {
       const shownBy = new Map();
       let read = 0;
@@ -9734,8 +9952,6 @@ _TYPE_TARGET_PROBE_JS = (
         layerText.push(v);
         read += v.length;
       }
-      // A dialog that shows only its title says nothing more.
-      if (given && boundedClean(layerText.join(''), 2000) === given) layerText.length = 0;
     }
     if (!layerName) layerName = layer.tagName ? layer.tagName.toLowerCase() : 'layer';
     const layerSelector = idSelector(layer) || markerSelector(layer);
@@ -9764,9 +9980,9 @@ _TYPE_TARGET_PROBE_JS = (
     + _SHOWN_TEXT_JS
     + r""";
     // observe's pointer-cursor scan, run on this layer alone, merged with the named controls in document order, so an
-    // href-less <a> or a <div> styled as a button is listed.
+    // href-less <a> or a <div> styled as a button is listed. One character over the cap lets boundedClean mark a cut.
     const pointerState = """
-    + _pointer_state_js("60")
+    + _pointer_state_js("2001")
     + r""";
     const ordered = [];
     try {
@@ -9778,14 +9994,16 @@ _TYPE_TARGET_PROBE_JS = (
     + r""", found, pointerState, (n) => { ordered.push(n); }, (c) => visible(c) && !isDisabled(c));
     } catch (e) { ordered.length = 0; for (const c of found) ordered.push(c); }
     const picked = [];
+    let rowsLeftOut = false;
     for (const c of ordered) {
       if (c === el || !visible(c) || isDisabled(c)) continue;
+      if (layer === dialog && c.closest('[role~="listbox" i],[role~="tree" i],[role~="grid" i]')) { rowsLeftOut = true; continue; }
       const pointerRoot = pointerState.roots.has(c);
       if (pointerRoot && c.contains(el)) continue;
       // ownName covers aria-label and root-scoped aria-labelledby, same priority order and same
       // shadow-aware resolution the layer's own name uses.
       const label = boundedClean(ownName(c) || c.textContent || c.value || (c.getAttribute && c.getAttribute('title'))
-        || (pointerRoot ? pointerState.roots.get(c) : '') || '', 60);
+        || (pointerRoot ? pointerState.roots.get(c) : '') || '');
       picked.push({ c, label });
     }
     // A real dismisser (Accept, Confirm, Close) routinely comes AFTER a list of category rows or
@@ -9822,8 +10040,9 @@ _TYPE_TARGET_PROBE_JS = (
     for (const { c, label } of truncated ? picked.slice(0, 5).concat(picked.slice(-3)) : picked) {
       const csel = idSelector(c) || markerSelector(c) || ctlAddress(c);
       if (!label && !csel) continue;
-      const shows = boundedClean(_shownText(c, label), 60);
-      allControls.push(shows ? { selector: csel, label, shows } : { selector: csel, label });
+      // Python compares it with the label, once both read as the agent sees them.
+      const drawn = label && _shownText(c, '-');
+      allControls.push(drawn ? { selector: csel, label, drawn } : { selector: csel, label });
       listed.add(c);
     }
     // An icon-only close is often a bare <div onclick>, which no tag or role above names. Only a leaf
@@ -9835,7 +10054,7 @@ _TYPE_TARGET_PROBE_JS = (
       if (c.matches && c.matches(controlSel)) continue;
       if (c.contains(el) || c.querySelector('[onclick],' + controlSel)) continue;
       if (c.parentElement && c.parentElement.closest(controlSel)) continue;
-      const label = boundedClean(ownName(c) || c.textContent || (c.getAttribute && c.getAttribute('title')) || '', 60);
+      const label = boundedClean(ownName(c) || c.textContent || (c.getAttribute && c.getAttribute('title')) || '');
       leaves.push({ c, label });
     }
     // An icon close has no text, so unlabeled leaves go first; a run of labelled rows cannot fill the slots ahead of it.
@@ -9850,9 +10069,38 @@ _TYPE_TARGET_PROBE_JS = (
     const controls = allControls.concat(onclickControls);
     try { layer.setAttribute('data-tv3-cover', '1'); } catch (e) { /* best-effort */ }
     out.occluder = { selector: layerSelector, name: layerName, controls, truncated };
+    if (rowsLeftOut) out.occluder.rowsLeftOut = true;
+    if (openList) {
+      const { list, owner, declared, held, marked, shown, inDialog } = openList;
+      out.occluder.openList = { selector: idSelector(list) || markerSelector(list) || ctlAddress(list), declared, marked, inDialog };
+      // The rows of a button's menu, tree or grid can be commands instead of answers.
+      out.occluder.openList.answers = _matches(list, '[role~="listbox" i]') || !!(owner && _matches(owner, FIELD + ',[role~="combobox" i]'));
+      out.occluder.openList.controls = held.slice(0, 8).map((c) => ({
+        selector: idSelector(c) || markerSelector(c) || ctlAddress(c),
+        label: boundedClean(ownName(c) || nativeLabelsOf(c).map((l) => l.textContent).join(' ') || c.getAttribute('placeholder')
+          || (_matches(c, 'input[type="button"],input[type="submit"],input[type="reset"]') ? c.value : _matches(c, FIELD) ? '' : c.textContent)
+          || (_matches(c, FIELD) ? 'a field without a name' : 'a button without a name')),
+        shows: c.checked ? 'checked' : '',
+      }));
+      out.occluder.openList.unnamed = Math.max(0, held.length - 8);
+      out.occluder.openList.popup = ctlAddress(shown);
+      out.occluder.openList.dialogs = _openDialogs(el).map(_dialogFacts);
+      if (owner) {
+        const label = nativeLabelsOf(owner).map((l) => l.textContent).join(' ')
+          || ownName(owner) || owner.getAttribute('placeholder');
+        out.occluder.openList.owner = idSelector(owner) || markerSelector(owner) || ctlAddress(owner);
+        out.occluder.openList.ownerLabel = boundedClean(label);
+        const boxes = ("""
+    + _VALUE_BOXES_JS
+    + r""")([owner, shown]);
+        out.occluder.openList.ownerShows = ("""
+    + _VALUE_BOXES_TEXT_JS
+    + r""")(boxes, shown)[0];
+      }
+    }
     // The scan above reads only this document, so a frame's own controls are never listed.
     if (/^i?frame$/i.test(String(layer.tagName || ''))) out.occluder.frame = true;
-    if (layerText.join('').trim()) { out.occluder.text = layerText; out.occluder.textCut = layerTextCut; }
+    if (layerText.join('').trim()) { out.occluder.text = layerText; out.occluder.textCut = layerTextCut; out.occluder.titled = !!given; }
     out.occluder.layerKind = layerKind;
     if (layerKind === 'qualified') {
       const submitter = el.closest('button, input');
@@ -9907,7 +10155,7 @@ _TYPE_TARGET_PROBE_JS = (
     const activates = """
     + json.dumps(_INTERACTIVE_HIT_SEL)
     + r""";
-    if (related(layer, el)) {
+    if (!openList && related(layer, el)) {
       out.occluder.ownContainer = true;
       const control = [hitResult.top, hit].map((n) => n && n.closest && n.closest(activates)).find(Boolean);
       if (control) {
@@ -9935,6 +10183,243 @@ _TYPING_REACH_PROBE_JS = _TYPE_TARGET_PROBE_JS.replace(
 ).replace("const LAYER_IDENTITY = false;", "const LAYER_IDENTITY = true;")
 # For a field the layer check has just centred, so that the first look here is as strict as a second one.
 _TYPING_AFTER_CHECK_PROBE_JS = "(arg) => (" + _TYPING_REACH_PROBE_JS + ")({ ...arg, centredBefore: true })"
+_OUTSIDE_PRESS_RISK = "Any press outside an open dialog, also one on a row of a list, can close it, and what is not saved in it is then lost."
+# What acts on a press, also through an empty part of it. An onclick or a tabindex is left out: a backdrop can have one.
+_ACTS_SEL = (
+    _INTERACTIVE_HIT_SEL.replace(', [tabindex]:not([tabindex="-1"])', "").replace(", [onclick]", "")
+    + ", canvas, img, svg, video, label"
+)
+_LIST_PART_SEL = (
+    '[role~="listbox" i], [role~="menu" i], [role~="tree" i], [role~="grid" i], [role~="row" i], [role~="option" i]'
+)
+# Where to press to leave another field's open list, as { el, x, y } with x and y in el's padding box, or el null when no point
+# is safe. It is on the innermost element that holds both fields, so neither field's widget gets the press or a dialog closes.
+_EMPTY_SPOT_JS = (
+    r"""(arg) => {
+  const _q = """
+    + _ROOT_QUERY_JS
+    + r""";
+"""
+    + _NATIVE_LABEL_JS
+    + _PAINT_VISIBLE_JS
+    + _OWN_LABEL_HIT_JS
+    + _OPEN_DIALOGS_JS
+    + r"""
+  let none = { el: null };
+  const target = _q.find(arg.sel) || (arg.el && arg.el.isConnected ? arg.el : null);
+  if (!target) return none;
+  const [up, holds] = [_upDrawn, _holds];
+  const fillsView = (n) => {
+    const b = n.getBoundingClientRect();
+    return Math.min(innerWidth, b.right) - Math.max(0, b.left) >= innerWidth * 0.95
+      && Math.min(innerHeight, b.bottom) - Math.max(0, b.top) >= innerHeight * 0.95;
+  };
+  const box = target.getBoundingClientRect();
+  const distance = ([x, y]) => Math.hypot(x - (box.left + box.right) / 2, y - (box.top + box.bottom) / 2);
+  // Hit tests are slow on a page of thousands of rows, and nested wrappers often share one box.
+  const tested = new Map();
+  const deadline = performance.now() + 1000;
+  const topmost = (x, y) => {
+    const key = x + ',' + y;
+    if (!tested.has(key)) {
+      let hit = document.elementFromPoint(x, y);
+      for (let deeper; hit && hit.shadowRoot && (deeper = hit.shadowRoot.elementFromPoint(x, y)) && deeper !== hit;) hit = deeper;
+      tested.set(key, hit);
+    }
+    return tested.get(key);
+  };
+  const freePoint = (n, inside = false, lands = (hit) => hit === n) => {
+    const b = n.getBoundingClientRect();
+    // The backdrop of a native modal dialog is the dialog itself to a hit test, outside the dialog's box.
+    const backdrop = n.matches('dialog:modal') && !holds(n, target) && !inside;
+    const view = backdrop ? { left: 0, top: 0, right: innerWidth, bottom: innerHeight } : b;
+    const [left, top] = [Math.max(0, view.left), Math.max(0, view.top)];
+    const [w, h] = [Math.min(innerWidth, view.right) - left, Math.min(innerHeight, view.bottom) - top];
+    if (w <= 0 || h <= 0) return null;
+    const spots = [];
+    for (let i = 0; i < 24; i++) for (let j = 0; j < 64; j++) spots.push([left + (i + 0.5) * w / 24, top + (j + 0.5) * h / 64]);
+    for (const [x, y] of spots.sort((p, q) => distance(p) - distance(q))) {
+      if (performance.now() > deadline) return null;
+      if (backdrop && x > b.left - 3 && x < b.right + 3 && y > b.top - 3 && y < b.bottom + 3) continue;
+      // The driver rounds the point, so one on the very edge of the list would land on the list.
+      if ([[0, 0], [-2, -2], [2, -2], [-2, 2], [2, 2]].every(([dx, dy]) => lands(topmost(x + dx, y + dy)))) {
+        return { ...none, el: n, x: x - b.left - n.clientLeft, y: y - b.top - n.clientTop };
+      }
+    }
+    return null;
+  };
+  // A press outside a dialog can close it, wherever its backdrop or the list over the target sits.
+  const dialogs = _openDialogs(target);
+  const facts = dialogs.map(_dialogFacts);
+  // A page can draw the same dialog again as a new element.
+  const redrawn = (f) => (f.selector || f.name) && _openDialogs(target).map(_dialogFacts).some((o) => o.selector === f.selector && o.name === f.name);
+  none = { el: null, dialogsLeft: () => dialogs.map((d, i) => _dialogShows(d) || !!redrawn(facts[i])), dialogs: facts };
+  const stackIn = (root) => root.elementsFromPoint((box.left + box.right) / 2, (box.top + box.bottom) / 2)
+    .flatMap((n) => (n.getRootNode() !== root ? [] : n.shadowRoot ? [...stackIn(n.shadowRoot), n] : [n]));
+  const over = stackIn(document);
+  const above = over.slice(0, Math.max(0, over.findIndex((n) => holds(n, target) || holds(target, n))));
+  const _LIST_PART = """
+    + json.dumps(_LIST_PART_SEL)
+    + r""";
+  const _ACTS = """
+    + json.dumps(_ACTS_SEL)
+    + r""" + ', ' + _LIST_PART;
+  // A control or a row acts on a press, also through an empty part of it.
+  const acts = (n) => {
+    for (; n && !holds(n, target); n = up(n)) if (n.nodeType === 1 && _matches(n, _ACTS)) return true;
+    return false;
+  };
+  const list = arg.list && _q.find(arg.list);
+  const inDialog = (n) => dialogs.some((d) => holds(d, n));
+  const inList = (n) => { for (; n; n = up(n)) if (n === list || _matches(n, _LIST_PART)) return true; return false; };
+  // A press inside a control acts on the whole control.
+  const unit = (n) => {
+    let whole = n;
+    for (let m = n; m && !holds(m, target); m = up(m)) if (m.nodeType === 1 && _matches(m, _ACTS)) whole = m;
+    return whole;
+  };
+  const insideTarget = (n) => {
+    const b = n.getBoundingClientRect();
+    return b.left >= box.left - 1 && b.right <= box.right + 1 && b.top >= box.top - 1 && b.bottom <= box.bottom + 1;
+  };
+  const drawn = (t) => {
+    const range = document.createRange();
+    range.selectNodeContents(t);
+    return range.getClientRects().length > 0 && getComputedStyle(t.parentElement || t.parentNode.host).visibility === 'visible';
+  };
+  const drawnIn = (n) => (n.localName === 'slot' && n.assignedNodes().length ? n.assignedNodes() : (n.shadowRoot || n).childNodes);
+  // A dialog the layer holds is described on its own.
+  const textOf = (n) => [...drawnIn(n)].map((c) => (c.nodeType === 3 ? (drawn(c) ? c.nodeValue : '')
+    : c.nodeType !== 1 || c === list || dialogs.includes(c) ? '' : textOf(c))).join(' ');
+  // The whole address goes along, because a hidden link is not recognized by its path alone.
+  const path = (href) => {
+    let to;
+    try { to = new URL(href, document.baseURI); } catch (e) { return null; }
+    return /^https?:$/.test(to.protocol) ? { whole: [href, to.href], path: (to.host === location.host ? '' : to.host) + to.pathname } : null;
+  };
+  const owner = arg.owner && _q.find(arg.owner);
+  let filled = null;
+  // Fields drawn over the layer count as well: a backdrop is often a sibling of the panel that it closes.
+  const filledOn = (n) => {
+    const b = n.getBoundingClientRect();
+    filled = filled || _filled((c) => c !== owner && !holds(target, c) && !(list && holds(list, c)) && !inDialog(c));
+    return filled.filter((c) => {
+      if (holds(n, c)) return true;
+      const f = c.getBoundingClientRect();
+      const [x, y] = [(f.left + f.right) / 2, (f.top + f.bottom) / 2];
+      return x > b.left && x < b.right && y > b.top && y < b.bottom && holds(c, topmost(x, y));
+    });
+  };
+  const describe = (n) => {
+    const isButton = n.matches('button,[role~="button" i],input[type="submit"],input[type="image"],input[type="button"],input[type="reset"]');
+    const type = n.matches('button,input') ? n.type : '';
+    const form = ['submit', 'image'].includes(type) ? n.form : null;
+    const goes = form ? ['action', 'method'].map((a) => n.getAttribute('form' + a) ?? form.getAttribute(a)) : [n.getAttribute('href')];
+    const b = n.getBoundingClientRect();
+    const size = [b.width, b.height, innerWidth, innerHeight].map(Math.round);
+    const said = { selector: _address(n), label: _pageText(n.getAttribute('aria-label') || textOf(n) || n.getAttribute('title')), isButton,
+      classes: _pageText(n.getAttribute('class')), onclick: _pageText(n.getAttribute('onclick')), inDialog: inDialog(n),
+      pictures: _q.all('svg,img,canvas,video').some((c) => holds(n, c) && _onScreen(c) && !dialogs.some((d) => holds(d, c))),
+      leadsTo: !form && goes[0] ? path(goes[0]) : null, full: fillsView(n), ..._filledFacts(filledOn(n)),
+      form: form && { selector: _address(form), label: _pageText(form.getAttribute('aria-label') || form.getAttribute('name')
+        || form.querySelector('legend,h1,h2,h3,h4,h5,h6')?.textContent), path: goes[0] ? path(goes[0]) : null } };
+    // A dialog counts by which one it is and what is filled in, not by its name: a countdown in a heading changes that.
+    const says = JSON.stringify([said, type, goes, facts.map((f) => [f.selector, f.filled, f.moreFilled])]);
+    const { code: kept, ...last } = n.__tv3_named || {};
+    if (last.says === says && last.form === form && facts.every((f, i) => f.selector || last.dialogs?.[i] === dialogs[i])
+      && (said.full || [0, 1].every((i) => Math.abs(size[i] - last.size?.[i]) <= 20))
+      && typeof kept === 'string' && /^[0-9a-z]{1,6}$/.test(kept)) return { ...said, size, code: kept };
+    const code = Math.random().toString(36).slice(2, 8);
+    n.__tv3_named = { says, form, dialogs, size, code };
+    return { ...said, size, code };
+  };
+  // Only the browser's own backdrop is known to be one. Any other layer over the target can run a command, so each is named,
+  // and pressed only by the code it was named with, which lapses when what is said of it or filled in the dialogs changes.
+  const layers = [...new Set(above.filter((n) => !inList(n)).map(unit))]
+    .filter((n) => !n.matches(':disabled') && (fillsView(n) || !(n.matches('dialog:modal') || inDialog(n) || (list && holds(n, list)) || insideTarget(n))))
+    .sort((p, q) => fillsView(q) - fillsView(p) || inDialog(p) - inDialog(q))
+    .map((n) => [n, !(n.matches('dialog:modal') && freePoint(n)) && freePoint(n, true, acts(n) ? (hit) => holds(n, hit) : undefined)])
+    .filter(([, point]) => point).slice(0, 3).map(([n, point]) => ({ point, ...describe(n) }));
+  none.layers = layers.map(({ point, ...said }) => said);
+  if (arg.look || (dialogs.length && !arg.close)) return none;
+  // A call that names a layer presses that one or nothing: what took its place can close a dialog instead of saving it.
+  if (arg.layer) {
+    const asked = layers.findIndex((l) => l.code === arg.layer);
+    return asked < 0 ? none : { ...none, ...layers[asked].point, onLayer: none.layers[asked] };
+  }
+  const behind = above.filter((n) => !acts(n) && n.matches('dialog:modal')).map((n) => freePoint(n)).find(Boolean);
+  if (behind) return behind;
+  const paints = (n) => {
+    const cs = getComputedStyle(n);
+    return !/^(transparent|rgba\(.*, 0\))$/.test(cs.backgroundColor) || cs.backgroundImage !== 'none' || cs.boxShadow !== 'none';
+  };
+  const holdsBoth = (n) => (owner ? holds(n, owner)
+    : n === document.body || _q.all('input:not([type="hidden"]),select,textarea,[role~="combobox" i]').some((c) =>
+      holds(n, c) && !holds(c, target) && !holds(target, c) && !(list && holds(list, c)) && !c.closest('[aria-hidden="true"]')));
+  let around = [];
+  let layered = false;
+  for (let n = up(target); n && n !== document && !layered; n = up(n)) {
+    if (n.nodeType !== 1) continue;
+    const cs = getComputedStyle(n);
+    if (isLayerNode(n) || cs.position === 'fixed' || cs.position === 'sticky') { layered = true; break; }
+    if (cs.cursor === 'pointer' || _matches(n, 'label,' + """
+    + json.dumps(_INTERACTIVE_HIT_SEL)
+    + r""")) around = [];
+    else if (around.length || holdsBoth(n)) around.push(n);
+    layered = cs.position === 'absolute';
+    // A table row edited in place can save or drop its input on a press outside it.
+    if (_matches(n, 'tr,[role~="row" i]') && holdsBoth(n)) break;
+  }
+  if (layered) {
+    // Around a dialog's panel lie its centring wrapper and its own backdrop, so the first part that paints is the last one.
+    around = around.filter((n) => !fillsView(n));
+    const panel = around.findIndex(paints);
+    if (panel >= 0) around = around.slice(0, panel + 1);
+  }
+  for (const n of around) {
+    const spot = freePoint(n);
+    if (spot) return spot;
+  }
+  return none;
+}"""
+)
+# The same reading without a press: the dialogs that are open, and the layers over the target with their codes.
+_LAYERS_OVER_JS = (
+    "(arg) => { const { layers, dialogs } = ("
+    + _EMPTY_SPOT_JS
+    + ")({ ...arg, look: true }); return { layers: layers || [], dialogs: dialogs || [] }; }"
+)
+# Called without `before`, what every form control holds, shown or not: a dropdown can send another record under the same
+# display name. With it, the names of those that changed, and how many filled or ticked ones went away with the popup.
+_FORM_VALUES_JS = (
+    """([popup, before]) => {
+  const _q = """
+    + _ROOT_QUERY_JS
+    + ";"
+    + _EDITABLE_TEXT_JS
+    + """
+  const editable = '[contenteditable]:not([contenteditable="false" i])';
+  const value = (c) => (c.matches('[type="checkbox"],[type="radio"]') ? (c.checked ? 'on ' + c.value : '')
+    : c.matches('select') ? [...c.selectedOptions].map((o) => o.value).join('\\n')
+    : c.matches('input,textarea') ? c.value : c.matches(editable) ? _editableText(c) : c.getAttribute('aria-checked') === 'true' ? 'on' : '');
+  const page = new Map();
+  for (const c of _q.all('input,select,textarea,[aria-checked],' + editable)) {
+    if (popup && popup.contains(c)) continue;
+    const name = c.name || c.id || (c.matches('[aria-checked],' + editable) && c.getAttribute('aria-label')) || '';
+    if (value(c)) page.set(name, [...(page.get(name) || []), value(c)]);
+  }
+  const own = before ? before.own : !popup ? [] : [...popup.querySelectorAll('input,select,textarea,[aria-checked],' + editable)].map((c) =>
+    ({ c, was: value(c), name: (c.labels?.[0]?.textContent || c.getAttribute('aria-label') || c.placeholder
+      || (c.matches('input,select,textarea,' + editable) ? '' : c.textContent)).trim() || c.name || c.id }));
+  if (!before) return { page, own };
+  const changed = [...new Set([...before.page.keys(), ...page.keys()])]
+    .filter((name) => JSON.stringify(before.page.get(name)) !== JSON.stringify(page.get(name)));
+  return {
+    changed: [...changed, ...own.filter((o) => o.c.isConnected && value(o.c) !== o.was).map((o) => o.name)],
+    gone: own.filter((o) => !o.c.isConnected && o.was).length,
+  };
+}"""
+)
 _CLICK_COVER_PROBE_JS = _TYPE_TARGET_PROBE_JS.replace("const COVER_ONLY = false;", "const COVER_ONLY = true;")
 
 # The probe's readonly reading alone. Unlike the probe it scrolls nothing and re-mints no cover markers, so it can
@@ -18256,6 +18741,7 @@ _TEXT_DELTA_TOOL_NAMES = frozenset(
         "select_combobox",
         "press_key",
         "hover",
+        "press_outside",
         "drag",
         "file_upload",
         "observe",
@@ -23444,8 +23930,11 @@ def build_browser_tools(
         parts = []
         for control in (occluder or {}).get("controls") or []:
             control_selector = control.get("selector") if isinstance(control, dict) else None
-            label = str((control.get("label") if isinstance(control, dict) else "") or "").strip()
-            shows = str((control.get("shows") if isinstance(control, dict) else "") or "").strip()
+            label = _page_label(str((control.get("label") if isinstance(control, dict) else "") or ""))
+            shows = _page_label(str((control.get("shows") if isinstance(control, dict) else "") or ""))
+            drawn = _page_label(str((control.get("drawn") if isinstance(control, dict) else "") or ""))
+            if drawn and not _holds_words(_words(label), _words(drawn)):
+                shows = drawn
             named = json.dumps(label, ensure_ascii=False) + (
                 f" shows {json.dumps(shows, ensure_ascii=False)}" if shows else ""
             )
@@ -23476,6 +23965,8 @@ def build_browser_tools(
         # catcher is still the thing to click.
         if occluder.get("ownContainer"):
             return "own_container"
+        if occluder.get("openList"):
+            return "open_list"
         if occluder.get("invisible"):
             return "invisible"
         return "named"
@@ -23485,6 +23976,7 @@ def build_browser_tools(
         return (occluder or {}).get("layerKind") == "hit_fallback" and _covered_branch(occluder) in (
             "named",
             "invisible",
+            "open_list",
         )
 
     # Whether the last covered reply named a layer of its own, such as a dialog, and not what is drawn at the point.
@@ -23509,9 +24001,17 @@ def build_browser_tools(
         _in_its_place = ""
         _covered_by_real_layer = layer_kind == "qualified" and branch != "own_container"
 
+    def _rows_left_out(occluder: dict[str, Any] | None) -> str:
+        if not (occluder or {}).get("rowsLeftOut"):
+            return ""
+        return (
+            ". The rows of a list in it are left out: a click on one acts on that row. press_outside with "
+            "close_dialog=true presses outside it, which can close it with what it holds"
+        )
+
     def _named_layer_text(occluder: dict[str, Any], parts: list[str]) -> tuple[str, str, str]:
         """A named layer's description, its controls list, and the note for when it has none."""
-        name = str(occluder.get("name") or "").strip()
+        name = _page_label(str(occluder.get("name") or ""), 80)
         layer_selector = occluder.get("selector")
         layer_desc = f'"{name}"' if name else "a layer"
         if layer_selector:
@@ -23525,7 +24025,169 @@ def build_browser_tools(
             else "The probe found no named controls on it; one without a label (an icon or an ×) would show "
             f"in get_html of {layer_selector or 'the layer'}"
         )
+        rows = _rows_left_out(occluder)
+        controls_desc, none_found = controls_desc + rows, none_found + rows
         return layer_desc, controls_desc, none_found
+
+    def _quoted_shown(text: str) -> str:
+        return _quoted_held(_typed_saved_secrets.get(text, _masked_echo(text)))
+
+    def _page_label(text: str, cap: int = 60) -> str:
+        """`text` as the agent sees it. Where the page script cut it, up to 1900 characters can be half of a hidden
+        value, which no mask recognizes, so that much before a cut is not shown in a run that has such values."""
+        ctx = skyvern_context.current()
+        shown_of_cut = slice(-1900 if ctx is not None and ctx.model_hidden_values else None)
+        *cut, whole = text.split(_CUT_MARK)
+        parts = [_mask_refs(_without_split_hidden_tail(part), cut=True) for part in cut] + [_mask_refs(whole)]
+        parts = [_hidden_from_model(_tidied_layer_text(_hidden_from_model(part))) for part in parts]
+        shown = " ".join(filter(None, [part[shown_of_cut] for part in parts[:-1]] + parts[-1:]))
+        if not shown:
+            return "[too long to show]" if cut else ""
+        return shown[:cap] + ("…" if cut or len(shown) > cap else "")
+
+    def _known_as(kind: str, named: dict[str, Any]) -> str:
+        label = json.dumps(_page_label(named["label"]), ensure_ascii=False) if named["label"] else ""
+        return " ".join(part for part in (kind, named["selector"], label) if part)
+
+    def _dialog_known_as(dialog: dict[str, Any]) -> str:
+        return _known_as(dialog["kind"], {"selector": dialog["selector"], "label": dialog["name"]})
+
+    def _filled_text(holder: dict[str, Any]) -> str:
+        return ", ".join(_known_as("", field) for field in holder["filled"]) + (
+            f" and {holder['moreFilled']} more" if holder["moreFilled"] else ""
+        )
+
+    def _path_text(to: dict[str, Any]) -> str:
+        """The address without its query and fragment, masked as a whole first: a cut hidden link is not recognized."""
+        masked = [(whole, _hidden_from_model(_mask_refs(whole))) for whole in to["whole"]]
+        hidden = [re.split(r"[?#]", shown)[0] for whole, shown in masked if shown != whole]
+        path = next(filter(None, hidden), "a hidden address") if hidden else to["path"]
+        return json.dumps(_page_label(path, 80))
+
+    def _open_dialog_text(dialog: dict[str, Any]) -> str:
+        filled = _filled_text(dialog)
+        return f"{_dialog_known_as(dialog)} is open" + (
+            f" and has text, a tick or a change in {filled}" if filled else ""
+        )
+
+    def _layer_kind(layer: dict[str, Any]) -> str:
+        return "button" if layer["isButton"] else "link" if layer["leadsTo"] else "layer"
+
+    def _layer_known_as(layer: dict[str, Any]) -> str:
+        return _known_as(f"The {_layer_kind(layer)}", layer)
+
+    def _layer_ways(layers: list[dict[str, Any]], dialogs: list[dict[str, Any]]) -> list[str]:
+        """What the page tells of each layer that can be a backdrop or can run a command, and how to press it."""
+        closing = "close_dialog=true and " if dialogs else ""
+        said = []
+        for layer in layers:
+            width, height, view_width, view_height = layer["size"]
+            facts = [
+                "covers the whole view"
+                if layer["full"]
+                else f"is {width}x{height} pixels in a {view_width}x{view_height} view"
+            ]
+            facts += [
+                f"has {name} {json.dumps(_page_label(layer[key], 80), ensure_ascii=False)}"
+                for key, name in (("classes", "class"), ("onclick", "onclick"))
+                if layer[key]
+            ]
+            if layer["inDialog"]:
+                facts.append("is part of a dialog")
+            if layer["pictures"]:
+                facts.append("has a picture or drawing on it")
+            if layer["leadsTo"]:
+                facts.append(f"leads to {_path_text(layer['leadsTo'])}")
+            if form := layer["form"]:
+                unnamed = "" if form["selector"] or form["label"] else ", which has no name or id"
+                to = f" to {_path_text(form['path'])}" if form["path"] else ""
+                facts.append(f"sends {_known_as('the form', form)}{to}{unnamed} when pressed")
+            # The code is kept on the page's own node, so a page script can put any text in its place.
+            code = re.sub(r"\W", "", str(layer["code"]))[:6]
+            filled = _filled_text(layer)
+            loses = (
+                f"In it or over it, text, a tick or a change is in {filled}; a press can lose what is not saved. "
+                if filled
+                else ""
+            )
+            said.append(
+                f"{_layer_known_as(layer)} {', '.join(facts)}. {loses}"
+                f'press_outside with {closing}press_layer="{code}" presses it.'
+            )
+        return said
+
+    def _open_list_text(open_list: dict[str, Any]) -> str:
+        selector = f" ({open_list['selector']})" if open_list.get("selector") else ""
+        owner = (
+            _known_as(open_list["owner"], {"selector": "", "label": open_list.get("ownerLabel")})
+            if open_list.get("owner")
+            else ""
+        )
+        kind = "option list" if open_list.get("answers") else "menu or list"
+        if owner and open_list.get("declared"):
+            return f"the open {kind} of {owner}{selector}"
+        return f"an open {kind}{selector}" + (f", with the focus in {owner}" if owner else "")
+
+    def _open_list_refusal(
+        selector: str, open_list: dict[str, Any], verb: str, *, ways: bool, without_click: bool
+    ) -> str:
+        inside = "a dialog that holds " if open_list.get("inDialog") else ""
+        said = [f"{selector} is covered by {inside}{_open_list_text(open_list)}, so it cannot be {verb}."]
+        shows = open_list.get("ownerShows")
+        if shows is not None:
+            said.append(f"{open_list['owner']} shows {_quoted_shown(shows) if shows else 'nothing'}.")
+        if open_list.get("answers"):
+            said.append("Every row in it is an answer to the field it belongs to, so clicking one sets that field.")
+        else:
+            said.append("A click on one of its rows acts on that row.")
+        if held := "; ".join(_named_controls(open_list)):
+            where = "Beside its rows" if open_list.get("marked") else "Controls in it, any of which can be a row"
+            more = f"; and {open_list['unnamed']} more" if open_list.get("unnamed") else ""
+            said.append(f"{where}: {held}{more}.")
+        if ways:
+            dialogs, layers = open_list.get("dialogs") or [], open_list.get("layers") or []
+            said += [f"{_open_dialog_text(dialog)}." for dialog in dialogs[:3]]
+            if dialogs:
+                said.append(_OUTSIDE_PRESS_RISK)
+            said += _layer_ways(layers, dialogs)
+            if any(layer["full"] for layer in layers):
+                said.append("Such a press can close a list that stays open on Escape.")
+            elif dialogs:
+                said.append("press_outside presses an empty part of the page only with close_dialog=true.")
+            else:
+                said.append(
+                    "press_outside presses an empty part of the page, which can close a list that stays open on Escape."
+                )
+        if without_click:
+            said.append(f"type with without_click=true puts the caret in {selector} without a click, then types.")
+        return " ".join(said)
+
+    async def _read_cover(page: Any, selector: str, probe_js: str) -> tuple[dict[str, Any], dict[str, Any] | None]:
+        """The probe's reading of `selector`, empty when it cannot be read, and what covers it."""
+        cover = None
+        with contextlib.suppress(Exception):
+            cover = await _probe_evaluate(page, probe_js, selector, await _probe_arg(page, selector))
+        if not isinstance(cover, dict):
+            return {}, None
+        return cover, (cover.get("occluder") or {}) if cover.get("occluded") else None
+
+    async def _layers_over(page: Any, selector: str, open_list: dict[str, Any]) -> dict[str, Any]:
+        places = {"owner": open_list.get("owner"), "list": open_list.get("selector")}
+        with contextlib.suppress(Exception):
+            return await page.evaluate(_LAYERS_OVER_JS, {**await _probe_arg(page, selector), **places})
+        return {"layers": [], "dialogs": []}
+
+    async def _open_list_that_stays(page: Any, selector: str) -> dict[str, Any] | None:
+        """What covers `selector`, when that is another field's open list that does not go by itself within a second."""
+        occluder = None
+        for wait in (0, 0.25, 0.25, 0.5):
+            await asyncio.sleep(wait)
+            _, occluder = await _read_cover(page, selector, _CLICK_COVER_PROBE_JS)
+            if _covered_branch(occluder) != "open_list":
+                return None
+        if occluder:
+            occluder["openList"]["layers"] = (await _layers_over(page, selector, occluder["openList"]))["layers"]
+        return occluder
 
     def _covered_error(
         selector: str,
@@ -23539,7 +24201,7 @@ def build_browser_tools(
         # facts_only leaves out how to get past a layer: the one over an upload control can be the upload dialog itself.
         offered = offer_without_click and _covered_only_at_its_point(occluder)
         also = "" if verb == "clicked" or offered else " — a person could not click it either"
-        name = str((occluder or {}).get("name") or "").strip()
+        name = _page_label(str((occluder or {}).get("name") or ""), 80)
         layer_selector = (occluder or {}).get("selector")
         challenge_frame = str((occluder or {}).get("challengeFrame") or "").strip()
         # Recorded above every return, so a branch added below cannot slip out un-recorded; the click's result for a
@@ -23547,7 +24209,7 @@ def build_browser_tools(
         # names carry personal data.
         parts = _named_controls(occluder)
         branch = _covered_branch(occluder)
-        said = _layer_text_clause(occluder, layer_selector) if branch == "named" else ""
+        said = _layer_text_clause(occluder, layer_selector, name) if branch == "named" else ""
         # Set when the container holding the target is all that qualified and a control in it takes the click.
         taker = (occluder or {}).get("taker") if branch == "own_container" else None
         lists_none = branch == "own_container" and taker is None
@@ -23657,6 +24319,11 @@ def build_browser_tools(
                 f"itself sits in, takes the pointer at the field's position. {catcher}",
                 error_class="covered",
             )
+        if branch == "open_list":
+            refusal = _open_list_refusal(
+                selector, (occluder or {})["openList"], f"{verb}{also}", ways=not facts_only, without_click=offered
+            )
+            return ToolResult.error(refusal, error_class="covered")
         if (occluder or {}).get("layerKind") == "hit_fallback":
             # The walk qualified no layer and named the element drawn at the target's position (a value cell, an
             # option row), so any controls listed are what that element holds, not confirmed as a way to uncover the target.
@@ -23665,6 +24332,8 @@ def build_browser_tools(
                 if parts
                 else "The probe named no controls on that element."
             )
+            if not facts_only:
+                found += " If it is part of an open list or menu, press_outside can close that."
             return ToolResult.error(
                 f"{selector} is covered by {layer_desc}, so it cannot be {verb}{also}. {_UNQUALIFIED_HIT} "
                 f"{found} {another_way}".rstrip(),
@@ -23869,13 +24538,18 @@ def build_browser_tools(
             # marker matching twice resolves here to the clone and is then refused for exactly that
             # ambiguity, and naming the twin nobody touched is worse than naming nothing. A list that could not
             # settle a row is not a refusal: the control was opened and its list waits for a pick.
-            acted = result.status == "ok" or result.error_class in OPENED_LIST_ERROR_CLASSES
+            data = result.data or {}
+            acted = (
+                result.status == "ok"
+                or result.error_class in OPENED_LIST_ERROR_CLASSES
+                or PRESSED_LAYER_DATA_KEY in data
+            )
             if choice is not None:
                 dispatched = (result.data or {}).get(CLICK_DISPATCHED_DATA_KEY) is True
                 await _settle_press(page, choice, selector, dispatched=dispatched)
             if not target or not acted:
                 return result
-            data = {**(result.data or {}), **target}
+            data = {**data, **target}
             # `replace`, not a positional rebuild: this carries every field the result already has,
             # including ones added later. A rebuild that lists fields drops the ones it forgets.
             return dataclasses.replace(result, data=data)
@@ -24959,6 +25633,14 @@ def build_browser_tools(
                         await _annotate_challenge_frame(page, _current_page(), layer, require_on_screen=True)
                 if layer.get("challengeFrame"):
                     return _covered_error(selector, layer, verb="clicked")
+        if (
+            isinstance(cover_pre, dict)
+            and cover_pre.get("occluded")
+            and not cover_pre.get("ownLabel")
+            and _covered_branch(cover_pre.get("occluder")) == "open_list"
+            and (occluder := await _open_list_that_stays(page, selector))
+        ):
+            return _covered_error(selector, occluder, verb="clicked")
         enable_deadline = time.monotonic() + _DISABLED_CLICK_GRACE_SECONDS
 
         async def _gate_refuses() -> bool:
@@ -25239,7 +25921,8 @@ def build_browser_tools(
                     await _annotate_challenge_frame(page, _current_page(), occluder_pre)
                     if _covered_branch(occluder_pre) == "named":
                         parts = _named_controls(occluder_pre)
-                        said = _layer_text_clause(occluder_pre, occluder_pre.get("selector"))
+                        name = _page_label(str(occluder_pre.get("name") or ""), 80)
+                        said = _layer_text_clause(occluder_pre, occluder_pre.get("selector"), name)
                         _record_covered(occluder_pre, "quoted" if said else "named", controls=parts, after_wait=True)
                         layer, controls, none_found = _named_layer_text(occluder_pre, parts)
                         listed = f"Its controls: {controls}." if parts else f"{none_found}."
@@ -25503,6 +26186,162 @@ def build_browser_tools(
         await input_dispatch.hover(page, selector, timeout=await _pointer_timeout_ms())
         return ToolResult.ok(f"hovered {selector}")
 
+    async def press_outside(args: dict[str, Any]) -> ToolResult:
+        page, error = await _resolve_page()
+        if error is not None:
+            return error
+        selector = args["selector"]
+        await _require_single_target(page, selector)
+        _, cover = await _read_cover(page, selector, _CLICK_COVER_PROBE_JS)
+        open_list = (cover or {}).get("openList") or {}
+        owner = open_list.get("owner")
+        popup = boxes = form = None
+        handles: list[Any] = []
+        pressed_beside: list[dict[str, Any]] = []
+        left_open: list[bool] = []
+        left: dict[str, Any] = {"layers": [], "dialogs": []}
+
+        async def shown() -> list[str | None]:
+            # None in it: a field that cannot be read, or whose value must not be quoted.
+            with contextlib.suppress(Exception):
+                if boxes:
+                    return await boxes.evaluate(_VALUE_BOXES_TEXT_JS, popup)
+            return []
+
+        try:
+            with contextlib.suppress(Exception):
+                if open_list.get("popup"):
+                    handles.append(popup := await page.query_selector(open_list["popup"]))
+                handles.append(owner_element := await page.query_selector(owner) if owner else None)
+                handles.append(boxes := await page.evaluate_handle(_VALUE_BOXES_JS, [owner_element, popup]))
+                handles.append(form := await page.evaluate_handle(_FORM_VALUES_JS, [popup, None]))
+            held = await shown()
+            places: dict[str, Any] = {
+                "owner": owner,
+                "list": open_list.get("selector"),
+                "close": args.get("close_dialog") is True,
+            }
+            places["layer"] = str(args.get("press_layer") or "")
+            handles.append(
+                spot := await page.evaluate_handle(_EMPTY_SPOT_JS, {**await _probe_arg(page, selector), **places})
+            )
+            handles.append(prop := await spot.get_property("el"))
+            element = prop.as_element()
+            layers = await spot.evaluate("(s) => s.layers || []")
+            if element is None:
+                dialogs = await spot.evaluate("(s) => s.dialogs || []")
+                kept_open = bool(dialogs) and not places["close"]
+                asked = json.dumps(places["layer"][:20])
+                if places["layer"]:
+                    said = ["Nothing was pressed."]
+                    if places["layer"] not in [layer["code"] for layer in layers]:
+                        said.append(f"No layer over {selector} has the code {asked} now.")
+                elif kept_open:
+                    said = ["Nothing was pressed."]
+                else:
+                    said = [
+                        f"A search of up to a second found no empty part of the page to press around {selector}, so nothing was pressed."
+                    ]
+                if dialogs and (kept_open or places["layer"]):
+                    said.append(_OUTSIDE_PRESS_RISK)
+                for dialog in dialogs[:3]:
+                    held_there = "; ".join(_named_controls(dialog)) or "none found"
+                    more = f"; and {dialog['unnamed']} more" if dialog["unnamed"] else ""
+                    said.append(f"{_open_dialog_text(dialog)}. Its controls, beside any list rows: {held_there}{more}.")
+                said += _layer_ways(layers, dialogs)
+                if not (layers or kept_open):
+                    said.append(
+                        _covered_error(selector, cover, verb="clicked", facts_only=True).content
+                        if cover is not None
+                        else f"{selector} is not covered now."
+                    )
+                if (kept_open or places["layer"]) and not any(layer["full"] for layer in layers):
+                    way = " and ".join(
+                        (["with close_dialog=true"] if dialogs else [])
+                        + (["without press_layer"] if layers or places["layer"] else [])
+                    )
+                    said.append(f"press_outside {way} looks for an empty part of the page to press.")
+                in_the_way = dialogs or layers or cover is not None
+                return ToolResult.error(" ".join(said), error_class="covered" if in_the_way else "unreachable")
+            pressed_layer = await spot.evaluate("(s) => s.onLayer || null")
+            at = await spot.evaluate("(s) => ({ x: s.x, y: s.y })")
+            await input_dispatch.click_handle(page, element, timeout=_ACTION_TIMEOUT_MS, position=at)
+            for _ in range(10):
+                await asyncio.sleep(0.1)
+                reading, cover = await _read_cover(page, selector, _TYPE_TARGET_PROBE_JS)
+                if reading.get("exists") and cover is None:
+                    # A widget can write the row it picked, or draw its list again, a moment after its list is gone.
+                    await asyncio.sleep(0.3)
+                    reading, cover = await _read_cover(page, selector, _TYPE_TARGET_PROBE_JS)
+                    break
+            now = await shown()
+            with contextlib.suppress(Exception):
+                pressed_beside = await spot.evaluate("(s) => s.dialogs || []")
+                left_open = await spot.evaluate("(s) => (s.dialogsLeft ? s.dialogsLeft() : [])")
+                if cover is not None:
+                    left = await _layers_over(page, selector, open_list)
+            form_now: dict[str, Any] | None = None
+            with contextlib.suppress(Exception):
+                if form:
+                    form_now = await page.evaluate(_FORM_VALUES_JS, [popup, form])
+        finally:
+            await asyncio.gather(*(h.dispose() for h in handles if h), return_exceptions=True)
+        pressed = (
+            {PRESSED_LAYER_DATA_KEY: {"label": pressed_layer["label"], "kind": _layer_kind(pressed_layer)}}
+            if pressed_layer
+            else {}
+        )
+        said = [
+            f"{_layer_known_as(pressed_layer)} was pressed."
+            if pressed_layer
+            else "An empty part of the page was pressed."
+        ]
+        said += [
+            f"{_dialog_known_as(dialog)} is {'still open just after the press' if is_open else 'closed now'}."
+            for dialog, is_open in list(zip(pressed_beside, left_open))[:3]
+        ]
+        changes = [(b, a) for b, a in zip(held, now) if b is not None and a is not None and a != b]
+        said += [
+            f"What {owner or 'one of the fields'} showed changed from {_quoted_shown(before)} to {_quoted_shown(after)}."
+            for before, after in changes[:3]
+        ]
+        if len(changes) > 3:
+            said.append(f"What {len(changes) - 3} more fields showed changed.")
+        unread = sum(b is None or a is None for b, a in zip(held, now))
+        if not held or len(held) != len(now) or unread == len(held) or form_now is None:
+            said.append(f"What {owner or 'the fields'} showed before and after could not be compared.")
+        elif unread:
+            rest = "" if changes else " What the others showed did not change."
+            said.append(f"What {unread} of the {len(held)} fields showed could not be compared.{rest}")
+        elif not changes:
+            said.append(f"What {owner or 'the fields'} showed did not change.")
+        if unseen := (form_now or {}).get("changed"):
+            named = ", ".join(json.dumps(_page_label(name, 80)) for name in unseen[:3] if name)
+            more = f", and {len(unseen) - 3} more" if len(unseen) > 3 else ""
+            said.append(f"Form values that changed, shown on the page or not: {named or 'one without a name'}{more}.")
+        if gone := (form_now or {}).get("gone"):
+            said.append(f"Filled or ticked controls that went away with the list, so not known to be kept: {gone}.")
+        if cover is not None and not (reading.get("skinned") or reading.get("ownLabel")):
+            await _annotate_challenge_frame(page, _current_page(), cover)
+            still = _covered_error(selector, cover, verb="clicked", facts_only=True)
+            said.append(still.content)
+            known = [(dialog["selector"], dialog["name"]) for dialog in pressed_beside]
+            said += [
+                f"{_open_dialog_text(dialog)}."
+                for dialog in left["dialogs"][:3]
+                if (dialog["selector"], dialog["name"]) not in known
+            ]
+            said += _layer_ways(
+                [layer for layer in left["layers"] if layer["code"] != places["layer"]], left["dialogs"]
+            )
+            return dataclasses.replace(still, content=" ".join(said), data={**(still.data or {}), **pressed})
+        if not reading:
+            said.append(f"Whether {selector} is still covered could not be read.")
+        else:
+            said.append(f"{selector} is {'not covered now' if reading.get('exists') else 'no longer on the page'}.")
+        # The press can have changed a field, so a submit queued behind it waits until the model has read this.
+        return ToolResult("ok", " ".join(said), pressed, entry_unconfirmed=True)
+
     async def drag(args: dict[str, Any]) -> ToolResult:
         realm, error = await _resolve_page()
         if error is not None:
@@ -25684,6 +26523,8 @@ def build_browser_tools(
             raise ToolRefusal(_stopped_text(selector, {"kind": "skipped"}), error_class="unreachable")
         if occluded and not probe.get("skinned"):
             await _annotate_challenge_frame(page, _current_page(), occluder)
+            if occluder and occluder.get("openList"):
+                occluder["openList"]["layers"] = (await _layers_over(page, selector, occluder["openList"]))["layers"]
             return False, occluded, occluder
         # Reachable: a skinned own-popup is force-typed past, so there is no blocking occluder to
         # report. The probe still names it (the click path, which reads the probe directly, needs the
@@ -25901,48 +26742,6 @@ def build_browser_tools(
             await input_dispatch.focus(page, selector, timeout=_ACTION_TIMEOUT_MS)
         return True, None, reach
 
-    def _occluder_labels_hold(occluder: dict[str, Any] | None, value: str) -> bool:
-        # The covering layer IS the committed-selection surface only when its own accessible naming
-        # carries the value ("<label>, press delete to clear value." style) — read off the occluder
-        # dict the covered-probe already built, no extra DOM round trip.
-        def norm(t: str) -> str:
-            return " ".join(str(t or "").split()).casefold()
-
-        want = norm(value)
-        if not want:
-            return False
-
-        def satisfied(text: str) -> bool:
-            # Exact, or the value plus ONE parenthesized decoration ("United Kingdom (+44)") — the
-            # canonical-label idiom that otherwise loops a covered field forever. Nothing looser:
-            # a prefix without its own " (" boundary ("United" vs "United Kingdom (+44)") and a
-            # non-parenthetical suffix both stay refusals.
-            if text == want:
-                return True
-            return bool(re.fullmatch(re.escape(want) + r" \([^()]+\)", text))
-
-        def holds(raw: object) -> bool:
-            # The committed label may itself contain commas ("Korea, Republic of"); the widget's
-            # instruction ("press delete to clear value.") is ONE trailing comma-clause. Strip it
-            # only when the trailing clause reads as an instruction — an unconditional strip would
-            # let a bare "Korea" read as holding a suffix-less "Korea, Republic of" label.
-            own = norm(str(raw or "")).split("|")[0].strip()
-            if not own:
-                return False
-            if satisfied(own):
-                return True
-            head, _, tail = own.rpartition(",")
-            if not head or not _INSTRUCTION_CLAUSE_RE.search(tail):
-                return False
-            return satisfied(head.strip())
-
-        if holds((occluder or {}).get("name")):
-            return True
-        for control in (occluder or {}).get("controls") or []:
-            if isinstance(control, dict) and holds(control.get("label")):
-                return True
-        return False
-
     async def _surface_shows(page: Any, selector: str, chosen: str, **after_click: Any) -> str:
         try:
             arg = {**(await _probe_arg(page, selector)), "chosen": chosen, **after_click}
@@ -26020,7 +26819,7 @@ def build_browser_tools(
             return str(read.get("value")).strip()
         return None
 
-    async def _field_already_holds(page: Any, selector: str, value: str) -> bool:
+    async def _field_shows_chip(page: Any, selector: str, value: str) -> bool:
         # Only a toggle field, one showing its values as removable chips that a re-click would remove, skips a
         # held value, and only with its own list known closed; every other field acts and verifies the click.
         if not settings.TASK_V3_SEMANTIC_COMMIT_VERIFY:
@@ -30199,8 +30998,8 @@ def build_browser_tools(
             return "" if earlier_note else text
 
         not_filled = earlier_note or _NOT_FILLED
-        if not pre_checked and await _field_already_holds(page, selector, value):
-            return _already_held_result(selector, value)
+        if not pre_checked and await _field_shows_chip(page, selector, value):
+            return _value_shown_result(selector, value)
         if close_open_menu:
             # A prior keystroke attempt may have opened this widget's list; close it so the pre-snapshot
             # captures the CLOSED page and _FIND_MENU_JS counts only rows THIS open-click renders. Escape
@@ -30217,6 +31016,8 @@ def build_browser_tools(
                     await asyncio.sleep(0.1)
                 except Exception:
                     pass
+        elif occluder := await _open_list_that_stays(page, selector):
+            return _covered_error(selector, occluder, verb="clicked")
         # The anchor's text with its list closed: an open list can change it, so a baseline read later would
         # let the anchor's return to its closed text pass for a commit.
         pre_anchor_closed: str | None = None
@@ -31285,9 +32086,14 @@ def build_browser_tools(
             {"observed_row": True},
         )
 
-    def _already_held_result(selector: str, value: str) -> ToolResult:
+    def _value_shown_result(selector: str, value: str) -> ToolResult:
         _log_already_selected("chip", True)
-        return ToolResult.ok(f"{value!r} was already selected for {selector}; left it as is")
+        return unconfirmed_ok(
+            f"nothing was picked: an item at {selector} already shows {value!r}, and picking a value that the field "
+            f"holds can remove it. The field itself was not checked, and the tool cannot tell whether the item is the "
+            f"field's chosen value, a suggestion or an offer to add it. Check the field and the controls around the "
+            f"item to see whether the value is chosen."
+        )
 
     def _log_already_selected(signal: str, matched_exact: bool) -> None:
         # No form values and no selector, which can quote one. tool_call_seq joins this line to its tool call.
@@ -31445,8 +32251,8 @@ def build_browser_tools(
                 return ToolResult.error(message, error_class="commit_unread")
             return ToolResult.error(message, error_class="did_not_commit")
 
-        if await _field_already_holds(page, selector, value):
-            return _already_held_result(selector, value)
+        if await _field_shows_chip(page, selector, value):
+            return _value_shown_result(selector, value)
 
         if live_offer is not None:
             live_pick = await _commit_typeahead(
@@ -31647,18 +32453,6 @@ def build_browser_tools(
                     page, selector, value, rounds=8, query=query, press_enter=press_enter, earlier_note=earlier_note
                 )
             except _FieldCovered as exc:
-                # A widget that renders its committed selection as a pill list OVER its own input is
-                # not blocked — it is DONE when a pill in its own container already carries the
-                # requested value. Refusing it as covered loops the model on a field that already
-                # holds what it asked for. Two independent anchors must BOTH carry the value: the
-                # field's own single-field container (so a sibling field's pill cannot vouch) AND the
-                # covering layer's own name/control labels (so an unrelated overlay over a field whose
-                # open inline list merely OFFERS the value cannot read as committed).
-                if _occluder_labels_hold(exc.occluder, value) and await _surface_confirms(page, selector, value):
-                    return ToolResult.ok(
-                        f"{selector} already holds {value!r} — the requested value is already committed; "
-                        "no action was needed"
-                    )
                 return _covered_error(exc.selector, exc.occluder)
             except _FieldNotEditable as exc:
                 return _not_editable_error(exc)
@@ -34416,6 +35210,25 @@ def build_browser_tools(
             hover,
         ),
         _spec(
+            "press_outside",
+            "Press an empty part of the page, as a person does to leave an open list or menu that covers another "
+            "element. `selector` is the covered element, by its observe ref (e.g. ref=12) or a CSS selector; it is not "
+            "pressed. The result says whether it is still covered and which field values the press changed. While a dialog "
+            "that does not hold it is open, nothing is pressed unless `close_dialog` is true: the press can close that "
+            "dialog with what it holds. A layer over the element that can be a backdrop or can run a command "
+            "is not pressed at first: the refusal names it with a code. A call with that code, not a selector, as "
+            "`press_layer` presses it and nothing else; that can close a panel with what was typed in it.",
+            _obj(
+                {
+                    "selector": {"type": "string"},
+                    "close_dialog": {"type": "boolean"},
+                    "press_layer": {"type": "string"},
+                },
+                ["selector"],
+            ),
+            press_outside,
+        ),
+        _spec(
             "drag",
             "Drag an element onto another element (reorder a list, move a card to a column, drop into a "
             "dropzone). `selector` is the element to pick up and `target` is where to drop it; each is an "
@@ -34575,6 +35388,7 @@ def build_browser_tools(
         if _tool_spec.name in (
             "click",
             "hover",
+            "press_outside",
             "drag",
             "type",
             "select_option",
@@ -34612,7 +35426,8 @@ def build_browser_tools(
             # Innermost of the selector wrappers: outside it the selector may still be a mark=N/ref=N
             # handle or an unnormalized `#id`, neither of which the probe can resolve.
             _tool_spec.handler = _with_target_label(_tool_spec.handler, presses=_tool_spec.name == "click")
-        if _tool_spec.name in _SELECTOR_GUARD_TOOL_NAMES - _READING_TOOL_NAMES:
+        # It can replace a `covered` reply, and with it the report of what press_outside pressed and changed.
+        if _tool_spec.name in _SELECTOR_GUARD_TOOL_NAMES - _READING_TOOL_NAMES - {"press_outside"}:
             _tool_spec.handler = _with_fold_facts(_tool_spec.handler)
         if _tool_spec.name in _INERT_DIAGNOSIS_TOOL_NAMES:
             _tool_spec.handler = _with_rendered_target(
@@ -34620,7 +35435,9 @@ def build_browser_tools(
             )
         if _tool_spec.name in PREFLIGHT_TOOL_NAMES:
             _tool_spec.handler = _with_preflight(_tool_spec.name, _tool_spec.handler, page_provider, _prefetched_page)
-        if _tool_spec.name in _SELECTOR_GUARD_TOOL_NAMES - _READING_TOOL_NAMES or _tool_spec.name == "navigate":
+        # The release clears the previous field and presses Escape, which can close the dialog that press_outside may
+        # only close when it is asked to.
+        if _tool_spec.name in _SELECTOR_GUARD_TOOL_NAMES - _READING_TOOL_NAMES - {"press_outside"} | {"navigate"}:
             _tool_spec.handler = _with_live_row_release(_tool_spec.name, _tool_spec.handler)
         if _tool_spec.name in _SELECTOR_GUARD_TOOL_NAMES:
             # Outside preflight (it builds its action from the normalized selector), inside act_by_mark
