@@ -12589,24 +12589,27 @@ async def test_a_click_result_reports_the_download_its_wait_saw_finish(tmp_path:
         assert "Downloaded: report.pdf" in result.content and "Download started" not in result.content
 
 
+_OPENS = "read_file opens PDF, Word, Excel, ZIP, picture and text files."
+
+
 @pytest.mark.asyncio
 @pytest.mark.parametrize(
     ("body", "shown", "row"),
     [
         ("<html>\u2028expired</html>".encode(), '(23 B). Its first bytes: "<html> expired</html>"', "(23 B)"),
-        (b"\x89PNG\r\n\x1a\n", "(8 B). Its first bytes are not plain UTF-8 text.", "(8 B)"),
-        (b"\x1f\x8b\x08\x00" + bytes(20), "(24 B). Its first bytes are not plain UTF-8 text.", "(24 B)"),
-        (b"\n\x00", "(2 B). Its first bytes are not plain UTF-8 text.", "(2 B)"),
+        (b"\x89PNG\r\n\x1a\n", f"(8 B). Its first bytes are not plain UTF-8 text. {_OPENS}", "(8 B)"),
+        (b"\x1f\x8b\x08\x00" + bytes(20), f"(24 B). Its first bytes are not plain UTF-8 text. {_OPENS}", "(24 B)"),
+        (b"\n\x00", f"(2 B). Its first bytes are not plain UTF-8 text. {_OPENS}", "(2 B)"),
         (
             b'<?xml version="1.0"?>\n<p>Bill Not Found</p>\x00\x00',
             '(45 B). Its first bytes: "<?xml version=\\"1.0\\"?> <p>Bill Not Found</p>"',
             "(45 B)",
         ),
-        (b"ab\x00cd", "(5 B). Its first bytes are not plain UTF-8 text.", "(5 B)"),
+        (b"ab\x00cd", f"(5 B). Its first bytes are not plain UTF-8 text. {_OPENS}", "(5 B)"),
         (b"", "(0 B)", "(0 B)"),
-        (b"%PDF-1.7\n%\xe2\xe3\xcf\xd3\n", "(15 B). Its first bytes are not plain UTF-8 text.", "(15 B)"),
-        ("login passéword".encode("cp1252"), "(15 B). Its first bytes are not plain UTF-8 text.", "(15 B)"),
-        ("481516".encode("utf-16-le"), "(12 B). Its first bytes are not plain UTF-8 text.", "(12 B)"),
+        (b"%PDF-1.7\n%\xe2\xe3\xcf\xd3\n", f"(15 B). Its first bytes are not plain UTF-8 text. {_OPENS}", "(15 B)"),
+        ("login passéword".encode("cp1252"), f"(15 B). Its first bytes are not plain UTF-8 text. {_OPENS}", "(15 B)"),
+        ("481516".encode("utf-16-le"), f"(12 B). Its first bytes are not plain UTF-8 text. {_OPENS}", "(12 B)"),
         (b"\xef\xbb\xbfid,total\n", '(12 B). Its first bytes: "id,total"', "(12 B)"),
         (b'{"error": "a\\b"} "', '(18 B). Its first bytes: "{\\"error\\": \\"a\\\\b\\"} \\""', "(18 B)"),
         (b"\n \t\n", "(4 B). Its first bytes are blank.", "(4 B)"),
@@ -12623,12 +12626,12 @@ async def test_a_click_result_reports_the_download_its_wait_saw_finish(tmp_path:
         ),
         (
             b"key " + b" " * (256 * 1024 - 7) + b"pass phrase end",
-            "(256.0 KB). Its first 256.0 KB is plain UTF-8 text; only a smaller file is quoted.",
+            f"(256.0 KB). Its first 256.0 KB is plain UTF-8 text; only a smaller file is quoted. {_OPENS}",
             "(256.0 KB)",
         ),
         (
             b"%PDF-1.7\n%\xe2\xe3\xcf\xd3\n" + bytes(256 * 1024),
-            "(256.0 KB). Its first bytes are not plain UTF-8 text.",
+            f"(256.0 KB). Its first bytes are not plain UTF-8 text. {_OPENS}",
             "(256.0 KB)",
         ),
     ],

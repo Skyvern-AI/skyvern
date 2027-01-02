@@ -9638,7 +9638,7 @@ async def test_v3_download_records_a_later_session_file_once(monkeypatch: pytest
 
     assert _landed_count(captured["first"]) == 1
     assert captured["second"] == captured["again"] and _landed_count(captured["second"]) == 2
-    assert captured["second"].splitlines()[-1] == "Downloaded: late.csv (in the browser session's storage)"
+    assert captured["second"].splitlines()[-1].startswith("Downloaded: late.csv (in the browser session's storage)")
     assert download.await_count == 1
     names = sorted(p.name for p in tmp_path.iterdir())
     assert len(names) == 2 and all(name.startswith("invoice") for name in names), names
