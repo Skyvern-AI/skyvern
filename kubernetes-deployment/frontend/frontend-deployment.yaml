@@ -16,9 +16,11 @@ spec:
       containers:
         - name: skyvern-frontend
           image: public.ecr.aws/skyvern/skyvern-ui:latest
+          imagePullPolicy: Always
           ports:
             - containerPort: 8080
-            - containerPort: 9090
+            - name: artifact-files
+              containerPort: 9090
           envFrom:
             - secretRef:
                 name: skyvern-frontend-env

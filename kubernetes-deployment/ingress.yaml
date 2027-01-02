@@ -27,13 +27,15 @@ spec:
                 name: skyvern-backend
                 port:
                   number: 8000
-          - path: /artifacts
+          # Needs skyvern-ui 1.0.60 or later. Apply the files in frontend/ too: they define this port name.
+          # If you put a login in front of the web app, it must cover /artifact too.
+          - path: /artifact
             pathType: Prefix
             backend:
               service:
                 name: skyvern-frontend
                 port:
-                  number: 9090
+                  name: artifact-files
           - path: /
             pathType: Prefix
             backend:
