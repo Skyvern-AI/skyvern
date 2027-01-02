@@ -61,7 +61,9 @@ def test_ui_session_route_refuses_a_credential_the_build_cannot_verify(
     ) -> object:
         assert api_key == caller_key
         assert token_types == (OrganizationAuthTokenType.api,)
-        return SimpleNamespace(organization=SimpleNamespace(organization_id=organization_id))
+        return SimpleNamespace(
+            organization=SimpleNamespace(organization_id=organization_id), token=SimpleNamespace(id="oat_1")
+        )
 
     async def mint_token(minted_organization_id: str) -> tuple[object, int]:
         minted_for.append(minted_organization_id)
@@ -106,7 +108,9 @@ def test_ui_session_route_returns_not_found_when_org_disappears(
     ) -> object:
         assert api_key == caller_key
         assert token_types == (OrganizationAuthTokenType.api,)
-        return SimpleNamespace(organization=SimpleNamespace(organization_id=organization_id))
+        return SimpleNamespace(
+            organization=SimpleNamespace(organization_id=organization_id), token=SimpleNamespace(id="oat_1")
+        )
 
     monkeypatch.setattr(ui_session.app, "DATABASE", database)
     monkeypatch.setattr(ui_session, "resolve_org_from_api_key", resolve_org)

@@ -6,6 +6,8 @@ from fastapi import Depends
 from starlette.requests import HTTPConnection
 
 from skyvern.forge import app
+from skyvern.forge.request_logging import get_request_principal_state
+from skyvern.forge.sdk.services.org_auth_service import extract_bearer_token
 from skyvern.forge.sdk.services.request_principal import (
     get_request_principal,
     pending_route_action,
@@ -407,6 +409,23 @@ async def _authorize_connection(connection: HTTPConnection) -> None:
         )
 
 
+def _api_key_client_ip(connection: HTTPConnection) -> str | None:
+    # An embed viewer acts as the key that made its token but never signs in with it, so its address is not the key's.
+    request_state = get_request_principal_state()
+    if request_state is None or request_state.api_key_generation is None:
+        return None
+    return app.AGENT_FUNCTION.request_client_ip(connection)
+
+
+def note_api_key_client(connection: HTTPConnection, organization_id: str, token_id: str) -> None:
+    try:
+        client_ip = _api_key_client_ip(connection)
+        if client_ip:
+            app.AGENT_FUNCTION.on_api_key_request(organization_id, token_id, client_ip)
+    except Exception as exc:
+        LOG.warning("API key client address recording failed", error_type=type(exc).__name__, exc_info=True)
+
+
 async def _record_request_reads(connection: HTTPConnection, reads: RequestReads) -> None:
     if connection.scope.get("type") != "http":
         return
@@ -415,12 +434,16 @@ async def _record_request_reads(connection: HTTPConnection, reads: RequestReads)
         if not reads.artifacts and not (principal and principal.impersonator_user_id):
             return
         action, resource = _route_action(connection)
+        # Customers can export these rows, so a person's address stays out: a sign-in token leaves it out even when it
+        # is expired or its lookup failed, which the auth kind does not show.
+        signed_in = extract_bearer_token(connection.headers.get("authorization")) is not None
         await app.AGENT_FUNCTION.record_request_reads(
             principal,
             method=connection.scope.get("method", ""),
             action=action,
             resource=resource,
             reads=reads,
+            client_ip=None if signed_in else _api_key_client_ip(connection),
         )
     except Exception as exc:
         LOG.warning("Request read recording failed", error_type=type(exc).__name__, exc_info=True)
@@ -455,6 +478,9 @@ async def observe_request_authorization(connection: HTTPConnection) -> AsyncIter
         pending_stream_authorization.reset(stream_token)
         pending_route_handler.reset(handler_token)
         pending_route_action.reset(token)
+        principal = get_request_principal()
+        if connection.scope.get("type") == "http" and principal and principal.api_key_token_id:
+            note_api_key_client(connection, principal.organization_id, principal.api_key_token_id)
         await _authorize_connection(connection)
         if handler_returned:
             await _record_request_reads(connection, reads)
