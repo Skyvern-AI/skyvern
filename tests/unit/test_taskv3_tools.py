@@ -2130,12 +2130,17 @@ async def test_navigate_readiness_probe_cannot_hang_on_a_wedged_renderer(monkeyp
     monkeypatch.setattr(settings, "TASK_V3_NAVIGATE_READINESS_TIMEOUT_MS", 10)
     monkeypatch.setattr(taskv3_tools, "_NAVIGATE_READINESS_PROBE_RESERVE_MS", 10)
     page, tools = _readiness_tools(monkeypatch, "loading")
+    load = page.goto
 
     async def _wedged(_js: str) -> str:
         await asyncio.Event().wait()
         raise AssertionError("unreachable")
 
-    page.evaluate = _wedged  # type: ignore[assignment]
+    async def _load_a_page_that_wedges(*args: Any, **kwargs: Any) -> Any:
+        page.evaluate = _wedged  # type: ignore[assignment]
+        return await load(*args, **kwargs)
+
+    page.goto = _load_a_page_that_wedges  # type: ignore[assignment]
     r = await asyncio.wait_for(
         _tool(tools, "navigate").handler({"url": "https://jobs.example.test/acme/123"}), timeout=15
     )
@@ -9969,28 +9974,6 @@ async def test_get_html_rejects_an_unknown_format_instead_of_dumping_markup() ->
 
 
 @pytest.mark.asyncio
-async def test_navigate_reports_http_status(monkeypatch: pytest.MonkeyPatch) -> None:
-    # navigate used to say "navigated to <url>" unconditionally — a 400 error page read as success,
-    # masking dead asset URLs and blank shells from the model.
-    import skyvern.utils.url_validators as urlv
-
-    monkeypatch.setattr(urlv, "validate_fetch_url", lambda url: url)
-
-    class _Response:
-        status = 400
-
-    class _StatusPage(_FakePage):
-        async def goto(self, url: str, timeout: int | None = None, wait_until: str | None = None) -> Any:
-            self.url = url
-            return _Response()
-
-    tools = build_browser_tools(_fixed_page_provider(_StatusPage()))
-    r = await _tool(tools, "navigate").handler({"url": "https://example.test/apply"})
-    assert r.status == "ok"
-    assert "HTTP 400" in r.content
-
-
-@pytest.mark.asyncio
 async def test_navigate_is_recordable_and_reports_the_outcome_of_the_navigation(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
@@ -11693,6 +11676,23 @@ async def test_a_clicks_answer_is_reported_once_beside_the_page_text_it_drew(ans
 
         if with_the_click:
             click_spec.handler = click_until_answered
+
+        # A solver that ticks the box makes Google run the page's function, which sends the form amid the captcha's own.
+        async def solve_captcha(args: dict[str, Any]) -> ToolResult:
+            await page.evaluate(
+                "async () => { const post = {method: 'POST', mode: 'no-cors'};"
+                " const embed = (host, src) => new Promise(loaded => {"
+                " const frame = host.document.createElement('iframe'); frame.src = src;"
+                " frame.onload = () => loaded(frame.contentWindow); host.document.body.append(frame); });"
+                " const form = await embed(window, '/embedded?captcha=on');"
+                " const widget = await embed(form, '/recaptcha/api2/bframe');"
+                " const verify = async () => { for (let i = 0; i < 9; i++)"
+                " await widget.fetch(`https://api.example.com/verify/${i}`, post); };"
+                " await verify(); await form.fetch('/captcha/callback', post); await verify(); }"
+            )
+            return ToolResult.ok("captcha solved")
+
+        tools.append(ToolSpec("solve_captcha", "", {}, solve_captcha))
         apply_request_record(tools, record)
         if with_the_click:
             click = _request_record_lines(await _tool(tools, "click").handler({"selector": "#go"}))
@@ -11730,6 +11730,7 @@ async def test_a_clicks_answer_is_reported_once_beside_the_page_text_it_drew(ans
                 await _tool(tools, "click").handler({"selector": "#next"})
             await _tool(tools, "type").handler({"selector": "#city", "text": "Denver"})
             mixed = _request_record_lines(await _tool(tools, "observe").handler({}))
+            solved = _request_record_lines(await _tool(tools, "solve_captcha").handler({}))
             record.close()
         else:
             recorded_click = click_spec.handler
@@ -11779,6 +11780,8 @@ async def test_a_clicks_answer_is_reported_once_beside_the_page_text_it_drew(ans
         assert "POST site.test/apply" in resent + unsent_after_resend, typed
         # Without the accepted answer or the count, a form the site took reads as refused and is sent twice.
         assert "POST site.test/step (answered 204)" in mixed and "1 more not listed" in mixed, mixed
+        # Without this line a form the page sent during a solve is sent a second time.
+        assert "POST site.test/captcha/callback answered 204" in solved, solved
         return
     clicks = [m["content"] for m in outcome.messages if m.get("role") == "tool" and m.get("name") == "click"]
     late = [m["content"] for m in outcome.messages if m.get("role") == "user" and "answered 401" in m["content"]]

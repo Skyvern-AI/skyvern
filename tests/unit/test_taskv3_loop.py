@@ -91,6 +91,7 @@ from skyvern.forge.taskv3.loop import (
     TARGET_ACTION_ROUND_EVENT,
     TARGET_KIND_DATA_KEY,
     TARGET_LABEL_DATA_KEY,
+    TELL_PAGE_TOOL_NAME,
     TOKEN_BUDGET_EXTENDED_EVENT,
     TOKEN_BUDGET_EXTENSION_REFUSED_EVENT,
     TOOL_CALL_STARTED_EVENT,
@@ -2827,12 +2828,14 @@ async def test_tool_error_stops_batch_and_skips_remaining() -> None:
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("unconfirmed", [True, False], ids=["unconfirmed", "confirmed"])
-async def test_a_field_entry_that_could_not_confirm_its_value_holds_back_a_submit_in_the_batch(
-    unconfirmed: bool,
-) -> None:
+@pytest.mark.parametrize("first", ["unconfirmed", "confirmed", "solved", "page_told"])
+async def test_a_field_entry_that_could_not_confirm_its_value_holds_back_a_submit_in_the_batch(first: str) -> None:
     # The value is not known to be in the field, so a click queued behind it must not submit the form; an ordinary
-    # entry, and a later entry into another field, still run.
+    # entry, and a later entry into another field, still run. Once a captcha is solved, the page may send the form a
+    # moment later, so a click queued behind that would send it twice.
+    looks: list[tuple[str, dict[str, Any]]] = []
+    unconfirmed = first == "unconfirmed"
+    held = first != "confirmed"
     type_calls: list[tuple[str, dict[str, Any]]] = []
     click_calls: list[tuple[str, dict[str, Any]]] = []
     later_calls: list[tuple[str, dict[str, Any]]] = []
@@ -2844,11 +2847,22 @@ async def test_a_field_entry_that_could_not_confirm_its_value_holds_back_a_submi
     typer = ToolSpec(
         name="type", description="type", parameters={"type": "object"}, handler=type_handler, billable=True
     )
-    tools = [typer, _recording_tool("click", click_calls, billable=True), _recording_tool("select_option", later_calls)]
+
+    async def solved(args: dict[str, Any]) -> ToolResult:
+        return ToolResult.ok("solved", ok_class="page_told" if first == "page_told" else "solved")
+
+    tools = [
+        typer,
+        ToolSpec("solve_captcha", "", {}, solved),
+        _recording_tool("observe", looks),
+        _recording_tool("click", click_calls, billable=True),
+        _recording_tool("select_option", later_calls),
+    ]
     script = [
         [
             ("type", {"selector": "#a"}),
             ("select_option", {"selector": "#b"}),
+            *([("solve_captcha", {}), ("observe", {})] if first in ("solved", "page_told") else []),
             ("click", {"selector": "#submit"}),
             ("finish", {"status": "completed", "reason": "submitted"}),
         ],
@@ -2857,12 +2871,18 @@ async def test_a_field_entry_that_could_not_confirm_its_value_holds_back_a_submi
     outcome, _ = await _run(script, [*tools, make_finish_tool()])
 
     assert len(type_calls) == 1 and len(later_calls) == 1
-    assert len(click_calls) == (0 if unconfirmed else 1)
+    assert len(looks) == (1 if first in ("solved", "page_told") else 0)
+    assert len(click_calls) == (0 if held else 1)
     # A verdict queued behind the unconfirmed field was written before the model saw it.
-    assert outcome.reason == ("checked first" if unconfirmed else "submitted")
-    if unconfirmed:
+    assert outcome.reason == ("checked first" if held else "submitted")
+    if held:
         [skip] = [m for m in outcome.messages if m.get("role") == "tool" and m.get("name") == "click"]
-        assert "could not confirm" in skip["content"]
+        assert ("could not confirm" if unconfirmed else "may be sending its form") in skip["content"]
+    if first in ("solved", "page_told"):
+        # On the last turn no read can follow, so a verdict queued right behind stands.
+        last = [[("observe", {})], [("solve_captcha", {}), ("finish", {"status": "failed", "reason": "no such page"})]]
+        outcome, _ = await _run(last, [*tools, make_finish_tool()], max_turns=1)
+        assert (outcome.status, outcome.reason) == ("failed", "no such page")
 
 
 @pytest.mark.asyncio
@@ -3294,6 +3314,7 @@ async def test_cross_selector_dependent_call_still_dispatches_and_fails_on_its_o
         ("press_key", {"selector": "#submit", "key": "Space"}),
         ("press_key", {"selector": "#submit", "key": " "}),
         ("type", {"selector": "#other", "press_enter": True}),
+        (TELL_PAGE_TOOL_NAME, {}),
     ],
     ids=[
         "press_key_enter",
@@ -3301,6 +3322,7 @@ async def test_cross_selector_dependent_call_still_dispatches_and_fails_on_its_o
         "press_key_space",
         "press_key_literal_space",
         "type_press_enter",
+        "tell_page_captcha_solved",
     ],
 )
 async def test_click_and_enter_submit_skipped_after_batch_failure_but_other_fields_run(
@@ -14843,21 +14865,29 @@ async def test_the_resubmit_refusal_counts_the_charges_whose_call_failed() -> No
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize(
-    "password", [_PASSWORD, "new_account_password_cafe0001"], ids=["stored", "made-by-an-earlier-block"]
+    ("password", "submit"),
+    [
+        (_PASSWORD, ("click", {"selector": "ref=10"})),
+        ("new_account_password_cafe0001", ("click", {"selector": "ref=10"})),
+        (_PASSWORD, (TELL_PAGE_TOOL_NAME, {})),
+    ],
+    ids=["stored", "made-by-an-earlier-block", "sent-by-the-captcha-function"],
 )
-async def test_a_credential_runs_out_of_budget_even_from_a_new_field(password: str) -> None:
+async def test_a_credential_runs_out_of_budget_even_from_a_new_field(
+    password: str, submit: tuple[str, dict[str, Any]]
+) -> None:
     # The live three-submit signature: the page re-renders after each rejection, so every retry
     # enters the SAME credential at a DIFFERENT ref. A field-keyed rule misses all of them.
     # The budget lets the first retry through and stops the runaway at the third submission.
     calls: list[tuple[str, dict[str, Any]]] = []
-    tools = [_billable_tool("type", calls), _billable_tool("click", calls), make_finish_tool()]
+    tools = [_billable_tool(name, calls) for name in ("type", "click", TELL_PAGE_TOOL_NAME)] + [make_finish_tool()]
     script = [
         [("type", {"selector": "ref=1", "text": _USERNAME})],
         [("click", {"selector": "ref=2"})],
         [("type", {"selector": "ref=8", "text": password})],
-        [("click", {"selector": "ref=10"})],
+        [submit],
         [("type", {"selector": "ref=15", "text": password})],
-        [("click", {"selector": "ref=17"})],
+        [submit],
         [("type", {"selector": "ref=22", "text": password})],
         [("click", {"selector": "ref=24"})],
         [("finish", {"status": "failed", "reason": "the site rejected the credential"})],

@@ -12,6 +12,7 @@ from skyvern.forge.taskv3.loop import (
     TARGET_LABEL_DATA_KEY,
     TARGET_LABEL_IS_PLACEHOLDER_DATA_KEY,
     TARGET_QUESTION_DATA_KEY,
+    TELL_PAGE_TOOL_NAME,
     TargetQuestion,
     ToolRefusal,
     ToolResult,
@@ -90,7 +91,8 @@ def _tools(dispatched: list[tuple[str, dict[str, Any]]]) -> list[ToolSpec]:
             name=name, description="", parameters={}, handler=handler, address_probe=_address, answer_probe=probe
         )
 
-    names = ("click", "drag", "type", "select_option", "select_combobox", "press_key", CODE_TOOL_NAME, "observe")
+    fills = ("type", "select_option", "select_combobox")
+    names = ("click", "drag", *fills, "press_key", TELL_PAGE_TOOL_NAME, CODE_TOOL_NAME, "observe")
     return [make(n) for n in names]
 
 
@@ -124,6 +126,7 @@ async def test_an_unsupported_answer_holds_every_moving_action_until_it_is_repla
     await _held(tools, "click", {"selector": "#q2", "_label": "Are you willing to relocate?"})
     await _held(tools, "click", {"selector": "ref=40"})
     await _held(tools, "press_key", {"key": "Enter"})
+    await _held(tools, TELL_PAGE_TOOL_NAME, {})
     await _held(tools, "drag", {"selector": "#slider", "target": "#end"})
     await _held(tools, CODE_TOOL_NAME, {"code": "await page.click('#submit')"})
     await _held(tools, "click", submit)
