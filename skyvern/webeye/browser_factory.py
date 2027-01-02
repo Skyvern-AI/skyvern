@@ -2062,6 +2062,110 @@ async def _connect_to_cdp_browser(
     return browser_context, browser_artifacts, None
 
 
+def _resolve_blood_browser_executable() -> str | None:
+    raw = settings.BLOOD_BROWSER_PATH or os.getenv("BLOOD_BROWSER_PATH") or shutil.which("blood-browser")
+    if isinstance(raw, str) and raw.strip():
+        return raw.strip()
+    return None
+
+
+def _find_free_local_port() -> int:
+    with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as sock:
+        sock.bind(("127.0.0.1", 0))
+        return int(sock.getsockname()[1])
+
+
+def _terminate_process(proc: subprocess.Popen[bytes]) -> None:
+    if proc.poll() is not None:
+        return
+    try:
+        proc.terminate()
+        proc.wait(timeout=3.0)
+    except (subprocess.TimeoutExpired, OSError):
+        with suppress(OSError, subprocess.TimeoutExpired):
+            proc.kill()
+            proc.wait(timeout=2.0)
+
+
+def _spawn_blood_browser(spawn_args: list[str]) -> subprocess.Popen[bytes]:
+    return subprocess.Popen(
+        spawn_args,
+        stdout=subprocess.DEVNULL,
+        stderr=subprocess.PIPE,
+    )
+
+
+async def _wait_for_blood_cdp(proc: subprocess.Popen[bytes], port: int, timeout_s: float = 10.0) -> None:
+    deadline = time.monotonic() + timeout_s
+    while time.monotonic() < deadline:
+        if proc.poll() is not None:
+            raise RuntimeError(f"blood-browser exited early with code {proc.returncode}")
+        try:
+            with socket.create_connection(("127.0.0.1", port), timeout=0.25):
+                return
+        except OSError:
+            await asyncio.sleep(0.05)
+    raise TimeoutError(f"Timed out waiting for blood-browser CDP on 127.0.0.1:{port}")
+
+
+async def _create_blood_browser(
+    playwright: Playwright,
+    **kwargs: Any,
+) -> tuple[BrowserContext, BrowserArtifacts, BrowserCleanupFunc]:
+    extra_http_headers = kwargs.get("extra_http_headers")
+    cdp_connect_headers = kwargs.get("cdp_connect_headers")
+    if kwargs.get("browser_address"):
+        note_resolved_acquire_mode(ACQUIRE_MODE_ATTACH)
+        return await _connect_to_cdp_browser(
+            playwright,
+            kwargs["browser_address"],
+            extra_http_headers=extra_http_headers,
+            cdp_connect_headers=cdp_connect_headers,
+            apply_download_behaviour=True,
+            validate_browser_address=not kwargs.get("browser_address_is_local_proxy"),
+            download_binding=_resolve_download_binding(kwargs),
+            organization_id=cast(str | None, kwargs.get("organization_id")),
+        )
+
+    executable = _resolve_blood_browser_executable()
+    if not executable:
+        raise RuntimeError(
+            "Blood Browser executable not found. Install it from "
+            "https://github.com/context-dot-dev/blood-browser or set BLOOD_BROWSER_PATH."
+        )
+
+    note_resolved_acquire_mode(ACQUIRE_MODE_CREATE)
+    port = _find_free_local_port()
+    spawn_args = [executable, "serve", "--cdp", "--host", "127.0.0.1", "--port", str(port)]
+    proc = await asyncio.to_thread(_spawn_blood_browser, spawn_args)
+    try:
+        await _wait_for_blood_cdp(proc, port)
+        browser_context, browser_artifacts, cdp_cleanup = await _connect_to_cdp_browser(
+            playwright,
+            f"http://127.0.0.1:{port}",
+            extra_http_headers=extra_http_headers,
+            cdp_connect_headers=cdp_connect_headers,
+            apply_download_behaviour=False,
+            validate_browser_address=False,
+            download_binding=_resolve_download_binding(kwargs),
+            organization_id=cast(str | None, kwargs.get("organization_id")),
+        )
+    except Exception:
+        await asyncio.to_thread(_terminate_process, proc)
+        raise
+
+    browser_artifacts.note_spawned_local_browser()
+    browser_artifacts.note_requested_launch_args(spawn_args)
+
+    async def _cleanup_blood_browser() -> None:
+        if cdp_cleanup is not None:
+            await cdp_cleanup()
+        await asyncio.to_thread(_terminate_process, proc)
+
+    return browser_context, browser_artifacts, _cleanup_blood_browser
+
+
 BrowserContextFactory.register_type("chromium-headless", _create_headless_chromium)
 BrowserContextFactory.register_type("chromium-headful", _create_headful_chromium)
 BrowserContextFactory.register_type("cdp-connect", _create_cdp_connection_browser)
+BrowserContextFactory.register_type("blood-browser", _create_blood_browser)
