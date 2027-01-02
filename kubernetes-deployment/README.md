@@ -10,7 +10,7 @@ One should take into consideration how it wants to deploy the application, eithe
 This latter results in having the following endpoints:
 > FRONTEND: http(s)://skyvern.example.com/
 
-> BACKEND: http(s)://skyvern.example.com/api/
+> BACKEND: http(s)://skyvern.example.com/api/ and http(s)://skyvern.example.com/v1/ (route both to the backend)
 
 There is also a simple deploy script called `k8s-deploy.sh`, which runs the necessary commands to create the namespace and apply the `yaml` files.
 
