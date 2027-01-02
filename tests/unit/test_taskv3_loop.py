@@ -10703,11 +10703,19 @@ async def test_a_completed_finish_with_no_file_and_unsaved_downloads_is_handed_b
         assert reads == []
 
 
+@pytest.mark.parametrize(
+    ("failed_block_code", "last_turn"),
+    [("", False), ('return {"order": "{{ order }}"}', False), ('return {"order": "{{ order }}"}', True)],
+    ids=["pending_marker", "code", "code_on_the_last_turn"],
+)
 @pytest.mark.asyncio
-async def test_a_held_finish_leaves_download_failures_and_files_for_the_accepted_finish() -> None:
+async def test_a_held_finish_leaves_download_failures_and_files_for_the_accepted_finish(
+    failed_block_code: str, last_turn: bool
+) -> None:
+    activity = ActivityRecency(final_turn_active=last_turn)
     facts = DownloadFailureFacts()
     facts.add("Request failed: POST /api/export returned HTTP 503", repeat=True)
-    holds = iter(["Submitting..."])
+    holds = iter([] if failed_block_code else ["Submitting..."])
     landed = ["guide.txt"]
     recorded: list[list[str]] = []
 
@@ -10735,12 +10743,21 @@ async def test_a_held_finish_leaves_download_failures_and_files_for_the_accepted
                 submit_watch=SubmitWatch(selector="#submit"),
                 download_facts=facts,
                 download_settle=settle,
+                failed_block_code=failed_block_code,
+                activity=activity,
             ),
         ],
+        activity=activity,
     )
 
     finishes = [m["content"] for m in outcome.messages if m.get("role") == "tool" and m.get("name") == "finish"]
+    assert outcome.status == "completed"
+    if last_turn:
+        assert len(finishes) == 1 and "HTTP 503" in finishes[0]
+        assert recorded == [["guide.txt"]]
+        return
     assert len(finishes) == 2
+    assert failed_block_code in finishes[0]
     assert "HTTP 503" not in finishes[0] and "HTTP 503" in finishes[1]
     # The settle finalizes the block's files, so it runs once, for the finish that ends the block.
     assert recorded == [["guide.txt", "invoice.txt"]]

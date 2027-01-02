@@ -723,10 +723,11 @@ _SENDING_METHODS = frozenset({"POST", "PUT", "PATCH", "DELETE"})
 @dataclass(frozen=True)
 class CallEffect:
     """What a call's page did before its next call, or until now: the requests it sent that can change something on a
-    site, and the address it went to."""
+    site, and the address it went to. ``started_at`` is the page's address just before the call."""
 
     sent: tuple[Request, ...] = ()
     moved_to: str | None = None
+    started_at: str = ""
 
 
 @dataclass
@@ -1325,7 +1326,7 @@ class _Recorder:
             page_id = id(call.page)
             after = next_address[page_id] if page_id in next_address else _page_address(call.page)
             moved = after.partition("#")[0] != call.address.partition("#")[0]
-            effects[call.action_id] = CallEffect(tuple(call.sent), after if moved else None)
+            effects[call.action_id] = CallEffect(tuple(call.sent), after if moved else None, call.address)
             next_address[page_id] = call.address
         return effects
 

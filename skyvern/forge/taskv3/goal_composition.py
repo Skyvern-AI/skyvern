@@ -252,20 +252,21 @@ class CodeSentRequest:
 @dataclass(frozen=True)
 class CodeExecutedCall:
     """A browser call the block's code made, as the recorder saw it; ``failed`` means the call raised. ``sent`` and
-    ``moved_to`` are what the call's page sent, and the address it went to, before its next call or this record."""
+    ``moved_to`` are what the call's page sent, and the address it went to, before its next call or this record.
+    ``started_at`` is the page's address before the call, None when a part of it can't be shown."""
 
     line: int | None
     description: str
     failed: bool
     sent: tuple[CodeSentRequest, ...] = ()
     moved_to: str | None = None
+    started_at: str | None = None
 
 
 @dataclass(frozen=True)
 class CodeProgressRecord:
-    """A failed code block's step outline split at the step whose lines raised, the literals its code types, and the
-    calls it made. The outline is in source order, so ``before`` is not proof those steps ran; ``executed_calls`` is
-    what did run, and with no ``failed_line`` it is all there is."""
+    """What a failed code block's recovery is told: the outline is in source order, so ``before`` is not proof that
+    those steps ran. ``code`` stays out of the goal, because shown there it made the model start over."""
 
     before: tuple[str, ...]
     failed_step: str | None
@@ -273,6 +274,7 @@ class CodeProgressRecord:
     after: tuple[str, ...]
     typed_values: tuple[CodeTypedValue, ...] = ()
     executed_calls: tuple[CodeExecutedCall, ...] = ()
+    code: str = ""
 
 
 EXECUTED_CALLS_TOKEN_BUDGET = 3_000
@@ -625,8 +627,8 @@ def compose_goal(navigation_goal: str, directives: GoalDirectives) -> str:
         goal = f"{goal}\n\n{directives.framing}".strip()
     if directives.earlier_blocks is not None and (rows := earlier_block_rows(directives.earlier_blocks)):
         goal = "\n".join([f"{goal}\n\n{EARLIER_BLOCKS_HEADER}", *rows]).strip()
-    if directives.code_progress is not None:
-        goal = f"{goal}\n\n{render_code_progress_section(directives.code_progress)}".strip()
+    if directives.code_progress is not None and (section := render_code_progress_section(directives.code_progress)):
+        goal = f"{goal}\n\n{section}".strip()
     return goal
 
 

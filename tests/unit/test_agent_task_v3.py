@@ -99,7 +99,7 @@ from skyvern.forge.taskv3 import input_dispatch
 from skyvern.forge.taskv3 import provider_downloads as taskv3_provider_downloads
 from skyvern.forge.taskv3 import tools as taskv3_tools
 from skyvern.forge.taskv3.auth_tools import VerificationState
-from skyvern.forge.taskv3.engine import DEFAULT_MAX_SETTLE_DEFERRALS, MIN_ACTION_STEPS
+from skyvern.forge.taskv3.engine import DEFAULT_MAX_SETTLE_DEFERRALS, MIN_ACTION_STEPS, run_task_v3_agent_loop
 from skyvern.forge.taskv3.goal_check import (
     BLOCK_COMPLETION_CHECK_PROMPT_NAME,
 )
@@ -4488,6 +4488,7 @@ async def test_a_recovery_code_outline_reaches_the_model_goal_but_never_the_task
         failed_line=2,
         after=("download",),
         typed_values=typed,
+        code="return {'state': 'saved'}",
     )
 
     _step, task, loop_mock, _post = await _run_execute_task_v3(
@@ -4501,14 +4502,28 @@ async def test_a_recovery_code_outline_reaches_the_model_goal_but_never_the_task
         extracted_information_schema=None,
     )
 
-    goal = loop_mock.await_args.kwargs["goal"]
+    kwargs = loop_mock.await_args.kwargs
+    goal = kwargs["goal"]
     assert goal.startswith("Download the latest invoice")
     assert goal.count("Code outline") == 1
     assert goal.endswith("- Later in the code: download")
-    assert loop_mock.await_args.kwargs["code_typed_values"] == typed
+    assert kwargs["code_typed_values"] == typed
     assert task.navigation_goal == "Download the latest invoice"
     assert "Code outline" not in str(loop_mock.update_task_kwargs)
     assert "ACCT-4417" not in str(loop_mock.update_task_kwargs)
+
+    async def page_provider() -> _FakePage:
+        return _FakePage()
+
+    finish = [("finish", {"status": "completed", "reason": "done"})]
+    sent = ("goal", "code_typed_values", "extraction_requested", "extra_system_guidance", "failed_block_code")
+    outcome = await run_task_v3_agent_loop(
+        page_provider=page_provider,
+        llm_caller=_ScriptedCaller([finish, finish]),
+        **{name: kwargs[name] for name in sent},
+    )
+    first, _second = (m["content"] for m in outcome.messages if m.get("name") == "finish")
+    assert record.code in first
 
 
 @pytest.mark.asyncio
