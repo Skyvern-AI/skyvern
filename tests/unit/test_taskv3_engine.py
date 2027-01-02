@@ -1627,9 +1627,6 @@ async def test_engine_drops_download_hooks_in_page_free_mode(monkeypatch: pytest
     async def probe() -> None:
         return None
 
-    async def verification_blocker(_status: str) -> str | None:
-        return "no code arrived"
-
     await run_task_v3_agent_loop(
         page_provider=_fixed_page_provider(_FakePage()),
         llm_caller=_ScriptedCaller([]),
@@ -1637,10 +1634,8 @@ async def test_engine_drops_download_hooks_in_page_free_mode(monkeypatch: pytest
         page_free=True,
         download_wait=probe,
         download_settle=_no_download_pending,
-        verification_blocker=verification_blocker,
     )
     assert finish_kwargs["download_settle"] is None
-    assert finish_kwargs["verification_blocker"] is None
 
 
 @pytest.mark.asyncio

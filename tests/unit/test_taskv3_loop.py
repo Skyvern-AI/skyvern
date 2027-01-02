@@ -49,7 +49,6 @@ from skyvern.forge.taskv3 import loop as loop_module
 from skyvern.forge.taskv3 import press_landing
 from skyvern.forge.taskv3 import tools as taskv3_tools_module
 from skyvern.forge.taskv3.answer_basis_audit import ANSWER_BASIS_MAX_HOLDS, RecordedAnswer, apply_answer_basis_audit
-from skyvern.forge.taskv3.auth_tools import _MAX_GIVEUP_DEFERRALS, VerificationFailure, VerificationState
 from skyvern.forge.taskv3.engine import MAX_TOKENS_CEILING, MAX_TOKENS_PER_ACTION_STEP, taskv3_runaway_backstops
 from skyvern.forge.taskv3.goal_check import GoalVerdict, ToolTrail, run_goal_check
 from skyvern.forge.taskv3.intercepted_submission import InterceptedSubmission, SubmissionOutcome
@@ -88,6 +87,7 @@ from skyvern.forge.taskv3.loop import (
     REQUEST_RECORD_DATA_KEY,
     STALE_READ_MAX_HOLDS,
     SUBMISSION_HELD_WAIT_MAX_SECONDS,
+    SUBMISSION_RETRY_MIN_DEADLINE_HEADROOM_SECONDS,
     TARGET_ACTION_ROUND_EVENT,
     TARGET_KIND_DATA_KEY,
     TARGET_LABEL_DATA_KEY,
@@ -96,7 +96,6 @@ from skyvern.forge.taskv3.loop import (
     TOOL_CALL_STARTED_EVENT,
     TOOL_CALL_TIMED_OUT_EVENT,
     UNCHARGED_REFUSAL_GRACE,
-    VERIFICATION_GIVEUP_MIN_DEADLINE_HEADROOM_SECONDS,
     ActivityRecency,
     DownloadFailureFacts,
     LoopOutcome,
@@ -990,25 +989,6 @@ async def test_a_starting_status_never_ends_the_run_before_the_model(status: int
     assert outcome.target_site_failure_status == (
         status if verdict == "failed" and status is not None and 500 <= status < 600 else None
     )
-
-
-@pytest.mark.asyncio
-async def test_verification_blocker_refuses_completed_but_not_failed() -> None:
-    async def _blocked(status: str) -> str | None:
-        return "verification never delivered a code"
-
-    tools = [make_finish_tool(verification_blocker=_blocked)]
-    script = [
-        [("finish", {"status": "completed", "reason": "done"})],
-        [("finish", {"status": "failed", "reason": "verification never delivered a code"})],
-    ]
-    with capture_logs() as logs:
-        outcome, _ = await _run(script, tools)
-
-    assert _finish_error_classes(logs) == ["verification_hold", None]
-    tool_messages = [m for m in outcome.messages if m.get("role") == "tool" and m.get("name") == "finish"]
-    assert any("verification never delivered a code" in m["content"] for m in tool_messages)
-    assert outcome.status == "failed"
 
 
 @pytest.mark.asyncio
@@ -2039,17 +2019,15 @@ async def test_a_navigation_that_landed_on_an_error_page_is_no_evidence_for_the_
 async def test_single_action_block_completion_refused_by_a_finish_guard_stays_budget_exhausted() -> None:
     # The block's completion is offered through the finish tool, so a guard that would refuse the model's own
     # finish(completed) refuses it too, and the model is told why on its granted final turn.
-    refusal = "the verification code step has not finished"
-
-    async def blocker(status: str) -> str | None:
-        return refusal if status == "completed" else None
+    async def gate() -> bool:
+        return False
 
     click_calls: list[tuple[str, dict[str, Any]]] = []
     click = _recording_tool("click", click_calls, billable=True, ok_data=_REACHED_TARGET)
     script = [[("click", {})], [("click", {})], [("click", {})]]
     outcome, caller = await _run(
         script,
-        [click, make_finish_tool(verification_blocker=blocker)],
+        [click, make_finish_tool(completion_gate=gate)],
         single_action_block=True,
         block_completion_check=_achieved_block_check,
         max_action_steps=1,
@@ -2057,7 +2035,9 @@ async def test_single_action_block_completion_refused_by_a_finish_guard_stays_bu
 
     assert outcome.status == "budget_exhausted"
     assert outcome.cap_trip == "Reached the maximum steps (1)"
-    assert any(m.get("role") == "user" and refusal in str(m.get("content")) for m in caller.message_history)
+    assert any(
+        m.get("role") == "user" and COMPLETION_GATE_REFUSAL in str(m.get("content")) for m in caller.message_history
+    )
 
 
 @pytest.mark.asyncio
@@ -2066,18 +2046,16 @@ async def test_single_action_block_completion_is_offered_once_even_when_its_guar
     # final turn; a second cap trip there must end budget_exhausted, not get a second completion offer.
     offers: list[str] = []
 
-    async def blocker(status: str) -> str | None:
-        if status != "completed":
-            return None
-        offers.append(status)
-        return "the submission is still pending" if len(offers) == 1 else None
+    async def pending(selector: str) -> str | None:
+        offers.append(selector)
+        return "Submitting..." if len(offers) == 1 else None
 
     click_calls: list[tuple[str, dict[str, Any]]] = []
     click = _recording_tool("click", click_calls, billable=True, ok_data=_REACHED_TARGET)
     script = [[("click", {})], [("click", {})], [("click", {})]]
     outcome, _ = await _run(
         script,
-        [click, make_finish_tool(verification_blocker=blocker)],
+        [click, make_finish_tool(pending_marker=pending, submit_watch=SubmitWatch(selector="#submit"))],
         single_action_block=True,
         block_completion_check=_achieved_block_check,
         max_action_steps=1,
@@ -3231,6 +3209,10 @@ async def test_look_that_fails_before_renumbering_keeps_mark_dependents() -> Non
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize(
+    ("failing_tool", "billable"),
+    [("type", True), ("open_verification_link", False), ("get_verification_code", False), ("observe", False)],
+)
+@pytest.mark.parametrize(
     ("finish_status", "expected_turns", "expected_status"),
     [
         ("completed", 2, "completed"),
@@ -3239,29 +3221,28 @@ async def test_look_that_fails_before_renumbering_keeps_mark_dependents() -> Non
     ],
 )
 async def test_any_finish_deferred_after_batch_failure(
-    finish_status: str, expected_turns: int, expected_status: str
+    failing_tool: str, billable: bool, finish_status: str, expected_turns: int, expected_status: str
 ) -> None:
-    type_calls: list[tuple[str, dict[str, Any]]] = []
+    """A run must not end on a verdict the model wrote before it saw that a call ahead of it failed."""
 
     async def probe() -> str | None:
         return "doc-1"
 
-    async def type_handler(args: dict[str, Any]) -> ToolResult:
-        type_calls.append(("type", args))
-        return ToolResult.error("type failed")
+    async def failing_handler(args: dict[str, Any]) -> ToolResult:
+        return ToolResult.error("call failed")
 
     tools = [
         ToolSpec(
-            name="type",
-            description="type",
+            name=failing_tool,
+            description=failing_tool,
             parameters={"type": "object", "properties": {}},
-            handler=type_handler,
-            billable=True,
+            handler=failing_handler,
+            billable=billable,
         ),
         make_finish_tool(),
     ]
     script = [
-        [("type", {"selector": "#q"}), ("finish", {"status": finish_status, "reason": "done"})],
+        [(failing_tool, {"selector": "#q"}), ("finish", {"status": finish_status, "reason": "done"})],
         [("finish", {"status": finish_status, "reason": "done after re-checking"})],
     ]
     outcome, _ = await _run(script, tools, page_probe=probe)
@@ -7996,17 +7977,17 @@ async def test_an_unseen_submission_is_held_once_before_the_verdict_stands(
     if response == "covered":
         submissions.deliver(ago=5.0)
 
-    async def verification_blocker(status: str) -> None:
-        if submissions.records:
-            return
+    async def click(args: dict[str, Any]) -> ToolResult:
         if response in ("delivered", "no_headroom"):
             submissions.deliver()
         elif response == "rejected":
             submissions.deliver(outcome=SubmissionOutcome.REJECTED_BY_SITE)
         if response == "no_headroom":
             activity.final_turn_active = True
+        return ToolResult.ok("click done")
 
-    tools = _submission_tools(submissions, activity, verification_blocker=verification_blocker)
+    tools = _submission_tools(submissions, activity)
+    tools[0].handler = click
     script = [
         [("observe", {})],
         [("click", {"selector": "#submit"})],
@@ -8518,8 +8499,8 @@ async def test_typed_rejection_retry_without_headroom_only_logs() -> None:
     async def reload_page() -> None:
         reloads.append(None)
 
-    # The retry is a refill and a resubmit, so it is funded like the give-up hold, not like a re-observe.
-    deadline = {"deadline_at": time.monotonic() + VERIFICATION_GIVEUP_MIN_DEADLINE_HEADROOM_SECONDS - 10}
+    # The retry is a refill and a resubmit, so it needs more headroom than a re-observe.
+    deadline = {"deadline_at": time.monotonic() + SUBMISSION_RETRY_MIN_DEADLINE_HEADROOM_SECONDS - 10}
     for limit, finish_kwargs in (
         ({"max_turns": 4}, None),
         ({"max_action_steps": 1}, None),
@@ -8682,26 +8663,6 @@ async def test_justification_hold_does_not_stack_on_the_typed_rejection_or_failu
     assert (outcome.status, outcome.reason, outcome.turns) == ("terminated", "the site refused it", 4)
     assert [e["event"] for e in logs].count("taskv3 finish failure deferred for evidence") == 1
     assert [(e["event"], e["cause"]) for e in _justify_events(logs)] == [(_JUSTIFY_WOULD_HOLD, "other_hold")]
-
-
-@pytest.mark.asyncio
-async def test_a_verification_blocker_give_up_hold_comes_first() -> None:
-    waits = {"n": 0}
-
-    async def verification_blocker(status: str) -> str | None:
-        if status != "completed" and waits["n"] == 0:
-            waits["n"] += 1
-            return "still waiting for the sign-in link"
-        return None
-
-    activity = ActivityRecency()
-    script = [[("finish", {"status": "terminated", "reason": f"r{i}"})] for i in (1, 2, 3)]
-    outcome, _ = await _run(
-        script, _justify_tools(activity, verification_blocker=verification_blocker), activity=activity
-    )
-    finishes = _finish_results(outcome)
-    assert finishes[:2] == ["still waiting for the sign-in link", loop_module.JUSTIFY_HOLD_MESSAGE]
-    assert (outcome.status, outcome.reason) == ("terminated", "r3")
 
 
 @pytest.mark.asyncio
@@ -10709,11 +10670,11 @@ async def test_a_completed_finish_with_no_file_and_unsaved_downloads_is_handed_b
 async def test_a_held_finish_leaves_download_failures_and_files_for_the_accepted_finish() -> None:
     facts = DownloadFailureFacts()
     facts.add("Request failed: POST /api/export returned HTTP 503", repeat=True)
-    holds = iter(["the verification code never arrived"])
+    holds = iter(["Submitting..."])
     landed = ["guide.txt"]
     recorded: list[list[str]] = []
 
-    async def verification_blocker(_status: str) -> str | None:
+    async def pending(_selector: str) -> str | None:
         return next(holds, None)
 
     async def settle(_staged: frozenset[str]) -> str | None:
@@ -10732,7 +10693,12 @@ async def test_a_held_finish_leaves_download_failures_and_files_for_the_accepted
         [[finish], [("click", {})], [finish]],
         [
             click_tool,
-            make_finish_tool(verification_blocker=verification_blocker, download_facts=facts, download_settle=settle),
+            make_finish_tool(
+                pending_marker=pending,
+                submit_watch=SubmitWatch(selector="#submit"),
+                download_facts=facts,
+                download_settle=settle,
+            ),
         ],
     )
 
@@ -13241,122 +13207,6 @@ async def test_a_renumbered_mark_does_not_alias_with_its_pre_renumber_history() 
     assert [e for e in logs if e.get("event") == CANONICAL_LOOP_EVENT] == []
 
 
-def _verification_state() -> VerificationState:
-    return VerificationState(
-        task=SimpleNamespace(task_id="tsk_1", organization_id="o_1", workflow_run_id=None)  # type: ignore[arg-type]
-    )
-
-
-def _awaiting_link_state(*, spent: float = 120.0) -> VerificationState:
-    state = _verification_state()
-    state.polling_spent_seconds = spent
-    state.link_wait_since = time.monotonic()
-    return state
-
-
-@pytest.mark.parametrize("status", ["failed", "terminated"])
-@pytest.mark.asyncio
-async def test_a_non_complete_verdict_stands_while_a_code_is_awaited(status: str) -> None:
-    # The model decides from the code statuses it was given; the finish tool does not hold that give-up.
-    state = _verification_state()
-    state.polling_spent_seconds = 120.0
-    state.last_status = "no verification code has arrived yet; about 13.0 minutes of polling time remain."
-    tools = [make_finish_tool(verification_blocker=state.block_finish, activity=ActivityRecency())]
-    script = [[("finish", {"status": status, "reason": "the code never arrived"})]]
-    outcome, caller = await _run(script, tools)
-
-    assert outcome.status == status
-    assert caller.calls == 1
-
-
-@pytest.mark.parametrize("status", ["failed", "terminated"])
-@pytest.mark.asyncio
-async def test_a_give_up_while_a_sign_in_link_is_awaited_is_held_once_then_stands(status: str) -> None:
-    state = _awaiting_link_state()
-    tools = [make_finish_tool(verification_blocker=state.block_finish, activity=ActivityRecency())]
-    script = [[("finish", {"status": status, "reason": "the link never arrived"})] for _ in range(4)]
-    outcome, caller = await _run(script, tools)
-
-    finish_messages = [m["content"] for m in outcome.messages if m.get("role") == "tool" and m.get("name") == "finish"]
-    # 900 - 120 = 780s of budget left.
-    assert any("13.0 minutes of sign-in link polling budget remain" in m for m in finish_messages)
-    assert outcome.status == status
-    assert caller.calls == 2
-    assert state.giveup_deferrals == 1
-
-
-@pytest.mark.asyncio
-async def test_a_model_that_polls_for_a_link_minimally_ends_within_the_deferral_cap() -> None:
-    state = _awaiting_link_state(spent=0.0)
-
-    async def _poll(args: dict[str, Any]) -> ToolResult:
-        state.polling_spent_seconds += 10.0
-        state.link_wait_since = time.monotonic()
-        return ToolResult.error("no sign-in link available yet")
-
-    tools = [
-        ToolSpec(name="open_verification_link", description="poll", parameters={"type": "object"}, handler=_poll),
-        make_finish_tool(verification_blocker=state.block_finish, activity=ActivityRecency()),
-    ]
-    script: list[list[tuple[str, dict[str, Any]]]] = []
-    for _ in range(15):
-        script.append([("open_verification_link", {})])
-        script.append([("finish", {"status": "failed", "reason": "no link"})])
-    outcome, _ = await _run(script, tools, max_turns=60, max_tool_calls=200)
-
-    assert outcome.status == "failed"
-    assert state.giveup_deferrals == _MAX_GIVEUP_DEFERRALS
-    assert state.remaining_budget_seconds > 800.0
-
-
-@pytest.mark.asyncio
-async def test_a_link_give_up_is_not_held_without_the_deadline_headroom_to_fund_a_poll_slice() -> None:
-    state = _awaiting_link_state()
-    tools = [
-        make_finish_tool(
-            verification_blocker=state.block_finish,
-            activity=ActivityRecency(),
-            deadline_at=time.monotonic() + (VERIFICATION_GIVEUP_MIN_DEADLINE_HEADROOM_SECONDS - 5.0),
-        )
-    ]
-    script = [[("finish", {"status": "failed", "reason": "no link"})]]
-    outcome, caller = await _run(script, tools)
-
-    assert outcome.status == "failed"
-    assert caller.calls == 1
-    assert state.giveup_deferrals == 0
-
-
-@pytest.mark.asyncio
-async def test_a_completed_verdict_after_a_failed_code_source_stands() -> None:
-    state = _verification_state()
-    state.arm(VerificationFailure.NO_CODE_TWICE, "get_verification_code")
-    state.arm(VerificationFailure.BUDGET_EXHAUSTED, "get_verification_code")
-    tools = [make_finish_tool(verification_blocker=state.block_finish, activity=ActivityRecency())]
-    script = [[("finish", {"status": "completed", "reason": "signed in"})]]
-    outcome, caller = await _run(script, tools)
-
-    assert outcome.status == "completed"
-    assert caller.calls == 1
-
-
-@pytest.mark.asyncio
-async def test_a_completion_refused_after_a_failed_sign_in_link_still_escapes_via_failed() -> None:
-    state = _verification_state()
-    state.arm(VerificationFailure.NO_LINK_TWICE, "open_verification_link")
-    tools = [make_finish_tool(verification_blocker=state.block_finish, activity=ActivityRecency())]
-    script = [
-        [("finish", {"status": "completed", "reason": "signed in"})],
-        [("finish", {"status": "failed", "reason": "the link never arrived"})],
-    ]
-    outcome, caller = await _run(script, tools)
-
-    finish_messages = [m["content"] for m in outcome.messages if m.get("role") == "tool" and m.get("name") == "finish"]
-    assert any("the sign-in link step never completed" in m for m in finish_messages)
-    assert outcome.status == "failed"
-    assert caller.calls == 2
-
-
 @pytest.mark.asyncio
 async def test_selector_kind_reports_the_address_the_model_sent_not_the_one_the_wrappers_left() -> None:
     # The ref and act-by-mark wrappers rewrite args["selector"] IN PLACE, and ref resolution restores
@@ -15445,17 +15295,22 @@ async def test_a_mutation_batched_behind_an_accepted_verdict_never_dispatches() 
 
 @pytest.mark.asyncio
 async def test_hold_gate_snapshot_records_the_verdict_after_a_refused_completion() -> None:
-    # A zero-action finish(completed) refused by a gate above -- here the verification blocker -- is
+    # A zero-action finish(completed) refused by a gate above -- here the pending-submit hold -- is
     # followed by finish(failed); the snapshot records that failed verdict, not the refused completion.
     activity = ActivityRecency()
     fingerprint, _ = _fingerprint_seq(["fp"])
 
-    async def verification_blocker(status: str) -> str | None:
-        return "the verification code was never entered" if status == "completed" else None
+    async def pending(_selector: str) -> str | None:
+        return "Submitting..."
 
     tools = [
         _perception_tool("observe", _REJECTION_OBSERVE),
-        make_finish_tool(page_fingerprint=fingerprint, activity=activity, verification_blocker=verification_blocker),
+        make_finish_tool(
+            page_fingerprint=fingerprint,
+            activity=activity,
+            pending_marker=pending,
+            submit_watch=SubmitWatch(selector="#submit"),
+        ),
     ]
     script = [
         [("observe", {})],

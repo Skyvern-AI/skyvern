@@ -98,12 +98,6 @@ _USE_CODE_SECONDS = 90.0
 # The poll loop fetches once per 10s sleep, so a slice shorter than that would never fetch; a tail
 # that small counts as spent.
 _MIN_SLICE_SECONDS = 10.0
-# How long a "no sign-in link yet" answer keeps the give-up hold armed. Past it the run has moved on and a
-# non-complete verdict is about something else.
-_NOT_YET_RECENCY_SECONDS = 180.0
-# Termination is guaranteed by the budget shrinking under every productive deferral, but a slice may advance
-# spend by as little as _MIN_SLICE_SECONDS. 8 >= ceil(900/120), so this never binds on the healthy path.
-_MAX_GIVEUP_DEFERRALS = 8
 # A body-less landing must not hold the tool for a full navigation timeout.
 _BODY_TEXT_TIMEOUT_MS = 5000
 # Chrome shows its error page a moment after it refused the load.
@@ -137,11 +131,6 @@ _CREDENTIAL_HAS_NO_CODE_SECRET = (
 _CODE_CREDENTIAL_NOT_IN_USE = (
     "more than one saved credential in this task has a one-time-code field and none of them is in use yet; "
     "a code is generated for the credential in use."
-)
-
-_COMPLETION_BLOCKED = (
-    "the sign-in link step never completed: no sign-in link was opened and no verification code was "
-    "received (the source errored, refused, delivered nothing usable, or the polling budget ran out)."
 )
 
 _LINK_BUDGET_EXHAUSTED = (
@@ -178,14 +167,11 @@ _LINK_OPENED = (
 
 _PAGE_QUOTE_CHARS = 300
 
-_LINK_REFUSED = (
-    "the sign-in link was refused (its destination is not allowed); finish the task as failed and say "
-    "the sign-in link could not be opened."
-)
+_LINK_REFUSED = "the sign-in link was refused and not opened: its destination is not allowed."
 
 _PAGE_UNAVAILABLE = (
-    "browser page unavailable; the sign-in link could not be opened. Call open_verification_link again "
-    "once the page is usable; if it still cannot be opened, finish the task as failed."
+    "browser page unavailable; the sign-in link could not be opened. open_verification_link can open it "
+    "once the page is usable."
 )
 
 _GUIDANCE = (
@@ -443,11 +429,10 @@ class VerificationFailure(StrEnum):
 @dataclass
 class VerificationState:
     """Verification facts for one task: the polling budget, deliveries, and the last status the code tool
-    reported. It gives the model no orders about codes; it refuses a completion on a run whose sign-in link
-    never arrived or opened, and holds a give-up while the run still waits on a sign-in link."""
+    reported."""
 
-    # Excluded from the repr: the bound `block_finish` handed to the loop would otherwise carry
-    # the task's navigation payload into any message that formats the callback.
+    # Excluded from the repr: a bound method of this state is handed to the browser tools, and a message that formats
+    # that callback would otherwise carry the task's navigation payload.
     task: Task = field(repr=False)
     # A credential-generated code with less than this left in its TOTP step waits for the next step.
     totp_min_remaining_seconds: int = 0
@@ -459,29 +444,20 @@ class VerificationState:
     allowed_credential_parameter_keys: Sequence[str] | None = field(default=None, init=False)
     # Set with bind_credential_codes: a code typed from a credential's placeholder never reaches the model's view.
     hide_codes_from_model: bool = field(default=False, init=False)
-    # Set when the latest verification answer asked the model to keep waiting for a sign-in link.
-    link_wait_since: float | None = field(default=None, init=False)
-    giveup_deferrals: int = field(default=0, init=False)
-    # A finish that arrives with spend unchanged since the last hold means the model did not re-poll, so it stands.
-    spend_at_last_giveup_deferral: float | None = field(default=None, init=False, repr=False)
     # The shared polling budget the tools draw down. `build_auth_tools` advances `polling_spent_seconds`
     # from its poll accounting.
     budget_seconds: float = field(
         default_factory=lambda: settings.VERIFICATION_CODE_POLLING_TIMEOUT_MINS * 60.0, init=False
     )
     polling_spent_seconds: float = field(default=0.0, init=False)
-    _armings: list[tuple[VerificationFailure, str]] = field(default_factory=list, init=False, repr=False)
-
-    @property
-    def link_failed(self) -> bool:
-        return any(tool == _LINK_TOOL for _, tool in self._armings)
+    arming_count: int = field(default=0, init=False)
 
     @property
     def remaining_budget_seconds(self) -> float:
         return self.budget_seconds - self.polling_spent_seconds
 
     def arm(self, reason: VerificationFailure, tool: str) -> None:
-        self._armings.append((reason, tool))
+        self.arming_count += 1
         try:
             LOG.warning(
                 "task_v3 verification source failed",
@@ -492,10 +468,9 @@ class VerificationState:
                 # str(), not .value: the swallow below must not be able to hide a caller that passed
                 # something other than a member, which would otherwise stop narration silently.
                 reason=str(reason),
-                # The count at THIS arming, not a verdict: a value delivered later unblocks the run,
-                # and no record is written when that happens. Reads as a bound, not as an outcome.
+                # The count at THIS arming: no record is written when a value is delivered later.
                 values_delivered=self.values_delivered,
-                arming_count=len(self._armings),
+                arming_count=self.arming_count,
                 # Masked to **** by `log_redaction.SENSITIVE_FIELDS` before rendering, as v1's is.
                 # Carried for field parity with the step engine; the stripped URL is the triage handle.
                 totp_identifier=self.task.totp_identifier,
@@ -574,66 +549,6 @@ class VerificationState:
         _register_runtime_otp_value_best_effort(workflow_run_id, code)
         self.record_delivery("type")
         return code
-
-    async def block_finish(self, status: str) -> str | None:
-        """Refuse a completed claim if the sign-in link source failed and no value was delivered.
-        Hold a give-up while a sign-in link is still awaited."""
-        if status != "completed":
-            return self._hold_link_giveup(status)
-        if self.values_delivered:
-            return None
-        if self.link_failed:
-            return _COMPLETION_BLOCKED
-        return None
-
-    def _hold_link_giveup(self, status: str) -> str | None:
-        if self.link_wait_since is None:
-            return None
-        remaining = self.remaining_budget_seconds
-        reason: str | None = None
-        if self._armings:
-            reason = "source_failed"
-        elif time.monotonic() - self.link_wait_since > _NOT_YET_RECENCY_SECONDS:
-            reason = "stale"
-        elif remaining < _MIN_SLICE_SECONDS:
-            reason = "budget_spent"
-        elif self.giveup_deferrals >= _MAX_GIVEUP_DEFERRALS:
-            reason = "deferral_cap"
-        elif (
-            self.spend_at_last_giveup_deferral is not None
-            and self.polling_spent_seconds <= self.spend_at_last_giveup_deferral
-        ):
-            reason = "unproductive"
-        if reason is None:
-            self.giveup_deferrals += 1
-            self.spend_at_last_giveup_deferral = self.polling_spent_seconds
-        try:
-            LOG.info(
-                "task_v3 verification give-up gate",
-                task_id=self.task.task_id,
-                organization_id=self.task.organization_id,
-                workflow_run_id=self.task.workflow_run_id,
-                tool=_LINK_TOOL,
-                held=reason is None,
-                reason=reason or "held",
-                finish_status=status,
-                polling_spent_seconds=round(self.polling_spent_seconds, 1),
-                remaining_seconds=round(remaining, 1),
-                budget_seconds=self.budget_seconds,
-                giveup_deferrals=self.giveup_deferrals,
-                values_delivered=self.values_delivered,
-            )
-        except Exception:
-            # Narration must never cost the hold its verdict, for the same reason `arm` swallows.
-            pass
-        if reason is not None:
-            return None
-        return (
-            f"about {remaining / 60.0:.1f} minutes of sign-in link polling budget remain and the sign-in link has "
-            f"not arrived yet. Call {_LINK_TOOL} again to keep waiting for it. If the page never sent one you may "
-            "re-request it; otherwise do not act on the page for this. Once the budget is spent the tool will say "
-            "so; finish then and the verdict will stand."
-        )
 
 
 def _offered_code_source_can_produce(task: Task, allowed_credential_parameter_keys: Sequence[str] | None) -> bool:
@@ -752,8 +667,7 @@ def build_auth_tools(
 ) -> tuple[list[ToolSpec], str]:
     """Return (tools, system-prompt guidance) for verification handling. The code tool is always offered and
     answers with a status when no code source can produce a code; the link tool needs a link source and a
-    page to navigate. `state`, if given, is mutated as the tools poll and deliver values; pass its
-    `block_finish` to `make_finish_tool`. A caller with no use for that gate can omit `state` entirely.
+    page to navigate. `state`, if given, is mutated as the tools poll and deliver values.
     `bind_credential_codes` hands a code made from a credential's seed out as that credential's placeholder.
     `deadline_at` is the loop's end (time.monotonic clock); a wait for a typed code ends before it.
     With `asks_person` the app can ask a person for the code; only then do the tools say so and take `new_code`."""
@@ -842,7 +756,6 @@ def build_auth_tools(
     def _failed(
         message: str, *, reason: VerificationFailure, tool: str, data: dict[str, Any] | None = None
     ) -> ToolResult:
-        """A terminal link-tool answer: the finish tool refuses a completed verdict from here on."""
         state.arm(reason, tool)
         return ToolResult.error(message, data=data)
 
@@ -875,7 +788,6 @@ def build_auth_tools(
                 _code_not_yet(remaining, webhook_answers, _sources_checked(expected_otp_type), _earlier_code(skipped)),
                 arm=VerificationFailure.BUDGET_EXHAUSTED if spent_out else None,
             )
-        state.link_wait_since = time.monotonic()
         if spent_out:
             return _failed(
                 f"no sign-in link available yet ({detail}), and the polling budget is now spent. Do not "
@@ -884,8 +796,7 @@ def build_auth_tools(
                 tool=tool,
             )
         return ToolResult.error(
-            f"no sign-in link available yet ({detail}); about {remaining / 60.0:.1f} minutes of polling "
-            f"budget remain. If the page has not sent one, trigger it first, then call {tool} again."
+            f"no sign-in link has arrived yet ({detail}); {_time_left(remaining)}."
             f"{_sources_checked(expected_otp_type) if asks_person else ''}"
         )
 
@@ -899,7 +810,6 @@ def build_auth_tools(
         empty_answer_streak += 1
         if empty_answer_streak > 1:
             return _failed(terminal, reason=reason, tool=_LINK_TOOL)
-        state.link_wait_since = time.monotonic()
         return ToolResult.error(once)
 
     def _mailbox_lost(
@@ -1072,7 +982,6 @@ def build_auth_tools(
 
     def _new_verification_call() -> None:
         state.last_status = None
-        state.link_wait_since = None
 
     async def _get_verification_code(args: dict[str, Any]) -> ToolResult:
         nonlocal cached_otp_value
@@ -1252,7 +1161,7 @@ def build_auth_tools(
             if navigated:
                 # A sign-in needs a response: one the watch saw, a committed navigation, or a new cookie
                 # (Chromium leaves the URL untouched when a cookie landed before goto raised). With none
-                # of those the failure arms the finish gate; an unreadable signal fails open to observing.
+                # of those the link counts as failed; an unreadable signal fails open to observing.
                 cookies_after = await _cookie_jar(page)
                 saw_response = response_watch.seen
                 session_possible = (
@@ -1280,8 +1189,7 @@ def build_auth_tools(
                     data=failure_data,
                 )
             return _failed(
-                f"failed to open the sign-in link ({cause}); nothing was signed in. Finish the "
-                "task as failed and say the sign-in link could not be opened.",
+                f"failed to open the sign-in link ({cause}); nothing was signed in.",
                 reason=VerificationFailure.LINK_OPEN_FAILED if navigated else VerificationFailure.LINK_URL_UNUSABLE,
                 tool="open_verification_link",
                 data=failure_data,
@@ -1325,8 +1233,7 @@ def build_auth_tools(
         if rejected:
             return _failed(
                 f"the site rejected the sign-in link (HTTP {status}); it may be expired or already used. "
-                "Do not claim to be signed in. If the page offers to send a new link you may request one "
-                "and call open_verification_link again; otherwise finish the task as failed.",
+                "If the page offers to send a new link, open_verification_link can open that one.",
                 reason=VerificationFailure.LINK_REJECTED_BY_SITE,
                 tool="open_verification_link",
                 data={"page_state_changed": True},
