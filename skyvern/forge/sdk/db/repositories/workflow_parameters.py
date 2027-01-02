@@ -128,7 +128,7 @@ from skyvern.utils.run_data_scrub import (
     scrub_run_value,
     stored_run_copy,
 )
-from skyvern.webeye.actions.actions import Action
+from skyvern.webeye.actions.actions import Action, TargetBox
 
 LOG = structlog.get_logger()
 
@@ -3041,6 +3041,30 @@ class WorkflowParametersRepository(BaseRepository):
             await session.commit()
         if action.action_id and values["action_json"] is None:
             remember(action.task_id, action.action_id, as_stored_json(action_payload))
+
+    @db_operation("update_action_places")
+    async def update_action_places(
+        self,
+        organization_id: str | None,
+        target_boxes: Mapping[str, TargetBox],
+        target_screenshot_artifact_id: str,
+    ) -> None:
+        """Put these actions, by id, on one picture."""
+        async with self.Session() as session:
+            actions = await session.scalars(
+                select(ActionModel)
+                .where(ActionModel.action_id.in_(target_boxes))
+                .filter_by(organization_id=organization_id)
+                .with_for_update()
+            )
+            for action in actions:
+                if action.action_json is not None:
+                    action.action_json = {
+                        **action.action_json,
+                        "target_box": target_boxes[action.action_id].model_dump(),
+                        "target_screenshot_artifact_id": target_screenshot_artifact_id,
+                    }
+            await session.commit()
 
     @db_operation("update_action_reasoning")
     async def update_action_reasoning(

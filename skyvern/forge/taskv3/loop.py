@@ -75,6 +75,7 @@ from skyvern.webeye.navigation import clear_task_nav_error_code, redact_url_secr
 if TYPE_CHECKING:
     from playwright.async_api import Page
 
+    from skyvern.forge.taskv3.action_places import ActionPlace
     from skyvern.webeye.dialog_handler import DialogHistoryEntry
 
 LOG = structlog.get_logger()
@@ -367,6 +368,12 @@ class ToolResult:
     # Each `content` line that shows a downloaded file's first bytes, mapped to the same line with name and size
     # only. An action row written from `content` uses the mapped lines; the stored model request keeps the bytes.
     download_row_lines: dict[str, str] = field(default_factory=dict)
+    # Where the action happened, for the pictures on the run page. Never shown to the model.
+    place: ActionPlace | None = None
+    # The type of the field that took the typed text, None where it could not be read. Never shown to the model.
+    field_type: str | None = None
+    # Whether an option that the call picked holds a hidden value, None where that is unknown. Never shown to the model.
+    holds_hidden_value: bool | None = None
 
     @classmethod
     def ok(
@@ -541,6 +548,8 @@ _TEXT_DELTA: ContextVar[tuple[float, int | None, int, bool, str | None, int] | N
 )
 # How many of this call's own newly read lines its result actually showed the model; read by the submission hold.
 _TEXT_DELTA_SHOWN_FRESH: ContextVar[int] = ContextVar("taskv3_text_delta_shown_fresh", default=0)
+# How many new form fields a second read named, None when none ran and ended in time. Telemetry, set with `_TEXT_DELTA`.
+_TEXT_DELTA_NEW_FIELDS: ContextVar[int | None] = ContextVar("taskv3_text_delta_new_fields", default=None)
 # The ordinal of the tool call being dispatched, so a tool can say how many calls a report spans.
 _TOOL_CALL_SEQ: ContextVar[int | None] = ContextVar("taskv3_tool_call_seq", default=None)
 # The turn the call being dispatched belongs to, numbered as the read markers number it for the model.
@@ -648,6 +657,7 @@ def record_text_delta(
     skipped: str | None = None,
     pending: int = 0,
     shown_fresh: int = 0,
+    new_fields: int | None = None,
 ) -> None:
     """Record the text-delta read. Telemetry, except `shown_fresh`: how many of this call's own new lines the
     result showed after the char budget cut, which the finish tool's submission hold reads. `lines` is None when the read failed, timed out or
@@ -661,6 +671,7 @@ def record_text_delta(
     records it too when it carries flushed lines."""
     _TEXT_DELTA.set((seconds, lines, chars, over_bound, skipped, pending))
     _TEXT_DELTA_SHOWN_FRESH.set(shown_fresh)
+    _TEXT_DELTA_NEW_FIELDS.set(new_fields)
 
 
 def current_tool_call_seq() -> int | None:
@@ -930,6 +941,9 @@ class RoundAction(NamedTuple):
     # The target's visible text when its bound name lacks it (see TARGET_SHOWN_TEXT_DATA_KEY); raw page
     # text, cleared for display by target_label.py like target_name.
     target_shown: str | None = None
+    place: ActionPlace | None = None
+    field_type: str | None = None
+    holds_hidden_value: bool | None = None
 
 
 class ActionRoundSink(Protocol):
@@ -2779,6 +2793,7 @@ _TOOL_CALL_RECORD_FIELDS = frozenset(
         "text_delta_over_bound",
         "text_delta_skipped",
         "text_delta_pending_lines",
+        "text_delta_new_fields",
         "acted_in_frame",
         "probe_scrolled",
         "hit_on_document_root",
@@ -6595,6 +6610,7 @@ async def run_agent_tool_loop(
             _ENTRY_RECORD.set(None)
             _TEXT_DELTA.set(None)
             _TEXT_DELTA_SHOWN_FRESH.set(0)
+            _TEXT_DELTA_NEW_FIELDS.set(None)
             _REQUEST_RECORD_ON_ERROR.set(None)
             _ADDRESS_NOT_FILLED_IN.set(False)
             _TOOL_CALL_SEQ.set(st.total_tool_calls)
@@ -6705,7 +6721,9 @@ async def run_agent_tool_loop(
                 activity.record_read(tool_started_at)
             screenshot_at = (result.data or {}).get("screenshot_at")
             page_text_end = screenshot_at if type(screenshot_at) is int else len(result.content)
-            if unseen_text is not None and result.status == "ok" and type(news_at) is int:
+            # New form fields alone are no page text, so they never hold a finish.
+            fields_only = (result.data or {}).get("delta_fields_only") is True
+            if unseen_text is not None and result.status == "ok" and type(news_at) is int and not fields_only:
                 news_end = (result.data or {}).get("delta_end")
                 end = news_end if type(news_end) is int and news_at <= news_end else page_text_end
                 unseen_text.batch.append(result.content[news_at:end])
@@ -6822,6 +6840,9 @@ async def run_agent_tool_loop(
                     cost_fields["text_delta_skipped"] = text_delta[4]
                 if text_delta[5]:
                     cost_fields["text_delta_pending_lines"] = text_delta[5]
+                new_fields = _TEXT_DELTA_NEW_FIELDS.get()
+                if new_fields is not None:
+                    cost_fields["text_delta_new_fields"] = new_fields
             # Every click row carries this, defaulting to `unknown`, because a groupBy DROPS rows
             # missing a facet -- a partial field would read as a clean result rather than a gap.
             # Gated on `spec is not None` for the same reason the `tool` field is: an unregistered
@@ -7174,6 +7195,9 @@ async def run_agent_tool_loop(
                         if result.status == "error"
                         else None,
                         result_data.get(TARGET_SHOWN_TEXT_DATA_KEY) or None,
+                        result.place,
+                        result.field_type,
+                        result.holds_hidden_value,
                     )
                 )
                 if spec.billable and result.status == "ok":

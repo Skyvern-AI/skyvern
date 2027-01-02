@@ -1187,6 +1187,7 @@ class _CaptureDeadline:
 
     at: float
     animations: Literal["allow", "disabled"] = "disabled"
+    caret: Literal["hide", "initial"] = "hide"
     record_health: bool = True
     primary_stalled: bool = False
     on_unanswered: Callable[[UnansweredRawCapture], None] | None = None
@@ -1278,12 +1279,16 @@ async def _bounded_page_screenshot(
     full_page: bool,
     timeout: float,
     animations: Literal["allow", "disabled"],
+    caret: Literal["hide", "initial"],
 ) -> bytes:
+    options: dict[str, Any] = {"animations": animations}
+    if caret != "hide":
+        options["caret"] = caret
     # The driver's own screenshot timeout has been seen not to fire for hours on an unresponsive page. The
     # action deadline also re-cancels a driver that swallows the first cancellation and rejects a late image.
     async with under_action_deadline(budget_ms=int(timeout)):
         screenshot = await cancellable_driver_call(
-            lambda: page.screenshot(path=file_path, timeout=timeout, full_page=full_page, animations=animations)
+            lambda: page.screenshot(path=file_path, timeout=timeout, full_page=full_page, **options)
         )
     return screenshot
 
@@ -1299,6 +1304,7 @@ async def _control_screenshot(
     """Playwright-first, raw-CDP rescue on timeout for the eligible path; a stalled or health-silent eligible
     capture starts on raw CDP instead."""
     record_health = _records_health(capture)
+    caret: Literal["hide", "initial"] = capture.caret if capture is not None else "hide"
     # Only a rescuable capture gives up part of its budget to leave the rescue a tail.
     split_capture = (
         capture
@@ -1321,12 +1327,12 @@ async def _control_screenshot(
             if isinstance(rescued, _RescueTimedOut):
                 raise ActionDeadlineExceeded("The raw CDP screenshot timed out")
             return await _bounded_page_screenshot(
-                page, file_path, full_page, split_capture.remaining_ms(), animations=split_capture.animations
+                page, file_path, full_page, split_capture.remaining_ms(), split_capture.animations, caret
             )
     primary_timeout = split_capture.primary_budget_ms() if split_capture is not None else timeout
     try:
         return await _bounded_page_screenshot(
-            page, file_path, full_page, primary_timeout, animations=capture.animations if capture else "disabled"
+            page, file_path, full_page, primary_timeout, capture.animations if capture else "disabled", caret
         )
     except Exception as timeout_error:
         # A driver that left its own timeout unanswered would leave the rescue and the retry, which go
@@ -1372,7 +1378,7 @@ async def _control_screenshot(
         )
         # No rescue follows the retry, so it gets the whole remaining window.
         retry_timeout = split_capture.remaining_ms() if split_capture is not None else timeout
-        return await _bounded_page_screenshot(page, file_path, full_page, retry_timeout, animations="allow")
+        return await _bounded_page_screenshot(page, file_path, full_page, retry_timeout, "allow", caret)
 
 
 _monotonic = time.monotonic  # test seam: monkeypatch page_module._monotonic, never the time module
@@ -3144,6 +3150,7 @@ class SkyvernFrame:
         runtime_context: BrowserRuntimeLogContext | None = None,
         keep_partial_on_timeout: bool = False,
         animations: Literal["allow", "disabled"] = "disabled",
+        caret: Literal["hide", "initial"] = "hide",
         record_health: bool = True,
         on_unanswered: Callable[[UnansweredRawCapture], None] | None = None,
         before_capture: Callable[[], Awaitable[None]] | None = None,
@@ -3168,6 +3175,7 @@ class SkyvernFrame:
                 engine_selection=engine_selection,
                 partial_frames=partial_frames,
                 animations=animations,
+                caret=caret,
                 record_health=record_health,
                 on_unanswered=on_unanswered,
                 before_capture=before_capture,
@@ -3203,6 +3211,7 @@ class SkyvernFrame:
         engine_selection: BrowserEngineSelection | None,
         partial_frames: list[tuple[bytes, int]] | None = None,
         animations: Literal["allow", "disabled"] = "disabled",
+        caret: Literal["hide", "initial"] = "hide",
         record_health: bool = True,
         on_unanswered: Callable[[UnansweredRawCapture], None] | None = None,
         before_capture: Callable[[], Awaitable[None]] | None = None,
@@ -3211,7 +3220,11 @@ class SkyvernFrame:
         loop = asyncio.get_running_loop()
         deadline = loop.time() + timeout / 1000
         capture = _CaptureDeadline(
-            at=deadline, animations=animations, record_health=record_health, on_unanswered=on_unanswered
+            at=deadline,
+            animations=animations,
+            caret=caret,
+            record_health=record_health,
+            on_unanswered=on_unanswered,
         )
         # Outside the outer deadline: an ineligible capture keeps its full timeout and terminal mapping. An eligible
         # one ends by ``capture.at`` when Playwright honors its timeout; otherwise ``under_action_deadline`` bounds it.

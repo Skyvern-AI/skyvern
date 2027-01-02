@@ -232,16 +232,18 @@ def name_words(value: str) -> list[str]:
     return words if is_name else []
 
 
-def _name_word_patterns(value: str) -> Iterable[str]:
+def _words_hidden_alone(value: str) -> list[str]:
     # ponytail: any two to four plain words count as a name, so "New York" also blanks "New"; a name-typed
     # input if that costs too much debugging detail.
     words = name_words(value)
     if len(words) < 2:
-        return
-    for word in words:
-        word = word.rstrip(".")
-        if len(word) >= _MIN_NAME_WORD_LENGTH:
-            yield _not_beside_underscore(re.escape(word))
+        return []
+    return [word for word in (word.rstrip(".") for word in words) if len(word) >= _MIN_NAME_WORD_LENGTH]
+
+
+def _name_word_patterns(value: str) -> Iterable[str]:
+    for word in _words_hidden_alone(value):
+        yield _not_beside_underscore(re.escape(word))
 
 
 def _not_beside_underscore(pattern: str) -> str:
@@ -396,6 +398,21 @@ def redacted_values_sent(text: str, values: Collection[str]) -> set[tuple[str, s
     """Each value the matcher finds in ``text``, paired with every stretch of ``text`` that matched it."""
     matcher = _matcher(frozenset(values))
     return {pair for _, found in _found_values(matcher, text) for pair in found} if matcher else set()
+
+
+def redacted_values_chosen(text: str, values: Collection[str]) -> set[tuple[str, str]]:
+    """Like ``redacted_values_sent``, for the words of a thing that was picked. A name counts only if all its words
+    are there: "New" is not a choice of "New York"."""
+    written: dict[str, set[str]] = {}
+    for value, match in redacted_values_sent(text, values):
+        written.setdefault(value, set()).add(match)
+    chosen = set()
+    for value, matches in written.items():
+        found = {match.lower() for match in matches}
+        words = {word.lower() for word in _words_hidden_alone(value)}
+        if words <= found or found - words:
+            chosen |= {(value, match) for match in matches}
+    return chosen
 
 
 def _text_scrubber(find: _Finder, saved_values: Collection[str] = ()) -> Callable[[str], str]:

@@ -1085,6 +1085,9 @@ class SkyvernContext:
     model_hidden_escaped: dict[str, EscapedSecret] = field(default_factory=dict, repr=False)
     # A sign-in link was opened. A page can echo any piece of it in a request's address, so none is shown any more.
     holds_sign_in_link: bool = False
+    # A press or a pick that nobody could read or confirm can hold the value of a Redacted or Secret input. The page
+    # then has no cover for it, so the run stores no more pictures.
+    picture_can_show_hidden_value: bool = False
     # Values whose decoded showing withholds the whole text (a saved login's passwords on a confined run).
     model_withheld_when_decoded: set[str] = field(default_factory=builtins.set, repr=False)
     # Signed payload URLs the v3 loop minted opaque tokens for (token -> real URL, mirroring

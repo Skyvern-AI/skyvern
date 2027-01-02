@@ -49,6 +49,15 @@ class TelInputOutcome(BaseModel):
     retargeted: bool
 
 
+class TargetBox(BaseModel):
+    """A place on a picture, in the picture's own pixels."""
+
+    x: int
+    y: int
+    width: int
+    height: int
+
+
 class SelectOption(BaseModel):
     label: str | None = None
     value: str | None = None
@@ -164,6 +173,10 @@ class Action(BaseModel):
     screenshot_artifact_id: str | None = None
     tool_call_id: str | None = None
     xpath: str | None = None
+
+    # The pressed thing or filled field, and the picture it is on. Both or neither: no place unless it is certain.
+    target_box: TargetBox | None = None
+    target_screenshot_artifact_id: str | None = None
 
     # DecisiveAction (CompleteAction, TerminateAction) fields
     errors: list[UserDefinedError] | None = None
@@ -299,8 +312,17 @@ class Action(BaseModel):
         return None
 
 
+class ActionTarget(BaseModel):
+    """The element that a Task V3 action was on. Both are None where the run could not tell."""
+
+    name: str | None = None
+    kind: str | None = None
+
+
 class WebAction(Action):
     element_id: Annotated[str, Field(coerce_numbers_to_str=True)]
+    # None on a row that does not say.
+    target: ActionTarget | None = None
 
 
 class DecisiveAction(Action):
@@ -343,14 +365,24 @@ class ClickAction(WebAction):
     repeat: int = 1
     # As the computer tool sent them, such as "ctrl".
     held_keys: str | None = None
+    # Whether it sent the form that was filled before it. None on a row that does not say.
+    sent_form: bool | None = None
 
     def __repr__(self) -> str:
         return f"ClickAction(element_id={self.element_id}, file_url={self.file_url}, download={self.download}, x={self.x}, y={self.y}, button={self.button}, repeat={self.repeat}, tool_call_id={self.tool_call_id})"
 
 
+# In `field_type` of a row whose field could not be read.
+UNREAD_FIELD_TYPE = "unread"
+
+
 class InputTextAction(WebAction):
     action_type: ActionType = ActionType.INPUT_TEXT
     text: str
+    # The type of the field that took the text, such as "password". None on a row that does not say.
+    field_type: str | None = None
+    # Whether Enter followed the text in the same call, which sends the form. None on a row that does not say.
+    sent_form: bool | None = None
     totp_code_required: bool = False
     totp_identifier: str | None = None
     totp_url: str | None = None
@@ -422,6 +454,9 @@ class SolveCaptchaAction(Action):
 class SelectOptionAction(WebAction):
     action_type: ActionType = ActionType.SELECT_OPTION
     option: SelectOption
+    # Whether the picked option holds a hidden value, also in a name that ``option`` lacks. None on a row that does not
+    # say.
+    holds_hidden_value: bool | None = None
     download: bool = False
 
     def __repr__(self) -> str:
@@ -483,6 +518,8 @@ class KeypressAction(Action):
     hold: bool = False
     duration: int = 0
     repeat: int = 1
+    # Whether it sent the form that was filled before it. None on a row that does not say.
+    sent_form: bool | None = None
 
 
 class GotoUrlAction(Action):
@@ -510,6 +547,8 @@ class DragAction(Action):
     start_x: int | None = None
     start_y: int | None = None
     path: list[tuple[int, int]] = Field(default_factory=list, max_length=1_000)
+    # None on a row that does not say.
+    target: ActionTarget | None = None
 
 
 class VerificationCodeAction(Action):

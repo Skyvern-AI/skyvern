@@ -24,6 +24,7 @@ PressLanded: TypeAlias = Literal[
 LANDED_KINDS: frozenset[str] = frozenset(
     ("target", "target_label", "target_container", "same_document_other", "outer_document")
 )
+TARGET_KINDS: frozenset[str] = frozenset(("target", "target_label", "target_container"))
 
 
 class PressReading(NamedTuple):
@@ -43,6 +44,11 @@ class ArmedPress:
 _NOT_SENT = PressReading("not_sent")
 press_reading_var: ContextVar[PressReading] = ContextVar("taskv3_press_reading", default=_NOT_SENT)
 armed_press_var: ContextVar[ArmedPress | None] = ContextVar("taskv3_armed_press", default=None)
+# The error with which the driver ended the last press. Only the covers of hidden values ask for it: what the agent is
+# told goes by the reading alone.
+press_error_var: ContextVar[Exception | None] = ContextVar("taskv3_press_error", default=None)
+# Whether the record of a press keeps the words of its target, because the covers could not read them before it.
+keep_pressed_words_var: ContextVar[bool] = ContextVar("taskv3_keep_pressed_words", default=False)
 
 
 def press_reading() -> PressReading:
@@ -52,3 +58,5 @@ def press_reading() -> PressReading:
 def reset_press_reading() -> None:
     press_reading_var.set(_NOT_SENT)
     armed_press_var.set(None)
+    press_error_var.set(None)
+    keep_pressed_words_var.set(False)

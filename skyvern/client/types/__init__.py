@@ -636,6 +636,7 @@ if typing.TYPE_CHECKING:
     from .tag_value_delete_response import TagValueDeleteResponse
     from .tag_value_rename_response import TagValueRenameResponse
     from .tags_response import TagsResponse
+    from .target_box import TargetBox
     from .task_block import TaskBlock
     from .task_block_data_schema import TaskBlockDataSchema
     from .task_block_parameters_item import (
@@ -1603,6 +1604,7 @@ _dynamic_imports: typing.Dict[str, str] = {
     "TagValueDeleteResponse": ".tag_value_delete_response",
     "TagValueRenameResponse": ".tag_value_rename_response",
     "TagsResponse": ".tags_response",
+    "TargetBox": ".target_box",
     "TaskBlock": ".task_block",
     "TaskBlockDataSchema": ".task_block_data_schema",
     "TaskBlockParametersItem": ".task_block_parameters_item",
@@ -2566,6 +2568,7 @@ __all__ = [
     "TagValueDeleteResponse",
     "TagValueRenameResponse",
     "TagsResponse",
+    "TargetBox",
     "TaskBlock",
     "TaskBlockDataSchema",
     "TaskBlockParametersItem",

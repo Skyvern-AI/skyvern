@@ -215,7 +215,15 @@ class BrowserState(Protocol):
     ) -> bytes: ...
 
     async def take_post_action_screenshot(
-        self, scrolling_number: int, file_path: str | None = None, page: Page | None = None
+        self,
+        scrolling_number: int,
+        file_path: str | None = None,
+        page: Page | None = None,
+        *,
+        animations: Literal["allow", "disabled"] = "disabled",
+        caret: Literal["hide", "initial"] = "hide",
+        before_capture: Callable[[], Awaitable[None]] | None = None,
+        after_capture: Callable[[], Awaitable[None]] | None = None,
     ) -> bytes: ...
 
     async def scrape_website(
