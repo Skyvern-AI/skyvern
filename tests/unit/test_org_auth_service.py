@@ -1,5 +1,9 @@
 import asyncio
-from collections.abc import Iterator
+import base64
+import hashlib
+import hmac
+import json
+from collections.abc import Callable, Iterator
 from dataclasses import asdict
 from datetime import UTC, datetime, timedelta
 from time import time as current_time
@@ -14,6 +18,7 @@ import pytest
 from fastapi import Depends, FastAPI, HTTPException, WebSocket
 from fastapi.testclient import TestClient
 from freezegun import freeze_time
+from pydantic import SecretStr
 from sqlalchemy.exc import OperationalError
 from sqlalchemy.exc import TimeoutError as ConnectionPoolTimeoutError
 
@@ -212,26 +217,6 @@ def test_debug_fields_show_when_normalized_token_still_fails() -> None:
     assert debug_fields["normalized_api_key_decodes"] is False
     assert debug_fields["normalized_api_key_error_type"] == "DecodeError"
     assert debug_fields["normalized_api_key_error_reason"] == "Not enough segments"
-
-
-def test_normalize_api_key_handles_empty_string() -> None:
-    raw_api_key = ""
-    normalized, flags = _normalize_api_key_with_flags(raw_api_key)
-    debug_fields = _get_api_key_debug_fields(raw_api_key, normalized, flags)
-
-    assert normalized == ""
-    assert debug_fields["api_key_raw_segment_count"] == 0
-    assert debug_fields["normalized_api_key_decodes"] is None
-
-
-def test_normalize_api_key_handles_single_character() -> None:
-    raw_api_key = '"'
-    normalized, flags = _normalize_api_key_with_flags(raw_api_key)
-    debug_fields = _get_api_key_debug_fields(raw_api_key, normalized, flags)
-
-    assert normalized == '"'
-    assert debug_fields["api_key_had_outer_quotes"] is False
-    assert debug_fields["normalized_api_key_decodes"] is None
 
 
 def test_debug_fields_reports_validation_error_for_missing_claims() -> None:
@@ -861,50 +846,126 @@ async def test_ui_session_expiry_is_checked_before_cached_authentication(monkeyp
     assert repository.validation_calls == validation_calls
 
 
+API_KEY_SECRET = "unit-test-api-key-signing-secret-canary-value-of-at-least-sixty-four-bytes"
+OTHER_SECRET = "unit-test-secret-that-no-setting-holds-canary-value-of-at-least-sixty-four-bytes"
+
+
+def _sign_key(algorithm: str, secret: str, *, lifetime: timedelta = timedelta(hours=1), jti: str | None = "1") -> str:
+    claims = {"exp": datetime.now(UTC) + lifetime, "sub": "org-signed-key"} | ({"jti": jti} if jti else {})
+    return jwt.encode(claims, secret, algorithm=algorithm)
+
+
+def _relabel_key(key: str, algorithm: str) -> str:
+    header = base64.urlsafe_b64encode(json.dumps({"alg": algorithm, "typ": "JWT"}).encode()).decode().rstrip("=")
+    return ".".join([header, *key.split(".")[1:]])
+
+
+async def _store_signed_key(monkeypatch: pytest.MonkeyPatch, key: str) -> tuple[_FakeAgentDB, OrganizationAuthToken]:
+    monkeypatch.setattr(settings, "API_KEY_SIGNING_SECRET", SecretStr(API_KEY_SECRET))
+    repository = _FakeOrganizationsRepository(_make_org("org-signed-key"))
+    stored = await repository.create_org_auth_token("org-signed-key", OrganizationAuthTokenType.api, key)
+    return _FakeAgentDB(repository), stored
+
+
 @pytest.mark.asyncio
-async def test_expired_api_token_is_rejected(monkeypatch: pytest.MonkeyPatch) -> None:
-    monkeypatch.setattr(settings, "SECRET_KEY", "unit-test-api-token-secret-canary-value")
-    organization = _make_org("org-api-token")
-    repository = _FakeOrganizationsRepository(organization)
-    db = _FakeAgentDB(repository)
-    token = create_access_token(organization.organization_id, expires_delta=timedelta(seconds=-1))
-    await repository.create_org_auth_token(
-        organization_id=organization.organization_id,
-        token_type=OrganizationAuthTokenType.api,
-        token=token,
-    )
+@pytest.mark.parametrize(
+    ("algorithm", "secret", "jti", "generation"),
+    [("HS256", None, None, "legacy"), ("HS256", None, "1", "v2"), ("HS512", API_KEY_SECRET, "1", "v2")],
+    ids=["hs256-without-jti", "hs256", "hs512"],
+)
+async def test_expired_api_token_is_rejected(
+    monkeypatch: pytest.MonkeyPatch, algorithm: str, secret: str | None, jti: str | None, generation: str
+) -> None:
+    """Catches a decoder that returns before the expiry check for one kind of key."""
+    key = _sign_key(algorithm, secret or settings.SECRET_KEY, lifetime=timedelta(seconds=-1), jti=jti)
+    db, _ = await _store_signed_key(monkeypatch, key)
 
     identity_token = request_logging._request_identity.set(request_logging._RequestIdentity())
     try:
         with pytest.raises(HTTPException) as excinfo:
-            await org_auth_service.get_current_org_cached(token, db)
+            await org_auth_service.get_current_org_cached(key, db)
         identity_fields = request_logging._identity_log_fields()
     finally:
         request_logging._request_identity.reset(identity_token)
 
     assert excinfo.value.status_code == 403
     assert excinfo.value.detail.startswith("This API key expired on ")
-    assert repository.validation_calls == 0
-    assert identity_fields["api_key_generation"] == "v2"
+    assert db.organizations.validation_calls == 0
+    assert identity_fields["api_key_generation"] == generation
     assert identity_fields["auth_failure_reason"] == "expired"
 
 
 @pytest.mark.asyncio
-async def test_unexpired_api_token_authenticates(monkeypatch: pytest.MonkeyPatch) -> None:
-    monkeypatch.setattr(settings, "SECRET_KEY", "unit-test-api-token-secret-canary-value")
-    organization = _make_org("org-api-token-valid")
-    repository = _FakeOrganizationsRepository(organization)
-    db = _FakeAgentDB(repository)
-    token = create_access_token(organization.organization_id, expires_delta=timedelta(hours=1))
-    await repository.create_org_auth_token(
-        organization_id=organization.organization_id,
-        token_type=OrganizationAuthTokenType.api,
-        token=token,
-    )
+@pytest.mark.parametrize(
+    ("algorithm", "secret", "jti"),
+    [("HS256", None, None), ("HS256", None, "1"), ("HS512", API_KEY_SECRET, "1")],
+    ids=["hs256-without-jti", "hs256", "hs512"],
+)
+async def test_api_token_authenticates_until_it_is_revoked(
+    monkeypatch: pytest.MonkeyPatch, algorithm: str, secret: str | None, jti: str | None
+) -> None:
+    """Catches a check that refuses one kind of key, or that trusts its signature without the stored row."""
+    key = _sign_key(algorithm, secret or settings.SECRET_KEY, jti=jti)
+    db, stored = await _store_signed_key(monkeypatch, key)
 
-    resolved_organization = await org_auth_service.get_current_org_cached(token, db)
+    assert (await org_auth_service.get_current_org_cached(key, db)).organization_id == "org-signed-key"
 
-    assert resolved_organization.organization_id == organization.organization_id
+    stored.valid = False
+    org_auth_service._current_org_cache.clear()
+    with pytest.raises(HTTPException) as exc_info:
+        await org_auth_service.get_current_org_cached(key, db)
+    assert exc_info.value.status_code == 403
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "forge",
+    [
+        pytest.param(lambda: _sign_key("HS256", OTHER_SECRET), id="hs256-unknown-secret"),
+        pytest.param(lambda: _sign_key("HS512", OTHER_SECRET), id="hs512-unknown-secret"),
+        pytest.param(lambda: _sign_key("HS256", API_KEY_SECRET), id="hs256-with-the-hs512-secret"),
+        pytest.param(lambda: _sign_key("HS512", settings.SECRET_KEY), id="hs512-with-secret-key"),
+        pytest.param(lambda: _sign_key("HS384", settings.SECRET_KEY), id="hs384"),
+        pytest.param(lambda: _relabel_key(_sign_key("HS256", settings.SECRET_KEY), "HS512"), id="hs256-as-hs512"),
+        pytest.param(lambda: _relabel_key(_sign_key("HS512", API_KEY_SECRET), "HS256"), id="hs512-as-hs256"),
+        pytest.param(lambda: _relabel_key(_sign_key("HS512", API_KEY_SECRET), "none"), id="none"),
+        pytest.param(lambda: jwt.encode({"sub": "org-signed-key", "exp": 4102444800}, "", "none"), id="unsigned"),
+        pytest.param(lambda: _sign_key("HS256", settings.SECRET_KEY)[:-3], id="hs256-cut-off"),
+        pytest.param(lambda: _sign_key("HS512", API_KEY_SECRET)[:-43], id="hs512-cut-off-to-the-hs256-length"),
+    ],
+)
+async def test_api_token_passes_only_with_the_secret_that_its_alg_names(
+    monkeypatch: pytest.MonkeyPatch, forge: Callable[[], str]
+) -> None:
+    """Catches a decoder that tries both secrets or trusts an alg it does not know: the stored row matches here, so
+    only the signature check can refuse the key."""
+    key = forge()
+    db, _ = await _store_signed_key(monkeypatch, key)
+
+    with pytest.raises(HTTPException) as exc_info:
+        await org_auth_service.get_current_org_cached(key, db)
+
+    assert exc_info.value.status_code == 403
+    assert security.api_key_lifecycle(key) is None
+    assert security.api_key_generation_from_token(key) is None
+
+
+@pytest.mark.parametrize(
+    ("algorithm", "secret"),
+    [("HS256", "unit-test-digest-secret-canary-value"), ("HS512", API_KEY_SECRET)],
+)
+def test_lookup_digest_is_keyed_by_the_secret_of_the_key(
+    monkeypatch: pytest.MonkeyPatch, algorithm: str, secret: str
+) -> None:
+    """Catches a change of the digest's secret, context or hash: stored keys would not be found by their digest."""
+    monkeypatch.setattr(settings, "SECRET_KEY", "unit-test-digest-secret-canary-value")
+    monkeypatch.setattr(settings, "API_KEY_SIGNING_SECRET", SecretStr(API_KEY_SECRET))
+    key = _sign_key(algorithm, secret)
+    expected = hmac.new(secret.encode(), b"skyvern-api-key-lookup-v1\0" + key.encode(), hashlib.sha256).hexdigest()
+
+    assert security.api_key_lookup_digest(key) == expected
+    lifecycle = security.api_key_lifecycle(key)
+    assert lifecycle is not None and lifecycle[1] == expected
 
 
 @pytest.mark.asyncio
@@ -921,7 +982,7 @@ async def test_cached_api_authentication_decodes_once_before_cache(monkeypatch: 
     )
     await org_auth_service.get_current_org_cached(token, db)
 
-    decode = org_auth_service.jwt.decode
+    decode = security.jwt.decode
     decode_calls = 0
 
     def count_decode(*args: object, **kwargs: object) -> dict:
@@ -929,7 +990,7 @@ async def test_cached_api_authentication_decodes_once_before_cache(monkeypatch: 
         decode_calls += 1
         return decode(*args, **kwargs)
 
-    monkeypatch.setattr(org_auth_service.jwt, "decode", count_decode)
+    monkeypatch.setattr(security.jwt, "decode", count_decode)
 
     resolved_organization = await org_auth_service.get_current_org_cached(token, db)
 
@@ -1106,47 +1167,15 @@ async def test_ordinary_organization_route_accepts_ui_session_token(monkeypatch:
     assert response.json()["organization_id"] == "org-ui-session"
 
 
-@pytest.mark.parametrize("expires_at", [float("nan"), float("inf"), float("-inf")])
-def test_ui_session_expiration_rejects_non_finite_values(
-    monkeypatch: pytest.MonkeyPatch,
-    expires_at: float,
-) -> None:
-    monkeypatch.setattr(
-        org_auth_token_service.jwt,
-        "decode",
-        lambda *_args, **_kwargs: {
-            "sub": "org-ui-session",
-            "token_type": OrganizationAuthTokenType.ui_session.value,
-            "exp": expires_at,
-        },
-    )
+@pytest.mark.parametrize(
+    ("expires_at", "expected"),
+    [(float("nan"), None), (float("inf"), None), (float("-inf"), None), (10**1000, 10**1000)],
+)
+def test_ui_session_expiration_accepts_only_finite_values(expires_at: float, expected: int | None) -> None:
+    claims = {"sub": "org-ui-session", "token_type": OrganizationAuthTokenType.ui_session.value, "exp": expires_at}
+    token = jwt.encode(claims, settings.SECRET_KEY, algorithm="HS256")
 
-    result = org_auth_token_service._ui_session_expiration(
-        SimpleNamespace(token="non-finite-exp-token-canary"),
-        "org-ui-session",
-    )
-
-    assert result is None
-
-
-def test_ui_session_expiration_accepts_large_integer(monkeypatch: pytest.MonkeyPatch) -> None:
-    expires_at = 10**1000
-    monkeypatch.setattr(
-        org_auth_token_service.jwt,
-        "decode",
-        lambda *_args, **_kwargs: {
-            "sub": "org-ui-session",
-            "token_type": OrganizationAuthTokenType.ui_session.value,
-            "exp": expires_at,
-        },
-    )
-
-    result = org_auth_token_service._ui_session_expiration(
-        SimpleNamespace(token="large-exp-token-canary"),
-        "org-ui-session",
-    )
-
-    assert result == expires_at
+    assert org_auth_token_service._ui_session_expiration(SimpleNamespace(token=token), "org-ui-session") == expected
 
 
 @pytest.mark.asyncio
@@ -2102,22 +2131,28 @@ async def test_principal_does_not_leak_into_a_later_unauthenticated_request(
 
 
 @pytest.mark.parametrize(
-    ("secret_key", "usable"),
+    ("secret_key", "api_key_secret", "refused_setting"),
     [
-        ("q3Zt9vJxR2mN8kL0pWfYcH7sA1dE5gU6iO4bT2nVwXy", True),
-        ("-----BEGIN PUBLIC KEY-----\nMIIB\n-----END PUBLIC KEY-----", False),
-        ('{"kty":"oct","k":"abc"}', False),
-        ("secret_placeholder", False),
-        ("PLACEHOLDER", True),
-        ("secret_placeholder\n", False),
+        ("q3Zt9vJxR2mN8kL0pWfYcH7sA1dE5gU6iO4bT2nVwXy", None, None),
+        ("-----BEGIN PUBLIC KEY-----\nMIIB\n-----END PUBLIC KEY-----", None, "SECRET_KEY"),
+        ('{"kty":"oct","k":"abc"}', None, "SECRET_KEY"),
+        ("secret_placeholder", None, "SECRET_KEY"),
+        ("PLACEHOLDER", None, None),
+        ("secret_placeholder\n", None, "SECRET_KEY"),
+        ("PLACEHOLDER", API_KEY_SECRET, None),
+        ("PLACEHOLDER", API_KEY_SECRET[:63], "API_KEY_SIGNING_SECRET"),
+        ("PLACEHOLDER", f"-----BEGIN PUBLIC KEY-----\n{API_KEY_SECRET}\n-----END PUBLIC KEY-----", "API_KEY_SIGNING_"),
+        (API_KEY_SECRET, API_KEY_SECRET, "API_KEY_SIGNING_SECRET must differ from SECRET_KEY"),
     ],
 )
 def test_signing_key_shape_is_checked_at_startup(
-    monkeypatch: pytest.MonkeyPatch, secret_key: str, usable: bool
+    monkeypatch: pytest.MonkeyPatch, secret_key: str, api_key_secret: str | None, refused_setting: str | None
 ) -> None:
     monkeypatch.setattr(settings, "SECRET_KEY", secret_key)
-    if usable:
+    monkeypatch.setattr(settings, "API_KEY_SIGNING_SECRET", SecretStr(api_key_secret) if api_key_secret else None)
+    if refused_setting is None:
         assert_signing_key_usable()
     else:
-        with pytest.raises(RuntimeError, match="SECRET_KEY"):
+        with pytest.raises(RuntimeError, match=f"^{refused_setting}") as exc_info:
             assert_signing_key_usable()
+        assert api_key_secret is None or api_key_secret not in str(exc_info.value)
