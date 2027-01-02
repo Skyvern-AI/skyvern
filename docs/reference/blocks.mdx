@@ -143,6 +143,8 @@ Additional fields in **Advanced Settings:**
 
 Extract structured data from the current page using AI.
 
+If the list you want is split over several pages, say in the goal that you want all pages, or only the open one. With the Skyvern 3.0 engine the block can turn the pages itself, so if other blocks turn them, ask for the open page only. Each page turn is charged as an action, and the browser can end on any page of the list, so give the next block a URL or tell it which page to open. For more than about 100 entries, use a **While** loop that reads only the open page each time.
+
 | Field | Type | Description |
 |-------|------|-------------|
 | **Data Extraction Goal** | text | What data to extract |

@@ -733,11 +733,9 @@ def render_block_context(
         # Within v1's `is_extraction_task` (no navigation goal): v1 runs such a task as one extract action
         # that returns nulls for what the page does not show and completes, and workflows branch on those
         # nulls. The upstream block's own status tells a workflow "no such record" from "never got there".
-        # Extraction blocks only: they are the ones whose fill tools the loop refuses (engine.py), so the
-        # "only reads the page" contract is enforced rather than merely stated.
+        # Extraction blocks only: they are the ones whose fill tools the loop refuses (engine.py).
         pieces.append(
-            "This block only reads the page: its job is to report what the page shows now, not to reach "
-            "it. Earlier blocks own navigating, searching and choosing a record, so do not redo their work. "
+            "Earlier blocks own navigating, searching and choosing a record, so do not redo their work. "
             "Return extracted_output in the requested shape (extracted_output itself is never null). A field "
             "the goal asks you to read from the page that the page does not show is null (an empty list if "
             "the shape is a list); never invent it. A value the goal asks you to produce rather than read "
