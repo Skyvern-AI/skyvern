@@ -48,6 +48,7 @@ from skyvern.constants import (
     ScrapeType,
 )
 from skyvern.errors.errors import (
+    BROWSER_DOWNLOAD_FAILED_CODE,
     TARGET_SITE_ERROR_NEXT_STEP,
     TARGET_SITE_ERROR_TITLE,
     GetTOTPVerificationCodeError,
@@ -120,6 +121,7 @@ from skyvern.forge.antibot_evidence import prompt_evidence_str
 from skyvern.forge.async_operations import AgentPhase, AsyncOperationPool
 from skyvern.forge.computer_use_agent import execute_computer_use_agent, redact_for_run
 from skyvern.forge.failure_classifier import (
+    DOWNLOAD_CUT_SHORT_REASON_CODE,
     V3_BROWSER_CONNECTION_LOST_REASON_CODE,
     V3_EXTRACTION_MISSING_REASON_CODE,
     V3_MODEL_VERDICT_REASON_CODE,
@@ -2669,6 +2671,7 @@ def _v3_failure_category(
     task_status: TaskStatus,
     rejection_guard: str | None,
     missing_extraction: bool,
+    download_cut_short: bool = False,
 ) -> list[dict[str, Any]] | None:
     """The one named entry for what ended a failed or terminated task: no classifier reads the reason text."""
     if task_status not in (TaskStatus.failed, TaskStatus.terminated):
@@ -2686,6 +2689,13 @@ def _v3_failure_category(
         "reason_code": name,
     }
     if name == V3_MODEL_VERDICT_REASON_CODE:
+        if download_cut_short:
+            # Typed evidence, which a label read from the reason text does not replace.
+            entry |= {
+                "reasoning": "A download this block needed ended before it was complete",
+                "reason_code": DOWNLOAD_CUT_SHORT_REASON_CODE,
+                "evidence_source": "reason_code",
+            }
         if outcome.error_code is not None:
             entry["error_code"] = outcome.error_code
         if outcome.error_code_declined:
@@ -5547,6 +5557,7 @@ class ForgeAgent:
                 step_id=step.step_id,
                 exc_info=True,
             )
+        begun_downloads = await session_downloads.read() if session_downloads is not None else []
         failure_reason = _v3_failure_reason(
             outcome,
             task_status=task_status,
@@ -5554,8 +5565,28 @@ class ForgeAgent:
             missing_extraction=missing_extraction,
             run_secrets=run_secrets,
             verification_status=verification_state.last_status,
-            session_downloads=await session_downloads.read() if session_downloads is not None else (),
+            session_downloads=begun_downloads,
         )
+        cut_download: SessionDownload | None = None
+        if (
+            task_block is not None
+            and task_block.complete_on_download
+            and not download_finalized
+            # A loop guard or a loop error ended the run for its own reason.
+            and outcome.guard is None
+            and outcome.status in ("failed", "terminated", "budget_exhausted")
+            and (deciding := deciding_downloads(begun_downloads))
+            and deciding[0].cut_short
+        ):
+            with contained_effect("task_v3 cut download check", task_id=task.task_id):
+                if not await _unfinalized_file_landed():
+                    cut_download = deciding[0]
+        if (
+            cut_download is not None
+            and context is not None
+            and app.AGENT_FUNCTION.is_residential_browser_egress(browser_state.browser_context)
+        ):
+            context.residential_download_interrupted_task_ids.add(task.task_id)
         if verification_state.last_status is not None:
             LOG.info(
                 "task_v3 ended on a verification code status",
@@ -5597,7 +5628,11 @@ class ForgeAgent:
             ):
                 context.task_limits_reached[task.task_id] = outcome.limit_reached
         failure_category = _v3_failure_category(
-            outcome, task_status=task_status, rejection_guard=rejection_guard, missing_extraction=missing_extraction
+            outcome,
+            task_status=task_status,
+            rejection_guard=rejection_guard,
+            missing_extraction=missing_extraction,
+            download_cut_short=cut_download is not None,
         )
         coded_failure = bool(task.error_code_mapping) and task_status in (TaskStatus.failed, TaskStatus.terminated)
         model_answered = outcome.error_code is not None or outcome.error_code_declined
@@ -5700,13 +5735,22 @@ class ForgeAgent:
                 task_status=task_status,
                 suppressed_by_block_code=block_code_persisted,
             )
-        if (missing_totp_source or lost_provider) and not block_code_persisted:
-            otp_error = MailboxNeedsReconnectError(lost_provider) if lost_provider else MissingTOTPSourceError()
-            with contained_effect("task_v3 verification error persist", task_id=task.task_id):
+        fallback_error: UserDefinedError | SkyvernDefinedError | None = None
+        if lost_provider:
+            fallback_error = MailboxNeedsReconnectError(lost_provider).to_user_defined_error()
+        elif missing_totp_source:
+            fallback_error = MissingTOTPSourceError().to_user_defined_error()
+        elif cut_download is not None and cut_download.refusal:
+            fallback_error = SkyvernDefinedError(
+                error_code=BROWSER_DOWNLOAD_FAILED_CODE,
+                reasoning=redact_secrets_from_text(cut_download.refusal, run_secrets)[:_TASKV3_REASONING_MAX_CHARS],
+            )
+        if fallback_error is not None and not block_code_persisted:
+            with contained_effect("task_v3 fallback error persist", task_id=task.task_id):
                 await app.DATABASE.tasks.update_task(
                     task_id=task.task_id,
                     organization_id=task.organization_id,
-                    errors=[otp_error.to_user_defined_error().model_dump()],
+                    errors=[fallback_error.model_dump()],
                 )
         need_call_webhook = True
         try:
