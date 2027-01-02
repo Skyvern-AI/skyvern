@@ -3,7 +3,6 @@
 from __future__ import annotations
 
 import asyncio
-import codecs
 import tempfile
 from collections.abc import Mapping
 from functools import partial
@@ -17,6 +16,7 @@ from skyvern.config import settings
 from skyvern.constants import FILE_PARSE_STEP_TIMEOUT_SECONDS, MAX_FILE_PARSE_INPUT_TOKENS
 from skyvern.exceptions import DownloadFileMaxSizeExceeded
 from skyvern.file_parser.client import IsolatedFileParserError, parse_file_remotely
+from skyvern.file_parser.plain_text import decode_plain_text
 from skyvern.file_parser.transport import MAX_PARSER_INPUT_BYTES, MAX_PARSER_OUTPUT_BYTES
 from skyvern.forge.sdk.integrations.action_inputs import text_input
 from skyvern.forge.sdk.integrations.catalog import DRIVE_READ_MAX_CHARS
@@ -104,20 +104,9 @@ async def _text(access_token: str, file: str, mime_type: str) -> str:
 
 
 def _plain_text(path: Path, mime_type: str) -> str:
-    data = path.read_bytes()
-    if data.startswith((codecs.BOM_UTF16_LE, codecs.BOM_UTF16_BE)):
-        text = data.decode("utf-16", errors="replace")
-    elif b"\0" in data or data.startswith(b"{\\rtf"):
+    text = decode_plain_text(path.read_bytes())
+    if text is None:
         raise ValueError(_NOT_READABLE)
-    else:
-        try:
-            text = data.decode("utf-8-sig")
-        except UnicodeDecodeError:
-            text = data.decode("utf-8-sig", errors="replace")
-            special_characters = len(text) - len(text.encode("ascii", errors="ignore"))
-            if text.count("\ufffd") * 2 > special_characters:
-                # An older Windows file. Guessing among all encodings reads the pound sign of a short text as Japanese.
-                text = data.decode("cp1252", errors="replace")
     if mime_type == GOOGLE_DOC_MIME_TYPE:
         # The export puts each picture on one line of its own at the end: [image1]: <data:image/png;base64,...>
         lines = text.split("\n")

@@ -19,7 +19,10 @@ _file_parser_pb2_grpc = cast(Any, file_parser_pb2_grpc)
 
 
 class IsolatedFileParserError(Exception):
-    pass
+    def __init__(self, message: str, *, code: str | None = None) -> None:
+        super().__init__(message)
+        # The service's own error code; None when the service gave no answer that can be used.
+        self.code = code
 
 
 @dataclass(frozen=True)
@@ -46,6 +49,8 @@ async def _request_stream(
     max_pdf_ocr_pages: int,
     pdf_memory_bytes: int,
     pdf_result_bytes: int,
+    first_page: int,
+    as_csv: bool,
 ) -> AsyncIterator[Any]:
     yield _file_parser_pb2.ParseRequest(
         start=_file_parser_pb2.ParseStart(
@@ -59,6 +64,8 @@ async def _request_stream(
             max_pdf_ocr_pages=max_pdf_ocr_pages,
             pdf_memory_bytes=pdf_memory_bytes,
             pdf_result_bytes=pdf_result_bytes,
+            first_page=first_page,
+            as_csv=as_csv,
         )
     )
     digest = hashlib.sha256()
@@ -108,6 +115,8 @@ async def parse_file_remotely(
     max_pdf_ocr_pages: int,
     pdf_memory_bytes: int,
     pdf_result_bytes: int,
+    first_page: int = 1,
+    as_csv: bool = False,
 ) -> IsolatedParserResult:
     file_size = file_path.stat().st_size
     if file_size > max_input_bytes:
@@ -126,6 +135,8 @@ async def parse_file_remotely(
         max_pdf_ocr_pages=max_pdf_ocr_pages,
         pdf_memory_bytes=pdf_memory_bytes,
         pdf_result_bytes=pdf_result_bytes,
+        first_page=first_page,
+        as_csv=as_csv,
     )
     channel = grpc.aio.insecure_channel(target, options=GRPC_OPTIONS)
     parts: list[bytes] = []
@@ -145,7 +156,9 @@ async def parse_file_remotely(
         async for response in stub.Parse(requests, timeout=timeout_seconds):
             message_type = response.WhichOneof("message")
             if message_type == "error":
-                raise IsolatedFileParserError(f"{response.error.code}: {response.error.message}")
+                raise IsolatedFileParserError(
+                    f"{response.error.code}: {response.error.message}", code=response.error.code
+                )
             if message_type == "start":
                 if start is not None:
                     raise IsolatedFileParserError("Parser service returned duplicate result metadata")

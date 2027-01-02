@@ -260,12 +260,14 @@ def run_in_capped_subprocess(
     log_fields: Mapping[str, object] | None = None,
     cancel_event: threading.Event | None = None,
     env: Mapping[str, str] | None = None,
+    log_stderr: bool = True,
 ) -> _T:
     """Call func(*args) in a child that may grow by up to memory_limit_bytes once func's module is imported, by less
     when the pod has less free memory, or not at all (no_headroom). func is pickled by reference, so it must be a
     module-level function taking plain data, and what it returns must be plain builtin data of at most
     max_result_bytes pickled, which takes result_memory_factor times that once decoded in this process. The child
-    gets this process's environment, credentials included, unless env is given."""
+    gets this process's environment, credentials included, unless env is given. A failure logs the end of the child's
+    stderr, which can quote the file that the child read, unless log_stderr is False."""
     target = f"{func.__module__}.{func.__qualname__}"
     if not MEMORY_CAP_ENFORCED:
         LOG.debug("Capped subprocess cannot set RLIMIT_AS on this platform", platform=sys.platform, target=target)
@@ -281,6 +283,7 @@ def run_in_capped_subprocess(
             log_fields=log_fields,
             cancel_event=cancel_event,
             env=env,
+            log_stderr=log_stderr,
         )
     result_reserve_bytes = max_result_bytes * result_memory_factor
     with _reserved_memory(memory_limit_bytes, result_reserve_bytes) as reservation:
@@ -310,6 +313,7 @@ def run_in_capped_subprocess(
             log_fields=fields,
             cancel_event=cancel_event,
             env=env,
+            log_stderr=log_stderr,
         )
 
 
@@ -326,6 +330,7 @@ def _run_child(
     log_fields: Mapping[str, object] | None,
     cancel_event: threading.Event | None,
     env: Mapping[str, str] | None,
+    log_stderr: bool,
 ) -> _T:
     request = pickle.dumps(
         {
@@ -493,7 +498,7 @@ def _run_child(
         memory_budget_bytes=applied_allowance,
         memory_ceiling_bytes=memory_limit_bytes,
         timeout_seconds=timeout_seconds,
-        stderr_tail=_scrubbed_tail(stderr_tail),
+        stderr_tail=_scrubbed_tail(stderr_tail) if log_stderr else None,
         killed_by_memory_watchdog=watchdog.killed.is_set(),
         rss_at_kill_bytes=watchdog.rss_at_kill_bytes,
         **memory_fields,

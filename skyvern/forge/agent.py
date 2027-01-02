@@ -212,6 +212,7 @@ from skyvern.forge.sdk.core.skyvern_context import (
     SkyvernContext,
     TypedCodeInParts,
     UnconsumedOTPCode,
+    _file_identity,
     action_for_multi_field_totp_persistence,
     canonical_url,
     normalize_multi_field_totp_code,
@@ -4241,6 +4242,8 @@ class ForgeAgent:
         download_wait: DownloadWait | None = None
         download_until: DownloadUntil | None = None
         download_settle: DownloadSettle | None = None
+        # The name that a download's line gives, by the file's identity: recording the file can rename it.
+        names_before_rename: dict[tuple[int, int, int, int], str] = {}
         unsaved_downloads: UnsavedDownloads | None = None
         untold_downloads: UntoldDownloads | None = None
         if task_block is not None and task_block.complete_on_download and task.workflow_run_id:
@@ -4326,6 +4329,9 @@ class ForgeAgent:
                 assert workflow_download_directory is not None
                 listed = list_files_in_directory(workflow_download_directory, attempt_started_at=attempt_started_at)
                 new = set(listed) - set(before)
+                for f in new:
+                    with contextlib.suppress(OSError):
+                        names_before_rename[_file_identity(f)] = Path(f).name
                 return {f: read_download_head(f) for f in new if Path(f).suffix != BROWSER_DOWNLOADING_SUFFIX}
 
             async def _settle_downloads(staged: frozenset[str]) -> str | None:
@@ -5284,7 +5290,8 @@ class ForgeAgent:
                 ),
                 download_wait=download_wait,
                 download_until=download_until,
-                download_baseline=download_baseline_files or (),
+                download_baseline=download_baseline_files,
+                names_before_rename=names_before_rename,
                 uses_cell_downloads=lambda: (
                     browser_state.browser_artifacts.download_binding is DownloadBinding.CELL_SESSION
                 ),

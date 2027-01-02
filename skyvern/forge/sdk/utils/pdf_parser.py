@@ -14,7 +14,7 @@ import os
 import threading
 import time
 from collections.abc import Callable, Collection, Mapping
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from functools import partial
 from typing import Any, NamedTuple, TypeVar, TypeVarTuple, Unpack
 
@@ -53,6 +53,10 @@ class PdfExtractStats:
     pages_included: int = 0
     # Pages read without finding any text, or with a picture and next to no text.
     pages_maybe_scanned: int = 0
+    # The numbers of those pages, from 1.
+    scanned_pages: list[int] = field(default_factory=list)
+    # Pages with a filled-in form field. None when that is not known.
+    pages_filled_in: int | None = None
 
 
 class RenderedPages(NamedTuple):
@@ -77,8 +81,8 @@ _VIEWER_PAGES_RESULT = _ResultLimit(16 * 1024 * 1024, 13)
 # 150 dpi for a letter page.
 _VIEWER_LONG_EDGE_PIXELS = 1650
 _VIEWER_BUDGET_SECONDS = 30.0
-# The API draws these pages itself, so the child gets what an interpreter needs to start and none of its credentials.
-_VIEWER_ENV_NAMES = ("PATH", "LD_LIBRARY_PATH", "SYSTEMROOT")
+# Without TIKTOKEN_CACHE_DIR, which litellm points at its bundled copy, a child downloads the token encoding.
+_CREDENTIAL_FREE_ENV_NAMES = ("PATH", "LD_LIBRARY_PATH", "SYSTEMROOT", "TIKTOKEN_CACHE_DIR")
 # Fallback text is read up to this many characters; the child also stops before a page that would push the pickled
 # text past _TEXT_RESULT, so the page that crosses a limit is cut instead of failing the whole parse.
 _TEXT_CHAR_LIMIT = _TEXT_RESULT.max_bytes // 4
@@ -102,6 +106,11 @@ _MIN_ISOLATED_GLYPH_SHARE = 0.6
 # Non-Latin scripts are read as-is: their characters fall outside the ranges above, so the
 # shares would be measuring the wrong thing.
 _MIN_ASCII_LETTER_SHARE = 0.5
+
+
+def credential_free_env() -> dict[str, str]:
+    """What an interpreter needs to start, and none of this process's credentials."""
+    return {name: os.environ[name] for name in _CREDENTIAL_FREE_ENV_NAMES if name in os.environ}
 
 
 def _is_remapped_glyph(char: str) -> bool:
@@ -333,7 +342,9 @@ def extract_pdf_file(
                     break
                 current_tokens += page_tokens
             extracted_text += page_text + "\n"
-            stats.pages_maybe_scanned += _maybe_scanned(page, page_text)
+            if _maybe_scanned(page, page_text):
+                stats.pages_maybe_scanned += 1
+                stats.scanned_pages.append(i + 1)
         else:
             stats.pages_included = page_count
 
@@ -341,6 +352,7 @@ def extract_pdf_file(
         extracted_text = sanitize_postgres_text(extracted_text)
 
         form_scan = _scan_form(reader, log_identifier)
+        stats.pages_filled_in = form_scan.pages_filled_in
         LOG.info(
             "Successfully parsed PDF with pypdf",
             file_identifier=log_identifier,
@@ -413,7 +425,10 @@ def extract_pdf_file(
                 stats.page_count = page_count
                 stats.pages_included = truncated_at_page if truncated_at_page is not None else len(page_texts)
                 stats.truncated = truncated_at_page is not None or not read_every_page
-                stats.pages_maybe_scanned = sum(not text.strip() for text in page_texts[: stats.pages_included])
+                stats.scanned_pages = [
+                    number for number, text in enumerate(page_texts[: stats.pages_included], 1) if not text.strip()
+                ]
+                stats.pages_maybe_scanned = len(stats.scanned_pages)
                 if truncated_at_page is not None:
                     LOG.warning(
                         "PDF text exceeds token limit, truncating at page boundary",
@@ -435,6 +450,7 @@ def extract_pdf_file(
                 extracted_text = sanitize_postgres_text(extracted_text)
 
                 form_scan = _scan_form(reader, log_identifier)
+                stats.pages_filled_in = form_scan.pages_filled_in
                 LOG.info(
                     "Successfully parsed PDF with a fallback parser",
                     fallback=fallback,
@@ -523,6 +539,7 @@ def validate_pdf_file(
     file_identifier: str | None = None,
     *,
     memory_limit_bytes: int | None = None,
+    stats: PdfExtractStats | None = None,
 ) -> bool:
     """
     Validate that a file is a readable PDF.
@@ -560,6 +577,8 @@ def validate_pdf_file(
             "PDF validation successful with pypdf",
             file_identifier=log_identifier,
         )
+        if stats is not None:
+            stats.pages_filled_in = _scan_form(reader, log_identifier).pages_filled_in
         return True
 
     except Exception as pypdf_error:
@@ -627,6 +646,7 @@ def _render_pdf_pages(
     timeout_seconds: float = FILE_PARSE_STEP_TIMEOUT_SECONDS,
     memory_limit_bytes: int | None = None,
     max_result_bytes: int | None = None,
+    first_page: int = 1,
 ) -> RenderedPages:
     if max_result_bytes is None:
         from skyvern.config import settings  # noqa: PLC0415
@@ -639,13 +659,14 @@ def _render_pdf_pages(
         resolution,
         max_result_bytes,
         for_model,
+        first_page,
         result=_ResultLimit(max_result_bytes, _PAGE_IMAGES_MEMORY_FACTOR),
         log_identifier=log_identifier,
         started_at=time.monotonic(),
         budget_seconds=timeout_seconds,
         memory_limit_bytes=memory_limit_bytes,
     )
-    if len(grids) < total_pages:
+    if first_page - 1 + len(grids) < total_pages:
         LOG.warning(
             "PDF has more pages than max_pages for image rendering, truncating",
             file_identifier=log_identifier,
@@ -687,7 +708,7 @@ def render_pdf_pages_for_viewer(
         started_at=time.monotonic(),
         budget_seconds=_VIEWER_BUDGET_SECONDS,
         cancel_event=cancel_event,
-        env={name: os.environ[name] for name in _VIEWER_ENV_NAMES if name in os.environ},
+        env=credential_free_env(),
     )
 
 
@@ -698,6 +719,7 @@ def render_pdf_pages_for_model(
     timeout_seconds: float = FILE_PARSE_STEP_TIMEOUT_SECONDS,
     memory_limit_bytes: int | None = None,
     max_result_bytes: int | None = None,
+    first_page: int = 1,
 ) -> RenderedPages:
     log_identifier = (file_identifier or file_path).partition("?")[0]
     render = partial(
@@ -708,6 +730,7 @@ def render_pdf_pages_for_model(
         for_model=True,
         memory_limit_bytes=memory_limit_bytes,
         max_result_bytes=max_result_bytes,
+        first_page=first_page,
     )
     started_at = time.monotonic()
     try:

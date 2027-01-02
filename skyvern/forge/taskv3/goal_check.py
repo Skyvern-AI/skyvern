@@ -50,6 +50,8 @@ class TrailEntry:
     content: str
     perception: bool
     page_changing: bool
+    # A file's text shows nothing about the page, so a quote that must come from the page can't come from it.
+    reads_file: bool = False
     secret_entered: bool = False
     # Browser-dialog lines this call reported, apart from `content` so no cut of a long result drops them.
     dialogs: list[str] = field(default_factory=list)
@@ -151,7 +153,7 @@ def _render_evidence(trail: ToolTrail, redact: Redactor) -> tuple[str, str, str,
         else:
             body = _untrusted(_truncate_result(redact(entry.content)))
             evidence.append(body)
-            if after_change:
+            if after_change and not entry.reads_file:
                 post_action.append(body)
         if entry.dialogs:
             dialogs = _dialogs(entry.dialogs)

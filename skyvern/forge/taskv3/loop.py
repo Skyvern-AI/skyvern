@@ -507,6 +507,20 @@ class GuardEnd(NamedTuple):
 
 # The selector the pending-submit watch finds a pressed control by, when the call's own `selector` does not name it.
 SUBMIT_TARGET_DATA_KEY = "submit_target"
+# What the pictures of a file may add to a run's requests: one picture rides 200 turns, 18 ride 11.
+_FILE_PICTURE_TURNS = 200
+
+
+FILE_PICTURES_WITHHELD_NOTICE = (
+    "The pictures of your files are not attached any more, whatever the results above say: this run now holds a value "
+    "that is withheld from you, and a picture could show it. The text of a file can still be read."
+)
+
+
+def file_picture_turns(count: int) -> int:
+    return _FILE_PICTURE_TURNS // max(count, 1)
+
+
 # The tool-result `data` key a recorded action's outcome rides on: the machine facts about what the
 # call achieved (`requested_url`, `url`, `http_status`, `page_transitioned`),
 # carried verbatim to `RoundAction.outcome` for the caller to persist on the action row. Internal to
@@ -1261,6 +1275,8 @@ class ToolSpec:
     # so an older result is not merely older but wrong to act on. Compaction keeps exactly one of these,
     # whatever the page showed; a result without handles stays usable and is superseded only by the same content.
     issues_handles: bool = False
+    # Reads a file, not the page: its results say nothing about the page's state.
+    reads_file: bool = False
     # Drives the live page without being billed or recorded. Read ONLY as engagement ("did this run
     # touch the page at all"), never as budget or artifact parity -- those are `billable` and
     # `recordable`, and widening either to cover this would change action rows and the step budget.
@@ -1288,6 +1304,10 @@ class ToolSpec:
     @property
     def touches_page(self) -> bool:
         return self.billable or self.recordable or self.engages_page
+
+    @property
+    def reads_page(self) -> bool:
+        return self.compactable and not self.reads_file
 
     def to_openai_tool(self) -> dict[str, Any]:
         return {
@@ -1461,7 +1481,7 @@ NO_TOOL_CALL_NUDGE = (
 )
 
 # Identical (marker-canonicalized) reads in a row from one perception tool before the unchanged-page warning. Only
-# compactable tools count: an action tool returns the same string every call, so it never shows the page is unchanged.
+# `reads_page` tools count: an action tool returns the same string every call, so it never shows the page is unchanged.
 PERCEPTION_STALL_NUDGE_AFTER = 6
 
 # SKY-17222. Read bodies (tools without handles) the model has already seen, and the texts with a place that
@@ -2220,7 +2240,7 @@ class ActivityRecency:
     # Attempts, not successes: every `touches_page` call (billable, recordable or `engages_page`) whatever
     # its result, plus each pre-dispatch refusal (mark-stale, extraction entry, credential resubmit).
     action_attempts: int = 0
-    # Successful perceptions (the compactable tools: observe / get_html / look).
+    # Successful perceptions of the page (observe / get_html / look).
     perceptions: int = 0
     # When the newest page read the model has received STARTED (a read begun before a response landed can return
     # after it showing the old page); this batch's reads wait in `batch_read_started_at` until the next model turn.
@@ -4666,6 +4686,10 @@ class LoopState:
     reload_failed_nudge_due: bool = False
     # Latest images per tool for the next request, in the order of each tool's latest result.
     pending_screenshots: dict[str, list[bytes]] = field(default_factory=dict)
+    # The pages of the last turn that showed any. They ride later requests too: the transcript keeps no picture, and
+    # without them the model drops an answer that it read from a scan.
+    file_pictures: list[bytes] = field(default_factory=list)
+    file_pictures_turn: int = 0
     # The action round of the latest positive page-change evidence (SKY-15264, SKY-15666); the
     # budget-extension gate reads it, so what counts as evidence is load-bearing, not cosmetic.
     last_change_evidence_step: int | None = None
@@ -4946,6 +4970,7 @@ async def run_agent_tool_loop(
     same_layer_type_hold: bool = False,
 ) -> LoopOutcome:
     tool_by_name = {tool.name: tool for tool in tools}
+    file_tools = {tool.name for tool in tools if tool.reads_file}
     target_site_failure_status = (
         initial_navigation_status
         if initial_navigation_status is not None and 500 <= initial_navigation_status < 600
@@ -4986,7 +5011,12 @@ async def run_agent_tool_loop(
         if result.screenshots or (tool_name == "observe" and result.status == "ok"):
             st.pending_screenshots.pop(tool_name, None)
         if result.screenshots:
-            st.pending_screenshots[tool_name] = list(result.screenshots)
+            if tool_name in file_tools:
+                if st.file_pictures_turn != st.turns:
+                    st.file_pictures, st.file_pictures_turn = [], st.turns
+                st.file_pictures += result.screenshots
+            else:
+                st.pending_screenshots[tool_name] = list(result.screenshots)
             if on_look_screenshots is not None:
                 try:
                     on_look_screenshots(list(result.screenshots))
@@ -5811,6 +5841,12 @@ async def run_agent_tool_loop(
                 if turn_step is not None:
                     turn_call_kwargs["step"] = turn_step
 
+        hidden_ctx = skyvern_context.current()
+        # A value can be masked in a text, but nothing can find it in a picture.
+        if st.file_pictures and hidden_ctx is not None and hidden_ctx.model_hidden_values:
+            st.file_pictures = []
+            st.messages.append({"role": "user", "content": FILE_PICTURES_WITHHELD_NOTICE})
+
         # Elide superseded perception results before re-sending the transcript, so a perception-heavy
         # run can't balloon the context to the token backstop (the pre-compaction runaway mode).
         rewritten_at = st.reads.compact(st.messages)
@@ -5833,9 +5869,12 @@ async def run_agent_tool_loop(
             active_call_kwargs["cache_control_injection_points"] = [
                 {"location": "message", "index": i} for i in sorted(marked)
             ]
-        # Consume any pending tool images into THIS call only, then clear: the image rides one request
-        # and is never appended to `messages`, so the turn after carries zero image blocks.
-        screenshots_for_call = [image for images in st.pending_screenshots.values() for image in images] or None
+        # Consume any pending page images into THIS call only, then clear: the image rides one request and is never
+        # appended to `messages`. A file's pictures do not change with the page, so they ride on.
+        if st.turns - st.file_pictures_turn > file_picture_turns(len(st.file_pictures)):
+            st.file_pictures = []
+        page_pictures = [image for images in st.pending_screenshots.values() for image in images]
+        screenshots_for_call = [*st.file_pictures, *page_pictures] or None
         st.pending_screenshots = {}
         # Retry only the LLM call on transient provider errors. No browser tool has run this
         # turn, so re-issuing the same call is side-effect-free — unlike a whole-task retry,
@@ -6766,12 +6805,7 @@ async def run_agent_tool_loop(
             # char budget ahead of this call's own lines): that is the page from before this call, so it counts as a
             # fresh read only if the result showed at least one line this call's own read found.
             fresh_delta = type(news_at) is int and _TEXT_DELTA_SHOWN_FRESH.get() > 0
-            if (
-                activity is not None
-                and spec is not None
-                and result.status == "ok"
-                and (spec.compactable or fresh_delta)
-            ):
+            if activity is not None and spec is not None and result.status == "ok" and (spec.reads_page or fresh_delta):
                 activity.record_read(tool_started_at)
             screenshot_at = (result.data or {}).get("screenshot_at")
             page_text_end = screenshot_at if type(screenshot_at) is int else len(result.content)
@@ -6950,7 +6984,7 @@ async def run_agent_tool_loop(
             reported_delta_end = reported.get("delta_end")
             digest_cut = _tail_at(result)
             digest_source = perception_digest_source(result.content, digest_cut)
-            if spec is not None and spec.compactable and result.status == "ok":
+            if spec is not None and spec.reads_page and result.status == "ok":
                 content_digest = hashlib.sha256(
                     _canonical_perception_content(
                         digest_source,
@@ -7052,7 +7086,9 @@ async def run_agent_tool_loop(
                     unseen_text.dialogs.append(record_dialogs)
                 if unseen_text is not None and (record_dialogs or (result.data or {}).get(REQUEST_RECORD_ANSWERED_KEY)):
                     unseen_text.answers.append(record_lines)
-            if spec is not None and spec.compactable and result.status == "ok":
+            # A file's pictures are not in the transcript, so a repeated call must not read "still shown above".
+            pictures_of_file = spec is not None and spec.reads_file and bool(result.screenshots)
+            if spec is not None and spec.compactable and result.status == "ok" and not pictures_of_file:
                 transcript_content = st.reads.admit(
                     len(st.messages),
                     tool=tool_name,
@@ -7117,8 +7153,9 @@ async def run_agent_tool_loop(
                         tool=tool_name,
                         status=result.status,
                         content=model_facing_content,
-                        perception=spec.compactable,
+                        perception=spec.reads_page,
                         page_changing=spec.touches_page and (result.touched_page or not result.refused),
+                        reads_file=spec.reads_file,
                         secret_entered=call_entered_secret,
                     )
                 )
@@ -7230,11 +7267,11 @@ async def run_agent_tool_loop(
             if activity is not None and spec is not None:
                 # The round_actions branch below is deliberately NARROWER: this one adds
                 # `engages_page`, which is engagement without billing or an action row. Perception is
-                # counted separately off `compactable`, the flag observe / get_html / look already
+                # counted separately off `reads_page`, which observe / get_html / look already
                 # share, rather than a tool name -- `look` does not even exist when vision is off.
                 if spec.touches_page:
                     activity.action_attempts += 1
-                elif spec.compactable and result.status == "ok":
+                elif spec.reads_page and result.status == "ok":
                     activity.perceptions += 1
             unreadable = isinstance(args, UnreadableArguments) and not call_charged
             if spec is not None and (spec.billable or spec.recordable) and not unreadable:
