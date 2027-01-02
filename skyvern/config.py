@@ -484,6 +484,10 @@ class Settings(BaseSettings):
     # Second secret for API keys, used for nothing else. API keys whose JWT header says HS512 are checked with it;
     # while it is unset they are refused.
     API_KEY_SIGNING_SECRET: SecretStr | None = None
+    # How an HS256 API key that has a jti is checked. "signature": by its signature. "compare": by its signature, and a
+    # warning is logged when "exact_match" would decide otherwise. "exact_match": only by a stored key that equals it.
+    # The last two need an AgentFunction that implements resolve_api_key_by_lookup_digest.
+    API_KEY_JTI_CHECK: Literal["signature", "compare", "exact_match"] = "signature"
     # Strict-Transport-Security value for API responses. Off by default: HSTS binds every port on the host,
     # so a self-hosted install serving anything else there over plain HTTP would be forced onto HTTPS.
     STRICT_TRANSPORT_SECURITY: str | None = None

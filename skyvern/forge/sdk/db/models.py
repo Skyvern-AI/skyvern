@@ -276,6 +276,12 @@ class OrganizationAuthTokenModel(Base):
             postgresql_where=text("valid AND key_lookup_digest IS NOT NULL"),
             sqlite_where=text("valid AND key_lookup_digest IS NOT NULL"),
         ),
+        Index(
+            "ix_organization_auth_tokens_key_lookup_digest",
+            "key_lookup_digest",
+            postgresql_where=text("key_lookup_digest IS NOT NULL"),
+            sqlite_where=text("key_lookup_digest IS NOT NULL"),
+        ),
     )
 
     id = Column(

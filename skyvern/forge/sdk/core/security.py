@@ -18,9 +18,14 @@ from skyvern.config import settings
 
 API_KEY_LIFETIME = timedelta(days=365 * 2)
 _API_KEY_LOOKUP_DIGEST_CONTEXT = b"skyvern-api-key-lookup-v1\0"
+_JTI_KEY_LOOKUP_DIGEST_CONTEXT = b"skyvern-api-key-exact-match-v1\0"
 # An HS256 signature is 43 characters long, an HS512 signature 86.
 _SIGNED_API_KEY = re.compile(r"[\w-]+\.([\w-]+)\.(?:[\w-]{43}|[\w-]{86})", re.ASCII)
 _ORGANIZATION_ID = re.compile(r"o_[0-9]{1,20}")
+# Wider than _ORGANIZATION_ID: an organization can be created with an id of its own.
+_LOOKUP_ORGANIZATION_ID = re.compile(r"o_\w{1,64}", re.ASCII)
+_JTI = re.compile(r"[0-9a-f]{32}")
+_HS256_SIGNATURE_LENGTH = 43
 
 
 class ApiKeyGeneration(StrEnum):
@@ -71,6 +76,30 @@ def decode_signed_token(token: str) -> dict[str, Any]:
     """
     algorithm, secret = _algorithm_and_secret(token)
     return jwt.decode(token, secret, algorithms=[algorithm], options={"verify_exp": False})
+
+
+def unverified_jti_key_claims(token: str) -> dict[str, Any] | None:
+    """Return the claims of an HS256 API key that has a jti without checking its signature; None for any other token.
+
+    The random jti makes such a key impossible to guess, so a stored key that equals it proves the claims. Nothing else
+    does. A key without a jti can be rebuilt by anyone who holds SECRET_KEY, so it is never returned here.
+    """
+    if _SIGNED_API_KEY.fullmatch(token) is None or len(token.rpartition(".")[2]) != _HS256_SIGNATURE_LENGTH:
+        return None
+    try:
+        if jwt.get_unverified_header(token).get("alg") != "HS256":
+            return None
+        claims = jwt.decode(token, options={"verify_signature": False})
+    except PyJWTError:
+        return None
+    if claims.keys() != {"exp", "sub", "jti"}:
+        return None
+    subject, jti, expires_at = claims["sub"], claims["jti"], claims["exp"]
+    if not isinstance(subject, str) or _LOOKUP_ORGANIZATION_ID.fullmatch(subject) is None:
+        return None
+    if type(expires_at) is not int:
+        return None
+    return claims if isinstance(jti, str) and _JTI.fullmatch(jti) else None
 
 
 def api_key_generation_from_token(token: str) -> ApiKeyGeneration | None:
@@ -154,13 +183,25 @@ def create_access_token(
     return encoded_jwt
 
 
+def _keyed_lookup_digest(api_key: str, secret: str) -> str:
+    return hmac.new(secret.encode(), _API_KEY_LOOKUP_DIGEST_CONTEXT + api_key.encode(), hashlib.sha256).hexdigest()
+
+
 def api_key_lookup_digest(api_key: str) -> str:
-    _, secret = _algorithm_and_secret(api_key)
-    return hmac.new(
-        secret.encode(),
-        _API_KEY_LOOKUP_DIGEST_CONTEXT + api_key.encode(),
-        hashlib.sha256,
-    ).hexdigest()
+    """Return the digest to store with a key that has a jti, so that the key can be found without decrypting others."""
+    algorithm, secret = _algorithm_and_secret(api_key)
+    if algorithm == "HS256":
+        # It needs no secret, so it outlives SECRET_KEY: a random jti makes the key unguessable, and a key without one is
+        # never accepted for its digest alone.
+        return hashlib.sha256(_JTI_KEY_LOOKUP_DIGEST_CONTEXT + api_key.encode()).hexdigest()
+    return _keyed_lookup_digest(api_key, secret)
+
+
+def stored_api_key_lookup_digests(api_key: str) -> tuple[str, ...]:
+    """Return every digest that a stored key may carry, the current one first."""
+    algorithm, secret = _algorithm_and_secret(api_key)
+    digest = api_key_lookup_digest(api_key)
+    return (digest, _keyed_lookup_digest(api_key, secret)) if algorithm == "HS256" else (digest,)
 
 
 def api_key_lifecycle(api_key: str) -> tuple[datetime, str] | None:
