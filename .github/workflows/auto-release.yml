@@ -53,7 +53,7 @@ jobs:
   create-release:
     runs-on: ubuntu-latest
     needs: check-version-change
-    if: needs.check-version-change.outputs.version_changed == 'true'
+    if: github.ref == 'refs/heads/main' && needs.check-version-change.outputs.version_changed == 'true'
     permissions:
       contents: write
       actions: write
@@ -103,10 +103,9 @@ jobs:
           generate_release_notes: true
       - name: Trigger Docker image build
         # The release above is created with the built-in GITHUB_TOKEN, and events
-        # raised by GITHUB_TOKEN don't trigger other workflows (e.g. build-docker-image's
-        # `release: published`). workflow_dispatch is the documented exception, so we
-        # dispatch the build explicitly instead of relying on a separate PAT that has to
-        # be kept rotated (see SKY-10674).
+        # raised by GITHUB_TOKEN don't trigger other workflows. workflow_dispatch is the
+        # documented exception, so we dispatch the build explicitly instead of relying
+        # on a separate PAT that has to be kept rotated (see SKY-10674).
         env:
           GH_TOKEN: ${{ github.token }}
           NEW_VERSION: ${{ needs.check-version-change.outputs.new_version }}
