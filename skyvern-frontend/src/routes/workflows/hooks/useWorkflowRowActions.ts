@@ -1,6 +1,7 @@
 import { getClient } from "@/api/AxiosClient";
 import { toast } from "@/components/ui/use-toast";
 import { useCredentialGetter } from "@/hooks/useCredentialGetter";
+import { withRedactedExamples } from "@/routes/discover/templateCatalog";
 import { useMutation, useQueryClient } from "@tanstack/react-query";
 import { AxiosError } from "axios";
 import { useNodeCollapseStore } from "../editor/collapse/useNodeCollapseStore";
@@ -44,7 +45,10 @@ function blankMaskedRequestHeaders(request: WorkflowCreateYAMLRequest) {
 function convertForDuplicate(workflow: WorkflowApiResponse) {
   return blankMaskedRequestHeaders(
     convert(
-      { ...workflow, title: `Copy of ${workflow.title}` },
+      {
+        ...withRedactedExamples(workflow),
+        title: `Copy of ${workflow.title}`,
+      },
       { asNewWorkflow: true },
     ),
   );

@@ -1,11 +1,13 @@
 import { isBrowserFetchableUrl } from "@/components/fileUploadLink";
 
+import type { ParametersState } from "./editor/types";
 import {
   WorkflowParameterValueType,
   type Parameter,
   type WorkflowApiResponse,
 } from "./types/workflowTypes";
 import { filenameForDownloadedFileUrl } from "./workflowRun/blockDownloadedFiles";
+import { isSecretInput } from "./workflowRun/secretMarkers";
 
 export const TEMPLATE_VIA = "template";
 export const TEMPLATE_GUIDANCE_MESSAGE_ID = "template-guidance";
@@ -110,6 +112,22 @@ export function filesKind(
   return addresses.every((address) => PHOTO.test(fileNameOf(address)))
     ? "photos"
     : "files";
+}
+
+// What a hidden input holds, or where one of our sample files stands, says nothing about the website that the agent
+// opens.
+export function opensSamplePage(parameters: ParametersState): boolean {
+  return parameters.some(
+    (parameter) =>
+      parameter.parameterType === "workflow" &&
+      !isSecretInput(parameter) &&
+      parameter.dataType !== WorkflowParameterValueType.FileURL &&
+      !(
+        isTextList(parameter.defaultValue) &&
+        filesKind(parameter.key, parameter.defaultValue)
+      ) &&
+      onSamplePage([parameter.defaultValue]),
+  );
 }
 
 // "https://" alone is the start of an address, not one.

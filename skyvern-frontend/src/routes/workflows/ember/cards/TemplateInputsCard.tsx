@@ -23,7 +23,11 @@ import {
 import { cn, isRecord } from "@/util/utils";
 
 import { CredentialsModal } from "@/routes/credentials/CredentialsModal";
-import { redactedExample, takesList } from "@/routes/discover/templateCatalog";
+import {
+  holdsRedactedExample,
+  redactedExample,
+  takesList,
+} from "@/routes/discover/templateCatalog";
 import { useWorkflowPermanentId } from "@/routes/workflows/WorkflowPermanentIdContext";
 
 import { useSaveWorkflow } from "../../editor/hooks/useSaveWorkflow";
@@ -245,6 +249,7 @@ function toField(
     hasStoredValue:
       isVaultLoginSetUp(parameter) ||
       (hidden && !originalId && defaultValue != null && defaultValue !== ""),
+    hasOurExample: holdsRedactedExample(parameter.key, defaultValue),
     // What the run gets: the stored value as it is, unless something was typed. Without a login it gets null:
     // the server runs an agent without one only if its default is null, not an empty text.
     sent: login
@@ -281,14 +286,25 @@ function toFields(
   // Where one of our sample files stands says nothing about the website that the agent opens.
   const mayBeWebsite = (field: (typeof inputs)[number]) =>
     !field.hidden && field.kind !== "file" && !isFiles(field.kind);
-  const needsNoLogin = onSamplePage(
+  const opensOurPage = onSamplePage(
     inputs.filter(mayBeWebsite).map((field) => field.value),
   );
+  // Our hidden examples are one made-up person on our sample page, so they only count there, and together. Next to a
+  // value or a website of their own, nobody would see that the rest is ours.
+  const onlyOurExamples =
+    opensOurPage &&
+    inputs
+      .filter((field) => field.hidden)
+      .every(
+        (field) => !field.edited && (field.hasOurExample || field.optional),
+      );
   return inputs.map((field) => {
     const unneeded =
-      field.kind === "login" && field.dataType !== undefined && needsNoLogin;
+      field.kind === "login" && field.dataType !== undefined && opensOurPage;
     return {
       ...field,
+      hasStoredValue:
+        field.hasStoredValue && (onlyOurExamples || !field.hasOurExample),
       optional: field.optional || unneeded,
       hint:
         field.kind === "login" &&

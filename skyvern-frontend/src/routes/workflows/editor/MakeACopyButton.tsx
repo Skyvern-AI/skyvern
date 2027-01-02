@@ -2,6 +2,7 @@ import { CopyIcon, ReloadIcon } from "@radix-ui/react-icons";
 import { useWorkflowPermanentId } from "@/routes/workflows/WorkflowPermanentIdContext";
 
 import { Button } from "@/components/ui/button";
+import { withRedactedExamples } from "@/routes/discover/templateCatalog";
 
 import { useCreateWorkflowMutation } from "../hooks/useCreateWorkflowMutation";
 import { useGlobalWorkflowsQuery } from "../hooks/useGlobalWorkflowsQuery";
@@ -21,7 +22,7 @@ function MakeACopyButton() {
       return;
     }
     createWorkflowMutation.mutate({
-      ...convert(workflow, { asNewWorkflow: true }),
+      ...convert(withRedactedExamples(workflow), { asNewWorkflow: true }),
       mask_secrets: true,
       _via: TEMPLATE_VIA,
     });
