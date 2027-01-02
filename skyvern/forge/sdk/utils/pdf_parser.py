@@ -665,6 +665,7 @@ def _render_pdf_pages(
         started_at=time.monotonic(),
         budget_seconds=timeout_seconds,
         memory_limit_bytes=memory_limit_bytes,
+        env=credential_free_env(),
     )
     if first_page - 1 + len(grids) < total_pages:
         LOG.warning(
