@@ -966,7 +966,7 @@ def _taskv3_action_for_tool_call(
     if tool_name == "hover":
         return HoverAction(element_id=selector, target=target, **fields)
     if tool_name == "press_outside":
-        return ClickAction(element_id="", **fields)
+        return ClickAction(element_id="", sent_form=None if args.get("press_layer") else False, **fields)
     if tool_name == "drag":
         return DragAction(element_id=selector, target=target, **fields)
     if tool_name == "type":
