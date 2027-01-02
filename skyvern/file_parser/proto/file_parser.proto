@@ -21,6 +21,12 @@ message ParseStart {
   uint32 first_page = 11;
   // A workbook's sheet as CSV text with every cell as it is stored, instead of JSON records.
   bool as_csv = 12;
+  // A Word file's paragraphs and tables in the order of the document and without a token limit.
+  bool in_document_order = 13;
+  // The caller saved the file under a name that ends in .tsv: the tab is the delimiter if the content shows none.
+  bool saved_as_tsv = 14;
+  // When to stop the parse; 0 means the service's own limit.
+  uint32 timeout_seconds = 15;
 }
 
 message TransferChunk {
@@ -65,6 +71,11 @@ message PartEnd {
 message ParseError {
   string code = 1;
   string message = 2;
+  // As in ResultStart, as far as the service found them out.
+  string file_type = 3;
+  string detection_source = 4;
+  // The file is not one of its type at all: it fails the check that comes before a parse.
+  bool failed_check = 5;
 }
 
 message ResultEnd {

@@ -2,9 +2,11 @@ from __future__ import annotations
 
 import asyncio
 import hashlib
+import importlib.util
 import json
 import logging
 import os
+import shutil
 import signal
 import tempfile
 import threading
@@ -24,11 +26,11 @@ from skyvern.file_parser.parser import (
     ParserPart,
     ParserResult,
     TableLimits,
-    parse_file_plain,
+    detect_file_type,
+    parse_file_for_service,
 )
 from skyvern.file_parser.proto import file_parser_pb2, file_parser_pb2_grpc
 from skyvern.file_parser.transport import (
-    GRPC_OPTIONS,
     MAX_PARSER_INPUT_BYTES,
     MAX_PARSER_OUTPUT_BYTES,
     MAX_PARSER_PDF_MEMORY_BYTES,
@@ -36,6 +38,8 @@ from skyvern.file_parser.transport import (
     MAX_PARSER_PDF_RESULT_BYTES,
     MAX_PARSER_TIMEOUT_SECONDS,
     MAX_PARSER_TOKENS,
+    SERVER_GRPC_OPTIONS,
+    TAKEN_METADATA_KEY,
     TRANSFER_CHUNK_BYTES,
 )
 from skyvern.forge.sdk.utils.capped_subprocess import (
@@ -110,6 +114,11 @@ def _part_chunks(part: ParserPart) -> AsyncIterator[bytes]:
     return iterator()
 
 
+def _refusal(error: Any, code: str, message: str) -> Any:
+    error.code, error.message = code, message
+    return _file_parser_pb2.ParseResponse(error=error)
+
+
 class FileParserService(FileParserServicerBase):
     def __init__(self, scratch_root: Path, table_limits: TableLimits | None = None) -> None:
         self._scratch_root = scratch_root
@@ -124,14 +133,26 @@ class FileParserService(FileParserServicerBase):
         context: grpc.aio.ServicerContext,
     ) -> AsyncIterator[Any]:
         admitted = False
+        # Filled in as the service finds out more about the file.
+        error = _file_parser_pb2.ParseError()
         try:
             await self._admission.acquire()
             admitted = True
+            await context.send_initial_metadata(((TAKEN_METADATA_KEY, "1"),))
             first = await anext(request_iterator)
             with tempfile.TemporaryDirectory(dir=self._scratch_root, prefix="parse-") as temp_dir:
                 scratch_dir = Path(temp_dir)
-                input_path = scratch_dir / "input"
+                input_path = scratch_dir / ("input.tsv" if first.start.saved_as_tsv else "input")
                 start = await _receive_file(request_iterator, first, input_path)
+                file_name = Path(start.file_name).name
+                try:
+                    error.file_type, error.detection_source = detect_file_type(
+                        file_name, input_path, start.configured_file_type
+                    )
+                except ParserFailure:
+                    # A Word file in the old format.
+                    error.file_type, error.failed_check = "docx", True
+                    raise
                 limits = ParserLimits(
                     max_input_bytes=_bounded(start.max_input_bytes, MAX_PARSER_INPUT_BYTES, "max_input_bytes"),
                     max_output_bytes=_bounded(start.max_output_bytes, MAX_PARSER_OUTPUT_BYTES, "max_output_bytes"),
@@ -139,7 +160,9 @@ class FileParserService(FileParserServicerBase):
                     max_pdf_ocr_pages=_bounded(start.max_pdf_ocr_pages, MAX_PARSER_PDF_PAGES, "max_pdf_ocr_pages"),
                     pdf_memory_bytes=_bounded(start.pdf_memory_bytes, MAX_PARSER_PDF_MEMORY_BYTES, "pdf_memory_bytes"),
                     pdf_result_bytes=_bounded(start.pdf_result_bytes, MAX_PARSER_PDF_RESULT_BYTES, "pdf_result_bytes"),
-                    timeout_seconds=MAX_PARSER_TIMEOUT_SECONDS,
+                    timeout_seconds=min(
+                        start.timeout_seconds or MAX_PARSER_TIMEOUT_SECONDS, MAX_PARSER_TIMEOUT_SECONDS
+                    ),
                     max_table_rows=self._table_limits.max_rows,
                     max_table_cells=self._table_limits.max_cells,
                     max_table_decoded_bytes=self._table_limits.max_decoded_bytes,
@@ -148,9 +171,9 @@ class FileParserService(FileParserServicerBase):
                 parse_task = asyncio.create_task(
                     asyncio.to_thread(
                         lambda: run_in_capped_subprocess(
-                            parse_file_plain,
+                            parse_file_for_service,
                             str(input_path),
-                            Path(start.file_name).name,
+                            file_name,
                             start.configured_file_type,
                             start.worksheet or None,
                             start.force_ocr,
@@ -158,11 +181,13 @@ class FileParserService(FileParserServicerBase):
                             str(scratch_dir),
                             start.first_page or 1,
                             start.as_csv,
+                            start.in_document_order,
                             memory_limit_bytes=limits.pdf_memory_bytes,
                             max_result_bytes=limits.max_output_bytes + TRANSFER_CHUNK_BYTES,
                             timeout_seconds=limits.timeout_seconds,
                             result_memory_factor=1,
                             cancel_event=cancel_event,
+                            log_stderr=False,
                         )
                     )
                 )
@@ -174,6 +199,7 @@ class FileParserService(FileParserServicerBase):
                         await asyncio.shield(parse_task)
                     raise
                 if error_code := payload.get("error_code"):
+                    error.failed_check = payload["failed_check"]
                     raise ParserFailure(payload["error_message"], code=error_code)
                 result = ParserResult(
                     file_type=payload["file_type"],
@@ -225,35 +251,32 @@ class FileParserService(FileParserServicerBase):
                     )
                 yield _file_parser_pb2.ParseResponse(end=_file_parser_pb2.ResultEnd(total_bytes=total_bytes))
         except StopAsyncIteration:
-            yield _file_parser_pb2.ParseResponse(
-                error=_file_parser_pb2.ParseError(code="invalid_request", message="Parser input stream was empty")
-            )
+            yield _refusal(error, "invalid_request", "Parser input stream was empty")
         except TimeoutError:
-            yield _file_parser_pb2.ParseResponse(
-                error=_file_parser_pb2.ParseError(code="timeout", message="File parsing exceeded its time limit")
-            )
+            yield _refusal(error, "timeout", "File parsing exceeded its time limit")
         except CappedSubprocessError as exc:
-            if hit_resource_limit(exc):
-                yield _file_parser_pb2.ParseResponse(
-                    error=_file_parser_pb2.ParseError(code="parse_limit_exceeded", message=PARSE_RESOURCE_LIMIT_MESSAGE)
-                )
+            if exc.kind != "timeout" and hit_resource_limit(exc):
+                yield _refusal(error, "parse_limit_exceeded", PARSE_RESOURCE_LIMIT_MESSAGE)
             else:
                 code = exc.kind if exc.kind in ("timeout", "no_headroom") else "parse_failed"
-                yield _file_parser_pb2.ParseResponse(
-                    error=_file_parser_pb2.ParseError(code=code, message=f"File parsing stopped ({exc.kind})")
-                )
+                yield _refusal(error, code, f"File parsing stopped ({exc.kind})")
         except ParserFailure as exc:
-            yield _file_parser_pb2.ParseResponse(error=_file_parser_pb2.ParseError(code=exc.code, message=str(exc)))
+            yield _refusal(error, exc.code, str(exc))
         except Exception as exc:
             LOG.exception("Isolated file parser failed", extra={"error_type": type(exc).__name__})
-            yield _file_parser_pb2.ParseResponse(
-                error=_file_parser_pb2.ParseError(
-                    code="parse_failed", message=f"File parsing failed ({type(exc).__name__})"
-                )
-            )
+            yield _refusal(error, "parse_failed", f"File parsing failed ({type(exc).__name__})")
         finally:
             if admitted:
                 self._admission.release()
+
+
+def _use_bundled_token_encoding() -> None:
+    """Point tiktoken at the encoding that litellm bundles, as litellm does in the worker. Where this service runs,
+    nothing can be downloaded, and without an encoding a long document would be cut at an estimate of its tokens."""
+    litellm = importlib.util.find_spec("litellm")
+    if litellm is not None and litellm.submodule_search_locations:
+        folder = Path(litellm.submodule_search_locations[0], "litellm_core_utils", "tokenizers")
+        os.environ.setdefault("TIKTOKEN_CACHE_DIR", str(folder))
 
 
 def _positive_env_int(name: str, default: int) -> int:
@@ -270,6 +293,9 @@ async def serve() -> None:
     port = int(os.environ.get("FILE_PARSER_GRPC_PORT", "7820"))
     scratch_root = Path(os.environ.get("FILE_PARSER_SCRATCH_DIR", "/tmp/skyvern-file-parser"))
     scratch_root.mkdir(parents=True, exist_ok=True)
+    # A process that was killed leaves its file behind, and the folder, which no other pod uses, outlives the process.
+    for leftover in scratch_root.glob("parse-*"):
+        shutil.rmtree(leftover, ignore_errors=True)
     # Same names and defaults as the worker's FILE_PARSER_MAX_* settings, read here because this process never loads
     # skyvern.config.
     table_limits = TableLimits(
@@ -278,7 +304,7 @@ async def serve() -> None:
         max_decoded_bytes=_positive_env_int("FILE_PARSER_MAX_DECODED_BYTES", FILE_PARSER_MAX_DECODED_BYTES),
     )
 
-    server = grpc.aio.server(options=GRPC_OPTIONS)
+    server = grpc.aio.server(options=SERVER_GRPC_OPTIONS)
     _file_parser_pb2_grpc.add_FileParserServicer_to_server(FileParserService(scratch_root, table_limits), server)
     server.add_insecure_port(f"{host}:{port}")
     await server.start()
@@ -294,6 +320,7 @@ async def serve() -> None:
 
 def main() -> None:
     logging.basicConfig(level=logging.INFO)
+    _use_bundled_token_encoding()
     asyncio.run(serve())
 
 

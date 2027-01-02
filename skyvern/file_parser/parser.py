@@ -1,12 +1,13 @@
 from __future__ import annotations
 
 import codecs
+import contextlib
 import csv
 import json
 import os
 import sys
 import zipfile
-from dataclasses import dataclass, field
+from dataclasses import asdict, dataclass, field
 from datetime import date, datetime, time
 from pathlib import Path, PurePosixPath
 from typing import Any, Literal
@@ -15,10 +16,15 @@ import docx
 import filetype
 import pandas as pd
 from charset_normalizer import from_bytes
+from PIL import UnidentifiedImageError
 
+from skyvern.exceptions import PDFParsingError
+from skyvern.forge.sdk.utils.capped_subprocess import CappedSubprocessError
+from skyvern.forge.sdk.utils.capped_subprocess_child import caused_by_memory_error
 from skyvern.forge.sdk.utils.model_pictures import image_file_pictures
 from skyvern.forge.sdk.utils.pdf_parser import (
     PdfExtractStats,
+    extract_docx_file,
     extract_pdf_file,
     render_pdf_pages_for_model,
     scrambled_text_layer_reason,
@@ -45,6 +51,9 @@ _ZIP_EOCD_TAIL_BYTES = 65_557 + 20 + 56
 OLE_CFB_MAGIC = b"\xd0\xcf\x11\xe0\xa1\xb1\x1a\xe1"
 # Metadata travels in one gRPC message.
 _MAX_SHEET_NAMES_BYTES = 64 * 1024
+_MAX_ERROR_CHARS = 64 * 1024
+# Stands in the text of a PDF error for the file's address, which the parser doesn't get.
+PDF_IDENTIFIER = "this file"
 
 csv.field_size_limit(_MAX_CSV_FIELD_SIZE_BYTES)
 
@@ -143,7 +152,7 @@ def _sniff_csv_delimiter(file_path: Path, limits: TableLimits) -> tuple[str, str
     return delimiter, encoding
 
 
-def _detect_file_type(file_name: str, file_path: Path, configured_file_type: str) -> tuple[str, DetectionSource]:
+def detect_file_type(file_name: str, file_path: Path, configured_file_type: str) -> tuple[str, DetectionSource]:
     if configured_file_type in {"image", "excel", "pdf", "docx", "zip"}:
         return configured_file_type, "explicit"
 
@@ -438,7 +447,7 @@ def _parse_pdf(
     if not force_ocr:
         extracted_text = extract_pdf_file(
             str(file_path),
-            file_identifier=file_path.name,
+            file_identifier=PDF_IDENTIFIER,
             max_tokens=limits.max_tokens,
             stats=stats,
             memory_limit_bytes=limits.pdf_memory_bytes,
@@ -450,7 +459,7 @@ def _parse_pdf(
     else:
         validate_pdf_file(
             str(file_path),
-            file_identifier=file_path.name,
+            file_identifier=PDF_IDENTIFIER,
             memory_limit_bytes=limits.pdf_memory_bytes,
             stats=stats,
         )
@@ -458,7 +467,7 @@ def _parse_pdf(
     if ocr_reason is not None:
         rendered = render_pdf_pages_for_model(
             str(file_path),
-            file_identifier=file_path.name,
+            file_identifier=PDF_IDENTIFIER,
             max_pages=limits.max_pdf_ocr_pages,
             timeout_seconds=limits.timeout_seconds,
             memory_limit_bytes=limits.pdf_memory_bytes,
@@ -491,13 +500,28 @@ def _parse_pdf(
     )
 
 
+def _check_image_type(file_path: Path) -> str:
+    mime = filetype.guess_mime(str(file_path)) or ""
+    if not mime.startswith("image/"):
+        raise ParserFailure("File is not a valid image")
+    return mime
+
+
 def _normalize_image(file_path: Path) -> tuple[list[bytes], list[tuple[int, int]]]:
+    mime = _check_image_type(file_path)
     try:
         return image_file_pictures(file_path, reencode=True)
-    except ValueError as exc:
-        raise ParserFailure(str(exc)) from exc
+    except UnidentifiedImageError as exc:
+        raise ParserFailure(
+            f"This {mime} image could not be decoded to send to the model", code="undecodable_image"
+        ) from exc
     except Exception as exc:
-        raise ParserFailure(f"File is not a valid image: {exc}") from exc
+        code = "parse_failed"
+        with contextlib.suppress(Exception):
+            # A picture that fits the model is returned undecoded here, and the File Parser block sends it like that.
+            image_file_pictures(file_path)
+            code = "undecodable_image"
+        raise ParserFailure(str(exc), code=code) from exc
 
 
 def _is_zip_junk_member(member_name: str) -> bool:
@@ -589,6 +613,7 @@ def parse_file(
     scratch_dir: Path,
     first_page: int = 1,
     as_csv: bool = False,
+    in_document_order: bool = False,
 ) -> ParserResult:
     file_size = file_path.stat().st_size
     if file_size > limits.max_input_bytes:
@@ -596,7 +621,7 @@ def parse_file(
             f"File size ({file_size} bytes) exceeds the parser input limit of {limits.max_input_bytes} bytes",
             code="input_too_large",
         )
-    file_type, detection_source = _detect_file_type(file_name, file_path, configured_file_type)
+    file_type, detection_source = detect_file_type(file_name, file_path, configured_file_type)
 
     if file_type == "csv":
         data = json.dumps(_parse_csv(file_path, limits.table), separators=(",", ":"), ensure_ascii=False).encode()
@@ -619,6 +644,16 @@ def parse_file(
             "images",
             [ParserPart(f"page-{index}", data=image) for index, image in enumerate(images, 1)],
             {"total_pages": len(grids), "page_grids": [list(grid) for grid in grids]},
+        )
+    elif file_type == "docx" and in_document_order:
+        stats = PdfExtractStats()
+        text = extract_docx_file(str(file_path), max_tokens=0, memory_limit_bytes=limits.pdf_memory_bytes, stats=stats)
+        result = ParserResult(
+            file_type,
+            detection_source,
+            "text",
+            [ParserPart("content.txt", data=text.encode())],
+            {"truncated": stats.truncated},
         )
     elif file_type == "docx":
         text, truncated, tokens = _parse_docx(file_path, limits.max_tokens)
@@ -671,6 +706,10 @@ def parse_file_plain(
         )
     except ParserFailure as exc:
         return {"error_code": exc.code, "error_message": str(exc)}
+    return _plain_result(result)
+
+
+def _plain_result(result: ParserResult) -> dict[str, Any]:
     return {
         "file_type": result.file_type,
         "detection_source": result.detection_source,
@@ -685,3 +724,91 @@ def parse_file_plain(
             for part in result.parts
         ],
     }
+
+
+def parse_file_for_service(
+    file_path: str,
+    file_name: str,
+    configured_file_type: str,
+    worksheet: str | None,
+    force_ocr: bool,
+    limits: dict[str, Any],
+    scratch_dir: str,
+    first_page: int = 1,
+    as_csv: bool = False,
+    in_document_order: bool = False,
+) -> dict[str, Any]:
+    """Subprocess boundary of the parser service. Every failure comes back with its text and with whether the file fails
+    the check that the File Parser block makes before it parses a file itself, so the block can give the same reason."""
+    path, parser_limits = Path(file_path), ParserLimits(**limits)
+    try:
+        return _plain_result(
+            parse_file(
+                path,
+                file_name=file_name,
+                configured_file_type=configured_file_type,
+                worksheet=worksheet,
+                force_ocr=force_ocr,
+                limits=parser_limits,
+                scratch_dir=Path(scratch_dir),
+                first_page=first_page,
+                as_csv=as_csv,
+                in_document_order=in_document_order,
+            )
+        )
+    except Exception as exc:
+        if caused_by_memory_error(exc):
+            raise
+        failure = _as_failure(exc)
+    failed_check = False
+    if failure.code not in ("no_headroom", "timeout"):
+        file_type, _ = detect_file_type(file_name, path, configured_file_type)
+        try:
+            _check_file(path, file_type, worksheet, parser_limits)
+        except ParserFailure as exc:
+            # A check without an answer leaves the reason why the parse failed.
+            if exc.code not in ("no_headroom", "timeout"):
+                failure, failed_check = exc, True
+    return {
+        "error_code": failure.code,
+        "error_message": str(failure)[:_MAX_ERROR_CHARS],
+        "failed_check": failed_check,
+    }
+
+
+def _as_failure(exc: Exception) -> ParserFailure:
+    """A new exception, so that the traceback of the old one doesn't keep the parsed file in memory."""
+    if isinstance(exc, ParserFailure):
+        return ParserFailure(str(exc), code=exc.code)
+    stopped = exc.__cause__ if isinstance(exc, PDFParsingError) else exc
+    if isinstance(stopped, CappedSubprocessError) and stopped.kind in ("no_headroom", "timeout"):
+        return ParserFailure(str(exc), code=stopped.kind)
+    return ParserFailure(str(exc), code="invalid_file" if isinstance(exc, PDFParsingError) else "parse_failed")
+
+
+def _check_file(file_path: Path, file_type: str, worksheet: str | None, limits: ParserLimits) -> None:
+    """Raise what FileParserBlock.validate_file_type raises for this file."""
+    if file_type == "csv":
+        _sniff_csv_delimiter(file_path, limits.table)
+    elif file_type == "excel":
+        failure = validate_excel_plain(str(file_path), worksheet, asdict(limits.table))
+        if failure.get("error_code") == "parse_limit_exceeded":
+            raise ParserFailure(failure["error_message"], code="parse_limit_exceeded")
+        if failure:
+            raise ParserFailure(f"Invalid Excel file format: {failure['error_message']}")
+    elif file_type == "pdf":
+        try:
+            validate_pdf_file(
+                str(file_path), file_identifier=PDF_IDENTIFIER, memory_limit_bytes=limits.pdf_memory_bytes
+            )
+        except PDFParsingError as exc:
+            raise _as_failure(exc) from exc
+    elif file_type == "image":
+        _check_image_type(file_path)
+    elif file_type == "docx":
+        try:
+            docx.Document(str(file_path))
+        except Exception as exc:
+            raise ParserFailure(f"Invalid DOCX file format: {exc}") from exc
+    elif file_type == "zip" and not zipfile.is_zipfile(file_path):
+        raise ParserFailure("File is not a valid ZIP archive")

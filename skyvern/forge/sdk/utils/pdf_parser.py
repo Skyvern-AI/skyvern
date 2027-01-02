@@ -376,7 +376,7 @@ def extract_pdf_file(
         )
 
         fallback_errors: dict[str, str] = {}
-        stopped_by: Exception | None = None
+        last_error: Exception | None = None
         for fallback, fallback_page_texts in fallbacks:
             try:
                 # Only text averaging over 8 characters a token, such as long runs of one symbol, stops at this limit
@@ -463,9 +463,9 @@ def extract_pdf_file(
                 return extracted_text
 
             except Exception as fallback_error:
+                last_error = fallback_error
                 fallback_errors[fallback] = str(fallback_error)
                 if _stops_fallback(fallback, fallback_error):
-                    stopped_by = fallback_error
                     break
                 if fallback == fallbacks[-1][0]:
                     break
@@ -488,9 +488,7 @@ def extract_pdf_file(
             pypdf_error=str(pypdf_error),
             pdfplumber_error=pdfplumber_error,
         )
-        if stopped_by is not None:
-            raise parsing_error from stopped_by
-        raise parsing_error
+        raise parsing_error from last_error
 
 
 def extract_docx_file(
@@ -594,7 +592,7 @@ def validate_pdf_file(
         )
 
         fallback_errors: dict[str, str] = {}
-        stopped_by = None
+        last_error: Exception | None = None
         for fallback, fallback_page_count in fallbacks:
             try:
                 _run_parser_child(
@@ -606,9 +604,9 @@ def validate_pdf_file(
                     memory_limit_bytes=memory_limit_bytes,
                 )
             except Exception as fallback_error:
+                last_error = fallback_error
                 fallback_errors[fallback] = str(fallback_error)
                 if _stops_fallback(fallback, fallback_error):
-                    stopped_by = fallback_error
                     break
                 continue
             LOG.info(
@@ -631,9 +629,7 @@ def validate_pdf_file(
             pypdf_error=str(pypdf_error),
             pdfplumber_error=pdfplumber_error,
         )
-        if stopped_by is not None:
-            raise parsing_error from stopped_by
-        raise parsing_error
+        raise parsing_error from last_error
 
 
 def _render_pdf_pages(
