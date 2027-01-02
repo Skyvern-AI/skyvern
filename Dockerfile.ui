@@ -1,5 +1,6 @@
 # Stage 1: Build frontend assets
-FROM node:24.14-slim AS builder
+# Keep the Node version of both stages equal to .nvmrc.
+FROM node:24.22.1-slim@sha256:be8204d4bd327363357f532187b752ff62759c31bedf98e9e18fc08c9cbd605c AS builder
 
 WORKDIR /app
 
@@ -37,7 +38,7 @@ ENV NODE_OPTIONS=--max-old-space-size=4096
 RUN npm run build
 
 # Stage 2: Runtime image (only built assets + servers)
-FROM node:24.14-slim
+FROM node:24.22.1-slim@sha256:be8204d4bd327363357f532187b752ff62759c31bedf98e9e18fc08c9cbd605c
 
 # Install tini for proper signal handling and zombie reaping
 RUN apt-get update && apt-get install -y --no-install-recommends tini && rm -rf /var/lib/apt/lists/*
