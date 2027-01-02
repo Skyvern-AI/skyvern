@@ -90,7 +90,6 @@ from skyvern.forge.taskv3.loop import (
     UnsavedDownloads,
     UnseenPageText,
     UntoldDownloads,
-    VerificationBlocker,
     make_finish_tool,
     run_agent_tool_loop,
     set_request_record_on_error,
@@ -472,7 +471,6 @@ async def run_task_v3_agent_loop(
     completion_gate: CompletionGate | None = None,
     blank_tab: BlankTabRead | None = None,
     staged_downloads: set[str] | None = None,
-    verification_blocker: VerificationBlocker | None = None,
     initial_navigation_status: int | None = None,
     initial_target_document_check: Callable[[], Awaitable[bool]] | None = None,
     starting_page: StartingPage | None = None,
@@ -743,10 +741,9 @@ async def run_task_v3_agent_loop(
     # run's deadline and cancellation so probing cannot overrun either. Page-free runs never probe.
     activity = ActivityRecency()
     submit_watch = SubmitWatch()
-    # A page-free run has no tool that could trigger a download, nor anything to type a verification code into.
+    # A page-free run has no tool that could trigger a download.
     if page_free:
         download_settle = None
-        verification_blocker = None
     refuse_input_entry = block_type == BlockType.EXTRACTION
     refuse_navigation = block_type == BlockType.VALIDATION
     deadline_at = time.monotonic() + deadline_seconds if deadline_seconds is not None else None
@@ -917,7 +914,6 @@ async def run_task_v3_agent_loop(
         download_settle=download_settle,
         download_wait=download_wait,
         staged_downloads=staged_downloads,
-        verification_blocker=verification_blocker,
         terminate_premise=_terminate_premise if premise_on else None,
         completion_gate=None if page_free else completion_gate,
         blank_tab=blank_tab,
@@ -1149,7 +1145,6 @@ async def run_task_v3_agent_loop(
             activity=activity,
             submit_watch=None if page_free else submit_watch,
             late_request_lines=None if request_record is None else request_record.late_lines,
-            verification_blocker=verification_blocker,
             staged_downloads=staged_downloads,
             opening_read=opening_read,
             passive_reader=functools.partial(_passive_page_read, observe_tool),

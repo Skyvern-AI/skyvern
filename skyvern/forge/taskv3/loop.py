@@ -218,8 +218,6 @@ ToolErrorClass = Literal[
     "invalid_argument",
     "missing_extracted_output",
     "submission_in_flight_hold",
-    "verification_unchecked",
-    "verification_hold",
     "unsettled_page_hold",
     "unseen_text_hold",
     "unseen_answers_hold",
@@ -989,12 +987,6 @@ UnsavedDownloads = Callable[[], Awaitable[dict[str, int]]]
 # Downloads this block began that the browser session refused or was still receiving, as sentences the model was not
 # shown yet, keyed `kind:download`; empty once a file of the block landed.
 UntoldDownloads = Callable[[str], Awaitable[dict[str, str]]]
-# Consulted from finish for EVERY verdict, unlike DownloadSettle: it takes the finish status and
-# gates on state the caller already tracks (e.g. a sign-in link polling budget), not on staged
-# downloads. One callback, because a completed claim made on a blank verification step and a
-# non-complete verdict given up with polling budget still unspent are the same concern seen from two
-# sides; splitting them into two hooks would scatter it.
-VerificationBlocker = Callable[[str], Awaitable[str | None]]
 # The deployment's completion gate, consulted last on finish(completed): False refuses the verdict once, while
 # CompletionGateTerminationError ends the run terminated and StepTerminationError ends it failed.
 CompletionGate = Callable[[], Awaitable[bool]]
@@ -1879,10 +1871,8 @@ FAILURE_EVIDENCE_SETTLE_MAX_SECONDS = 8.0
 FAILURE_EVIDENCE_MIN_DEADLINE_HEADROOM_SECONDS = 60.0
 FAILURE_EVIDENCE_MIN_TOOL_CALLS = 3
 FAILURE_EVIDENCE_MIN_TURNS = 3
-# A verification give-up deferral asks for a BLOCKING poll slice (auth_tools caps one at 120s) on top
-# of that cycle, so the 60s above would let the gate convert an honest failure into the
-# budget-exhausted end it exists to prevent. Not imported from auth_tools: that module imports this one.
-VERIFICATION_GIVEUP_MIN_DEADLINE_HEADROOM_SECONDS = 180.0
+# The retry of a rejected submission refills and resubmits the form, which takes longer than the re-observe above.
+SUBMISSION_RETRY_MIN_DEADLINE_HEADROOM_SECONDS = 180.0
 # An interceptor holds a submission while it retries the site (observed holding one for ~20s).
 SUBMISSION_HELD_WAIT_MAX_SECONDS = 30.0
 SUBMISSION_HELD_POLL_SECONDS = 0.5
@@ -3225,7 +3215,6 @@ def make_finish_tool(
     download_settle: DownloadSettle | None = None,
     download_wait: DownloadWait | None = None,
     staged_downloads: set[str] | None = None,
-    verification_blocker: VerificationBlocker | None = None,
     completion_gate: CompletionGate | None = None,
     blank_tab: BlankTabRead | None = None,
     unseen_text: UnseenPageText | None = None,
@@ -3258,13 +3247,7 @@ def make_finish_tool(
     bounded by `failure_settle_max_seconds`, then a deferral asking the model to re-observe —
     because async submissions and captcha protocols otherwise produce false-negative verdicts.
 
-    `verification_blocker` is the one gate consulted for EVERY verdict: it refuses a completed claim
-    once the sign-in link source terminally failed, and holds a failed OR terminated one while the
-    run is still awaiting a sign-in link it has unspent polling budget for -- a give-up at one 120s slice of
-    a 15-minute budget throws away minutes of waiting the run already owns. The hold is bounded by
-    the callee (the budget shrinks under every productive hold) and refused here without the deadline
-    headroom to fund the blocking poll slice it asks for. Apart from that gate and the submission hold
-    below, terminated is ungated on both sides.
+    Apart from the submission hold below, terminated is ungated on both sides.
 
     `pending_marker` reports the text the page still shows the control in `submit_watch` as in
     flight with, or None. A settled page is not a submitted one -- a submit frozen mid-flight is
@@ -3292,8 +3275,8 @@ def make_finish_tool(
     if still held, holds once on the wait; when it is released later its response can hold once more. The hold asks
     for a re-observe and never implies the response was an acceptance. When the only submission the
     interceptor saw is the site's typed machine rejection, and no submit-shaped action followed the one that sent it,
-    a failed or terminated verdict is held once more, funded like the give-up hold, so the one retry the prompt
-    permits is not left unused; any other record or later submit-shaped action ends that.
+    a failed or terminated verdict is held once more, given time for a refill and resubmit, so the one retry the
+    prompt permits is not left unused; any other record or later submit-shaped action ends that.
 
     `justify_stops` holds once per run, with `activity` and headroom, the first terminated verdict that no hold above
     already held, asking for the source of the stop or a continuation; a failed verdict is never held.
@@ -3592,39 +3575,6 @@ def make_finish_tool(
                     "again. This check holds a finish at most once after each press.",
                     error_class="submission_in_flight_hold",
                 )
-        if verification_blocker is not None and (
-            status == "completed"
-            # A non-complete verdict is only ever HELD, never refused, so unlike the completed side it
-            # must fund the retry it asks for -- and that retry is a blocking poll slice, not just a
-            # re-observe. Absent the accounting to check that (no `activity`), the hold is not
-            # justifiable and the verdict stands.
-            or (
-                activity is not None
-                and _has_hold_headroom(
-                    activity,
-                    deadline_at,
-                    min_deadline_headroom_seconds=VERIFICATION_GIVEUP_MIN_DEADLINE_HEADROOM_SECONDS,
-                )
-            )
-        ):
-            try:
-                verification_message = await verification_blocker(status)
-            except Exception:
-                if status == "completed":
-                    # Fail closed: an exception here must not let a blank verification step read as done.
-                    LOG.warning("taskv3 verification_blocker failed; failing closed", exc_info=True)
-                    return ToolResult.error(
-                        "Could not verify that the sign-in link step completed cleanly; retry "
-                        "finish(status=completed) once verified, or finish with the non-completed "
-                        "status the finish tool's own rule gives this outcome.",
-                        error_class="verification_unchecked",
-                    )
-                # Fail open on the give-up side: the opposite verdict. A broken gate must not trap a
-                # run that wants to end.
-                LOG.warning("taskv3 verification_blocker failed; honoring the verdict", exc_info=True)
-                verification_message = None
-            if verification_message:
-                return ToolResult.error(verification_message, error_class="verification_hold")
         if (
             status == "completed"
             and page_fingerprint is not None
@@ -3786,7 +3736,7 @@ def make_finish_tool(
                     _has_hold_headroom(
                         activity,
                         deadline_at,
-                        min_deadline_headroom_seconds=VERIFICATION_GIVEUP_MIN_DEADLINE_HEADROOM_SECONDS,
+                        min_deadline_headroom_seconds=SUBMISSION_RETRY_MIN_DEADLINE_HEADROOM_SECONDS,
                     )
                     and (activity.action_steps_remaining is None or activity.action_steps_remaining > 0)
                     and (activity.refresh_cycles_remaining is None or activity.refresh_cycles_remaining > 0)
@@ -4845,7 +4795,6 @@ async def run_agent_tool_loop(
     activity: ActivityRecency | None = None,
     submit_watch: SubmitWatch | None = None,
     telemetry_salt: str | None = None,
-    verification_blocker: VerificationBlocker | None = None,
     staged_downloads: set[str] | None = None,
     initial_navigation_status: int | None = None,
     initial_target_document_check: Callable[[], Awaitable[bool]] | None = None,
@@ -5943,6 +5892,9 @@ async def run_agent_tool_loop(
         # the failure was seen may be wrong or mis-reasoned.
         failed_selectors: set[str] = set()
         batch_had_failure = False
+        # Any other failed call leaves the page's fields as they were, so it holds back only a verdict written before
+        # the model read that failure.
+        batch_unread_failure = False
         layer_nudge_due = False
         if unseen_text is not None:
             unseen_text.batch.clear()
@@ -6575,7 +6527,7 @@ async def run_agent_tool_loop(
                 ctx = skyvern_context.current()
                 if ctx is not None and reload_page is not None and ctx.refresh_working_page:
                     batch_had_failure = True
-                if batch_had_failure or batch_entry_unconfirmed:
+                if batch_had_failure or batch_entry_unconfirmed or batch_unread_failure:
                     # A queued verdict predates a failed page call or required refresh, so none of its statuses
                     # is grounded in the state the model would have seen afterward.
                     if ctx is not None and deadline_at is not None and time.monotonic() >= deadline_at:
@@ -6591,6 +6543,9 @@ async def run_agent_tool_loop(
                                 if batch_had_failure
                                 else "skipped: a field in this batch could not confirm the value it was given before "
                                 "this verdict was reached; check that field, then finish"
+                                if batch_entry_unconfirmed
+                                else "skipped: a call queued before this verdict failed; read its answer, then finish with "
+                                "the status you decide on"
                             ),
                         }
                     )
@@ -7448,6 +7403,8 @@ async def run_agent_tool_loop(
                     batch_had_failure = True
                     if call_selector is not None:
                         failed_selectors.add(call_selector)
+                elif not _is_finish(tool_name):
+                    batch_unread_failure = True
 
         # Whatever skipped or refused a finish once a cap tripped — behind the very call that
         # tripped it in the GRANTING batch, behind a failed call or fail-closed blocker on the

@@ -5210,7 +5210,6 @@ class ForgeAgent:
                 open_tabs=lambda: browser_state.list_valid_pages(max_pages=0),
                 staged_downloads=staged_downloads,
                 deadline_seconds=loop_deadline_seconds,
-                verification_blocker=verification_state.block_finish,
                 initial_navigation_status=(
                     start_url_site_error.status
                     if start_url_site_error is not None and await start_url_site_error.is_current()
