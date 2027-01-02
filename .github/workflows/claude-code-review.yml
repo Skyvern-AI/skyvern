@@ -6,16 +6,18 @@ jobs:
   claude-review:
     # Only auto-review PRs from external contributors (not maintainers)
     # This helps community contributors get quick feedback while saving costs
+    # GitHub gives a pull request from a fork no secrets, so Claude cannot run there.
     if: |
-      github.event.pull_request.author_association == 'FIRST_TIME_CONTRIBUTOR' ||
-      github.event.pull_request.author_association == 'FIRST_TIMER' ||
-      github.event.pull_request.author_association == 'NONE'
+      github.event.pull_request.head.repo.full_name == github.repository && (
+        github.event.pull_request.author_association == 'FIRST_TIME_CONTRIBUTOR' ||
+        github.event.pull_request.author_association == 'FIRST_TIMER' ||
+        github.event.pull_request.author_association == 'NONE'
+      )
     runs-on: ubuntu-latest
     permissions:
       contents: read
-      pull-requests: read
+      pull-requests: write # Claude posts the review as a comment
       issues: read
-      id-token: write
     steps:
       - name: Checkout repository
         uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5 # v4
@@ -27,8 +29,14 @@ jobs:
         uses: anthropics/claude-code-action@558b1d6cab4085c7753fe402c10bef0fbb92ac7a # v1.0.165
         with:
           claude_code_oauth_token: ${{ secrets.CLAUDE_CODE_OAUTH_TOKEN }}
+          # The job's own token, so the permissions above are what Claude can do.
+          github_token: ${{ github.token }}
           plugin_marketplaces: 'https://github.com/anthropics/claude-code.git'
           plugins: 'code-review@claude-code-plugins'
           prompt: '/code-review:code-review ${{ github.repository }}/pull/${{ github.event.pull_request.number }}'
+          claude_args: |
+            --disallowed-tools "WebFetch,WebSearch,Edit,Write,NotebookEdit,Bash(git add:*),Bash(git commit:*),Bash(git rm:*),Read(~/.claude/**),Read(~/.config/**),Read(~/.ssh/**),Read(//proc/**),Read(.git/**)"
+            --permission-mode default
+            --setting-sources user
           # See https://github.com/anthropics/claude-code-action/blob/main/docs/usage.md
           # or https://code.claude.com/docs/en/cli-reference for available options

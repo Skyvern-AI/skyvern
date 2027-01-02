@@ -8,14 +8,13 @@ on:
     types: [submitted]
 jobs:
   claude:
-    # Only allow @claude mentions from repository collaborators (not from issue/PR authors who may be external)
+    # Only people with access to this repository can start Claude.
     if: |
       (
         (github.event_name == 'issue_comment' && contains(github.event.comment.body, '@claude')) ||
         (github.event_name == 'pull_request_review_comment' && contains(github.event.comment.body, '@claude')) ||
         (github.event_name == 'pull_request_review' && contains(github.event.review.body, '@claude'))
       ) && (
-        github.event.sender.type == 'Bot' ||
         github.event.comment.author_association == 'OWNER' ||
         github.event.comment.author_association == 'MEMBER' ||
         github.event.comment.author_association == 'COLLABORATOR' ||
@@ -26,9 +25,8 @@ jobs:
     runs-on: ubuntu-latest
     permissions:
       contents: read
-      pull-requests: read
-      issues: read
-      id-token: write
+      pull-requests: write # Claude answers in a comment
+      issues: write
       actions: read # Required for Claude to read CI results on PRs
     steps:
       - name: Checkout repository
@@ -41,14 +39,15 @@ jobs:
         uses: anthropics/claude-code-action@558b1d6cab4085c7753fe402c10bef0fbb92ac7a # v1.0.165
         with:
           claude_code_oauth_token: ${{ secrets.CLAUDE_CODE_OAUTH_TOKEN }}
+          # The job's own token, so the permissions above are what Claude can do.
+          github_token: ${{ github.token }}
           # This is an optional setting that allows Claude to read CI results on PRs
           additional_permissions: |
             actions: read
-
-# Optional: Give a custom prompt to Claude. If this is not specified, Claude will perform the instructions specified in the comment that tagged it.
-# prompt: 'Update the pull request description to include a summary of changes.'
-
-# Optional: Add claude_args to customize behavior and configuration
-# See https://github.com/anthropics/claude-code-action/blob/main/docs/usage.md
-# or https://code.claude.com/docs/en/cli-reference for available options
-# claude_args: '--allowed-tools Bash(gh pr:*)'
+          claude_args: |
+            --allowed-tools "Read,Glob,Grep,Bash(gh pr view:*),Bash(gh pr diff:*),Bash(gh pr checks:*),Bash(gh issue view:*)"
+            --disallowed-tools "WebFetch,WebSearch,Edit,Write,NotebookEdit,Bash(git add:*),Bash(git commit:*),Bash(git rm:*),Read(~/.claude/**),Read(~/.config/**),Read(~/.ssh/**),Read(//proc/**),Read(.git/**)"
+            --permission-mode default
+            --setting-sources user
+            --strict-mcp-config
+            --append-system-prompt "You have read-only access to this repository: you cannot edit files, commit or push. When you are asked for a code change, show it as a diff in your comment."
