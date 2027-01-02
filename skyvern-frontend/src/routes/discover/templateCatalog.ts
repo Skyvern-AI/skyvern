@@ -1,4 +1,9 @@
-import { WorkflowParameterValueType } from "../workflows/types/workflowTypes";
+import type { ParametersState } from "../workflows/editor/types";
+import {
+  WorkflowParameterValueType,
+  type WorkflowApiResponse,
+} from "../workflows/types/workflowTypes";
+import { isSecretInput } from "../workflows/workflowRun/secretMarkers";
 
 type TemplateCategory = "gov" | "lookup" | "finance" | "purchasing" | "forms";
 
@@ -148,7 +153,45 @@ function redactedExample(
   return type === fits ? example : undefined;
 }
 
-/** Whether a Redacted input with this name takes a list. A copy of our agent has the input, but not the example. */
+/** Our agent as it goes into a copy: with the examples, so that the copy runs right away, too. */
+function withRedactedExamples(agent: WorkflowApiResponse): WorkflowApiResponse {
+  const { workflow_permanent_id: id, workflow_definition: definition } = agent;
+  if (!(id in REDACTED_EXAMPLES)) return agent;
+  const parameters = definition.parameters.map((parameter) => {
+    if (parameter.parameter_type !== "workflow" || !isSecretInput(parameter)) {
+      return parameter;
+    }
+    const { key, workflow_parameter_type: type } = parameter;
+    const example = redactedExample(id, key, type);
+    return {
+      ...parameter,
+      default_value: parameter.default_value ?? example ?? null,
+    };
+  });
+  return { ...agent, workflow_definition: { ...definition, parameters } };
+}
+
+/** Whether a Redacted input of a copy still holds the example that came with our agent. */
+function holdsRedactedExample(key: string, value: unknown): boolean {
+  return Object.values(REDACTED_EXAMPLES).some(
+    (examples) =>
+      key in examples &&
+      JSON.stringify(examples[key]) === JSON.stringify(value),
+  );
+}
+
+/** The inputs of a copy that opens somebody's own website: nobody there knows the made-up person of our examples. */
+function withoutRedactedExamples(parameters: ParametersState): ParametersState {
+  return parameters.map((parameter) =>
+    parameter.parameterType === "workflow" &&
+    isSecretInput(parameter) &&
+    holdsRedactedExample(parameter.key, parameter.defaultValue)
+      ? { ...parameter, defaultValue: null }
+      : parameter,
+  );
+}
+
+/** Whether a Redacted input with this name takes a list. A copy of our agent can have the input without the example. */
 function takesList(key: string): boolean {
   return Object.values(REDACTED_EXAMPLES).some((examples) =>
     Array.isArray(examples[key]),
@@ -160,9 +203,12 @@ export {
   TEMPLATE_CATEGORIES,
   categorizeTemplate,
   firstSentence,
+  holdsRedactedExample,
   redactedExample,
   splitTemplateTitle,
   takesList,
   templateRank,
+  withRedactedExamples,
+  withoutRedactedExamples,
 };
 export type { TemplateCategory };

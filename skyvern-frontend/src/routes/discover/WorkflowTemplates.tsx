@@ -15,6 +15,7 @@ import {
   TEMPLATE_CATEGORIES,
   categorizeTemplate,
   templateRank,
+  withRedactedExamples,
   type TemplateCategory,
 } from "./templateCatalog";
 import { cn } from "@/util/utils";
@@ -169,7 +170,9 @@ function WorkflowTemplates({ folderId }: { folderId?: string | null } = {}) {
               if (!plainClick) return;
               event.preventDefault();
               createWorkflow.mutate({
-                ...convert(workflow, { asNewWorkflow: true }),
+                ...convert(withRedactedExamples(workflow), {
+                  asNewWorkflow: true,
+                }),
                 folder_id: folderId,
                 mask_secrets: true,
                 _via: TEMPLATE_VIA,

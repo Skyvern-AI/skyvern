@@ -1,6 +1,8 @@
 import { useWorkflowTitleStore } from "./WorkflowTitleStore";
 import { create } from "zustand";
+import { withoutRedactedExamples } from "@/routes/discover/templateCatalog";
 import { ParametersState } from "@/routes/workflows/editor/types";
+import { opensSamplePage } from "@/routes/workflows/templateGuidance";
 import {
   refuseMutationDuringYamlCommit,
   canInitializeWorkflow,
@@ -31,7 +33,13 @@ const useWorkflowParametersStore = create<WorkflowParametersStore>(
       setParametersFromUser: (parameters) => {
         if (refuseMutationDuringYamlCommit()) return;
         useWorkflowTitleStore.getState().recordEmberGraphEdit();
-        get().setParameters(parameters);
+        // A run that doesn't go through the card would look up our made-up person on the website that somebody just put
+        // in. An agent that never stood on our sample page keeps every value.
+        const leftSamplePage =
+          opensSamplePage(get().parameters) && !opensSamplePage(parameters);
+        get().setParameters(
+          leftSamplePage ? withoutRedactedExamples(parameters) : parameters,
+        );
       },
       setParameters: (parameters: ParametersState, options) => {
         if (

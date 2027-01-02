@@ -10,11 +10,13 @@ import { ToastAction } from "@/components/ui/toast";
 import { toast } from "@/components/ui/use-toast";
 import { useCredentialGetter } from "@/hooks/useCredentialGetter";
 import { useWorkflowStudioEnabled } from "@/hooks/useWorkflowStudioEnabled";
+import { withRedactedExamples } from "@/routes/discover/templateCatalog";
 import { getErrorDetail } from "@/util/getErrorDetail";
 
+import { getInitialParameters } from "../editor/utils";
 import { convert } from "../editor/workflowEditorUtils";
 import { workflowEditorPath } from "../studioNavigation";
-import { TEMPLATE_VIA } from "../templateGuidance";
+import { opensSamplePage, TEMPLATE_VIA } from "../templateGuidance";
 import type {
   WorkflowApiResponse,
   WorkflowParameterSensitivity,
@@ -51,7 +53,12 @@ function withValues(
             sensitivity: [parameter.sensitivity, mark].includes("secret")
               ? "secret"
               : "redacted",
-            default_value: parameter.default_value === "" ? "" : null,
+            // Our example was not typed: unchanged, it goes into the copy.
+            default_value:
+              parameter.default_value === "" ||
+              parameter.default_value === value
+                ? parameter.default_value
+                : null,
           };
         }
         return parameter.key in values
@@ -74,13 +81,14 @@ function inputsOf(agent: WorkflowApiResponse, values: Values): Values {
 // Copies whose first run got no answer, with what it was asked for: it may have started.
 const unansweredRuns = new Map<string, string>();
 
-// A version holds every value, except those of its hidden inputs.
+// A version holds every value, except those that were typed into its hidden inputs.
 function asked(agent: WorkflowApiResponse, values: Values): string {
-  const hidden = agent.workflow_definition.parameters.filter(
-    (parameter) =>
-      parameter.parameter_type === "workflow" && isSecretInput(parameter),
+  const hidden = agent.workflow_definition.parameters.flatMap((parameter) =>
+    parameter.parameter_type === "workflow" && isSecretInput(parameter)
+      ? [values[parameter.key] ?? parameter.default_value]
+      : [],
   );
-  return JSON.stringify([agent.version, hidden.map(({ key }) => values[key])]);
+  return JSON.stringify([agent.version, hidden]);
 }
 
 // The page of a press, and its place in the browser's history: another one may stand there by the time of the answer.
@@ -215,8 +223,13 @@ export function useRunReadyMadeAgent() {
     pressedOn: string,
     marks: Marks,
   ) => {
+    // Our examples go along only to our sample page, also if somebody left them next to a website of their own.
+    const withoutExamples = withValues(original, values, marks);
+    const agent = opensSamplePage(getInitialParameters(withoutExamples))
+      ? withValues(withRedactedExamples(original), values, marks)
+      : withoutExamples;
     await createCopy({
-      ...convert(withValues(original, values, marks), { asNewWorkflow: true }),
+      ...convert(agent, { asNewWorkflow: true }),
       mask_secrets: true,
       _save: async (yaml) => {
         const client = await getClient(credentialGetter, "sans-api-v1");
