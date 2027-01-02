@@ -34,7 +34,7 @@ from skyvern.exceptions import (
     ScriptTerminationException,
 )
 from skyvern.forge import app as forge_app
-from skyvern.forge.agent_functions import AgentFunction, CodeBlockPageOpener
+from skyvern.forge.agent_functions import AgentFunction
 from skyvern.forge.sdk.api.files import classify_download_visibility, observe_download_dir
 from skyvern.forge.sdk.artifact.models import ArtifactType
 from skyvern.forge.sdk.artifact.storage import s3 as s3_module
@@ -165,14 +165,12 @@ def _wire_secure_runner(
     *,
     output: dict,
     on_execute: Callable[[], None] | None = None,
-    downgrade: bool = False,
     download_operation_invoked: bool = False,
     download_operation_outcome: str | None = None,
 ) -> None:
     """Route execute() down the secure sidecar arm, whose returned payload is what the host binds.
 
-    ``downgrade`` returns no result from the override, the one way the runner arm falls through to
-    inline execution. ``download_operation_outcome`` stamps the receipt's brokered-claim outcome
+    ``download_operation_outcome`` stamps the receipt's brokered-claim outcome
     (``returned_unproven`` / ``returned_proven`` / ``raised``); ``download_operation_invoked`` with no
     outcome models an old producer whose receipt carries presence but no verdict-arming state."""
     block_result = BlockResult(
@@ -188,11 +186,9 @@ def _wire_secure_runner(
         else None
     )
 
-    async def _execute_override(**kwargs: object) -> SimpleNamespace | None:
+    async def _execute_override(**kwargs: object) -> SimpleNamespace:
         if on_execute is not None:
             on_execute()
-        if downgrade:
-            return None
         return SimpleNamespace(
             block_result=block_result,
             failure=None,
@@ -842,9 +838,7 @@ async def test_a_setup_failure_stops_the_block_download_log_listening(
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize(
-    "download_during", [None, "baseline-read", "secure-attempt"], ids=["alone", "baseline-read", "secure-attempt"]
-)
+@pytest.mark.parametrize("download_during", [None, "baseline-read"], ids=["alone", "baseline-read"])
 async def test_an_inline_session_block_uploads_the_download_it_claimed_from_the_registered_artifact(
     monkeypatch: pytest.MonkeyPatch, _isolated_download_path: str, download_during: str | None
 ) -> None:
@@ -866,7 +860,7 @@ async def test_an_inline_session_block_uploads_the_download_it_claimed_from_the_
             page.start_download("certificate (1).pdf")
         return registrations[-1]
 
-    fake_app = _fake_storage_app(monkeypatch, save=AsyncMock(), get=AsyncMock(side_effect=read_registrations))
+    _fake_storage_app(monkeypatch, save=AsyncMock(), get=AsyncMock(side_effect=read_registrations))
     _wire_block_runtime(monkeypatch)
     monkeypatch.setattr(
         code_block_authorized_files,
@@ -922,19 +916,6 @@ async def test_an_inline_session_block_uploads_the_download_it_claimed_from_the_
             registrations.append([registered_row])
 
     page = SessionPage()
-    if download_during == "secure-attempt":
-
-        async def secure_attempt_then_downgrade(
-            *, open_root_page: CodeBlockPageOpener | None = None, **_: object
-        ) -> None:
-            # A cold run's secure code reaches its page only through the opener, which starts the download log.
-            if open_root_page is not None:
-                await open_root_page(None)
-            page.start_download("certificate (1).pdf")
-            return None
-
-        fake_app.AGENT_FUNCTION.should_use_codeblock_runner = AsyncMock(return_value=True)
-        fake_app.AGENT_FUNCTION.execute_code_block_override = secure_attempt_then_downgrade
     monkeypatch.setattr(
         CodeBlock,
         "get_or_create_browser_state",
@@ -1216,45 +1197,6 @@ async def test_secure_runner_download_intent_is_counted_too(
     assert len(events) == 1
     assert events[0]["engine"] == "secure_runner"
     assert result.success is True
-
-
-@pytest.mark.asyncio
-async def test_downgraded_secure_runner_hands_inline_an_inline_labelled_evidence_probe(
-    monkeypatch: pytest.MonkeyPatch, _isolated_download_path: str
-) -> None:
-    """A runner that declines leaves the block running inline, so the probe it handed on must
-    register under the engine that actually executed."""
-    skyvern_context.set(SkyvernContext(organization_id="o_1", workflow_run_id="wr_1", run_id="wr_1"))
-
-    _fake_storage_app(monkeypatch, save=AsyncMock(), get=AsyncMock(return_value=[]))
-    _wire_block_runtime(monkeypatch)
-    _wire_secure_runner(monkeypatch, output={"downloaded_files": []}, downgrade=True)
-
-    handed_off: dict[str, object] = {}
-    generate = CodeBlock.generate_async_user_function
-
-    def _spy(self: CodeBlock, *args: object, **kwargs: object) -> object:
-        handed_off["probe"] = kwargs.get("download_evidence")
-        return generate(self, *args, **kwargs)  # type: ignore[arg-type]
-
-    monkeypatch.setattr(CodeBlock, "generate_async_user_function", _spy)
-
-    block = CodeBlock(
-        label="download_invoice",
-        code='return {"downloaded_files": []}',
-        output_parameter=_output_parameter("code_out"),
-    )
-    await block.execute(workflow_run_id="wr_1", workflow_run_block_id="", organization_id="o_1")
-
-    probe = handed_off["probe"]
-    assert callable(probe)
-    with capture_logs() as logs:
-        await probe()
-
-    engines = [
-        entry.get("engine") for entry in logs if entry.get("event") == "codeblock.download_registration_visibility"
-    ]
-    assert engines == ["inline"]
 
 
 @pytest.mark.asyncio

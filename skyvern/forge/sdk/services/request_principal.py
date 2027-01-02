@@ -2,7 +2,7 @@ import asyncio
 import hashlib
 from collections.abc import Awaitable, Callable, Mapping
 from contextvars import ContextVar
-from dataclasses import dataclass, replace
+from dataclasses import dataclass, field, replace
 from enum import StrEnum
 from typing import Literal
 from urllib.parse import quote, unquote
@@ -80,6 +80,8 @@ class APIKeyAuthProfile:
     scopes: frozenset[str] = frozenset()
     workflow_folder_grants: frozenset[str] = frozenset()
     reach: Literal["organization", "folders"] | None = None
+    # A label for the audit log. It never decides what a key may do, so a new name doesn't refuse a cached key.
+    name: str | None = field(default=None, compare=False)
 
 
 @dataclass(frozen=True)
@@ -101,6 +103,7 @@ class RequestPrincipal:
     api_key_reach: Literal["organization", "folders"] | None = None
     # Rebuilt from stored ids for work nobody is present for, such as a run group check-back's turn.
     unattended: bool = False
+    api_key_name: str | None = None
 
 
 _SCOPED_API_KEY_ACTOR_PREFIX = "scoped_api_key:"
@@ -331,6 +334,7 @@ def _build_request_principal(
         api_key_scopes=api_key_profile.scopes if api_key_profile else frozenset(),
         api_key_folder_grants=api_key_profile.workflow_folder_grants if api_key_profile else frozenset(),
         api_key_reach=api_key_profile.reach if api_key_profile else None,
+        api_key_name=api_key_profile.name if api_key_profile else None,
     )
 
 

@@ -155,6 +155,7 @@ if TYPE_CHECKING:
     from fastapi import Request
     from playwright.async_api import BrowserContext, Playwright
     from sqlalchemy.ext.asyncio import AsyncSession
+    from starlette.requests import HTTPConnection
 
     from skyvern.forge.sdk.db.enums import WorkflowRunTriggerType
     from skyvern.forge.sdk.db.models import FolderModel, WorkflowRunModel
@@ -1755,6 +1756,7 @@ class AgentFunction:
         action: str | None,
         resource: Mapping[str, object],
         reads: RequestReads,
+        client_ip: str | None = None,
     ) -> None:
         """Called after a request's handler returns; OSS has no customer audit store, so it records nothing."""
         return None
@@ -2398,11 +2400,10 @@ class AgentFunction:
         authored_code: str | None = None,
         open_root_page: CodeBlockPageOpener | None = None,
     ) -> CodeBlockEngineResult | None:
-        """Run a CodeBlock through the secure runner, or return None for legacy.
+        """Run a CodeBlock through the secure runner.
 
-        OSS no-op returns None so callers fall through to in-process execution. Cloud
-        overrides to dispatch to the runner. Callers must gate on
-        should_use_codeblock_runner first.
+        Callers must gate on should_use_codeblock_runner first. Once the runner is selected,
+        None means that it returned no result, and the block fails.
         """
         return None
 
@@ -4991,6 +4992,15 @@ class AgentFunction:
         fern_language: str | None = None,
     ) -> None:
         """Fired after an API key is successfully validated. Overrides must be best-effort."""
+        return
+
+    def request_client_ip(self, connection: HTTPConnection) -> str | None:
+        """The client address a trusted load balancer added to the request; None where the caller could have chosen it."""
+        return None
+
+    def on_api_key_request(self, organization_id: str, token_id: str, client_ip: str) -> None:
+        """Fired on the request path of every HTTP request an API key made through a load balancer, cached keys
+        included. Overrides must not block."""
         return
 
     async def on_integration_connected(
