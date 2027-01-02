@@ -3,14 +3,10 @@ from typing import Any, Sequence
 
 
 async def collect(tasks: Sequence[asyncio.Task]) -> list[Any]:
-    """
-    An alternative to 'gather'.
+    """Return results in input order, cancelling pending tasks if one fails."""
 
-    Waits for the first task to complete or fail, cancels others, and propagates
-    the first exception.
-
-    Returns the results of all tasks (if all tasks succeed).
-    """
+    if not tasks:
+        return []
 
     done, pending = await asyncio.wait(tasks, return_when=asyncio.FIRST_EXCEPTION)
 
@@ -24,4 +20,4 @@ async def collect(tasks: Sequence[asyncio.Task]) -> list[Any]:
         if exc:
             raise exc
 
-    return [task.result() for task in done]
+    return [task.result() for task in tasks]
