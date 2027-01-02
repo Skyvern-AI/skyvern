@@ -567,12 +567,25 @@ plain value only, such as text or a number. The block fails before it runs when 
 reference adds code.
 
 On Skyvern Cloud, the code and everything its `{{ }}` references fill in are limited to
-6 MiB together. Above that the block fails before it runs, and the failure reason reads
+6 MiB together, not counting the large values that Skyvern moves into inputs (see below).
+Above that the block fails before it runs, and the failure reason reads
 **The data that is filled into this code step is too large (over 6 MB). Give it to the
 step as an input instead.** Code under the limit can still run out of memory; from 1 MiB
 of code on, that failure reads **The data that is filled into this code step is too
 large for its memory. Give it to the step as an input instead.** Pass a large table or a
 long text to the block as an input rather than through a reference in the code.
+
+Once the filled-in code passes 1 Mi characters, Skyvern moves the large values out of it by
+itself. Each filled-in value of 64 Ki characters or more becomes an input of the block,
+named `filled_in_value_1`, `filled_in_value_2` and so on, and only that name stays in the
+code. On Skyvern Cloud, a moved value counts toward the 100 MiB that a block's inputs may take
+together, not toward the 6 MiB above, so a block can fill in far more than 6 MiB of data. A value moves
+only where the block then works on exactly the same data. It stays in the code when JSON
+reads it differently than Python does (a tuple, `true` or `null` from a single `| tojson`,
+a table with numbers as keys, or text with spaces around it), when its name would not stand
+on its own (inside a longer name, a text or an f-string), or when the code reads a list or
+a table more than once, in a function or in a loop. Whatever stays counts toward the 6 MiB
+as before.
 
 For one-time codes, use `await login_credential.otp()`, the supported pattern
 across both execution paths. Do not rely on `.totp` or the top-level `otp(...)`
