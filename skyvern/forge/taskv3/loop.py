@@ -199,6 +199,8 @@ ToolErrorClass = Literal[
     # The pick was clicked: the field read back something else, or could not be read back at all.
     "did_not_commit",
     "commit_unread",
+    # An item with the clicked row's label was at the field before the click and is gone after it.
+    "item_gone",
     "commit_reverted",
     "close_hid_field",
     # `solve_captcha`: the page was unavailable, the solve timed out or raised, or a challenge stayed on the page.
@@ -447,6 +449,7 @@ class _LayerEpisode:
 # lives in target_label.py; this module only carries the two raw values from probe to `RoundAction`.
 TARGET_LABEL_DATA_KEY = "target_label"
 # The option text a click on a menu row, or a native select, committed (page text: never on the call record).
+# Empty when that click took an item with this text off the page, or the row's own state back: no pick.
 PICKED_OPTION_DATA_KEY = "picked_option"
 # A list the control opened but could not settle a row in: the list stays open for a pick.
 OPENED_LIST_ERROR_CLASSES = frozenset({"list_no_match", "list_unread", "list_ambiguous", "identical_rows"})
@@ -5330,7 +5333,7 @@ async def run_agent_tool_loop(
         # A picked row belongs to the control that opened its list: neither the row, however the click named it, nor a
         # search typed inside the list replaces that control.
         opened = clicked or result.error_class in OPENED_LIST_ERROR_CLASSES
-        if opened and not picked and selector and "data-tv3-menu=" not in selector:
+        if opened and PICKED_OPTION_DATA_KEY not in data and selector and "data-tv3-menu=" not in selector:
             st.last_opener = selector
         filled = st.last_opener if picked else selector
         entered = tool_name in FILL_TOOLS and args.get("text") != ""

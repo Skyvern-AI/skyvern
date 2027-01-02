@@ -1249,6 +1249,8 @@ class _ObservedRow(TypedDict):
     host: str
     # The row's list hangs directly under the live list's stamped parent.
     beside_offers: bool
+    # An item with the label was at the field before the click and none is there now.
+    gone: bool
     # Not a row: only the field's label shows the value, with the field's list "open" or "closed".
     label_only: str
     value_facts: str
@@ -1375,7 +1377,8 @@ def _log_committed_pick(
         committed_matches_row=_exact_tier_key(row) == _exact_tier_key(value),
         row_names_value=_label_names_value(row, value),
         tier=tier.value if tier is not None else None,
-        observed_row=seen is not None and not seen["label_only"],
+        observed_row=seen is not None and not seen["label_only"] and not seen["gone"],
+        item_gone=seen is not None and seen["gone"],
         label_only=seen["label_only"] if seen is not None else "",
     )
 
@@ -2278,7 +2281,7 @@ _VIS_ROWS_JS = (
     ].join('|');
   };
   // Fixed-arity on purpose: every component is one attribute of the row itself, so a row that
-  // restructures cannot change this string, and only being picked can.
+  // restructures cannot change this string, and only being picked can. `_turned_off` reads the parts by position.
   const selState = (el) => {
     return [
       el.getAttribute('aria-checked'), el.getAttribute('aria-selected'), el.getAttribute('aria-pressed'),
@@ -2291,6 +2294,7 @@ _VIS_ROWS_JS = (
     return {
       optState: parts.map(state).join('#'),
       optSel: parts.map(selState).join('#'),
+      optMulti: composedClosest(pick.row, '[aria-multiselectable="true"]') !== null,
       optKids: sum(flatChildCount),
       optH: sum((el) => Math.round(el.getBoundingClientRect().height)),
       optVis: sum(_visRows),
@@ -5974,6 +5978,49 @@ _FIELD_OWN_STATE_FN_JS = (
     }
     return false;
   };
+  // The items under `scopes` that show `want` beside a button of their own, as a chosen answer with its remove button
+  // does: the first part of the page above the button that draws text. An offered row is none, nor is typed text.
+  const itemsNamed = (scopes, want) => {
+    const items = new Set();
+    const climbed = new Set();
+    for (const scope of scopes) {
+      for (const button of flatQueryAll(scope, 'button,[role="button"]')) {
+        let n = drawnUp(button);
+        while (n && !climbed.has(n) && (n.localName === 'slot' || !textRuns(n, null).length)) {
+          climbed.add(n);
+          n = drawnUp(n);
+        }
+        if (!n || climbed.has(n)) continue;
+        climbed.add(n);
+        const item = n.nodeType === 11 ? n.host : n;
+        if (textRuns(n, null).join(' ') === want && visible(item) && !composedClosest(item, OFFER_TAGS)
+          && !item.isContentEditable && !flatQueryAll(item, '[contenteditable]:not([contenteditable="false" i])').length) items.add(item);
+      }
+    }
+    return [...items];
+  };
+  // An item that leaves the screen with the closing list was not removed. So each one is kept with the smallest part of
+  // the page that holds both it and an offered row, and is gone only while such a part is still shown.
+  const keepItems = (items) => {
+    const holdsOffer = new Set();
+    for (const row of pQSA(OFFER_TAGS).filter(visible)) for (let n = row; n; n = drawnUp(n)) holdsOffer.add(n);
+    window.__tv3_items = [];
+    for (const item of items) {
+      let box = item;
+      // A slot has no box of its own, so the part that draws it stands in.
+      while (box && (!holdsOffer.has(box) || box.localName === 'slot')) box = drawnUp(box);
+      if (box && box !== item && !composedClosest(box, OFFER_TAGS)) window.__tv3_items.push([item, box.nodeType === 11 ? box.host : box]);
+    }
+    return window.__tv3_items.length > 0;
+  };
+  // The list's stamps and the field's scopes can change on the click, so a kept item is also asked for itself.
+  const itemsLeft = (scopes, want) => {
+    const kept = window.__tv3_items || [];
+    // A part whose content is all positioned has no height of its own.
+    const shown = (n) => n.isConnected && (visible(n) || flatQueryAll(n, '*').some(visible));
+    return kept.some(([, box]) => shown(box)) && !itemsNamed(scopes, want).length
+      && !kept.some(([item]) => shown(item) && textRuns(item.shadowRoot || item, null).join(' ') === want);
+  };
   // The scopes are read over the flat tree. A chip is the field's own only when it is not a tag row (a list of recent
   // picks draws the same shape), sits in one of the field's roots, and with `strict` (the pre-act no-op) passes
   // chipProvablyOwned; the rest are rows the field's container shows, never a commit. A chip under a caption in its
@@ -6088,7 +6135,7 @@ _SEMANTIC_COMMIT_STATE_JS = (
     markLiveParents(el);
     pQSA('[data-tv3-prerow]').forEach((e) => e.removeAttribute('data-tv3-prerow'));
     for (const f of chipReads(el, false)) if (!f.owned && f.label === want) f.node.setAttribute('data-tv3-prerow', '1');
-    return fieldOwnSources(el, want, true);
+    return [...fieldOwnSources(el, want, true), ...(keepItems(itemsNamed(ownFieldScopes(el), want)) ? ['item'] : [])];
   }
   if (!el || !want) return { committed: false };
   if (el.tagName === 'SELECT') return { committed: false };
@@ -6130,8 +6177,27 @@ _OWN_CHIPS_JS = (
   if (!el) return null;
   // A popup the field declares is its list, whatever its role; while it is on screen no chip counts as held.
   if (arg.strict === true && declaredTargets(el).some((t) => !pContains(t, el) && visible(t))) return null;
-  if (typeof arg.observe === 'string') return observedRows(el, ownNrm(arg.observe));
+  if (typeof arg.observe === 'string') {
+    const want = ownNrm(arg.observe);
+    return { rows: observedRows(el, want), gone: itemsLeft(ownFieldScopes(el), want) };
+  }
   return ownChipLabels(el, arg.strict === true);
+}"""
+)
+
+# 'shown' when the page shows an item with the label of the row about to be clicked and, with `after`, 'gone'
+# when that item has left; else ''. A click on a row names no field, so the whole page is read.
+_PAGE_ITEM_JS = (
+    r"""(arg) => {"""
+    + _PIERCED_QUERY_JS
+    + _ROW_SEMANTICS_JS
+    + _OWN_FIELD_SCOPES_FN_JS
+    + _OWN_COMMITTED_SURFACE_FN_JS
+    + _FIELD_OWN_STATE_FN_JS
+    + r"""
+  const want = ownNrm(arg.label);
+  if (arg.after) return itemsLeft([document.body], want) ? 'gone' : '';
+  return want && keepItems(itemsNamed([document.body], want)) ? 'shown' : '';
 }"""
 )
 
@@ -11755,6 +11821,7 @@ _MENU_AFTER_JS = (
   try { target = pQS(clicked) || (arg.el && arg.el.isConnected ? arg.el : null); } catch (e) { target = (arg.el && arg.el.isConnected ? arg.el : null); }
   let optState = '';
   let optSel = '';
+  let optMulti = false;
   let optKids = -1;
   let optH = -1;
   let optVis = -1;
@@ -11764,7 +11831,7 @@ _MENU_AFTER_JS = (
     && vis(held.row)
     ? { leaf: held.leaf, row: held.row }
     : menuPickOf(rows, target, LANDING_OUTSIDE);
-  if (pick) ({ optState, optSel, optKids, optH, optVis } = pickState(pick));
+  if (pick) ({ optState, optSel, optMulti, optKids, optH, optVis } = pickState(pick));
   // With no recorded click, an unreadable estimate cannot confirm the name.
   let withheld = false;
   let estUnsure = false;
@@ -11780,7 +11847,7 @@ _MENU_AFTER_JS = (
     const now = estNow ? menuPickOf(held.leaves, held.target, estNow) : null;
     estUnsure = !now || now.leaf !== held.leaf;
   }
-  return { stillOpen, optState, optSel, optKids, optH, optVis, withheld, estUnsure };
+  return { stillOpen, optState, optSel, optMulti, optKids, optH, optVis, withheld, estUnsure };
 }"""
 )
 
@@ -15525,6 +15592,8 @@ async (__tv3TextArgs) => {
   // The state the record reports for a control, computed once and used by both the record below and
   // the off-viewport gate. Asked in one place on purpose: two enumerations of "carries state" drift,
   // and the gate's copy drifting is a silently dropped control.
+  const _holdsButton = (scope) => _qsaIn(scope, 'button,[role="button"]').length > 0
+    || [scope, ..._qsaIn(scope, '*')].some((n) => { const sr = _openShadowOf(n); return !!sr && _holdsButton(sr); });
   const _stateFields = (el) => {
     const out = {};
     const role = el.getAttribute('role');
@@ -15543,7 +15612,10 @@ async (__tv3TextArgs) => {
     const toggle = _toggleState(el);
     if ('checked' in toggle) out.checked = toggle.checked;
     const selected = el.getAttribute('aria-selected');
-    if ((role === 'tab' || role === 'option') && (selected === 'true' || selected === 'false')) out.selected = selected === 'true';
+    // Components draw a chosen answer as an option with its own remove button and leave aria-selected at "false" on it,
+    // so that "false" says nothing about whether the answer is chosen.
+    const tag = role === 'option' && selected === 'false' && _holdsButton(el);
+    if (!tag && (role === 'tab' || role === 'option') && (selected === 'true' || selected === 'false')) out.selected = selected === 'true';
     if (role === 'spinbutton' && !secret) {
       const now = el.getAttribute('aria-valuenow');
       if (now !== null && !out.value) out.value = String(now).slice(0, _RETAIN_WIDTH);
@@ -23846,6 +23918,28 @@ def build_browser_tools(
             menu_pick[PICKED_OPTION_DATA_KEY] = text
             return f"Selected option {text!r}"
 
+        async def _taken_off(text: str, after: dict[str, Any] | None = None) -> str | None:
+            # What shows that the click took a chosen answer off, None when nothing does.
+            if pre.get("optItem") and await _page_item(page, pre.get("optText"), after=True) == "gone":
+                fact = f"Before this click the page showed an item {text!r} outside the list; now it does not."
+            elif after and (turned := _turned_off(pre.get("optSel"), after.get("optSel"), bool(after.get("optMulti")))):
+                fact = f"Its {turned} is no longer true."
+            else:
+                return None
+            menu_pick[PICKED_OPTION_DATA_KEY] = ""
+            return fact
+
+        async def _unmoved_row_note() -> str | None:
+            fact = await _taken_off(opt)
+            return fact and f"Clicked option {opt!r}. {fact}"
+
+        async def _closed_menu_note() -> str:
+            child = await _cascade_child_note()
+            if fact := await _taken_off(opt):
+                did = f"Clicked option {opt!r}"
+                return f"{did}. {fact}\n{child}" if child else f"{did} — the menu closed. {fact}"
+            return child or f"{_selected(opt)} — the menu closed."
+
         def _navigated_pick() -> str:
             # A row click whose landing was never read cannot be confirmed once the page has gone.
             if pre.get("optUnsure"):
@@ -24014,6 +24108,9 @@ def build_browser_tools(
                 # the commit reading and the probe is not worth its page walk -- which is the
                 # ordinary multi-select click.
                 child = await _child_menu_note(bool(after.get("stillOpen"))) if _grew(after) else None
+                if fact := await _taken_off(opt_text, after):
+                    did = f"Clicked option {opt_text!r}"
+                    return f"{did}. {fact}\n{child}" if child else f"{did} — the menu stayed open. {fact}"
                 if not child:
                     return f"{_selected(opt_text)} — its state changed (the menu stayed open).{await _row_now_note()}"
                 # It grew AND opened child rows, so a selection attribute means it did both and
@@ -24032,10 +24129,7 @@ def build_browser_tools(
             if after is not None and after.get("withheld"):
                 return await _unnamed_click_note(after, row_click=True)
             if after is not None and not after.get("stillOpen"):
-                child = await _cascade_child_note()
-                if child:
-                    return child, None
-                return f"{_selected(opt)} — the menu closed.", None
+                return await _closed_menu_note(), None
             if after is not None and _committed_state(after):
                 held, failure = await _state_holds(after.get("optState") or "")
                 if failure == "navigated":
@@ -24044,6 +24138,8 @@ def build_browser_tools(
                     return _unverified("state-hold")
                 if held is not None:
                     return await _state_change_note(opt, held), None
+            if note := await _unmoved_row_note():
+                return note, None
             if pre.get("optLevel") == "row":
                 # A row click is named by its label wherever it lands, unless withheld: only a closed menu or a changed
                 # row is reported, since a pick shown on a part the state does not read is not evidence that it failed.
@@ -24058,10 +24154,7 @@ def build_browser_tools(
                     return _navigated_pick(), None
                 return _unverified("post-click" if after is None else "settle")
             if not settled.get("stillOpen"):
-                child = await _cascade_child_note()
-                if child:
-                    return child, None
-                return f"{_selected(opt)} — the menu closed.", None
+                return await _closed_menu_note(), None
             if _committed_state(settled):
                 held, failure = await _state_holds(settled.get("optState") or "")
                 if failure == "navigated":
@@ -24072,9 +24165,8 @@ def build_browser_tools(
                     return await _state_change_note(opt, held), None
             # No-commit evidence is already established: a crash of this last informational probe must
             # not fall through to the caller's fail-open bare ok (_child_menu_note swallows).
-            late_child = await _child_menu_note(bool(settled.get("stillOpen")))
-            if late_child:
-                return late_child, None
+            if note := await _unmoved_row_note() or await _child_menu_note(bool(settled.get("stillOpen"))):
+                return note, None
             return None, (
                 f"clicked option {opt!r} ({selector}) but the selection did not commit — the menu is "
                 "still open and unchanged. Do not repeat this click; re-observe and try a different "
@@ -24098,6 +24190,23 @@ def build_browser_tools(
         if isinstance(found, dict) and found.get("count"):
             return _menu_note(found, selector), None
         return None, None
+
+    async def _page_item(page: Any, label: Any, *, after: bool) -> str:
+        try:
+            return str(await page.evaluate(_PAGE_ITEM_JS, {"label": str(label or ""), "after": after}))
+        except Exception as exc:
+            LOG.info("taskv3 page item read failed", after=after, error_type=type(exc).__name__)
+            return ""
+
+    def _turned_off(before: object, after: object, multi: bool) -> str | None:
+        # The selection attribute of the clicked row that the click took from true to false or off the row. Outside a
+        # list that declares several answers, aria-selected can mark the highlighted row, so it proves nothing there.
+        was, now = ([v == "true" for v in re.split(r"[|#]", str(read or ""))] for read in (before, after))
+        changed = [i % 3 for i, pair in enumerate(zip(was, now)) if pair == (True, False)]
+        if len(was) != len(now) or (False, True) in zip(was, now):
+            return None
+        names = ("aria-checked", "aria-selected", "aria-pressed")
+        return next((names[i] for i in changed if multi or names[i] != "aria-selected"), None)
 
     async def _rows_unlisted(page: Any, selector: str) -> bool:
         try:
@@ -24355,6 +24464,11 @@ def build_browser_tools(
                             pre[key] = hovered[key]
             except Exception:
                 pass
+            # A row that read "false" was no chosen answer, so an item that leaves with this click is no removal.
+            row_reads = re.split(r"[|#]", str(pre.get("optSel") or ""))
+            pre["optItem"] = ("true" in row_reads or "false" not in row_reads) and (
+                await _page_item(page, pre.get("optText"), after=False) == "shown"
+            )
         url_before = await _url(page)
         # The TAB's url, captured alongside the realm's. The two are the same for a main-frame click and
         # diverge for a frame-owned one, and they answer different questions: the realm's url tells the
@@ -25496,13 +25610,15 @@ def build_browser_tools(
         return _exact_tier_key(value) in {_exact_tier_key(c) for c in chips or []}
 
     async def _field_own_baseline(page: Any, selector: str, value: str) -> list[str] | None:
-        # Which of the field's own sources show `value` just before a click; None when unread.
+        # Which of the field's own sources show `value` just before a click, plus "item" when an item at the field names
+        # it (never a source, only what `_observed_row` compares); None when unread.
         try:
             read = await page.evaluate(
                 _SEMANTIC_COMMIT_STATE_JS,
                 {**(await _probe_arg(page, selector)), "intended": value, "baseline": True},
             )
-        except Exception:
+        except Exception as exc:
+            LOG.info("taskv3 field baseline read failed", error_type=type(exc).__name__)
             return None
         return [str(v) for v in read if isinstance(v, str)] if isinstance(read, list) else None
 
@@ -25552,23 +25668,35 @@ def build_browser_tools(
         if label_only:
             facts = await _value_facts(page, selector, pre_value, pre_hidden)
             nothing = _ObservedRow(
-                caption="", role="", list="", host="", beside_offers=False, label_only=label_only, value_facts=facts
+                caption="",
+                role="",
+                list="",
+                host="",
+                beside_offers=False,
+                gone=False,
+                label_only=label_only,
+                value_facts=facts,
             )
         if pre_held is None:
             return nothing
         try:
-            rows = await page.evaluate(_OWN_CHIPS_JS, {**(await _probe_arg(page, selector)), "observe": label})
+            read = await page.evaluate(_OWN_CHIPS_JS, {**(await _probe_arg(page, selector)), "observe": label})
         except Exception:
             return nothing
-        if not isinstance(rows, list) or not rows or not isinstance(rows[0], dict):
+        if not isinstance(read, dict):
             return nothing
-        r = rows[0]
+        gone = "item" in pre_held and read.get("gone") is True
+        rows = read.get("rows")
+        r = {} if gone else rows[0] if isinstance(rows, list) and rows else None
+        if not isinstance(r, dict):
+            return nothing
         return _ObservedRow(
             caption=str(r.get("caption") or ""),
             role=str(r.get("role") or ""),
             list=str(r.get("list") or ""),
             host=str(r.get("host") or ""),
             beside_offers=r.get("beside_offers") is True,
+            gone=gone,
             label_only="",
             value_facts="",
         )
@@ -26454,8 +26582,9 @@ def build_browser_tools(
         )
 
     def _with_earlier_note(result: ToolResult, note: str) -> ToolResult:
-        # That pick may have landed, so every error reply carries the note. The rows on offer stay in the reply.
-        if result.status == "ok":
+        # That pick may have landed, so every error reply carries the note, except one that says an item left on this
+        # click: that is newer than the note. The rows on offer stay in the reply.
+        if result.status == "ok" or result.error_class == "item_gone":
             return result
         LOG.info(
             "taskv3 select missed after an unconfirmed click",
@@ -30640,6 +30769,12 @@ def build_browser_tools(
             return unconfirmed_ok(
                 f"{shows}, and the tool no longer sees its list open. No other part of the field newly shows the pick. "
                 f"{row['value_facts']} The tool cannot tell whether the page saved the pick."
+            )
+        if row["gone"]:
+            return ToolResult.error(
+                f"clicked {_model_text(label, 60)!r} in the field's list. Before this click the field's container "
+                f"showed an item {_model_text(label, 60)!r} outside the list; now it does not.",
+                error_class="item_gone",
             )
         where = f"the list {_model_text(row['list'], 60)!r}" if row["list"] else "the field's container"
         if row["host"]:
