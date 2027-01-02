@@ -234,7 +234,7 @@ def test_an_extraction_only_block_is_told_to_report_absent_data_as_completed_nul
 
     framing = render_block_context(extraction_only, block)
 
-    added = [p for p in framing.split("\n\n") if p.startswith("This block only reads the page")]
+    added = [p for p in framing.split("\n\n") if p.startswith("Earlier blocks own navigating")]
     assert len(added) == 1, added
     assert "null" in added[0]
     assert "status=completed" in added[0]
@@ -251,9 +251,9 @@ def test_an_extraction_only_block_is_told_to_report_absent_data_as_completed_nul
         make_task(now, org, navigation_goal=None, data_extraction_goal="x", task_type=TaskType.validation),
     ]
     for task in out_of_predicate:
-        assert "This block only reads the page" not in render_block_context(task, block)
+        assert "Earlier blocks own navigating" not in render_block_context(task, block)
     # A task block carrying only an extraction goal keeps its fill tools, so it is not told it only reads.
-    assert "This block only reads the page" not in render_block_context(extraction_only, _make_block("blk"))
+    assert "Earlier blocks own navigating" not in render_block_context(extraction_only, _make_block("blk"))
     # A bare task has no workflow to route its nulls, so it gets no block framing at all.
     assert render_block_context(extraction_only, None) == ""
 

@@ -19,7 +19,7 @@ _sym_db = _symbol_database.Default()
 
 
 DESCRIPTOR = _descriptor_pool.Default().AddSerializedFile(
-    b'\n+skyvern/file_parser/proto/file_parser.proto\x12\x16skyvern.file_parser.v1"\xf9\x01\n\nParseStart\x12\x11\n\tfile_name\x18\x01 \x01(\t\x12\x1c\n\x14\x63onfigured_file_type\x18\x02 \x01(\t\x12\x11\n\tworksheet\x18\x03 \x01(\t\x12\x11\n\tforce_ocr\x18\x04 \x01(\x08\x12\x17\n\x0fmax_input_bytes\x18\x05 \x01(\x04\x12\x18\n\x10max_output_bytes\x18\x06 \x01(\x04\x12\x12\n\nmax_tokens\x18\x07 \x01(\r\x12\x19\n\x11max_pdf_ocr_pages\x18\x08 \x01(\r\x12\x18\n\x10pdf_memory_bytes\x18\t \x01(\x04\x12\x18\n\x10pdf_result_bytes\x18\n \x01(\x04"/\n\rTransferChunk\x12\x10\n\x08sequence\x18\x01 \x01(\r\x12\x0c\n\x04\x64\x61ta\x18\x02 \x01(\x0c"G\n\x0bTransferEnd\x12\x13\n\x0b\x63hunk_count\x18\x01 \x01(\r\x12\x13\n\x0btotal_bytes\x18\x02 \x01(\x04\x12\x0e\n\x06sha256\x18\x03 \x01(\x0c"\xba\x01\n\x0cParseRequest\x12\x33\n\x05start\x18\x01 \x01(\x0b\x32".skyvern.file_parser.v1.ParseStartH\x00\x12\x36\n\x05\x63hunk\x18\x02 \x01(\x0b\x32%.skyvern.file_parser.v1.TransferChunkH\x00\x12\x32\n\x03\x65nd\x18\x03 \x01(\x0b\x32#.skyvern.file_parser.v1.TransferEndH\x00\x42\t\n\x07message"s\n\x0bResultStart\x12\x11\n\tfile_type\x18\x01 \x01(\t\x12\x18\n\x10\x64\x65tection_source\x18\x02 \x01(\t\x12\x0c\n\x04kind\x18\x03 \x01(\t\x12\x15\n\rmetadata_json\x18\x04 \x01(\t\x12\x12\n\npart_count\x18\x05 \x01(\r"6\n\tPartStart\x12\r\n\x05index\x18\x01 \x01(\r\x12\x0c\n\x04name\x18\x02 \x01(\t\x12\x0c\n\x04size\x18\x03 \x01(\x04"=\n\x07PartEnd\x12\r\n\x05index\x18\x01 \x01(\r\x12\x13\n\x0b\x63hunk_count\x18\x02 \x01(\r\x12\x0e\n\x06sha256\x18\x03 \x01(\x0c"+\n\nParseError\x12\x0c\n\x04\x63ode\x18\x01 \x01(\t\x12\x0f\n\x07message\x18\x02 \x01(\t" \n\tResultEnd\x12\x13\n\x0btotal_bytes\x18\x01 \x01(\x04"\xdd\x02\n\rParseResponse\x12\x34\n\x05start\x18\x01 \x01(\x0b\x32#.skyvern.file_parser.v1.ResultStartH\x00\x12\x37\n\npart_start\x18\x02 \x01(\x0b\x32!.skyvern.file_parser.v1.PartStartH\x00\x12\x36\n\x05\x63hunk\x18\x03 \x01(\x0b\x32%.skyvern.file_parser.v1.TransferChunkH\x00\x12\x33\n\x08part_end\x18\x04 \x01(\x0b\x32\x1f.skyvern.file_parser.v1.PartEndH\x00\x12\x30\n\x03\x65nd\x18\x05 \x01(\x0b\x32!.skyvern.file_parser.v1.ResultEndH\x00\x12\x33\n\x05\x65rror\x18\x06 \x01(\x0b\x32".skyvern.file_parser.v1.ParseErrorH\x00\x42\t\n\x07message2f\n\nFileParser\x12X\n\x05Parse\x12$.skyvern.file_parser.v1.ParseRequest\x1a%.skyvern.file_parser.v1.ParseResponse(\x01\x30\x01\x62\x06proto3'
+    b'\n+skyvern/file_parser/proto/file_parser.proto\x12\x16skyvern.file_parser.v1"\x9d\x02\n\nParseStart\x12\x11\n\tfile_name\x18\x01 \x01(\t\x12\x1c\n\x14\x63onfigured_file_type\x18\x02 \x01(\t\x12\x11\n\tworksheet\x18\x03 \x01(\t\x12\x11\n\tforce_ocr\x18\x04 \x01(\x08\x12\x17\n\x0fmax_input_bytes\x18\x05 \x01(\x04\x12\x18\n\x10max_output_bytes\x18\x06 \x01(\x04\x12\x12\n\nmax_tokens\x18\x07 \x01(\r\x12\x19\n\x11max_pdf_ocr_pages\x18\x08 \x01(\r\x12\x18\n\x10pdf_memory_bytes\x18\t \x01(\x04\x12\x18\n\x10pdf_result_bytes\x18\n \x01(\x04\x12\x12\n\nfirst_page\x18\x0b \x01(\r\x12\x0e\n\x06\x61s_csv\x18\x0c \x01(\x08"/\n\rTransferChunk\x12\x10\n\x08sequence\x18\x01 \x01(\r\x12\x0c\n\x04\x64\x61ta\x18\x02 \x01(\x0c"G\n\x0bTransferEnd\x12\x13\n\x0b\x63hunk_count\x18\x01 \x01(\r\x12\x13\n\x0btotal_bytes\x18\x02 \x01(\x04\x12\x0e\n\x06sha256\x18\x03 \x01(\x0c"\xba\x01\n\x0cParseRequest\x12\x33\n\x05start\x18\x01 \x01(\x0b\x32".skyvern.file_parser.v1.ParseStartH\x00\x12\x36\n\x05\x63hunk\x18\x02 \x01(\x0b\x32%.skyvern.file_parser.v1.TransferChunkH\x00\x12\x32\n\x03\x65nd\x18\x03 \x01(\x0b\x32#.skyvern.file_parser.v1.TransferEndH\x00\x42\t\n\x07message"s\n\x0bResultStart\x12\x11\n\tfile_type\x18\x01 \x01(\t\x12\x18\n\x10\x64\x65tection_source\x18\x02 \x01(\t\x12\x0c\n\x04kind\x18\x03 \x01(\t\x12\x15\n\rmetadata_json\x18\x04 \x01(\t\x12\x12\n\npart_count\x18\x05 \x01(\r"6\n\tPartStart\x12\r\n\x05index\x18\x01 \x01(\r\x12\x0c\n\x04name\x18\x02 \x01(\t\x12\x0c\n\x04size\x18\x03 \x01(\x04"=\n\x07PartEnd\x12\r\n\x05index\x18\x01 \x01(\r\x12\x13\n\x0b\x63hunk_count\x18\x02 \x01(\r\x12\x0e\n\x06sha256\x18\x03 \x01(\x0c"+\n\nParseError\x12\x0c\n\x04\x63ode\x18\x01 \x01(\t\x12\x0f\n\x07message\x18\x02 \x01(\t" \n\tResultEnd\x12\x13\n\x0btotal_bytes\x18\x01 \x01(\x04"\xdd\x02\n\rParseResponse\x12\x34\n\x05start\x18\x01 \x01(\x0b\x32#.skyvern.file_parser.v1.ResultStartH\x00\x12\x37\n\npart_start\x18\x02 \x01(\x0b\x32!.skyvern.file_parser.v1.PartStartH\x00\x12\x36\n\x05\x63hunk\x18\x03 \x01(\x0b\x32%.skyvern.file_parser.v1.TransferChunkH\x00\x12\x33\n\x08part_end\x18\x04 \x01(\x0b\x32\x1f.skyvern.file_parser.v1.PartEndH\x00\x12\x30\n\x03\x65nd\x18\x05 \x01(\x0b\x32!.skyvern.file_parser.v1.ResultEndH\x00\x12\x33\n\x05\x65rror\x18\x06 \x01(\x0b\x32".skyvern.file_parser.v1.ParseErrorH\x00\x42\t\n\x07message2f\n\nFileParser\x12X\n\x05Parse\x12$.skyvern.file_parser.v1.ParseRequest\x1a%.skyvern.file_parser.v1.ParseResponse(\x01\x30\x01\x62\x06proto3'
 )
 
 _globals = globals()
@@ -28,25 +28,25 @@ _builder.BuildTopDescriptorsAndMessages(DESCRIPTOR, "skyvern.file_parser.proto.f
 if not _descriptor._USE_C_DESCRIPTORS:
     DESCRIPTOR._loaded_options = None
     _globals["_PARSESTART"]._serialized_start = 72
-    _globals["_PARSESTART"]._serialized_end = 321
-    _globals["_TRANSFERCHUNK"]._serialized_start = 323
-    _globals["_TRANSFERCHUNK"]._serialized_end = 370
-    _globals["_TRANSFEREND"]._serialized_start = 372
-    _globals["_TRANSFEREND"]._serialized_end = 443
-    _globals["_PARSEREQUEST"]._serialized_start = 446
-    _globals["_PARSEREQUEST"]._serialized_end = 632
-    _globals["_RESULTSTART"]._serialized_start = 634
-    _globals["_RESULTSTART"]._serialized_end = 749
-    _globals["_PARTSTART"]._serialized_start = 751
-    _globals["_PARTSTART"]._serialized_end = 805
-    _globals["_PARTEND"]._serialized_start = 807
-    _globals["_PARTEND"]._serialized_end = 868
-    _globals["_PARSEERROR"]._serialized_start = 870
-    _globals["_PARSEERROR"]._serialized_end = 913
-    _globals["_RESULTEND"]._serialized_start = 915
-    _globals["_RESULTEND"]._serialized_end = 947
-    _globals["_PARSERESPONSE"]._serialized_start = 950
-    _globals["_PARSERESPONSE"]._serialized_end = 1299
-    _globals["_FILEPARSER"]._serialized_start = 1301
-    _globals["_FILEPARSER"]._serialized_end = 1403
+    _globals["_PARSESTART"]._serialized_end = 357
+    _globals["_TRANSFERCHUNK"]._serialized_start = 359
+    _globals["_TRANSFERCHUNK"]._serialized_end = 406
+    _globals["_TRANSFEREND"]._serialized_start = 408
+    _globals["_TRANSFEREND"]._serialized_end = 479
+    _globals["_PARSEREQUEST"]._serialized_start = 482
+    _globals["_PARSEREQUEST"]._serialized_end = 668
+    _globals["_RESULTSTART"]._serialized_start = 670
+    _globals["_RESULTSTART"]._serialized_end = 785
+    _globals["_PARTSTART"]._serialized_start = 787
+    _globals["_PARTSTART"]._serialized_end = 841
+    _globals["_PARTEND"]._serialized_start = 843
+    _globals["_PARTEND"]._serialized_end = 904
+    _globals["_PARSEERROR"]._serialized_start = 906
+    _globals["_PARSEERROR"]._serialized_end = 949
+    _globals["_RESULTEND"]._serialized_start = 951
+    _globals["_RESULTEND"]._serialized_end = 983
+    _globals["_PARSERESPONSE"]._serialized_start = 986
+    _globals["_PARSERESPONSE"]._serialized_end = 1335
+    _globals["_FILEPARSER"]._serialized_start = 1337
+    _globals["_FILEPARSER"]._serialized_end = 1439
 # @@protoc_insertion_point(module_scope)

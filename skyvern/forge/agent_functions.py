@@ -394,13 +394,16 @@ class EmberOrganizationUsage:
 
 
 RunBrowserCategory = Literal["skyvern_run", "outside_provider"]
+RunProxyKind = Literal["none", "residential", "isp", "custom"]
 
 
 @dataclass(frozen=True)
 class RunBrowserRecord:
-    family: str
+    family: str | None
     # None when this build cannot place the recorded family in either category.
     category: RunBrowserCategory | None
+    # None when the record does not say how the run went out, which is not the same as "none".
+    proxy: RunProxyKind | None = None
 
 
 EMBER_TRIGGERS_UNAVAILABLE = "Triggers are not available in this deployment."
@@ -1274,6 +1277,9 @@ class AgentFunction:
 
     async def get_run_browser_records(self, organization_id: str, run_ids: list[str]) -> dict[str, RunBrowserRecord]:
         return {}
+
+    def saved_runs_without_proxy_go_residential(self) -> bool:
+        return False
 
     async def prepare_gmail_hop_tokens(self, *, workflow_run: WorkflowRun, workflow: Workflow) -> None:
         return None
@@ -2752,7 +2758,7 @@ class AgentFunction:
         return APIKeyAuthProfile("full_org", None, True)
 
     async def resolve_api_key_by_lookup_digest(
-        self, db: AgentDB, organization_id: str, lookup_digest: str
+        self, db: AgentDB, organization_id: str, lookup_digest: str, *, include_revoked: bool = False
     ) -> OrganizationAuthToken | None:
         return None
 
@@ -3460,6 +3466,11 @@ class AgentFunction:
     async def captcha_solving_available(self, organization_id: str | None, url: str | None) -> bool:
         """Whether a captcha on this page could be solved without a person."""
         return False
+
+    async def running_captcha_token_requests(self, page: Page) -> list[float] | None:
+        """How many seconds ago the page made each captcha token request that still runs, longest first. None when the
+        page could not be read."""
+        return []
 
     async def auto_solve_captchas(self, page: Page) -> bool:
         """Proactively detect and solve captchas on the current page.

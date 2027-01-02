@@ -5169,13 +5169,32 @@ def test_only_not_solved_widens_the_wall(
     assert contract.levers == []
 
 
-def test_a_no_proxy_run_never_reports_the_solver_as_available() -> None:
-    """The vendor drops the solver extension on a session with no proxy, so the org-level yes
-    does not describe this run's browser."""
+@pytest.mark.parametrize(
+    ("declared", "session_made_hop", "session_proxy", "org_solver", "run_solver", "author_time_solver"),
+    [
+        (ProxyLocation.NONE, False, ProxyLocation.NONE, True, "unresolved", "unresolved"),
+        (ProxyLocation.RESIDENTIAL, True, ProxyLocation.NONE, True, "unresolved", "available"),
+        (ProxyLocation.NONE, True, None, True, "unresolved", "unresolved"),
+        (ProxyLocation.RESIDENTIAL, True, None, True, "unresolved", "available"),
+        (ProxyLocation.RESIDENTIAL, True, None, False, "unavailable", "unavailable"),
+        (ProxyLocation.NONE, True, ProxyLocation.RESIDENTIAL, True, "available", "unresolved"),
+    ],
+)
+def test_a_runs_levers_describe_the_proxy_it_had(
+    declared: ProxyLocation,
+    session_made_hop: bool,
+    session_proxy: ProxyLocation | None,
+    org_solver: bool,
+    run_solver: str,
+    author_time_solver: str,
+) -> None:
+    """After an edit, a test with no proxy was reported as RESIDENTIAL and with a captcha solver."""
     ctx = _ctx()
     ctx.last_test_anti_bot = "Extracted data reported anti-bot blocker: Verify you are human"
-    _resolve_solver_for(ctx, True)
-    ctx.effective_workflow_proxy_location = ProxyLocation.NONE
+    _resolve_solver_for(ctx, org_solver)
+    ctx.effective_workflow_proxy_location = declared
+    ctx.last_run_proxy_from_session = session_made_hop
+    ctx.last_run_proxy_location = session_proxy
     result = _challenge_run_result()
     result["data"]["blocks"] = [_solve_captcha_block("failed")]
 
@@ -5187,9 +5206,18 @@ def test_a_no_proxy_run_never_reports_the_solver_as_available() -> None:
     )
 
     assert contract.challenge is not None
-    assert contract.challenge.solver_available is None
-    assert next(lever for lever in contract.levers if lever.mechanism == "captcha_solver").availability == "unresolved"
+    assert (
+        contract.challenge.solver_available is {"unresolved": None, "available": True, "unavailable": False}[run_solver]
+    )
+    availability = {lever.mechanism: lever.availability for lever in contract.levers}
+    assert (availability["captcha_solver"], availability["proxy_location"]) == (
+        run_solver,
+        "RESIDENTIAL" if session_proxy == ProxyLocation.RESIDENTIAL else None,
+    )
     assert contract.challenge.solver_result == "failed"
+    author_time_proxy = "RESIDENTIAL" if declared == ProxyLocation.RESIDENTIAL else None
+    author_time = {lever.mechanism: lever.availability for lever in author_time_levers(ctx)}
+    assert (author_time["captcha_solver"], author_time["proxy_location"]) == (author_time_solver, author_time_proxy)
 
 
 def test_the_credential_lever_reads_the_approval_the_request_policy_actually_holds() -> None:

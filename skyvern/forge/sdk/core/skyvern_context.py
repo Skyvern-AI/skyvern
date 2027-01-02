@@ -4,7 +4,6 @@ import asyncio
 import builtins
 import datetime
 import hashlib
-import hmac
 import html
 import os
 import re
@@ -50,6 +49,7 @@ from skyvern.forge.sdk.core.escaped_secrets import (
     escaped_secret,
     shows_escaped_secret,
 )
+from skyvern.forge.sdk.core.signing_secrets import SigningScope, keyed_digest, stored_digests
 from skyvern.schemas.run_enums import RunEngine
 from skyvern.webeye.actions.action_types import ActionType
 from skyvern.webeye.browser_health import BrowserHealth, BrowserOperation, FrameKind
@@ -864,12 +864,9 @@ def _without_spaces(text: str) -> str:
 
 def _split_at(whole: str, text: str) -> list[str]:
     """``text`` split wherever it shows ``whole``, with any spaces in it: every second item is a place that shows it."""
-    said, cuts = _without_spaces(text), [0]
-    at = said.find(whole)
-    places = [i for i, char in enumerate(text) if not char.isspace()] if at >= 0 else []
-    while at >= 0:
-        cuts += [places[at], places[at + len(whole) - 1] + 1]
-        at = said.find(whole, at + len(whole))
+    cuts = [0]
+    for shown in re.finditer(r"\s*".join(map(re.escape, whole)), text):
+        cuts += shown.span()
     return [text[start:end] for start, end in zip(cuts, [*cuts[1:], len(text)])]
 
 
@@ -1085,6 +1082,9 @@ class SkyvernContext:
     model_hidden_escaped: dict[str, EscapedSecret] = field(default_factory=dict, repr=False)
     # A sign-in link was opened. A page can echo any piece of it in a request's address, so none is shown any more.
     holds_sign_in_link: bool = False
+    # A press or a pick that nobody could read or confirm can hold the value of a Redacted or Secret input. The page
+    # then has no cover for it, so the run stores no more pictures.
+    picture_can_show_hidden_value: bool = False
     # Values whose decoded showing withholds the whole text (a saved login's passwords on a confined run).
     model_withheld_when_decoded: set[str] = field(default_factory=builtins.set, repr=False)
     # Signed payload URLs the v3 loop minted opaque tokens for (token -> real URL, mirroring
@@ -2311,13 +2311,14 @@ def redact_new_account_passwords_as_note(value: Any) -> Any:
     return _replaced_in_strings(value, dict.fromkeys([*made, *made.values()], NEW_ACCOUNT_PASSWORD_NOTE))
 
 
-def _generated_password_signature(password: str) -> str:
-    message = _GENERATED_PASSWORD_DOMAIN + b"\x00" + password.encode("utf-8", "surrogatepass")
-    return hmac.new(settings.SECRET_KEY.encode(), message, hashlib.sha256).hexdigest()
+def _generated_password_message(password: str) -> bytes:
+    return _GENERATED_PASSWORD_DOMAIN + b"\x00" + password.encode("utf-8", "surrogatepass")
 
 
 def new_account_password_record(passwords: Iterable[str]) -> dict[str, str]:
-    return {_generated_password_signature(password): password for password in passwords}
+    return {
+        keyed_digest(SigningScope.shared, _generated_password_message(password)): password for password in passwords
+    }
 
 
 def recorded_new_account_passwords(outputs: Any) -> frozenset[str]:
@@ -2329,7 +2330,11 @@ def recorded_new_account_passwords(outputs: Any) -> frozenset[str]:
         return frozenset()
     record = outputs.get(GENERATED_PASSWORDS_KEY)
     entries = record.items() if isinstance(record, Mapping) else ()
-    made = [text for sign, text in entries if isinstance(text, str) and sign == _generated_password_signature(text)]
+    made = [
+        text
+        for sign, text in entries
+        if isinstance(text, str) and sign in stored_digests(SigningScope.shared, _generated_password_message(text))
+    ]
     return frozenset(made).union(*map(recorded_new_account_passwords, outputs.values()))
 
 

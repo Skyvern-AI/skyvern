@@ -1,13 +1,11 @@
 from __future__ import annotations
 
 import asyncio
-import hmac
 import json
 import re
 from collections import Counter
-from collections.abc import Awaitable, Iterable
+from collections.abc import Awaitable, Iterable, Mapping, Sequence
 from datetime import UTC, datetime
-from hashlib import sha256
 from typing import Any, Literal, TypeVar
 from uuid import uuid4
 
@@ -23,6 +21,7 @@ from skyvern.forge.agent_functions import AuditEvent
 from skyvern.forge.sdk.core import skyvern_context
 from skyvern.forge.sdk.core.permissions.permission_checker_factory import PermissionCheckerFactory
 from skyvern.forge.sdk.core.run_submission_gate import run_submission_slot
+from skyvern.forge.sdk.core.signing_secrets import SigningScope, stored_digests
 from skyvern.forge.sdk.core.skyvern_context import SkyvernContext
 from skyvern.forge.sdk.db.enums import WorkflowRunTriggerType
 from skyvern.forge.sdk.db.id import generate_workflow_run_id
@@ -415,20 +414,28 @@ def run_group_check_backs_enabled() -> bool:
     return settings.EMBER_RUN_GROUP_CHECK_BACKS_ENABLED
 
 
-def workflow_definition_hash(workflow: Workflow) -> str:
+def _workflow_definition_hashes(workflow: Workflow) -> tuple[str, ...]:
     fields = strip_inert_block_fields(workflow.model_dump(mode="json", include=set(_VERIFIED_WORKFLOW_FIELDS)))
     # The model serializer masks header values, so a changed header would hash the same.
     fields["cdp_connect_headers"] = workflow.cdp_connect_headers
     fields["extra_http_headers"] = workflow.extra_http_headers
     # Keyed because the digest leaves the server on the review card and covers raw header values.
     message = EMBER_ACCOUNT_GROUP_DEFINITION_HASH_DOMAIN + json.dumps(fields, sort_keys=True).encode()
-    return hmac.new(settings.SECRET_KEY.encode(), message, sha256).hexdigest()
+    return stored_digests(SigningScope.api_only, message)
+
+
+def workflow_definition_hash(workflow: Workflow) -> str:
+    return _workflow_definition_hashes(workflow)[0]
+
+
+def _identity_digests(credential: Credential) -> tuple[str, ...]:
+    # The masked label can hide a username change, so the review binds the exact name and username it showed.
+    message = EMBER_ACCOUNT_GROUP_IDENTITY_HASH_DOMAIN + json.dumps([credential.name, credential.username]).encode()
+    return stored_digests(SigningScope.api_only, message)
 
 
 def _identity_digest(credential: Credential) -> str:
-    # The masked label can hide a username change, so the review binds the exact name and username it showed.
-    message = EMBER_ACCOUNT_GROUP_IDENTITY_HASH_DOMAIN + json.dumps([credential.name, credential.username]).encode()
-    return hmac.new(settings.SECRET_KEY.encode(), message, sha256).hexdigest()
+    return _identity_digests(credential)[0]
 
 
 def account_group_key_prefix(chat_id: str) -> str:
@@ -502,8 +509,8 @@ async def recover_account_group_links(
         return
     for review, request in pending:
         group = groups.get(request.submission_key)
-        if group is not None and hmac.compare_digest(
-            group.input_fingerprint, workflow_run_group_service.submission_fingerprint(request)
+        if group is not None and workflow_run_group_service.submission_fingerprint_matches(
+            request, group.input_fingerprint
         ):
             review.workflow_run_group_id = group.workflow_run_group_id
 
@@ -544,15 +551,19 @@ async def _require_credential_parameter(workflow: Workflow, key: str) -> Workflo
 async def _clean_group_run_id(
     ctx: EmberContext, workflow: Workflow, parameter: WorkflowParameter, credential_ids: list[str]
 ) -> str | None:
-    return await app.DATABASE.workflow_runs.get_latest_group_child_run_id(
-        organization_id=ctx.organization_id,
-        workflow_permanent_id=workflow.workflow_permanent_id,
-        workflow_id=workflow.workflow_id,
-        workflow_parameter_id=parameter.workflow_parameter_id,
-        values=credential_ids,
-        submission_key_suffix=f":{workflow_definition_hash(workflow)}",
-        completed_without_block_statuses=_UNCLEAN_BLOCK_STATUSES,
-    )
+    for definition_hash in _workflow_definition_hashes(workflow):
+        run_id = await app.DATABASE.workflow_runs.get_latest_group_child_run_id(
+            organization_id=ctx.organization_id,
+            workflow_permanent_id=workflow.workflow_permanent_id,
+            workflow_id=workflow.workflow_id,
+            workflow_parameter_id=parameter.workflow_parameter_id,
+            values=credential_ids,
+            submission_key_suffix=f":{definition_hash}",
+            completed_without_block_statuses=_UNCLEAN_BLOCK_STATUSES,
+        )
+        if run_id is not None:
+            return run_id
+    return None
 
 
 def _blocks_using_parameter(workflow: Workflow, key: str) -> list[str]:
@@ -564,25 +575,35 @@ def _blocks_using_parameter(workflow: Workflow, key: str) -> list[str]:
     ]
 
 
-async def _latest_outcomes(
-    ctx: EmberContext, workflow: Workflow, credential_ids: list[str]
-) -> tuple[dict[str, str], dict[str, WorkflowRunGroupItemOutcome]]:
+async def _latest_groups(
+    ctx: EmberContext, workflow: Workflow, stored_keys: Mapping[str, Sequence[str]]
+) -> tuple[dict[str, str], dict[str, str]]:
+    """The latest group of each stored key, and for each row the stored key with its newest group."""
+    row_by_stored_key = {stored: row for row, keys in stored_keys.items() for stored in keys}
     latest = await app.DATABASE.workflow_run_groups.get_latest_group_ids_by_item_key(
-        ctx.organization_id, workflow.workflow_permanent_id, EMBER_ACCOUNT_GROUP_KEY_ROOT, credential_ids
+        ctx.organization_id, workflow.workflow_permanent_id, EMBER_ACCOUNT_GROUP_KEY_ROOT, list(row_by_stored_key)
     )
+    newest: dict[str, str] = {}
+    for stored in latest:
+        newest.setdefault(row_by_stored_key[stored], stored)
+    return latest, newest
+
+
+async def _latest_outcomes(
+    ctx: EmberContext, workflow: Workflow, stored_keys: Mapping[str, Sequence[str]]
+) -> tuple[dict[str, str], dict[str, WorkflowRunGroupItemOutcome]]:
+    latest, newest = await _latest_groups(ctx, workflow, stored_keys)
+    last_groups = {row: latest[stored] for row, stored in newest.items()}
     groups = await asyncio.gather(
         *(
             workflow_run_group_service.get_workflow_run_group(group_id, ctx.organization_id)
-            for group_id in set(latest.values())
+            for group_id in set(last_groups.values())
         )
     )
-    outcomes = {
-        item.key: item.outcome
-        for group in groups
-        for item in group.items
-        if latest.get(item.key) == group.workflow_run_group_id
+    outcomes = {(group.workflow_run_group_id, item.key): item.outcome for group in groups for item in group.items}
+    return last_groups, {
+        row: outcomes[latest[stored], stored] for row, stored in newest.items() if (latest[stored], stored) in outcomes
     }
-    return latest, outcomes
 
 
 async def _resolve_credentials(ctx: EmberContext, credential_ids: list[str]) -> dict[str, Credential]:
@@ -790,7 +811,9 @@ async def build_review(
         )
     except SkyvernHTTPException as e:
         raise AccountGroupRefused(str(e)) from e
-    last_groups, prior_outcomes = await _latest_outcomes(ctx, workflow, credential_ids)
+    last_groups, prior_outcomes = await _latest_outcomes(
+        ctx, workflow, {credential_id: (credential_id,) for credential_id in credential_ids}
+    )
     rows = [
         AccountGroupRow(
             credential_id=credential_id,
@@ -838,7 +861,8 @@ def _typed_value(value: JsonValue, parameter: WorkflowParameter | None) -> JsonV
         return value
 
 
-def _row_key(row: dict[str, JsonValue], parameters: dict[str, WorkflowParameter]) -> str:
+def _row_keys(row: dict[str, JsonValue], parameters: dict[str, WorkflowParameter]) -> tuple[str, ...]:
+    """Every key this row may be stored under, the one to store now first."""
     # Keyed and canonical over the typed values that differ from the saved defaults, so rows that run the same under
     # the same defaults share a key that reveals no value. A request null runs as the default; JSON text decoding to
     # null runs as null.
@@ -847,7 +871,7 @@ def _row_key(row: dict[str, JsonValue], parameters: dict[str, WorkflowParameter]
         key: value for key, value in typed.items() if key not in parameters or value != parameters[key].default_value
     }
     message = EMBER_ACCOUNT_GROUP_ROW_KEY_HASH_DOMAIN + json.dumps(effective, sort_keys=True).encode()
-    return hmac.new(settings.SECRET_KEY.encode(), message, sha256).hexdigest()
+    return stored_digests(SigningScope.api_only, message)
 
 
 def _row_label(row: dict[str, JsonValue], position: int, parameters: dict[str, WorkflowParameter]) -> str:
@@ -944,7 +968,8 @@ async def build_row_review(
             "that setting is a workflow change the user accepts; run_saved_workflow runs the workflow once as it is."
         )
     parameters = await _parameters_by_key(workflow)
-    keys = [_row_key(row, parameters) for row in rows]
+    stored_keys = [_row_keys(row, parameters) for row in rows]
+    keys = [row_keys[0] for row_keys in stored_keys]
     first_position: dict[str, int] = {}
     repeats = [
         position + 1 for position, key in enumerate(keys) if first_position.setdefault(key, position) != position
@@ -955,7 +980,7 @@ async def build_row_review(
             "same. Nothing was started. Pass each row once."
         )
     await _check_rows(ctx, workflow, parameters, enumerate(rows))
-    last_groups, prior_outcomes = await _latest_outcomes(ctx, workflow, keys)
+    last_groups, prior_outcomes = await _latest_outcomes(ctx, workflow, dict(zip(keys, stored_keys, strict=True)))
     review_rows = [
         AccountGroupRow(
             credential_id=key,
@@ -1011,14 +1036,29 @@ async def _check_approved_inputs(
     await _require_credential_parameter(workflow, review.credential_parameter_key)
     credentials = await _resolve_credentials(ctx, approved_ids)
     shown = {row.credential_id: row.identity for row in review.rows}
-    if renamed := sorted(i for i in approved_ids if _identity_digest(credentials[i]) != shown.get(i)):
+    if renamed := sorted(i for i in approved_ids if shown.get(i) not in _identity_digests(credentials[i])):
         raise AccountGroupRefused(
             f"Nothing was dispatched: the saved account behind {renamed} changed after the review. "
             "Propose the group again so the user can review the current accounts."
         )
 
 
-async def _recheck_approval(ctx: EmberContext, review: AccountGroupReview, approved_ids: list[str]) -> dict[str, str]:
+async def _stored_item_keys(
+    workflow: Workflow, review: AccountGroupReview, approved_ids: list[str]
+) -> dict[str, tuple[str, ...]]:
+    if not review.row_group:
+        return {credential_id: (credential_id,) for credential_id in approved_ids}
+    parameters = await _parameters_by_key(workflow)
+    return {
+        row.credential_id: (row.credential_id, *_row_keys(row.inputs or {}, parameters))
+        for row in review.rows
+        if row.credential_id in approved_ids
+    }
+
+
+async def _recheck_approval(
+    ctx: EmberContext, review: AccountGroupReview, approved_ids: list[str]
+) -> dict[str, str | None]:
     if not account_group_submit_enabled():
         raise AccountGroupRefused(
             "Account group submission was turned off after the review, so nothing was dispatched."
@@ -1038,18 +1078,18 @@ async def _recheck_approval(ctx: EmberContext, review: AccountGroupReview, appro
         )
     await _check_approved_inputs(ctx, workflow, review, approved_ids)
     reviewed = {row.credential_id: row.last_group_id for row in review.rows if row.credential_id in approved_ids}
-    latest_groups = await app.DATABASE.workflow_run_groups.get_latest_group_ids_by_item_key(
-        ctx.organization_id, workflow.workflow_permanent_id, EMBER_ACCOUNT_GROUP_KEY_ROOT, approved_ids
-    )
+    stored_keys = await _stored_item_keys(workflow, review, approved_ids)
+    latest, newest = await _latest_groups(ctx, workflow, stored_keys)
+    last_groups = {row: latest[stored] for row, stored in newest.items()}
     changed = sorted(
-        credential_id for credential_id in approved_ids if latest_groups.get(credential_id) != reviewed[credential_id]
+        credential_id for credential_id in approved_ids if last_groups.get(credential_id) != reviewed[credential_id]
     )
     if changed:
         raise AccountGroupRefused(
             f"Nothing was dispatched: {changed} ran in another group after the review. "
             "Propose the group again so the user can review their latest outcomes."
         )
-    return {credential_id: group_id for credential_id, group_id in reviewed.items() if group_id is not None}
+    return {stored: latest.get(stored) for keys in stored_keys.values() for stored in keys}
 
 
 def _rows(items: Iterable[WorkflowRunGroupItemResponse], labels: dict[str, str]) -> list[AccountGroupRunRow]:
@@ -1442,7 +1482,11 @@ async def _recheck_single_run_inputs(ctx: EmberContext, review: AccountGroupRevi
     await _check_run_inputs(ctx, review.common_inputs)
     credentials = await _resolve_credentials(ctx, list(dict.fromkeys(row.credential_id for row in review.rows)))
     if changed := sorted(
-        {row.credential_id for row in review.rows if _identity_digest(credentials[row.credential_id]) != row.identity}
+        {
+            row.credential_id
+            for row in review.rows
+            if row.identity not in _identity_digests(credentials[row.credential_id])
+        }
     ):
         raise AccountGroupRefused(
             f"Nothing was started: the saved account behind {changed} changed after the review. "

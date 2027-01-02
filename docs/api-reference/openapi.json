@@ -8547,6 +8547,27 @@
             ],
             "title": "Xpath"
           },
+          "target_box": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/TargetBox"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "target_screenshot_artifact_id": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Target Screenshot Artifact Id"
+          },
           "errors": {
             "anyOf": [
               {
@@ -27369,6 +27390,35 @@
         ],
         "title": "TagsResponse",
         "description": "Current tags for a workflow. A list (not a key-map) so standalone labels,\nwhich have no key, are representable."
+      },
+      "TargetBox": {
+        "properties": {
+          "x": {
+            "type": "integer",
+            "title": "X"
+          },
+          "y": {
+            "type": "integer",
+            "title": "Y"
+          },
+          "width": {
+            "type": "integer",
+            "title": "Width"
+          },
+          "height": {
+            "type": "integer",
+            "title": "Height"
+          }
+        },
+        "type": "object",
+        "required": [
+          "x",
+          "y",
+          "width",
+          "height"
+        ],
+        "title": "TargetBox",
+        "description": "A place on a picture, in the picture's own pixels."
       },
       "TaskBlock": {
         "properties": {

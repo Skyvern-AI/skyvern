@@ -1656,7 +1656,7 @@ async def test_register_downloaded_files_reports_visibility_for_a_non_secure_eng
     """
     sentinel = "quarterly-policy-summary-sentinel.pdf"
     monkeypatch.setattr("skyvern.forge.sdk.api.files.settings.DOWNLOAD_PATH", str(tmp_path))
-    monkeypatch.setattr("skyvern.forge.sdk.core.hashing.settings.SECRET_KEY", "download-observation-fingerprint-key")
+    monkeypatch.setattr("skyvern.config.settings.SECRET_KEY", "download-observation-fingerprint-key")
     run_dir = tmp_path / "wr_block"
     run_dir.mkdir()
     (run_dir / sentinel).write_bytes(b"%PDF-1.4 sentinel")

@@ -143,6 +143,8 @@ Additional fields in **Advanced Settings:**
 
 Extract structured data from the current page using AI.
 
+If the list you want is split over several pages, say in the goal that you want all pages, or only the open one. With the Skyvern 3.0 engine the block can turn the pages itself, so if other blocks turn them, ask for the open page only. Each page turn is charged as an action, and the browser can end on any page of the list, so give the next block a URL or tell it which page to open. For more than about 100 entries, use a **While** loop that reads only the open page each time.
+
 | Field | Type | Description |
 |-------|------|-------------|
 | **Data Extraction Goal** | text | What data to extract |
@@ -466,13 +468,14 @@ Execute custom Python code. The block's inputs are available as global variables
 | Field | Type | Description |
 |-------|------|-------------|
 | **View** | toggle | **Plain** shows the Goal, the returned data schema and the steps. **Code** shows the Goal, the steps, Inputs and the code. A new block opens in **Plain**. |
-| **Goal** | text | What the block does, in plain language. On Skyvern Cloud, when a browser action fails and the code doesn't catch the error, AI fallback takes over the page and tries to finish the Goal. It doesn't start in a block without a Goal, in a test from **Run this block** or Ember, or when `ai_fallback` is false. **Generate** (**Regenerate** once the block has code) has Ember write the code and steps from the Goal, and opens the Ember pane. |
+| **Goal** | text | What the block does, in plain language. On Skyvern Cloud, when a browser action fails and the code doesn't catch the error, AI fallback takes over the page and tries to finish the Goal. It doesn't start in a block without a Goal, in a test from **Run this block** or Ember, or when `ai_fallback` is false. The fallback takes at most as many steps as the step limit you set: the run's `max_steps_override`, or else your organization's [**Max Steps Per Block**](/cloud/account#organization-settings) when that isn't its default of 10. **Generate** (**Regenerate** once the block has code) has Ember write the code and steps from the Goal, and opens the Ember pane. |
 | **Returned data schema** | read-only | In **Plain**, when the block has one. The fields of the block's output, shown as a list or as JSON. |
 | **Steps** | list | A plain-language outline of the code, rebuilt from the code on save. In **Code**, click a step to highlight its lines. |
 | **Inputs** | select | In **Code**. Inputs available as globals in the code. |
 | **Code Input** | code editor | In **Code**. Python code to execute. |
 | **Error Messages** | JSON | Error codes the code may raise, each with the condition it reports. Raise one with `raise ErrorCode("code", "reason")`. A listed code ends the block as terminated, and the run too unless the block continues on failure, with the code as the failure reason. A code that isn't listed fails the block. AI fallback never starts for an error the code raises. |
 | **2FA Verification URL** | text | Endpoint Skyvern asks for a code, ahead of email and SMS sources, when the code calls `await login_credential.otp()` and the credential has no authenticator secret. A poll whose request to it fails skips the email and SMS sources for that poll. Each call waits up to 120 seconds. The request carries no `task_id`. Code in the block may be able to read this address. |
+| `waits_for_page` | boolean | Set it in YAML or through the API; the editor has no control for it, but keeps a value the block already has. On Skyvern Cloud, the code then waits before each call that reads or changes the page, until the page and the requests it started have arrived: at most 5 seconds after the page last changed, and at most 30 seconds in one call. A page that is ready goes on at once. Ember sets it on code that it writes (default: off). |
 
 Adding a Goal to a block that already has code leaves the code as it is. After you change a Goal, the block shows **Goal changed — not applied yet** in place of **Generate**. **Apply new Goal** has Ember rebuild the code to match, **Keep my code** (shown when you also edited the code by hand) keeps the code with the new Goal, and **Undo** restores the old Goal. When you edit the code of a block that has a Goal, it shows **Code changed — Goal may be out of date**, with **Update Goal** and **Keep Goal**. **Update Goal** shows a suggested Goal next to the old one; click **Accept** to use it.
 
@@ -564,12 +567,25 @@ plain value only, such as text or a number. The block fails before it runs when 
 reference adds code.
 
 On Skyvern Cloud, the code and everything its `{{ }}` references fill in are limited to
-6 MiB together. Above that the block fails before it runs, and the failure reason reads
+6 MiB together, not counting the large values that Skyvern moves into inputs (see below).
+Above that the block fails before it runs, and the failure reason reads
 **The data that is filled into this code step is too large (over 6 MB). Give it to the
 step as an input instead.** Code under the limit can still run out of memory; from 1 MiB
 of code on, that failure reads **The data that is filled into this code step is too
 large for its memory. Give it to the step as an input instead.** Pass a large table or a
 long text to the block as an input rather than through a reference in the code.
+
+Once the filled-in code passes 1 Mi characters, Skyvern moves the large values out of it by
+itself. Each filled-in value of 64 Ki characters or more becomes an input of the block,
+named `filled_in_value_1`, `filled_in_value_2` and so on, and only that name stays in the
+code. On Skyvern Cloud, a moved value counts toward the 100 MiB that a block's inputs may take
+together, not toward the 6 MiB above, so a block can fill in far more than 6 MiB of data. A value moves
+only where the block then works on exactly the same data. It stays in the code when JSON
+reads it differently than Python does (a tuple, `true` or `null` from a single `| tojson`,
+a table with numbers as keys, or text with spaces around it), when its name would not stand
+on its own (inside a longer name, a text or an f-string), or when the code reads a list or
+a table more than once, in a function or in a loop. Whatever stays counts toward the 6 MiB
+as before.
 
 For one-time codes, use `await login_credential.otp()`, the supported pattern
 across both execution paths. Do not rely on `.totp` or the top-level `otp(...)`

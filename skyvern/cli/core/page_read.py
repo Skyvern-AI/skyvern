@@ -13,8 +13,8 @@ from typing import TYPE_CHECKING, Any, Literal, Sequence
 
 import structlog
 
-from skyvern.config import settings
 from skyvern.forge.sdk.core.security import secret_key_is_public
+from skyvern.forge.sdk.core.signing_secrets import SigningScope, signing_secrets
 
 LOG = structlog.get_logger(__name__)
 
@@ -216,18 +216,17 @@ def _warn_cursor_key_fallback() -> None:
     )
 
 
-def _cursor_key_is_fallback() -> bool:
-    configured_key = settings.SECRET_KEY
-    return secret_key_is_public(configured_key)
+def _configured_cursor_secrets() -> list[bytes]:
+    return [
+        secret.encode("utf-8") for secret in signing_secrets(SigningScope.api_only) if not secret_key_is_public(secret)
+    ]
 
 
-def _cursor_signing_key() -> bytes:
-    if _cursor_key_is_fallback():
+def _cursor_signing_keys() -> list[bytes]:
+    configured = _configured_cursor_secrets()
+    if not configured:
         _warn_cursor_key_fallback()
-        key = _CURSOR_FALLBACK_SECRET
-    else:
-        key = settings.SECRET_KEY.encode("utf-8")
-    return hmac.digest(key, _CURSOR_KEY_DOMAIN, "sha256")
+    return [hmac.digest(key, _CURSOR_KEY_DOMAIN, "sha256") for key in configured or [_CURSOR_FALLBACK_SECRET]]
 
 
 def _encode_cursor(*, offset: int, binding: Sequence[object], document_revision: str) -> str:
@@ -236,7 +235,7 @@ def _encode_cursor(*, offset: int, binding: Sequence[object], document_revision:
         separators=(",", ":"),
         sort_keys=True,
     ).encode()
-    signature = hmac.digest(_cursor_signing_key(), payload, "sha256")
+    signature = hmac.digest(_cursor_signing_keys()[0], payload, "sha256")
     return base64.urlsafe_b64encode(payload + signature).rstrip(b"=").decode()
 
 
@@ -252,10 +251,12 @@ def _decode_cursor(cursor: str) -> dict[str, Any]:
         if len(signature) != 32:
             # Too short to even hold a signature: malformed input, not evidence about the key.
             raise CursorError
-        if not hmac.compare_digest(signature, hmac.digest(_cursor_signing_key(), payload, "sha256")):
+        if not any(
+            hmac.compare_digest(signature, hmac.digest(key, payload, "sha256")) for key in _cursor_signing_keys()
+        ):
             # Only a signature mismatch is evidence of a replica hop under a fallback key;
             # malformed cursors say nothing about key configuration.
-            if _cursor_key_is_fallback():
+            if not _configured_cursor_secrets():
                 LOG.warning(
                     "MCP page cursor rejected under per-process signing key",
                     setting="SECRET_KEY",

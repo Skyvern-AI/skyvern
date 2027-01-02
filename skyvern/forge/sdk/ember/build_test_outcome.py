@@ -21,6 +21,7 @@ from pydantic import (
     JsonValue,
     TypeAdapter,
     ValidationError,
+    ValidationInfo,
     field_serializer,
     field_validator,
     model_validator,
@@ -60,7 +61,7 @@ from skyvern.forge.sdk.ember.workflow_credential_utils import (
     saved_credential_ids,
     workflow_blocks,
 )
-from skyvern.forge.sdk.workflow.models.code_block_recorder import NavigationObservation
+from skyvern.forge.sdk.workflow.models.code_block_recorder import FillTimeoutObservation, NavigationObservation
 from skyvern.forge.sdk.workflow.response_value_caps import without_non_completed_envelopes
 from skyvern.schemas.workflows import BlockStatus, BlockType
 from skyvern.utils.secret_scrub import scrub_all_registered_from_text
@@ -468,14 +469,27 @@ class BuildTestFailedOperation(BaseModel):
         return redacted_terminal_text(value)
 
 
-_NAVIGATION_OBSERVATION_ADAPTER = TypeAdapter(NavigationObservation)
+_OBSERVATION_ADAPTERS: dict[str, TypeAdapter[NavigationObservation] | TypeAdapter[FillTimeoutObservation]] = {
+    "navigation_observation": TypeAdapter(NavigationObservation),
+    "fill_timeout_observation": TypeAdapter(FillTimeoutObservation),
+}
 
 
-def recorded_navigation_observation(value: object) -> NavigationObservation | None:
-    try:
-        return _NAVIGATION_OBSERVATION_ADAPTER.validate_python(value)
-    except ValidationError:
-        return None
+def recorded_observations(source: object) -> dict[str, Any]:
+    """The typed records a failed Code block left in ``source``; a missing or unreadable one is left out."""
+    if not isinstance(source, Mapping):
+        return {}
+    observations: dict[str, Any] = {}
+    for name, adapter in _OBSERVATION_ADAPTERS.items():
+        value = source.get(name)
+        try:
+            record = asdict(adapter.validate_python(value))
+        except ValidationError:
+            continue
+        # Secret scrubbing rewrites dict keys, and a defaulted field would then read as a null nobody recorded.
+        if not isinstance(value, Mapping) or record.keys() <= value.keys():
+            observations[name] = record
+    return observations
 
 
 class BuildTestPacketFailure(BaseModel):
@@ -494,6 +508,7 @@ class BuildTestPacketFailure(BaseModel):
     page_title: str | None = None
     covering_element: str | None = None
     navigation_observation: NavigationObservation | None = None
+    fill_timeout_observation: FillTimeoutObservation | None = None
     error_codes: list[str] = Field(default_factory=list)
     failing_line: int | None = None
     failed_operation: BuildTestFailedOperation | None = None
@@ -502,14 +517,16 @@ class BuildTestPacketFailure(BaseModel):
     page_state: BuildTestPacketPageState | None = None
     locator_observations: list[BuildTestPacketLocatorObservation] = Field(default_factory=list)
 
-    @field_validator("navigation_observation", mode="before")
+    @field_validator("navigation_observation", "fill_timeout_observation", mode="before")
     @classmethod
-    def drop_unreadable_navigation(cls, value: object) -> NavigationObservation | None:
-        # Secret scrubbing rewrites dict keys, and a rejected record would take the whole packet with it.
-        return recorded_navigation_observation(value)
+    def drop_unreadable_observation(cls, value: object, info: ValidationInfo) -> dict[str, Any] | None:
+        # A rejected record would take the whole packet with it.
+        return recorded_observations({info.field_name: value}).get(str(info.field_name))
 
-    @field_serializer("navigation_observation")
-    def keep_unreported_navigation_values(self, value: NavigationObservation | None) -> dict[str, JsonValue] | None:
+    @field_serializer("navigation_observation", "fill_timeout_observation")
+    def keep_unreported_values(
+        self, value: NavigationObservation | FillTimeoutObservation | None
+    ) -> dict[str, JsonValue] | None:
         # A null here means the browser did not report the value; exclude_none would drop it from a nested model.
         return asdict(value) if value is not None else None
 

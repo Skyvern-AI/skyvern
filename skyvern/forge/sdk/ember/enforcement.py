@@ -12,7 +12,7 @@ import re
 import time
 from collections.abc import Callable, Mapping, Sequence
 from contextvars import ContextVar
-from dataclasses import asdict, dataclass
+from dataclasses import dataclass
 from typing import TYPE_CHECKING, Any, TypeVar
 from urllib.parse import urlparse
 
@@ -54,7 +54,7 @@ from skyvern.forge.sdk.ember.budget_expiry import (
 )
 from skyvern.forge.sdk.ember.build_test_outcome import (
     UPSTREAM_OUTPUTS_NOT_SUPPLIED_KEY,
-    recorded_navigation_observation,
+    recorded_observations,
 )
 from skyvern.forge.sdk.ember.code_block_synthesis import (
     credential_scout_gap,
@@ -808,9 +808,7 @@ def _retained_run_packet(packet: Any) -> dict[str, Any] | None:
         codes = failure.get("error_codes")
         if isinstance(codes, list) and codes:
             bounded["error_codes"] = _bounded_error_codes(codes)
-        navigation = recorded_navigation_observation(failure.get("navigation_observation"))
-        if navigation is not None:
-            bounded["navigation_observation"] = asdict(navigation)
+        bounded.update(recorded_observations(failure))
         if bounded:
             kept["failure"] = bounded
     outputs = _first_dict_entries(packet.get("registered_outputs"), REGISTERED_OUTPUTS_NOTICE_PREFIX, own_notices)
@@ -1117,6 +1115,7 @@ def _summarize_tool_output(output: str) -> str:
                 codes = block.get("error_codes")
                 if isinstance(codes, list) and codes:
                     entry["error_codes"] = _bounded_error_codes(codes)
+                entry.update(recorded_observations(block))
                 ai_fallback = block.get("ai_fallback")
                 if isinstance(ai_fallback, dict):
                     entry["ai_fallback"] = {

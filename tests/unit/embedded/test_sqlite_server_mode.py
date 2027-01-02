@@ -356,6 +356,7 @@ async def test_persistent_embedded_mode_upgrades_an_existing_sqlite_schema(tmp_p
         await conn.exec_driver_sql("ALTER TABLE totp_codes DROP COLUMN code_digest")
         await conn.exec_driver_sql("ALTER TABLE totp_codes DROP COLUMN fields_encrypted")
         await conn.exec_driver_sql("DROP INDEX uq_organization_auth_tokens_key_lookup_digest")
+        await conn.exec_driver_sql("DROP INDEX ix_organization_auth_tokens_key_lookup_digest")
         await conn.exec_driver_sql("ALTER TABLE organization_auth_tokens DROP COLUMN expires_at")
         await conn.exec_driver_sql("ALTER TABLE organization_auth_tokens DROP COLUMN last_used_at")
         await conn.exec_driver_sql("ALTER TABLE organization_auth_tokens DROP COLUMN key_lookup_digest")
@@ -427,6 +428,7 @@ async def test_persistent_embedded_mode_upgrades_an_existing_sqlite_schema(tmp_p
                 }
             )
         assert "uq_organization_auth_tokens_key_lookup_digest" in token_index_names
+        assert "ix_organization_auth_tokens_key_lookup_digest" in token_index_names
 
         await ensure_sqlite_schema(db.engine)
         assert await db.artifacts.get_artifact_by_id(artifact_id, organization.organization_id) == artifact

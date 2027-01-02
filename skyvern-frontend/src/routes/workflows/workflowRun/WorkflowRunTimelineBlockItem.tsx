@@ -22,7 +22,7 @@ import {
 } from "@/api/types";
 import { Collapsible, CollapsibleContent } from "@/components/ui/collapsible";
 import { InlineMarkdown } from "@/components/AgentMarkdown";
-import { statusIsFinalized } from "@/routes/tasks/types";
+import { statusIsAFailureType, statusIsFinalized } from "@/routes/tasks/types";
 import { formatSeconds } from "@/util/timeFormat";
 import { StatusDot } from "./StatusDot";
 import { cn } from "@/util/utils";
@@ -31,6 +31,12 @@ import { WorkflowBlockIcon } from "../editor/nodes/WorkflowBlockIcon";
 import { ToolCallIcon } from "../editor/nodes/AgentStepNode/ToolCallIcon";
 import { callName, callSummary } from "../studio/runview/agentCallWords";
 import { blockTag, loopIterationTitle } from "../studio/runview/blockViews";
+import {
+  actionWords,
+  listLine,
+  safeSentence,
+  safeWords,
+} from "../studio/runview/actionWords";
 import {
   type AgentStepTrailEntry,
   agentStepCallActions,
@@ -41,7 +47,7 @@ import {
   useSelectAgentStepCall,
   useSelectedAgentStepCall,
 } from "../studio/useAgentStepTrail";
-import { actionTypeIcons as timelineActionIcons } from "../components/actionTypeIcons";
+import { getActionTypeIcon } from "../components/actionTypeIcons";
 import { getActionDisplayStatus } from "../components/actionStatus";
 import { getConditionLabel } from "../editor/nodes/ConditionalNode/branchDisplayUtils";
 import {
@@ -279,7 +285,7 @@ function getCodeActionRowPresentation(
   ) : action.action_type === ActionTypes.NullAction ? (
     <WorkflowBlockIcon workflowBlockType="code" className="size-3.5" />
   ) : (
-    timelineActionIcons[action.action_type]
+    getActionTypeIcon(action.action_type)
   );
   const { codeLine, durationMs } = getRecordedActionMeta(action);
   // Without a block failure reason an error row prints both halves of its summary, since the
@@ -600,6 +606,11 @@ function TimelineActionRows({
         const isActive =
           isAction(activeItem) && activeItem.action_id === action.action_id;
         const displayIndex = index + 1;
+        const words = actionWords(action, block.block_type);
+        const line =
+          isCodeBlock || block.block_type === WorkflowBlockTypes.Validation
+            ? null
+            : listLine(words);
         const { icon, label, summary, detail, tone, wrap } = isCodeBlock
           ? getCodeActionRowPresentation(
               action,
@@ -610,13 +621,47 @@ function TimelineActionRows({
               block.failure_reason,
             )
           : {
-              icon: timelineActionIcons[action.action_type],
+              icon: getActionTypeIcon(action.action_type),
               label: getReadableActionType(action.action_type),
-              summary: getActionSummary(action),
-              detail: taskV3CallText(action.description),
+              summary: line
+                ? null
+                : getActionSummary({
+                    ...action,
+                    reasoning: words.reason,
+                    intention: safeSentence(action.intention),
+                    text: words.secret ? words.value : safeWords(action.text),
+                    response: words.secret
+                      ? null
+                      : safeSentence(action.response),
+                  }),
+              detail: safeSentence(taskV3CallText(action.description)),
               tone: "default" as const,
               wrap: false,
             };
+        const outcome = line?.error ?? summary?.outcome;
+        const resultText = outcome && (
+          <>
+            <span aria-hidden="true">→ </span>
+            <span className="sr-only">Result: </span>
+            {outcome}
+          </>
+        );
+        const landed =
+          line && !line.error && action.action_type === ActionTypes.GotoUrl
+            ? safeSentence(action.response)
+            : null;
+        const title = line
+          ? [normalizeInlineText(line.text), line.reason, detail, landed]
+              .filter(Boolean)
+              .join("\n")
+          : detail;
+        // The older engine reports completed waits as failures.
+        const status =
+          !isCodeBlock &&
+          action.action_type === "wait" &&
+          statusIsAFailureType(action)
+            ? Status.Completed
+            : getActionDisplayStatus(action);
 
         return (
           <div
@@ -641,18 +686,18 @@ function TimelineActionRows({
                   onActionClick({ block, action });
                 }}
                 aria-pressed={isActive}
-                title={detail ?? undefined}
+                title={title ?? undefined}
                 className={cn(
                   "flex min-w-0 flex-1 cursor-pointer gap-1.5 rounded text-left outline-none focus-visible:ring-1 focus-visible:ring-foreground/40",
                   wrap ? "items-start" : "items-center",
                 )}
               >
                 <StatusDot
-                  status={getActionDisplayStatus(action)}
+                  status={status}
                   isFinalized={!!workflowRunIsFinalized}
                 />
                 <span
-                  className="shrink-0 text-muted-foreground"
+                  className="w-3.5 shrink-0 text-muted-foreground"
                   aria-hidden="true"
                 >
                   {icon}
@@ -665,9 +710,39 @@ function TimelineActionRows({
                     {label}
                   </span>
                 ) : (
-                  <span className="sr-only">{label}</span>
+                  (!line || line.fieldFirst) && (
+                    <span className="sr-only">{label}</span>
+                  )
                 )}
-                {summary?.body ? (
+                {line ? (
+                  <span className="flex min-w-0 flex-1 gap-1.5 text-muted-foreground dark:text-slate-500">
+                    <span
+                      className={cn(
+                        "min-w-0 truncate",
+                        line.fieldFirst && "flex-1",
+                        line.error && "max-w-[calc(100%-5rem)] shrink-0",
+                      )}
+                    >
+                      {line.parts.map(({ text, strong }, i) => (
+                        <span
+                          key={i}
+                          className={cn(
+                            strong && "text-foreground dark:text-slate-300",
+                            line.fieldFirst &&
+                              i === 0 &&
+                              "inline-block max-w-[60%] truncate align-bottom",
+                          )}
+                        >
+                          {i > 0 && " "}
+                          {text}
+                        </span>
+                      ))}
+                    </span>
+                    {resultText && (
+                      <span className="truncate">{resultText}</span>
+                    )}
+                  </span>
+                ) : summary?.body ? (
                   <span
                     className={cn(
                       "min-w-0 text-muted-foreground dark:text-slate-500",
@@ -714,9 +789,7 @@ function TimelineActionRows({
                       summary.body ? "max-w-[60%] shrink-0" : "min-w-0 flex-1",
                     )}
                   >
-                    <span aria-hidden="true">→ </span>
-                    <span className="sr-only">Result: </span>
-                    {summary.outcome}
+                    {resultText}
                   </span>
                 )}
               </button>

@@ -393,12 +393,14 @@ pip install "skyvern[local]"
 The SDK requires Python 3.11.5 to 3.14. Check with `python3 --version`. On Python 3.11.0 to 3.11.4, pip installs an older Skyvern release instead of the current one. To keep it isolated, install it into a virtual environment made with a supported Python (for example `python3.12 -m venv .venv`; any Python from 3.11.5 to 3.14 works), not with pipx: pipx exposes only the `skyvern` command, so `from skyvern import Skyvern` in your script fails.
 </Accordion>
 
-<Accordion title="403 or invalid API key">
+<Accordion title="403, 503 or invalid API key">
 `Invalid credentials` means that no key arrived. Set `SKYVERN_API_KEY` in the terminal where you start the script.
 
 `Could not validate credentials` means that the key is wrong. Copy it again from [**Settings → API keys**](https://app.skyvern.com/settings/api-keys), without spaces or line breaks.
 
 `This API key was revoked` means that someone clicked **Rotate** or **Revoke** on it there. That key no longer works. Copy the current one.
+
+`API key validation temporarily unavailable` arrives with `503`, not `403`. Skyvern couldn't check the key this time, so the key itself may be fine. Retry the request.
 </Accordion>
 
 <Accordion title="I want to run Skyvern on my own machine">

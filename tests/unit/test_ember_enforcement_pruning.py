@@ -1180,16 +1180,36 @@ def test_a_parallel_batch_the_model_has_not_read_is_never_summarized(trailing: l
     assert [item["output"] for item in pruned if item.get("type") == "function_call_output"] == outputs
 
 
+_ABSENT_FILL: dict[str, Any] = {
+    "status": "observed",
+    "match_count": 0,
+    "selected_visible": None,
+    "selected_enabled": None,
+    "selected_editable": None,
+}
+_READ_ONLY_FILL: dict[str, Any] = {
+    "status": "observed",
+    "match_count": 1,
+    "selected_visible": True,
+    "selected_enabled": True,
+    "selected_editable": False,
+}
+
+
 def test_a_summarized_run_results_page_keeps_each_rows_key_and_iteration() -> None:
-    row = {"row_key": "wrb_7", "label": "extract_item", "status": "completed", "current_index": 13}
+    row = {
+        "row_key": "wrb_7",
+        "label": "extract_item",
+        "status": "failed",
+        "current_index": 13,
+        "fill_timeout_observation": _ABSENT_FILL,
+    }
     page = {"ok": True, "data": {"workflow_run_id": "wr_1", "blocks": [{**row, "output_preview": "v" * 400}]}}
     detail = {"ok": True, "data": {"workflow_run_id": "wr_1", "block_details": [{**row, "output": {"v": "v" * 400}}]}}
 
     for payload, key in ((page, "blocks"), (detail, "block_details")):
         synopsis = json.loads(_summarize_tool_output(json.dumps(payload)))
-        assert synopsis[key] == [
-            {"label": "extract_item", "status": "completed", "row_key": "wrb_7", "current_index": 13}
-        ]
+        assert synopsis[key] == [row]
 
 
 LISTING_DETAIL_URL = "http://localhost:8901/record/1457803926"
@@ -1471,14 +1491,16 @@ _COMMITTED_GOTO: dict[str, Any] = {
 
 
 @pytest.mark.parametrize(
-    "navigation",
+    "recorded",
     [
         {"navigation_observation": _COMMITTED_GOTO},
+        {"fill_timeout_observation": _ABSENT_FILL},
+        {"fill_timeout_observation": _READ_ONLY_FILL},
         {},
     ],
-    ids=["committed_load_not_reported", "no_record"],
+    ids=["committed_load_not_reported", "fill_absent", "fill_read_only", "no_record"],
 )
-def test_the_run_packets_typed_failure_facts_survive_compaction(navigation: dict[str, Any]) -> None:
+def test_the_run_packets_typed_failure_facts_survive_compaction(recorded: dict[str, Any]) -> None:
     # Retention is an allowlist, so a field added after it was written is dropped in silence. A
     # repair conversation of any length outlives three tool outputs.
     payload = {
@@ -1503,7 +1525,7 @@ def test_the_run_packets_typed_failure_facts_survive_compaction(navigation: dict
                     "error_codes": ["user_code_error"],
                     "failing_line": 6,
                     "locator_observations": [{"authored_selector": "x", "match_count": 0}] * 40,
-                    **navigation,
+                    **recorded,
                 },
             },
             "page_text": "x" * 6000,
@@ -1519,7 +1541,7 @@ def test_the_run_packets_typed_failure_facts_survive_compaction(navigation: dict
     assert retained["run"]["workflow_run_id"] == "wr_cold"
     assert retained["failure"]["error_codes"] == ["user_code_error"]
     assert retained["failure"]["failing_line"] == 6
-    assert {key: value for key, value in retained["failure"].items() if key == "navigation_observation"} == navigation
+    assert {key: value for key, value in retained["failure"].items() if key.endswith("_observation")} == recorded
     assert json.loads(_summarize_tool_output(once))["build_test_packet"] == retained
     # The list tail is what yields, not the scalars a repair acts on.
     assert "locator_observations" not in retained["failure"]

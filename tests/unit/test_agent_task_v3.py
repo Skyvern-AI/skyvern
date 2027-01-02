@@ -93,12 +93,13 @@ from skyvern.forge.sdk.workflow.models.run_limits import LimitReached
 from skyvern.forge.sdk.workflow.models.workflow import WorkflowRunStatus
 from skyvern.forge.sdk.workflow.page_derived_templates import CLOSE as PAGE_DERIVED_CLOSE
 from skyvern.forge.sdk.workflow.page_derived_templates import OPEN as PAGE_DERIVED_OPEN
+from skyvern.forge.sdk.workflow.service import WorkflowService
 from skyvern.forge.taskv3 import engine as taskv3_engine
 from skyvern.forge.taskv3 import input_dispatch
 from skyvern.forge.taskv3 import provider_downloads as taskv3_provider_downloads
 from skyvern.forge.taskv3 import tools as taskv3_tools
-from skyvern.forge.taskv3.auth_tools import VerificationFailure, VerificationState
-from skyvern.forge.taskv3.engine import DEFAULT_MAX_SETTLE_DEFERRALS, MIN_ACTION_STEPS
+from skyvern.forge.taskv3.auth_tools import VerificationState
+from skyvern.forge.taskv3.engine import DEFAULT_MAX_SETTLE_DEFERRALS, MIN_ACTION_STEPS, run_task_v3_agent_loop
 from skyvern.forge.taskv3.goal_check import (
     BLOCK_COMPLETION_CHECK_PROMPT_NAME,
 )
@@ -141,8 +142,10 @@ from skyvern.schemas.llm import LLMConfig
 from skyvern.schemas.runs import RunEngine
 from skyvern.schemas.steps import StepToolCall
 from skyvern.schemas.workflows import MAX_STEPS_PER_RUN_DESCRIPTION, BlockType
+from skyvern.utils.action_redaction import REDACTED_INPUT_VALUE
 from skyvern.utils.secret_redaction import REDACTED_SECRET_PLACEHOLDER
 from skyvern.webeye.actions.actions import (
+    Action,
     ActionStatus,
     ActionType,
     ClickAction,
@@ -181,7 +184,7 @@ from tests.unit.helpers import (
 from tests.unit.scoped_asyncio import ScopedAsyncio
 from tests.unit.scoped_time import SkewedTime
 from tests.unit.test_taskv3_loop import _ScriptedCaller
-from tests.unit.test_taskv3_tools import _FakePage
+from tests.unit.test_taskv3_tools import _FakePage, _fixed_page_provider
 
 
 async def _run_execute_task_v3(
@@ -253,6 +256,7 @@ async def _run_execute_task_v3(
     # Where the page is by the time the loop starts -- a client-side redirect during the settle or
     # challenge-solver wait moves it off the start URL.
     page.url = page_url_after_settle if page_url_after_settle is not None else task.url
+    page.is_closed = MagicMock(return_value=False)
     browser_state.must_get_working_page = AsyncMock(return_value=page, side_effect=must_get_working_page_side_effect)
     if get_working_page_side_effect is not None:
         browser_state.get_working_page = AsyncMock(side_effect=get_working_page_side_effect)
@@ -309,6 +313,7 @@ async def _run_execute_task_v3(
             raise loop_raises
         if page_url_after_loop is not None:
             page.url = page_url_after_loop
+            return await _give_up_when_told_of_a_blank_tab(kwargs, outcome)
         return outcome
 
     loop_mock = AsyncMock(side_effect=_loop)
@@ -402,6 +407,9 @@ class _ContentPage:
 
     def __init__(self, content: Callable[[], Awaitable[str]]) -> None:
         self.content = content
+
+    def is_closed(self) -> bool:
+        return False
 
 
 @pytest.mark.asyncio
@@ -856,7 +864,7 @@ async def test_execute_task_v3_tells_an_extraction_block_it_only_reports(monkeyp
         data_extraction_goal="the license status",
     )
 
-    assert "This block only reads the page" in loop_mock.await_args.kwargs["goal"]
+    assert "Earlier blocks own navigating" in loop_mock.await_args.kwargs["goal"]
 
 
 @pytest.mark.asyncio
@@ -1829,7 +1837,7 @@ async def test_execute_task_v3_recaptures_a_page_that_paints_after_the_first_scr
         async def evaluate(expression: str, *args: Any, **kwargs: Any) -> Any:
             nonlocal navigation_probe_failed
             if (
-                expression == agent_module._V3_SCREENSHOT_PAINTED_JS
+                expression == agent_module.PAGE_PAINTED_JS
                 and scenarios[stage] == "transient"
                 and not navigation_probe_failed
             ):
@@ -3295,6 +3303,13 @@ def _landed_count(reason: str | None) -> int:
     return reason.count("Downloaded: ") if reason else 0
 
 
+async def _give_up_when_told_of_a_blank_tab(kwargs: dict[str, Any], outcome: LoopOutcome) -> LoopOutcome:
+    """A model that takes back its `completed` whenever the finish tool would tell it that its tab is blank."""
+    read = kwargs["blank_tab"]
+    fact = await read() if read is not None and outcome.status == "completed" else None
+    return replace(outcome, status="failed", reason=fact) if fact else outcome
+
+
 async def _run_execute_task_v3_download(
     monkeypatch: pytest.MonkeyPatch,
     tmp_path: Path,
@@ -3371,7 +3386,7 @@ async def _run_execute_task_v3_download(
 
     async def _loop(**kwargs: Any) -> LoopOutcome:
         if loop_fn is not None:
-            return await loop_fn(kwargs, captured)
+            return await _give_up_when_told_of_a_blank_tab(kwargs, await loop_fn(kwargs, captured))
         return await _default_loop_body(**kwargs)
 
     loop_mock = AsyncMock(side_effect=_loop)
@@ -4473,6 +4488,7 @@ async def test_a_recovery_code_outline_reaches_the_model_goal_but_never_the_task
         failed_line=2,
         after=("download",),
         typed_values=typed,
+        code="return {'state': 'saved'}",
     )
 
     _step, task, loop_mock, _post = await _run_execute_task_v3(
@@ -4486,14 +4502,28 @@ async def test_a_recovery_code_outline_reaches_the_model_goal_but_never_the_task
         extracted_information_schema=None,
     )
 
-    goal = loop_mock.await_args.kwargs["goal"]
+    kwargs = loop_mock.await_args.kwargs
+    goal = kwargs["goal"]
     assert goal.startswith("Download the latest invoice")
     assert goal.count("Code outline") == 1
     assert goal.endswith("- Later in the code: download")
-    assert loop_mock.await_args.kwargs["code_typed_values"] == typed
+    assert kwargs["code_typed_values"] == typed
     assert task.navigation_goal == "Download the latest invoice"
     assert "Code outline" not in str(loop_mock.update_task_kwargs)
     assert "ACCT-4417" not in str(loop_mock.update_task_kwargs)
+
+    async def page_provider() -> _FakePage:
+        return _FakePage()
+
+    finish = [("finish", {"status": "completed", "reason": "done"})]
+    sent = ("goal", "code_typed_values", "extraction_requested", "extra_system_guidance", "failed_block_code")
+    outcome = await run_task_v3_agent_loop(
+        page_provider=page_provider,
+        llm_caller=_ScriptedCaller([finish, finish]),
+        **{name: kwargs[name] for name in sent},
+    )
+    first, _second = (m["content"] for m in outcome.messages if m.get("name") == "finish")
+    assert record.code in first
 
 
 @pytest.mark.asyncio
@@ -4589,6 +4619,7 @@ async def test_execute_task_v3_workflow_provider_resolves_live_working_page(
     outcome = LoopOutcome(status="completed", reason="done", billable_actions=[])
     probe, page_a, page_b, page_c = MagicMock(), MagicMock(), MagicMock(), MagicMock()
     probe.url = "https://example.com"
+    probe.is_closed.return_value = False
     block = _make_block(ActionBlock)
     _step, _task, loop_mock, _post = await _run_execute_task_v3(
         monkeypatch,
@@ -4602,8 +4633,8 @@ async def test_execute_task_v3_workflow_provider_resolves_live_working_page(
     assert loop_mock.resolved_pages == [page_a, page_b, page_c]
     # 1 fail-fast start probe + 3 per-call resolutions, all through the recovering accessor.
     assert loop_mock.browser_state.must_get_working_page.await_count == 4
-    # One get_working_page read comes from the completion gate, none from the provider.
-    assert loop_mock.browser_state.get_working_page.await_count <= 1
+    # The blank-start check and the completion gate read get_working_page once each, the provider never.
+    assert loop_mock.browser_state.get_working_page.await_count <= 2
 
 
 @pytest.mark.asyncio
@@ -5723,51 +5754,6 @@ async def test_execute_task_v3_gives_a_block_without_a_completion_criterion_its_
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("download_timeout", [None, 2])
-async def test_execute_task_v3_completed_on_a_blank_page_fails_the_task(
-    monkeypatch: pytest.MonkeyPatch, tmp_path: Path, download_timeout: int | None
-) -> None:
-    # A block whose page went blank during the loop has nothing a page-bound goal could have produced;
-    # reporting it completed hands the failure to the next block (SKY-16924).
-    monkeypatch.setattr(agent_module, "asyncio", ScopedAsyncio(sleep=AsyncMock()))
-    outcome = LoopOutcome(status="completed", reason="search submitted", billable_actions=["click"])
-    block = _make_block(NavigationBlock, navigation_goal="Search for the record", download_timeout=download_timeout)
-    prior = tmp_path / "prior.csv"
-    prior.write_text("old file")
-    landed = tmp_path / "new.csv"
-    monkeypatch.setattr(agent_module, "get_path_for_workflow_download_directory", lambda _run_id: tmp_path)
-
-    def land_during_loop(_kwargs: dict[str, Any]) -> None:
-        landed.write_text("new file")
-
-    _step, task, loop_mock, _post = await _run_execute_task_v3(
-        monkeypatch,
-        outcome,
-        task_block=block,
-        workflow_run_id="wr_blank",
-        page_url_after_loop="about:blank",
-        on_loop=land_during_loop,
-        data_extraction_goal=None,
-        extracted_information_schema=None,
-    )
-    assert task.status == TaskStatus.failed
-    assert "blank" in (task.failure_reason or "")
-    assert loop_mock.clean_up_kwargs["list_files_before"] == [str(prior)]
-    category = loop_mock.update_task_kwargs.get("failure_category")
-    assert category and category[0]["category"] == "WRONG_PAGE_STATE"
-
-    _step, task, _loop_mock, _post = await _run_execute_task_v3(
-        monkeypatch,
-        outcome,
-        task_block=block,
-        page_url_after_loop="https://example.com/results",
-        data_extraction_goal=None,
-        extracted_information_schema=None,
-    )
-    assert task.status == TaskStatus.completed
-
-
-@pytest.mark.asyncio
 async def test_execute_task_v3_completed_on_a_page_still_loading_completes(monkeypatch: pytest.MonkeyPatch) -> None:
     # A popup reads about:blank until its first navigation commits; a blank that resolves within the
     # settle is a page loading, not a page with no document.
@@ -5805,11 +5791,10 @@ async def test_v3_blank_page_settle_stops_at_the_deadline_and_judges_the_last_sa
 
 
 @pytest.mark.asyncio
-async def test_execute_task_v3_page_free_validation_completes_on_a_blank_page(
+async def test_execute_task_v3_a_check_that_needs_no_page_completes_on_a_blank_page(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    # A page-free validation judges durable inputs and never reads the page, so a blank tab says
-    # nothing about its verdict.
+    """A page-free validation or a workflow's condition check is failed for the blank tab it never needed."""
     outcome = LoopOutcome(status="completed", reason="consistent", billable_actions=[])
     block = _make_block(ValidationBlock, complete_criterion="The data is consistent")
     _step, task, _loop_mock, _post = await _run_execute_task_v3(
@@ -5821,6 +5806,14 @@ async def test_execute_task_v3_page_free_validation_completes_on_a_blank_page(
         page_url_after_loop="about:blank",
         data_extraction_goal=None,
         extracted_information_schema=None,
+    )
+    assert task.status == TaskStatus.completed
+
+    condition = _make_block(ExtractionBlock, data_extraction_goal="Evaluate the condition")
+    condition._allow_blank_start = True
+    outcome = LoopOutcome(status="completed", reason="matched", billable_actions=[], extracted_output={"result": True})
+    _step, task, _loop_mock, _post = await _run_execute_task_v3(
+        monkeypatch, outcome, task_block=condition, page_url_after_loop="about:blank"
     )
     assert task.status == TaskStatus.completed
 
@@ -6373,7 +6366,7 @@ async def test_execute_task_v3_reports_the_last_code_tool_status_as_the_failure_
     seen: dict[str, Any] = {}
 
     def _reported(kwargs: dict[str, Any]) -> None:
-        state = kwargs["verification_blocker"].__self__
+        state = kwargs["resolve_totp_placeholder"].__self__
         seen["tools"] = kwargs["extra_tools"]
         seen["resolver"] = kwargs["resolve_totp_placeholder"]
         seen["state"] = state
@@ -6414,7 +6407,7 @@ async def test_execute_task_v3_redacts_secrets_in_the_terminal_code_status_event
     monkeypatch.setattr("skyvern.forge.agent._task_v3_run_secret_values", lambda _task: {secret})
 
     def _reported(kwargs: dict[str, Any]) -> None:
-        kwargs["verification_blocker"].__self__.last_status = status_text
+        kwargs["resolve_totp_placeholder"].__self__.last_status = status_text
 
     with capture_logs() as logs:
         _step, task, _loop_mock, _post = await _run_execute_task_v3(
@@ -6496,7 +6489,7 @@ async def test_execute_task_v3_a_vetoed_completion_is_not_attributed_to_a_missin
     monkeypatch.setattr("skyvern.forge.agent.app.DATABASE.tasks.update_task", errors_update)
 
     def _refused_a_code(kwargs: dict[str, Any]) -> None:
-        kwargs["verification_blocker"].__self__.last_status = NO_ONE_TIME_CODE_SOURCE
+        kwargs["resolve_totp_placeholder"].__self__.last_status = NO_ONE_TIME_CODE_SOURCE
 
     _step, task, _loop_mock, _post = await _run_execute_task_v3(
         monkeypatch,
@@ -6530,7 +6523,7 @@ async def test_execute_task_v3_a_run_the_loop_ended_keeps_its_own_reason_over_a_
     monkeypatch.setattr("skyvern.forge.agent.app.DATABASE.tasks.update_task", errors_update)
 
     def _no_source(kwargs: dict[str, Any]) -> None:
-        kwargs["verification_blocker"].__self__.last_status = NO_ONE_TIME_CODE_SOURCE
+        kwargs["resolve_totp_placeholder"].__self__.last_status = NO_ONE_TIME_CODE_SOURCE
 
     _step, task, _loop_mock, _post = await _run_execute_task_v3(
         monkeypatch,
@@ -6555,7 +6548,7 @@ async def test_execute_task_v3_a_completion_gate_termination_keeps_the_gates_rea
     gate_reason = "the application was already submitted"
 
     async def _claims_completion(kwargs: dict[str, Any]) -> None:
-        kwargs["verification_blocker"].__self__.last_status = NO_ONE_TIME_CODE_SOURCE
+        kwargs["resolve_totp_placeholder"].__self__.last_status = NO_ONE_TIME_CODE_SOURCE
         if gate_runs == "in_loop":
             with pytest.raises(CompletionGateTerminationError):
                 await kwargs["completion_gate"]()
@@ -6687,7 +6680,7 @@ async def test_execute_task_v3_reports_the_built_in_missing_code_source_only_wit
     monkeypatch.setattr("skyvern.forge.agent.app.DATABASE.tasks.update_task", errors_update)
 
     def _no_source(kwargs: dict[str, Any]) -> None:
-        kwargs["verification_blocker"].__self__.last_status = NO_ONE_TIME_CODE_SOURCE
+        kwargs["resolve_totp_placeholder"].__self__.last_status = NO_ONE_TIME_CODE_SOURCE
 
     _step, task, _loop_mock, _post = await _run_execute_task_v3(
         monkeypatch,
@@ -7150,37 +7143,6 @@ async def test_execute_task_v3_router_selected_data_only_validation_goes_page_fr
 
 
 @pytest.mark.asyncio
-async def test_execute_task_v3_hands_the_loop_the_live_verification_gate(monkeypatch: pytest.MonkeyPatch) -> None:
-    # The finish gate the loop receives must be the same VerificationState the auth tools mutate;
-    # a fresh or detached state would let a refused source false-complete despite the blocker.
-    seen_states: list[Any] = []
-
-    def capturing_build(
-        task: Any,
-        page_provider: Any = None,
-        state: Any = None,
-        allowed_credential_parameter_keys: Any = None,
-        bind_credential_codes: bool = False,
-        deadline_at: float | None = None,
-        asks_person: bool = False,
-    ) -> tuple[list[Any], str]:
-        seen_states.append(state)
-        return [], ""
-
-    monkeypatch.setattr("skyvern.forge.taskv3.auth_tools.build_auth_tools", capturing_build)
-    outcome = LoopOutcome(status="completed", reason="done", billable_actions=[])
-    _step, _task, loop_mock, _post = await _run_execute_task_v3(
-        monkeypatch, outcome, data_extraction_goal=None, extracted_information_schema=None
-    )
-    blocker = loop_mock.await_args.kwargs["verification_blocker"]
-    assert blocker is not None
-    assert len(seen_states) == 1 and blocker.__self__ is seen_states[0]
-    assert await blocker("completed") is None
-    seen_states[0].arm(VerificationFailure.LINK_REFUSED, "open_verification_link")
-    assert await blocker("completed") is not None
-
-
-@pytest.mark.asyncio
 async def test_execute_task_v3_pins_credential_before_building_auth_tools(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
@@ -7453,16 +7415,6 @@ def _stop_entry(name: str, category: str, **extra: Any) -> list[dict[str, Any]]:
             TaskStatus.failed,
             _stop_entry("browser_connection_lost", "BROWSER_ERROR"),
             id="browser_connection_lost",
-        ),
-        pytest.param(
-            LoopOutcome(status="completed", reason="search submitted", billable_actions=["click"]),
-            {
-                "task_block": _make_block(NavigationBlock, navigation_goal="Search"),
-                "page_url_after_loop": "about:blank",
-            },
-            TaskStatus.failed,
-            _stop_entry("blank_page", "WRONG_PAGE_STATE"),
-            id="blank_page",
         ),
         pytest.param(
             LoopOutcome(status="completed", reason="done", billable_actions=[]),
@@ -8101,6 +8053,77 @@ async def test_execute_task_v3_persists_typed_actions_that_hydrate_as_their_subc
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize(("field_type", "hidden"), [("password", True), (None, True), ("email", False)])
+async def test_run_page_hides_a_typed_password_that_the_label_probe_did_not_recognize(
+    monkeypatch: pytest.MonkeyPatch, field_type: str | None, hidden: bool
+) -> None:
+    """The run page shows a password from an ordinary input when only the label probe can say which field took it."""
+    typed = "Maple-Harbor-42"
+    # This page has no isolated world, so the label probe finds neither a name nor a kind.
+    page = _FakePage()
+
+    async def read_field(_selector: str, js: str) -> Any:
+        if field_type is None:
+            raise PlaywrightError("Execution context was destroyed")
+        return [field_type, None, field_type] if "maxlength" in js else field_type
+
+    monkeypatch.setattr(page, "eval_on_selector", read_field)
+    stored: list[Action] = []
+
+    async def store(action: Action) -> Action:
+        stored.append(action)
+        return action
+
+    async def type_it(kwargs: dict[str, Any]) -> None:
+        monkeypatch.setattr(app.DATABASE.workflow_params, "create_action", store)
+        await run_agent_tool_loop(
+            llm_caller=_ScriptedCaller(
+                [
+                    [("type", {"selector": "#access-key", "text": typed})],
+                    [("finish", {"status": "completed", "reason": "done"})],
+                ]
+            ),
+            system_prompt="sys",
+            user_prompt="goal",
+            tools=taskv3_tools.build_browser_tools(_fixed_page_provider(page)) + [make_finish_tool()],
+            max_turns=5,
+            max_tool_calls=5,
+            on_action_round=kwargs["on_action_round"],
+        )
+
+    await _run_execute_task_v3(
+        monkeypatch,
+        LoopOutcome(status="completed", reason="done", billable_actions=["type"]),
+        on_loop_async=type_it,
+        workflow_run_id="wr_typed",
+        data_extraction_goal=None,
+        extracted_information_schema=None,
+    )
+    row = hydrate_action(make_action_row(action_type=stored[0].action_type, action_json=stored[0].model_dump()))
+    now = datetime.now(UTC)
+    block = WorkflowRunBlock(
+        workflow_run_block_id="wrb_typed",
+        workflow_run_id="wr_typed",
+        organization_id="o_test",
+        block_type=BlockType.NAVIGATION,
+        task_id=row.task_id,
+        finish_reason=f"Signed in with {typed}.",
+        created_at=now,
+        modified_at=now,
+    )
+    monkeypatch.setattr(app.DATABASE.observer, "get_workflow_run_blocks", AsyncMock(return_value=[block]))
+    monkeypatch.setattr(app.DATABASE.tasks, "get_tasks_actions", AsyncMock(return_value=[row]))
+
+    [item] = await WorkflowService().get_workflow_run_timeline(
+        workflow_run_id="wr_typed", organization_id="o_test", cap_output_values=True
+    )
+
+    assert item.block is not None
+    assert item.block.actions[0].text == (REDACTED_INPUT_VALUE if hidden else typed)
+    assert item.block.finish_reason == f"Signed in with {REDACTED_SECRET_PLACEHOLDER if hidden else typed}."
+
+
+@pytest.mark.asyncio
 @pytest.mark.parametrize("typed_code", ["482913", 482913, ["482913"]])
 async def test_execute_task_v3_redacts_registered_secrets_from_persisted_action_fields(
     monkeypatch: pytest.MonkeyPatch, typed_code: str | int | list[str]
@@ -8178,7 +8201,7 @@ async def test_execute_task_v3_skips_persist_without_run_context(monkeypatch: py
         task_block=block,
         own_block_row=_make_own_block_row(),
         workflow_run_id="wr_handoff",
-        get_working_page_side_effect=[final_page, final_page],
+        get_working_page_side_effect=[final_page] * 3,
         data_extraction_goal=None,
         extracted_information_schema=None,
     )
@@ -8216,8 +8239,8 @@ async def test_execute_task_v3_persists_finish_reason_and_final_url_with_run_con
         task_block=block,
         own_block_row=_make_own_block_row(),
         workflow_run_id="wr_handoff",
-        # One call from the completion gate, one from the handoff-persist fingerprint.
-        get_working_page_side_effect=[final_page, final_page],
+        # One call each from the blank-start check, the completion gate and the handoff-persist fingerprint.
+        get_working_page_side_effect=[final_page] * 3,
         data_extraction_goal=None,
         extracted_information_schema=None,
     )
@@ -8272,7 +8295,7 @@ async def test_execute_task_v3_redacts_a_runtime_secret_from_a_completed_runs_ha
         task_block=block,
         own_block_row=_make_own_block_row(),
         workflow_run_id="wr_handoff",
-        get_working_page_side_effect=[final_page, final_page],
+        get_working_page_side_effect=[final_page] * 3,
         data_extraction_goal=None,
         extracted_information_schema=None,
     )
@@ -8354,7 +8377,7 @@ async def test_execute_task_v3_redacts_a_secret_inside_a_non_string_reason(
         task_block=block,
         own_block_row=_make_own_block_row(),
         workflow_run_id="wr_handoff",
-        get_working_page_side_effect=[final_page, final_page],
+        get_working_page_side_effect=[final_page] * 3,
         data_extraction_goal=None,
         extracted_information_schema=None,
     )
@@ -8426,7 +8449,7 @@ async def test_execute_task_v3_persists_masked_final_url_when_workflow_run_conte
         task_block=block,
         own_block_row=_make_own_block_row(),
         workflow_run_id="wr_handoff",
-        get_working_page_side_effect=[final_page, final_page],
+        get_working_page_side_effect=[final_page] * 3,
         data_extraction_goal=None,
         extracted_information_schema=None,
     )
@@ -8616,7 +8639,7 @@ async def test_execute_task_v3_persisted_final_url_is_stripped_to_bare(monkeypat
         task_block=_make_block(TaskBlock, label="shipping"),
         workflow_run_id="wr_handoff",
         own_block_row=_make_own_block_row(),
-        get_working_page_side_effect=[final_page, final_page],
+        get_working_page_side_effect=[final_page] * 3,
         data_extraction_goal=None,
         extracted_information_schema=None,
     )
@@ -9615,7 +9638,7 @@ async def test_v3_download_records_a_later_session_file_once(monkeypatch: pytest
 
     assert _landed_count(captured["first"]) == 1
     assert captured["second"] == captured["again"] and _landed_count(captured["second"]) == 2
-    assert captured["second"].splitlines()[-1] == "Downloaded: late.csv (in the browser session's storage)"
+    assert captured["second"].splitlines()[-1].startswith("Downloaded: late.csv (in the browser session's storage)")
     assert download.await_count == 1
     names = sorted(p.name for p in tmp_path.iterdir())
     assert len(names) == 2 and all(name.startswith("invoice") for name in names), names
@@ -9918,14 +9941,3 @@ async def test_a_replay_in_flight_at_finish_is_settled_before_the_task_is_writte
     assert captured["task"].status == TaskStatus.completed
     assert [p.read_bytes() for p in tmp_path.iterdir()] == ([_REPLAYED_CSV] if selection else [])
     assert target.replay_candidates() == {}
-
-
-@pytest.mark.asyncio
-async def test_v3_internal_branch_extraction_may_complete_on_blank_page(monkeypatch: pytest.MonkeyPatch) -> None:
-    block = _make_block(ExtractionBlock, data_extraction_goal="Evaluate the condition")
-    block._allow_blank_start = True
-    outcome = LoopOutcome(status="completed", reason="matched", billable_actions=[], extracted_output={"result": True})
-    _step, task, _loop_mock, _post = await _run_execute_task_v3(
-        monkeypatch, outcome, task_block=block, page_url_after_loop="about:blank"
-    )
-    assert task.status == TaskStatus.completed

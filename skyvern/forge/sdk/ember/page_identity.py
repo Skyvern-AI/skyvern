@@ -6,8 +6,8 @@ import secrets
 from typing import Any
 from urllib.parse import urlsplit, urlunsplit
 
-from skyvern.config import settings
 from skyvern.forge.sdk.core.security import secret_key_is_public
+from skyvern.forge.sdk.core.signing_secrets import SigningScope, signing_secrets
 from skyvern.utils.raw_secret_redaction import redact_raw_secrets_for_prompt
 
 EMBER_PAGE_LOCATION_FINGERPRINT_DOMAIN = b"skyvern.copilot.page_location.v1"
@@ -39,7 +39,7 @@ def page_location_fingerprint(value: str | None) -> str | None:
     if parsed.scheme.lower() not in {"http", "https"} or not parsed.netloc:
         return None
     location = urlunsplit(("", "", parsed.path or "/", parsed.query, parsed.fragment))
-    configured_key = settings.SECRET_KEY
+    configured_key = signing_secrets(SigningScope.api_only)[0]
     key = configured_key.encode("utf-8") if not secret_key_is_public(configured_key) else _LOCATION_FALLBACK_SECRET
     digest = hmac.new(
         key,

@@ -118,6 +118,7 @@ def mock_block_execute_deps(
         status=TaskStatus.failed,
         workflow_run_id="wr_test",
         organization_id="o_test",
+        url="",
         navigation_goal="Do the task",
         data_extraction_goal=None,
         complete_criterion=None,

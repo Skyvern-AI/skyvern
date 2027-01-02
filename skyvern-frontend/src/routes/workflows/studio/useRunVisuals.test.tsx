@@ -188,6 +188,7 @@ describe("useRunVisuals loop-iteration threading", () => {
       {
         ...buildBlockItem(
           buildBlock({
+            block_type: "computer_use",
             actions: [
               {
                 action_id: "act_1",

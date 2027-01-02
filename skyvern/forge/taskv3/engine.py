@@ -28,7 +28,7 @@ import functools
 import json
 import time
 from datetime import UTC, datetime
-from typing import Any, Awaitable, Callable, Collection, Mapping, Sequence
+from typing import Any, Awaitable, Callable, Collection, Literal, Mapping, Sequence
 
 import litellm
 import structlog
@@ -40,9 +40,10 @@ from skyvern.forge.sdk.api.llm.config_registry import LLMConfigRegistry
 from skyvern.forge.sdk.api.llm.exceptions import LLMProviderErrorRetryableTask
 from skyvern.forge.sdk.api.llm.schema_validator import json_type_name
 from skyvern.forge.sdk.core import skyvern_context
-from skyvern.forge.sdk.core.skyvern_context import RunArm
+from skyvern.forge.sdk.core.skyvern_context import PageReloadRequest, RunArm
 from skyvern.forge.sdk.experimentation.providers import NoOpExperimentationProvider
 from skyvern.forge.sdk.workflow.models.credential_release import CredentialReleaseGuard
+from skyvern.forge.taskv3.action_places import ActionPlaces
 from skyvern.forge.taskv3.answer_basis_audit import apply_answer_basis_audit
 from skyvern.forge.taskv3.application_context import DECLARE_NOTICE, ApplicationContext, payload_check_reasons
 from skyvern.forge.taskv3.code_surface import apply_surface, configured_surface
@@ -71,10 +72,12 @@ from skyvern.forge.taskv3.intercepted_submission import InterceptedSubmission
 from skyvern.forge.taskv3.llm_call_params import build_call_kwargs
 from skyvern.forge.taskv3.loop import (
     DEFAULT_MAX_SETTLE_DEFERRALS,
+    EXTRACTION_RETAIN_CHARS_HIGH,
     PASSIVE_OBSERVATION_UNKNOWN,
     PERCEPTION_RETAIN_CHARS_HIGH,
     ActionRoundSink,
     ActivityRecency,
+    BlankTabRead,
     CompletionGate,
     DownloadSettle,
     DownloadUntil,
@@ -89,7 +92,6 @@ from skyvern.forge.taskv3.loop import (
     UnsavedDownloads,
     UnseenPageText,
     UntoldDownloads,
-    VerificationBlocker,
     make_finish_tool,
     run_agent_tool_loop,
     set_request_record_on_error,
@@ -103,6 +105,7 @@ from skyvern.forge.taskv3.new_account_password import (
 )
 from skyvern.forge.taskv3.opaque_refs import OpaqueUrlRefs, is_signed_url, mask_opaque_urls
 from skyvern.forge.taskv3.pre_submit_capture import UrlDisplay, hide_url_query
+from skyvern.forge.taskv3.read_file import build_read_file_tool
 from skyvern.forge.taskv3.run_arms import (
     ANSWER_AUDIT_LOG_ONLY_FLAG,
     APPLICATION_CONTEXT_FLAG,
@@ -116,6 +119,7 @@ from skyvern.forge.taskv3.run_arms import (
 )
 from skyvern.forge.taskv3.skills import TaskV3Skills
 from skyvern.forge.taskv3.tools import (
+    HTML_MAX_CHARS,
     BlankWorkingPageGuard,
     DownloadFailureWatch,
     FilePickerWatch,
@@ -206,15 +210,19 @@ How to end:
 How to look:
 - `get_html` with format "text" returns the page's visible text. `observe` lists its controls, each with its address `ref=N`, which other tools take as `selector`. `look` returns a picture, for what text cannot tell you."""
 
-SYSTEM_PROMPT = """You are an autonomous web agent completing a browser task. You drive the browser ONLY through the provided tools; nothing about the page is shown to you unless you call a tool.
+READS_KEPT = "about two full-size reads"
+SYSTEM_PROMPT = (
+    """You are an autonomous web agent completing a browser task. You drive the browser ONLY through the provided tools; nothing about the page is shown to you unless you call a tool.
 
 How to work:
 - Perceive with `observe`: it returns the page's visible interactive elements, each line starting with its address `ref=N`, then a label, type, current value, and (for selects) options. Call it once per page state and act from that snapshot; re-observe only after the page changes.
 - Act by ref: pass the printed `ref=N` exactly as printed as the `selector` argument of `type`, `select_option`, `select_combobox`, `click`, `hover`, `press_key`, `scroll`, `wait`, `file_upload`, `get_html`. A real CSS selector is still accepted, for the rare element only `get_html` revealed.
 - Be efficient — this is the whole point of the engine. After observing a form once, fill every field you can before doing anything that reloads the page. Minimize tool calls and turns.
 - Batch aggressively: in ONE turn you can `type` into many fields AND `click` many radio/checkbox options AND `select_option` on several dropdowns. Answer a whole form section in a single turn — never spend a separate turn on each click.
-- Autocomplete / typeahead / combobox fields (location, school, employer lookups) render suggestions only AFTER you type, and the raw text you type is NOT accepted until you pick a suggestion. Use the `select_combobox` tool (selector + value) for these — it types, waits for the suggestions to render, selects the best-matching one, and verifies the field committed. Do NOT `type` into them or press keys on your own initiative. If `select_combobox` returns an error, the field is genuinely unfilled — never treat it as done — unless the error says the field may already hold the value: then check what the page shows. Act on what that error tells you rather than substituting a value of your own: this field commits only the suggestions the page itself offers, and those are often coarser than the value you hold.
-- `observe` already gives you everything you need to fill a field (ref, label, type, current value, options, and the surrounding question text) — act on it directly. `get_html` markup is a rare last resort for ONE specific element `observe` failed to describe: NEVER read a whole page/form/section's markup, NEVER re-read the same element, and NEVER inspect more than once before acting. Its text format (the page's visible text) is the one whole-page read that is cheap and honest — use it when the goal is about what the page shows, not where a control is. A read that reports being cut is the one case where calling `get_html` again is right: it names the total size and the `offset` that continues it, so read on until you have the part you need — that is finishing ONE read, not inspecting twice. Your reads stay in this conversation until they add up to about two full-size reads; past that the oldest are replaced by a one-line note naming the read, so as you go, write down in your own words what each part told you — that is what you will still have when the earlier part is gone. A read that returns exactly the bytes of a read still shown above is replaced by a short note saying so: look at that earlier read.
+- Autocomplete / typeahead / combobox fields (location, school, employer lookups) render suggestions only AFTER you type, and the raw text you type is NOT accepted until you pick a suggestion. Use the `select_combobox` tool (selector + value) for these — it types, waits for the suggestions to render, selects the best-matching one, and verifies the field committed. If `select_combobox` returns an error, the field is genuinely unfilled — never treat it as done — unless the error says the field may already hold the value: then check what the page shows. Act on what that error tells you rather than substituting a value of your own: this field commits only the suggestions the page itself offers, and those are often coarser than the value you hold.
+- `observe` already gives you everything you need to fill a field (ref, label, type, current value, options, and the surrounding question text) — act on it directly. `get_html` markup is a rare last resort for ONE specific element `observe` failed to describe: NEVER read a whole page/form/section's markup, NEVER re-read the same element, and NEVER inspect more than once before acting. Its text format (the page's visible text) is the one whole-page read that is cheap and honest — use it when the goal is about what the page shows, not where a control is. A read that reports being cut is the one case where calling `get_html` again is right: it names the total size and the `offset` that continues it, so read on until you have the part you need — that is finishing ONE read, not inspecting twice. Your reads stay in this conversation until they add up to """
+    + READS_KEPT
+    + """; past that the oldest are replaced by a one-line note naming the read, so as you go, write down in your own words what each part told you — that is what you will still have when the earlier part is gone. A read that returns exactly the bytes of a read still shown above is replaced by a short note saying so: look at that earlier read.
 - `look` is a separate last resort for when the TEXT tools are not enough: you can't tell what the page looks like, a control you expect isn't in `observe` (custom or shadow-DOM widgets), or an action isn't taking and you can't tell why. It returns ONE screenshot with every visible control boxed and numbered; then act on a number with `click(mark=N)` or `type(mark=N, text=...)`. Do NOT call `look` to double-check what `observe` already told you, and do not call it every turn — it is for when you are genuinely stuck on something visual.
 - Inspecting the page does NOT progress the task — only `type`/`select_option`/`click` do. If your recent turns were mostly `observe`/`get_html` with little typing or clicking, you are stuck inspecting: stop, and fill every field you can from the latest `observe` snapshot using its refs before doing anything else.
 - Before calling finish with status=completed, re-check with `observe` that the goal's effect is present in the page's SETTLED, loaded content (no loading indicators or empty panels standing in for it), that every required field holds its intended value, and that the only remaining step is the final submit; fix anything missing first. Call `finish(status, reason, extracted_output)` when the goal is achieved, or when you have established that it cannot be achieved; the finish tool's own description says which status each outcome takes.
@@ -224,6 +232,7 @@ Rules:
 - A page message rejecting your submission and inviting you to try again is not an instruction to loop: retry at most once, and if the outcome is unchanged, finish honestly naming the rejection as the reason.
 - When a submit is refused, find the page's own message in `observe`: a `text:` line that reads as a rejection or validation message, or a field marked `*invalid`. Fix the named field if the task's data allows; otherwise finish and quote that message as the reason. A captcha widget that is merely present on the page is not evidence that it blocked the submission.
 - Do not submit forms or take irreversible actions unless the goal explicitly instructs it."""
+)
 # For a run with the password tool. Models took the flat ban on credentials for the task's own, and stopped at sign-ups.
 SYSTEM_PROMPT_WITH_PASSWORD_TOOL = SYSTEM_PROMPT.replace(
     "or credentials and secrets,",
@@ -449,6 +458,7 @@ async def run_task_v3_agent_loop(
     credential_totp_usable: bool = False,
     secret_placeholders: Collection[str] = (),
     asks_person: bool = False,
+    action_places: ActionPlaces | None = None,
     page_free: bool = False,
     page_fingerprint: Callable[[], Awaitable[str | None]] | None = None,
     settle_fingerprint: Callable[[], Awaitable[str | None]] | None = None,
@@ -457,7 +467,9 @@ async def run_task_v3_agent_loop(
     pending_marker: Callable[[str], Awaitable[str | None]] | None = None,
     download_wait: DownloadWait | None = None,
     download_until: DownloadUntil | None = None,
-    download_baseline: Collection[str] = (),
+    # What the browser session held before the block; None when that is not known.
+    download_baseline: Collection[str] | None = None,
+    names_before_rename: Mapping[tuple[int, int, int, int], str] | None = None,
     uses_cell_downloads: Callable[[], bool] | None = None,
     download_tally: Callable[[], DownloadTally | None] | None = None,
     session_downloads: SessionDownloadWatch | None = None,
@@ -469,8 +481,8 @@ async def run_task_v3_agent_loop(
     download_tally_before: DownloadTally | None = None,
     native_download_attempt: NativeDownloadAttempt | None = None,
     completion_gate: CompletionGate | None = None,
+    blank_tab: BlankTabRead | None = None,
     staged_downloads: set[str] | None = None,
-    verification_blocker: VerificationBlocker | None = None,
     initial_navigation_status: int | None = None,
     initial_target_document_check: Callable[[], Awaitable[bool]] | None = None,
     starting_page: StartingPage | None = None,
@@ -478,10 +490,11 @@ async def run_task_v3_agent_loop(
     swapped_literal_tokens: frozenset[str] = frozenset(),
     login_budget_exempt_tokens: Callable[[], Collection[str]] | None = None,
     page_probe: Callable[[], Awaitable[str | None]] | None = None,
+    running_captcha_token_requests: Callable[[], Awaitable[list[float] | None]] | None = None,
     reload_page: Callable[[], Awaitable[None]] | None = None,
     settle_reload_signal: Callable[[bool], Awaitable[bool | None]] | None = None,
     submission_evidence: Callable[[], Awaitable[str | None]] | None = None,
-    recover_page: Callable[[Any], Awaitable[bool | None]] | None = None,
+    take_reload_request: Callable[[Any], Awaitable[PageReloadRequest | Literal[False] | None]] | None = None,
     open_tabs: Callable[[], Awaitable[list[Any]]] | None = None,
     restore_page_url: Callable[[Any, str], Awaitable[None]] | None = None,
     download_attempts: Callable[[], int | None] | None = None,
@@ -519,6 +532,7 @@ async def run_task_v3_agent_loop(
     block_completion_judge: GoalJudge | None = None,
     # Appended to the goal, whose Code outline section is last, only as far as the request has room for them.
     code_typed_values: tuple[CodeTypedValue, ...] = (),
+    failed_block_code: str = "",
     anthropic_cache_markers: bool = False,
     # The submissions a page-level interceptor held for the run's browser context; a local read, never a page call.
     intercepted_submissions: Callable[[], Sequence[InterceptedSubmission]] | None = None,
@@ -643,11 +657,11 @@ async def run_task_v3_agent_loop(
         )
     )
 
-    async def _recover(page: Any) -> bool | None:
-        if recover_page is None:
+    async def _take_reload_request(page: Any) -> PageReloadRequest | Literal[False] | None:
+        if take_reload_request is None:
             return None
         async with asyncio.timeout(_deadline_remaining()):
-            return await recover_page(page)
+            return await take_reload_request(page)
 
     unseen_text = None if page_free else UnseenPageText()
     # The run's URL display: the sampled pre-submit capture's when it has one, else this run's own; closed below.
@@ -694,15 +708,16 @@ async def run_task_v3_agent_loop(
             download_failures=failure_watch,
             download_wait=download_wait,
             download_until=download_until,
-            download_baseline=download_baseline,
+            download_baseline=download_baseline or (),
             uses_cell_downloads=uses_cell_downloads,
             download_tally=download_tally,
             session_downloads=session_downloads,
-            recover_page=_recover if recover_page is not None else None,
+            take_reload_request=_take_reload_request if take_reload_request is not None else None,
             url_display=display,
             open_tabs=open_tabs,
             file_pickers=file_pickers,
             asks_person=asks_person,
+            action_places=action_places,
         )
     )
     last_submission_evidence: str | None = None
@@ -740,10 +755,9 @@ async def run_task_v3_agent_loop(
     # run's deadline and cancellation so probing cannot overrun either. Page-free runs never probe.
     activity = ActivityRecency()
     submit_watch = SubmitWatch()
-    # A page-free run has no tool that could trigger a download, nor anything to type a verification code into.
+    # A page-free run has no tool that could trigger a download.
     if page_free:
         download_settle = None
-        verification_blocker = None
     refuse_input_entry = block_type == BlockType.EXTRACTION
     refuse_navigation = block_type == BlockType.VALIDATION
     deadline_at = time.monotonic() + deadline_seconds if deadline_seconds is not None else None
@@ -914,9 +928,9 @@ async def run_task_v3_agent_loop(
         download_settle=download_settle,
         download_wait=download_wait,
         staged_downloads=staged_downloads,
-        verification_blocker=verification_blocker,
         terminate_premise=_terminate_premise if premise_on else None,
         completion_gate=None if page_free else completion_gate,
+        blank_tab=blank_tab,
         download_facts=download_facts,
         error_code_mapping=error_code_mapping,
         error_code_required=app.AGENT_FUNCTION.task_v3_error_code_required(organization_id=organization_id),
@@ -928,6 +942,7 @@ async def run_task_v3_agent_loop(
         untold_downloads=untold_downloads,
         hold_completed_on_landed_file=hold_completed_on_landed_file,
         extraction_requested=extraction_requested,
+        failed_block_code=failed_block_code,
     )
     # An extraction block cannot enter input, so a yes has nothing to act on there and offering the tool cost a turn.
     context_texts = (
@@ -979,6 +994,18 @@ async def run_task_v3_agent_loop(
         base_system_prompt = BRANCH_CHECK_SYSTEM_PROMPT
     elif password_tools:
         base_system_prompt = SYSTEM_PROMPT_WITH_PASSWORD_TOOL
+    answer_read_chars: int | None = None
+    # A branch check is an extraction block too, but it answers with a verdict.
+    if refuse_input_entry and not branch_check:
+        input_limit = model_input_token_limit(llm_caller.llm_config) or PROMPT_HARD_CEILING_TOKENS
+        # Dense tables have 1.5 characters per token. The 60,000 tokens are for what the limit doesn't count: the prompt,
+        # the tools, the newest observe and the reads that the model hasn't seen yet.
+        answer_read_chars = max(
+            PERCEPTION_RETAIN_CHARS_HIGH, min(EXTRACTION_RETAIN_CHARS_HIGH, 3 * (input_limit - 60_000) // 2)
+        )
+        base_system_prompt = base_system_prompt.replace(
+            READS_KEPT, f"about {answer_read_chars // HTML_MAX_CHARS} full-size reads"
+        )
     system_prompt = base_system_prompt + extra_system_guidance
     system_prompt += datetime.now(ctx.tz_info if ctx and ctx.tz_info else UTC).strftime(
         "\n\nToday's date is %Y-%m-%d (%A), %Z."
@@ -1044,6 +1071,19 @@ async def run_task_v3_agent_loop(
             **audit_options,
         )
     )
+    if downloads_dir and not page_free:
+        # After the wrappers above, because a file read touches no page.
+        tools.append(
+            build_read_file_tool(
+                downloads_dir,
+                refs=refs,
+                vision_enabled=vision_enabled,
+                staged_downloads=staged_downloads,
+                download_baseline=download_baseline,
+                names_before_rename=names_before_rename if names_before_rename is not None else {},
+                uses_cell_downloads=uses_cell_downloads,
+            )
+        )
     arm_fields = {"audit_mode_arm": current_run_arm(ANSWER_AUDIT_LOG_ONLY_FLAG)}
     declaration_only_audit = declaring and not application_payload_qualified
     apply_answer_basis_audit(
@@ -1086,7 +1126,7 @@ async def run_task_v3_agent_loop(
             - count_tokens(system_prompt)
             - count_tokens(rest)
             - count_tokens(json.dumps([tool.to_openai_tool() for tool in tools]))
-            - approx_count_tokens("x" * PERCEPTION_RETAIN_CHARS_HIGH)
+            - approx_count_tokens("x" * (answer_read_chars or PERCEPTION_RETAIN_CHARS_HIGH))
         )
         prompt_goal = "\n".join([prompt_goal, *typed_value_rows(code_typed_values, budget)])
     user_prompt = build_user_prompt(
@@ -1145,7 +1185,6 @@ async def run_task_v3_agent_loop(
             activity=activity,
             submit_watch=None if page_free else submit_watch,
             late_request_lines=None if request_record is None else request_record.late_lines,
-            verification_blocker=verification_blocker,
             staged_downloads=staged_downloads,
             opening_read=opening_read,
             passive_reader=functools.partial(_passive_page_read, observe_tool),
@@ -1155,6 +1194,7 @@ async def run_task_v3_agent_loop(
             swapped_literal_tokens=swapped_literal_tokens,
             login_budget_exempt_tokens=login_budget_exempt_tokens,
             page_probe=None if page_free else page_probe,
+            running_captcha_token_requests=None if page_free else running_captcha_token_requests,
             page_fingerprint=None if page_free else page_fingerprint,
             action_effect_fingerprint=None if page_free else action_effect_fingerprint,
             reload_page=None if page_free else reload_page,
@@ -1164,6 +1204,7 @@ async def run_task_v3_agent_loop(
             backstops_for_cap=taskv3_runaway_backstops,
             semantic_commit_stats=semantic_commit_stats,
             refuse_input_entry=refuse_input_entry,
+            answer_read_chars=answer_read_chars,
             refuse_navigation=refuse_navigation,
             tool_trail=tool_trail,
             single_action_block=single_action_block,

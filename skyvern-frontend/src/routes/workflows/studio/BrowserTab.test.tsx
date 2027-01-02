@@ -34,7 +34,10 @@ const mocks = vi.hoisted(() => ({
   debugSession: undefined as unknown,
   runs: [] as Array<{ workflow_run_id: string }>,
   realScreenshot: false,
-  artifactsByUrl: {} as Record<string, Array<Record<string, unknown>>>,
+  artifactsByUrl: {} as Record<
+    string,
+    Array<Record<string, unknown>> | Record<string, unknown>
+  >,
   sessionsByUrl: {} as Record<
     string,
     { browser_session_id: string; completed_at: string | null }
@@ -156,7 +159,7 @@ function buildBlock(
     workflow_run_block_id: "wrb_1",
     workflow_run_id: "wr_1",
     parent_workflow_run_block_id: null,
-    block_type: "task",
+    block_type: "computer_use",
     label: "Go to portal",
     description: null,
     title: null,
@@ -469,7 +472,7 @@ describe("BrowserTab view machine", () => {
     ).toEqual({
       kind: "block",
       workflowRunBlockId: "wrb_historical",
-      blockType: "task",
+      blockType: "computer_use",
     });
 
     selectBrowserTab("Recording");
@@ -704,11 +707,22 @@ describe("BrowserTab view machine", () => {
     expect(screen.queryByTestId("run-live-stream")).toBeNull();
   });
 
-  it("shows the inspected step's screenshot when ?active= is set", () => {
+  it("shows the inspected action, and its screenshot under Browser, when ?active= is set", async () => {
     seedRun({ status: Status.Completed });
+    mocks.artifactsByUrl = {
+      "/artifacts/art_1": {
+        artifact_id: "art_1",
+        uri: "https://r.test/1.png",
+      },
+    };
     mocks.debugSession = { browser_session_id: "pbs_test" };
     renderBrowserPane(`${STUDIO_PATH}&wr=wr_1&wrs=ember&active=act_1`);
 
+    expect(
+      screen.getByRole("heading", { name: "Clicked on the page" }),
+    ).toBeTruthy();
+
+    selectBrowserTab(await screen.findByRole("tab", { name: "Browser" }));
     const shot = screen.getByTestId("hero-screenshot");
     expect(JSON.parse(shot.getAttribute("data-selection") ?? "{}")).toEqual({
       kind: "action",
@@ -1204,17 +1218,18 @@ describe("BrowserTab pills and selection sync", () => {
     mocks.debugSession = { browser_session_id: "pbs_test" };
     renderBrowserPane(`${STUDIO_PATH}&wr=wr_1&active=act_1`);
 
-    expect(screen.getByTestId("hero-screenshot")).toBeTruthy();
+    const action = { name: "Clicked on the page" };
+    expect(screen.getByRole("heading", action)).toBeTruthy();
 
     selectBrowserTab("Live browser");
     expect(screen.getByTestId("browser-pane-stream-slot")).toBeTruthy();
 
     // A timeline click pins the frame (even the already-selected one); the
-    // pane hands the view back to the machine, which lands on Screenshots.
+    // pane hands the view back to the machine, which lands on the action.
     act(() => {
       useRunViewStore.getState().pinFrame("act_1");
     });
-    expect(screen.getByTestId("hero-screenshot")).toBeTruthy();
+    expect(screen.getByRole("heading", action)).toBeTruthy();
   });
 
   it("hides the debug-browser menu while the run's own stream is shown", () => {

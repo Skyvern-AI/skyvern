@@ -9,7 +9,7 @@ from __future__ import annotations
 
 import contextlib
 import json
-from dataclasses import dataclass, field, fields
+from dataclasses import dataclass, field, fields, replace
 from datetime import UTC, datetime, timedelta
 from types import SimpleNamespace
 from typing import Any
@@ -53,6 +53,7 @@ from skyvern.forge.sdk.workflow.models.workflow import (
     WorkflowRunStatus,
     workflow_definition_sha256,
 )
+from skyvern.schemas.proxy_location import ProxyLocation
 from tests.unit.ember_test_helpers import (
     HARNESS_RUN_CREATED_AT,
     INERT_APPROVAL_WORKFLOW_YAML,
@@ -474,32 +475,53 @@ _SKYVERN_RUN_AFTER_OUTSIDE_TESTS = (
     "stealth-chromium",
 )
 _BOTH_RUNS = {"wr-1": _OUTSIDE, "wr-scheduled": _SKYVERN_RUN}
+_NO_PROXY = run_execution._RUN_PROXY_TEXTS["none"]
+_RESIDENTIAL = run_execution._RUN_PROXY_TEXTS["residential"]
+_SAVED_RUNS_UNSET_PROXY = run_execution._SAVED_RUNS_UNSET_PROXY_TEXT
+_DIRECT_TEST_AND_SAVED_RUN = {
+    "wr-1": replace(_OUTSIDE, proxy="none"),
+    "wr-scheduled": replace(_SKYVERN_RUN, proxy="residential"),
+}
+_RESIDENTIAL_SAVED_RUN_AFTER_OUTSIDE_TEST = (
+    _SKYVERN_RUN_TEXT + _RESIDENTIAL + " The build tests in this chat used a hosted browser from an outside provider.",
+    "stealth-chromium",
+)
+
+
+@dataclass(frozen=True)
+class _SavedAgent:
+    proxy_location: ProxyLocation | None = None
+    unset_proxy_goes_residential: bool = True
+    readable: bool = True
 
 
 @pytest.mark.parametrize(
-    ("records", "test_run_ids", "selected", "newer"),
+    ("records", "test_run_ids", "saved", "selected", "newer"),
     [
-        ({}, [], _NOT_RECORDED, _NOT_RECORDED),
-        (RuntimeError("dimensions store unreachable"), ["wr-t1"], _LOOKUP_FAILED, _LOOKUP_FAILED),
+        ({}, [], _SavedAgent(), _NOT_RECORDED, _NOT_RECORDED),
+        (RuntimeError("dimensions store unreachable"), ["wr-t1"], _SavedAgent(), _LOOKUP_FAILED, _LOOKUP_FAILED),
         (
             {**_BOTH_RUNS, "wr-t1": _OUTSIDE},
             ["wr-t1", "wr-t2"],
+            _SavedAgent(),
             (_OUTSIDE_TEXT, "browser-use"),
             (_SKYVERN_RUN_TEXT, "stealth-chromium"),
         ),
         (
             {**_BOTH_RUNS, "wr-t1": _OUTSIDE},
             ["wr-t1"],
+            _SavedAgent(),
             (_OUTSIDE_TEXT, "browser-use"),
             _SKYVERN_RUN_AFTER_OUTSIDE_TESTS,
         ),
         (
             {**_BOTH_RUNS, "wr-t1": _OUTSIDE, "wr-t2": _SKYVERN_RUN},
             ["wr-t1", "wr-t2"],
+            _SavedAgent(),
             (_OUTSIDE_TEXT + _MIXED_TESTS, "browser-use"),
             (_SKYVERN_RUN_TEXT + _MIXED_TESTS, "stealth-chromium"),
         ),
-        (_BOTH_RUNS, [], (_OUTSIDE_TEXT, "browser-use"), (_SKYVERN_RUN_TEXT, "stealth-chromium")),
+        (_BOTH_RUNS, [], _SavedAgent(), (_OUTSIDE_TEXT, "browser-use"), (_SKYVERN_RUN_TEXT, "stealth-chromium")),
         (
             {
                 "wr-1": RunBrowserRecord(family="new-family", category=None),
@@ -507,12 +529,76 @@ _BOTH_RUNS = {"wr-1": _OUTSIDE, "wr-scheduled": _SKYVERN_RUN}
                 "wr-t1": _OUTSIDE,
             },
             ["wr-t1"],
+            _SavedAgent(),
             (
                 "This run's browser was recorded, but whether it was Skyvern-run or from an outside provider is not"
                 " known.",
                 "new-family",
             ),
             _SKYVERN_RUN_AFTER_OUTSIDE_TESTS,
+        ),
+        (
+            _DIRECT_TEST_AND_SAVED_RUN,
+            ["wr-1"],
+            _SavedAgent(),
+            (_OUTSIDE_TEXT + _NO_PROXY + _SAVED_RUNS_UNSET_PROXY, "browser-use"),
+            _RESIDENTIAL_SAVED_RUN_AFTER_OUTSIDE_TEST,
+        ),
+        (
+            {**_DIRECT_TEST_AND_SAVED_RUN, "wr-t1": _SKYVERN_RUN},
+            ["wr-1", "wr-t1"],
+            _SavedAgent(),
+            (
+                _OUTSIDE_TEXT
+                + _NO_PROXY
+                + " The build tests in this chat used a Skyvern-run browser."
+                + _SAVED_RUNS_UNSET_PROXY,
+                "browser-use",
+            ),
+            (_SKYVERN_RUN_TEXT + _RESIDENTIAL + _MIXED_TESTS, "stealth-chromium"),
+        ),
+        *(
+            (
+                _DIRECT_TEST_AND_SAVED_RUN,
+                ["wr-1"],
+                saved,
+                (_OUTSIDE_TEXT + _NO_PROXY, "browser-use"),
+                _RESIDENTIAL_SAVED_RUN_AFTER_OUTSIDE_TEST,
+            )
+            for saved in (
+                _SavedAgent(unset_proxy_goes_residential=False),
+                _SavedAgent(proxy_location=ProxyLocation.NONE),
+                _SavedAgent(proxy_location=ProxyLocation.RESIDENTIAL_GB),
+                _SavedAgent(readable=False),
+            )
+        ),
+        (
+            _DIRECT_TEST_AND_SAVED_RUN,
+            [],
+            _SavedAgent(),
+            (_OUTSIDE_TEXT + _NO_PROXY, "browser-use"),
+            (_SKYVERN_RUN_TEXT + _RESIDENTIAL, "stealth-chromium"),
+        ),
+        (
+            {"wr-1": replace(_OUTSIDE, proxy="residential"), "wr-scheduled": replace(_OUTSIDE, proxy="isp")},
+            ["wr-1"],
+            _SavedAgent(),
+            (_OUTSIDE_TEXT + _RESIDENTIAL + _SAVED_RUNS_UNSET_PROXY, "browser-use"),
+            (_OUTSIDE_TEXT + run_execution._RUN_PROXY_TEXTS["isp"], "browser-use"),
+        ),
+        (
+            {
+                "wr-1": RunBrowserRecord(family=None, category=None, proxy="none"),
+                "wr-scheduled": RunBrowserRecord(family="new-family", category=None, proxy="custom"),
+            },
+            [],
+            _SavedAgent(),
+            (_NOT_RECORDED[0] + _NO_PROXY, "not_recorded"),
+            (
+                "This run's browser was recorded, but whether it was Skyvern-run or from an outside provider is not"
+                " known." + run_execution._RUN_PROXY_TEXTS["custom"],
+                "new-family",
+            ),
         ),
     ],
 )
@@ -521,6 +607,7 @@ async def test_a_carried_run_is_returned_with_the_newer_scheduled_run_beside_it(
     monkeypatch: pytest.MonkeyPatch,
     records: dict[str, RunBrowserRecord] | Exception,
     test_run_ids: list[str],
+    saved: _SavedAgent,
     selected: tuple[str, str],
     newer: tuple[str, str],
 ) -> None:
@@ -537,6 +624,22 @@ async def test_a_carried_run_is_returned_with_the_newer_scheduled_run_beside_it(
     monkeypatch.setattr(
         run_execution.app.AGENT_FUNCTION, "get_run_browser_records", AsyncMock(side_effect=[records]), raising=False
     )
+    monkeypatch.setattr(app.WORKFLOW_SERVICE, "get_workflow_by_permanent_id", AsyncMock(return_value=None))
+    workflow = await inert_approval_workflow(INERT_APPROVAL_WORKFLOW_YAML, workflow_id="wf-1")
+    ctx.staged_workflow = workflow.model_copy(update={"proxy_location": ProxyLocation.RESIDENTIAL})
+
+    async def read_saved_version(workflow_permanent_id: str, organization_id: str) -> Workflow:
+        assert (workflow_permanent_id, organization_id) == ("wpid-1", "org-1")
+        if not saved.readable:
+            raise RuntimeError("workflow store unreachable")
+        return workflow.model_copy(update={"proxy_location": saved.proxy_location})
+
+    agent_function, workflow_service = run_execution.app.AGENT_FUNCTION, run_execution.app.WORKFLOW_SERVICE
+    for target, name, stub in (
+        (agent_function, "saved_runs_without_proxy_go_residential", lambda: saved.unset_proxy_goes_residential),
+        (workflow_service, "get_workflow_by_permanent_id", read_saved_version),
+    ):
+        monkeypatch.setattr(target, name, stub, raising=False)
 
     result = await run_execution._get_run_results({}, ctx, read_live_page=False)
     data = sanitize_tool_result_for_llm("get_run_results", result)["data"]
@@ -874,12 +977,19 @@ async def test_a_large_single_output_read_by_key_comes_back_whole(
 
 
 def test_a_row_with_a_huge_failure_reason_still_returns_its_output_inside_the_cut() -> None:
+    absent_fill = {
+        "status": "observed",
+        "match_count": 0,
+        "selected_visible": None,
+        "selected_enabled": None,
+        "selected_editable": None,
+    }
     block = {
         "workflow_run_block_id": "wrb_big",
         "label": "step",
         "status": "failed",
         "failure_reason": "f" * 60_000,
-        "output": {"answer": "the recorded output"},
+        "output": {"answer": "the recorded output", "fill_timeout_observation": absent_fill},
     }
     facts: dict[str, Any] = {
         "wrb_big": {
@@ -896,6 +1006,15 @@ def test_a_row_with_a_huge_failure_reason_still_returns_its_output_inside_the_cu
     row = page["data"]["block_details"][0]
     assert row["failure_reason_chars"] == 60_000
     assert '"the recorded output"' in json.dumps(page)[:50_000]
+    index_row = run_execution.project_run_results_page(result, facts)["data"]["blocks"][0]
+    for failed_row in (index_row, row):
+        assert failed_row["row_key"] == "wrb_big"
+        assert failed_row["fill_timeout_observation"] == absent_fill
+
+    block["status"] = "completed"
+    for row_keys in (None, ["wrb_big"]):
+        data = run_execution.project_run_results_page(result, facts, row_keys=row_keys)["data"]
+        assert "fill_timeout_observation" not in data["block_details" if row_keys else "blocks"][0]
 
 
 def test_the_first_page_cursor_survives_a_head_cut_behind_a_large_run_field() -> None:

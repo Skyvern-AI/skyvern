@@ -203,6 +203,7 @@ async def test_agent_navigation_rejects_hostname_resolving_to_internal_address(
     step = SimpleNamespace(step_id="step-id", retry_index=0)
     task = SimpleNamespace(
         task_id="task-id",
+        organization_id="organization-id",
         workflow_run_id=None,
         browser_session_id=None,
         browser_address=None,

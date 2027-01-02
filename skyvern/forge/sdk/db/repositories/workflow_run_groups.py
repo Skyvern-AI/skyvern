@@ -1,10 +1,8 @@
 from __future__ import annotations
 
-import hmac
 import uuid
 from collections.abc import Mapping, Sequence
 from datetime import datetime, timedelta
-from hashlib import sha256
 from typing import Any, Literal
 
 from sqlalchemy import ColumnElement, String, and_, cast, delete, exists, func, or_, select, update
@@ -12,9 +10,9 @@ from sqlalchemy.exc import IntegrityError
 from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy.sql.expression import Exists
 
-from skyvern.config import settings
 from skyvern.constants import SCRUBBED_VALUE
 from skyvern.exceptions import GroupAccountsRanSinceReview, WorkflowChangedSinceReview
+from skyvern.forge.sdk.core.signing_secrets import SigningScope, stored_digests
 from skyvern.forge.sdk.db._error_handling import db_operation
 from skyvern.forge.sdk.db.base_repository import BaseRepository
 from skyvern.forge.sdk.db.datetime_utils import naive_utc_now
@@ -55,10 +53,11 @@ _SCRUBBED_KEY_DOMAIN = b"skyvern.workflow_run_group_scrubbed_submission_key.v1\0
 MAX_PROGRESS_DELIVERY_FAILURES = 5
 
 
-def scrubbed_submission_key(submission_key: str) -> str:
+def scrubbed_submission_keys(submission_key: str) -> list[str]:
+    """Every value that may replace this key, the one to store now first."""
     # Keyed so a scrubbed row cannot be matched to a guessed account name, yet a replay of the raw key still finds it.
-    digest = hmac.new(settings.SECRET_KEY.encode(), _SCRUBBED_KEY_DOMAIN + submission_key.encode(), sha256).hexdigest()
-    return f"{SCRUBBED_SUBMISSION_KEY_PREFIX}{digest}"
+    digests = stored_digests(SigningScope.shared, _SCRUBBED_KEY_DOMAIN + submission_key.encode())
+    return [f"{SCRUBBED_SUBMISSION_KEY_PREFIX}{digest}" for digest in digests]
 
 
 async def _latest_group_ids_by_item_key(
@@ -68,10 +67,12 @@ async def _latest_group_ids_by_item_key(
     submission_key_prefix: str,
     item_keys: Sequence[str],
 ) -> dict[str, str]:
+    """The latest group of each item key, newest group first."""
     ranked = (
         select(
             WorkflowRunGroupItemModel.item_key,
             WorkflowRunGroupItemModel.workflow_run_group_id,
+            WorkflowRunGroupItemModel.created_at,
             func.row_number()
             .over(
                 partition_by=WorkflowRunGroupItemModel.item_key,
@@ -91,7 +92,11 @@ async def _latest_group_ids_by_item_key(
         )
         .subquery()
     )
-    rows = await session.execute(select(ranked.c.item_key, ranked.c.workflow_run_group_id).where(ranked.c.recency == 1))
+    rows = await session.execute(
+        select(ranked.c.item_key, ranked.c.workflow_run_group_id)
+        .where(ranked.c.recency == 1)
+        .order_by(ranked.c.created_at.desc())
+    )
     return {item_key: group_id for item_key, group_id in rows}
 
 
@@ -175,7 +180,7 @@ class WorkflowRunGroupsRepository(BaseRepository):
         input_fingerprint: str,
         items: Sequence[tuple[str, dict[str, Any]]],
         expected_workflow_modified_at: datetime | None = None,
-        expected_latest_groups: tuple[str, Mapping[str, str]] | None = None,
+        expected_latest_groups: tuple[str, Mapping[str, str | None]] | None = None,
         max_concurrency: int = DEFAULT_MAX_CONCURRENCY,
     ) -> WorkflowRunGroup:
         async with self.Session() as session:
@@ -193,7 +198,11 @@ class WorkflowRunGroupsRepository(BaseRepository):
                     raise WorkflowChangedSinceReview(workflow_id)
                 key_prefix, expected = expected_latest_groups
                 latest = await _latest_group_ids_by_item_key(
-                    session, organization_id, workflow_permanent_id, key_prefix, [key for key, _ in items]
+                    session,
+                    organization_id,
+                    workflow_permanent_id,
+                    key_prefix,
+                    list({*(key for key, _ in items), *expected}),
                 )
                 if changed := sorted(key for key, group_id in latest.items() if expected.get(key) != group_id):
                     raise GroupAccountsRanSinceReview(changed)
@@ -302,7 +311,7 @@ class WorkflowRunGroupsRepository(BaseRepository):
             if not groups:
                 return 0
             for group in groups:
-                group.submission_key = scrubbed_submission_key(group.submission_key)
+                group.submission_key = scrubbed_submission_keys(group.submission_key)[0]
             await session.execute(
                 update(WorkflowRunGroupItemModel)
                 .where(WorkflowRunGroupItemModel.workflow_run_group_id.in_([g.workflow_run_group_id for g in groups]))

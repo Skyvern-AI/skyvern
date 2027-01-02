@@ -5,8 +5,8 @@ from __future__ import annotations
 
 import re
 import unicodedata
-from collections.abc import Callable, Collection
-from typing import Any
+from collections.abc import Callable, Collection, Mapping
+from typing import Any, NamedTuple
 
 from skyvern.utils.raw_secret_redaction import raw_secret_spans_for_prompt
 from skyvern.utils.secret_redaction import expand_secret_encodings
@@ -159,6 +159,7 @@ TARGET_VERBS = {
     "click": "Clicked",
     "download": "Asked for a file from",
     "hover": "Hovered over",
+    "press_outside": "Pressed an empty part of the page to uncover",
     "drag": "Dragged",
     "type": "Typed into",
     "select_option": "Selected an option in",
@@ -197,6 +198,7 @@ _KIND_NOUNS: dict[str, tuple[str, str]] = {
     "heading": ("a heading", "heading"),
     "cell": ("a table cell", "cell"),
     "treeitem": ("a tree item", "item"),
+    "layer": ("a layer", "layer"),
 }
 
 # The page-side probe's `role` allowlist is built from this, not typed out a second time in JS --
@@ -222,6 +224,7 @@ _FAILED_TARGET_VERBS = {
     "click": "Tried to click",
     "download": "Tried to download from",
     "hover": "Tried to hover over",
+    "press_outside": "Tried to press an empty part of the page to uncover",
     "drag": "Tried to drag",
     "type": "Tried to type into",
     "select_option": "Tried to select an option in",
@@ -230,27 +233,55 @@ _FAILED_TARGET_VERBS = {
 }
 
 
-def describe_target(tool: str, name: Any, kind: Any, secret_values: Collection[str], shown: str | None = None) -> str:
-    """How one acted-on element reads to a person: `the "Continue" button`, or the kind floor (`a button`, never page
-    text) when no name passes the shape filter and the secret matcher. `shown` is the visible text of a control whose
-    bound name does not contain it; it leads, so the label matches the screenshot."""
+class TargetFacts(NamedTuple):
+    """What may be stored and shown of one acted-on element."""
+
+    kind: str | None
+    # What a person reads on it.
+    name: str | None
+    # Its bound name, where that says something else.
+    label: str | None = None
+
+
+def target_facts(
+    tool: str, name: Any, kind: Any, secret_values: Collection[str], shown: str | None = None
+) -> TargetFacts:
+    """`shown` is the visible text of a control whose bound name does not contain it; it leads, so the name matches the
+    screenshot. A name that fails the shape filter or the secret matcher is left out."""
     resolved_kind = kind if isinstance(kind, str) and kind in _KIND_NOUNS else _DEFAULT_KIND_BY_TOOL.get(tool)
-    floor_phrase, named_noun = _GENERIC_KIND_NOUNS if resolved_kind is None else _KIND_NOUNS[resolved_kind]
     display = _enrichable_name(name, secret_values)
     shown_display = _enrichable_name(shown, secret_values)
-    labeled = ""
-    if shown_display is not None:
-        if display is not None and display.casefold() != shown_display.casefold():
-            labeled = f' (labeled "{display}")'
-        display = shown_display
-    if display is None:
-        return floor_phrase
+    if shown_display is None:
+        return TargetFacts(resolved_kind, display)
+    differs = display is not None and display.casefold() != shown_display.casefold()
+    return TargetFacts(resolved_kind, shown_display, display if differs else None)
+
+
+def kind_phrase(kind: str | None) -> str:
+    """How a person calls an element of this kind: `a button`, or `an element` where nobody knows it."""
+    return (_GENERIC_KIND_NOUNS if kind is None else _KIND_NOUNS.get(kind, _GENERIC_KIND_NOUNS))[0]
+
+
+def kind_sends_form(kind: str | None) -> bool:
+    """Whether a press on an element of this kind sends the form that was filled before it. Where nobody knows the
+    kind, it does."""
+    return kind is None or kind == "button"
+
+
+def describe_target(tool: str, name: Any, kind: Any, secret_values: Collection[str], shown: str | None = None) -> str:
+    """How one acted-on element reads to a person: `the "Continue" button`, or the kind floor (`a button`, never page
+    text) when no name passes the shape filter and the secret matcher."""
+    facts = target_facts(tool, name, kind, secret_values, shown)
+    if facts.name is None:
+        return kind_phrase(facts.kind)
+    named_noun = (_GENERIC_KIND_NOUNS if facts.kind is None else _KIND_NOUNS[facts.kind])[1]
+    labeled = "" if facts.label is None else f' (labeled "{facts.label}")'
     if named_noun is None:
-        return f'"{display}"{labeled}'
-    folded = display.casefold()
+        return f'"{facts.name}"{labeled}'
+    folded = facts.name.casefold()
     if folded == named_noun or folded.endswith(f" {named_noun}"):
-        return f'the "{display}"{labeled}'
-    return f'the "{display}" {named_noun}{labeled}'
+        return f'the "{facts.name}"{labeled}'
+    return f'the "{facts.name}" {named_noun}{labeled}'
 
 
 def compose_target_intention(
@@ -261,9 +292,14 @@ def compose_target_intention(
     *,
     succeeded: bool = True,
     shown: str | None = None,
+    layer: Mapping[str, str] | None = None,
 ) -> str | None:
-    """The LLM-free timeline label for one v3 tool call."""
+    """The LLM-free timeline label for one v3 tool call. `layer` is the one over the target that press_outside
+    pressed, empty when it was asked to press one and did not."""
     verb = (TARGET_VERBS if succeeded else _FAILED_TARGET_VERBS).get(tool)
+    if layer is not None:
+        pressed = describe_target(tool, layer.get("label"), layer.get("kind", "layer"), secret_values)
+        verb = f"{'Pressed' if layer else 'Tried to press'} {pressed} to uncover"
     if verb is None:
         return None
     return f"{verb} {describe_target(tool, name, kind, secret_values, shown)}"

@@ -498,7 +498,7 @@ describe("WorkflowRunTimelineBlockItem", () => {
 
     expect(screen.getByText("Next step")).toBeDefined();
     expect(
-      screen.getByText(/Extract the condition result from the page/),
+      screen.getByTitle(/Extract the condition result from the page/),
     ).toBeDefined();
   });
 
@@ -1791,8 +1791,8 @@ describe("WorkflowRunTimelineBlockItem", () => {
   it("renders a typed value verbatim, since only the model's prose is markdown", () => {
     const block = buildBlock({
       workflow_run_block_id: "wrb_literal_value",
-      block_type: "login",
-      label: "login",
+      block_type: "navigation",
+      label: "navigate",
       actions: [
         {
           action_id: "act_typed",
@@ -1855,9 +1855,9 @@ describe("WorkflowRunTimelineBlockItem", () => {
     expect(screen.getByText(/plan is active/)).toBeDefined();
   });
 
-  // Task V3 persists its own navigations as goto_url rows whose url never reaches the client: the
-  // intention says where it meant to go and only the response says the page was a dead end.
-  it("shows a recorded outcome alongside the intention it followed", () => {
+  // Task V3 persists its own navigations as goto_url rows whose url never reaches the client:
+  // opened_site says where it meant to go and only the response says the page was a dead end.
+  it("shows a recorded outcome alongside the site it meant to open", () => {
     const block = buildBlock({
       workflow_run_block_id: "wrb_dead_end",
       block_type: "task",
@@ -1870,6 +1870,7 @@ describe("WorkflowRunTimelineBlockItem", () => {
           reasoning: null,
           text: null,
           intention: "Tried to navigate to https://example.com/contact-us/",
+          opened_site: "example.com",
           response: "https://example.com/contact-us/ (HTTP 404, dead end)",
           description: "task_v3 goto https://example.com/contact-us/",
           created_by: null,
@@ -1889,8 +1890,8 @@ describe("WorkflowRunTimelineBlockItem", () => {
     );
     expandAllRows();
 
-    expect(screen.getByText(/Tried to navigate to/)).toBeDefined();
-    expect(screen.getByText(/HTTP 404, dead end/)).toBeDefined();
+    expect(screen.getByText(/Tried to open/)).toBeDefined();
+    expect(screen.getByText(/error 404/)).toBeDefined();
   });
 
   // A Task V3 turn that emits only tool calls persists every action of that round with no prose at

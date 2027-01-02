@@ -99,6 +99,8 @@ _SCREENSHOT_PREFIX_MAP: dict[ArtifactType, str] = {
     ArtifactType.SCREENSHOT_FINAL: "screenshot_final",
     ArtifactType.SCREENSHOT_PRE_SUBMIT: "screenshot_pre_submit",
 }
+# A model request holds the pictures of its prompt.
+_TYPES_WITH_PICTURES = frozenset({*_SCREENSHOT_PREFIX_MAP, ArtifactType.LLM_REQUEST})
 
 
 def _read_file_bytes(path: str) -> bytes:
@@ -127,6 +129,9 @@ def _bundling_enabled() -> bool:
 
 
 def _may_store(organization_id: str | None, artifact_type: ArtifactType) -> bool:
+    context = skyvern_context.current()
+    if context and context.picture_can_show_hidden_value and artifact_type in _TYPES_WITH_PICTURES:
+        return False
     return artifact_type in ALWAYS_STORED_ARTIFACT_TYPES or app.AGENT_FUNCTION.may_record_runs(organization_id)
 
 
@@ -1866,7 +1871,7 @@ class ArtifactManager:
             self._add_to_step_archive(acc, f"hashed_href_map_{idx}.json", hashed_href_map, ArtifactType.HASHED_HREF_MAP)
         if prompt is not None:
             self._add_to_step_archive(acc, f"llm_prompt_{idx}.txt", prompt, ArtifactType.LLM_PROMPT)
-        if request is not None:
+        if request is not None and _may_store(step.organization_id, ArtifactType.LLM_REQUEST):
             self._add_to_step_archive(acc, f"llm_request_{idx}.json", request, ArtifactType.LLM_REQUEST)
         if response is not None:
             self._add_to_step_archive(acc, f"llm_response_{idx}.json", response, ArtifactType.LLM_RESPONSE)
@@ -1917,7 +1922,7 @@ class ArtifactManager:
         (e.g. action.screenshot_artifact_id) before the archive is flushed. Empty when nothing is stored.
         """
         acc = self._get_or_create_step_archive(step, workflow_run_id, workflow_run_block_id, run_id)
-        if acc is None:
+        if acc is None or not _may_store(step.organization_id, artifact_type):
             return []
         prefix = _SCREENSHOT_PREFIX_MAP.get(artifact_type, "screenshot_action")
         artifact_ids: list[str] = []

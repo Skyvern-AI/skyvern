@@ -477,7 +477,8 @@ class AgentContext:
     desktop_machines_available: bool = False
     effective_workflow_proxy_location: ProxyLocationInput = None
     # The proxy the last dispatched run acted through, which is the attached session's whenever it
-    # declares one. Kept apart from the declared location above, which the repair levers read.
+    # declares one. Kept apart from the declared location above, which repair levers read
+    # when no browser session made the run.
     last_run_proxy_location: ProxyLocationInput = None
     # The run attached a browser session, so last_run_proxy_location is that session's answer and
     # the workflow's declared proxy must not stand in for it.

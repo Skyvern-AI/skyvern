@@ -15,6 +15,7 @@ core can be unit-tested with scripted fakes.
 from __future__ import annotations
 
 import asyncio
+import contextlib
 import copy
 import dataclasses
 import hashlib
@@ -74,6 +75,7 @@ from skyvern.webeye.navigation import clear_task_nav_error_code, redact_url_secr
 if TYPE_CHECKING:
     from playwright.async_api import Page
 
+    from skyvern.forge.taskv3.action_places import ActionPlace
     from skyvern.webeye.dialog_handler import DialogHistoryEntry
 
 LOG = structlog.get_logger()
@@ -198,6 +200,8 @@ ToolErrorClass = Literal[
     # The pick was clicked: the field read back something else, or could not be read back at all.
     "did_not_commit",
     "commit_unread",
+    # An item with the clicked row's label was at the field before the click and is gone after it.
+    "item_gone",
     "commit_reverted",
     "close_hid_field",
     # `solve_captcha`: the page was unavailable, the solve timed out or raised, or a challenge stayed on the page.
@@ -215,17 +219,17 @@ ToolErrorClass = Literal[
     "invalid_argument",
     "missing_extracted_output",
     "submission_in_flight_hold",
-    "verification_unchecked",
-    "verification_hold",
     "unsettled_page_hold",
     "unseen_text_hold",
     "unseen_answers_hold",
     "completion_gate_refusal",
+    "blank_tab_hold",
     "submission_hold",
     "site_rejection_retry_hold",
     "failure_evidence_hold",
     "file_landed_hold",
     "justify_hold",
+    "block_code_hold",
     "canceled_during_finish",
     "download_candidate_hold",
     "download_save_failed",
@@ -253,6 +257,8 @@ ToolOkClass = Literal[
     # `solve_captcha` with `image_selector`: characters were read off the image. Not "solved" -- only the
     # page can say whether they were right, after the model types them.
     "image_text_read",
+    # `tell_page_captcha_solved`: the page's own function was called with the token.
+    "page_told",
     # Discovery returned a candidate listing without reading or solving a challenge.
     "image_candidates_listed",
     "image_discovery_incomplete",
@@ -307,6 +313,8 @@ CoveredBranch = Literal[
     # The layer is the field's own container. A non-interactive element in it that takes the pointer is stamped and
     # named to click, with no controls listed; an interactive one is only named, next to the container's controls.
     "own_container",
+    # The layer is another field's open option list, so the message names that field and says what else the list holds.
+    "open_list",
 ]
 
 # WHICH ELEMENT the probe named as the layer, which the branch cannot recover. `named` with zero
@@ -355,8 +363,9 @@ class ToolResult:
     # A refused call that still dispatched input to the page first, to release a previous field's
     # suggestion list. It is charged and the page may have changed, though the requested action never ran.
     touched_page: bool = False
-    # An ok field entry whose value the field could not confirm (unreadable, or holding something else). The loop
-    # skips a later submit-shaped call in the same batch, so the model sees the field before anything submits it.
+    # An ok field entry whose value the field could not confirm (unreadable, or holding something else), or a press
+    # outside a list, which can change that list's field. The loop skips a later submit-shaped call in the same batch,
+    # so the model sees the field before anything submits it.
     entry_unconfirmed: bool = False
     attributed_download_failure_status: int | None = None
     target_site_document_check: Callable[[], Awaitable[bool]] | None = None
@@ -365,6 +374,12 @@ class ToolResult:
     # Each `content` line that shows a downloaded file's first bytes, mapped to the same line with name and size
     # only. An action row written from `content` uses the mapped lines; the stored model request keeps the bytes.
     download_row_lines: dict[str, str] = field(default_factory=dict)
+    # Where the action happened, for the pictures on the run page. Never shown to the model.
+    place: ActionPlace | None = None
+    # The type of the field that took the typed text, None where it could not be read. Never shown to the model.
+    field_type: str | None = None
+    # Whether an option that the call picked holds a hidden value, None where that is unknown. Never shown to the model.
+    holds_hidden_value: bool | None = None
 
     @classmethod
     def ok(
@@ -445,10 +460,13 @@ class _LayerEpisode:
 # lives in target_label.py; this module only carries the two raw values from probe to `RoundAction`.
 TARGET_LABEL_DATA_KEY = "target_label"
 # The option text a click on a menu row, or a native select, committed (page text: never on the call record).
+# Empty when that click took an item with this text off the page, or the row's own state back: no pick.
 PICKED_OPTION_DATA_KEY = "picked_option"
 # A list the control opened but could not settle a row in: the list stays open for a pick.
 OPENED_LIST_ERROR_CLASSES = frozenset({"list_no_match", "list_unread", "list_ambiguous", "identical_rows"})
 TARGET_KIND_DATA_KEY = "target_kind"
+# The label and kind of the layer that press_outside pressed, also when the target is still covered and the call failed.
+PRESSED_LAYER_DATA_KEY = "pressed_layer"
 # Set when the target label is the field's placeholder, a hint rather than its question.
 TARGET_LABEL_IS_PLACEHOLDER_DATA_KEY = "target_label_is_placeholder"
 # The control's visible text, set only when its bound name (aria-label, <label>, aria-labelledby) lacks it.
@@ -489,6 +507,20 @@ class GuardEnd(NamedTuple):
 
 # The selector the pending-submit watch finds a pressed control by, when the call's own `selector` does not name it.
 SUBMIT_TARGET_DATA_KEY = "submit_target"
+# What the pictures of a file may add to a run's requests: one picture rides 200 turns, 18 ride 11.
+_FILE_PICTURE_TURNS = 200
+
+
+FILE_PICTURES_WITHHELD_NOTICE = (
+    "The pictures of your files are not attached any more, whatever the results above say: this run now holds a value "
+    "that is withheld from you, and a picture could show it. The text of a file can still be read."
+)
+
+
+def file_picture_turns(count: int) -> int:
+    return _FILE_PICTURE_TURNS // max(count, 1)
+
+
 # The tool-result `data` key a recorded action's outcome rides on: the machine facts about what the
 # call achieved (`requested_url`, `url`, `http_status`, `page_transitioned`),
 # carried verbatim to `RoundAction.outcome` for the caller to persist on the action row. Internal to
@@ -522,6 +554,8 @@ _HIT_CLASS: ContextVar[dict[str, Any] | None] = ContextVar("taskv3_hit_class", d
 _COVERED_LAYER: ContextVar[dict[str, Any] | None] = ContextVar("taskv3_covered_layer", default=None)
 # Where a typing call's reach probe ran and whether it scrolled first; set only by that probe.
 _TYPE_REACH: ContextVar[dict[str, bool] | None] = ContextVar("taskv3_type_reach", default=None)
+# What the check for a collapsed section found and did, for the one tool call this context covers.
+_FOLD: ContextVar[dict[str, str] | None] = ContextVar("taskv3_fold", default=None)
 # A click that raised after the page received it (a slow submit whose navigation had not committed).
 _CLICK_DISPATCHED: ContextVar[bool] = ContextVar("taskv3_click_dispatched", default=False)
 # How a token click went: locator, handle (the resolver's element, after the locator never resolved),
@@ -536,6 +570,8 @@ _TEXT_DELTA: ContextVar[tuple[float, int | None, int, bool, str | None, int] | N
 )
 # How many of this call's own newly read lines its result actually showed the model; read by the submission hold.
 _TEXT_DELTA_SHOWN_FRESH: ContextVar[int] = ContextVar("taskv3_text_delta_shown_fresh", default=0)
+# How many new form fields a second read named, None when none ran and ended in time. Telemetry, set with `_TEXT_DELTA`.
+_TEXT_DELTA_NEW_FIELDS: ContextVar[int | None] = ContextVar("taskv3_text_delta_new_fields", default=None)
 # The ordinal of the tool call being dispatched, so a tool can say how many calls a report spans.
 _TOOL_CALL_SEQ: ContextVar[int | None] = ContextVar("taskv3_tool_call_seq", default=None)
 # The turn the call being dispatched belongs to, numbered as the read markers number it for the model.
@@ -643,6 +679,7 @@ def record_text_delta(
     skipped: str | None = None,
     pending: int = 0,
     shown_fresh: int = 0,
+    new_fields: int | None = None,
 ) -> None:
     """Record the text-delta read. Telemetry, except `shown_fresh`: how many of this call's own new lines the
     result showed after the char budget cut, which the finish tool's submission hold reads. `lines` is None when the read failed, timed out or
@@ -656,6 +693,7 @@ def record_text_delta(
     records it too when it carries flushed lines."""
     _TEXT_DELTA.set((seconds, lines, chars, over_bound, skipped, pending))
     _TEXT_DELTA_SHOWN_FRESH.set(shown_fresh)
+    _TEXT_DELTA_NEW_FIELDS.set(new_fields)
 
 
 def current_tool_call_seq() -> int | None:
@@ -710,8 +748,18 @@ def record_type_without_click() -> None:
     _TYPE_REACH.set({**(_TYPE_REACH.get() or {}), "without_click": True})
 
 
+def record_fold(fold: str, outcome: Literal["refused", "opened", "ran", "reworded", "unread"]) -> None:
+    """Telemetry only. `opened`: the target unfolded before the tool ran; `ran`: the tool ran on the folded target;
+    `reworded`: its `covered` reply or time-out was replaced; `unread`: the check failed, and the call went on."""
+    _FOLD.set({"fold": fold, "fold_outcome": outcome})
+
+
 def record_click_dispatched() -> None:
     _CLICK_DISPATCHED.set(True)
+
+
+def click_dispatched() -> bool:
+    return _CLICK_DISPATCHED.get()
 
 
 def record_click_path(path: str) -> None:
@@ -915,6 +963,11 @@ class RoundAction(NamedTuple):
     # The target's visible text when its bound name lacks it (see TARGET_SHOWN_TEXT_DATA_KEY); raw page
     # text, cleared for display by target_label.py like target_name.
     target_shown: str | None = None
+    place: ActionPlace | None = None
+    field_type: str | None = None
+    holds_hidden_value: bool | None = None
+    # The layer a press_outside pressed (see PRESSED_LAYER_DATA_KEY); its label is raw page text as well.
+    pressed_layer: dict[str, str] | None = None
 
 
 class ActionRoundSink(Protocol):
@@ -972,15 +1025,15 @@ UnsavedDownloads = Callable[[], Awaitable[dict[str, int]]]
 # Downloads this block began that the browser session refused or was still receiving, as sentences the model was not
 # shown yet, keyed `kind:download`; empty once a file of the block landed.
 UntoldDownloads = Callable[[str], Awaitable[dict[str, str]]]
-# Consulted from finish for EVERY verdict, unlike DownloadSettle: it takes the finish status and
-# gates on state the caller already tracks (e.g. a sign-in link polling budget), not on staged
-# downloads. One callback, because a completed claim made on a blank verification step and a
-# non-complete verdict given up with polling budget still unspent are the same concern seen from two
-# sides; splitting them into two hooks would scatter it.
-VerificationBlocker = Callable[[str], Awaitable[str | None]]
 # The deployment's completion gate, consulted last on finish(completed): False refuses the verdict once, while
 # CompletionGateTerminationError ends the run terminated and StepTerminationError ends it failed.
 CompletionGate = Callable[[], Awaitable[bool]]
+# What the model must know of the tab the tools act on when it is at about:blank and shows no page, else None.
+BlankTabRead = Callable[[], Awaitable[str | None]]
+# Above the ~12s that reading a tab that does not answer can take.
+LAST_TURN_NOTICE_SECONDS = 20
+# `finished_by` of a `finish` that the loop itself sends. A model's arguments are JSON, so they can never hold it.
+FINISHED_BY_OUR_CODE = object()
 COMPLETION_GATE_REFUSAL = (
     "The completion check did not confirm the result on the current page. If you have not submitted yet, "
     "finish the step and call finish again. If you already submitted, do not submit again: wait for or look "
@@ -1087,6 +1140,32 @@ async def _late_answers(
     return late
 
 
+_NO_TOKEN_REQUEST_LINE = (
+    "A new check found no captcha token request running on the page. It does not show whether a token came."
+)
+
+
+def _token_request_line(ages: list[float], last_submit: tuple[str, int, float] | None) -> str:
+    """Named as our solver's, a request makes the model call `solve_captcha` in vain, so this only says that it runs."""
+    asked = [f"{age:.0f} s ago" for age in ages]
+    if last_submit is not None:
+        tool, turn, began = last_submit
+        since = time.monotonic() - began
+        asked = [
+            f"{ago}, {abs(since - age):.0f} s {'after' if since >= age else 'before'} your {tool} at turn {turn} began"
+            for ago, age in zip(asked, ages)
+        ]
+    if len(ages) == 1:
+        return (
+            f"The page asked for a captcha token {asked[0]}. The request is still running in the browser by itself. It "
+            "usually ends within 30 s, with or without a token."
+        )
+    return (
+        f"The page asked for {len(ages)} captcha tokens: {'; '.join(asked)}. The requests are still running in the browser "
+        "by themselves. Each usually ends within 30 s, with or without a token."
+    )
+
+
 def _candidate_hold_message(held: dict[str, str]) -> str:
     return (
         "This block holds downloaded bytes it has not saved. Decide from the goal and the page whether each is the "
@@ -1107,6 +1186,13 @@ _JUSTIFY_HOLD = (
 JUSTIFY_HOLD_MESSAGE = _JUSTIFY_HOLD.format(sources="the goal, its criteria or these instructions")
 _JUSTIFY_HOLD_WITH_SKILLS = _JUSTIFY_HOLD.format(sources="the goal, its criteria, these instructions or a loaded skill")
 _JUSTIFY_HOLD_SKIP = "queued after a finish that was held; read the hold above, then decide"
+BLOCK_CODE_HOLD_MESSAGE = (
+    "verdict held once: this block's output is what its code returns once the block's work is done, and you have not "
+    "seen that code yet (a record of what the block does and returns, not steps to perform; a value filled in from the "
+    "data shows as its {{{{ }}}} template):\n{code}\n"
+    "This code failed on this page before it ended, and you finished the block's work in its place. The output has the "
+    "keys that this code returns, beside any other key you were asked for. Finish again; that verdict will stand."
+)
 FILE_LANDED_HOLD_MESSAGE = (
     "verdict held once: these files landed in this block:\n{landed}\nFinish again; that verdict will stand."
 )
@@ -1189,6 +1275,8 @@ class ToolSpec:
     # so an older result is not merely older but wrong to act on. Compaction keeps exactly one of these,
     # whatever the page showed; a result without handles stays usable and is superseded only by the same content.
     issues_handles: bool = False
+    # Reads a file, not the page: its results say nothing about the page's state.
+    reads_file: bool = False
     # Drives the live page without being billed or recorded. Read ONLY as engagement ("did this run
     # touch the page at all"), never as budget or artifact parity -- those are `billable` and
     # `recordable`, and widening either to cover this would change action rows and the step budget.
@@ -1201,6 +1289,8 @@ class ToolSpec:
     # The selector a click's arguments resolve to as the call's record keeps it after dispatch (a ref's durable
     # selector, a mark's act tag), and whether it names a row of an open list; set on click alone.
     address_probe: Callable[[dict[str, Any]], Awaitable[tuple[str, bool]]] | None = None
+    # The arguments to count a call under as a repeat, when a redrawn list gave the same row a new number.
+    repeat_args: Callable[[dict[str, Any]], dict[str, Any]] | None = None
     # The selector of the field a type call is about to enter and the target data its result would carry.
     answer_probe: Callable[[dict[str, Any]], Awaitable[tuple[str, dict[str, Any]]]] | None = None
     # Whether a type call's target is still refused by the layer an earlier type was refused by, read fresh before it
@@ -1208,10 +1298,16 @@ class ToolSpec:
     layer_probe: Callable[[dict[str, Any], BlockingLayer], Awaitable[tuple[LayerCheck, ToolResult | None]]] | None = (
         None
     )
+    # What the model must know before a last turn, because this tool cannot send its call back for an answer there.
+    last_turn_notice: Callable[[], Awaitable[str | None]] | None = None
 
     @property
     def touches_page(self) -> bool:
         return self.billable or self.recordable or self.engages_page
+
+    @property
+    def reads_page(self) -> bool:
+        return self.compactable and not self.reads_file
 
     def to_openai_tool(self) -> dict[str, Any]:
         return {
@@ -1330,10 +1426,16 @@ def _extract_reasoning_summary(response: Any) -> str | None:
     return _get(message, "reasoning_content")
 
 
+class UnreadableArguments(dict[str, Any]):
+    """Stands in for the arguments of a call that were cut off or are not a JSON object. Empty arguments are a valid call
+    of some tools, so the loop refuses this one instead."""
+
+
 def _extract_tool_calls(response: Any) -> list[tuple[str, str, dict[str, Any]]]:
     message = _extract_message(response)
     if message is None:
         return []
+    ran_out = _extract_finish_reason(response) == "length"
     raw_tool_calls = _get(message, "tool_calls") or []
     tool_calls: list[tuple[str, str, dict[str, Any]]] = []
     for raw in raw_tool_calls:
@@ -1343,17 +1445,34 @@ def _extract_tool_calls(response: Any) -> list[tuple[str, str, dict[str, Any]]]:
             continue
         tool_call_id = _get(raw, "id") or f"call_{len(tool_calls)}"
         arguments = _get(function, "arguments")
-        if isinstance(arguments, str):
+        if isinstance(arguments, str) and arguments:
             try:
-                parsed_args = json.loads(arguments) if arguments else {}
+                arguments = json.loads(arguments)
             except json.JSONDecodeError:
-                parsed_args = {}
-        elif isinstance(arguments, dict):
-            parsed_args = arguments
-        else:
-            parsed_args = {}
+                arguments = UnreadableArguments()
+        elif not arguments:
+            arguments = UnreadableArguments() if ran_out and raw is raw_tool_calls[-1] else {}
+        parsed_args = arguments if isinstance(arguments, dict) else UnreadableArguments()
         tool_calls.append((tool_call_id, name, parsed_args))
     return tool_calls
+
+
+def _drop_undeclared_args(spec: ToolSpec | None, args: dict[str, Any]) -> list[str]:
+    """Take out of `args` what the tool's schema does not name, and return those names."""
+    # `finish` keeps them: output sent under a wrong name can be the only copy left of what the run read.
+    if spec is None or spec.terminal:
+        return []
+    undeclared = [name for name in args if name not in spec.parameters.get("properties", args)]
+    for name in undeclared:
+        del args[name]
+    return undeclared
+
+
+def _undeclared_args_note(tool_name: str, names: list[str]) -> str:
+    listed = ", ".join(json.dumps(name) for name in names)
+    if len(listed) > _READ_LABEL_MAX_CHARS:
+        listed = listed[:_READ_LABEL_MAX_CHARS] + "…"
+    return f"note: {tool_name} does not take {listed}; that part of the call was ignored and is removed from it above"
 
 
 NO_TOOL_CALL_NUDGE = (
@@ -1362,7 +1481,7 @@ NO_TOOL_CALL_NUDGE = (
 )
 
 # Identical (marker-canonicalized) reads in a row from one perception tool before the unchanged-page warning. Only
-# compactable tools count: an action tool returns the same string every call, so it never shows the page is unchanged.
+# `reads_page` tools count: an action tool returns the same string every call, so it never shows the page is unchanged.
 PERCEPTION_STALL_NUDGE_AFTER = 6
 
 # SKY-17222. Read bodies (tools without handles) the model has already seen, and the texts with a place that
@@ -1373,6 +1492,8 @@ PERCEPTION_STALL_NUDGE_AFTER = 6
 # byte prefix of the next one.
 PERCEPTION_RETAIN_CHARS_LOW = 20_000
 PERCEPTION_RETAIN_CHARS_HIGH = 2 * PERCEPTION_RETAIN_CHARS_LOW
+# What an extraction block read is its answer: without the first pages of a list it leaves out rows or makes them up.
+EXTRACTION_RETAIN_CHARS_HIGH = 6 * PERCEPTION_RETAIN_CHARS_HIGH
 # However large they are, the newest reads the model has seen that an epoch keeps: two paged windows.
 PERCEPTION_RETAIN_MIN_READS = 2
 # A same-bytes marker replaces a body only when it saves most of it; on a short body it costs more.
@@ -1500,8 +1621,9 @@ def telemetry_hash(salt: str, *parts: str) -> str:
 # framework re-mints them on every read, so hashed raw they hide a frozen page from the
 # unchanged-page warning. Page-authored data-tv3 values (any other shape) stay significant,
 # as is a page-authored data-tv3-ref: observe addresses by a server-held ref, never by an
-# attribute, so nothing in the markup with that name is a handle this engine minted.
-_TV3_MARKER_VALUE_RE = re.compile(r'data-tv3="t\d+(?:-\d+)?"')
+# attribute, so nothing in the markup with that name is a handle this engine minted. Menu row numbers
+# are handles too: the same rows listed again can carry new ones.
+_TV3_MARKER_VALUE_RE = re.compile(r'data-tv3(?:="t\d+(?:-\d+)?"|-menu="\d+")')
 _TV3_PICK_VALUE_RE = re.compile(r'data-tv3-pick="[^"]*"')
 
 # get_html truncates to a fixed budget before the loop ever sees the content, so a marker the cut
@@ -1509,7 +1631,7 @@ _TV3_PICK_VALUE_RE = re.compile(r'data-tv3-pick="[^"]*"')
 # be the one leak that survives canonicalization. The lookahead assumes the truncation notice itself
 # carries no quote character, and this sub must run AFTER closed markers are rewritten to the
 # quote-bearing placeholder — either broken silently brings the leak back.
-_TV3_MARKER_CUT_RE = re.compile(r'(?:data-tv3="t\d*(?:-\d*)?|data-tv3-pick="[a-f0-9]*)(?=[^"]*\Z)')
+_TV3_MARKER_CUT_RE = re.compile(r'(?:data-tv3="t\d*(?:-\d*)?|data-tv3-menu="\d*|data-tv3-pick="[a-f0-9]*)(?=[^"]*\Z)')
 
 # A read can now start at an offset, so a marker can be cut open at the HEAD of a window too. Same
 # leak, same canonicalization, opposite end — but the boundary can land at ANY of the sixteen
@@ -1820,10 +1942,8 @@ FAILURE_EVIDENCE_SETTLE_MAX_SECONDS = 8.0
 FAILURE_EVIDENCE_MIN_DEADLINE_HEADROOM_SECONDS = 60.0
 FAILURE_EVIDENCE_MIN_TOOL_CALLS = 3
 FAILURE_EVIDENCE_MIN_TURNS = 3
-# A verification give-up deferral asks for a BLOCKING poll slice (auth_tools caps one at 120s) on top
-# of that cycle, so the 60s above would let the gate convert an honest failure into the
-# budget-exhausted end it exists to prevent. Not imported from auth_tools: that module imports this one.
-VERIFICATION_GIVEUP_MIN_DEADLINE_HEADROOM_SECONDS = 180.0
+# The retry of a rejected submission refills and resubmits the form, which takes longer than the re-observe above.
+SUBMISSION_RETRY_MIN_DEADLINE_HEADROOM_SECONDS = 180.0
 # An interceptor holds a submission while it retries the site (observed holding one for ~20s).
 SUBMISSION_HELD_WAIT_MAX_SECONDS = 30.0
 SUBMISSION_HELD_POLL_SECONDS = 0.5
@@ -1955,6 +2075,12 @@ CODE_TOOL_NAME = "execute_python"
 
 # `download` on a control runs click's own handler, so every guard that keys on a click holds for it too.
 CLICK_TOOL_NAMES = frozenset({"click", "download"})
+# Runs the page's own function for a solved captcha, from which the page can send its form.
+TELL_PAGE_TOOL_NAME = "tell_page_captcha_solved"
+
+# Why a submit or finish queued in the same batch waits, and what to do first.
+_UNCONFIRMED_ENTRY = ("a field in this batch could not confirm the value it was given", "check that field")
+_UNREAD_PRESS = ("press_outside, which can change a field, ran in this batch", "read its result")
 
 
 def _supersedes_target_site_status(result: ToolResult, spec: ToolSpec | None, *, click_dispatched: bool) -> bool:
@@ -1972,9 +2098,13 @@ def _may_submit(tool_name: str, args: dict[str, Any]) -> bool:
     """A click or drag, an Enter press, or a type or select_combobox that pressed Enter: the loop cannot tell a submit from any of them.
 
     The code tool counts too: its body is opaque to the loop, so it is treated as possibly having
-    submitted rather than as certainly not having.
+    submitted rather than as certainly not having. press_outside counts when it was told to press a layer.
     """
-    return tool_name in CLICK_TOOL_NAMES | {"drag", CODE_TOOL_NAME} or _is_enter_submit(tool_name, args)
+    return (
+        tool_name in CLICK_TOOL_NAMES | {"drag", TELL_PAGE_TOOL_NAME, CODE_TOOL_NAME}
+        or (tool_name == "press_outside" and bool(args.get("press_layer")))
+        or _is_enter_submit(tool_name, args)
+    )
 
 
 # Secret values reach the model only as `placeholder_...` tokens (a password v3 made: `new_account_password_...`),
@@ -2110,7 +2240,7 @@ class ActivityRecency:
     # Attempts, not successes: every `touches_page` call (billable, recordable or `engages_page`) whatever
     # its result, plus each pre-dispatch refusal (mark-stale, extraction entry, credential resubmit).
     action_attempts: int = 0
-    # Successful perceptions (the compactable tools: observe / get_html / look).
+    # Successful perceptions of the page (observe / get_html / look).
     perceptions: int = 0
     # When the newest page read the model has received STARTED (a read begun before a response landed can return
     # after it showing the old page); this batch's reads wait in `batch_read_started_at` until the next model turn.
@@ -2493,6 +2623,9 @@ def _unblocker_options(available_tools: set[str]) -> list[str]:
         options.append("take ONE targeted get_html look at the region that should be changing")
     if "look" in available_tools:
         options.append("if you can't tell what's on the page or why an action isn't taking, call look to see it")
+    if "navigate" in available_tools:
+        # Without "if the page has stopped working": with it, stalled pages that still work were loaded again too.
+        options.append("navigate without a url loads this page again, and what was entered and not sent is lost")
     options.append("if the goal is already met, call finish(status=completed)")
     options.append("if genuinely blocked, call finish(status=terminated) naming the blocker as the reason")
     return options
@@ -2617,6 +2750,32 @@ def _budget_exhausted_observation(
     return f"{json_line}\nThe run's budget cap has tripped; this is the final turn before the run ends."
 
 
+def _limits_line(
+    action_steps: int,
+    max_action_steps: int | None,
+    most_action_steps: int | None,
+    elapsed_seconds: float,
+    seconds_left: float,
+    *,
+    one_action: bool,
+    first: bool,
+) -> str | None:
+    sentences: list[str] = []
+    if max_action_steps is not None and most_action_steps is not None:
+        sentences.append(f"Steps used: {action_steps} of at most {most_action_steps}.")
+        if most_action_steps > max_action_steps:
+            until = "until the requested action is done" if one_action else "while the run makes progress"
+            sentences.append(f"The limit is {max_action_steps} now and can rise {until}.")
+    if seconds_left != float("inf"):
+        sentences.append(f"Time used: {elapsed_seconds:.0f} of {elapsed_seconds + seconds_left:.0f} seconds.")
+    if first and max_action_steps is not None:
+        sentences.append(
+            "A step is a turn that acts on the page. Reading the page or opening a URL doesn't use one. "
+            "The run can end before it reaches these limits, for example if it isn't making progress."
+        )
+    return " ".join(sentences) or None
+
+
 def _guard_verdict(guard: str, reason: str, *, status: Literal["failed", "terminated"] = "terminated") -> LoopOutcome:
     """The one way a loop guard ends a run: the customer-facing sentence in `reason`, the machine class
     in `guard`.
@@ -2699,14 +2858,18 @@ _TOOL_CALL_RECORD_FIELDS = frozenset(
         "text_delta_over_bound",
         "text_delta_skipped",
         "text_delta_pending_lines",
+        "text_delta_new_fields",
         "acted_in_frame",
         "probe_scrolled",
         "hit_on_document_root",
         "caret_held",
+        "fold",
+        "fold_outcome",
         "without_click",
         "type_held_by_layer",
         "page_state_stall_rounds",
         "page_state_judged",
+        "undeclared_args",
     }
 )
 
@@ -2718,6 +2881,7 @@ OBSERVE_SUMMARY_FIELDS = frozenset(
         "short_text_chars",
         "more_text_chars",
         "unlisted_text_chars",
+        "folded_frames",
         "hidden_listed",
         "hidden_dropped",
         "hidden_dropped_off_canvas",
@@ -2752,8 +2916,12 @@ OBSERVE_SUMMARY_FIELDS = frozenset(
         "elements_listed",
         "links_listed",
         "link_capped",
+        "folded_listed",
+        "summaries_listed",
+        "summaries_capped",
         "pointer_roots_listed",
         "pointer_extras_listed",
+        "quiet_targets_listed",
         "pointer_capped",
         "pointer_truncated",
         "pointer_dropped",
@@ -3130,8 +3298,8 @@ def make_finish_tool(
     download_settle: DownloadSettle | None = None,
     download_wait: DownloadWait | None = None,
     staged_downloads: set[str] | None = None,
-    verification_blocker: VerificationBlocker | None = None,
     completion_gate: CompletionGate | None = None,
+    blank_tab: BlankTabRead | None = None,
     unseen_text: UnseenPageText | None = None,
     terminate_premise: TerminatePremiseCheck | None = None,
     download_facts: DownloadFailureFacts | None = None,
@@ -3147,6 +3315,7 @@ def make_finish_tool(
     late_request_lines: Callable[[], RequestAnswers | None] | None = None,
     late_dialogs: Callable[[], str] | None = None,
     extraction_requested: bool = False,
+    failed_block_code: str = "",
 ) -> ToolSpec:
     """`page_fingerprint` samples an opaque fingerprint of the page's rendered content (None when no
     page is available). A finish(completed) is deferred (bounded by `max_settle_deferrals`, then
@@ -3162,13 +3331,7 @@ def make_finish_tool(
     bounded by `failure_settle_max_seconds`, then a deferral asking the model to re-observe —
     because async submissions and captcha protocols otherwise produce false-negative verdicts.
 
-    `verification_blocker` is the one gate consulted for EVERY verdict: it refuses a completed claim
-    once the sign-in link source terminally failed, and holds a failed OR terminated one while the
-    run is still awaiting a sign-in link it has unspent polling budget for -- a give-up at one 120s slice of
-    a 15-minute budget throws away minutes of waiting the run already owns. The hold is bounded by
-    the callee (the budget shrinks under every productive hold) and refused here without the deadline
-    headroom to fund the blocking poll slice it asks for. Apart from that gate and the submission hold
-    below, terminated is ungated on both sides.
+    Apart from the submission hold below, terminated is ungated on both sides.
 
     `pending_marker` reports the text the page still shows the control in `submit_watch` as in
     flight with, or None. A settled page is not a submitted one -- a submit frozen mid-flight is
@@ -3180,9 +3343,11 @@ def make_finish_tool(
     probe that fails reports nothing, and nothing is not evidence of pending, so it accepts rather
     than holding a run on probe flakiness.
 
-    `completion_gate` runs after every other completed-side gate, and only while the run has the turns and
-    action steps to act on a refusal; without them, or when the gate errors, the caller's post-loop check
-    decides. It refuses at most once per run, and a completed verdict the model sends after that stands.
+    `completion_gate` runs after every other completed-side gate but the block code's hold, and only while the run
+    has the turns and action steps to act on a refusal; without them, or when the gate errors, the caller's
+    post-loop check decides. It refuses at most once per run, and a completed verdict the model sends after that stands.
+
+    `failed_block_code` is shown once, on the first completed verdict that every gate above let through.
 
     `unseen_text` holds a completed verdict, on its own budget, while the page shows text no result the model read
     carried, or a result in the finish's own batch carried page text or download lines.
@@ -3196,8 +3361,8 @@ def make_finish_tool(
     if still held, holds once on the wait; when it is released later its response can hold once more. The hold asks
     for a re-observe and never implies the response was an acceptance. When the only submission the
     interceptor saw is the site's typed machine rejection, and no submit-shaped action followed the one that sent it,
-    a failed or terminated verdict is held once more, funded like the give-up hold, so the one retry the prompt
-    permits is not left unused; any other record or later submit-shaped action ends that.
+    a failed or terminated verdict is held once more, given time for a refill and resubmit, so the one retry the
+    prompt permits is not left unused; any other record or later submit-shaped action ends that.
 
     `justify_stops` holds once per run, with `activity` and headroom, the first terminated verdict that no hold above
     already held, asking for the source of the stop or a continuation; a failed verdict is never held.
@@ -3234,9 +3399,11 @@ def make_finish_tool(
     file_landed_held = False
     copy_error_shown: str | None = None
     unseen_facts_checked = False
+    block_code_shown = False
     unsaved_held = False
     held_reason_key: str | None = None
     gate_refused = False
+    blank_tab_told_at: int | None = None
 
     def _submission_state() -> tuple[tuple[tuple[int, SubmissionOutcome], ...], float | None]:
         records = tuple((r.record_id, r.outcome) for r in _read_submissions())
@@ -3447,6 +3614,7 @@ def make_finish_tool(
         nonlocal submission_hold_turn, submission_hold_message
         nonlocal retry_offered, retry_would_offer, retry_granted_on
         nonlocal justify_spent, held_reason_key, file_landed_held, copy_error_shown, unsaved_held, unseen_facts_checked
+        nonlocal block_code_shown
         status = args.get("status")
         if status not in ("completed", "failed", "terminated"):
             return ToolResult.error(
@@ -3495,39 +3663,6 @@ def make_finish_tool(
                     "again. This check holds a finish at most once after each press.",
                     error_class="submission_in_flight_hold",
                 )
-        if verification_blocker is not None and (
-            status == "completed"
-            # A non-complete verdict is only ever HELD, never refused, so unlike the completed side it
-            # must fund the retry it asks for -- and that retry is a blocking poll slice, not just a
-            # re-observe. Absent the accounting to check that (no `activity`), the hold is not
-            # justifiable and the verdict stands.
-            or (
-                activity is not None
-                and _has_hold_headroom(
-                    activity,
-                    deadline_at,
-                    min_deadline_headroom_seconds=VERIFICATION_GIVEUP_MIN_DEADLINE_HEADROOM_SECONDS,
-                )
-            )
-        ):
-            try:
-                verification_message = await verification_blocker(status)
-            except Exception:
-                if status == "completed":
-                    # Fail closed: an exception here must not let a blank verification step read as done.
-                    LOG.warning("taskv3 verification_blocker failed; failing closed", exc_info=True)
-                    return ToolResult.error(
-                        "Could not verify that the sign-in link step completed cleanly; retry "
-                        "finish(status=completed) once verified, or finish with the non-completed "
-                        "status the finish tool's own rule gives this outcome.",
-                        error_class="verification_unchecked",
-                    )
-                # Fail open on the give-up side: the opposite verdict. A broken gate must not trap a
-                # run that wants to end.
-                LOG.warning("taskv3 verification_blocker failed; honoring the verdict", exc_info=True)
-                verification_message = None
-            if verification_message:
-                return ToolResult.error(verification_message, error_class="verification_hold")
         if (
             status == "completed"
             and page_fingerprint is not None
@@ -3617,6 +3752,20 @@ def make_finish_tool(
                     {"stop_batch": _JUSTIFY_HOLD_SKIP},
                     error_class="unseen_answers_hold",
                 )
+        by_our_code = args.get("finished_by") is FINISHED_BY_OUR_CODE
+        if (
+            status == "completed"
+            and not args.get("accept_download_candidates")
+            # A last turn cannot answer a hold. Our own code's finish has no verdict of the model behind it even there.
+            and (by_our_code or activity is None or not activity.final_turn_active)
+        ):
+            if fact := await untold_blank_tab(again=by_our_code):
+                LOG.info("taskv3 completed verdict held on a blank tab")
+                return ToolResult.error(
+                    f"{fact} Finish again with the status that is true.",
+                    {"stop_batch": _JUSTIFY_HOLD_SKIP},
+                    error_class="blank_tab_hold",
+                )
         # The model has read the refusal, so its repeated verdict stands even without headroom: the caller's post-loop
         # check would otherwise fail it.
         gate_passed = status == "completed" and gate_refused
@@ -3675,7 +3824,7 @@ def make_finish_tool(
                     _has_hold_headroom(
                         activity,
                         deadline_at,
-                        min_deadline_headroom_seconds=VERIFICATION_GIVEUP_MIN_DEADLINE_HEADROOM_SECONDS,
+                        min_deadline_headroom_seconds=SUBMISSION_RETRY_MIN_DEADLINE_HEADROOM_SECONDS,
                     )
                     and (activity.action_steps_remaining is None or activity.action_steps_remaining > 0)
                     and (activity.refresh_cycles_remaining is None or activity.refresh_cycles_remaining > 0)
@@ -3770,6 +3919,16 @@ def make_finish_tool(
                 or not activity.final_turn_active
                 and (activity.turns_remaining is None or activity.turns_remaining > 0)
                 and (activity.tool_calls_remaining is None or activity.tool_calls_remaining > 0)
+            )
+
+        # The code comes this late because the same code in the goal made the model do finished steps again.
+        if status == "completed" and failed_block_code and not block_code_shown and _verdict_turn_left():
+            block_code_shown = True
+            LOG.info("taskv3 finish held to show the failed block's code", turn=activity.turn if activity else None)
+            return ToolResult.error(
+                BLOCK_CODE_HOLD_MESSAGE.format(code=failed_block_code),
+                {"stop_batch": _JUSTIFY_HOLD_SKIP},
+                error_class="block_code_hold",
             )
 
         async def _canceled_during_settle() -> bool:
@@ -3876,6 +4035,9 @@ def make_finish_tool(
                     cause = "no_headroom"
                 elif activity.action_steps_remaining is not None and activity.action_steps_remaining < 2:
                     cause = "no_action_step"
+                elif blank_tab is not None and await blank_tab() is not None:
+                    # No text of a page can be quoted there, and the hold turned right verdicts into `completed`.
+                    cause = "blank_tab"
                 else:
                     cause = None
                 if cause is not None:
@@ -4108,6 +4270,17 @@ def make_finish_tool(
             },
         )
 
+    async def untold_blank_tab(*, again: bool = False) -> str | None:
+        """An action after the last telling can have left another blank tab, so the model is told of that one too."""
+        nonlocal blank_tab_told_at
+        actions = activity.action_attempts if activity is not None else 0
+        if blank_tab is None or (blank_tab_told_at == actions and not again):
+            return None
+        fact = await blank_tab()
+        if fact is not None:
+            blank_tab_told_at = actions
+        return fact
+
     return ToolSpec(
         name="finish",
         description=("End the task and report whether the browser goal was completed. " + FINISH_STATUS_TAXONOMY),
@@ -4137,39 +4310,26 @@ def make_finish_tool(
         },
         handler=handler,
         terminal=True,
+        last_turn_notice=untold_blank_tab,
     )
 
 
-# Caps the arguments an elision placeholder echoes: a selector is model-authored and unbounded.
+# Caps the arguments that an elision placeholder or an undeclared-arguments note echoes: the model writes them, so
+# their length has no bound.
 _READ_LABEL_MAX_CHARS = 120
 
 
-def _declared_args_key(spec: ToolSpec, args: dict[str, Any]) -> str:
-    """The argument part of a read's key (`_PerceptionEntry.key`): only the arguments the tool DECLARES.
-
-    An argument the tool does not declare cannot change what it reads, so it cannot make two calls different
-    reads (the page it reads can, which is the page part of the key). The specs are not emitted strict, so a
-    provider is free to add one — and for an argumentless tool that would split the key and retain two
-    snapshots where the tool only ever describes the page as it is NOW.
-
-    For `look` that is not merely wasted context. Every call disposes the previous handles, clears
-    `_look_manifest` and renumbers the marks (`tools.py`), so a retained older legend describes numbers
-    that now address different controls, and `click(mark=N)` following it acts on the wrong one. It
-    fails open: the stale legend looks perfectly valid. `look` and `observe` declare none and carry no
-    page part (`issues_handles`), so all their calls collapse to one key and exactly one survives.
-    """
-    declared = (spec.parameters or {}).get("properties") or {}
-    return json.dumps({k: v for k, v in args.items() if k in declared}, sort_keys=True, default=str)
+def _args_key(args: dict[str, Any]) -> str:
+    return json.dumps(args, sort_keys=True, default=str)
 
 
 def _read_label(tool_name: str, args_key: str) -> str:
     """How an elided snapshot names the read it dropped, e.g. `get_html(selector=#rows, offset=20000)`.
 
-    A tool whose reads cannot differ is named bare, exactly as before: observe and look take no
-    arguments, so decorating them would add a token to every elision and distinguish nothing. The
-    arguments are the model's own, echoed from the assistant message that already carries them, so
-    this discloses nothing the transcript did not already hold — but it is capped anyway, because a
-    selector has no length the model cannot choose.
+    A read called without arguments is named bare: decorating it would add a token to every elision and distinguish
+    nothing. The arguments are the model's own, echoed from the assistant message that already carries them, so this
+    discloses nothing the transcript did not already hold — but it is capped anyway, because a selector has no
+    length the model cannot choose.
     """
     try:
         args = json.loads(args_key)
@@ -4207,7 +4367,7 @@ EARLIER_PAGE_TEXTS_LINE = "note: the page also showed texts that an earlier obse
 @dataclass(slots=True)
 class _PerceptionEntry:
     tool: str
-    args: str  # `_declared_args_key`; the only part of the key a placeholder or marker may name
+    args: str  # `_args_key`; the only thing a placeholder or marker may name besides the tool
     page: str  # the page probe sampled before the call; "" for a tool that issues handles
     # sha256 of the model-facing bytes before `delta`, not the canonical digest: a re-minted marker is new bytes.
     raw: str
@@ -4221,10 +4381,13 @@ class _PerceptionEntry:
     quoted: int = 0
     # How an observe names its page: `url=… title='…'`.
     page_name: str = ""
+    # What an observe that is kept whole becomes in an epoch, and the `quoted` that goes with it.
+    shortened: tuple[str, int] | None = None
 
     @property
     def key(self) -> tuple[str, str, str]:
-        return (self.tool, self.page, self.args)
+        # The next call of a tool that issues handles replaces them all, whatever arguments either call had.
+        return (self.tool, self.page, "" if self.handles else self.args)
 
 
 @dataclass
@@ -4239,6 +4402,9 @@ class _PerceptionStore:
     for each page, where the agent first read it, and once more where it first lay on the screen. The budget covers those
     that say where they lie, because they can be a whole page, and a short text that another page keeps already. They go
     before any read that the agent asked for.
+
+    Where the reads are the answer (`keeps_observes`), an older `observe` stays whole until an epoch, because a list row
+    that is a link or a button stands in no text line. Its refs do no harm: the tools never give a number out twice.
 
     A re-read whose bytes equal a body still shown becomes a marker citing it. Nothing is predicted: the
     read ran, and this compares what it returned. A marker is not an entry, and an epoch moves a cited
@@ -4255,6 +4421,8 @@ class _PerceptionStore:
     unchanged_marks: int = 0
     epoch_rewrites: int = 0
     retained_chars_peak: int = 0
+    retain_chars_high: int = PERCEPTION_RETAIN_CHARS_HIGH
+    keeps_observes: bool = False
 
     def admit(
         self,
@@ -4309,6 +4477,15 @@ class _PerceptionStore:
         self.entries[index] = entry
         return content
 
+    def append(self, messages: list[dict[str, Any]], index: int, text: str) -> None:
+        """Add to the end of a tool result already in the transcript, as part of its delta if it is a read."""
+        messages[index]["content"] += text
+        if index in self.entries:
+            self.entries[index].delta += text
+        elif index in self.markers:
+            body_index, turn, delta = self.markers[index]
+            self.markers[index] = (body_index, turn, delta + text)
+
     def compact(self, messages: list[dict[str, Any]]) -> int | None:
         """Run before every LLM call; returns the lowest message index it rewrote. The unread round (after the
         last assistant message) is never elided and never charged: one batched turn must not evict every
@@ -4330,14 +4507,15 @@ class _PerceptionStore:
         read = self._read_bodies(last_assistant_idx)
         charged = sum(self._charge(messages, i) for i in read)
         quoted = [i for i in read if self.entries[i].quoted]
-        if charged > PERCEPTION_RETAIN_CHARS_HIGH and quoted:
+        if charged > self.retain_chars_high and quoted:
             # These lines make the room first, so that an explicit read goes only where such reads alone are too many.
             self.epoch_rewrites += 1
             shortened = []
             for i in quoted:
-                if charged <= PERCEPTION_RETAIN_CHARS_LOW:
+                if charged <= self.retain_chars_high // 2:
                     break
-                charged -= self._charge(messages, i)
+                left = (self.entries[i].shortened or ("", 0))[1]
+                charged -= self._charge(messages, i) - left
                 shortened.append(i)
             # Newest first: the earlier observe that a note points to still lists the text then.
             for i in reversed(shortened):
@@ -4345,7 +4523,7 @@ class _PerceptionStore:
             read = self._read_bodies(last_assistant_idx)
         # Two full-size reads (window plus its continuation notice) exceed HIGH, so without a floor an epoch
         # would break paging, which the count window kept at two. The floor never triggers an epoch on its own.
-        if charged > PERCEPTION_RETAIN_CHARS_HIGH and len(read) > len(self._floor(read, newest)):
+        if charged > self.retain_chars_high and len(read) > len(self._floor(read, newest)):
             self.epoch_rewrites += 1
             self._move_cited_bodies(messages)
             newest = {}
@@ -4358,7 +4536,7 @@ class _PerceptionStore:
             older = [i for i in read if newest[self.entries[i].key] != i]
             current = [i for i in read if newest[self.entries[i].key] == i]
             for i in older + current:
-                if charged <= PERCEPTION_RETAIN_CHARS_LOW:
+                if charged <= self.retain_chars_high // 2:
                     break
                 if i in floor:
                     continue
@@ -4384,9 +4562,20 @@ class _PerceptionStore:
 
     def _elide(self, messages: list[dict[str, Any]], index: int) -> None:
         entry = self.entries[index]
+        if entry.shortened:
+            messages[index]["content"], entry.quoted = entry.shortened
+            entry.shortened = None
+            return
         body = messages[index]["content"].removesuffix(entry.delta)
         texts = self._page_texts(messages, entry, body) if entry.tool == "observe" else ""
-        messages[index]["content"] = self._placeholder(entry) + texts + entry.delta
+        content = self._placeholder(entry) + texts + entry.delta
+        if self.keeps_observes and entry.shown and entry.tool == "observe":
+            entry.shortened = (content, entry.quoted)
+            content = (
+                f"{_COMPACTED_PREFIX}observe output; only the refs of the newest observe work]\n{body}{entry.delta}"
+            )
+            entry.quoted = len(content)
+        messages[index]["content"] = content
         entry.shown = False
 
     def _page_texts(self, messages: list[dict[str, Any]], entry: _PerceptionEntry, body: str) -> str:
@@ -4497,6 +4686,10 @@ class LoopState:
     reload_failed_nudge_due: bool = False
     # Latest images per tool for the next request, in the order of each tool's latest result.
     pending_screenshots: dict[str, list[bytes]] = field(default_factory=dict)
+    # The pages of the last turn that showed any. They ride later requests too: the transcript keeps no picture, and
+    # without them the model drops an answer that it read from a scan.
+    file_pictures: list[bytes] = field(default_factory=list)
+    file_pictures_turn: int = 0
     # The action round of the latest positive page-change evidence (SKY-15264, SKY-15666); the
     # budget-extension gate reads it, so what counts as evidence is load-bearing, not cosmetic.
     last_change_evidence_step: int | None = None
@@ -4593,6 +4786,10 @@ class LoopState:
     # has been submitted; entering one that has spent CREDENTIAL_SUBMIT_BUDGET is refused.
     credentials_entered: set[str] = field(default_factory=set)
     credential_submits: dict[str, int] = field(default_factory=dict)
+    # The last call that may have submitted: its tool, its turn and when it began.
+    last_submit: tuple[str, int, float] | None = None
+    # The model's latest word on captcha token requests is that one runs.
+    token_request_told: bool = False
     # The subset of those submits whose call returned an error (a stale ref, an inert click): charged all the same.
     credential_failed_submits: dict[str, int] = field(default_factory=dict)
     # A single-action block's completion is offered through the finish tool at most once: a guard that
@@ -4632,8 +4829,8 @@ class _ModelFacing(NamedTuple):
     record_lines: str | None
 
 
-def _model_facing(result: ToolResult, ctx: SkyvernContext | None) -> _ModelFacing:
-    """What the model may see of a tool result."""
+def _model_facing(result: ToolResult, ctx: SkyvernContext | None, call_note: str | None = None) -> _ModelFacing:
+    """What the model may see of a tool result. `call_note` is about the call, not the page."""
 
     def mask(text: str) -> str:
         return ctx.hide_from_model(text) if ctx is not None else text
@@ -4651,9 +4848,12 @@ def _model_facing(result: ToolResult, ctx: SkyvernContext | None) -> _ModelFacin
             delta_at = len(masked) - len(delta)
     record_lines = data.get(REQUEST_RECORD_DATA_KEY)
     if not (isinstance(record_lines, str) and record_lines):
-        return _ModelFacing(masked, masked, delta_at, None)
+        record_lines = None
     # The model reads these after the result; nothing that reads the result itself sees them.
-    transcript = f"{masked}\n{mask(record_lines)}"
+    after = [line for line in (mask(record_lines) if record_lines else None, call_note) if line]
+    if not after:
+        return _ModelFacing(masked, masked, delta_at, None)
+    transcript = "\n".join([masked, *after])
     return _ModelFacing(masked, transcript, len(masked) if delta_at is None else delta_at, record_lines)
 
 
@@ -4706,7 +4906,6 @@ async def run_agent_tool_loop(
     activity: ActivityRecency | None = None,
     submit_watch: SubmitWatch | None = None,
     telemetry_salt: str | None = None,
-    verification_blocker: VerificationBlocker | None = None,
     staged_downloads: set[str] | None = None,
     initial_navigation_status: int | None = None,
     initial_target_document_check: Callable[[], Awaitable[bool]] | None = None,
@@ -4721,6 +4920,9 @@ async def run_agent_tool_loop(
     page_probe: Callable[[], Awaitable[str | None]] | None = None,
     # Request answers no result reported, appended to the batch's last result before the next turn.
     late_request_lines: Callable[[], RequestAnswers | None] | None = None,
+    # Seconds since the page made each captcha token request that still runs, read before each turn.
+    # None when the page could not be read.
+    running_captcha_token_requests: Callable[[], Awaitable[list[float] | None]] | None = None,
     reload_page: Callable[[], Awaitable[None]] | None = None,
     settle_reload_signal: Callable[[bool], Awaitable[bool | None]] | None = None,
     submission_evidence: Callable[[], Awaitable[str | None]] | None = None,
@@ -4740,6 +4942,8 @@ async def run_agent_tool_loop(
     # Set for an extraction block: it reads, and may click to reveal what it reads, but it does not
     # author input, so every FILL_TOOLS call is refused at dispatch.
     refuse_input_entry: bool = False,
+    # Set for a block whose answer is what it reads: how many characters of its reads stay in the transcript.
+    answer_read_chars: int | None = None,
     refuse_navigation: bool = False,
     tool_trail: ToolTrail | None = None,
     # A block whose contract is one action: once one succeeded, a follow-up the step cap refuses offers
@@ -4766,6 +4970,7 @@ async def run_agent_tool_loop(
     same_layer_type_hold: bool = False,
 ) -> LoopOutcome:
     tool_by_name = {tool.name: tool for tool in tools}
+    file_tools = {tool.name for tool in tools if tool.reads_file}
     target_site_failure_status = (
         initial_navigation_status
         if initial_navigation_status is not None and 500 <= initial_navigation_status < 600
@@ -4788,6 +4993,10 @@ async def run_agent_tool_loop(
             {"role": "system", "content": system_prompt},
             {"role": "user", "content": user_prompt},
         ],
+        reads=_PerceptionStore(
+            retain_chars_high=answer_read_chars or PERCEPTION_RETAIN_CHARS_HIGH,
+            keeps_observes=answer_read_chars is not None,
+        ),
         progress=_ProgressLedger(window=progress_window) if progress_window is not None else None,
     )
     # Per run, never logged: the hashes it keys are stable within this run (the only scope any guard
@@ -4802,7 +5011,12 @@ async def run_agent_tool_loop(
         if result.screenshots or (tool_name == "observe" and result.status == "ok"):
             st.pending_screenshots.pop(tool_name, None)
         if result.screenshots:
-            st.pending_screenshots[tool_name] = list(result.screenshots)
+            if tool_name in file_tools:
+                if st.file_pictures_turn != st.turns:
+                    st.file_pictures, st.file_pictures_turn = [], st.turns
+                st.file_pictures += result.screenshots
+            else:
+                st.pending_screenshots[tool_name] = list(result.screenshots)
             if on_look_screenshots is not None:
                 try:
                     on_look_screenshots(list(result.screenshots))
@@ -4820,7 +5034,7 @@ async def run_agent_tool_loop(
             content = st.reads.admit(
                 len(st.messages),
                 tool="observe",
-                args=_declared_args_key(tool_by_name["observe"], {}),
+                args=_args_key({}),
                 page="",
                 handles=True,
                 content=content,
@@ -5191,7 +5405,7 @@ async def run_agent_tool_loop(
         # A picked row belongs to the control that opened its list: neither the row, however the click named it, nor a
         # search typed inside the list replaces that control.
         opened = clicked or result.error_class in OPENED_LIST_ERROR_CLASSES
-        if opened and not picked and selector and "data-tv3-menu=" not in selector:
+        if opened and PICKED_OPTION_DATA_KEY not in data and selector and "data-tv3-menu=" not in selector:
             st.last_opener = selector
         filled = st.last_opener if picked else selector
         entered = tool_name in FILL_TOOLS and args.get("text") != ""
@@ -5371,6 +5585,22 @@ async def run_agent_tool_loop(
         )
         return granted
 
+    def _extension_limit(base_cap: int) -> int:
+        limit = base_cap * ACTION_BUDGET_EXTENSION_MAX_FACTOR
+        return limit if max_action_steps_ceiling is None else min(limit, max_action_steps_ceiling)
+
+    def _most_action_steps() -> int | None:
+        """The highest the step limit can still go."""
+        cap = st.max_action_steps
+        if cap is None:
+            return None
+        base_cap = st.original_action_steps or cap
+        most = max(cap, _extension_limit(base_cap)) if base_cap // 2 > 0 else cap
+        could_reserve = not st.block_action_committed or block_completion_check is not None
+        if could_reserve and not (st.block_action_transitioned or st.block_action_may_have_landed):
+            most += max(0, target_action_reserve - st.target_action_rounds_granted)
+        return most
+
     def _extension_gate(extension: int, headroom_gain: tuple[int, int, int]) -> tuple[bool, str]:
         refresh_ctx = skyvern_context.current()
         if refresh_ctx is not None and refresh_ctx.refresh_working_page:
@@ -5405,10 +5635,7 @@ async def run_agent_tool_loop(
             return False
         base_cap = st.original_action_steps or st.max_action_steps
         basis = max(st.token_extension_basis, st.max_action_steps)
-        extension_limit = base_cap * ACTION_BUDGET_EXTENSION_MAX_FACTOR
-        if max_action_steps_ceiling is not None:
-            extension_limit = min(extension_limit, max_action_steps_ceiling)
-        extension = min(base_cap // 2, extension_limit - basis)
+        extension = min(base_cap // 2, _extension_limit(base_cap) - basis)
         grant_max_tokens = st.max_tokens
         if extension > 0:
             grant_max_tokens = max(st.max_tokens, backstops_for_cap(basis + extension)[2])
@@ -5482,6 +5709,19 @@ async def run_agent_tool_loop(
             st.messages.append(
                 {"role": "user", "content": skyvern_ctx.hide_from_model(late) if skyvern_ctx is not None else late}
             )
+        if running_captcha_token_requests is not None:
+            try:
+                ages = await running_captcha_token_requests()
+            except Exception:
+                LOG.debug("taskv3 captcha token requests could not be read", exc_info=True)
+                ages = None
+            if ages:
+                LOG.info("taskv3 captcha token requests running", ages=[round(age, 1) for age in ages], turn=st.turns)
+                st.messages.append({"role": "user", "content": _token_request_line(ages, st.last_submit)})
+            elif ages is not None and st.token_request_told:
+                st.messages.append({"role": "user", "content": _NO_TOKEN_REQUEST_LINE})
+            if ages is not None:
+                st.token_request_told = bool(ages)
         # The final-turn grant (see final_turn_granted above): a budget trip here buys one more
         # turn instead of ending the run, so the checks below are elif'd
         # (only the first tripped cap matters this iteration). A spent grant ends the run BEFORE any
@@ -5548,7 +5788,29 @@ async def run_agent_tool_loop(
             if activity is not None:
                 # Read by the finish tool's hold gates: a hold's retry turn no longer exists.
                 activity.final_turn_active = True
+            for tool in tools:
+                if tool.last_turn_notice is not None:
+                    # Not bounded by the deadline: a last turn is also granted because the deadline passed.
+                    with contextlib.suppress(Exception):
+                        if notice := await _bounded_probe(tool.last_turn_notice(), timeout=LAST_TURN_NOTICE_SECONDS):
+                            st.messages.append({"role": "user", "content": notice})
         st.turns += 1
+        limits_line = _limits_line(
+            st.action_steps,
+            st.max_action_steps,
+            _most_action_steps(),
+            time.monotonic() - started_at,
+            _run_seconds_left(deadline_at),
+            one_action=target_action_reserve > 0,
+            first=st.turns == 1,
+        )
+        # On a final turn the budget notice has just named the limit that tripped, and a raise can still lift it.
+        if limits_line is not None and not st.final_turn_granted:
+            # As a message of its own after every result, the line made the model misjudge pages it had already read.
+            if st.messages[-1]["role"] == "tool":
+                st.reads.append(st.messages, len(st.messages) - 1, f"\n\n{limits_line}")
+            else:
+                st.messages.append({"role": "user", "content": limits_line})
         if submission_evidence is not None:
             if notice := await _sample_probe(submission_evidence, deadline_at=deadline_at):
                 st.messages.append({"role": "user", "content": notice})
@@ -5579,6 +5841,12 @@ async def run_agent_tool_loop(
                 if turn_step is not None:
                     turn_call_kwargs["step"] = turn_step
 
+        hidden_ctx = skyvern_context.current()
+        # A value can be masked in a text, but nothing can find it in a picture.
+        if st.file_pictures and hidden_ctx is not None and hidden_ctx.model_hidden_values:
+            st.file_pictures = []
+            st.messages.append({"role": "user", "content": FILE_PICTURES_WITHHELD_NOTICE})
+
         # Elide superseded perception results before re-sending the transcript, so a perception-heavy
         # run can't balloon the context to the token backstop (the pre-compaction runaway mode).
         rewritten_at = st.reads.compact(st.messages)
@@ -5601,9 +5869,12 @@ async def run_agent_tool_loop(
             active_call_kwargs["cache_control_injection_points"] = [
                 {"location": "message", "index": i} for i in sorted(marked)
             ]
-        # Consume any pending tool images into THIS call only, then clear: the image rides one request
-        # and is never appended to `messages`, so the turn after carries zero image blocks.
-        screenshots_for_call = [image for images in st.pending_screenshots.values() for image in images] or None
+        # Consume any pending page images into THIS call only, then clear: the image rides one request and is never
+        # appended to `messages`. A file's pictures do not change with the page, so they ride on.
+        if st.turns - st.file_pictures_turn > file_picture_turns(len(st.file_pictures)):
+            st.file_pictures = []
+        page_pictures = [image for images in st.pending_screenshots.values() for image in images]
+        screenshots_for_call = [*st.file_pictures, *page_pictures] or None
         st.pending_screenshots = {}
         # Retry only the LLM call on transient provider errors. No browser tool has run this
         # turn, so re-issuing the same call is side-effect-free — unlike a whole-task retry,
@@ -5692,6 +5963,9 @@ async def run_agent_tool_loop(
         text = _extract_text(response)
         reasoning_summary = _extract_reasoning_summary(response)
         tool_calls = _extract_tool_calls(response)
+        # Out of the stored call too: a page list the model made up and sent to `observe` stands beside the real one
+        # there, and the model clicks by its own numbers even when the result says the list was ignored.
+        undeclared_args = [_drop_undeclared_args(tool_by_name.get(name), args) for _, name, args in tool_calls]
         open_turn.requested = [
             (name, tool_by_name[name].billable) if name in tool_by_name else ("unknown_tool", False)
             for _, name, _ in tool_calls
@@ -5721,7 +5995,7 @@ async def run_agent_tool_loop(
         st.refresh_nudge_due = False
         st.budget_extended_notice = None
         st.reload_failed_nudge_due = False
-        action_nudges_due: list[tuple[str, dict[str, Any], int]] = []
+        action_nudges_due: list[tuple[tuple[str, str], dict[str, Any]]] = []
         round_actions: list[RoundAction] = []
         # How much of `round_actions` the caller has already been handed. Waiting for the whole batch
         # before handing anything over hid a long batch's progress and then published it at once
@@ -5753,6 +6027,9 @@ async def run_agent_tool_loop(
         # the failure was seen may be wrong or mis-reasoned.
         failed_selectors: set[str] = set()
         batch_had_failure = False
+        # Any other failed call leaves the page's fields as they were, so it holds back only a verdict written before
+        # the model read that failure.
+        batch_unread_failure = False
         layer_nudge_due = False
         if unseen_text is not None:
             unseen_text.batch.clear()
@@ -5762,7 +6039,7 @@ async def run_agent_tool_loop(
             unseen_text.held = False
         # A refusal leaves its value in the field, so no click after it -- toggle or not -- may run.
         batch_had_refusal = False
-        batch_entry_unconfirmed = False
+        batch_unconfirmed: tuple[str, ...] = ()
         # Why the rest of the batch is held once a field entry opened another page. Observes queued next still run.
         page_opened_hold: str | None = None
         marks_stale: str | None = None
@@ -5888,9 +6165,8 @@ async def run_agent_tool_loop(
                         "tool_call_id": tool_call_id,
                         "name": tool_name,
                         "content": (
-                            "refused: an extraction block does not type, select, or upload input. Extract what the "
-                            "page shows now (clicking to reveal content is allowed), or finish with a status "
-                            "that reflects it"
+                            "refused: an extraction block does not type, select, or upload input. Extract what you "
+                            "can without it (clicking is allowed), or finish with a status that reflects it"
                         ),
                     }
                 )
@@ -5949,17 +6225,17 @@ async def run_agent_tool_loop(
                         "name": tool_name,
                         "content": (
                             "refused: this secret value has been entered and then followed by a click, an Enter or "
-                            f"Space press, a drag or a code call {refused_count} times in this task, counting calls "
-                            f"that failed, and the limit is {refused_limit}. The limit exists because a site can "
-                            f"{refused_why}. The count does not check whether the site accepted these. Retyping it, "
-                            "rewording it or putting it in a different field is refused the same way. Continue with "
-                            "whatever does not need it, or finish"
+                            f"Space press, a drag, a {TELL_PAGE_TOOL_NAME} or a code call {refused_count} times in "
+                            f"this task, counting calls that failed, and the limit is {refused_limit}. The limit exists "
+                            f"because a site can {refused_why}. The count does not check whether the site accepted these. "
+                            "Retyping it, rewording it or putting it in a different field is refused the same way. Continue "
+                            "with whatever does not need it, or finish"
                         ),
                     }
                 )
                 continue
             toggle_exempted = False
-            held_back = batch_had_failure or batch_entry_unconfirmed
+            held_back = batch_had_failure or batch_unconfirmed
             if held_back and not batch_had_refusal and _may_submit(tool_name, args):
                 toggle_exempted = await _is_toggle_click(tool_name, spec, args)
             if held_back and _may_submit(tool_name, args) and not toggle_exempted:
@@ -5972,8 +6248,8 @@ async def run_agent_tool_loop(
                             "skipped: a field in this batch failed and this call may submit the form; "
                             "fix the field, then re-queue it"
                             if batch_had_failure
-                            else "skipped: a field in this batch could not confirm the value it was given and this "
-                            "call may submit the form; check that field, then re-queue it"
+                            else f"skipped: {batch_unconfirmed[0]} and this call may submit the form; "
+                            f"{batch_unconfirmed[1]}, then re-queue it"
                         ),
                     }
                 )
@@ -5997,12 +6273,9 @@ async def run_agent_tool_loop(
             ):
                 base_cap = st.original_action_steps if st.original_action_steps else st.max_action_steps
                 raw_extension = base_cap // 2
-                extension_limit = base_cap * ACTION_BUDGET_EXTENSION_MAX_FACTOR
-                extension = min(raw_extension, max(0, extension_limit - st.max_action_steps))
-                if max_action_steps_ceiling is not None:
-                    # The org's workflow-run-wide step pool is a HARD ceiling the extension must
-                    # never breach: truncate the grant to what the pool can fund.
-                    extension = min(extension, max_action_steps_ceiling - st.max_action_steps)
+                # The org's workflow-run-wide step pool is a HARD ceiling the extension must
+                # never breach: the limit truncates the grant to what the pool can fund.
+                extension = min(raw_extension, max(0, _extension_limit(base_cap) - st.max_action_steps))
                 # Re-derive the runaway guards from the cap this grant would produce, and never
                 # below their live values. This is the whole difference between converting a
                 # step-cap death into a completion and merely relocating it onto the token guard:
@@ -6036,7 +6309,10 @@ async def run_agent_tool_loop(
                         and next_tokens <= backstops_for_cap(st.max_action_steps)[2]
                         and grant_max_turns > st.max_turns
                     )
-                if st.max_action_steps - st.target_action_rounds_granted >= extension_limit:
+                if (
+                    st.max_action_steps - st.target_action_rounds_granted
+                    >= base_cap * ACTION_BUDGET_EXTENSION_MAX_FACTOR
+                ):
                     allowed, gate_reason = False, "extension_limit_reached"
                 elif raw_extension <= 0:
                     allowed, gate_reason = False, "cap_too_small"
@@ -6200,7 +6476,11 @@ async def run_agent_tool_loop(
                                 try:
                                     async with under_action_deadline(budget_ms=block_finish_budget_ms):
                                         block_finish = await finish_spec.handler(
-                                            {"status": "completed", "reason": block_reason}
+                                            {
+                                                "status": "completed",
+                                                "reason": block_reason,
+                                                "finished_by": FINISHED_BY_OUR_CODE,
+                                            }
                                         )
                                 except Exception as block_finish_exc:
                                     if block_finish_budget_ms is not None and _dispatch_bound_expired(
@@ -6381,7 +6661,7 @@ async def run_agent_tool_loop(
                 ctx = skyvern_context.current()
                 if ctx is not None and reload_page is not None and ctx.refresh_working_page:
                     batch_had_failure = True
-                if batch_had_failure or batch_entry_unconfirmed:
+                if batch_had_failure or batch_unconfirmed or batch_unread_failure:
                     # A queued verdict predates a failed page call or required refresh, so none of its statuses
                     # is grounded in the state the model would have seen afterward.
                     if ctx is not None and deadline_at is not None and time.monotonic() >= deadline_at:
@@ -6395,8 +6675,11 @@ async def run_agent_tool_loop(
                                 "skipped: a call in this batch failed before this verdict was reached; "
                                 "re-observe, then finish with a status that reflects the failure"
                                 if batch_had_failure
-                                else "skipped: a field in this batch could not confirm the value it was given before "
-                                "this verdict was reached; check that field, then finish"
+                                else f"skipped: {batch_unconfirmed[0]} before this verdict was reached; "
+                                f"{batch_unconfirmed[1]}, then finish"
+                                if batch_unconfirmed
+                                else "skipped: a call queued before this verdict failed; read its answer, then finish with "
+                                "the status you decide on"
                             ),
                         }
                     )
@@ -6414,11 +6697,13 @@ async def run_agent_tool_loop(
             press_landing.reset_press_reading()
             _COVERED_LAYER.set(None)
             _TYPE_REACH.set(None)
+            _FOLD.set(None)
             _CLICK_DISPATCHED.set(False)
             _CLICK_PATH.set(None)
             _ENTRY_RECORD.set(None)
             _TEXT_DELTA.set(None)
             _TEXT_DELTA_SHOWN_FRESH.set(0)
+            _TEXT_DELTA_NEW_FIELDS.set(None)
             _REQUEST_RECORD_ON_ERROR.set(None)
             _ADDRESS_NOT_FILLED_IN.set(False)
             _TOOL_CALL_SEQ.set(st.total_tool_calls)
@@ -6438,6 +6723,13 @@ async def run_agent_tool_loop(
             layer_held_call = False
             if spec is None:
                 result = ToolResult.error(f"unknown_tool: {tool_name}")
+            elif isinstance(args, UnreadableArguments):
+                batch_had_failure = True
+                result = ToolRefusal(
+                    "refused: the arguments of this call were cut off or are not valid JSON, so nothing was done. Send "
+                    "the whole call again",
+                    error_class="other",
+                ).as_result()
             elif refuse_navigation and tool_name in URL_CHANGING_TOOLS:
                 # Answered as a refusal rather than skipped, so it still counts toward the tool-call cap; a verdict
                 # queued behind it assumed the page changed.
@@ -6513,16 +6805,13 @@ async def run_agent_tool_loop(
             # char budget ahead of this call's own lines): that is the page from before this call, so it counts as a
             # fresh read only if the result showed at least one line this call's own read found.
             fresh_delta = type(news_at) is int and _TEXT_DELTA_SHOWN_FRESH.get() > 0
-            if (
-                activity is not None
-                and spec is not None
-                and result.status == "ok"
-                and (spec.compactable or fresh_delta)
-            ):
+            if activity is not None and spec is not None and result.status == "ok" and (spec.reads_page or fresh_delta):
                 activity.record_read(tool_started_at)
             screenshot_at = (result.data or {}).get("screenshot_at")
             page_text_end = screenshot_at if type(screenshot_at) is int else len(result.content)
-            if unseen_text is not None and result.status == "ok" and type(news_at) is int:
+            # New form fields alone are no page text, so they never hold a finish.
+            fields_only = (result.data or {}).get("delta_fields_only") is True
+            if unseen_text is not None and result.status == "ok" and type(news_at) is int and not fields_only:
                 news_end = (result.data or {}).get("delta_end")
                 end = news_end if type(news_end) is int and news_at <= news_end else page_text_end
                 unseen_text.batch.append(result.content[news_at:end])
@@ -6556,6 +6845,7 @@ async def run_agent_tool_loop(
                         _credential_placeholders(args) - swapped_literal_tokens - exempt - made_here
                     )
                 if _may_submit(tool_name, args):
+                    st.last_submit = (tool_name, st.turns, tool_started_at)
                     # Cleared, so a second click on an untouched form is not a second submission of
                     # a credential that was only ever entered once.
                     for token in st.credentials_entered:
@@ -6573,6 +6863,7 @@ async def run_agent_tool_loop(
             menu_note_fields = _menu_note_record_fields(tool_name, result)
             reach_fields: dict[str, Any] = dict(_TYPE_REACH.get() or {})
             reach_fields.update(_ENTRY_RECORD.get() or {})
+            reach_fields.update(_FOLD.get() or {})
             # The stall counter is the zero-read signal for "solved, page unchanged, solved again", since a solve-only
             # batch takes no fingerprint. Its 0 is unjudged until a batch is judged, flagged because a null is dropped.
             stall_judged = st.page_state_ever_judged
@@ -6585,6 +6876,8 @@ async def run_agent_tool_loop(
             # the call actually produced, so an ok call's record keeps exactly the fields it has
             # today and `resolve_seconds` is absent (not null) on tools with no address to resolve.
             cost_fields: dict[str, Any] = {}
+            if undeclared_args[idx]:
+                cost_fields["undeclared_args"] = len(undeclared_args[idx])
             if result.status == "error":
                 # `tool_error_class` on the record, `error_class` on the result: the log key lands in a
                 # FLAT index where `error_class` is already taken -- cloud/webeye logs it as
@@ -6601,7 +6894,8 @@ async def run_agent_tool_loop(
                 # builds all three messages records before it returns any of them, so a covered row
                 # missing these means the class was emitted somewhere that is not that helper.
                 covered = _COVERED_LAYER.get()
-                if result.error_class == "covered" and covered is not None:
+                reworded = (_FOLD.get() or {}).get("fold_outcome") == "reworded"
+                if covered is not None and (result.error_class == "covered" or reworded):
                     cost_fields["covered_branch"] = covered["branch"]
                     cost_fields["covered_controls"] = covered["controls"]
                     cost_fields["covered_layer_kind"] = covered["layer_kind"]
@@ -6636,6 +6930,9 @@ async def run_agent_tool_loop(
                     cost_fields["text_delta_skipped"] = text_delta[4]
                 if text_delta[5]:
                     cost_fields["text_delta_pending_lines"] = text_delta[5]
+                new_fields = _TEXT_DELTA_NEW_FIELDS.get()
+                if new_fields is not None:
+                    cost_fields["text_delta_new_fields"] = new_fields
             # Every click row carries this, defaulting to `unknown`, because a groupBy DROPS rows
             # missing a facet -- a partial field would read as a clean result rather than a gap.
             # Gated on `spec is not None` for the same reason the `tool` field is: an unregistered
@@ -6666,7 +6963,8 @@ async def run_agent_tool_loop(
                 cost_fields["press_landed"] = landed
             # The action-repeat ledger's key and the perception ledger's digest, computed here (pure) so
             # their hashes ride the record below; the ledger itself is updated further down, unchanged.
-            action_key = (tool_name, json.dumps(args, sort_keys=True, default=str))
+            counted_args = spec.repeat_args(args) if spec is not None and spec.repeat_args is not None else args
+            action_key = (tool_name, _args_key(counted_args))
             attribution: dict[str, Any] = {"action_key_hash": telemetry_hash(telemetry_salt, *action_key)}
             content_digest: str | None = None
             # Whether this result is markup a window cut open — the only thing that can carry a
@@ -6686,7 +6984,7 @@ async def run_agent_tool_loop(
             reported_delta_end = reported.get("delta_end")
             digest_cut = _tail_at(result)
             digest_source = perception_digest_source(result.content, digest_cut)
-            if spec is not None and spec.compactable and result.status == "ok":
+            if spec is not None and spec.reads_page and result.status == "ok":
                 content_digest = hashlib.sha256(
                     _canonical_perception_content(
                         digest_source,
@@ -6774,7 +7072,11 @@ async def run_agent_tool_loop(
                     )
 
             skyvern_ctx = skyvern_context.current()
-            model_facing_content, transcript_content, delta_at, record_lines = _model_facing(result, skyvern_ctx)
+            model_facing_content, transcript_content, delta_at, record_lines = _model_facing(
+                result,
+                skyvern_ctx,
+                _undeclared_args_note(tool_name, undeclared_args[idx]) if undeclared_args[idx] else None,
+            )
             record_dialogs = (result.data or {}).get(REQUEST_RECORD_DIALOGS_KEY)
             if record_lines is not None:
                 record_page_text = (result.data or {}).get(REQUEST_RECORD_PAGE_TEXT_KEY)
@@ -6784,11 +7086,13 @@ async def run_agent_tool_loop(
                     unseen_text.dialogs.append(record_dialogs)
                 if unseen_text is not None and (record_dialogs or (result.data or {}).get(REQUEST_RECORD_ANSWERED_KEY)):
                     unseen_text.answers.append(record_lines)
-            if spec is not None and spec.compactable and result.status == "ok":
+            # A file's pictures are not in the transcript, so a repeated call must not read "still shown above".
+            pictures_of_file = spec is not None and spec.reads_file and bool(result.screenshots)
+            if spec is not None and spec.compactable and result.status == "ok" and not pictures_of_file:
                 transcript_content = st.reads.admit(
                     len(st.messages),
                     tool=tool_name,
-                    args=_declared_args_key(spec, args),
+                    args=_args_key(args),
                     page=probe_before or "",
                     handles=spec.issues_handles,
                     content=transcript_content,
@@ -6849,8 +7153,9 @@ async def run_agent_tool_loop(
                         tool=tool_name,
                         status=result.status,
                         content=model_facing_content,
-                        perception=spec.compactable,
+                        perception=spec.reads_page,
                         page_changing=spec.touches_page and (result.touched_page or not result.refused),
+                        reads_file=spec.reads_file,
                         secret_entered=call_entered_secret,
                     )
                 )
@@ -6861,7 +7166,8 @@ async def run_agent_tool_loop(
             if result_data.get(PASSIVE_OBSERVATION_DATA_KEY) and not st.final_turn_started:
                 passive_read_pending = True
                 st.pending_screenshots.clear()
-            batch_entry_unconfirmed = batch_entry_unconfirmed or (result.status == "ok" and result.entry_unconfirmed)
+            if result.status == "ok" and result.entry_unconfirmed and not batch_unconfirmed:
+                batch_unconfirmed = _UNREAD_PRESS if tool_name == "press_outside" else _UNCONFIRMED_ENTRY
             # The page-state stall detector (SKY-15265) re-baselines on these flags. Keeps the FIRST
             # qualifying signal this batch -- the reason field is diagnostic (telemetry), not the
             # decision itself, so a later call's signal never overwrites it.
@@ -6950,7 +7256,10 @@ async def run_agent_tool_loop(
                     and repeat_count >= action_nudge_after
                     and action_key not in st.action_warned
                 ):
-                    action_nudges_due.append((tool_name, args, repeat_count))
+                    renumbered = f"{args.get('selector')} (or the row with the same text in a list before it)"
+                    action_nudges_due.append(
+                        (action_key, args if counted_args == args else {**args, "selector": renumbered})
+                    )
             if submit_watch is not None and tool_name == "navigate" and result.status == "ok":
                 # Outside the billable/recordable branch on purpose: the run left the page and the
                 # control it clicked went too, whatever navigate's spec flags happen to say.
@@ -6958,13 +7267,14 @@ async def run_agent_tool_loop(
             if activity is not None and spec is not None:
                 # The round_actions branch below is deliberately NARROWER: this one adds
                 # `engages_page`, which is engagement without billing or an action row. Perception is
-                # counted separately off `compactable`, the flag observe / get_html / look already
+                # counted separately off `reads_page`, which observe / get_html / look already
                 # share, rather than a tool name -- `look` does not even exist when vision is off.
                 if spec.touches_page:
                     activity.action_attempts += 1
-                elif spec.compactable and result.status == "ok":
+                elif spec.reads_page and result.status == "ok":
                     activity.perceptions += 1
-            if spec is not None and (spec.billable or spec.recordable):
+            unreadable = isinstance(args, UnreadableArguments) and not call_charged
+            if spec is not None and (spec.billable or spec.recordable) and not unreadable:
                 # Dispatched page actions enter the round with their outcome: a failed charged round
                 # still consumed budget and must persist (else later blocks undercount the run
                 # budget); refused calls and recordable tools persist without claiming a budget unit.
@@ -6983,6 +7293,10 @@ async def run_agent_tool_loop(
                         if result.status == "error"
                         else None,
                         result_data.get(TARGET_SHOWN_TEXT_DATA_KEY) or None,
+                        result.place,
+                        result.field_type,
+                        result.holds_hidden_value,
+                        result_data.get(PRESSED_LAYER_DATA_KEY),
                     )
                 )
                 if spec.billable and result.status == "ok":
@@ -7105,6 +7419,14 @@ async def run_agent_tool_loop(
                         tool_call_seq=st.total_tool_calls,
                     )
 
+            # No later turn can read the page and give a verdict again, so one queued next on the last turn stands.
+            last_verdict_next = st.final_turn_started and any(
+                _is_finish(name) for _, name, _ in _after_leading_observes(tool_calls[idx + 1 :])[:1]
+            )
+            if result.status == "ok" and result.ok_class in ("solved", "page_told") and not last_verdict_next:
+                # The page's own function for a solve can send the form a moment later, whoever called it.
+                page_opened_hold = "the captcha was just solved and the page may be sending its form"
+
             # A toggle can auto-advance a wizard, leaving the batch's failed field on the step behind it.
             # Read off the click's own before/after URL comparison, so the check costs nothing extra.
             if toggle_exempted and result.status == "ok" and result_data.get("page_transitioned") is True:
@@ -7143,7 +7465,7 @@ async def run_agent_tool_loop(
                     and isinstance(tool_calls[idx + 1][2], dict)
                     and _non_completed(tool_calls[idx + 1][2].get("status")) is not None
                     and not batch_had_failure
-                    and not batch_entry_unconfirmed
+                    and not batch_unconfirmed
                     and not refresh_pending
                     and page_probe is not None
                 )
@@ -7238,6 +7560,8 @@ async def run_agent_tool_loop(
                     batch_had_failure = True
                     if call_selector is not None:
                         failed_selectors.add(call_selector)
+                elif not _is_finish(tool_name):
+                    batch_unread_failure = True
 
         # Whatever skipped or refused a finish once a cap tripped — behind the very call that
         # tripped it in the GRANTING batch, behind a failed call or fail-closed blocker on the
@@ -7328,6 +7652,7 @@ async def run_agent_tool_loop(
         # turn's tool results, and the model reads it with the snapshot that tripped it. Every note
         # due this turn shares ONE user message so the transcript keeps alternating roles.
         nudge_parts: list[str] = []
+        note_tools = set(tool_by_name) - (URL_CHANGING_TOOLS if refuse_navigation else frozenset())
         if st.budget_extended_notice is not None:
             # First: it retracts a standing claim that the run is ending, which every other note
             # this turn is written as if untrue.
@@ -7337,7 +7662,7 @@ async def run_agent_tool_loop(
         elif st.outcome is None and st.reload_failed_nudge_due:
             nudge_parts.append(_reload_failed_nudge_text())
         if st.outcome is None and st.stall_nudges_due:
-            nudge_parts.append(_stall_nudge_text(st.stall_nudges_due, set(tool_by_name)))
+            nudge_parts.append(_stall_nudge_text(st.stall_nudges_due, note_tools))
         if st.outcome is None and st.page_state_nudge_due:
             st.page_state_nudge_due = False
             st.page_state_nudge_delivered = True
@@ -7349,12 +7674,11 @@ async def run_agent_tool_loop(
             # it re-queues until the model has seen it.
             still_stuck = []
             movements: list[bool | None] = []
-            for name, warn_args, _count in action_nudges_due:
-                key = (name, json.dumps(warn_args, sort_keys=True, default=str))
+            for key, warn_args in action_nudges_due:
                 entry = st.action_counts.get(key)
                 if entry is not None and entry[1] < st.turns and key not in st.action_warned:
                     st.action_warned.add(key)
-                    still_stuck.append((name, warn_args, entry[0]))
+                    still_stuck.append((key[0], warn_args, entry[0]))
                     streak_fp, latest_fp = entry[2], st.page_state_prev_fp
                     comparable = streak_fp is not None and latest_fp is not None
                     if entry[3] or (comparable and latest_fp != streak_fp):
@@ -7373,7 +7697,7 @@ async def run_agent_tool_loop(
                         turn=st.turns,
                         page_moved=page_moved,
                     )
-                nudge_parts.append(_action_nudge_text(still_stuck, set(tool_by_name), page_moved=page_moved))
+                nudge_parts.append(_action_nudge_text(still_stuck, note_tools, page_moved=page_moved))
         episode = st.layer_episode
         if st.outcome is None and layer_nudge_due and episode is not None and not episode.warned:
             if episode.first_turn < st.turns:
@@ -7382,7 +7706,7 @@ async def run_agent_tool_loop(
                 nudge_parts.append(
                     _action_nudge_text(
                         [("type", {"selector": LAYER_HELD_GUARD_TARGET}, episode.count)],
-                        set(tool_by_name),
+                        note_tools,
                         page_moved=None,
                     )
                 )

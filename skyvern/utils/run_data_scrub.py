@@ -7,8 +7,6 @@ cannot be read, the data is withheld rather than stored raw. Text artifacts then
 """
 
 import asyncio
-import hashlib
-import hmac
 import json
 import re
 import time
@@ -27,6 +25,7 @@ from skyvern.forge import app
 from skyvern.forge.sdk.artifact.models import ArtifactType
 from skyvern.forge.sdk.artifact.storage.base import FILE_EXTENTSION_MAP
 from skyvern.forge.sdk.core import skyvern_context
+from skyvern.forge.sdk.core.signing_secrets import SigningScope, stored_digests
 from skyvern.forge.sdk.schemas.har_evidence import is_final_har_user_match_entry
 from skyvern.forge.sdk.workflow.reached_download_target import (
     GENERATED_FILE_ARTIFACT_IDS_KEY,
@@ -639,10 +638,14 @@ def scrub_run_text(text: str | None, workflow_run_id: str | None = None, *, reda
 
 
 def _withheld_text(original: bytes) -> str:
+    return _withheld_texts(original)[0]
+
+
+def _withheld_texts(original: bytes) -> tuple[str, ...]:
     # A keyed digest of the original lets its own writer recognize the row on a re-read; it reveals nothing without
-    # SECRET_KEY, and two different texts never share a withheld value.
-    digest = hmac.new(settings.SECRET_KEY.encode(), b"run-text-withheld-v1\0" + original, hashlib.sha256).hexdigest()
-    return f"{_WITHHELD_VALUE} ({digest[:16]})"
+    # the secret, and two different texts never share a withheld value.
+    digests = stored_digests(SigningScope.shared, b"run-text-withheld-v1\0" + original)
+    return tuple(f"{_WITHHELD_VALUE} ({digest[:16]})" for digest in digests)
 
 
 def scrub_run_json(
@@ -816,7 +819,7 @@ def stored_text_matches(stored: str | None, original: str | None, workflow_run_i
         return True
     if not stored or not original:
         return False
-    if stored == _withheld_text(original.encode("utf-8", errors="surrogatepass")):
+    if stored in _withheld_texts(original.encode("utf-8", errors="surrogatepass")):
         return True
     return stored == scrub_run_text(original, workflow_run_id)
 

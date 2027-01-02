@@ -823,6 +823,7 @@ class MissingValueForParameter(SkyvernHTTPException):
             f"Missing value for parameter {parameter_key} in {location}",
             status_code=HTTPStatus.BAD_REQUEST,
         )
+        self.parameter_key = parameter_key
 
 
 class UnrecognizedWorkflowParameters(SkyvernHTTPException):

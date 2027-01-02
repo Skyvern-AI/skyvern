@@ -14,7 +14,9 @@ from unittest.mock import AsyncMock, MagicMock
 from urllib.parse import quote
 
 import pytest
+from pydantic import SecretStr
 
+from skyvern.config import settings
 from skyvern.forge import app
 from skyvern.forge.sdk.core.skyvern_context import new_account_password_record
 from skyvern.forge.sdk.ember import mcp_adapter, runtime
@@ -113,12 +115,22 @@ class TestScrubStructure:
         assert REDACTED_SECRET_PLACEHOLDER in dumped
         assert result["count"] == 3
 
-    def test_no_registered_values_returns_object_unchanged(self) -> None:
+    @pytest.mark.parametrize("old_value_kept", [True, False])
+    def test_no_registered_values_returns_object_unchanged(
+        self, monkeypatch: pytest.MonkeyPatch, replace_secret_key: Callable[[], None], old_value_kept: bool
+    ) -> None:
+        monkeypatch.setattr(settings, "SECRET_KEY", "the-old-secret-key")
         ctx = _agent_ctx()
         payload = {"data": {"result": f"value {_FAKE_PASSWORD}"}}
         assert scrub_secrets_from_structure(ctx, payload) is payload
         # Nobody has to register a password that v3 made: the block's saved output records it.
+        if not old_value_kept:
+            monkeypatch.setattr(settings, "SHARED_SIGNING_SECRET", SecretStr("shared-signing-secret"))
+            monkeypatch.setattr(settings, "SIGN_WITH_SCOPED_SECRETS", True)
         payload["output"] = [{"generated_passwords": new_account_password_record([_FAKE_PASSWORD])}]
+        replace_secret_key()
+        if not old_value_kept:
+            monkeypatch.setattr(settings, "PREVIOUS_DIGEST_SECRET", None)
         assert _FAKE_PASSWORD not in json.dumps(scrub_secrets_from_structure(ctx, payload))
         assert _FAKE_PASSWORD not in scrub_secrets_from_text(ctx, f"value {_FAKE_PASSWORD}")
 

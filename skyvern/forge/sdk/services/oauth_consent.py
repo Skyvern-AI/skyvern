@@ -14,15 +14,20 @@ import hmac
 import secrets
 
 from skyvern.config import settings
+from skyvern.forge.sdk.core.signing_secrets import SigningScope, scope_secret, signing_secrets
 
 # Callers with no resolvable user (raw API key, no UI session) share this binding; they
 # already hold org-wide credentials, so there is no narrower identity to bind them to.
 _UNIDENTIFIED_INITIATOR = "\x00unidentified"
+# Marks a state whose nonce is made with API_ONLY_SIGNING_SECRET, so the callback picks the same secret even if the
+# signer changed in between. A state from token_urlsafe never contains a dot.
+_API_ONLY_SECRET_STATE_PREFIX = "2."
 
 
 def generate_consent_state() -> str:
     """Mint the unguessable ``state`` handed to the OAuth provider."""
-    return secrets.token_urlsafe(32)
+    own_secret = signing_secrets(SigningScope.api_only)[0] == scope_secret(SigningScope.api_only)
+    return f"{_API_ONLY_SECRET_STATE_PREFIX if own_secret else ''}{secrets.token_urlsafe(32)}"
 
 
 def consent_nonce(state: str, initiator_id: str | None) -> str:
@@ -32,4 +37,5 @@ def consent_nonce(state: str, initiator_id: str | None) -> str:
     such callback fails the lookup instead of falling through to the token exchange.
     """
     material = f"{initiator_id or _UNIDENTIFIED_INITIATOR}\x00{state}".encode()
-    return hmac.new(settings.SECRET_KEY.encode(), material, hashlib.sha256).hexdigest()
+    own_secret = scope_secret(SigningScope.api_only) if state.startswith(_API_ONLY_SECRET_STATE_PREFIX) else None
+    return hmac.new((own_secret or settings.SECRET_KEY).encode(), material, hashlib.sha256).hexdigest()

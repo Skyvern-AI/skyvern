@@ -103,6 +103,16 @@ def strip_jinja_control_blocks(code: str) -> str:
     return _replace_jinja_tags(code, lambda tag: "\n" * tag.count("\n"))
 
 
+def strip_jinja_comments(code: str) -> str:
+    """Remove each `{# ... #}` comment from Python source, keeping its newlines so line numbers hold."""
+    return _replace_jinja_tags(code, lambda tag: "\n" * tag.count("\n") if tag.startswith("{#") else tag)
+
+
+def blank_jinja_control_blocks(code: str) -> str:
+    """Overwrite each `{% ... %}` block in Python source with spaces, so that lines and columns hold."""
+    return _replace_jinja_tags(code, lambda tag: re.sub(r"[^\n]", " ", tag))
+
+
 def replace_jinja_reference(text: str, old_key: str, new_key: str) -> str:
     """Replaces jinja-style references in a string.
 

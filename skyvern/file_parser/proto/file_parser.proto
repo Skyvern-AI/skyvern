@@ -17,6 +17,10 @@ message ParseStart {
   uint32 max_pdf_ocr_pages = 8;
   uint64 pdf_memory_bytes = 9;
   uint64 pdf_result_bytes = 10;
+  // The first page of a PDF to draw, from 1; 0 means 1.
+  uint32 first_page = 11;
+  // A workbook's sheet as CSV text with every cell as it is stored, instead of JSON records.
+  bool as_csv = 12;
 }
 
 message TransferChunk {

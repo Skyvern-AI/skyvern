@@ -3117,7 +3117,7 @@ _DOWNLOAD_ENTRY_SENTINEL = "quarterly-policy-summary-sentinel.pdf"
 
 
 def _keyed_fingerprints(monkeypatch: pytest.MonkeyPatch) -> None:
-    monkeypatch.setattr("skyvern.forge.sdk.core.hashing.settings.SECRET_KEY", "download-observation-fingerprint-key")
+    monkeypatch.setattr("skyvern.config.settings.SECRET_KEY", "download-observation-fingerprint-key")
 
 
 def test_observe_download_dir_separates_landed_bytes_from_in_flight(tmp_path, monkeypatch: pytest.MonkeyPatch) -> None:

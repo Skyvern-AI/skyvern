@@ -551,7 +551,7 @@ async def test_engine_page_lost_fails_cleanly_not_hang() -> None:
     )
     assert outcome.status == "budget_exhausted"
     tool_messages = [m for m in outcome.messages if m.get("role") == "tool"]
-    assert any(m["content"] == PAGE_UNAVAILABLE_ERROR for m in tool_messages)
+    assert any(m["content"].startswith(PAGE_UNAVAILABLE_ERROR) for m in tool_messages)
 
 
 @pytest.mark.parametrize(
@@ -1240,8 +1240,14 @@ _SIGNED_START = (
             ),
             "The starting page did not load: net::ERR_CONNECTION_REFUSED at {token} as [withheld: sign-in link]",
         ),
+        (
+            StartingPage(earlier_tab_url="https://portal.example.test/hunter2/accounts?session=4821"),
+            "Tool calls run on the newest open tab, and it is blank. "
+            "An earlier tab is still open at https://portal.example.test. "
+            "Closing the newest tab puts tool calls on the tab before it.",
+        ),
     ],
-    ids=["http_status", "load_error"],
+    ids=["http_status", "load_error", "earlier_tab"],
 )
 @pytest.mark.asyncio
 async def test_a_failed_start_reaches_the_model_beside_its_start_url_through_the_masking_boundary(
@@ -1621,9 +1627,6 @@ async def test_engine_drops_download_hooks_in_page_free_mode(monkeypatch: pytest
     async def probe() -> None:
         return None
 
-    async def verification_blocker(_status: str) -> str | None:
-        return "no code arrived"
-
     await run_task_v3_agent_loop(
         page_provider=_fixed_page_provider(_FakePage()),
         llm_caller=_ScriptedCaller([]),
@@ -1631,10 +1634,8 @@ async def test_engine_drops_download_hooks_in_page_free_mode(monkeypatch: pytest
         page_free=True,
         download_wait=probe,
         download_settle=_no_download_pending,
-        verification_blocker=verification_blocker,
     )
     assert finish_kwargs["download_settle"] is None
-    assert finish_kwargs["verification_blocker"] is None
 
 
 @pytest.mark.asyncio
@@ -2324,9 +2325,9 @@ async def test_operator_defaults_ride_the_task_message_only_and_leave_the_system
                 goal="Apply.",
                 parameters={"resume": "text"},
             )
-        by_role = {m["role"]: m["content"] for m in outcome.messages if m.get("role") in ("system", "user")}
+        system, task = outcome.messages[:2]
         terminal = next(e for e in logs if e.get("event") == "taskv3 engine loop finished")
-        return by_role["system"], by_role["user"], terminal
+        return system["content"], task["content"], terminal
 
     base_system, base_user, base_log = await run(None, None)
     withheld_system, withheld_user, withheld_log = await run((None, "age_field_present"), None)
@@ -2659,9 +2660,9 @@ _COMBOBOX_BULLET = (
     "- Autocomplete / typeahead / combobox fields (location, school, employer lookups) render suggestions only "
     "AFTER you type, and the raw text you type is NOT accepted until you pick a suggestion. Use the "
     "`select_combobox` tool (selector + value) for these — it types, waits for the suggestions to render, selects "
-    "the best-matching one, and verifies the field committed. Do NOT `type` into them or press keys on your own "
-    "initiative. If `select_combobox` returns an error, the field is genuinely unfilled — never treat it as done "
-    "— unless the error says the field may already hold the value: then check what the page shows. "
+    "the best-matching one, and verifies the field committed. If `select_combobox` returns an error, the field is "
+    "genuinely unfilled — never treat it as done — unless the error says the field may already hold the value: "
+    "then check what the page shows. "
     "Act on what that error tells you rather than substituting a value of your own: this field commits only the "
     "suggestions the page itself offers, and those are often coarser than the value you hold."
 )
@@ -2670,11 +2671,12 @@ _COMBOBOX_BULLET = (
 def test_combobox_bullet_is_pinned_so_every_edit_is_re_derived_against_the_error_taxonomy() -> None:
     """The property, which the snapshot enforces rather than expresses: the bullet may claim what the
     MODEL should do, never what an ERROR CONTAINS, and any prohibition is scoped by PROVENANCE (a value
-    or keystroke the model originates) rather than by shape. Four wordings broke the first rule -- "try
-    a fuller value", "pass a listed row's text back" (identical_rows wants a click), "the error states a
-    step" (row-less commit failures state none), "do not retype a longer value" (ambiguous_rows' own
-    next_step IS longer) -- and the unconditional typing ban broke the second, contradicting
-    identical_rows' "type the value to reopen the list" (tools.py:666).
+    the model originates) rather than by shape. Four wordings broke the first rule -- "try a fuller
+    value", "pass a listed row's text back" (identical_rows wants a click), "the error states a step"
+    (row-less commit failures state none), "do not retype a longer value" (ambiguous_rows' own next_step
+    IS longer) -- and the unconditional typing ban broke the second, contradicting identical_rows' "type
+    the value to reopen the list". A ban on typing stays out: some of these fields offer no suggestions
+    and search on the typed text, and with the ban the model sometimes ended the task without searching.
 
     WHAT THIS IS: a change-detector, not a correctness test. It cannot tell a semantic defect from a
     rewording -- editing this constant alongside a broken prompt restores green. All it does is force a
@@ -2866,7 +2868,7 @@ async def _system_prompt_for_run() -> str:
     return next(m for m in outcome.messages if m.get("role") == "system")["content"]
 
 
-_SYSTEM_PROMPT_SHA256 = "cb330d2c23d5fc0102ab893d2fdfd2ea4aafef77d5e032c2cea954995df7b23a"
+_SYSTEM_PROMPT_SHA256 = "0bf748c60d8179f0a1daeb6886f5f3ffd7ea68a48d70913622d9b9ad8337d333"
 _PAGE_FREE_SYSTEM_PROMPT_SHA256 = "f2467a7f82ea2db5e08b6da7576a3e58371295af0569cfe143d59903d2580f37"
 _BRANCH_CHECK_SYSTEM_PROMPT_SHA256 = "f8ed763699665339cfc420b0a9039d1f0b7d87dafbadfc23ee56cff03c54276d"
 

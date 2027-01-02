@@ -1,6 +1,7 @@
 """The single values inside a text that holds several, such as "Jane Doe, President, 000-12-3456".
 
-For stored files, logs and the screen only: in a run's result, a part such as "President" is mostly the site's word.
+For stored files, logs, the screen and our own run page only: in a run's result, a part such as "President" is
+mostly the site's word.
 """
 
 import calendar

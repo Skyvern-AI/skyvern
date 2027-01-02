@@ -15,6 +15,7 @@ import httpx
 import jwt
 import psycopg.errors
 import pytest
+import structlog
 from fastapi import Depends, FastAPI, HTTPException, WebSocket
 from fastapi.testclient import TestClient
 from freezegun import freeze_time
@@ -70,55 +71,29 @@ def test_authenticated_org_age_is_cached_for_lines_that_only_name_the_org() -> N
     assert cached_org_age(organization.organization_id) == 4
 
 
-def test_normalize_api_key_strips_whitespace() -> None:
-    raw_api_key = "  token.value.parts  \n"
+@pytest.mark.parametrize(
+    ("raw_api_key", "expected_flags"),
+    [
+        ("  token.value.parts  \n", {"api_key_had_whitespace_padding"}),
+        ('"token.value.parts"', {"api_key_had_outer_quotes"}),
+        ("Bearer token.value.parts", {"api_key_had_bearer_prefix"}),
+        ('"Bearer token.value.parts"', {"api_key_had_bearer_prefix", "api_key_had_outer_quotes"}),
+        (
+            'Bearer " token.value.parts "',
+            {"api_key_had_whitespace_padding", "api_key_had_bearer_prefix", "api_key_had_outer_quotes"},
+        ),
+    ],
+    ids=["whitespace", "quotes", "bearer", "quoted-bearer", "bearer-quotes-whitespace"],
+)
+def test_normalize_api_key_strips_wrappers_and_says_which(raw_api_key: str, expected_flags: set[str]) -> None:
+    """Catches a log line that cannot say why a pasted key was refused."""
     normalized, flags = _normalize_api_key_with_flags(raw_api_key)
     debug_fields = _get_api_key_debug_fields(raw_api_key, normalized, flags)
 
     assert normalized == "token.value.parts"
-    assert debug_fields["api_key_had_whitespace_padding"] is True
+    assert {name for name, value in debug_fields.items() if name.startswith("api_key_had_") and value} == expected_flags
     assert debug_fields["api_key_was_normalized"] is True
-
-
-def test_normalize_api_key_strips_outer_quotes() -> None:
-    raw_api_key = '"token.value.parts"'
-    normalized, flags = _normalize_api_key_with_flags(raw_api_key)
-    debug_fields = _get_api_key_debug_fields(raw_api_key, normalized, flags)
-
-    assert normalized == "token.value.parts"
-    assert debug_fields["api_key_had_outer_quotes"] is True
-    assert debug_fields["api_key_was_normalized"] is True
-
-
-def test_normalize_api_key_strips_bearer_prefix() -> None:
-    raw_api_key = "Bearer token.value.parts"
-    normalized, flags = _normalize_api_key_with_flags(raw_api_key)
-    debug_fields = _get_api_key_debug_fields(raw_api_key, normalized, flags)
-
-    assert normalized == "token.value.parts"
-    assert debug_fields["api_key_had_bearer_prefix"] is True
     assert debug_fields["api_key_normalized_segment_count"] == 3
-
-
-def test_normalize_api_key_handles_quoted_bearer_value() -> None:
-    raw_api_key = '"Bearer token.value.parts"'
-    normalized, flags = _normalize_api_key_with_flags(raw_api_key)
-    debug_fields = _get_api_key_debug_fields(raw_api_key, normalized, flags)
-
-    assert normalized == "token.value.parts"
-    assert debug_fields["api_key_had_bearer_prefix"] is True
-    assert debug_fields["api_key_had_outer_quotes"] is True
-
-
-def test_normalize_api_key_tracks_whitespace_removed_after_wrapper_stripping() -> None:
-    raw_api_key = 'Bearer " token.value.parts "'
-    normalized, flags = _normalize_api_key_with_flags(raw_api_key)
-    debug_fields = _get_api_key_debug_fields(raw_api_key, normalized, flags)
-
-    assert normalized == "token.value.parts"
-    assert debug_fields["api_key_had_whitespace_padding"] is True
-    assert debug_fields["api_key_had_bearer_prefix"] is True
-    assert debug_fields["api_key_had_outer_quotes"] is True
 
 
 def test_debug_fields_report_no_shadow_decode_for_unchanged_value() -> None:
@@ -850,8 +825,13 @@ API_KEY_SECRET = "unit-test-api-key-signing-secret-canary-value-of-at-least-sixt
 OTHER_SECRET = "unit-test-secret-that-no-setting-holds-canary-value-of-at-least-sixty-four-bytes"
 
 
-def _sign_key(algorithm: str, secret: str, *, lifetime: timedelta = timedelta(hours=1), jti: str | None = "1") -> str:
-    claims = {"exp": datetime.now(UTC) + lifetime, "sub": "org-signed-key"} | ({"jti": jti} if jti else {})
+JTI = "0123456789abcdef0123456789abcdef"
+JTI_CHECKS = ["signature", "compare", "exact_match"]
+CHECKS_DISAGREE = "The two API key checks disagree"
+
+
+def _sign_key(algorithm: str, secret: str, *, lifetime: timedelta = timedelta(hours=1), jti: str | None = JTI) -> str:
+    claims = {"exp": datetime.now(UTC) + lifetime, "sub": "o_signed_key"} | ({"jti": jti} if jti else {})
     return jwt.encode(claims, secret, algorithm=algorithm)
 
 
@@ -860,25 +840,58 @@ def _relabel_key(key: str, algorithm: str) -> str:
     return ".".join([header, *key.split(".")[1:]])
 
 
-async def _store_signed_key(monkeypatch: pytest.MonkeyPatch, key: str) -> tuple[_FakeAgentDB, OrganizationAuthToken]:
+class _DigestLookupAgentFunction(AgentFunction):
+    """Finds stored keys by their digest, as the cloud does."""
+
+    def __init__(self, keys_by_digest: dict[str, OrganizationAuthToken]) -> None:
+        self.keys_by_digest = keys_by_digest
+        self.lookups: list[str] = []
+
+    async def resolve_api_key_by_lookup_digest(
+        self, db: object, organization_id: str, lookup_digest: str, *, include_revoked: bool = False
+    ) -> OrganizationAuthToken | None:
+        self.lookups.append(lookup_digest)
+        stored = self.keys_by_digest.get(lookup_digest)
+        if stored is None or stored.organization_id != organization_id or not (stored.valid or include_revoked):
+            return None
+        return stored
+
+
+async def _store_signed_key(
+    monkeypatch: pytest.MonkeyPatch, key: str, jti_check: str = "signature"
+) -> tuple[_FakeAgentDB, OrganizationAuthToken]:
     monkeypatch.setattr(settings, "API_KEY_SIGNING_SECRET", SecretStr(API_KEY_SECRET))
-    repository = _FakeOrganizationsRepository(_make_org("org-signed-key"))
-    stored = await repository.create_org_auth_token("org-signed-key", OrganizationAuthTokenType.api, key)
+    monkeypatch.setattr(settings, "API_KEY_JTI_CHECK", jti_check)
+    monkeypatch.setattr(org_auth_service, "_unknown_jti_keys", {})
+    repository = _FakeOrganizationsRepository(_make_org("o_signed_key"))
+    stored = await repository.create_org_auth_token("o_signed_key", OrganizationAuthTokenType.api, key)
+    lifecycle = security.api_key_lifecycle(key)
+    monkeypatch.setattr(
+        org_auth_service.app,
+        "AGENT_FUNCTION",
+        _DigestLookupAgentFunction({lifecycle[1]: stored} if lifecycle is not None else {}),
+    )
     return _FakeAgentDB(repository), stored
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("jti_check", JTI_CHECKS)
 @pytest.mark.parametrize(
     ("algorithm", "secret", "jti", "generation"),
-    [("HS256", None, None, "legacy"), ("HS256", None, "1", "v2"), ("HS512", API_KEY_SECRET, "1", "v2")],
+    [("HS256", None, None, "legacy"), ("HS256", None, JTI, "v2"), ("HS512", API_KEY_SECRET, JTI, "v2")],
     ids=["hs256-without-jti", "hs256", "hs512"],
 )
 async def test_expired_api_token_is_rejected(
-    monkeypatch: pytest.MonkeyPatch, algorithm: str, secret: str | None, jti: str | None, generation: str
+    monkeypatch: pytest.MonkeyPatch,
+    algorithm: str,
+    secret: str | None,
+    jti: str | None,
+    generation: str,
+    jti_check: str,
 ) -> None:
     """Catches a decoder that returns before the expiry check for one kind of key."""
     key = _sign_key(algorithm, secret or settings.SECRET_KEY, lifetime=timedelta(seconds=-1), jti=jti)
-    db, _ = await _store_signed_key(monkeypatch, key)
+    db, _ = await _store_signed_key(monkeypatch, key, jti_check)
 
     identity_token = request_logging._request_identity.set(request_logging._RequestIdentity())
     try:
@@ -896,25 +909,29 @@ async def test_expired_api_token_is_rejected(
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("jti_check", JTI_CHECKS)
 @pytest.mark.parametrize(
     ("algorithm", "secret", "jti"),
-    [("HS256", None, None), ("HS256", None, "1"), ("HS512", API_KEY_SECRET, "1")],
+    [("HS256", None, None), ("HS256", None, JTI), ("HS512", API_KEY_SECRET, JTI)],
     ids=["hs256-without-jti", "hs256", "hs512"],
 )
 async def test_api_token_authenticates_until_it_is_revoked(
-    monkeypatch: pytest.MonkeyPatch, algorithm: str, secret: str | None, jti: str | None
+    monkeypatch: pytest.MonkeyPatch, algorithm: str, secret: str | None, jti: str | None, jti_check: str
 ) -> None:
     """Catches a check that refuses one kind of key, or that trusts its signature without the stored row."""
     key = _sign_key(algorithm, secret or settings.SECRET_KEY, jti=jti)
-    db, stored = await _store_signed_key(monkeypatch, key)
+    db, stored = await _store_signed_key(monkeypatch, key, jti_check)
 
-    assert (await org_auth_service.get_current_org_cached(key, db)).organization_id == "org-signed-key"
+    with structlog.testing.capture_logs() as logs:
+        assert (await org_auth_service.get_current_org_cached(key, db)).organization_id == "o_signed_key"
 
-    stored.valid = False
-    org_auth_service._current_org_cache.clear()
-    with pytest.raises(HTTPException) as exc_info:
-        await org_auth_service.get_current_org_cached(key, db)
+        stored.valid = False
+        org_auth_service._current_org_cache.clear()
+        with pytest.raises(HTTPException) as exc_info:
+            await org_auth_service.get_current_org_cached(key, db)
     assert exc_info.value.status_code == 403
+    assert exc_info.value.detail == org_auth_service._revoked_api_key_detail()
+    assert [log for log in logs if log["event"] == CHECKS_DISAGREE] == []
 
 
 @pytest.mark.asyncio
@@ -929,7 +946,7 @@ async def test_api_token_authenticates_until_it_is_revoked(
         pytest.param(lambda: _relabel_key(_sign_key("HS256", settings.SECRET_KEY), "HS512"), id="hs256-as-hs512"),
         pytest.param(lambda: _relabel_key(_sign_key("HS512", API_KEY_SECRET), "HS256"), id="hs512-as-hs256"),
         pytest.param(lambda: _relabel_key(_sign_key("HS512", API_KEY_SECRET), "none"), id="none"),
-        pytest.param(lambda: jwt.encode({"sub": "org-signed-key", "exp": 4102444800}, "", "none"), id="unsigned"),
+        pytest.param(lambda: jwt.encode({"sub": "o_signed_key", "exp": 4102444800}, "", "none"), id="unsigned"),
         pytest.param(lambda: _sign_key("HS256", settings.SECRET_KEY)[:-3], id="hs256-cut-off"),
         pytest.param(lambda: _sign_key("HS512", API_KEY_SECRET)[:-43], id="hs512-cut-off-to-the-hs256-length"),
     ],
@@ -950,22 +967,97 @@ async def test_api_token_passes_only_with_the_secret_that_its_alg_names(
     assert security.api_key_generation_from_token(key) is None
 
 
-@pytest.mark.parametrize(
-    ("algorithm", "secret"),
-    [("HS256", "unit-test-digest-secret-canary-value"), ("HS512", API_KEY_SECRET)],
-)
-def test_lookup_digest_is_keyed_by_the_secret_of_the_key(
-    monkeypatch: pytest.MonkeyPatch, algorithm: str, secret: str
-) -> None:
-    """Catches a change of the digest's secret, context or hash: stored keys would not be found by their digest."""
+def test_stored_keys_are_found_by_the_digests_they_were_stored_with(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Catches a change of a digest's secret, context or hash: stored keys would not be found by their digest."""
     monkeypatch.setattr(settings, "SECRET_KEY", "unit-test-digest-secret-canary-value")
     monkeypatch.setattr(settings, "API_KEY_SIGNING_SECRET", SecretStr(API_KEY_SECRET))
-    key = _sign_key(algorithm, secret)
-    expected = hmac.new(secret.encode(), b"skyvern-api-key-lookup-v1\0" + key.encode(), hashlib.sha256).hexdigest()
+    hs256_key = _sign_key("HS256", settings.SECRET_KEY)
+    hs512_key = _sign_key("HS512", API_KEY_SECRET)
 
-    assert security.api_key_lookup_digest(key) == expected
-    lifecycle = security.api_key_lifecycle(key)
-    assert lifecycle is not None and lifecycle[1] == expected
+    def keyed(key: str, secret: str) -> str:
+        return hmac.new(secret.encode(), b"skyvern-api-key-lookup-v1\0" + key.encode(), hashlib.sha256).hexdigest()
+
+    without_secret = hashlib.sha256(b"skyvern-api-key-exact-match-v1\0" + hs256_key.encode()).hexdigest()
+    assert security.stored_api_key_lookup_digests(hs256_key) == (without_secret, keyed(hs256_key, settings.SECRET_KEY))
+    assert security.stored_api_key_lookup_digests(hs512_key) == (keyed(hs512_key, API_KEY_SECRET),)
+    for key in (hs256_key, hs512_key):
+        lifecycle = security.api_key_lifecycle(key)
+        assert lifecycle is not None and lifecycle[1] == security.stored_api_key_lookup_digests(key)[0]
+
+
+def _change_claims(key: str, **claims: object) -> str:
+    header, _, signature = key.split(".")
+    changed = jwt.decode(key, options={"verify_signature": False}) | claims
+    return ".".join([header, base64.urlsafe_b64encode(json.dumps(changed).encode()).decode().rstrip("="), signature])
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("jti", "present", "accepted_by"),
+    [
+        pytest.param(JTI, lambda key: key, {"exact_match"}, id="stored-key"),
+        pytest.param(None, lambda key: key, set(), id="stored-key-without-jti"),
+        pytest.param("1", lambda key: key, set(), id="stored-key-with-a-short-jti"),
+        pytest.param(JTI, lambda key: _sign_key("HS256", OTHER_SECRET, jti=JTI[::-1]), set(), id="made-up-key"),
+        pytest.param(JTI, lambda key: key[:-43] + "A" * 43, set(), id="other-signature"),
+        pytest.param(JTI, lambda key: key + "A" * 43, set(), id="longer-signature"),
+        pytest.param(JTI, lambda key: _change_claims(key, exp=4102444800), set(), id="later-end-date"),
+        pytest.param(JTI, lambda key: _change_claims(key, sub="o_other"), set(), id="other-organization"),
+        pytest.param(JTI, lambda key: _change_claims(key, token_type="ui_session"), set(), id="ui-session-claim"),
+    ],
+)
+async def test_without_a_valid_signature_only_an_exact_match_with_a_jti_passes(
+    monkeypatch: pytest.MonkeyPatch, jti: str | None, present: Callable[[str], str], accepted_by: set[str]
+) -> None:
+    """Catches an exact match that lets in a key we did not store, or one without a jti, which a holder of SECRET_KEY
+    can rebuild."""
+    stored_key = _sign_key("HS256", settings.SECRET_KEY, jti=jti)
+    key = present(stored_key)
+    for jti_check in JTI_CHECKS:
+        db, stored = await _store_signed_key(monkeypatch, stored_key, jti_check)
+        # Every digest the key could be stored under leads to the row, so only the check itself can refuse the key.
+        agent_function = org_auth_service.app.AGENT_FUNCTION
+        agent_function.keys_by_digest = {
+            digest: stored for digest in security.stored_api_key_lookup_digests(stored_key)
+        }
+        org_auth_service._current_org_cache.clear()
+
+        with structlog.testing.capture_logs() as logs, monkeypatch.context() as other_secret:
+            other_secret.setattr(settings, "SECRET_KEY", OTHER_SECRET[::-1])
+            outcomes = []
+            for _ in range(2):
+                try:
+                    outcomes.append((await org_auth_service.get_current_org_cached(key, db)).organization_id)
+                except HTTPException as exc:
+                    outcomes.append(exc.status_code)
+
+        assert outcomes == ["o_signed_key" if jti_check in accepted_by else 403] * 2
+        assert db.organizations.validation_calls == 0
+        assert accepted_by or len(agent_function.lookups) <= 1
+        disagreements = [log for log in logs if log["event"] == CHECKS_DISAGREE]
+        assert bool(disagreements) is (jti_check == "compare" and "exact_match" in accepted_by)
+        assert all(key.rpartition(".")[2] not in str(log) for log in logs)
+
+
+@pytest.mark.asyncio
+async def test_compare_reports_a_key_that_an_exact_match_would_refuse(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Catches a switch to the exact match while stored keys still lack the digest it needs: they would all get 403."""
+    key = _sign_key("HS256", settings.SECRET_KEY)
+    db, stored = await _store_signed_key(monkeypatch, key, "compare")
+    org_auth_service.app.AGENT_FUNCTION.keys_by_digest = {}
+
+    with structlog.testing.capture_logs() as logs:
+        assert (await org_auth_service.get_current_org_cached(key, db)).organization_id == "o_signed_key"
+
+    assert [log for log in logs if log["event"] == CHECKS_DISAGREE] == [
+        {
+            "event": CHECKS_DISAGREE,
+            "log_level": "warning",
+            "organization_id": "o_signed_key",
+            "signature_check_token_id": stored.id,
+            "exact_match_token_id": None,
+        }
+    ]
 
 
 @pytest.mark.asyncio
@@ -1141,7 +1233,7 @@ async def test_self_hosted_credential_gate_accepts_ui_session_token(monkeypatch:
     token, db, _ = await _mint_ui_session_token(monkeypatch)
     agent_function = AgentFunction()
 
-    async def reject_digest_lookup(_db: object, _organization_id: str, _lookup_digest: str) -> None:
+    async def reject_digest_lookup(*_args: object, **_kwargs: object) -> None:
         raise AssertionError("UI sessions must not enter the API key digest path")
 
     monkeypatch.setattr(agent_function, "resolve_api_key_by_lookup_digest", reject_digest_lookup)

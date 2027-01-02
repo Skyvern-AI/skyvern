@@ -988,7 +988,7 @@ async def test_branch_eval_synthetic_block_gets_no_extraction_report_framing(sco
     (block,) = captured
     now = datetime.now(UTC)
     task = make_task(now, make_organization(now), navigation_goal=None, data_extraction_goal=block.data_extraction_goal)
-    assert "This block only reads the page" not in render_block_context(task, block)
+    assert "Earlier blocks own navigating" not in render_block_context(task, block)
 
 
 @pytest.mark.asyncio
@@ -2037,6 +2037,7 @@ def _v3_download_block(block_cls: type[BaseTaskBlock], **overrides: Any) -> Base
         "label": "export",
         "output_parameter": output_parameter(),
         "url": "https://site.example/export",
+        "navigation_goal": "Export the report",
         "complete_on_download": True,
         "engine": RunEngine.skyvern_v3,
         **overrides,

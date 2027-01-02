@@ -48,6 +48,7 @@ from skyvern.forge.sdk.workflow.context_manager import (
     WorkflowRunContext,
 )
 from skyvern.forge.sdk.workflow.models.block import (
+    _NO_RETURN_CODE_LINE,
     _OPERATION_ATTRIBUTION_ALLOWLIST,
     BlockResult,
     BlockStatus,
@@ -110,6 +111,8 @@ from tests.unit.helpers import merge_block_error_reasons
 SECRET_VALUE = "hunter2-super-secret"
 SHORT_SECRET_VALUE = "abc"
 CVV_VALUE = "739"
+KEY_VALUE = "first-key-line\r\nsecond-key-line\r\n"
+TOKEN_VALUE = "inline-token-value\n"
 DEFAULT_PROMPT = "Log in and download the report"
 
 ExtractedInformation = list[Any] | dict[str, Any] | str | None
@@ -1528,12 +1531,24 @@ async def test_prompt_only_heal_fires_without_a_matched_step(
     block = _make_code_block(steps=steps)
     exc = RuntimeError("rotted selector")
 
-    result = await _heal(block, _make_context(), exc, _recording_page(exc), failing_line=failing_line)
+    context = _make_context()
+
+    result = await _heal(
+        block,
+        context,
+        exc,
+        _recording_page(exc),
+        failing_line=failing_line,
+        authored_code=block.render_code_with_reference(context),
+    )
 
     assert result is not None and result.success is True
     assert state["execute_step_calls"] == 1
     assert state["create_task_kwargs"]["navigation_goal"] == DEFAULT_PROMPT
-    assert state["execute_step_kwargs"]["recovery_code_progress"] is None
+    record = state["execute_step_kwargs"]["recovery_code_progress"]
+    assert record.code == block.code
+    padded_goal = f"  {DEFAULT_PROMPT}\n"
+    assert compose_goal(padded_goal, GoalDirectives(code_progress=record)) == padded_goal
 
 
 _FORM_CODE = (
@@ -1567,10 +1582,10 @@ _CARD_CODE = (
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize(
-    ("code", "authored_code", "failing_line", "typed", "expect_record", "expect_failed_step"),
+    ("code", "authored_code", "failing_line", "typed", "listed", "expect_failed_step"),
     [
-        pytest.param(_FORM_CODE, None, 3, _FORM_TYPED, True, True, id="matched_fill_line"),
-        pytest.param(_FORM_CODE, None, 2, _FORM_TYPED, True, False, id="unmatched_wait_line"),
+        pytest.param(_FORM_CODE, None, 3, _FORM_TYPED, _FORM_CODE, True, id="matched_fill_line"),
+        pytest.param(_FORM_CODE, None, 2, _FORM_TYPED, _FORM_CODE, False, id="unmatched_wait_line"),
         pytest.param(
             _CONTROL_CODE,
             None,
@@ -1580,23 +1595,59 @@ _CARD_CODE = (
                 (4, "#passenger-email", "grace@example.test"),
                 (5, "page.locator('#mobile')", ""),
             ],
-            True,
+            _CONTROL_CODE,
             False,
             id="renamed_control",
         ),
         pytest.param(
-            _CARD_CODE, None, 2, [(3, "page.get_by_label('Cardholder')", "Grace Hopper")], True, False, id="secrets"
+            _CARD_CODE,
+            None,
+            2,
+            [(3, "page.get_by_label('Cardholder')", "Grace Hopper")],
+            "".join(_CARD_CODE.splitlines(keepends=True)[:3]) + "# (line withheld)\n" * 3,
+            False,
+            id="secrets",
+        ),
+        pytest.param(
+            "key = '''" + KEY_VALUE.replace("\r", "") + "'''\n" + _FORM_CODE,
+            None,
+            5,
+            [(line + 3, target, value) for line, target, value in _FORM_TYPED],
+            "",
+            False,
+            id="secret_of_several_lines",
+        ),
+        pytest.param(
+            f"key = '\\x{ord(CVV_VALUE[0]):x}' + (  # first digit\n    f\"{CVV_VALUE[1:]}\")\n"
+            f"{{% set code = '{CVV_VALUE[0]}' ~ '{CVV_VALUE[1:]}' %}}\n"
+            f"number = {CVV_VALUE[0]}_{CVV_VALUE[1:]}\n"
+            f"step = '#1'  # {CVV_VALUE[0]} then {CVV_VALUE[1:]}\n" + _FORM_CODE,
+            None,
+            7,
+            [(line + 5, target, value) for line, target, value in _FORM_TYPED],
+            f"{_NO_RETURN_CODE_LINE}\n" + "# (line withheld)\n" * 4 + "step = '#1'\n" + _FORM_CODE,
+            False,
+            id="escaped_short_secret_joined_from_two_strings",
+        ),
+        pytest.param(
+            f"token = '{TOKEN_VALUE.strip()}'\n" + _FORM_CODE,
+            None,
+            3,
+            [(line + 1, target, value) for line, target, value in _FORM_TYPED],
+            "",
+            False,
+            id="secret_that_ends_in_a_line_break",
         ),
         pytest.param(
             _FORM_CODE.replace("'Ada Lovelace'", "'{{ contact_name }}'"),
             None,
             2,
             _FORM_TYPED[1:],
-            True,
+            _FORM_CODE.replace("'Ada Lovelace'", "'{{ contact_name }}'"),
             False,
             id="jinja_slot",
         ),
-        pytest.param(_FORM_CODE, "\n" + _FORM_CODE, 2, [], False, False, id="line_count_mismatch"),
+        pytest.param(_FORM_CODE, "\n" + _FORM_CODE, 2, [], None, False, id="line_count_mismatch"),
     ],
 )
 async def test_typed_values_reach_the_code_outline_without_secrets(
@@ -1606,7 +1657,7 @@ async def test_typed_values_reach_the_code_outline_without_secrets(
     authored_code: str | None,
     failing_line: int,
     typed: list[tuple[int, str, str]],
-    expect_record: bool,
+    listed: str | None,
     expect_failed_step: bool,
 ) -> None:
     ai_fallback_flag("o_test")
@@ -1615,6 +1666,8 @@ async def test_typed_values_reach_the_code_outline_without_secrets(
     block = _make_code_block(code=code, steps=[CodeBlockStep(**step) for step in derive_code_block_steps(code)])
     context = _make_context(with_secret=True)
     context.secrets["k_cvv"] = CVV_VALUE
+    context.secrets["k_key"] = KEY_VALUE
+    context.secrets["k_token"] = TOKEN_VALUE
     context.values["contact_name"] = "Ada Lovelace"
     exc = RuntimeError("rotted selector")
 
@@ -1624,15 +1677,15 @@ async def test_typed_values_reach_the_code_outline_without_secrets(
         exc,
         _recording_page(exc),
         failing_line=failing_line,
-        authored_code=authored_code or block.render_code_with_inert_slots(code, context),
+        authored_code=authored_code or block.render_code_with_reference(context),
     )
 
     assert result is not None
     kwargs = state["create_task_kwargs"]
     assert kwargs["navigation_goal"] == DEFAULT_PROMPT
-    assert kwargs["navigation_payload"] == {}
+    assert kwargs["navigation_payload"] == ({"contact_name": "Ada Lovelace"} if "contact_name" in code else {})
     record = state["execute_step_kwargs"]["recovery_code_progress"]
-    assert (record is not None) == expect_record
+    assert (record.code if record is not None else None) == (listed.strip() if listed is not None else None)
     assert (record is not None and record.failed_step is not None) == expect_failed_step
     typed_values = record.typed_values if record is not None else ()
     assert [(value.line, value.target, value.value) for value in typed_values] == typed
@@ -1644,6 +1697,8 @@ async def test_typed_values_reach_the_code_outline_without_secrets(
     for _, target, value in typed:
         assert f"{json.dumps(value)} into {json.dumps(target)}" in outline
     assert '"*****"' not in outline
+    if record is not None and record.code:
+        assert record.code not in compose_goal(DEFAULT_PROMPT, GoalDirectives(code_progress=record))
     for secret in (SECRET_VALUE, CVV_VALUE):
         assert secret not in outline and secret not in str(kwargs)
 
@@ -1666,7 +1721,7 @@ async def test_a_credential_parameter_typed_by_the_code_never_reaches_the_outlin
     context = _make_context(with_secret=True)
     context.parameters[credential.key] = credential
     context.values[credential.key] = {"username": "secret_1_username", "password": "k_secret"}
-    authored_code = block.render_code_with_inert_slots(code, context)
+    authored_code = block.render_code_with_reference(context)
     exc = RuntimeError("rotted selector")
 
     await _heal(block, context, exc, _recording_page(exc), failing_line=1, authored_code=authored_code)
@@ -1678,6 +1733,7 @@ async def test_a_credential_parameter_typed_by_the_code_never_reaches_the_outlin
     ]
     assert kwargs["navigation_payload"][credential.key]["password"] == "k_secret"
     assert SECRET_VALUE not in str(kwargs)
+    assert record.code == code.strip()
     assert SECRET_VALUE not in render_code_progress_section(record)
     assert "*****" not in render_code_progress_section(record)
 
@@ -1748,6 +1804,7 @@ async def test_executed_block_lists_its_literal_fill_but_never_a_rendered_parame
     assert [(value.line, value.target, value.value) for value in record.typed_values] == [
         (1, "#contact-email", "ada@example.test")
     ]
+    assert record.code == _TEMPLATED_FORM_CODE.strip()
     assert "Grace Param" not in render_code_progress_section(record)
 
 
@@ -4185,9 +4242,12 @@ async def test_executed_calls_reach_the_recovery_without_secrets_or_parameter_va
                 sent=(
                     *(sent("POST", "https://h/size", 200),) * 6,
                     *(sent("POST", f"https://h/log/{word}", 204) for word in "abcdef"),
-                )
+                ),
+                started_at="https://h/home/overview",
             ),
-            "act_3": CallEffect(moved_to=f"https://h/people/{quoted}"),
+            "act_1": CallEffect(started_at=f"https://h/people/{quoted}"),
+            "act_2": CallEffect(started_at="https://h/home?page=2"),
+            "act_3": CallEffect(moved_to=f"https://h/people/{quoted}", started_at="https://h/orchid"),
             "act_4": CallEffect((sent("POST", "https://h/seen", 204),), f"https://u:{quoted}@h/login?k={quoted}#f"),
             "act_7": CallEffect(
                 (
@@ -4199,7 +4259,7 @@ async def test_executed_calls_reach_the_recovery_without_secrets_or_parameter_va
                 ),
                 "https://h/bag/Grace%20Param?page=2",
             ),
-            "act_8": CallEffect(moved_to="https://h/records/34"),
+            "act_8": CallEffect(moved_to="https://h/records/34", started_at="https://h/records/34"),
             "act_9": CallEffect((sent("POST", link_secret, 200, "net::ERR_FAILED"),), f"{link_secret}#done"),
         }
     )
@@ -4208,6 +4268,7 @@ async def test_executed_calls_reach_the_recovery_without_secrets_or_parameter_va
     workflow_run_context.secrets.update(
         {"k_url_secret": url_secret, "k_word_secret": "orchid", "k_link_secret": link_secret}
     )
+    block.render_code_with_reference(workflow_run_context)
 
     with skyvern_context.scoped(SkyvernContext(organization_id="o_test", workflow_run_id="wr_test")):
         await block._attempt_self_heal(
@@ -4255,6 +4316,8 @@ async def test_executed_calls_reach_the_recovery_without_secrets_or_parameter_va
         ),
     ]
     assert (record.failed_line, "Code outline" in goal) == (failing_line, failing_line is not None)
+    assert [call.started_at for call in record.executed_calls] == ["https://h/home/overview", *[None] * 9]
+    assert record.code.startswith('# (when this code started, the page was at "https://h/home/overview")\n')
     for leaked in (SECRET_VALUE[:8], "Grace Param", "*****", "w0rd", url_secret, quoted, "8F2", "orchid", "QmZt"):
         assert leaked not in goal
 

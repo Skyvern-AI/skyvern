@@ -363,6 +363,7 @@ from skyvern.services.strict_otp_terminalization import fail_unclaimed_strict_ta
 from skyvern.utils.content_disposition import build_attachment_disposition
 from skyvern.utils.json_response import CompactJSONResponse, dumps_compact_json
 from skyvern.utils.organization_slug import is_org_slug_unique_violation
+from skyvern.utils.redacted_value_parts import with_value_parts
 from skyvern.utils.secret_redaction import REDACTED_SECRET_PLACEHOLDER
 from skyvern.utils.url_validators import validate_webhook_url
 from skyvern.utils.yaml_loader import format_yaml_error, safe_load_workflow_definition_no_dates
@@ -8429,4 +8430,8 @@ async def _flatten_workflow_run_timeline(
     await log_if_mask_changes_step_address(
         final_workflow_run_block_timeline, marked_values, organization_id, workflow_run_id
     )
-    return mask_redacted_inputs_in_timeline(final_workflow_run_block_timeline, marked_values)
+    return mask_redacted_inputs_in_timeline(
+        final_workflow_run_block_timeline,
+        with_value_parts(marked_values) if cap_output_values else marked_values,
+        for_run_page=cap_output_values,
+    )

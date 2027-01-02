@@ -25,15 +25,20 @@ from skyvern.exceptions import GestureNotSent
 from skyvern.forge.sdk.core import skyvern_context
 from skyvern.forge.taskv3.press_landing import (
     LANDED_KINDS,
+    TARGET_KINDS,
     ArmedPress,
     PressLanded,
     PressReading,
     armed_press_var,
+    keep_pressed_words_var,
+    press_error_var,
+    press_reading,
     press_reading_var,
 )
 from skyvern.forge.taskv3.run_arms import LOGIN_PACE_FLAG, run_arm_enabled
 from skyvern.webeye.action_deadline import cancellable_driver_call
 from skyvern.webeye.browser_object_predicates import is_page_like
+from skyvern.webeye.redacted_screen_mask import CHOSEN_WORDS_SCRIPT, MOST_CHOSEN_TEXT
 from skyvern.webeye.typed_logins import before_typing
 
 LOG = structlog.get_logger()
@@ -43,6 +48,18 @@ Target: TypeAlias = str | Locator | ElementHandle
 
 LOGIN_PACE_FLOOR_S = 45.0
 _CANCEL_POLL_S = 2.0
+
+
+# Told of each press right before it is sent: its page or frame, and whether a key sends it. It is no coroutine, so
+# that a press can never wait for it, and it must not raise.
+BeforePress: TypeAlias = Callable[[Realm, bool], None]
+before_press_var: ContextVar[BeforePress | None] = ContextVar("taskv3_before_press", default=None)
+
+
+def _note_press(realm: Realm, *, by_key: bool = False) -> None:
+    note = before_press_var.get()
+    if note is not None:
+        note(realm, by_key)
 
 
 class LoginPaceRefused(GestureNotSent):
@@ -92,11 +109,12 @@ _ARM_JS = r"""(arg) => {
   if (!target && arg.sel && !arg.outer) { try { target = document.querySelector(arg.sel); } catch (e) { target = null; } }
   window.__tv3_landing = {
     token: arg.token, target, sel: arg.sel || null, outer: !!arg.outer,
-    down: null, click: null, hit: null, kind: null, tag: '', name: '',
+    down: null, click: null, hit: null, kind: null, tag: '', name: '', most: arg.most || 0, words: null,
   };
   const state = arg.outer || target ? 'armed' : 'unresolved';
   if (window.__tv3_press_hook) return state;
   window.__tv3_press_hook = 1;
+  const wordsOf = @CHOSEN_WORDS@;
   const up = (n) => n.parentNode || n.host || null;
   const within = (outer, node) => {
     for (let n = node; n; n = up(n)) if (n === outer) return true;
@@ -107,6 +125,7 @@ _ARM_JS = r"""(arg) => {
     let t = rec.target && rec.target.isConnected ? rec.target : null;
     if (!t && rec.sel) { try { t = document.querySelector(rec.sel); } catch (e) { t = null; } }
     if (!t) return null;
+    rec.pressed = t;
     if (within(t, hit)) return 'target';
     for (let n = hit; n; n = up(n)) if (n.tagName === 'LABEL' && n.control === t) return 'target_label';
     return within(hit, t) ? 'target_container' : 'same_document_other';
@@ -127,12 +146,14 @@ _ARM_JS = r"""(arg) => {
     rec.tag = String(hit.tagName || '').toLowerCase();
     try { rec.name = nameOf(hit); } catch (e) {}
     try { rec.kind = kindOf(rec, hit); } catch (e) {}
+    // Before the page's own code can change them.
+    try { if (rec.most) rec.words = wordsOf(rec.pressed, rec.most); } catch (e) {}
   };
   addEventListener('pointerdown', record('down'), true);
   addEventListener('mousedown', record('down'), true);
   addEventListener('click', record('click'), true);
   return state;
-}"""
+}""".replace("@CHOSEN_WORDS@", CHOSEN_WORDS_SCRIPT)
 _READ_JS = r"""(token) => {
   const rec = window.__tv3_landing;
   if (!rec || rec.token !== token) return null;
@@ -322,6 +343,8 @@ async def _arm(
     async def arm_one(index: int, doc: Realm) -> bool:
         nonlocal owned
         arg = {"token": token, "el": target, "sel": selector} if index == 0 else {"token": token, "outer": True}
+        if keep_pressed_words_var.get():
+            arg["most"] = MOST_CHOSEN_TEXT
         try:
             state = await _bounded(deadline, partial(doc.evaluate, _ARM_JS, arg))
             # The page's querySelector misses a target behind a shadow root or a driver-only selector; the driver's
@@ -394,17 +417,34 @@ async def read_press_landed() -> PressReading:
     return reading
 
 
+async def pressed_target(realm: Realm) -> tuple[ElementHandle, list[str]] | None:
+    """What the last press of this call went to, also if the press took it off the page, and the words that it had then,
+    before the page's own code ran. None if that is unclear."""
+    if press_reading().landed not in TARGET_KINDS:
+        return None
+    deadline = time.monotonic() + 1
+    try:
+        call = partial(realm.evaluate_handle, "() => (window.__tv3_landing || {}).pressed")
+        element = (await _bounded(deadline, call)).as_element()
+        words = await _bounded(deadline, partial(realm.evaluate, "() => (window.__tv3_landing || {}).words"))
+    except Exception:
+        return None
+    return (element, [*map(str, words)]) if element and isinstance(words, list) else None
+
+
 async def _pressed(armed: ArmedPress, send: Callable[[], Awaitable[None]], *, read_now: bool) -> None:
     try:
         await send()
     except asyncio.CancelledError:
         raise
-    except Exception:
+    except Exception as exc:
         armed_press_var.set(armed)
+        press_error_var.set(exc)
         if read_now:
             await read_press_landed()
         raise
     armed_press_var.set(armed)
+    press_error_var.set(None)
     if read_now:
         await read_press_landed()
 
@@ -427,6 +467,7 @@ async def click(
     the press changed."""
     options = _opts(timeout=timeout, force=force, position=position)
     await _hold_submit(realm)
+    _note_press(realm)
     if isinstance(target, str):
         armed = await _arm(realm, selector=target)
         await _pressed(armed, partial(realm.click, target, **options), read_now=read_landing)
@@ -437,6 +478,7 @@ async def click(
 
 async def dblclick(realm: Realm, target: str | Locator, *, timeout: float | None = None) -> None:
     await _hold_submit(realm)
+    _note_press(realm)
     if isinstance(target, str):
         armed = await _arm(realm, selector=target)
         await _pressed(armed, partial(realm.dblclick, target, **_opts(timeout=timeout)), read_now=True)
@@ -455,6 +497,7 @@ async def click_handle(
     read_landing: bool = True,
 ) -> None:
     await _hold_submit(realm)
+    _note_press(realm)
     armed = await _arm(realm, handle=handle)
     await _pressed(
         armed, partial(handle.click, **_opts(timeout=timeout, force=force, position=position)), read_now=read_landing
@@ -523,12 +566,22 @@ async def type_keys(
 
 
 async def press(
-    realm: Realm, target: str | Locator | ElementHandle | None, key: str, *, timeout: float | None = None
+    realm: Realm,
+    target: str | Locator | ElementHandle | None,
+    key: str,
+    *,
+    timeout: float | None = None,
+    before_key: Callable[[], Awaitable[None]] | None = None,
 ) -> None:
-    """A key press, raw as v1's keypress is. ``target`` None presses on ``realm``, the page's, keyboard."""
+    """A key press, raw as v1's keypress is; ``target`` None presses on ``realm``, the page's, keyboard. ``before_key``
+    runs after the login wait and can raise to keep the key from being sent."""
     options = _opts(timeout=timeout)
     if key.endswith("Enter"):
         await _hold_submit(realm)
+    if before_key is not None:
+        await before_key()
+    if key.endswith("Enter"):
+        _note_press(realm, by_key=True)
     if target is None:
         await cast(Page, realm).keyboard.press(key, **options)
     elif isinstance(target, str):
@@ -546,13 +599,13 @@ async def select_option(
     index: list[int] | None = None,
     timeout: float | None = None,
     force: bool | None = None,
-) -> None:
+) -> list[str]:
+    """The values of the options that the driver picked, in the list's order, read after the page's own handlers ran."""
     if index is not None:
-        await realm.select_option(selector, index=index, **_opts(timeout=timeout, force=force))
-    elif label is not None:
-        await realm.select_option(selector, label=label, **_opts(timeout=timeout, force=force))
-    else:
-        await realm.select_option(selector, value=value, **_opts(timeout=timeout, force=force))
+        return await realm.select_option(selector, index=index, **_opts(timeout=timeout, force=force))
+    if label is not None:
+        return await realm.select_option(selector, label=label, **_opts(timeout=timeout, force=force))
+    return await realm.select_option(selector, value=value, **_opts(timeout=timeout, force=force))
 
 
 async def set_files(chooser: FileChooser, files: str | Sequence[str] | list[FilePayload]) -> None:

@@ -30,7 +30,12 @@ export const SCRUBBED_VALUE = "[removed]";
 
 // Backend masks: mask_secrets_in_data's "*****", the REDACTED_SECRET placeholder and its path and withheld
 // variants, WORKFLOW_SECRET_MASK, registered secret ids, and the unresolved secret_response_paths body.
-const MASK_SUBSTRINGS = ["*****", "REDACTED_SECRET"];
+const MASK_SUBSTRINGS = [
+  "*****",
+  "REDACTED_SECRET",
+  "<redacted otp value>",
+  "<redacted input value>",
+];
 const MASK_EXACT: ReadonlySet<string> = new Set([
   ...REDACTION_MARKERS,
   "[REDACTED]",

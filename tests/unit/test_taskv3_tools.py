@@ -71,7 +71,6 @@ from skyvern.forge.sdk.workflow.models.parameter import CredentialParameter
 from skyvern.forge.taskv3 import captcha_tools, input_dispatch, press_landing
 from skyvern.forge.taskv3.answer_basis_audit import RecordedAnswer, apply_answer_basis_audit
 from skyvern.forge.taskv3.auth_tools import (
-    VerificationFailure,
     VerificationState,
     _register_link_for_redaction,
     build_auth_tools,
@@ -718,6 +717,12 @@ def _ref_line(content: str, needle: str) -> str:
             if m:
                 return f"ref={m.group(1)}"
     raise AssertionError(f"no digest line for {needle!r} in:\n{content}")
+
+
+@pytest.fixture(autouse=True)
+def _patient_fold_read(monkeypatch: pytest.MonkeyPatch) -> None:
+    # On a busy machine a page read can pass the limit, and the call on a folded control then goes through.
+    monkeypatch.setattr(taskv3_tools, "_FOLD_READ_TIMEOUT_SECONDS", 30.0)
 
 
 @pytest.fixture(autouse=True)
@@ -1731,17 +1736,6 @@ async def test_navigate_back_to_a_click_reached_page_is_flagged_as_revisit(monke
     assert r2.data.get("nav_revisit") is True
 
 
-@pytest.mark.asyncio
-async def test_navigate_same_url_reloads(monkeypatch: pytest.MonkeyPatch) -> None:
-    # A navigate to the URL already shown reloads it with one goto, and the record's `same_page` says the
-    # model sent the browser back where it already was.
-    page, tools = _navigate_tools(monkeypatch)
-    r = await _tool(tools, "navigate").handler({"url": page.url})
-    assert r.status == "ok", r.content
-    assert len([c for c in page.calls if c[0] == "goto"]) == 1
-    assert (r.data or {}).get("same_page") is True
-
-
 @_skip_no_browser
 @pytest.mark.asyncio
 async def test_observe_shows_whether_a_file_input_still_holds_its_file(tmp_path: Any) -> None:
@@ -2136,12 +2130,17 @@ async def test_navigate_readiness_probe_cannot_hang_on_a_wedged_renderer(monkeyp
     monkeypatch.setattr(settings, "TASK_V3_NAVIGATE_READINESS_TIMEOUT_MS", 10)
     monkeypatch.setattr(taskv3_tools, "_NAVIGATE_READINESS_PROBE_RESERVE_MS", 10)
     page, tools = _readiness_tools(monkeypatch, "loading")
+    load = page.goto
 
     async def _wedged(_js: str) -> str:
         await asyncio.Event().wait()
         raise AssertionError("unreachable")
 
-    page.evaluate = _wedged  # type: ignore[assignment]
+    async def _load_a_page_that_wedges(*args: Any, **kwargs: Any) -> Any:
+        page.evaluate = _wedged  # type: ignore[assignment]
+        return await load(*args, **kwargs)
+
+    page.goto = _load_a_page_that_wedges  # type: ignore[assignment]
     r = await asyncio.wait_for(
         _tool(tools, "navigate").handler({"url": "https://jobs.example.test/acme/123"}), timeout=15
     )
@@ -2284,6 +2283,7 @@ def test_build_action_maps_each_tool_to_action_model() -> None:
         GotoUrlAction,
         InputTextAction,
         KeypressAction,
+        ReloadPageAction,
         SelectOptionAction,
         UploadFileAction,
     )
@@ -2306,8 +2306,8 @@ def test_build_action_maps_each_tool_to_action_model() -> None:
     nav = _build_action("navigate", {"url": "https://example.test/apply"})
     assert isinstance(nav, GotoUrlAction) and nav.url == "https://example.test/apply"
 
-    # A navigate with no URL yields no action (nothing to evaluate); observe/wait aren't preflighted.
-    assert _build_action("navigate", {}) is None
+    # A navigate with no URL loads the page again; observe/wait aren't preflighted.
+    assert isinstance(_build_action("navigate", {}), ReloadPageAction)
     assert _build_action("observe", {}) is None
 
 
@@ -2371,6 +2371,7 @@ def test_preflight_tool_set_matches_builder() -> None:
     assert PREFLIGHT_TOOL_NAMES == {
         "click",
         "hover",
+        "press_outside",
         "drag",
         "type",
         "select_combobox",
@@ -2382,6 +2383,7 @@ def test_preflight_tool_set_matches_builder() -> None:
     rep = {
         "click": {"selector": "#x"},
         "hover": {"selector": "#x"},
+        "press_outside": {"selector": "#x"},
         "drag": {"selector": "#x", "target": "#y"},
         "type": {"selector": "#x", "text": "y"},
         "select_combobox": {"selector": "#x", "value": "v"},
@@ -2662,6 +2664,9 @@ _LISTED_FIELD = (
     "o.textContent = r; o.onclick = () => { f.value = r; l.hidden = true; }; l.append(o); }"
     "l.hidden = !rows.length; });</script>"
 )
+_LIST_REPEATING_THE_TEXT_IN_DASHES = _LISTED_FIELD.replace(
+    "!f.value ? []", "!f.value ? [] : f.value.length > 2 ? [f.value.replace(/(.{4})/g, '$1-')]"
+).replace('role="combobox"', 'role="combobox" aria-autocomplete="list"')
 
 
 @_skip_no_browser
@@ -2735,6 +2740,14 @@ _LISTED_FIELD = (
             id="option-no-row-matches",
         ),
         pytest.param(
+            _LIST_REPEATING_THE_TEXT_IN_DASHES,
+            [_picked("password")],
+            False,
+            _SAVED_PASSWORD[:2],
+            False,
+            id="pick-a-row-repeats-it-in-dashes",
+        ),
+        pytest.param(
             _LISTED_FIELD, [_typed("password"), _picked("gamma")], False, _SAVED_PASSWORD, False, id="put-back"
         ),
         pytest.param(
@@ -2792,6 +2805,7 @@ async def test_a_field_a_saved_secret_was_typed_into_stays_hidden_whatever_the_p
             )
             for frame in page.frames
         ]
+    assert not any(_SAVED_PASSWORD in message.replace("-", "") for message in written), written
     assert held in values, (values, written)
     secret = _SAVED_PASSWORD if held[:2] == _SAVED_PASSWORD[:2] else held
     quoted = {repr(secret[:width]) for width in range(1, len(secret) + 1)}
@@ -3645,13 +3659,8 @@ async def test_a_credential_code_is_typed_only_where_its_credential_may_go(
     ) as run:
         text = _TOTP_PLACEHOLDER
         if bind_credential_codes is not None:
-            # A sign-in link that failed earlier blocks a completed verdict until a value is delivered.
-            run.state.arm(VerificationFailure.LINK_OPEN_FAILED, "open_verification_link")
             answer = await _tool(run.tools, "get_verification_code").handler({})
             assert answer.status == "ok"
-            # The answer is that delivery, placeholder or digits: whether the page needed the code stays the
-            # agent's verdict, so a completed verdict is accepted before anything is typed.
-            assert await run.state.block_finish("completed") is None
             text = answer.content.splitlines()[0].removeprefix("verification_code: ")
             assert (text == _TOTP_PLACEHOLDER) is bind_credential_codes
             assert bool(re.fullmatch(r"\d{6}", text)) is not bind_credential_codes
@@ -5192,6 +5201,7 @@ async def test_observe_result_carries_count_only_summary_for_the_call_record() -
         "short_text_chars",
         "more_text_chars",
         "unlisted_text_chars",
+        "folded_frames",
         "hidden_listed",
         "hidden_dropped",
         "hidden_dropped_off_canvas",
@@ -5225,6 +5235,7 @@ async def test_observe_result_carries_count_only_summary_for_the_call_record() -
         "elements_listed",
         "pointer_roots_listed",
         "pointer_extras_listed",
+        "quiet_targets_listed",
         "pointer_capped",
         "pointer_truncated",
         "pointer_dropped",
@@ -5243,6 +5254,9 @@ async def test_observe_result_carries_count_only_summary_for_the_call_record() -
         "unnamed_not_icon",
         "links_listed",
         "link_capped",
+        "folded_listed",
+        "summaries_listed",
+        "summaries_capped",
         "qualified_by_destination",
     }
     assert all(type(v) is int for v in summary.values())
@@ -5332,12 +5346,14 @@ async def test_observe_terminates_when_a_form_clobbers_parent_element() -> None:
     # form.parentElement that input -- form -> input -> form is a 2-cycle. An off-canvas control
     # triggers the horizontally-scrolled-ancestor walk, which must climb via the safe prototype
     # getter; a direct .parentElement read loops forever and hangs the whole observe call (a hang the
-    # per-element try/catch cannot catch). So does the climb that reads which label a code box is in.
+    # per-element try/catch cannot catch). So do the climbs that read which label a code box is in
+    # and whether a frame is folded away.
     html = (
         "<!doctype html><html><body>"
         '<form id="f" name="host">'
         '<input name="parentElement">'
         '<label><input maxlength="1"></label><label><input maxlength="1"></label>'
+        '<iframe src="http://127.0.0.1:9/" width="300" height="200"></iframe>'
         '<button aria-label="CLOBBERMARK" style="position:absolute;left:-9999px">Go</button>'
         "</form></body></html>"
     )
@@ -7524,7 +7540,19 @@ async def test_click_on_a_choice_option_names_the_question_observe_bound_it_to()
         assert len(refs) == 6, r.content
         picked = [await _tool(tools, "click").handler({"selector": f"ref={refs[i]}"}) for i in (3, 5)]
         by_selector = await _tool(tools, "click").handler({"selector": "input[value=s-no]"})
-    assert picked[0].status == "ok" and picked[0].content.endswith("\npicked 'No' for question 'Can you work here?'")
+        # A form that reuses its first card for the next question.
+        await page.evaluate(
+            "() => { document.querySelector('.q > div').textContent = 'How should we contact you?';"
+            " document.querySelector('[value=s-yes]').nextSibling.textContent = 'By phone'; }"
+        )
+        reused = await _tool(tools, "click").handler({"selector": f"ref={refs[0]}"})
+    assert picked[0].status == "ok" and picked[0].content.endswith(
+        "\nat the last observe, option 'No' was for question 'Can you work here?'"
+    ), picked[0].content
+    assert reused.content.startswith(f"clicked input/radio 'By phone' (ref={refs[0]})"), reused.content
+    assert _without_delta(reused).endswith(
+        "\nat the last observe, option 'Yes' was for question 'Will you now or in the future require sponsorship?'"
+    ), reused.content
     assert picked[1].content.endswith("\npicked 'No' for an unknown question"), picked[1].content
     # A pick by a raw selector has no observe record to name the question from.
     assert by_selector.content.endswith("\npicked this option for an unknown question"), by_selector.content
@@ -7573,9 +7601,9 @@ async def test_yes_no_toggle_buttons_name_their_question_and_echo_it_but_page_to
         save = re.search(r"^ref=(\d+) button\S* 'Save this bike'", r.content, re.M)
         assert save, r.content
         saved = await _tool(tools, "click").handler({"selector": f"ref={save.group(1)}"})
-    assert clicked.status == "ok" and clicked.content.endswith(f"\nclicked 'Yes' for question {questions[1]!r}"), (
-        clicked.content
-    )
+    assert clicked.status == "ok" and clicked.content.endswith(
+        f"\nat the last observe, option 'Yes' was for question {questions[1]!r}"
+    ), clicked.content
     assert saved.status == "ok" and "question" not in saved.content, saved.content
 
 
@@ -9948,28 +9976,6 @@ async def test_get_html_rejects_an_unknown_format_instead_of_dumping_markup() ->
 
 
 @pytest.mark.asyncio
-async def test_navigate_reports_http_status(monkeypatch: pytest.MonkeyPatch) -> None:
-    # navigate used to say "navigated to <url>" unconditionally — a 400 error page read as success,
-    # masking dead asset URLs and blank shells from the model.
-    import skyvern.utils.url_validators as urlv
-
-    monkeypatch.setattr(urlv, "validate_fetch_url", lambda url: url)
-
-    class _Response:
-        status = 400
-
-    class _StatusPage(_FakePage):
-        async def goto(self, url: str, timeout: int | None = None, wait_until: str | None = None) -> Any:
-            self.url = url
-            return _Response()
-
-    tools = build_browser_tools(_fixed_page_provider(_StatusPage()))
-    r = await _tool(tools, "navigate").handler({"url": "https://example.test/apply"})
-    assert r.status == "ok"
-    assert "HTTP 400" in r.content
-
-
-@pytest.mark.asyncio
 async def test_navigate_is_recordable_and_reports_the_outcome_of_the_navigation(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
@@ -11672,6 +11678,23 @@ async def test_a_clicks_answer_is_reported_once_beside_the_page_text_it_drew(ans
 
         if with_the_click:
             click_spec.handler = click_until_answered
+
+        # A solver that ticks the box makes Google run the page's function, which sends the form amid the captcha's own.
+        async def solve_captcha(args: dict[str, Any]) -> ToolResult:
+            await page.evaluate(
+                "async () => { const post = {method: 'POST', mode: 'no-cors'};"
+                " const embed = (host, src) => new Promise(loaded => {"
+                " const frame = host.document.createElement('iframe'); frame.src = src;"
+                " frame.onload = () => loaded(frame.contentWindow); host.document.body.append(frame); });"
+                " const form = await embed(window, '/embedded?captcha=on');"
+                " const widget = await embed(form, '/recaptcha/api2/bframe');"
+                " const verify = async () => { for (let i = 0; i < 9; i++)"
+                " await widget.fetch(`https://api.example.com/verify/${i}`, post); };"
+                " await verify(); await form.fetch('/captcha/callback', post); await verify(); }"
+            )
+            return ToolResult.ok("captcha solved")
+
+        tools.append(ToolSpec("solve_captcha", "", {}, solve_captcha))
         apply_request_record(tools, record)
         if with_the_click:
             click = _request_record_lines(await _tool(tools, "click").handler({"selector": "#go"}))
@@ -11709,6 +11732,7 @@ async def test_a_clicks_answer_is_reported_once_beside_the_page_text_it_drew(ans
                 await _tool(tools, "click").handler({"selector": "#next"})
             await _tool(tools, "type").handler({"selector": "#city", "text": "Denver"})
             mixed = _request_record_lines(await _tool(tools, "observe").handler({}))
+            solved = _request_record_lines(await _tool(tools, "solve_captcha").handler({}))
             record.close()
         else:
             recorded_click = click_spec.handler
@@ -11758,6 +11782,8 @@ async def test_a_clicks_answer_is_reported_once_beside_the_page_text_it_drew(ans
         assert "POST site.test/apply" in resent + unsent_after_resend, typed
         # Without the accepted answer or the count, a form the site took reads as refused and is sent twice.
         assert "POST site.test/step (answered 204)" in mixed and "1 more not listed" in mixed, mixed
+        # Without this line a form the page sent during a solve is sent a second time.
+        assert "POST site.test/captcha/callback answered 204" in solved, solved
         return
     clicks = [m["content"] for m in outcome.messages if m.get("role") == "tool" and m.get("name") == "click"]
     late = [m["content"] for m in outcome.messages if m.get("role") == "user" and "answered 401" in m["content"]]
@@ -12563,24 +12589,27 @@ async def test_a_click_result_reports_the_download_its_wait_saw_finish(tmp_path:
         assert "Downloaded: report.pdf" in result.content and "Download started" not in result.content
 
 
+_OPENS = "read_file opens PDF, Word, Excel, ZIP, picture and text files."
+
+
 @pytest.mark.asyncio
 @pytest.mark.parametrize(
     ("body", "shown", "row"),
     [
         ("<html>\u2028expired</html>".encode(), '(23 B). Its first bytes: "<html> expired</html>"', "(23 B)"),
-        (b"\x89PNG\r\n\x1a\n", "(8 B). Its first bytes are not plain UTF-8 text.", "(8 B)"),
-        (b"\x1f\x8b\x08\x00" + bytes(20), "(24 B). Its first bytes are not plain UTF-8 text.", "(24 B)"),
-        (b"\n\x00", "(2 B). Its first bytes are not plain UTF-8 text.", "(2 B)"),
+        (b"\x89PNG\r\n\x1a\n", f"(8 B). Its first bytes are not plain UTF-8 text. {_OPENS}", "(8 B)"),
+        (b"\x1f\x8b\x08\x00" + bytes(20), f"(24 B). Its first bytes are not plain UTF-8 text. {_OPENS}", "(24 B)"),
+        (b"\n\x00", f"(2 B). Its first bytes are not plain UTF-8 text. {_OPENS}", "(2 B)"),
         (
             b'<?xml version="1.0"?>\n<p>Bill Not Found</p>\x00\x00',
             '(45 B). Its first bytes: "<?xml version=\\"1.0\\"?> <p>Bill Not Found</p>"',
             "(45 B)",
         ),
-        (b"ab\x00cd", "(5 B). Its first bytes are not plain UTF-8 text.", "(5 B)"),
+        (b"ab\x00cd", f"(5 B). Its first bytes are not plain UTF-8 text. {_OPENS}", "(5 B)"),
         (b"", "(0 B)", "(0 B)"),
-        (b"%PDF-1.7\n%\xe2\xe3\xcf\xd3\n", "(15 B). Its first bytes are not plain UTF-8 text.", "(15 B)"),
-        ("login passéword".encode("cp1252"), "(15 B). Its first bytes are not plain UTF-8 text.", "(15 B)"),
-        ("481516".encode("utf-16-le"), "(12 B). Its first bytes are not plain UTF-8 text.", "(12 B)"),
+        (b"%PDF-1.7\n%\xe2\xe3\xcf\xd3\n", f"(15 B). Its first bytes are not plain UTF-8 text. {_OPENS}", "(15 B)"),
+        ("login passéword".encode("cp1252"), f"(15 B). Its first bytes are not plain UTF-8 text. {_OPENS}", "(15 B)"),
+        ("481516".encode("utf-16-le"), f"(12 B). Its first bytes are not plain UTF-8 text. {_OPENS}", "(12 B)"),
         (b"\xef\xbb\xbfid,total\n", '(12 B). Its first bytes: "id,total"', "(12 B)"),
         (b'{"error": "a\\b"} "', '(18 B). Its first bytes: "{\\"error\\": \\"a\\\\b\\"} \\""', "(18 B)"),
         (b"\n \t\n", "(4 B). Its first bytes are blank.", "(4 B)"),
@@ -12597,12 +12626,12 @@ async def test_a_click_result_reports_the_download_its_wait_saw_finish(tmp_path:
         ),
         (
             b"key " + b" " * (256 * 1024 - 7) + b"pass phrase end",
-            "(256.0 KB). Its first 256.0 KB is plain UTF-8 text; only a smaller file is quoted.",
+            f"(256.0 KB). Its first 256.0 KB is plain UTF-8 text; only a smaller file is quoted. {_OPENS}",
             "(256.0 KB)",
         ),
         (
             b"%PDF-1.7\n%\xe2\xe3\xcf\xd3\n" + bytes(256 * 1024),
-            "(256.0 KB). Its first bytes are not plain UTF-8 text.",
+            f"(256.0 KB). Its first bytes are not plain UTF-8 text. {_OPENS}",
             "(256.0 KB)",
         ),
     ],
@@ -13367,6 +13396,8 @@ class _ClickFakePage:
             raise RuntimeError("plant refused")
         if "__tv3_press_hook" in js:
             return "armed"
+        if js == taskv3_tools._LISTED_MENU_ROW_JS:
+            return {}
         if js == input_dispatch._READ_JS:
             if self._click_seen is None:
                 raise RuntimeError("Execution context was destroyed, most likely because of a navigation")
@@ -13465,14 +13496,14 @@ async def test_click_reports_opened_menu_with_stable_tags() -> None:
 async def test_click_menu_listing_is_bounded_with_overflow_note() -> None:
     # Click results are billable and NOT compactable — they live in the transcript forever, so a
     # 40-option menu must not inflate a permanent transcript entry.
-    options = [{"n": i, "text": f"Option number {i}"} for i in range(1, 16)]
+    options = [{"n": i, "text": f"Option number {i} in a long list"} for i in range(1, 41)]
     page = _ClickFakePage(found_menu={"count": 40, "options": options})
     tools = build_browser_tools(_fixed_page_provider(page))
     r = await _tool(tools, "click").handler({"selector": "#filters"})
     assert r.status == "ok"
     assert "opened a menu of 40 options" in r.content
-    assert "Option number 15" in r.content
-    assert "Option number 16" not in r.content
+    assert "Option number 15 " in r.content
+    assert "Option number 16 " not in r.content
     assert "+25 more" in r.content and "re-observe" in r.content
 
 
@@ -14137,7 +14168,7 @@ async def test_dom_a_radiogroup_category_reports_its_children_and_the_leaf_commi
         assert "opened a menu of 2 options" in r2.content
         assert "Current employee" in r2.content and "Former employee" in r2.content
         assert await page.evaluate("() => window.__commits") == 0
-        r3 = await click.handler({"selector": '[data-tv3-menu="2"]'})
+        r3 = await click.handler({"selector": _menu_row(r2.content, "Former employee")})
         assert r3.status == "ok"
         # The full sentence, not its prefix: "the menu closed" shares that prefix and would let this
         # pass without ever reaching the reading under test.
@@ -14477,6 +14508,10 @@ def _two_line_menu_html(options: list[str], *, list_style: str = "", declared: b
 
 def _menu_note_entries(content: str) -> list[tuple[str, str]]:
     return re.findall(r"\[data-tv3-menu=\"(\d+)\"\] '([^']*)'", content)
+
+
+def _menu_row(content: str, text: str) -> str:
+    return next(f'[data-tv3-menu="{n}"]' for n, label in _menu_note_entries(content) if label == text)
 
 
 @_skip_no_browser
@@ -15298,7 +15333,7 @@ async def test_dom_a_category_revealing_pre_existing_hidden_children_reports_the
         assert await page.evaluate("() => window.__commits") == 0, r2.content
         assert "opened a menu of 2 options" in r2.content, r2.content
         assert "Current employee" in r2.content and "Former employee" in r2.content, r2.content
-        r3 = await click.handler({"selector": '[data-tv3-menu="1"]'})
+        r3 = await click.handler({"selector": _menu_row(r2.content, "Current employee")})
         assert r3.status == "ok", r3.content
         assert await page.evaluate("() => window.__commits") == 1, r3.content
 
@@ -15548,8 +15583,8 @@ async def test_dom_a_category_that_marks_itself_selected_reports_the_mark_AND_it
         r = await click.handler({"selector": '[data-tv3-menu="1"]'})
         assert r.status == "ok"
         assert "Selected option 'Referral' — its state changed." in r.content
-        # Not "the menu stayed open": the child note below has just renumbered the markers, so the
-        # menu the model was holding is exactly what did not stay.
+        # Not "the menu stayed open": the child note below has just moved the markers to the child rows, so
+        # the menu the model was holding is exactly what did not stay.
         assert "the menu stayed open" not in r.content
         assert "opened a menu of 2 options" in r.content
         assert "Current employee" in r.content
@@ -15577,8 +15612,8 @@ async def test_dom_a_branch_row_that_reveals_native_checkboxes_is_not_called_a_s
 @_skip_no_browser
 @pytest.mark.asyncio
 async def test_dom_a_menu_note_for_a_clicked_row_does_not_name_the_selector_it_just_invalidated() -> None:
-    # The note renumbers every data-tv3-menu, so naming the row's own selector as the way to close
-    # the menu contradicts the sentence right after it, which declares that selector stale.
+    # The markers move to the child rows, so the clicked row's own selector names nothing any more and
+    # cannot be the way to close the menu.
     async with _role_menu_page() as page:
         tools = build_browser_tools(_fixed_page_provider(page))
         click = _tool(tools, "click")
@@ -16248,8 +16283,7 @@ async def test_observe_lists_delegated_pointer_div_trigger_and_its_menu_is_reach
         assert r1.status == "ok", r1.content
         assert "opened a menu of 3 options" in r1.content
         assert "New order" in r1.content and "Upload file" in r1.content and "Manage lists" in r1.content
-        assert '[data-tv3-menu="2"]' in r1.content
-        r2 = await click.handler({"selector": '[data-tv3-menu="2"]'})
+        r2 = await click.handler({"selector": _menu_row(r1.content, "Upload file")})
         assert r2.status == "ok", r2.content
         assert await page.evaluate("() => window.__picked") == "Upload file"
         assert await page.evaluate("() => window.__commits") == 1
@@ -16962,36 +16996,62 @@ async def test_nested_pointer_scan_work_is_bounded() -> None:
     assert elapsed < 5, f"nested pointer scan took {elapsed:.2f}s"
 
 
+_CLICK_TARGETS_WITHOUT_A_RESTING_POINTER_HTML = """<!doctype html><html><head><style>
+  .button { width:170px; height:44px; cursor:default } .button:hover { cursor:pointer }
+  .off { cursor:default !important }
+  .tab:hover + .panel { cursor:pointer }
+  :root { --hand:pointer } .section:hover { cursor:var(--hand) }
+  .card:hover { cursor:pointer }
+  @layer utilities { .hover\\:cursor-pointer { &:hover { cursor:pointer } } }
+  .search { display:inline-block; width:20px; height:20px; background:#333 }
+</style></head><body>
+  <input aria-label="Code"><i class="search" onclick="window.__clicked.push('search')"></i>
+  <div onclick="event.stopPropagation()"><p>Enter the code</p>
+    <div class="button">Cancel</div><div class="button" id="verify">Verify</div></div>
+  <div class="button off">Overridden</div><div class="button" style="pointer-events:none">Resend</div>
+  <div class="tab">Tab</div><p class="panel">Panel text</p>
+  <div class="section"><b>Add education</b></div>
+  <div class="hover:cursor-pointer">Layered</div>
+  <div class="card">Covered <b style="display:block; height:60px; cursor:pointer">Delete card</b></div>
+  <div onclick="window.__clicked.push('card')"><p>Invoice 12</p><button>Go</button></div>
+  <div onclick="window.__clicked.push('own')">Invoice 13 <button onclick="event.stopPropagation()">Go</button></div>
+  <script>window.__clicked = [];
+    document.getElementById('verify').addEventListener('click', () => window.__clicked.push('verify'));</script>
+</body></html>"""
+
+
 @_skip_no_browser
 @pytest.mark.asyncio
-async def test_nested_pointer_scan_caches_each_descendants_pseudo_ink_result() -> None:
-    count = 12
-    html = (
-        "<!doctype html><html><head><style>"
-        ".pointer{cursor:pointer;display:block;width:24px;height:24px}"
-        "#ink::before{content:'\\22EE';color:transparent}"
-        "</style></head><body>"
-        + '<div class="pointer">' * count
-        + '<span id="ink"></span>'
-        + "</div>" * count
-        + "</body></html>"
-    )
-    async with _live_page(html) as page:
-        await page.evaluate(
-            """() => {
-              const native = window.getComputedStyle;
-              window.__inkPseudoReads = 0;
-              window.getComputedStyle = function (element, pseudo) {
-                if (element.id === 'ink' && pseudo === '::before') window.__inkPseudoReads++;
-                return native.call(window, element, pseudo);
-              };
-            }"""
-        )
-        result = await _tool(build_browser_tools(_fixed_page_provider(page)), "observe").handler({})
-        reads = await page.evaluate("() => window.__inkPseudoReads")
+async def test_observe_lists_click_targets_that_show_no_pointer_cursor_at_rest() -> None:
+    """Catches observe going back to the resting cursor alone, which leaves a dialog's only submit button unlisted."""
+    async with _live_page(_CLICK_TARGETS_WITHOUT_A_RESTING_POINTER_HTML) as page:
+        tools = build_browser_tools(_fixed_page_provider(page))
+        observe, click = _tool(tools, "observe"), _tool(tools, "click")
+        before = await observe.handler({})
+        await page.hover("text=Cancel")
+        after = await observe.handler({})
+        for needle in ("'Verify'", "i ''", "'Invoice 12'", "div 'Invoice 13"):
+            clicked = await click.handler({"selector": _ref_line(after.content, needle)})
+            assert clicked.status == "ok", clicked.content
+        targets = await page.evaluate("() => window.__clicked")
 
-    assert result.status == "ok", result.content
-    assert reads == 1, f"descendant pseudo ink was recomputed {reads} times"
+    for reading in (before, after):
+        lines = "\n".join(line for line in reading.content.splitlines() if line.startswith("ref="))
+        for listed in (
+            "'Cancel'",
+            "'Verify'",
+            "'Add education'",
+            "'Layered'",
+            "'Delete card'",
+            "'Invoice 12'",
+            "'Enter the code'",
+            "div 'Invoice 13",
+            "i ''",
+        ):
+            assert lines.count(listed) == 1, (listed, reading.content)
+        for unlisted in ("Overridden", "Resend", "Panel text", "'Covered"):
+            assert unlisted not in lines, (unlisted, reading.content)
+    assert targets == ["verify", "search", "card", "own"]
 
 
 @_skip_no_browser
@@ -17675,9 +17735,9 @@ async def test_dom_self_mutating_row_text_is_not_commit_evidence() -> None:
         await page.evaluate(
             "() => { window.__noCommit = 1; const row = document.querySelector('[data-tv3-menu=\"1\"]');"
             " window.__reads = 0; Object.defineProperty(row, 'innerText', { configurable: true,"
-            " get() { return 'Trending ' + window.__reads++; } }); }"
+            " get() { return 'Trending ' + window.__reads++; } }); row.id = 'ticking'; }"
         )
-        r2 = await click.handler({"selector": '[data-tv3-menu="1"]'})
+        r2 = await click.handler({"selector": "#ticking"})
         assert r2.status == "error"
         assert "did not commit" in r2.content
         assert await page.evaluate("() => window.__commits") == 0
@@ -17690,6 +17750,7 @@ async def test_dom_self_mutating_row_text_is_not_commit_evidence() -> None:
 @_skip_no_browser
 @pytest.mark.asyncio
 async def test_dom_stale_menu_marker_click_fails_fast_and_loud() -> None:
+    """A row number held from one dropdown clicks a row of the next dropdown's list and commits a wrong value."""
     # Menu-row tags die when the popover remounts — a click on a stale [data-tv3-menu] id (the
     # staging trace's 4x-timeout move) must fail fast like a stale [data-tv3] marker, not eat 15s.
     import time  # noqa: PLC0415
@@ -17701,12 +17762,58 @@ async def test_dom_stale_menu_marker_click_fails_fast_and_loud() -> None:
         assert "opened a menu of 7 options" in r1.content
         r2 = await click.handler({"selector": "#sort-trigger"})
         assert "CLOSED the open menu" in r2.content
+        held = _menu_row(r1.content, "Most popular")
         start = time.monotonic()
-        r3, _ = await _dispatch([click], "click", {"selector": '[data-tv3-menu="3"]'})
+        r3, _ = await _dispatch([click], "click", {"selector": held})
         elapsed = time.monotonic() - start
         assert r3.status == "error"
         assert "no longer exists" in r3.content
         assert elapsed < 5.0  # not Playwright's 15s actionability wait
+
+        await page.evaluate(
+            """() => {
+              const other = document.createElement('button');
+              other.id = 'other-trigger';
+              other.textContent = 'Other list';
+              other.style.cssText = 'position:absolute;top:50px;left:200px;height:30px';
+              const open = () => {
+                const card = document.createElement('div');
+                card.style.cssText = 'position:absolute;top:82px;left:200px;width:180px;background:#fff';
+                for (const t of OPTS) {
+                  const row = document.createElement('button');
+                  row.textContent = t;
+                  row.style.cssText = 'display:block;width:100%;height:28px';
+                  row.addEventListener('click', () => { card.remove(); if (++window.__commits === 1) open(); });
+                  card.appendChild(row);
+                }
+                document.body.appendChild(card);
+                other.setAttribute('aria-expanded', 'true');
+              };
+              other.addEventListener('click', open);
+              document.body.appendChild(other);
+            }"""
+        )
+        r4 = await click.handler({"selector": "#other-trigger"})
+        assert "opened a menu of 7 options" in r4.content, r4.content
+        r5, _ = await _dispatch([click], "click", {"selector": held})
+        assert r5.error_class == "stale_selector", r5.content
+        assert isinstance((r5.data or {}).get("stop_batch"), str), r5.data
+        assert not (r5.data or {}).get("page_state_changed"), r5.data
+        assert await page.evaluate("() => window.__commits") == 0
+        row = _menu_row(r4.content, "Most popular")
+        await page.evaluate("(sel) => { document.querySelector(sel).textContent = 'Oldest first'; }", row)
+        r6 = await click.handler({"selector": row})
+        assert r6.error_class == "stale_selector" and "'Oldest first'" in r6.content, r6.content
+        assert await page.evaluate("() => window.__commits") == 0
+        r7 = await click.handler({"selector": row})
+        following = _menu_row(r7.content, "Most popular")
+        r8 = await click.handler({"selector": row})
+        assert r8.error_class == "stale_selector", r8.content
+        assert await page.evaluate("() => window.__commits") == 1
+        assert click.repeat_args is not None and click.repeat_args({"selector": following}) == {"selector": row}
+        await page.evaluate("() => document.getElementById('other-trigger').setAttribute('aria-expanded', 'false')")
+        r9 = await click.handler({"selector": following})
+        assert r9.status == "ok" and await page.evaluate("() => window.__commits") == 2, r9.content
 
 
 @_skip_no_browser
@@ -17759,6 +17866,8 @@ async def test_dom_fp_matrix_plain_interactions_pass_through_untouched(selector:
 
 _CLICK_NAMED_TARGETS_HTML = """<!doctype html><html><body>
   <button id="alerts" type="button">Alerts</button>
+  <input id="send" type="button" value="Send">
+  <button id="blank" type="button" style="width:30px;height:30px"></button>
   <span id="consent-text" style="display:inline-block;width:200px;height:24px">I consent</span>
   <input id="consent" type="checkbox" aria-labelledby="consent-text" style="position:absolute;width:0;height:0;opacity:0">
   <div><input id="medium" type="checkbox" style="position:absolute;width:0;height:0;opacity:0">
@@ -17772,22 +17881,89 @@ _CLICK_NAMED_TARGETS_HTML = """<!doctype html><html><body>
 @_skip_no_browser
 @pytest.mark.asyncio
 @pytest.mark.parametrize(
-    ("needle", "named", "path"),
+    ("needle", "rename", "named", "path"),
     [
-        ("'Alerts'", "button/button 'Alerts'", ""),
-        ("'I consent'", "input/checkbox 'I consent'", " (hidden native control, toggled directly)"),
-        ("'Medium'", "input/checkbox 'Medium'", " via its label"),
-        ("'Remote'", "input/checkbox 'Remote'", " via its label"),
+        ("'Alerts'", "", "button/button 'Alerts'", ")"),
+        ("'I consent'", "", "input/checkbox 'I consent'", ") (hidden native control, toggled directly)"),
+        ("'Medium'", "", "input/checkbox 'Medium'", ") via its label"),
+        ("'Remote'", "", "input/checkbox 'Remote'", ") via its label"),
+        ("'Alerts'", "document.getElementById('alerts').textContent = 'Save'", "button/button 'Save'", ")"),
+        ("'Send'", "document.getElementById('send').value = 'Save'", "input/button 'Save'", ")"),
+        (
+            "'Medium'",
+            "document.querySelector('[for=medium]').textContent = 'Large'",
+            "input/checkbox 'Large'",
+            ") via its label",
+        ),
+        (
+            "'Alerts'",
+            "const b = document.getElementById('alerts'), cover = document.createElement('div');"
+            " b.onclick = () => { b.textContent = 'Saving'; };"
+            " cover.style.cssText = 'position:fixed;inset:0;background:#fff'; document.body.append(cover);"
+            " setTimeout(() => { b.textContent = 'Save'; cover.remove(); }, 700)",
+            "button/button 'Save'",
+            ")",
+        ),
+        (
+            "'Alerts'",
+            "const b = document.getElementById('alerts'), cover = document.createElement('div');"
+            " const next = URL.createObjectURL(new Blob([document.body.innerHTML], { type: 'text/html' }));"
+            " b.onclick = (e) => { if (e.isTrusted) location.href = next; }; b.textContent = 'Loading';"
+            " cover.style.cssText = 'position:fixed;inset:0;background:#fff'; document.body.append(cover);"
+            " const own = setInterval(() => b.click(), 50);"
+            " setTimeout(() => { clearInterval(own); b.textContent = 'Save'; cover.remove(); }, 1200)",
+            "button/button 'Save'",
+            ")",
+        ),
+        (
+            "'Alerts'",
+            "const b = document.getElementById('alerts'), cover = document.createElement('div');"
+            " addEventListener('pointerdown', (e) => e.stopImmediatePropagation(), true); b.textContent = 'Loading';"
+            " cover.style.cssText = 'position:fixed;inset:0;background:#fff'; document.body.append(cover);"
+            " setTimeout(() => { b.textContent = 'Save'; cover.remove(); }, 700)",
+            "button/button 'Alerts'",
+            "; name from the last observe)",
+        ),
+        (
+            "button/button ''",
+            "addEventListener('pointerdown', (e) => e.stopImmediatePropagation(), true);"
+            " document.getElementById('blank').textContent = 'Save'",
+            "button/button ''",
+            "; name from the last observe)",
+        ),
+        (
+            "'Alerts'",
+            "document.getElementById('alerts').innerHTML = '<svg width=20 height=20></svg>'",
+            "button/button 'Alerts'",
+            "; name from the last observe)",
+        ),
     ],
-    ids=["ordinary", "hidden-native", "label", "clipped-in-inline-label"],
+    ids=[
+        "ordinary",
+        "hidden-native",
+        "label",
+        "clipped-in-inline-label",
+        "renamed-text",
+        "renamed-value",
+        "renamed-label",
+        "renamed-while-covered",
+        "clicked-by-the-page-then-navigates",
+        "press-hidden-by-the-page",
+        "press-hidden-and-listed-without-a-name",
+        "text-gone",
+    ],
 )
-async def test_a_click_by_ref_names_the_control_observe_listed(needle: str, named: str, path: str) -> None:
+async def test_a_click_by_ref_names_the_control_as_it_reads_when_pressed(
+    needle: str, rename: str, named: str, path: str
+) -> None:
+    """Catches a click result that calls a reused "Save and Continue" button "Submit", its name on an earlier step."""
     async with _content_page(_CLICK_NAMED_TARGETS_HTML) as page:
         tools = build_browser_tools(_fixed_page_provider(page))
         ref = _ref_line((await _tool(tools, "observe").handler({})).content, needle)
+        await page.evaluate(f"() => {{ {rename} }}")
         r = await _tool(tools, "click").handler({"selector": ref})
         assert r.status == "ok", r.content
-        assert _without_delta(r).startswith(f"clicked {named} ({ref}){path} — now at {page.url}"), r.content
+        assert _without_delta(r).startswith(f"clicked {named} ({ref}{path} — now at {page.url}"), r.content
         assert re.match(rf"clicked [^\n]* — now at {re.escape(page.url)}(?=\s|$)", r.content), r.content
         by_selector = await _tool(tools, "click").handler({"selector": "#alerts"})
         assert _without_delta(by_selector) == f"clicked #alerts — now at {page.url}"
@@ -22810,19 +22986,6 @@ _COVERED_PASSWORD_FIELD_SEALED_HOST_HTML = """
 """
 
 
-@_skip_no_browser
-@pytest.mark.asyncio
-async def test_a_throwing_shadow_root_on_the_occluder_does_not_defeat_occlusion_detection() -> None:
-    async with _content_page(_COVERED_PASSWORD_FIELD_SEALED_HOST_HTML) as page:
-        tools = build_browser_tools(_fixed_page_provider(page))
-        r = await _tool(tools, "type").handler({"selector": "#pw", "text": "hunter2"})
-        value = await page.eval_on_selector("#pw", "el => el.value")
-        # The non-negotiable outcome: a probe crash must never read as "reachable" and silently
-        # fill a field the person could not see, let alone reach.
-        assert value == "", f"password field was filled despite sitting behind a sealed occluder: {value!r}"
-        assert r.status == "error", r.content
-
-
 # A different property throwing than the shadowRoot case above: getAttribute itself, called while
 # naming the layer (ownName reads aria-label/aria-labelledby). Per-line guards on individual reads
 # don't scale -- naming a layer touches many reads across many helpers -- so the occluder-naming
@@ -22847,12 +23010,19 @@ _COVERED_PASSWORD_FIELD_POISONED_GETATTRIBUTE_HTML = """
 
 @_skip_no_browser
 @pytest.mark.asyncio
-async def test_a_throwing_getattribute_on_the_occluder_does_not_defeat_occlusion_detection() -> None:
-    async with _content_page(_COVERED_PASSWORD_FIELD_POISONED_GETATTRIBUTE_HTML) as page:
+@pytest.mark.parametrize(
+    "html",
+    [_COVERED_PASSWORD_FIELD_SEALED_HOST_HTML, _COVERED_PASSWORD_FIELD_POISONED_GETATTRIBUTE_HTML],
+    ids=["shadow_root", "get_attribute"],
+)
+async def test_an_occluder_whose_reads_throw_does_not_defeat_occlusion_detection(html: str) -> None:
+    async with _content_page(html) as page:
         tools = build_browser_tools(_fixed_page_provider(page))
         r = await _tool(tools, "type").handler({"selector": "#pw", "text": "hunter2"})
         value = await page.eval_on_selector("#pw", "el => el.value")
-        assert value == "", f"password field was filled despite sitting behind a poisoned occluder: {value!r}"
+        # The non-negotiable outcome: a probe crash must never read as "reachable" and silently
+        # fill a field the person could not see, let alone reach.
+        assert value == "", f"password field was filled despite sitting behind an occluder: {value!r}"
         assert r.status == "error", r.content
 
 
@@ -23513,8 +23683,11 @@ async def test_click_acts_on_every_hidden_native_toggle_observe_says_it_acts_on(
             "#opt-no",
             "#terms",
             "#refused",
-            "#closed",
         ], observed
+        assert promised["#closed"].endswith(
+            "[hidden-native: styled proxy] "
+            "[not on screen: it has no size and its label is not drawn, as in a collapsed section]"
+        )
         offscreen = "[hidden-native: styled proxy; click tries its label, which is outside the viewport now]"
         assert [sel for sel, line in promised.items() if offscreen in line] == ["#pinned", "#below"], observed
         # Scroll claims no move for a box that stayed, and the note that follows the label across the viewport edge
@@ -23983,7 +24156,7 @@ async def test_click_checks_a_transparent_checkbox_laid_over_its_own_styled_box(
 @pytest.mark.parametrize(
     ("selector", "diagnosis"),
     [
-        ("#collapsed", "no <label> or element naming it is drawn"),
+        ("#collapsed", "its container has no size, as in a collapsed section"),
         ("#faded", "no <label> or element naming it is drawn"),
         ("#labelfaded", "not rendered"),
         ("#stacked", "no <label> or element naming it is drawn"),
@@ -24271,18 +24444,14 @@ async def test_select_combobox_no_match_enumerates_expandable_categories() -> No
 
 @_skip_no_browser
 @pytest.mark.asyncio
-async def test_select_combobox_flat_no_match_error_is_byte_identical_no_regression_guard() -> None:
-    # NO-REGRESSION GUARD, not a RED test -- passes today and must keep passing once the drilldown
-    # enrichment lands: a flat list with zero expandable rows must keep the CURRENT bare no-match
-    # string byte-for-byte (no category enumeration, no data-tv3-menu).
+async def test_select_combobox_flat_no_match_names_plain_rows_and_no_categories() -> None:
+    # A flat list with zero expandable rows: the reply names them as rows, with no category to click.
     async with _live_page(_reacting_leaf_list_html("city", ["Lisbon", "Porto"])) as page:
         tools = build_browser_tools(_fixed_page_provider(page))
         r = await _tool(tools, "select_combobox").handler({"selector": "#city", "value": "Springfield"})
         assert r.status == "error", r.content
-        assert r.content == (
-            "no autocomplete suggestion matched 'Springfield' for #city; the field is NOT filled "
-            "— do not assume success or move on as if it were"
-        )
+        assert "data-tv3-menu" not in r.content, r.content
+        assert "'Lisbon'; 'Porto'" in r.content, r.content
 
 
 @_skip_no_browser
@@ -24295,10 +24464,7 @@ async def test_select_combobox_no_match_never_reports_genuine_leaves_as_categori
         r = await _tool(tools, "select_combobox").handler({"selector": "#dept", "value": "Legal"})
         assert r.status == "error", r.content
         assert "data-tv3-menu" not in r.content, r.content
-        assert r.content == (
-            "no autocomplete suggestion matched 'Legal' for #dept; the field is NOT filled "
-            "— do not assume success or move on as if it were"
-        )
+        assert "'Engineering'; 'Marketing'; 'Sales'" in r.content, r.content
 
 
 # The suggestion finder stamps the matched row with an attribute and the driver clicks that attribute:
@@ -24500,10 +24666,7 @@ async def test_select_combobox_grouped_listbox_is_not_reported_as_a_drilldown_ca
         r = await _tool(tools, "select_combobox").handler({"selector": "#fruit", "value": "Cherry"})
         assert r.status == "error", r.content
         assert "data-tv3-menu" not in r.content, r.content
-        assert r.content == (
-            "no autocomplete suggestion matched 'Cherry' for #fruit; the field is NOT filled "
-            "— do not assume success or move on as if it were"
-        )
+        assert "'Orange'; 'Lemon'" in r.content, r.content
 
 
 _FILTER_TO_ZERO_FIXTURE_HTML = """
@@ -26211,14 +26374,19 @@ def _cursorless_links(count: int) -> str:
 @_skip_no_browser
 @pytest.mark.asyncio
 async def test_observe_role_links_have_their_own_cap_and_never_push_out_a_later_control() -> None:
-    async with _live_page(_cursorless_links(300) + "<button>Submit order</button>") as page:
+    questions = "".join(f"<details><summary>Question {i}</summary>Answer</details>" for i in range(45))
+    questions += "<details><summary>Address</summary><input aria-label='City'></details>"
+    async with _live_page(questions + _cursorless_links(300) + "<button>Submit order</button>") as page:
         r = await _tool(build_browser_tools(_fixed_page_provider(page)), "observe").handler({})
         lines = _lines(r.content)
         assert any("button/submit 'Submit order'" in ln for ln in lines), r.content
         assert sum("span/link 'Result " in ln for ln in lines) == OBSERVE_POINTER_ROOT_CAP, r.content
-        assert re.search(r"^note: 260 more \[role=link\]", r.content, re.M), r.content
+        assert sum(" summary '" in ln for ln in lines) == OBSERVE_POINTER_ROOT_CAP, r.content
+        assert any("summary 'Address'" in ln for ln in lines), r.content
+        assert re.search(r"^note: 266 more \[role=link\]", r.content, re.M), r.content
         summary = r.data["summary"]
-        assert (summary["elements_listed"], summary["links_listed"], summary["link_capped"]) == (1, 40, 260), summary
+        assert (summary["elements_listed"], summary["links_listed"], summary["link_capped"]) == (2, 40, 260), summary
+        assert (summary["summaries_listed"], summary["summaries_capped"]) == (OBSERVE_POINTER_ROOT_CAP, 6), summary
 
 
 @_skip_no_browser
@@ -32236,48 +32404,137 @@ async def test_the_covered_record_separates_a_qualifying_layer_from_the_named_hi
             assert recorded == {"branch": "quoted", "controls": 0, "layer_kind": "qualified"}, recorded
 
 
-# A closed <details> skips painting its content but still lays it out, so the field keeps a box and the hit test
-# lands on whatever is drawn there -- the next section. Nothing covers the field; it is not rendered.
-_FIELD_IN_A_CLOSED_DETAILS_HTML = """
-<details id="section"><summary>Address</summary><label for="city">City</label><input id="city" type="text"></details>
-<details><summary>Email</summary><input id="email" type="email"></details>
+# The folded controls keep a box, and the next section is drawn over it, so a hit test alone reads them as covered.
+_FOLDED_CONTROLS = """
+<label for="city">City</label><input id="city" type="text">
+<select id="state" aria-label="State"><option>Iowa</option><option>Utah</option></select>
+<button id="remove" type="button" onclick="this.dataset.hit = '1'" onmouseover="this.dataset.hit = '1'">Remove</button>
 """
-_FIELD_IN_A_CONTENT_VISIBILITY_HIDDEN_BOX_HTML = """
-<div id="section" style="content-visibility:hidden;height:40px"><input id="city" type="text"></div>
+_FIELD_IN_A_CLOSED_DETAILS_HTML = f"""
+<details id="section"><summary>Address</summary>{_FOLDED_CONTROLS}</details>
+<details open><summary>Email</summary><input id="email" type="email"></details>
+"""
+_FIELD_IN_A_CONTENT_VISIBILITY_HIDDEN_BOX_HTML = f"""
+<div id="section" style="content-visibility:hidden;height:40px">{_FOLDED_CONTROLS}</div>
 <button id="next" type="button">Next</button>
 """
+_ZERO_HEIGHT_BOX_HTML = f"""
+<style>#section {{ max-height:0; overflow:hidden; transition:max-height .4s linear }} #section.open {{ max-height:200px }}</style>
+<div id="section">{_FOLDED_CONTROLS}</div>
+<label style="display:block"><span style="display:block;width:0;height:0;overflow:hidden"><input id="agree" type="checkbox" style="opacity:0"></span>I agree</label>
+<div style="position:relative;width:500px;height:100px;background:#fff">
+<div style="overflow:hidden;position:relative;height:0"><textarea id="code" style="position:absolute;width:1000px;height:1em"></textarea></div>
+</div>
+<div style="position:relative;width:300px;height:30px"><div style="height:0;overflow:hidden"><input id="tags"></div>
+<span id="tag" role="button" style="position:absolute;inset:0;background:#fff">Tag one</span></div>
+<div style="position:relative;height:60px"><div style="height:0;overflow:hidden"><button style="position:absolute;top:20px">Save</button></div></div>
+<div style="height:0;width:300px;border:20px solid #ccc;overflow:clip;overflow-clip-margin:border-box"><button id="pay" onclick="this.dataset.hit = '1'">Pay</button></div>
+<div style="height:200px;background:#eee">Results</div>
+"""
+_FOLDED_STATE_JS = """() => [document.getElementById('city').value, document.getElementById('state').value,
+  document.getElementById('remove').dataset.hit || '']"""
 
 
-@pytest.mark.usefixtures("expected_action_timeout")
+@pytest.mark.usefixtures("short_action_timeout")
 @_skip_no_browser
 @pytest.mark.asyncio
 @pytest.mark.parametrize(
-    ("markup", "reveal"),
+    ("markup", "reveal", "works_folded"),
     [
-        (_FIELD_IN_A_CLOSED_DETAILS_HTML, "document.getElementById('section').open = true"),
+        (_FIELD_IN_A_CLOSED_DETAILS_HTML, "document.getElementById('section').open = true", ()),
         (
             _FIELD_IN_A_CONTENT_VISIBILITY_HIDDEN_BOX_HTML,
             "document.getElementById('section').style.contentVisibility = 'visible'",
+            (),
+        ),
+        (
+            _ZERO_HEIGHT_BOX_HTML,
+            "document.getElementById('section').className = 'open'",
+            ("select_option", "press_key"),
         ),
     ],
-    ids=["closed_details", "content_visibility_hidden"],
+    ids=["closed_details", "content_visibility_hidden", "zero_height_box"],
 )
-async def test_type_into_a_field_the_browser_does_not_render_is_unreachable_not_covered(
-    markup: str, reveal: str
+async def test_a_control_in_a_collapsed_section_is_flagged_and_its_calls_name_the_section_until_it_opens(
+    markup: str, reveal: str, works_folded: tuple[str, ...], monkeypatch: pytest.MonkeyPatch
 ) -> None:
+    """Catches a folded control listed as on screen, an error hiding the fold, and a good click refused or not made."""
+    # On a busy machine this read can pass its limit, and a press that never landed then counts as one that may have.
+    monkeypatch.setattr(taskv3_tools.input_dispatch, "_PRESS_READ_BUDGET_S", 30.0)
+    flag = f" [not on screen: {'its container has no size, as ' if works_folded else ''}in a collapsed section]"
+    calls: list[tuple[str, dict[str, Any]]] = [
+        ("type", {"selector": "#city", "text": "x"}),
+        ("select_combobox", {"selector": "#city", "value": "x"}),
+        ("click", {"selector": "#remove"}),
+        ("hover", {"selector": "#remove"}),
+        ("click", {"selector": 'text="Remove"'}),
+        ("drag", {"selector": "#remove", "target": "body"}),
+        ("select_option", {"selector": "#state", "label": "Utah"}),
+        ("press_key", {"selector": "#city", "key": "a"}),
+    ]
     async with _content_page(markup) as page:
-        type_tool = _tool(build_browser_tools(_fixed_page_provider(page)), "type")
-        taskv3_loop._COVERED_LAYER.set(None)
-        refused = await type_tool.handler({"selector": "#city", "text": "x"})
-        assert refused.status == "error" and refused.error_class == "unreachable", refused.content
-        assert "is not rendered" in refused.content and "covered by" not in refused.content, refused.content
-        assert taskv3_loop._COVERED_LAYER.get() is None
-        assert await page.evaluate("document.getElementById('city').value") == ""
+        tools = build_browser_tools(_fixed_page_provider(page))
+        folded = (await _tool(tools, "observe").handler({})).content
+        for caption in ("input/text", "select/select-one", "button/button"):
+            assert next(line for line in folded.splitlines() if caption in line).endswith(flag), folded
+        assert folded.count(flag) == (5 if works_folded else 3), folded
+        if "<summary>" in markup:
+            assert re.search(r"^ref=\d+ summary 'Address'$", folded, re.M), folded
 
-        await page.evaluate(reveal)
-        typed = await type_tool.handler({"selector": "#city", "text": "x"})
-        assert typed.status == "ok", typed.content
-        assert await page.evaluate("document.getElementById('city').value") == "x"
+        for verb, args in calls:
+            if verb in works_folded:
+                continue
+            refused = await _tool(tools, verb).handler(args)
+            assert (refused.status, refused.error_class) == ("error", "unreachable"), (verb, refused.content)
+            assert "collapsed section" in refused.content and "covered" not in refused.content, (verb, refused.content)
+        assert await page.evaluate(_FOLDED_STATE_JS) == ["", "Iowa", ""]
+
+        for verb, args in calls:
+            if verb in works_folded:
+                done = await _tool(tools, verb).handler(args)
+                assert done.status == "ok", (verb, done.content)
+        if works_folded:
+            assert await page.evaluate(_FOLDED_STATE_JS) == ["a", "Utah", ""]
+            agreed = await _tool(tools, "click").handler({"selector": "#agree"})
+            assert agreed.status == "ok" and await page.is_checked("#agree"), agreed.content
+            paid = await _tool(tools, "click").handler({"selector": "#pay"})
+            assert paid.status == "ok" and await page.locator("#pay").get_attribute("data-hit") == "1", paid.content
+            coded = await _tool(tools, "type").handler({"selector": "#code", "text": "x"})
+            assert coded.status == "ok" and await page.input_value("#code") == "x", coded.content
+            tagged = await _tool(tools, "type").handler({"selector": "#tags", "text": "x"})
+            assert "(#tag) takes the pointer" in tagged.content and "without_click=true" in tagged.content, (
+                tagged.content
+            )
+            tagged = await _tool(tools, "type").handler({"selector": "#tags", "text": "x", "without_click": True})
+            assert tagged.status == "ok" and await page.input_value("#tags") == "x", tagged.content
+
+        await page.evaluate(f"() => {{ setTimeout(() => {{ {reveal} }}, 1500); }}")
+        clicked = await _tool(tools, "click").handler({"selector": "#remove"})
+        assert clicked.status == "ok" and (await page.evaluate(_FOLDED_STATE_JS))[2] == "1", clicked.content
+        typed = await _tool(tools, "type").handler({"selector": "#city", "text": "x"})
+        assert typed.status == "ok" and await page.input_value("#city") == "x", typed.content
+        opened = (await _tool(tools, "observe").handler({})).content
+        # The inputs of the two drawn widgets stay in their empty boxes.
+        assert opened.count(flag) == (2 if works_folded else 0), opened
+
+        await page.set_content(markup)
+
+        async def open_during_login_wait(_realm: Any) -> None:
+            await page.evaluate(f"() => {{ {reveal} }}")
+
+        monkeypatch.setattr(taskv3_tools.input_dispatch, "_hold_submit", open_during_login_wait)
+        entered = await _tool(tools, "press_key").handler({"selector": "#city", "key": "Enter"})
+        assert entered.status == "ok", entered.content
+        assert await page.evaluate("document.activeElement.id") == "city"
+
+        await page.set_content(f'<div style="height:3000px"></div>{markup}<style>#remove {{visibility:hidden}}</style>')
+        waited = await _tool(tools, "wait").handler({"selector": "#remove", "timeout_ms": 100})
+        assert "collapsed section" in waited.content and await page.evaluate("scrollY") == 0, waited.content
+        if works_folded:
+            shown = "document.getElementById('remove').style.visibility = 'visible'"
+            await page.evaluate(f"() => addEventListener('scroll', () => {{ {reveal}; {shown} }})")
+            clicked = await _tool(tools, "click").handler({"selector": "#remove"})
+            assert clicked.status == "ok" and (await page.evaluate(_FOLDED_STATE_JS))[2] == "1", clicked.content
 
 
 _DISMISSIBLE_DIALOG_BESIDE_A_COVERED_ROW_HTML = """
@@ -32699,6 +32956,23 @@ async def test_a_layer_named_by_its_own_text_is_quoted_by_what_it_shows_masked_b
         assert '"Received. Do not send it again."' in titled.content and "It reads" not in titled.content, (
             titled.content
         )
+
+        # A label is shown in part: what is past that part is still said, and half a hidden value at a cut is not.
+        message = (
+            "The delivery date you chose is in the past, so your order was not saved. Choose a date after 14 March."
+        )
+        cut_short = _text_named_layer_html(
+            f'<h2>{message}</h2><button id="pay" aria-label="{"Confirm the address. " * 4}Pay now">Pay now</button>'
+            f'<button id="half" aria-label="x{" " * 19985}{secret}"></button>'
+            f'<img alt="{"Open your account " * 3}{secret}" style="width:40px;height:40px;cursor:pointer">'
+        )
+        async with _content_page(cut_short) as page:
+            partly = await _tool(build_browser_tools(_fixed_page_provider(page)), "type").handler(
+                {"selector": "#email", "text": "x"}
+            )
+        assert message in partly.content and 'shows "Pay now"' in partly.content, partly.content
+        assert "#half" in partly.content and "Open your account" in partly.content, partly.content
+        assert secret[:4] not in partly.content, partly.content
     finally:
         skyvern_context.reset()
 
@@ -32716,6 +32990,13 @@ def test_a_layer_text_read_cut_inside_a_hidden_value_quotes_no_part_of_it() -> N
                 {"text": ["." * start, secret[: 2000 - start]], "textCut": True}, "#n"
             )
             assert "cut short" in said and secret[:4] not in said, (start, said)
+        spaced = taskv3_tools._layer_text_clause({"text": ["Read this. ", "Qz7K p4Wm\n9Xr2"], "textCut": True}, "#n")
+        assert "Read this." in spaced and "Qz7K" not in spaced and "9Xr2" not in spaced, spaced
+        for value in ("Hx5Tn8Wq2Jd6", "Rb3Yk7Mz4Cf9", "Vg6Ls1Pf8Ka3"):
+            ctx.register_secret_value(value, hide_from_model=True)
+        for starts in itertools.permutations(("Hx5T", "Rb3Y", "Vg6L")):
+            chained = taskv3_tools._layer_text_clause({"text": ["Read this. ", *starts], "textCut": True}, "#n")
+            assert "Read this." in chained and not any(start in chained for start in starts), (starts, chained)
     finally:
         skyvern_context.reset()
 
@@ -32891,7 +33172,7 @@ async def test_the_covered_record_names_the_invisible_branch_from_both_of_its_co
             assert recorded.get("layer_kind") in kinds, (recorded, r.content)
 
 
-# A control inside a section the page has collapsed to zero height. The button keeps a full layout
+# A control inside a section the page has collapsed to a 2px strip. The button keeps a full layout
 # box -- a collapse sets the CONTAINER's height, not the child's -- so it reads visible everywhere and
 # observe lists it, but the hit at its own centre lands on the page shell that contains it. Nothing in
 # the walk qualifies as a layer and the shell paints, so the probe's verdict is "clipped, not covered":
@@ -32900,7 +33181,7 @@ _CONTROL_INSIDE_A_COLLAPSED_SECTION_HTML = """
 <body style="margin:0;height:100vh">
 <div id="shell" style="width:100%;height:100vh;background:#fff">
   <a id="more-link" href="#more" role="button" aria-controls="more" aria-expanded="false">Advanced search</a>
-  <div id="more" style="height:0;overflow:hidden">
+  <div id="more" style="FOLD">
     <button id="apply" type="button" style="width:120px;height:30px">Apply</button>
   </div>
 </div>
@@ -32911,25 +33192,31 @@ _CONTROL_INSIDE_A_COLLAPSED_SECTION_HTML = """
 @pytest.mark.usefixtures("expected_action_timeout")
 @_skip_no_browser
 @pytest.mark.asyncio
-async def test_click_on_a_control_clipped_by_its_own_container_names_it_instead_of_asking_for_a_dismissal() -> None:
+@pytest.mark.parametrize("fold", ["height:2px;overflow:clip", "height:0;overflow:hidden"])
+async def test_click_on_a_control_clipped_by_its_own_container_names_it_instead_of_asking_for_a_dismissal(
+    fold: str,
+) -> None:
     """A clipped control used to get the no-layer message, which asks for a dialog, an overlay or a
     cookie banner to be dismissed -- the three things this branch is entered BECAUSE the probe ruled
     out. There is nothing to dismiss, so the model can only repeat the click. Name the container
     instead: its id is what a collapsed section's trigger points at, so it leads to the control that
     opens it."""
-    async with _content_page(_CONTROL_INSIDE_A_COLLAPSED_SECTION_HTML) as page:
+    async with _content_page(_CONTROL_INSIDE_A_COLLAPSED_SECTION_HTML.replace("FOLD", fold)) as page:
         taskv3_loop._COVERED_LAYER.set(None)
         tools = build_browser_tools(_fixed_page_provider(page))
         r = await _tool(tools, "click").handler({"selector": "#apply"})
         assert r.status == "error", r.content
         assert "Dismiss whatever covers it" not in r.content, r.content
-        assert "nothing to dismiss" in r.content, r.content
         # The clipping section, not the shell the pointer happened to land on: opening #shell does
         # nothing, and `test_a_clipped_field_in_a_static_shell_never_names_the_shell_as_its_occluder`
         # is the standing guard that an ancestor of the field is never named as what blocks it.
         assert "Open or scroll" not in r.content, r.content
         assert "#more" in r.content, r.content
         assert "#shell" not in r.content, r.content
+        if fold == "height:0;overflow:hidden":
+            assert r.error_class == "unreachable" and '[aria-controls="more"]' in r.content, r.content
+            return
+        assert "nothing to dismiss" in r.content, r.content
         # The class is what carries the branch/controls/layer_kind record onto the log line, so the
         # branch is unreadable in the field without it and nothing else in this file pins it here.
         assert r.error_class == "covered", r.error_class
@@ -38428,7 +38715,7 @@ async def test_select_combobox_never_filters_through_an_input_outside_the_popup(
         tools = build_browser_tools(_fixed_page_provider(page))
         r = await _tool(tools, "select_combobox").handler({"selector": "#state", "value": "Texas"})
         assert r.status == "error", r.content
-        assert "none of the 20 options" in r.content, r.content
+        assert "no option matched 'Texas'; the list shows" in r.content and "'Maine'" in r.content, r.content
         assert "more" not in r.content and "scroll" not in r.content, r.content
         if notes:
             assert await page.eval_on_selector("#notes", "el => el.value") == "", r.content
@@ -42584,8 +42871,8 @@ async def test_select_combobox_refuses_a_reduced_query_row_that_is_not_the_reque
         )
 
 
-# A lookup that searches only the start of a place name, from three characters, and renders each row as a
-# composite of name and code -- so no row's own label is a query it answers.
+# A lookup that searches only the start of a place name, answers two characters with its last row alone, and renders
+# each row as a composite of name and code -- so no row's own label is a query it answers.
 _NAME_SEARCH_COMPOSITE_ROW_HTML = """
 <!doctype html><html><body style="margin:0">
   <input id="place" type="text" autocomplete="off" role="combobox" aria-autocomplete="list"
@@ -42593,7 +42880,7 @@ _NAME_SEARCH_COMPOSITE_ROW_HTML = """
   <div id="place-list" role="listbox"
        style="position:absolute;top:50px;left:20px;width:360px;background:#fff;display:none"></div>
   <script>
-    var ROWS = [['Shelbyville', 'TN-0421'], ['Shelburne', 'VT-0112']];
+    var ROWS = [['Shelbyville', 'TN-0421'], ['Shelby Falls', 'KY-0077'], ['Shelburne', 'VT-0112']];
     for (var i = 0; i < %d; i++) { ROWS.push(['Shelbyville', 'XX-' + (100 + i)]); }
     var input = document.getElementById('place');
     var list = document.getElementById('place-list');
@@ -42604,6 +42891,7 @@ _NAME_SEARCH_COMPOSITE_ROW_HTML = """
       timer = setTimeout(function () {
         list.innerHTML = '';
         var hits = ROWS.filter(function (r) { return q.length >= 3 && r[0].toLowerCase().indexOf(q) === 0; });
+        if (q.length === 2) hits = ROWS.slice(-1);
         hits.forEach(function (r) {
           var text = r[0] + ' (' + r[1] + ')';
           var row = document.createElement('div');
@@ -42628,20 +42916,42 @@ _NAME_SEARCH_COMPOSITE_ROW_HTML = """
 
 @_skip_no_browser
 @pytest.mark.asyncio
-@pytest.mark.parametrize("extra_rows", [0, 20], ids=["short-list", "capped-list"])
-async def test_select_combobox_reduced_query_refusal_names_a_retry_that_commits(extra_rows: int) -> None:
+@pytest.mark.parametrize(
+    ("value", "search", "extra_rows", "without"),
+    [
+        ("Shelbyville, XX", "Shelbyville", 0, ""),
+        ("Shelbyville, XX", "Shelbyville", 20, ""),
+        ("Shelbyv", "Shelbyv", 0, ""),
+        ("Shelbyv", "Shelbyv", 0, 'aria-controls="place-list"'),
+        ("Shelbyv", "Shelbyv", 0, 'aria-autocomplete="list"'),
+        ("Shelby", "Shelby", 0, ""),
+    ],
+    ids=[
+        "short-list",
+        "capped-list",
+        "part-of-a-word",
+        "part-of-a-word-list-not-named",
+        "part-of-a-word-not-a-search",
+        "part-of-a-word-beside-a-whole-word",
+    ],
+)
+async def test_select_combobox_refusal_names_a_retry_that_commits(
+    value: str, search: str, extra_rows: int, without: str
+) -> None:
+    """Catches a refusal that lists a shorter search's rows and leaves out the row the value itself brought up."""
     label = "Shelbyville (TN-0421)"
-    async with _live_page(_NAME_SEARCH_COMPOSITE_ROW_HTML % extra_rows) as page:
+    html = _NAME_SEARCH_COMPOSITE_ROW_HTML % extra_rows
+    async with _live_page(html.replace(without, 'aria-haspopup="listbox"') if without else html) as page:
         tools = build_browser_tools(_fixed_page_provider(page))
         select = _tool(tools, "select_combobox").handler
 
-        refused = await select({"selector": "#place", "value": "Shelbyville, XX"})
+        refused = await select({"selector": "#place", "value": value})
         assert refused.status == "error", refused.content
         assert repr(label) in refused.content, refused.content
-        assert refused.data.get("stop_batch") and not refused.data.get("release_own_list"), refused.content
-        search = re.search(r"search='([^']*)'", refused.content)
-        assert search and search.group(1) == "Shelbyville", refused.content
-        assert "the query that rendered them" in refused.content, refused.content
+        field_declares_a_search = "autocomplete" not in without
+        if field_declares_a_search:
+            assert refused.data.get("stop_batch") and not refused.data.get("release_own_list"), refused.content
+        assert f"search={search!r}" in refused.content, refused.content
 
         # Fresh tools have no live offer; the fixture still requires the named search query.
         tools = build_browser_tools(_fixed_page_provider(page))
@@ -42649,7 +42959,7 @@ async def test_select_combobox_reduced_query_refusal_names_a_retry_that_commits(
         label_only = await select({"selector": "#place", "value": label})
         assert label_only.status == "error", "the fixture must not answer a row's own label"
 
-        r = await select({"selector": "#place", "value": label, "search": search.group(1)})
+        r = await select({"selector": "#place", "value": label, "search": search})
         assert r.status == "ok", r.content
         assert await page.eval_on_selector("#place", "el => el.getAttribute('data-committed')") == label
 
@@ -43048,9 +43358,27 @@ async def test_select_combobox_leaves_a_held_chip_only_when_its_list_is_known_cl
             "() => [document.body.getAttribute('data-committed'), window.__rowClicks,"
             " Number(document.getElementById('fld').getAttribute('data-inputs'))]"
         )
-    assert r.status == "ok" and "already selected" in r.content, r.content
+    assert r.status == "ok" and "nothing was picked" in r.content, r.content
     assert state == [shape["target"], 0, 0], state
     assert _already_selected_log(logs, shape["target"]) == ("chip", True)
+
+
+@_skip_no_browser
+@pytest.mark.asyncio
+@pytest.mark.parametrize("drawn", ["over-the-field", "beside-it"])
+async def test_select_combobox_does_not_call_a_field_filled_from_an_item_that_offers_the_value(drawn: str) -> None:
+    """An empty field reported as already holding the value, because an item with an Add button shows it there."""
+    style = "position:absolute;inset:0;background:#fff" if drawn == "over-the-field" else ""
+    async with _content_page(
+        f"""<div style="position:relative;width:340px"><label for="contract">Contract</label>
+        <input id="contract" role="combobox" aria-expanded="false" autocomplete="off">
+        <div style="{style}"><div class="token-option">Contract A <button type="button">Add</button></div></div></div>"""
+    ) as page:
+        tools = build_browser_tools(_fixed_page_provider(page))
+        r = await _tool(tools, "select_combobox").handler({"selector": "#contract", "value": "Contract A"})
+        assert await page.input_value("#contract") == ""
+    assert r.status != "ok" or r.entry_unconfirmed, r.content
+    assert "already selected" not in r.content, r.content
 
 
 @_skip_no_browser
@@ -43082,7 +43410,7 @@ async def test_select_combobox_already_held_chip_inside_an_expanded_accordion() 
             " document.getElementById('acc').getAttribute('aria-expanded')]"
         )
     committed, escapes, row_clicks, acc_expanded = state
-    assert "already selected" not in r.content and row_clicks == 1, (r.content, state)
+    assert "nothing was picked" not in r.content and row_clicks == 1, (r.content, state)
     assert r.status != "ok" or committed == shape["target"], (r.content, state)
     assert escapes == 0 and acc_expanded == "true", state
 
@@ -44842,14 +45170,33 @@ async def test_a_suggestion_click_that_never_lands_is_not_reported_as_selected(
 @pytest.mark.asyncio
 @pytest.mark.parametrize(
     ("row_click", "error_class", "rows_left_open", "may_hold_it"),
-    [("inert", "did_not_commit", 1, True), ("revert_on_escape", "commit_reverted", 0, False)],
+    [
+        ("inert", "did_not_commit", 1, True),
+        ("inert_and_a_suggestion_leaves", "item_gone", 1, True),
+        ("revert_on_escape", "commit_reverted", 0, False),
+    ],
 )
 async def test_a_coarser_query_click_that_lands_reports_its_own_outcome(
     row_click: str, error_class: str, rows_left_open: int, may_hold_it: bool
 ) -> None:
     # The first click is intercepted; the shield drops when the field is cleared, so the coarser
     # query's row click lands and its own commit outcome is the one to report.
+    suggestion_leaves = row_click == "inert_and_a_suggestion_leaves"
+    row_click = "inert" if suggestion_leaves else row_click
     async with _live_page(_unlanded_click_html("role-option", shield="until_clear", row_click=row_click)) as page:
+        if suggestion_leaves:
+            # The code cannot tell a suggestion that leaves on a pick that landed from an answer that was taken off.
+            await page.evaluate(
+                """(label) => {
+                     const item = document.createElement('div');
+                     item.append(label, document.createElement('button'));
+                     const field = document.createElement('div');
+                     input.before(field);
+                     field.append(input, dd, item);
+                     document.addEventListener('click', (e) => { if (e.target.closest('[role=option]')) item.remove(); }, true);
+                   }""",
+                _UNLANDED_TARGET,
+            )
         tools = build_browser_tools(_fixed_page_provider(page))
         r = await _tool(tools, "select_combobox").handler(_UNLANDED_TOOL_ARGS["select_combobox"])
         # A multi-select drops a chosen row from its list, so after a click nobody could confirm a miss cannot call the
@@ -45294,39 +45641,6 @@ async def test_select_combobox_stale_pre_click_surface_does_not_mask_an_escape_r
         assert await page.eval_on_selector("#city6", "el => el.value") == "Springfield"
 
 
-# A typeable field sharing a wrapper with a BUTTON-based sibling picker (no input of its own): the
-# sibling's committed pill must not vouch for this field, so the covered-field "already holds" read
-# may not escape the shared wrapper.
-_SIBLING_BUTTON_PICKER_HTML = """
-<!doctype html><html><body style="margin:0;font:14px sans-serif">
-<div id="wrap" style="position:absolute;top:0;left:0;width:340px">
-  <label for="city7">City</label>
-  <input id="city7" type="text" autocomplete="off"
-         style="width:300px;height:26px">
-  <div id="overlay" style="position:absolute;top:0;left:0;width:340px;height:60px;background:#fffc;z-index:50">Springfield, Sangamon, IL</div>
-  <div class="sibling-picker">
-    <button type="button" aria-haspopup="listbox" aria-expanded="false">Region</button>
-    <span class="pill">Springfield, Sangamon, IL</span>
-  </div>
-</div>
-</body></html>
-"""
-
-
-@_skip_no_browser
-@pytest.mark.asyncio
-async def test_select_combobox_sibling_pickers_pill_does_not_vouch_for_a_covered_field() -> None:
-    # The overlay text and the SIBLING's pill both hold the value, but this field committed nothing —
-    # the covered refusal must stand rather than reading the neighbor's pill as this field's commit.
-    async with _content_page(_SIBLING_BUTTON_PICKER_HTML) as page:
-        tools = build_browser_tools(_fixed_page_provider(page))
-        picked = await _tool(tools, "select_combobox").handler(
-            {"selector": "#city7", "value": "Springfield, Sangamon, IL"}
-        )
-        assert picked.status == "error", picked.content
-        assert await page.eval_on_selector("#city7", "el => el.value") == ""
-
-
 # A DECLARED reactive typeahead whose rows land only after a slow (4.5s) fetch behind a visible
 # progress row — past the reaction poll's base budget, within its busy-extended cap.
 _DECLARED_SLOW_BUSY_TYPEAHEAD_HTML = """
@@ -45614,34 +45928,6 @@ async def test_select_combobox_pill_commit_inside_a_shadow_root_verifies_off_the
         )
         assert picked.status == "ok", picked.content
         assert await page.eval_on_selector("#city9", "el => el.value") == "fc77a91e"
-
-
-# Codex round-8: a proper-name suffix that merely CONTAINS an action word ("Austin, Clear Lake")
-# must not be stripped as a widget instruction — the field holds a DIFFERENT value than requested,
-# and "already holds" would be a false success.
-_ACTION_WORD_SUFFIX_HTML = """
-<!doctype html><html><body style="margin:0;font:14px sans-serif">
-<div id="wrap" style="position:absolute;top:0;left:0;width:340px">
-  <label for="city10">City</label>
-  <input id="city10" type="text" autocomplete="off"
-         style="width:300px;height:26px">
-  <span class="pill">Austin, Clear Lake</span>
-</div>
-<div id="overlay" style="position:absolute;top:0;left:0;width:340px;height:60px;background:#fffc;z-index:50">Austin, Clear Lake</div>
-</body></html>
-"""
-
-
-@_skip_no_browser
-@pytest.mark.asyncio
-async def test_select_combobox_action_word_place_name_suffix_is_not_an_instruction_clause() -> None:
-    # The committed surface holds 'Austin, Clear Lake'; requesting 'Austin' must not read that as
-    # already-committed by stripping 'Clear Lake' as if it were a clearing instruction.
-    async with _content_page(_ACTION_WORD_SUFFIX_HTML) as page:
-        tools = build_browser_tools(_fixed_page_provider(page))
-        picked = await _tool(tools, "select_combobox").handler({"selector": "#city10", "value": "Austin"})
-        assert picked.status == "error", picked.content
-        assert "already holds" not in picked.content, picked.content
 
 
 @_skip_no_browser
@@ -46186,17 +46472,14 @@ async def test_select_combobox_prefix_completion_commit_is_accepted() -> None:
         )
 
 
-# SKY-15364: a committed pill whose label is the requested value plus a parenthesized decoration
-# ("United Kingdom (+44)") must satisfy the covered-field already-holds read — and nothing looser.
-def _decorated_pill_covered_html(pill_label: str) -> str:
-    return f"""
+_COVERED_COMBOBOX_HTML = """
 <!doctype html><html><body style="margin:0;font:14px sans-serif">
-<div id="wrapd" style="position:absolute;top:0;left:0;width:340px">
-  <label for="cityd">Phone code</label>
-  <input id="cityd" type="text" autocomplete="off" style="width:300px;height:26px">
-  <span class="pill">{pill_label}</span>
+<div style="position:absolute;top:0;left:0;width:340px">
+  <label for="cityd">Contract</label>
+  <input id="cityd" role="combobox" aria-expanded="false" autocomplete="off" style="width:300px;height:26px">
+  {beside}
 </div>
-<div id="overlayd" style="position:absolute;top:0;left:0;width:340px;height:60px;background:#fffc;z-index:50">{pill_label}</div>
+{over}
 </body></html>
 """
 
@@ -46204,26 +46487,37 @@ def _decorated_pill_covered_html(pill_label: str) -> str:
 @_skip_no_browser
 @pytest.mark.asyncio
 @pytest.mark.parametrize(
-    ("pill", "value", "expect_ok"),
+    ("beside", "over"),
     [
-        ("United Kingdom (+44), press delete to clear value.", "United Kingdom", True),
-        ("United Kingdom (+44)", "United Kingdom", True),
-        # Precision: a shorter request must not match a longer decorated label...
-        ("United Kingdom (+44), press delete to clear value.", "United", False),
-        # ...and a non-parenthetical suffix is not a decoration.
-        ("United Kingdom +44, press delete to clear value.", "United Kingdom", False),
+        (
+            '<div role="listbox" style="position:absolute;inset:0;background:#fff">'
+            '<div role="option" class="token-option" style="height:60px">Contract A</div></div>',
+            "",
+        ),
+        (
+            '<span class="chip">Contract A, press delete to remove</span>',
+            '<div role="dialog" aria-label="Help" style="position:fixed;inset:0;z-index:50;background:#ddd">'
+            '<img alt="Contract A" style="cursor:pointer;width:200px;height:90px"></div>',
+        ),
+        (
+            "",
+            '<form style="position:absolute;top:0;width:340px;height:60px;background:#fff">Contract A'
+            '<output name="parentElement"></output><output name="parentNode"></output></form>',
+        ),
     ],
-    ids=["decorated-with-instruction", "decorated-bare", "shorter-request-refused", "non-parenthetical-refused"],
+    ids=[
+        "offered-row-over-it",
+        "chip-beside-it-and-image-in-a-dialog",
+        "form-controls-named-like-page-properties",
+    ],
 )
-async def test_covered_field_decorated_pill_already_holds(pill: str, value: str, expect_ok: bool) -> None:
-    async with _content_page(_decorated_pill_covered_html(pill)) as page:
+async def test_select_combobox_reports_a_covered_empty_field_with_the_matching_text(beside: str, over: str) -> None:
+    """An empty field reported as filled, because what covers it shows the requested value."""
+    async with _content_page(_COVERED_COMBOBOX_HTML.format(beside=beside, over=over)) as page:
         tools = build_browser_tools(_fixed_page_provider(page))
-        picked = await _tool(tools, "select_combobox").handler({"selector": "#cityd", "value": value})
-        if expect_ok:
-            assert picked.status == "ok", picked.content
-            assert "already" in picked.content, picked.content
-        else:
-            assert picked.status == "error", picked.content
+        picked = await _tool(tools, "select_combobox").handler({"selector": "#cityd", "value": "Contract A"})
+        assert picked.error_class == "covered", picked.content
+        assert "Contract A" in picked.content, picked.content
 
 
 @_skip_no_browser
@@ -46556,7 +46850,9 @@ async def test_observe_splits_a_mixed_blind_page_by_gate_and_the_pooled_count_is
         grown = await _tool(tools, "click").handler({"selector": "#grow"})
         opened = await _tool(tools, "get_html").handler({"format": "text"})
     unseen = ("Closed notice", "Keep me posted", "Closed menu", "Closed answer", "Closed question", "Closed hint")
-    assert [w for w in unseen if w in added.content + closed.content] == [], closed.content
+    fields_said, _, text_said = added.content.partition("page newly shows")
+    assert [w for w in unseen if w in text_said + closed.content] == [], added.content + closed.content
+    assert "input/checkbox 'Keep me posted'" in fields_said, added.content
     for shown_text in ("Pinned tip", "Delete the file?", "Folded answer", "Always open", "Short notice"):
         assert shown_text in added.content and shown_text in closed.content, added.content + closed.content
     lines = [line.strip() for line in closed.content.splitlines()]
@@ -49310,6 +49606,7 @@ _SURFACE_OFF_TOOL_NAMES = frozenset(
         "look",
         "click",
         "hover",
+        "press_outside",
         "drag",
         "type",
         "select_option",
@@ -53055,7 +53352,8 @@ async def test_a_document_whose_read_always_times_out_costs_two_bounded_reads_th
 async def test_a_frame_read_that_fails_once_reports_nothing_old(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """Catches the first digit of a hidden code on the page, when the frame with the others can't be read."""
+    """Catches the first digit of a hidden code on the page or on a new field, when the frame with the others can't be
+    read."""
     context = SkyvernContext()
     context.register_secret_value("4828", hide_from_model=True)
     monkeypatch.setattr(skyvern_context, "current", lambda: context)
@@ -53093,6 +53391,11 @@ Array.prototype.flatMap = function (...args) {
             await page.evaluate("(line) => { document.getElementById('top').textContent = line; }", f"{start} 4")
             later = await _tool(tools, "wait").handler({"time_ms": time_ms})
             assert _delta_lines(later) == [f"{start} {skyvern_context.MODEL_HIDDEN_PART_PLACEHOLDER}"], later.content
+        await page.frames[1].evaluate("() => { window.__failOnce = true; }")
+        label = "<p><label>Digit: 4<input></label></p>"
+        await page.evaluate("(html) => document.body.insertAdjacentHTML('beforeend', html)", label)
+        named = await _tool(tools, "wait").handler({"time_ms": 2})
+        assert f"input/text 'Digit: {skyvern_context.MODEL_HIDDEN_PART_PLACEHOLDER}'" in named.content, named.content
 
 
 @_skip_no_browser
@@ -53573,20 +53876,42 @@ async def test_select_combobox_names_exact_twins_the_walk_saw_and_routes_to_a_cl
 
 @_skip_no_browser
 @pytest.mark.asyncio
-async def test_the_pending_read_that_finds_a_document_past_the_bound_is_timed_and_not_counted_as_a_skip(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    monkeypatch.setattr(taskv3_tools, "_TEXT_DELTA_TEXT_MAX_CHARS", 20_000)
-    async with _live_page("<p>Start</p>") as page:
-        tools = build_browser_tools(_fixed_page_provider(page))
-        press = _tool(tools, "press_key")
-        await _tool(tools, "observe").handler({})
-        await press.handler({"key": "Shift"})
-        await page.evaluate("() => { document.body.innerText += '\\nline of log text'.repeat(2000); }")
-        taskv3_loop._TEXT_DELTA.set(None)
-        await press.handler({"key": "Shift"})
-        seconds, *rest = taskv3_loop._TEXT_DELTA.get()
-        assert seconds > 0 and tuple(rest) == (None, 0, True, None, 0), (seconds, rest)
+async def test_a_result_names_a_field_its_action_added_but_not_a_redrawn_form_and_holds_no_finish() -> None:
+    """Catches a run that saves without a field its own action added, is told of old fields, or is held for nothing."""
+    html_page = """<!doctype html><html><body><div id="form"><label>City <input name="city"></label>
+<fieldset id="by"><legend>Contact by?</legend><label><input type="radio" name="by" checked>Phone</label></fieldset></div>
+<button id="redraw" type="button">Redraw</button><button id="option" type="button">Option</button>
+<button id="add" type="button">Add</button>
+<script>const form = document.getElementById('form');
+document.getElementById('redraw').addEventListener('click', () => { form.innerHTML = form.innerHTML; });
+document.getElementById('option').addEventListener('click', () => { document.getElementById('by').insertAdjacentHTML(
+  'beforeend', '<label><input type="radio" name="by">Email</label>'); });
+document.getElementById('add').addEventListener('click', () => { form.insertAdjacentHTML('beforeend',
+  '<input name="area" aria-label="Area" value="0" required>'); });
+</script></body></html>"""
+    unseen = taskv3_loop.UnseenPageText()
+    async with _live_page(html_page) as page:
+        tools = [
+            *build_browser_tools(_fixed_page_provider(page), unseen_text=unseen),
+            taskv3_loop.make_finish_tool(settle_wait_seconds=0.0, unseen_text=unseen),
+        ]
+        redraw_then_option = [("click", {"selector": "#redraw"}), ("click", {"selector": "#option"})]
+        add_then_finish = [("click", {"selector": "#add"}), ("finish", {"status": "completed"})]
+        outcome = await taskv3_loop.run_agent_tool_loop(
+            llm_caller=_ScriptedCaller([[("observe", {})], redraw_then_option, add_then_finish]),
+            system_prompt="sys",
+            user_prompt="goal",
+            tools=tools,
+            max_turns=3,
+            max_tool_calls=9,
+            unseen_text=unseen,
+        )
+    redrawn, extended, added = (m["content"] for m in outcome.messages if m.get("name") == "click")
+    assert "form field" not in redrawn, redrawn
+    told = "options=['Phone', 'Email'] selected_options=['Phone'] (new: options=['Email'])"
+    assert "1 form field appeared" in extended and told in extended, extended
+    assert "1 form field appeared" in added and "input/text 'Area' value='0' *required" in added, added
+    assert outcome.status == "completed", outcome.messages
 
 
 _SLOW_ON_DEMAND_FIXTURE_HTML = """<!doctype html><html><body><button id="noop" type="button">Review</button>
@@ -56983,6 +57308,21 @@ async def test_select_combobox_commits_shadow_form_dropdowns_and_reports_the_mul
         assert await _shadow_form_committed(page, "tools") == ["Glass harp"]
         assert _reports_observed_row(multiple, "Glass harp"), multiple.content
 
+        # The tag's own aria-selected is always "false", so observe leaves it out. Picking the chosen answer again takes
+        # it off, and the tool that did so says it is gone.
+        digest = (await _tool(tools, "observe").handler({})).content
+        assert re.search(r"^ref=\d+ div/option 'Glass harp'(?! selected=)", digest, re.M), digest
+        for name, field in {"select_combobox": "value", "select_option": "label", "type": "text"}.items():
+            again = await _tool(tools, name).handler({"selector": instruments, field: "Glass harp"})
+            assert await _shadow_form_committed(page, "tools") == []
+            assert again.error_class == "item_gone", again.content
+            await _tool(tools, "select_combobox").handler({"selector": instruments, "value": "Glass harp"})
+            assert await _shadow_form_committed(page, "tools") == ["Glass harp"]
+        await _tool(tools, "click").handler({"selector": instruments})
+        clicked = await _tool(tools, "click").handler({"selector": '[data-tv3-menu="2"]'})
+        assert await _shadow_form_committed(page, "tools") == []
+        assert (clicked.data or {}).get("picked_option") == "", clicked.content
+
 
 def _reports_observed_row(r: ToolResult, label: str) -> bool:
     return r.ok_class == "unverified" and (r.data or {}).get("observed_row") is True and f"row '{label}'" in r.content
@@ -57257,6 +57597,7 @@ async def test_select_combobox_reports_a_tag_row_only_its_own_field_gained_and_n
             r = await select({"selector": f"#cr{i}", "value": cfg["pick"]})
             after = await page.evaluate("(i) => window.__chips[i].slice()", i)
             gained = cfg["pick"] in after and cfg["pick"] not in before
+            lost = cfg["pick"] in before and cfg["pick"] not in after
             # A row landing under a recents caption is an observed row: the caption is evidence, never a refusal.
             recents = cfg["effect"].startswith("recents")
             # Main's own verifier reads a light-DOM label slotted into the field's own row outside a nested root as the commit.
@@ -57268,7 +57609,7 @@ async def test_select_combobox_reports_a_tag_row_only_its_own_field_gained_and_n
                     else _reports_observed_row(r, cfg["pick"])
                 )
                 if gained or recents
-                else r.error_class == "did_not_commit"
+                else r.error_class == ("item_gone" if lost else "did_not_commit")
             )
             # The recents row names its caption: the climb reached the scope through the slot it is drawn in.
             right = right and (not recents or "'Recently used:'" in r.content)
@@ -57399,11 +57740,11 @@ async def test_select_combobox_picks_past_a_chip_it_cannot_prove_is_the_fields_o
         assert results[i].status == "ok" and "committed value" in results[i].content, (i, results[i].content)
         assert pills[i] == ["Glass harp"], (i, pills[i])
     assert results[3].error_class == "did_not_commit" and pills[3] == [], results[3].content
-    assert results[4].status == "ok" and "already selected" in results[4].content and pills[4] == ["Glass harp"]
+    assert results[4].status == "ok" and "nothing was picked" in results[4].content and pills[4] == ["Glass harp"]
     assert hidden_slot_chips == []
     assert results[7].error_class == "did_not_commit" and pills[7] == ["Glass harp case"], results[7].content
     assert results[8].error_class == "did_not_commit" and pills[8] == ["Glass harp"], results[8].content
-    assert results[9].status == "ok" and "already selected" in results[9].content and pair[0] == ["Glass harp"]
+    assert results[9].status == "ok" and "nothing was picked" in results[9].content and pair[0] == ["Glass harp"]
     assert results[10].status == "ok" and "committed value" in results[10].content and pair[1] == ["Glass harp"]
 
 

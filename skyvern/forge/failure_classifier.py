@@ -865,7 +865,8 @@ OUTPUT_ONLY_LABEL_REASON_CODES = frozenset(
 V3_MODEL_VERDICT_REASON_CODE = "model_verdict"
 V3_EXTRACTION_MISSING_REASON_CODE = "extraction_missing"
 V3_BROWSER_CONNECTION_LOST_REASON_CODE = "browser_connection_lost"
-V3_BLANK_PAGE_REASON_CODE = "blank_page"
+# Not a V3 stop name: the block's output and the run keep it, and no classifier's label replaces it.
+DOWNLOAD_CUT_SHORT_REASON_CODE = "download_cut_short"
 # The check, or the model's own verdict, that ended a Task V3 task, by name. Only the task records it: a task block's
 # output, which the workflow run, templates and Ember read, carries the reason's classification in its place.
 V3_STOP_CATEGORIES: dict[str, FailureCategory] = {
@@ -877,7 +878,6 @@ V3_STOP_CATEGORIES: dict[str, FailureCategory] = {
     "browser_lost": FailureCategory.BROWSER_ERROR,
     V3_BROWSER_CONNECTION_LOST_REASON_CODE: FailureCategory.BROWSER_ERROR,
     "llm_call_failed": FailureCategory.LLM_ERROR,
-    V3_BLANK_PAGE_REASON_CODE: FailureCategory.WRONG_PAGE_STATE,
     V3_EXTRACTION_MISSING_REASON_CODE: FailureCategory.DATA_EXTRACTION_FAILURE,
 }
 V3_STOP_REASON_CODES = frozenset(V3_STOP_CATEGORIES)
@@ -1215,6 +1215,7 @@ _REASON_CODE_LITERALS = frozenset(
         SAVED_PROFILE_SIGNED_OUT_REASON_CODE,
         HAR_ANTI_BOT_DIAGNOSTIC_REASON_CODE,
         FAILURE_CLASSIFIER_V2_REASON_CODE,
+        DOWNLOAD_CUT_SHORT_REASON_CODE,
         *CODE_BLOCK_RECORD_REASON_CODES,
     }
 )

@@ -49,7 +49,6 @@ from skyvern.forge.taskv3 import loop as loop_module
 from skyvern.forge.taskv3 import press_landing
 from skyvern.forge.taskv3 import tools as taskv3_tools_module
 from skyvern.forge.taskv3.answer_basis_audit import ANSWER_BASIS_MAX_HOLDS, RecordedAnswer, apply_answer_basis_audit
-from skyvern.forge.taskv3.auth_tools import _MAX_GIVEUP_DEFERRALS, VerificationFailure, VerificationState
 from skyvern.forge.taskv3.engine import MAX_TOKENS_CEILING, MAX_TOKENS_PER_ACTION_STEP, taskv3_runaway_backstops
 from skyvern.forge.taskv3.goal_check import GoalVerdict, ToolTrail, run_goal_check
 from skyvern.forge.taskv3.intercepted_submission import InterceptedSubmission, SubmissionOutcome
@@ -88,15 +87,16 @@ from skyvern.forge.taskv3.loop import (
     REQUEST_RECORD_DATA_KEY,
     STALE_READ_MAX_HOLDS,
     SUBMISSION_HELD_WAIT_MAX_SECONDS,
+    SUBMISSION_RETRY_MIN_DEADLINE_HEADROOM_SECONDS,
     TARGET_ACTION_ROUND_EVENT,
     TARGET_KIND_DATA_KEY,
     TARGET_LABEL_DATA_KEY,
+    TELL_PAGE_TOOL_NAME,
     TOKEN_BUDGET_EXTENDED_EVENT,
     TOKEN_BUDGET_EXTENSION_REFUSED_EVENT,
     TOOL_CALL_STARTED_EVENT,
     TOOL_CALL_TIMED_OUT_EVENT,
     UNCHARGED_REFUSAL_GRACE,
-    VERIFICATION_GIVEUP_MIN_DEADLINE_HEADROOM_SECONDS,
     ActivityRecency,
     DownloadFailureFacts,
     LoopOutcome,
@@ -148,7 +148,7 @@ class _ScriptedCaller:
 
     def __init__(
         self,
-        script: list[list[tuple[str, dict[str, Any]]]],
+        script: list[list[tuple[str, dict[str, Any] | str]]],
         texts: list[str] | None = None,
         reasoning_contents: list[str | None] | None = None,
         turn_tokens: int = 15,
@@ -217,7 +217,12 @@ class _ScriptedCaller:
             message["reasoning_content"] = reasoning_content
         if turn:
             message["tool_calls"] = [
-                {"id": f"call_{i}", "type": "function", "function": {"name": name, "arguments": json.dumps(args)}}
+                {
+                    "id": f"call_{i}",
+                    "type": "function",
+                    # A string stands for the raw text of arguments that the model did not write as valid JSON.
+                    "function": {"name": name, "arguments": args if isinstance(args, str) else json.dumps(args)},
+                }
                 for i, (name, args) in enumerate(turn)
             ]
         usage = (
@@ -246,7 +251,7 @@ def _recording_tool(
     return ToolSpec(
         name=name,
         description=name,
-        parameters={"type": "object", "properties": {}},
+        parameters={"type": "object"},
         handler=handler,
         billable=billable,
         toggle_probe=toggle_probe,
@@ -292,7 +297,7 @@ def _erroring_tool(
     return ToolSpec(
         name=name,
         description=name,
-        parameters={"type": "object", "properties": {}},
+        parameters={"type": "object"},
         handler=handler,
         billable=billable,
         recordable=recordable,
@@ -332,6 +337,10 @@ async def _run(
         **defaults,
     )
     return outcome, caller
+
+
+def _limits_lines(caller: _ScriptedCaller) -> list[str]:
+    return re.findall(r"Steps used:.*", "\n".join(m.get("content") or "" for m in caller.message_history))
 
 
 @pytest.mark.asyncio
@@ -808,14 +817,20 @@ async def test_no_tool_call_triggers_nudge_and_continues() -> None:
 
 
 @pytest.mark.asyncio
-async def test_unknown_tool_is_reported_and_loop_continues() -> None:
-    tools = [make_finish_tool()]
-    script = [[("does_not_exist", {})], [("finish", {"status": "completed", "reason": "ok"})]]
-    outcome, _ = await _run(script, tools)
+@pytest.mark.parametrize(
+    ("tool_name", "arguments", "told"),
+    [("does_not_exist", "{}", "unknown_tool: does_not_exist"), ("navigate", '{"url": "https://a.test/fo', "cut off")],
+)
+async def test_call_that_cannot_run_is_reported_and_loop_continues(tool_name: str, arguments: str, told: str) -> None:
+    """Catches a `navigate` with cut-off arguments running as one without a url, which erases what was entered."""
+    ran: list[Any] = []
+    script: list[Any] = [[(tool_name, arguments)], [("finish", {"status": "completed", "reason": "ok"})]]
+    outcome, _ = await _run(script, [_url_changing_tool("navigate", ran), make_finish_tool()])
 
     assert outcome.status == "completed"
     tool_messages = [m for m in outcome.messages if m.get("role") == "tool"]
-    assert any("unknown_tool: does_not_exist" in m["content"] for m in tool_messages)
+    assert any(told in m["content"] for m in tool_messages)
+    assert ran == []
 
 
 @pytest.mark.asyncio
@@ -975,25 +990,6 @@ async def test_a_starting_status_never_ends_the_run_before_the_model(status: int
     assert outcome.target_site_failure_status == (
         status if verdict == "failed" and status is not None and 500 <= status < 600 else None
     )
-
-
-@pytest.mark.asyncio
-async def test_verification_blocker_refuses_completed_but_not_failed() -> None:
-    async def _blocked(status: str) -> str | None:
-        return "verification never delivered a code"
-
-    tools = [make_finish_tool(verification_blocker=_blocked)]
-    script = [
-        [("finish", {"status": "completed", "reason": "done"})],
-        [("finish", {"status": "failed", "reason": "verification never delivered a code"})],
-    ]
-    with capture_logs() as logs:
-        outcome, _ = await _run(script, tools)
-
-    assert _finish_error_classes(logs) == ["verification_hold", None]
-    tool_messages = [m for m in outcome.messages if m.get("role") == "tool" and m.get("name") == "finish"]
-    assert any("verification never delivered a code" in m["content"] for m in tool_messages)
-    assert outcome.status == "failed"
 
 
 @pytest.mark.asyncio
@@ -1259,7 +1255,7 @@ async def test_a_tool_that_never_returns_is_stopped_and_the_run_ends_on_its_dead
     hung = ToolSpec(
         name="click",
         description="click",
-        parameters={"type": "object", "properties": {}},
+        parameters={"type": "object"},
         handler=_never_returns,
         billable=True,
     )
@@ -1359,7 +1355,7 @@ async def test_expired_deadline_skips_the_rest_of_a_tool_batch(
     observe = ToolSpec(
         name="observe",
         description="observe",
-        parameters={"type": "object", "properties": {}},
+        parameters={"type": "object"},
         handler=_observe,
         compactable=True,
     )
@@ -2024,17 +2020,15 @@ async def test_a_navigation_that_landed_on_an_error_page_is_no_evidence_for_the_
 async def test_single_action_block_completion_refused_by_a_finish_guard_stays_budget_exhausted() -> None:
     # The block's completion is offered through the finish tool, so a guard that would refuse the model's own
     # finish(completed) refuses it too, and the model is told why on its granted final turn.
-    refusal = "the verification code step has not finished"
-
-    async def blocker(status: str) -> str | None:
-        return refusal if status == "completed" else None
+    async def gate() -> bool:
+        return False
 
     click_calls: list[tuple[str, dict[str, Any]]] = []
     click = _recording_tool("click", click_calls, billable=True, ok_data=_REACHED_TARGET)
     script = [[("click", {})], [("click", {})], [("click", {})]]
     outcome, caller = await _run(
         script,
-        [click, make_finish_tool(verification_blocker=blocker)],
+        [click, make_finish_tool(completion_gate=gate)],
         single_action_block=True,
         block_completion_check=_achieved_block_check,
         max_action_steps=1,
@@ -2042,7 +2036,9 @@ async def test_single_action_block_completion_refused_by_a_finish_guard_stays_bu
 
     assert outcome.status == "budget_exhausted"
     assert outcome.cap_trip == "Reached the maximum steps (1)"
-    assert any(m.get("role") == "user" and refusal in str(m.get("content")) for m in caller.message_history)
+    assert any(
+        m.get("role") == "user" and COMPLETION_GATE_REFUSAL in str(m.get("content")) for m in caller.message_history
+    )
 
 
 @pytest.mark.asyncio
@@ -2051,18 +2047,16 @@ async def test_single_action_block_completion_is_offered_once_even_when_its_guar
     # final turn; a second cap trip there must end budget_exhausted, not get a second completion offer.
     offers: list[str] = []
 
-    async def blocker(status: str) -> str | None:
-        if status != "completed":
-            return None
-        offers.append(status)
-        return "the submission is still pending" if len(offers) == 1 else None
+    async def pending(selector: str) -> str | None:
+        offers.append(selector)
+        return "Submitting..." if len(offers) == 1 else None
 
     click_calls: list[tuple[str, dict[str, Any]]] = []
     click = _recording_tool("click", click_calls, billable=True, ok_data=_REACHED_TARGET)
     script = [[("click", {})], [("click", {})], [("click", {})]]
     outcome, _ = await _run(
         script,
-        [click, make_finish_tool(verification_blocker=blocker)],
+        [click, make_finish_tool(pending_marker=pending, submit_watch=SubmitWatch(selector="#submit"))],
         single_action_block=True,
         block_completion_check=_achieved_block_check,
         max_action_steps=1,
@@ -2455,17 +2449,23 @@ async def test_a_click_that_raised_after_the_page_received_it_gets_no_reserve_ro
 async def test_the_target_action_reserve_is_bounded() -> None:
     clicks: list[dict[str, Any]] = []
     script = [[("click", {})] for _ in range(8)]
-    outcome, _ = await _run(
-        script,
-        [_flaky_click(clicks, fail_first=99), make_finish_tool()],
-        single_action_block=True,
-        block_completion_check=_achieved_block_check,
-        max_action_steps=1,
-        target_action_reserve=ACTION_BLOCK_TARGET_ACTION_RESERVE,
-    )
+    workflow_ends_at = asyncio.get_running_loop().time() + 60
+    with skyvern_context.scoped(SkyvernContext(max_elapsed_deadline=workflow_ends_at)):
+        outcome, caller = await _run(
+            script,
+            [_flaky_click(clicks, fail_first=99), make_finish_tool()],
+            single_action_block=True,
+            block_completion_check=_achieved_block_check,
+            max_action_steps=1,
+            target_action_reserve=ACTION_BLOCK_TARGET_ACTION_RESERVE,
+            deadline_seconds=600,
+        )
 
     assert outcome.status == "budget_exhausted"
     assert len(clicks) == 1 + ACTION_BLOCK_TARGET_ACTION_RESERVE
+    lines = _limits_lines(caller)
+    assert f"0 of at most {1 + ACTION_BLOCK_TARGET_ACTION_RESERVE}. The limit is 1 now and can rise until " in lines[0]
+    assert all("of 60 seconds." in line for line in lines), "showed time the workflow's own limit takes away"
 
 
 @pytest.mark.asyncio
@@ -2828,12 +2828,14 @@ async def test_tool_error_stops_batch_and_skips_remaining() -> None:
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("unconfirmed", [True, False], ids=["unconfirmed", "confirmed"])
-async def test_a_field_entry_that_could_not_confirm_its_value_holds_back_a_submit_in_the_batch(
-    unconfirmed: bool,
-) -> None:
+@pytest.mark.parametrize("first", ["unconfirmed", "confirmed", "solved", "page_told"])
+async def test_a_field_entry_that_could_not_confirm_its_value_holds_back_a_submit_in_the_batch(first: str) -> None:
     # The value is not known to be in the field, so a click queued behind it must not submit the form; an ordinary
-    # entry, and a later entry into another field, still run.
+    # entry, and a later entry into another field, still run. Once a captcha is solved, the page may send the form a
+    # moment later, so a click queued behind that would send it twice.
+    looks: list[tuple[str, dict[str, Any]]] = []
+    unconfirmed = first == "unconfirmed"
+    held = first != "confirmed"
     type_calls: list[tuple[str, dict[str, Any]]] = []
     click_calls: list[tuple[str, dict[str, Any]]] = []
     later_calls: list[tuple[str, dict[str, Any]]] = []
@@ -2845,11 +2847,22 @@ async def test_a_field_entry_that_could_not_confirm_its_value_holds_back_a_submi
     typer = ToolSpec(
         name="type", description="type", parameters={"type": "object"}, handler=type_handler, billable=True
     )
-    tools = [typer, _recording_tool("click", click_calls, billable=True), _recording_tool("select_option", later_calls)]
+
+    async def solved(args: dict[str, Any]) -> ToolResult:
+        return ToolResult.ok("solved", ok_class="page_told" if first == "page_told" else "solved")
+
+    tools = [
+        typer,
+        ToolSpec("solve_captcha", "", {}, solved),
+        _recording_tool("observe", looks),
+        _recording_tool("click", click_calls, billable=True),
+        _recording_tool("select_option", later_calls),
+    ]
     script = [
         [
             ("type", {"selector": "#a"}),
             ("select_option", {"selector": "#b"}),
+            *([("solve_captcha", {}), ("observe", {})] if first in ("solved", "page_told") else []),
             ("click", {"selector": "#submit"}),
             ("finish", {"status": "completed", "reason": "submitted"}),
         ],
@@ -2858,12 +2871,18 @@ async def test_a_field_entry_that_could_not_confirm_its_value_holds_back_a_submi
     outcome, _ = await _run(script, [*tools, make_finish_tool()])
 
     assert len(type_calls) == 1 and len(later_calls) == 1
-    assert len(click_calls) == (0 if unconfirmed else 1)
+    assert len(looks) == (1 if first in ("solved", "page_told") else 0)
+    assert len(click_calls) == (0 if held else 1)
     # A verdict queued behind the unconfirmed field was written before the model saw it.
-    assert outcome.reason == ("checked first" if unconfirmed else "submitted")
-    if unconfirmed:
+    assert outcome.reason == ("checked first" if held else "submitted")
+    if held:
         [skip] = [m for m in outcome.messages if m.get("role") == "tool" and m.get("name") == "click"]
-        assert "could not confirm" in skip["content"]
+        assert ("could not confirm" if unconfirmed else "may be sending its form") in skip["content"]
+    if first in ("solved", "page_told"):
+        # On the last turn no read can follow, so a verdict queued right behind stands.
+        last = [[("observe", {})], [("solve_captcha", {}), ("finish", {"status": "failed", "reason": "no such page"})]]
+        outcome, _ = await _run(last, [*tools, make_finish_tool()], max_turns=1)
+        assert (outcome.status, outcome.reason) == ("failed", "no such page")
 
 
 @pytest.mark.asyncio
@@ -3000,7 +3019,7 @@ async def test_mid_batch_look_defers_every_later_mark_call(look_fails: bool) -> 
         ToolSpec(
             name="type",
             description="type",
-            parameters={"type": "object", "properties": {}},
+            parameters={"type": "object"},
             handler=type_handler,
             billable=True,
         ),
@@ -3040,9 +3059,7 @@ async def test_non_page_action_failure_does_not_mark_its_selector_or_arm_the_bat
         return ToolResult.error("wait timed out")
 
     tools = [
-        ToolSpec(
-            name="wait", description="wait", parameters={"type": "object", "properties": {}}, handler=wait_handler
-        ),
+        ToolSpec(name="wait", description="wait", parameters={"type": "object"}, handler=wait_handler),
         _recording_tool("click", click_calls),
         make_finish_tool(),
     ]
@@ -3075,9 +3092,7 @@ async def test_non_billable_failure_that_moved_the_page_still_stops_the_batch(af
         return ToolResult.error("wait timed out")
 
     tools = [
-        ToolSpec(
-            name="wait", description="wait", parameters={"type": "object", "properties": {}}, handler=wait_handler
-        ),
+        ToolSpec(name="wait", description="wait", parameters={"type": "object"}, handler=wait_handler),
         _recording_tool("click", click_calls),
         make_finish_tool(),
     ]
@@ -3112,7 +3127,7 @@ async def test_a_batch_stopped_for_an_open_list_tells_the_skipped_calls_why(data
         ToolSpec(
             name="select_combobox",
             description="select_combobox",
-            parameters={"type": "object", "properties": {}},
+            parameters={"type": "object"},
             handler=pick_handler,
         ),
         _recording_tool("click", click_calls),
@@ -3150,7 +3165,7 @@ async def test_hung_page_probe_is_bounded_and_reads_as_poisoned(monkeypatch: pyt
         ToolSpec(
             name="type",
             description="type",
-            parameters={"type": "object", "properties": {}},
+            parameters={"type": "object"},
             handler=type_handler,
             billable=True,
         ),
@@ -3184,7 +3199,7 @@ async def test_look_that_fails_before_renumbering_keeps_mark_dependents() -> Non
         ToolSpec(
             name="type",
             description="type",
-            parameters={"type": "object", "properties": {}},
+            parameters={"type": "object"},
             handler=type_handler,
             billable=True,
         ),
@@ -3210,6 +3225,10 @@ async def test_look_that_fails_before_renumbering_keeps_mark_dependents() -> Non
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize(
+    ("failing_tool", "billable"),
+    [("type", True), ("open_verification_link", False), ("get_verification_code", False), ("observe", False)],
+)
+@pytest.mark.parametrize(
     ("finish_status", "expected_turns", "expected_status"),
     [
         ("completed", 2, "completed"),
@@ -3218,29 +3237,28 @@ async def test_look_that_fails_before_renumbering_keeps_mark_dependents() -> Non
     ],
 )
 async def test_any_finish_deferred_after_batch_failure(
-    finish_status: str, expected_turns: int, expected_status: str
+    failing_tool: str, billable: bool, finish_status: str, expected_turns: int, expected_status: str
 ) -> None:
-    type_calls: list[tuple[str, dict[str, Any]]] = []
+    """A run must not end on a verdict the model wrote before it saw that a call ahead of it failed."""
 
     async def probe() -> str | None:
         return "doc-1"
 
-    async def type_handler(args: dict[str, Any]) -> ToolResult:
-        type_calls.append(("type", args))
-        return ToolResult.error("type failed")
+    async def failing_handler(args: dict[str, Any]) -> ToolResult:
+        return ToolResult.error("call failed")
 
     tools = [
         ToolSpec(
-            name="type",
-            description="type",
-            parameters={"type": "object", "properties": {}},
-            handler=type_handler,
-            billable=True,
+            name=failing_tool,
+            description=failing_tool,
+            parameters={"type": "object"},
+            handler=failing_handler,
+            billable=billable,
         ),
         make_finish_tool(),
     ]
     script = [
-        [("type", {"selector": "#q"}), ("finish", {"status": finish_status, "reason": "done"})],
+        [(failing_tool, {"selector": "#q"}), ("finish", {"status": finish_status, "reason": "done"})],
         [("finish", {"status": finish_status, "reason": "done after re-checking"})],
     ]
     outcome, _ = await _run(script, tools, page_probe=probe)
@@ -3265,9 +3283,7 @@ async def test_cross_selector_dependent_call_still_dispatches_and_fails_on_its_o
         return ToolResult.error(f"no element for selector {args['selector']!r}")
 
     tools = [
-        ToolSpec(
-            name="select_option", description="s", parameters={"type": "object", "properties": {}}, handler=handler
-        ),
+        ToolSpec(name="select_option", description="s", parameters={"type": "object"}, handler=handler),
         make_finish_tool(),
     ]
     script = [
@@ -3292,6 +3308,7 @@ async def test_cross_selector_dependent_call_still_dispatches_and_fails_on_its_o
         ("press_key", {"selector": "#submit", "key": "Space"}),
         ("press_key", {"selector": "#submit", "key": " "}),
         ("type", {"selector": "#other", "press_enter": True}),
+        (TELL_PAGE_TOOL_NAME, {}),
     ],
     ids=[
         "press_key_enter",
@@ -3299,6 +3316,7 @@ async def test_cross_selector_dependent_call_still_dispatches_and_fails_on_its_o
         "press_key_space",
         "press_key_literal_space",
         "type_press_enter",
+        "tell_page_captcha_solved",
     ],
 )
 async def test_click_and_enter_submit_skipped_after_batch_failure_but_other_fields_run(
@@ -3328,7 +3346,7 @@ async def test_click_and_enter_submit_skipped_after_batch_failure_but_other_fiel
         ToolSpec(
             name="type",
             description="type",
-            parameters={"type": "object", "properties": {}},
+            parameters={"type": "object"},
             handler=type_handler,
             billable=True,
         ),
@@ -3586,7 +3604,7 @@ async def test_page_unavailable_tool_error_still_stops_batch() -> None:
 
     type_calls: list[tuple[str, dict[str, Any]]] = []
     tools = [
-        ToolSpec(name="click", description="c", parameters={"type": "object", "properties": {}}, handler=handler),
+        ToolSpec(name="click", description="c", parameters={"type": "object"}, handler=handler),
         _recording_tool("type", type_calls),
         make_finish_tool(),
     ]
@@ -3893,12 +3911,26 @@ async def test_action_step_budget_extends_once_for_a_progressing_run() -> None:
         [("finish", {"status": "completed", "reason": "done"})],
     ]
     with capture_logs() as logs:
-        outcome, _ = await _run(script, [observe, click, make_finish_tool()], max_action_steps=2, max_turns=20)
+        outcome, caller = await _run(script, [observe, click, make_finish_tool()], max_action_steps=2, max_turns=20)
     assert outcome.status == "completed"
     assert outcome.action_steps == 3
     assert len(clicks) == 3
     extended = [entry for entry in logs if entry["event"] == ACTION_BUDGET_EXTENDED_EVENT]
     assert len(extended) == 1 and extended[0]["extension"] == 1 and extended[0]["original_cap"] == 2
+    lines = _limits_lines(caller)
+    assert [re.findall(r"\d+", line) for line in lines] == [
+        ["0", "6", "2"],
+        ["0", "6", "2"],
+        ["1", "6", "2"],
+        ["1", "6", "2"],
+        ["2", "6", "2"],
+        ["2", "6", "2"],
+        ["3", "6", "3"],
+    ]
+    carriers = [m["role"] for m in caller.message_history if "Steps used:" in (m.get("content") or "")]
+    assert carriers == ["user"] + ["tool"] * 6, (
+        "sent after a tool result as its own message, it makes the model misjudge"
+    )
 
 
 @pytest.mark.asyncio
@@ -3933,7 +3965,7 @@ async def test_action_step_budget_no_extension_without_page_change_evidence(
     async def page_probe() -> str:
         return f"https://page.test/?q=try|{len(actions)}|document-1"
 
-    tool = ToolSpec(tool_name, tool_name, {"type": "object", "properties": {}}, handler, billable=True)
+    tool = ToolSpec(tool_name, tool_name, {"type": "object"}, handler, billable=True)
     with capture_logs() as logs:
         outcome, _ = await _run(
             script,
@@ -3969,16 +4001,14 @@ async def test_action_step_budget_extension_repeats_but_is_bounded_at_a_multiple
         picked = args["selector"] == option
         return ToolResult.ok("clicked", data={PICKED_OPTION_DATA_KEY: "No"} if picked else {"menu_note": "listed"})
 
-    click = ToolSpec("click", "click", {"type": "object", "properties": {}}, click_handler, billable=True)
+    click = ToolSpec("click", "click", {"type": "object"}, click_handler, billable=True)
     type_text = _recording_tool("type", actions, billable=True)
 
     async def no_match_handler(args: dict[str, Any]) -> ToolResult:
         actions.append(("select_combobox", args))
         return ToolResult.error("no option matches; the list is open", error_class="list_no_match")
 
-    combobox = ToolSpec(
-        "select_combobox", "pick", {"type": "object", "properties": {}}, no_match_handler, billable=True
-    )
+    combobox = ToolSpec("select_combobox", "pick", {"type": "object"}, no_match_handler, billable=True)
     observe = _perception_tool("observe", [f"page {i}" for i in range(1, 20)])
     script: list[list[tuple[str, dict[str, Any]]]] = []
     for i in range(14):
@@ -4162,14 +4192,14 @@ async def test_action_step_budget_extension_recovers_after_an_early_stall_window
     click = ToolSpec(
         name="click",
         description="c",
-        parameters={"type": "object", "properties": {}},
+        parameters={"type": "object"},
         handler=plain_handler,
         billable=True,
     )
     click_transition = ToolSpec(
         name="click_transition",
         description="c",
-        parameters={"type": "object", "properties": {}},
+        parameters={"type": "object"},
         handler=transition_handler,
         billable=True,
     )
@@ -4220,7 +4250,7 @@ async def test_action_step_budget_extension_not_granted_on_pre_reload_evidence()
     click = ToolSpec(
         name="click",
         description="c",
-        parameters={"type": "object", "properties": {}},
+        parameters={"type": "object"},
         handler=click_handler,
         billable=True,
     )
@@ -4267,12 +4297,13 @@ async def test_action_step_budget_extension_respects_workflow_run_ceiling() -> N
         [("click", {"selector": "#c"})],
     ]
     with capture_logs() as logs:
-        outcome, _ = await _run(
+        outcome, caller = await _run(
             script,
             [observe, click, make_finish_tool()],
             max_action_steps=2,
             max_action_steps_ceiling=2,
             max_turns=20,
+            deadline_seconds=600,
         )
     assert outcome.status == "budget_exhausted"
     # Deliberate contract change: the refused-extension step-cap exit grants one final observed
@@ -4282,6 +4313,10 @@ async def test_action_step_budget_extension_respects_workflow_run_ceiling() -> N
     assert len(clicks) == 2
     refused = [entry for entry in logs if entry["event"] == ACTION_BUDGET_EXTENSION_REFUSED_EVENT]
     assert refused and refused[0]["gate_reason"] == "hard_step_ceiling"
+    lines = _limits_lines(caller)
+    # The final turn gets the budget notice instead.
+    assert len(lines) == caller.calls - 1
+    assert all("of at most 2. Time" in line and "of 600 seconds" in line for line in lines)
 
 
 @pytest.mark.asyncio
@@ -4331,7 +4366,7 @@ def _click_then(first: ToolResult | ToolRefusal, sink: list[tuple[str, dict[str,
     return ToolSpec(
         name="click",
         description="click",
-        parameters={"type": "object", "properties": {}},
+        parameters={"type": "object"},
         handler=handler,
         billable=True,
     )
@@ -4427,9 +4462,7 @@ async def test_an_atomic_block_that_is_refused_forever_ends_after_the_grace_with
             data={"page_state_changed": True},
         )
 
-    click = ToolSpec(
-        name="click", description="c", parameters={"type": "object", "properties": {}}, handler=handler, billable=True
-    )
+    click = ToolSpec(name="click", description="c", parameters={"type": "object"}, handler=handler, billable=True)
     script = [[("click", {"n": i})] for i in range(30)]
     outcome, _ = await _run(
         script, [click, make_finish_tool()], max_action_steps=1, max_action_steps_ceiling=1, max_turns=40
@@ -4451,9 +4484,7 @@ async def test_action_step_budget_extension_not_laundered_by_same_url_reload() -
     async def nav_handler(args: dict[str, Any]) -> ToolResult:
         return ToolResult.ok("navigated", data={"page_state_changed": True, "same_url_reload": True})
 
-    navigate = ToolSpec(
-        name="navigate", description="n", parameters={"type": "object", "properties": {}}, handler=nav_handler
-    )
+    navigate = ToolSpec(name="navigate", description="n", parameters={"type": "object"}, handler=nav_handler)
     script = [
         [("click", {"selector": "#a"})],
         [("click", {"selector": "#b"})],  # cap
@@ -4528,18 +4559,14 @@ async def test_action_step_budget_extension_not_stamped_by_nav_revisit() -> None
     async def nav_handler(args: dict[str, Any]) -> ToolResult:
         return ToolResult.ok("navigated", data={"page_state_changed": True, "nav_revisit": True})
 
-    navigate = ToolSpec(
-        name="navigate", description="n", parameters={"type": "object", "properties": {}}, handler=nav_handler
-    )
+    navigate = ToolSpec(name="navigate", description="n", parameters={"type": "object"}, handler=nav_handler)
     fresh_nav_calls: list[None] = []
 
     async def fresh_nav_handler(args: dict[str, Any]) -> ToolResult:
         fresh_nav_calls.append(None)
         return ToolResult.ok("navigated", data={"page_state_changed": True})
 
-    fresh_navigate = ToolSpec(
-        name="goto", description="n", parameters={"type": "object", "properties": {}}, handler=fresh_nav_handler
-    )
+    fresh_navigate = ToolSpec(name="goto", description="n", parameters={"type": "object"}, handler=fresh_nav_handler)
     # The real two-hop shape: the A->B hop stamps genuine fresh-page evidence, then the B->A
     # revisit must CLEAR it — navigation is non-billable, so the action-round clock never advances
     # and a surviving stamp would stay maximally recent forever.
@@ -4576,9 +4603,7 @@ async def test_action_step_budget_extension_not_laundered_by_post_reload_observe
     async def nav_handler(args: dict[str, Any]) -> ToolResult:
         return ToolResult.ok("navigated", data={"page_state_changed": True, "same_url_reload": True})
 
-    navigate = ToolSpec(
-        name="navigate", description="n", parameters={"type": "object", "properties": {}}, handler=nav_handler
-    )
+    navigate = ToolSpec(name="navigate", description="n", parameters={"type": "object"}, handler=nav_handler)
     script = [
         [("observe", {})],
         [("click", {"selector": "#a"})],
@@ -4616,7 +4641,7 @@ async def test_action_step_budget_extension_not_stamped_by_url_only_transitions(
     click = ToolSpec(
         name="click",
         description="c",
-        parameters={"type": "object", "properties": {}},
+        parameters={"type": "object"},
         handler=push_state_click,
         billable=True,
     )
@@ -4876,7 +4901,7 @@ async def test_page_state_stall_not_defeated_by_url_only_transitions() -> None:
     click = ToolSpec(
         name="click",
         description="c",
-        parameters={"type": "object", "properties": {}},
+        parameters={"type": "object"},
         handler=push_state_click,
         billable=True,
     )
@@ -4912,7 +4937,7 @@ async def test_page_state_stall_resets_when_new_downloads_land() -> None:
     click = ToolSpec(
         name="click",
         description="c",
-        parameters={"type": "object", "properties": {}},
+        parameters={"type": "object"},
         handler=download_click,
         billable=True,
     )
@@ -5014,6 +5039,7 @@ async def test_extension_releases_a_final_turn_granted_by_a_guard_it_just_raised
         )
     released = [entry for entry in logs if entry["event"] == FINAL_TURN_RELEASED_EVENT]
     assert [entry["cap"] for entry in released] == ["max_tokens (135) reached"]
+    assert all("of at most 12." in line for line in _limits_lines(caller)), "showed a limit the run went on to pass"
     assert outcome.cap_trip != "max_tokens (135) reached", "died on a budget the grant had relieved"
     # Releasing the counter is only half of it: the model was TOLD it was on its final turn, and that
     # message rides the transcript forever. Left standing it steers the model to wrap up early, which
@@ -5224,7 +5250,7 @@ async def test_an_action_that_failed_before_counts_as_new_when_it_first_succeeds
     type_tool = ToolSpec(
         name="type",
         description="type",
-        parameters={"type": "object", "properties": {}},
+        parameters={"type": "object"},
         handler=flaky_type,
         billable=True,
     )
@@ -5969,6 +5995,21 @@ def test_perception_store_elides_superseded_handle_reads_and_names_them() -> Non
     shortened = [m["content"] for m in messages if m.get("role") == "tool"][:2]
     assert shortened == [f"{elided}\n{PAGE_TEXT_LINE}{row}", f"{elided}\n{EARLIER_PAGE_TEXTS_LINE}"]
 
+    # An extraction block answers with what it read: rows that are links stay until the budget is spent.
+    store, messages = _PerceptionStore(retain_chars_high=10_000, keeps_observes=True), []
+    for turn in range(1, 5):
+        page = f"url=https://portal.test/jobs title='Jobs'\n{PAGE_TEXT_LINE}'Page {turn}'\nref=7 a 'Job {turn} {'j' * 3_000}'"
+        _store_round(store, messages, turn, [("observe", "{}", page)])
+        store.compact(messages)
+        if turn == 3:
+            assert all(f"ref=7 a 'Job {n} " in messages[2 * n - 1]["content"] for n in (1, 2))
+    _store_round(store, messages, 5, [("observe", "{}", "url=https://portal.test/jobs title='Jobs'")])
+    _store_round(store, messages, 6, [])
+    store.compact(messages)
+    shown = [m["content"] for m in messages if m.get("role") == "tool"]
+    assert [f"Job {n} " in shown[n - 1] for n in range(1, 5)] == [False, False, False, True]
+    assert shown[0] == f"{elided}\n{PAGE_TEXT_LINE}'Page 1'"
+
 
 def test_perception_store_keeps_unread_latest_round() -> None:
     # A single turn can batch several perception calls; compaction runs before the model reads them, so
@@ -6476,9 +6517,7 @@ def _perception_tool(name: str, contents: str | list[str]) -> ToolSpec:
         calls["n"] += 1
         return ToolResult.ok(content)
 
-    return ToolSpec(
-        name=name, description=name, parameters={"type": "object", "properties": {}}, handler=handler, compactable=True
-    )
+    return ToolSpec(name=name, description=name, parameters={"type": "object"}, handler=handler, compactable=True)
 
 
 def _observe_with_alternating_screenshot_lines(body: str) -> ToolSpec:
@@ -6648,9 +6687,7 @@ def _billable_tool(
         sink.append((name, args))
         return ToolResult.ok(f"{name} done", data=data)
 
-    return ToolSpec(
-        name=name, description=name, parameters={"type": "object", "properties": {}}, handler=handler, billable=True
-    )
+    return ToolSpec(name=name, description=name, parameters={"type": "object"}, handler=handler, billable=True)
 
 
 _REJECTION_OBSERVE = "url=x text: 'We couldn't submit your application. Please submit your application again.'"
@@ -6931,7 +6968,7 @@ async def test_interleaved_changing_probe_draws_no_unchanged_page_warning() -> N
     probe = ToolSpec(
         name="get_html",
         description="g",
-        parameters={"type": "object", "properties": {}},
+        parameters={"type": "object"},
         handler=handler,
         compactable=True,
     )
@@ -6958,7 +6995,7 @@ async def test_frozen_observe_with_a_ticking_sibling_probe_is_still_warned() -> 
     sibling = ToolSpec(
         name="get_html",
         description="g",
-        parameters={"type": "object", "properties": {}},
+        parameters={"type": "object"},
         handler=ticking,
         compactable=True,
     )
@@ -6983,7 +7020,7 @@ async def test_double_reading_many_regions_is_neither_a_stall_nor_a_disarmed_def
     probe = ToolSpec(
         name="get_html",
         description="g",
-        parameters={"type": "object", "properties": {}},
+        parameters={"type": "object"},
         handler=handler,
         compactable=True,
     )
@@ -7054,7 +7091,7 @@ async def test_one_warning_per_stall_not_one_per_probe() -> None:
     probe = ToolSpec(
         name="get_html",
         description="g",
-        parameters={"type": "object", "properties": {}},
+        parameters={"type": "object"},
         handler=handler,
         compactable=True,
     )
@@ -7210,9 +7247,7 @@ async def test_navigate_resets_action_counters() -> None:
     async def nav_handler(args: dict[str, Any]) -> ToolResult:
         return ToolResult.ok("navigated", data={"page_state_changed": True})
 
-    nav = ToolSpec(
-        name="navigate", description="n", parameters={"type": "object", "properties": {}}, handler=nav_handler
-    )
+    nav = ToolSpec(name="navigate", description="n", parameters={"type": "object"}, handler=nav_handler)
     clicks: list[tuple[str, dict[str, Any]]] = []
     script = (
         [[("click", {"selector": "#submit"})] for _ in range(5)]
@@ -7244,7 +7279,7 @@ def _recordable_navigate(sink: list[tuple[str, dict[str, Any]]], *, outcome: dic
     return ToolSpec(
         name="navigate",
         description="n",
-        parameters={"type": "object", "properties": {}},
+        parameters={"type": "object"},
         handler=handler,
         recordable=True,
     )
@@ -7955,17 +7990,17 @@ async def test_an_unseen_submission_is_held_once_before_the_verdict_stands(
     if response == "covered":
         submissions.deliver(ago=5.0)
 
-    async def verification_blocker(status: str) -> None:
-        if submissions.records:
-            return
+    async def click(args: dict[str, Any]) -> ToolResult:
         if response in ("delivered", "no_headroom"):
             submissions.deliver()
         elif response == "rejected":
             submissions.deliver(outcome=SubmissionOutcome.REJECTED_BY_SITE)
         if response == "no_headroom":
             activity.final_turn_active = True
+        return ToolResult.ok("click done")
 
-    tools = _submission_tools(submissions, activity, verification_blocker=verification_blocker)
+    tools = _submission_tools(submissions, activity)
+    tools[0].handler = click
     script = [
         [("observe", {})],
         [("click", {"selector": "#submit"})],
@@ -8477,8 +8512,8 @@ async def test_typed_rejection_retry_without_headroom_only_logs() -> None:
     async def reload_page() -> None:
         reloads.append(None)
 
-    # The retry is a refill and a resubmit, so it is funded like the give-up hold, not like a re-observe.
-    deadline = {"deadline_at": time.monotonic() + VERIFICATION_GIVEUP_MIN_DEADLINE_HEADROOM_SECONDS - 10}
+    # The retry is a refill and a resubmit, so it needs more headroom than a re-observe.
+    deadline = {"deadline_at": time.monotonic() + SUBMISSION_RETRY_MIN_DEADLINE_HEADROOM_SECONDS - 10}
     for limit, finish_kwargs in (
         ({"max_turns": 4}, None),
         ({"max_action_steps": 1}, None),
@@ -8641,26 +8676,6 @@ async def test_justification_hold_does_not_stack_on_the_typed_rejection_or_failu
     assert (outcome.status, outcome.reason, outcome.turns) == ("terminated", "the site refused it", 4)
     assert [e["event"] for e in logs].count("taskv3 finish failure deferred for evidence") == 1
     assert [(e["event"], e["cause"]) for e in _justify_events(logs)] == [(_JUSTIFY_WOULD_HOLD, "other_hold")]
-
-
-@pytest.mark.asyncio
-async def test_a_verification_blocker_give_up_hold_comes_first() -> None:
-    waits = {"n": 0}
-
-    async def verification_blocker(status: str) -> str | None:
-        if status != "completed" and waits["n"] == 0:
-            waits["n"] += 1
-            return "still waiting for the sign-in link"
-        return None
-
-    activity = ActivityRecency()
-    script = [[("finish", {"status": "terminated", "reason": f"r{i}"})] for i in (1, 2, 3)]
-    outcome, _ = await _run(
-        script, _justify_tools(activity, verification_blocker=verification_blocker), activity=activity
-    )
-    finishes = _finish_results(outcome)
-    assert finishes[:2] == ["still waiting for the sign-in link", loop_module.JUSTIFY_HOLD_MESSAGE]
-    assert (outcome.status, outcome.reason) == ("terminated", "r3")
 
 
 @pytest.mark.asyncio
@@ -9278,7 +9293,7 @@ async def test_pre_batch_fingerprint_sample_is_bounded_by_an_already_elapsed_dea
         ToolSpec(
             name="click",
             description="click",
-            parameters={"type": "object", "properties": {}},
+            parameters={"type": "object"},
             handler=click_handler,
             billable=True,
         ),
@@ -9763,7 +9778,7 @@ async def test_every_tool_streak_is_warned_about_exactly_once(seed: int) -> None
     probe = ToolSpec(
         name="get_html",
         description="g",
-        parameters={"type": "object", "properties": {}},
+        parameters={"type": "object"},
         handler=handler,
         compactable=True,
     )
@@ -10068,7 +10083,7 @@ async def test_on_pre_action_fires_before_dispatch_only_for_submit_shaped_action
             events.append(f"run:{name}")
             return ToolResult.ok("ok")
 
-        spec = ToolSpec(name=name, description=name, parameters={"type": "object", "properties": {}}, handler=handler)
+        spec = ToolSpec(name=name, description=name, parameters={"type": "object"}, handler=handler)
         spec.billable = name != "observe"
         return spec
 
@@ -10418,9 +10433,9 @@ def test_canonicalization_normalizes_only_engine_minted_marker_values() -> None:
     assert _canonical_perception_content('<a data-tv3="decoy">x</a>') != _canonical_perception_content(
         '<a data-tv3="other">x</a>'
     )
-    # The positional menu markers are stable on a frozen page and stay significant.
-    assert _canonical_perception_content('[[data-tv3-menu="2"]] row') != _canonical_perception_content(
-        '[[data-tv3-menu="3"]] row'
+    # A menu row's number is a handle too: a frozen page's rows can get new numbers when they are listed again.
+    assert _canonical_perception_content('<li data-tv3-menu="2">row</li>') == _canonical_perception_content(
+        '<li data-tv3-menu="7">row</li>'
     )
 
 
@@ -10664,15 +10679,23 @@ async def test_a_completed_finish_with_no_file_and_unsaved_downloads_is_handed_b
         assert reads == []
 
 
+@pytest.mark.parametrize(
+    ("failed_block_code", "last_turn"),
+    [("", False), ('return {"order": "{{ order }}"}', False), ('return {"order": "{{ order }}"}', True)],
+    ids=["pending_marker", "code", "code_on_the_last_turn"],
+)
 @pytest.mark.asyncio
-async def test_a_held_finish_leaves_download_failures_and_files_for_the_accepted_finish() -> None:
+async def test_a_held_finish_leaves_download_failures_and_files_for_the_accepted_finish(
+    failed_block_code: str, last_turn: bool
+) -> None:
+    activity = ActivityRecency(final_turn_active=last_turn)
     facts = DownloadFailureFacts()
     facts.add("Request failed: POST /api/export returned HTTP 503", repeat=True)
-    holds = iter(["the verification code never arrived"])
+    holds = iter([] if failed_block_code else ["Submitting..."])
     landed = ["guide.txt"]
     recorded: list[list[str]] = []
 
-    async def verification_blocker(_status: str) -> str | None:
+    async def pending(_selector: str) -> str | None:
         return next(holds, None)
 
     async def settle(_staged: frozenset[str]) -> str | None:
@@ -10691,12 +10714,26 @@ async def test_a_held_finish_leaves_download_failures_and_files_for_the_accepted
         [[finish], [("click", {})], [finish]],
         [
             click_tool,
-            make_finish_tool(verification_blocker=verification_blocker, download_facts=facts, download_settle=settle),
+            make_finish_tool(
+                pending_marker=pending,
+                submit_watch=SubmitWatch(selector="#submit"),
+                download_facts=facts,
+                download_settle=settle,
+                failed_block_code=failed_block_code,
+                activity=activity,
+            ),
         ],
+        activity=activity,
     )
 
     finishes = [m["content"] for m in outcome.messages if m.get("role") == "tool" and m.get("name") == "finish"]
+    assert outcome.status == "completed"
+    if last_turn:
+        assert len(finishes) == 1 and "HTTP 503" in finishes[0]
+        assert recorded == [["guide.txt"]]
+        return
     assert len(finishes) == 2
+    assert failed_block_code in finishes[0]
     assert "HTTP 503" not in finishes[0] and "HTTP 503" in finishes[1]
     # The settle finalizes the block's files, so it runs once, for the finish that ends the block.
     assert recorded == [["guide.txt", "invoice.txt"]]
@@ -10712,9 +10749,7 @@ async def test_finish_shows_at_most_the_capped_download_failures() -> None:
             facts.add(f"Request failed: GET /api/{args['batch']}{i} returned HTTP 503", repeat=True)
         return ToolResult.ok("clicked")
 
-    click_tool = ToolSpec(
-        name="click", description="click", parameters={"type": "object", "properties": {}}, handler=click
-    )
+    click_tool = ToolSpec(name="click", description="click", parameters={"type": "object"}, handler=click)
     script = [
         [("click", {"batch": "a"})],
         [("finish", {"status": "completed", "reason": "done"})],
@@ -11467,7 +11502,7 @@ def _refresh_signaling_click(sink: list[tuple[str, dict[str, Any]]]) -> ToolSpec
     return ToolSpec(
         name="click",
         description="click",
-        parameters={"type": "object", "properties": {}},
+        parameters={"type": "object"},
         handler=handler,
         billable=True,
     )
@@ -12555,9 +12590,7 @@ def _error_billable_tool(name: str, sink: list[tuple[str, dict[str, Any]]]) -> T
         sink.append((name, args))
         return ToolResult.error(f"{name} refused")
 
-    return ToolSpec(
-        name=name, description=name, parameters={"type": "object", "properties": {}}, handler=handler, billable=True
-    )
+    return ToolSpec(name=name, description=name, parameters={"type": "object"}, handler=handler, billable=True)
 
 
 @pytest.mark.asyncio
@@ -12736,9 +12769,7 @@ async def test_canonical_loop_event_suppressed_when_the_completing_touch_progres
             return ToolResult.error("fill refused")
         return ToolResult.ok("fill landed", data={"page_state_changed": True})
 
-    fill = ToolSpec(
-        name="fill", description="fill", parameters={"type": "object", "properties": {}}, handler=handler, billable=True
-    )
+    fill = ToolSpec(name="fill", description="fill", parameters={"type": "object"}, handler=handler, billable=True)
     script = [
         [("fill", {"selector": "#code", "value": "a"})],
         [("fill", {"selector": "#code", "value": "b"})],
@@ -12863,7 +12894,7 @@ async def test_canonical_loop_absorbs_movement_in_a_terminal_batch_before_emitti
     click = ToolSpec(
         name="click",
         description="click",
-        parameters={"type": "object", "properties": {}},
+        parameters={"type": "object"},
         handler=handler,
         billable=True,
     )
@@ -13198,122 +13229,6 @@ async def test_a_renumbered_mark_does_not_alias_with_its_pre_renumber_history() 
     assert outcome.status == "failed"
     assert len(touches) == 3
     assert [e for e in logs if e.get("event") == CANONICAL_LOOP_EVENT] == []
-
-
-def _verification_state() -> VerificationState:
-    return VerificationState(
-        task=SimpleNamespace(task_id="tsk_1", organization_id="o_1", workflow_run_id=None)  # type: ignore[arg-type]
-    )
-
-
-def _awaiting_link_state(*, spent: float = 120.0) -> VerificationState:
-    state = _verification_state()
-    state.polling_spent_seconds = spent
-    state.link_wait_since = time.monotonic()
-    return state
-
-
-@pytest.mark.parametrize("status", ["failed", "terminated"])
-@pytest.mark.asyncio
-async def test_a_non_complete_verdict_stands_while_a_code_is_awaited(status: str) -> None:
-    # The model decides from the code statuses it was given; the finish tool does not hold that give-up.
-    state = _verification_state()
-    state.polling_spent_seconds = 120.0
-    state.last_status = "no verification code has arrived yet; about 13.0 minutes of polling time remain."
-    tools = [make_finish_tool(verification_blocker=state.block_finish, activity=ActivityRecency())]
-    script = [[("finish", {"status": status, "reason": "the code never arrived"})]]
-    outcome, caller = await _run(script, tools)
-
-    assert outcome.status == status
-    assert caller.calls == 1
-
-
-@pytest.mark.parametrize("status", ["failed", "terminated"])
-@pytest.mark.asyncio
-async def test_a_give_up_while_a_sign_in_link_is_awaited_is_held_once_then_stands(status: str) -> None:
-    state = _awaiting_link_state()
-    tools = [make_finish_tool(verification_blocker=state.block_finish, activity=ActivityRecency())]
-    script = [[("finish", {"status": status, "reason": "the link never arrived"})] for _ in range(4)]
-    outcome, caller = await _run(script, tools)
-
-    finish_messages = [m["content"] for m in outcome.messages if m.get("role") == "tool" and m.get("name") == "finish"]
-    # 900 - 120 = 780s of budget left.
-    assert any("13.0 minutes of sign-in link polling budget remain" in m for m in finish_messages)
-    assert outcome.status == status
-    assert caller.calls == 2
-    assert state.giveup_deferrals == 1
-
-
-@pytest.mark.asyncio
-async def test_a_model_that_polls_for_a_link_minimally_ends_within_the_deferral_cap() -> None:
-    state = _awaiting_link_state(spent=0.0)
-
-    async def _poll(args: dict[str, Any]) -> ToolResult:
-        state.polling_spent_seconds += 10.0
-        state.link_wait_since = time.monotonic()
-        return ToolResult.error("no sign-in link available yet")
-
-    tools = [
-        ToolSpec(name="open_verification_link", description="poll", parameters={"type": "object"}, handler=_poll),
-        make_finish_tool(verification_blocker=state.block_finish, activity=ActivityRecency()),
-    ]
-    script: list[list[tuple[str, dict[str, Any]]]] = []
-    for _ in range(15):
-        script.append([("open_verification_link", {})])
-        script.append([("finish", {"status": "failed", "reason": "no link"})])
-    outcome, _ = await _run(script, tools, max_turns=60, max_tool_calls=200)
-
-    assert outcome.status == "failed"
-    assert state.giveup_deferrals == _MAX_GIVEUP_DEFERRALS
-    assert state.remaining_budget_seconds > 800.0
-
-
-@pytest.mark.asyncio
-async def test_a_link_give_up_is_not_held_without_the_deadline_headroom_to_fund_a_poll_slice() -> None:
-    state = _awaiting_link_state()
-    tools = [
-        make_finish_tool(
-            verification_blocker=state.block_finish,
-            activity=ActivityRecency(),
-            deadline_at=time.monotonic() + (VERIFICATION_GIVEUP_MIN_DEADLINE_HEADROOM_SECONDS - 5.0),
-        )
-    ]
-    script = [[("finish", {"status": "failed", "reason": "no link"})]]
-    outcome, caller = await _run(script, tools)
-
-    assert outcome.status == "failed"
-    assert caller.calls == 1
-    assert state.giveup_deferrals == 0
-
-
-@pytest.mark.asyncio
-async def test_a_completed_verdict_after_a_failed_code_source_stands() -> None:
-    state = _verification_state()
-    state.arm(VerificationFailure.NO_CODE_TWICE, "get_verification_code")
-    state.arm(VerificationFailure.BUDGET_EXHAUSTED, "get_verification_code")
-    tools = [make_finish_tool(verification_blocker=state.block_finish, activity=ActivityRecency())]
-    script = [[("finish", {"status": "completed", "reason": "signed in"})]]
-    outcome, caller = await _run(script, tools)
-
-    assert outcome.status == "completed"
-    assert caller.calls == 1
-
-
-@pytest.mark.asyncio
-async def test_a_completion_refused_after_a_failed_sign_in_link_still_escapes_via_failed() -> None:
-    state = _verification_state()
-    state.arm(VerificationFailure.NO_LINK_TWICE, "open_verification_link")
-    tools = [make_finish_tool(verification_blocker=state.block_finish, activity=ActivityRecency())]
-    script = [
-        [("finish", {"status": "completed", "reason": "signed in"})],
-        [("finish", {"status": "failed", "reason": "the link never arrived"})],
-    ]
-    outcome, caller = await _run(script, tools)
-
-    finish_messages = [m["content"] for m in outcome.messages if m.get("role") == "tool" and m.get("name") == "finish"]
-    assert any("the sign-in link step never completed" in m for m in finish_messages)
-    assert outcome.status == "failed"
-    assert caller.calls == 2
 
 
 @pytest.mark.asyncio
@@ -13693,8 +13608,10 @@ def test_the_understood_tools_keep_their_existing_submit_verdicts() -> None:
     assert _arms_failure_evidence("download", {}, True) is False
     assert _may_submit("press_key", {"key": "Enter"}) is True
     assert _may_submit("type", {"text": "x", "press_enter": True}) is True
+    assert _may_submit("press_outside", {"selector": "#a", "press_layer": "k3x9f2"}) is True
 
     for tool, args in (
+        ("press_outside", {"selector": "#a", "close_dialog": True}),
         ("type", {"text": "x"}),
         ("press_key", {"key": "Tab"}),
         ("hover", {}),
@@ -13733,7 +13650,7 @@ async def test_a_round_carries_billability_from_the_spec_not_from_a_name_list() 
     async def handler(args: dict[str, Any]) -> ToolResult:
         return ToolResult.ok("done")
 
-    novel = ToolSpec("execute_python", "run python", {"type": "object", "properties": {}}, handler, billable=True)
+    novel = ToolSpec("execute_python", "run python", {"type": "object"}, handler, billable=True)
     caller = _ScriptedCaller(
         [
             [("execute_python", {"code": "pass"})],
@@ -14601,10 +14518,9 @@ def test_canonicalization_drops_a_windowed_reads_own_cut_notice_and_head_fragmen
 
 
 @pytest.mark.asyncio
-async def test_loop_undeclared_argument_cannot_split_an_argumentless_tools_key() -> None:
-    # A tool's result can depend on an argument it DECLARES and on nothing else, and the specs are not
-    # emitted strict — so a provider adding one to `look` must not make two calls look like distinct
-    # reads. For `look` that is not merely wasted context: each call disposes the old handles, clears
+async def test_loop_no_argument_can_split_the_key_of_a_tool_that_issues_handles() -> None:
+    # Neither an argument the tool declares nor one a provider adds (the specs are not emitted strict) may keep two
+    # snapshots. For `look` that is not merely wasted context: each call disposes the old handles, clears
     # the mark manifest and renumbers, so a retained older legend addresses controls that have moved,
     # and a click following it acts on the wrong one. It fails open, because the stale legend looks
     # valid. Exactly one look snapshot survives, whatever arrives on the call.
@@ -14615,40 +14531,57 @@ async def test_loop_undeclared_argument_cannot_split_an_argumentless_tools_key()
         calls["n"] += 1
         return ToolResult.ok(f"LEGEND {calls['n']} " + "x" * 300)
 
-    spec = ToolSpec(name="look", description="look", parameters={"type": "object", "properties": {}}, handler=handler)
+    parameters = {"type": "object", "properties": {"wide": {"type": "boolean"}}}
+    spec = ToolSpec(name="look", description="look", parameters=parameters, handler=handler)
     spec.compactable = True
     spec.issues_handles = True
     script = [
         [("look", {})],
         [("look", {"reason": "checking the form"})],
-        [("look", {"reason": "checking again"})],
+        [("look", {"wide": True})],
+        [("look", {})],
         [("finish", {"status": "completed", "reason": "ok"})],
     ]
     outcome, _ = await _run(script, [spec, make_finish_tool()])
     assert outcome.status == "completed"
     looks = [m["content"] for m in outcome.messages if m.get("role") == "tool" and m.get("name") == "look"]
-    assert len(looks) == 3
+    assert len(looks) == 4
     assert len([lk for lk in looks if lk.startswith("LEGEND ")]) == 1, [lk[:30] for lk in looks]
 
 
-def test_declared_args_key_ignores_what_the_spec_does_not_declare() -> None:
-    from skyvern.forge.taskv3.loop import _declared_args_key
+@pytest.mark.asyncio
+async def test_an_undeclared_argument_leaves_the_stored_call_and_the_result_says_so() -> None:
+    """Bug: a page list that the model made up stays in its `observe` call, and it clicks by that list's numbers."""
+    received: list[dict[str, Any]] = []
 
-    argumentless = ToolSpec(
-        name="observe", description="o", parameters={"type": "object", "properties": {}}, handler=make_finish_tool
-    )
-    assert _declared_args_key(argumentless, {}) == _declared_args_key(argumentless, {"reason": "why"})
+    async def observe(args: dict[str, Any]) -> ToolResult:
+        received.append(dict(args))
+        return ToolResult.ok("ref=6 a 'Contact us'\nref=11 a 'Open'")
 
-    reading = ToolSpec(
-        name="get_html",
-        description="g",
-        parameters={"type": "object", "properties": {"selector": {}, "offset": {}}},
-        handler=make_finish_tool,
-    )
-    # Declared arguments still separate genuinely different reads — the whole point of the key.
-    assert _declared_args_key(reading, {"offset": 0}) != _declared_args_key(reading, {"offset": 20000})
-    # ...and an undeclared one rides along without changing the read's identity.
-    assert _declared_args_key(reading, {"selector": "#a"}) == _declared_args_key(reading, {"selector": "#a", "z": 1})
+    async def click(args: dict[str, Any]) -> ToolResult:
+        received.append(dict(args))
+        return ToolResult.ok("clicked")
+
+    observe_spec = ToolSpec("observe", "o", {"type": "object", "properties": {}}, observe)
+    observe_spec.compactable = observe_spec.issues_handles = True
+    click_spec = ToolSpec("click", "c", {"type": "object", "properties": {"selector": {"type": "string"}}}, click)
+    script = [
+        [("observe", {"elements": [{"ref": "6", "label": "Open"}]})],
+        [("click", {"selector": "ref=11", "force": True})],
+        [("finish", {"status": "completed", "reason": "ok", "rows": ["a"]})],
+        [("finish", {"status": "completed", "reason": "ok", "extracted_output": ["a"]})],
+    ]
+    outcome, _ = await _run(script, [observe_spec, click_spec, make_finish_tool(extraction_requested=True)])
+
+    assert received == [{}, {"selector": "ref=11"}]
+    calls = [call["function"] for m in outcome.messages for call in m.get("tool_calls") or []]
+    assert [json.loads(call["arguments"]) for call in calls[:2]] == received
+    observed, clicked = (m["content"].split("\n") for m in outcome.messages if m.get("name") in ("observe", "click"))
+    assert observed[:2] == ["ref=6 a 'Contact us'", "ref=11 a 'Open'"]
+    assert observed[2].startswith("note: ") and '"elements"' in observed[2]
+    assert clicked[1].startswith("note: ") and '"force"' in clicked[1]
+    # Output under a wrong name stays in the refused `finish`: it can be the only copy left of what the run read.
+    assert json.loads(calls[2]["arguments"])["rows"] == ["a"]
 
 
 @pytest.mark.asyncio
@@ -14770,7 +14703,7 @@ def _url_changing_tool(name: str, sink: list[tuple[str, dict[str, Any]]]) -> Too
     return ToolSpec(
         name=name,
         description=name,
-        parameters={"type": "object", "properties": {}},
+        parameters={"type": "object"},
         handler=handler,
         recordable=name == "navigate",
         engages_page=name == "open_verification_link",
@@ -14880,7 +14813,7 @@ async def test_a_typing_reach_fact_rides_only_the_call_that_recorded_it() -> Non
     type_tool = ToolSpec(
         name="type",
         description="type",
-        parameters={"type": "object", "properties": {}},
+        parameters={"type": "object"},
         handler=probing_type,
         billable=True,
     )
@@ -14914,7 +14847,7 @@ async def test_the_resubmit_refusal_counts_the_charges_whose_call_failed() -> No
     click = ToolSpec(
         name="click",
         description="click",
-        parameters={"type": "object", "properties": {}},
+        parameters={"type": "object"},
         handler=stale_click,
         billable=True,
     )
@@ -14936,21 +14869,29 @@ async def test_the_resubmit_refusal_counts_the_charges_whose_call_failed() -> No
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize(
-    "password", [_PASSWORD, "new_account_password_cafe0001"], ids=["stored", "made-by-an-earlier-block"]
+    ("password", "submit"),
+    [
+        (_PASSWORD, ("click", {"selector": "ref=10"})),
+        ("new_account_password_cafe0001", ("click", {"selector": "ref=10"})),
+        (_PASSWORD, (TELL_PAGE_TOOL_NAME, {})),
+    ],
+    ids=["stored", "made-by-an-earlier-block", "sent-by-the-captcha-function"],
 )
-async def test_a_credential_runs_out_of_budget_even_from_a_new_field(password: str) -> None:
+async def test_a_credential_runs_out_of_budget_even_from_a_new_field(
+    password: str, submit: tuple[str, dict[str, Any]]
+) -> None:
     # The live three-submit signature: the page re-renders after each rejection, so every retry
     # enters the SAME credential at a DIFFERENT ref. A field-keyed rule misses all of them.
     # The budget lets the first retry through and stops the runaway at the third submission.
     calls: list[tuple[str, dict[str, Any]]] = []
-    tools = [_billable_tool("type", calls), _billable_tool("click", calls), make_finish_tool()]
+    tools = [_billable_tool(name, calls) for name in ("type", "click", TELL_PAGE_TOOL_NAME)] + [make_finish_tool()]
     script = [
         [("type", {"selector": "ref=1", "text": _USERNAME})],
         [("click", {"selector": "ref=2"})],
         [("type", {"selector": "ref=8", "text": password})],
-        [("click", {"selector": "ref=10"})],
+        [submit],
         [("type", {"selector": "ref=15", "text": password})],
-        [("click", {"selector": "ref=17"})],
+        [submit],
         [("type", {"selector": "ref=22", "text": password})],
         [("click", {"selector": "ref=24"})],
         [("finish", {"status": "failed", "reason": "the site rejected the credential"})],
@@ -15403,17 +15344,22 @@ async def test_a_mutation_batched_behind_an_accepted_verdict_never_dispatches() 
 
 @pytest.mark.asyncio
 async def test_hold_gate_snapshot_records_the_verdict_after_a_refused_completion() -> None:
-    # A zero-action finish(completed) refused by a gate above -- here the verification blocker -- is
+    # A zero-action finish(completed) refused by a gate above -- here the pending-submit hold -- is
     # followed by finish(failed); the snapshot records that failed verdict, not the refused completion.
     activity = ActivityRecency()
     fingerprint, _ = _fingerprint_seq(["fp"])
 
-    async def verification_blocker(status: str) -> str | None:
-        return "the verification code was never entered" if status == "completed" else None
+    async def pending(_selector: str) -> str | None:
+        return "Submitting..."
 
     tools = [
         _perception_tool("observe", _REJECTION_OBSERVE),
-        make_finish_tool(page_fingerprint=fingerprint, activity=activity, verification_blocker=verification_blocker),
+        make_finish_tool(
+            page_fingerprint=fingerprint,
+            activity=activity,
+            pending_marker=pending,
+            submit_watch=SubmitWatch(selector="#submit"),
+        ),
     ]
     script = [
         [("observe", {})],

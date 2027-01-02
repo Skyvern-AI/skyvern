@@ -193,7 +193,7 @@ describe("useWorkflowRunTimelineQuery", () => {
   // execute", or as empty when the run had not written its first block yet.
   it.each([
     ["nothing yet", []],
-    ["a partial timeline", [{ type: "block" }]],
+    ["a partial timeline", [row("first_step", Status.Completed)]],
   ])(
     "re-reads when a mounted run finalizes having read %s",
     async (_label, body) => {

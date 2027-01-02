@@ -4,7 +4,7 @@ import asyncio
 import base64
 import contextlib
 import hashlib
-from collections.abc import Iterator, Mapping
+from collections.abc import Awaitable, Callable, Iterator, Mapping
 from dataclasses import dataclass
 from typing import Any, Literal, NamedTuple, Protocol
 from urllib.parse import urlsplit
@@ -153,7 +153,7 @@ async def read_certificate_state(page: Page) -> dict[str, Any]:
     return {}
 
 
-async def _history_entry(page: Page) -> tuple[int, str] | None:
+async def history_entry(page: Page) -> tuple[int, str] | None:
     for attempt in range(2):
         session = None
         try:
@@ -316,7 +316,7 @@ async def _prepare_reload(
         _warn("Cannot renew the browser exit", error)
         return "no_new_exit"
 
-    current = await _history_entry(page)
+    current = await history_entry(page)
     if current is None:
         return "no_error_page"
     if current[0] != entry[0] or not page.url.startswith("chrome-error:"):
@@ -387,7 +387,7 @@ async def _retry(
         )
 
     # The reload can have been redirected, so the page now refused can be another host's.
-    refused = await _history_entry(page) or refused
+    refused = await history_entry(page) or refused
     second, details = _record(page, refused, await _certificate(page), browser_exit, refusal)
     second.outcome = "refused_again"
     # A certificate that could not be read also counts as alike, but it proves nothing about the site.
@@ -397,9 +397,18 @@ async def _retry(
     return second, None
 
 
-async def goto(page: Page, url: str, *, place: str, timeout: float, **kwargs: Any) -> Response | None:
-    """``page.goto``, plus one reload through another exit when the browser refuses the page's certificate. Raises the
-    first load's error, but the reload's own one when that fails for another reason or starts a file download."""
+async def goto(
+    page: Page,
+    url: str,
+    *,
+    place: str,
+    timeout: float,
+    navigate: Callable[..., Awaitable[Response | None]] | None = None,
+    **kwargs: Any,
+) -> Response | None:
+    """``page.goto``, or the caller's own ``navigate``, plus one reload through another exit when the browser refuses the
+    page's certificate. Raises the first load's error, but the reload's own one when that fails for another reason or
+    starts a file download."""
     previous: Refusal | None = vars(page).get(_REFUSAL_ATTR)
     if previous is not None:
         # It says nothing about this load. It stays on the page, because a download leaves its error page on screen.
@@ -408,12 +417,12 @@ async def goto(page: Page, url: str, *, place: str, timeout: float, **kwargs: An
             previous = None
     with _watch_load(page) as load:
         try:
-            response = await page.goto(url, timeout=timeout, **kwargs)
+            response = await (navigate or page.goto)(url, timeout=timeout, **kwargs)
             vars(page).pop(_REFUSAL_ATTR, None)
         except Exception as error:
             if driver_nav_error_code(str(error)) != CERTIFICATE_REFUSED:
                 raise
-            entry = await _history_entry(page) if await _comes(load.error_page) else None
+            entry = await history_entry(page) if await _comes(load.error_page) else None
             refusal, response = await _retry(
                 page,
                 entry,
@@ -433,7 +442,7 @@ async def reload_refused_page(page: Page, *, place: str, timeout: float | None =
     navigation, also one that was tried again before, and None for any other page."""
     if not page.url.startswith("chrome-error:"):
         return None
-    entry = await _history_entry(page)
+    entry = await history_entry(page)
     if entry is None:
         return None
     refusal: Refusal | None = vars(page).get(_REFUSAL_ATTR)

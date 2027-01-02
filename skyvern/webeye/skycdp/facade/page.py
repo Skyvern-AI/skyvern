@@ -861,14 +861,18 @@ class Page:
         path: str | None = None,
         clip: dict[str, float] | None = None,
         animations: str | None = None,
+        caret: str | None = None,
         **unsupported: Any,
     ) -> bytes:
         """Capture the page, optionally writing it to ``path`` as Playwright does.
 
         ``animations="disabled"`` is accepted and honoured by freezing CSS animations for the
         capture, because callers pass it to stop a spinner from making two screenshots of the same
-        page differ. Anything else unrecognised raises rather than being dropped.
+        page differ. ``caret="initial"`` is accepted because the capture leaves the caret as it is. Anything
+        else unrecognised raises rather than being dropped.
         """
+        if caret not in (None, "initial"):
+            unsupported["caret"] = caret
         if unsupported:
             raise CdpUnsupportedOperation(
                 f"skycdp screenshot does not support {sorted(unsupported)}; it would be ignored silently"

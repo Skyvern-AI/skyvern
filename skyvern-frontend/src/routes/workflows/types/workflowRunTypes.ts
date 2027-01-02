@@ -83,6 +83,20 @@ export type WorkflowRunBlock = {
 
   // agent step block: its calls in run order, the last one possibly still running
   tool_calls?: Array<AgentStepToolCall> | null;
+
+  // by action_id
+  action_details?: Record<
+    string,
+    Pick<
+      ActionsApiResponse,
+      | "opened_site"
+      | "pressed_key"
+      | "wait_seconds"
+      | "file_name"
+      | "target"
+      | "sent_form"
+    >
+  > | null;
 };
 
 export type AgentStepToolCall = {

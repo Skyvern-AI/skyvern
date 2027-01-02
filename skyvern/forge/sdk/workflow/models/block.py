@@ -347,7 +347,13 @@ from skyvern.forge.sdk.workflow.code_block_security import (
     rendering_introduced_security_errors,
     slot_template,
 )
-from skyvern.forge.sdk.workflow.code_block_steps import analyze_code_actions, code_typed_values
+from skyvern.forge.sdk.workflow.code_block_steps import (
+    analyze_code_actions,
+    code_strings,
+    code_typed_values,
+    outputs_its_variables,
+    parse_without_comments,
+)
 from skyvern.forge.sdk.workflow.constants import OUTPUT_PARAMETER_MAX_VALUE_BYTES
 from skyvern.forge.sdk.workflow.context_manager import (
     NON_SECRET_CREDENTIAL_FIELDS,
@@ -466,6 +472,7 @@ from skyvern.forge.sdk.workflow.secret_encryption import (
     is_encrypted_secret,
 )
 from skyvern.forge.sdk.workflow.unsaved_downloads import save_landed_downloads, unsaved_downloads_failure_reason
+from skyvern.forge.taskv3.blank_tab import tab_shows_nothing
 from skyvern.forge.taskv3.goal_composition import (
     CodeExecutedCall,
     CodeProgressRecord,
@@ -3509,6 +3516,10 @@ class BaseTaskBlock(Block):
         while will_retry:
             task_order, task_retry = next_task_order or await self.get_task_order(workflow_run_id, current_retry)
             is_first_task = task_order == 0
+            engine = self.resolve_engine(workflow_run_id)
+            runs_task_v3 = await _runs_task_v3(
+                self, self, engine, run_id=workflow_run_id, organization_id=workflow_run.organization_id
+            )
             try:
                 task, step = await app.agent.create_task_and_step_from_block(
                     task_block=self,
@@ -3517,6 +3528,7 @@ class BaseTaskBlock(Block):
                     workflow_run_context=workflow_run_context,
                     task_order=task_order,
                     task_retry=task_retry,
+                    runs_task_v3=runs_task_v3,
                 )
             except ChildStartRefusedAfterLeaseLoss as refused:
                 # Another server owns the run, so no loop may continue past this block or into another iteration.
@@ -3534,7 +3546,7 @@ class BaseTaskBlock(Block):
                 task_id=task.task_id,
                 organization_id=organization_id,
                 # A retry reuses this row, which a step-engine fallback on the previous attempt relabeled.
-                engine=self.resolve_engine(workflow_run_id).value,
+                engine=engine.value,
             )
             current_running_task = task
             organization = await app.DATABASE.organizations.get_organization(
@@ -3543,8 +3555,6 @@ class BaseTaskBlock(Block):
             if not organization:
                 raise Exception(f"Organization is missing organization_id={workflow_run.organization_id}")
 
-            engine = self.resolve_engine(workflow_run_id)
-            runs_task_v3 = await _runs_task_v3(task, self, engine)
             browser_state: BrowserState | None = None
             navigation: bool | StartUrlDownload | StartUrlSiteError = False
             close_browser_on_completion = browser_session_id is None and not workflow_run.browser_address
@@ -3721,6 +3731,9 @@ class BaseTaskBlock(Block):
                     not self._allow_blank_start
                     and not (self.url and self.url.strip())
                     and working_page.url in ("about:blank", "", ":")
+                    # The task's own URL is set when it inherited an open tab. A session attached after that can
+                    # still show a page written by script.
+                    and not (runs_task_v3 and (task.url.strip() or await tab_shows_nothing(working_page) is False))
                 ):
                     missing_url_exc = MissingStarterUrl(block_label=self.label)
                     LOG.warning(
@@ -6400,6 +6413,12 @@ _EXECUTED_CALL_DESCRIPTION_MAX_CHARS = 160
 _WITHHELD_CALL_DESCRIPTION = "(description withheld)"
 _WITHHELD_KEY = "(key withheld)"
 _WITHHELD_ADDRESS = "(address withheld)"
+_WITHHELD_CODE_LINE = "# (line withheld)"
+_NO_RETURN_CODE_LINE = (
+    "# (this code has no return: its output is every variable that it sets, under its own name, without the block's "
+    "parameters and imports)"
+)
+_FALLBACK_CODE_MAX_TOKENS = 8_000
 _DRIVE_CREDENTIAL_UNAVAILABLE_REASON = "Google Drive credential is not connected or is missing required scopes."
 
 
@@ -6415,6 +6434,26 @@ def _withhold_typed_keys(action: Action, description: str) -> str:
                 else _WITHHELD_CALL_DESCRIPTION
             )
     return description
+
+
+def _with_plain_line_breaks(text: str) -> str:
+    return "\n".join(text.replace("\\r", "\r").replace("\\n", "\n").splitlines()).strip()
+
+
+def _without_white_space(text: str) -> str:
+    return "".join(_with_plain_line_breaks(text).split())
+
+
+def _template_strings(code: str) -> Iterator[tuple[str, int, int]]:
+    """The strings and numbers of each template tag joined, with the tag's first and last line."""
+    text, first = "", 0
+    for token in jinja_sandbox_env.lexer.tokenize(code):
+        if token.type in ("block_begin", "variable_begin"):
+            text, first = "", token.lineno
+        elif token.type in ("string", "integer"):
+            text += str(token.value)
+        elif token.type in ("block_end", "variable_end"):
+            yield text, first, token.lineno
 
 
 _CALL_METHOD = re.compile(r"[A-Za-z_]\w*(?:\.[A-Za-z_]\w*)+")
@@ -8416,6 +8455,8 @@ class CodeBlock(Block):
     _template_roots: frozenset[str] = PrivateAttr(default=frozenset())
     # Large values of the rendered `code` as JSON, by the name that stands for each; the code gets them as inputs.
     _filled_in_values: dict[str, str] = PrivateAttr(default_factory=dict)
+    # `code` before the first rendering put this run's values in it; a second one starts from the filled-in code.
+    _saved_code: str | None = PrivateAttr(default=None)
 
     def validate_code_template(self) -> None:
         masked_code, _ = mask_jinja_in_python_comments(self.code)
@@ -8854,6 +8895,8 @@ async def wrapper({default_args}):
         """Render `code` in place and return its inert-slot reference, rendered from a snapshot of the template
         inputs taken before the real render so a stateful `{% set %}` is not evaluated twice against live data."""
         persisted_code = self.code
+        if self._saved_code is None:
+            self._saved_code = persisted_code
         self._template_roots = referenced_template_roots(persisted_code)
         try:
             reference_context: WorkflowRunContext | None = _template_context_snapshot(workflow_run_context)
@@ -9620,6 +9663,39 @@ async def wrapper({default_args}):
             typed_values.append(CodeTypedValue(line=line, target=target, value=value))
         return tuple(typed_values)
 
+    def _secret_free_code(self, workflow_run_context: WorkflowRunContext) -> str:
+        """The block's code without its comments, with templates as written and lines with a secret withheld, or "" if
+        it can't be shown."""
+        # Split as the parser counts lines.
+        parsed = parse_without_comments("\n".join(re.split(r"\r\n?|\n", self._saved_code or "")).strip("\n"))
+        if parsed is None:
+            return ""
+        code, tree = parsed
+        if not code.strip() or count_tokens(code) > _FALLBACK_CODE_MAX_TOKENS:
+            return ""
+        shows_a_secret = self.recorded_call_secret_check(workflow_run_context)
+        secrets_over_lines = {
+            _without_white_space(form)
+            for form in self._secret_screen_forms(workflow_run_context)
+            if form.strip() and _with_plain_line_breaks(form) != form
+        }
+        whole = _without_white_space(code)
+        if any(secret in whole for secret in secrets_over_lines):
+            return ""
+        lines = code.split("\n")
+        withheld = {number for number, line in enumerate(lines, 1) if shows_a_secret(line, "")}
+        try:
+            # A secret that is escaped or in pieces shows in no line as it is written, only in the string that it makes.
+            for text, first, last in (*code_strings(tree), *_template_strings(code)):
+                squeezed = _without_white_space(text)
+                if shows_a_secret(text, "") or any(secret in squeezed for secret in secrets_over_lines):
+                    withheld.update(range(first, last + 1))
+        # Python refuses to write out a number of thousands of digits.
+        except (RecursionError, TemplateSyntaxError, ValueError):
+            return ""
+        shown = "\n".join(_WITHHELD_CODE_LINE if n in withheld else line for n, line in enumerate(lines, 1))
+        return f"{_NO_RETURN_CODE_LINE}\n{shown}" if outputs_its_variables(tree) else shown
+
     @classmethod
     def recorded_call_secret_check(cls, workflow_run_context: WorkflowRunContext) -> Callable[[str, str], bool]:
         """Whether a text about a recorded call, or the whole address that the text was made from, shows a secret of
@@ -9671,6 +9747,7 @@ async def wrapper({default_args}):
             target = action.url if isinstance(action, GotoUrlAction) else ""
             effect = call_effects.get(action.action_id or "", CallEffect())
             moved_to = _http_url_with_host(effect.moved_to)
+            started_at = effect.started_at
             sent = [
                 CodeSentRequest(
                     method=request.method,
@@ -9688,6 +9765,7 @@ async def wrapper({default_args}):
                     failed=action.status != ActionStatus.completed,
                     sent=tuple(dict.fromkeys(sent)),
                     moved_to=address(moved_to) if moved_to and not same_address(moved_to, target) else None,
+                    started_at=started_at if address(started_at).rstrip("/") == started_at.rstrip("/") else None,
                 )
             )
         return tuple(calls)
@@ -9708,11 +9786,14 @@ async def wrapper({default_args}):
             call_effects=call_effects,
             redaction_parameters=redaction_parameters,
         )
+        code = self._secret_free_code(workflow_run_context)
+        if code and executed_calls and (started_at := executed_calls[0].started_at):
+            code = f"# (when this code started, the page was at {json.dumps(started_at)})\n{code}"
         if failing_line is None:
-            if not executed_calls:
+            if not executed_calls and not code:
                 return None
             return CodeProgressRecord(
-                before=(), failed_step=None, failed_line=None, after=(), executed_calls=executed_calls
+                before=(), failed_step=None, failed_line=None, after=(), executed_calls=executed_calls, code=code
             )
         typed_values = self._secret_free_typed_values(
             workflow_run_context=workflow_run_context, authored_code=authored_code
@@ -9721,15 +9802,17 @@ async def wrapper({default_args}):
         steps = self.steps or []
         failed_description = steps[index].description if index is not None else None
         if index is None or not failed_description:
-            if not typed_values and not executed_calls:
+            if not typed_values and not executed_calls and not code:
                 return None
             return CodeProgressRecord(
                 before=(),
                 failed_step=None,
-                failed_line=failing_line,
+                # A line number with nothing else to report would only add noise to the fallback's first message.
+                failed_line=failing_line if typed_values or executed_calls else None,
                 after=(),
                 typed_values=typed_values,
                 executed_calls=executed_calls,
+                code=code,
             )
 
         def masked(chunk: list[CodeBlockStep]) -> tuple[str, ...]:
@@ -9744,6 +9827,7 @@ async def wrapper({default_args}):
             after=masked(steps[index + 1 :]),
             typed_values=typed_values,
             executed_calls=executed_calls,
+            code=code,
         )
 
     async def _record_unregistered_download_intent(
@@ -24929,33 +25013,41 @@ def _task_block_supports_v3(task_block: BaseTaskBlock) -> bool:
     return task_block.block_type in _TASK_V3_SUPPORTED_BLOCK_TYPES
 
 
-def _is_goto_only(task: Task) -> bool:
+def _is_goto_only(fields: Task | BaseTaskBlock) -> bool:
     return not (
-        task.navigation_goal or task.data_extraction_goal or task.complete_criterion or task.terminate_criterion
+        fields.navigation_goal or fields.data_extraction_goal or fields.complete_criterion or fields.terminate_criterion
     )
 
 
-async def _runs_task_v3(task: Task, task_block: BaseTaskBlock | None, engine: RunEngine) -> bool:
+async def _runs_task_v3(
+    fields: Task | BaseTaskBlock,
+    task_block: BaseTaskBlock | None,
+    engine: RunEngine,
+    *,
+    run_id: str,
+    organization_id: str | None,
+) -> bool:
     """Whether execute_step runs this task on Task V3. A caller that asks before setup passes the answer in."""
     # execute_step completes a goto-only task before it would dispatch.
-    if engine != RunEngine.skyvern_v3 or _is_goto_only(task):
+    if engine != RunEngine.skyvern_v3 or _is_goto_only(fields):
         return False
     if task_block is not None and not _task_block_supports_v3(task_block):
         LOG.info(
             "Task V3 block type unsupported; falling back to the step engine",
-            task_id=task.task_id,
+            run_id=run_id,
             block_label=task_block.label,
             block_type=task_block.block_type,
             reason="taskv3_unsupported_block",
         )
         return False
     try:
-        return not await task_v3_disabled(task.workflow_run_id or task.task_id, task.organization_id)
+        return not await task_v3_disabled(run_id, organization_id)
     except Exception:
         LOG.warning(
             "DISABLE_TASK_V3 could not be evaluated; falling back to the step engine",
-            task_id=task.task_id,
-            workflow_run_id=task.workflow_run_id,
+            run_id=run_id,
+            workflow_run_id=fields.workflow_run_id if isinstance(fields, Task) else run_id,
+            block_label=task_block.label if task_block is not None else None,
             # The arm still reads v3; cohort reads exclude these by this line.
             route_reason="flag_error",
             exc_info=True,

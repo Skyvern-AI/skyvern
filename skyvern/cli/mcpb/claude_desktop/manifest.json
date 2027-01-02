@@ -48,7 +48,8 @@
         "${__dirname}/node_modules/mcp-remote/dist/proxy.js",
         "${user_config.server_url}",
         "--header",
-        "x-api-key:${user_config.api_key}"
+        "x-api-key:${user_config.api_key}",
+        "--no-oauth"
       ]
     }
   },

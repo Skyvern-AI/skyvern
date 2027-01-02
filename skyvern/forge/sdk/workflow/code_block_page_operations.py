@@ -122,7 +122,10 @@ _REPLACEMENTS = {
     "browser": "use page or page.context",
     "new_cdp_session": "use page.evaluate(...)",
     "route_from_har": "use page.route(...) with route.fulfill(body=...)",
-    "save_as": "use click_and_claim_download(page, selector)",
+    "save_as": (
+        "every finished download is saved in the run's files. click_and_claim_download(page, selector) downloads a "
+        "file and returns its name in the run's files"
+    ),
 }
 
 

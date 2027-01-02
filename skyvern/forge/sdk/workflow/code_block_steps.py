@@ -1,8 +1,10 @@
 from __future__ import annotations
 
 import ast
+import io
 import re
 import textwrap
+import tokenize
 import unicodedata
 from dataclasses import dataclass, replace
 from typing import Any, Collection, Iterator, Mapping
@@ -13,7 +15,12 @@ import yaml
 
 from skyvern.forge.sdk.workflow.code_block_security import INERT_SLOT_NAME
 from skyvern.forge.sdk.workflow.reached_download_target import DOWNLOAD_CLAIM_HELPER_NAME
-from skyvern.utils.templating import mask_jinja_control_blocks, strip_jinja_control_blocks
+from skyvern.utils.templating import (
+    blank_jinja_control_blocks,
+    mask_jinja_control_blocks,
+    strip_jinja_comments,
+    strip_jinja_control_blocks,
+)
 from skyvern.utils.yaml_loader import dump_escaped_yaml, dump_workflow_yaml, safe_load_no_dates
 
 LOG = structlog.get_logger()
@@ -209,19 +216,95 @@ class CodeActionSpan:
     input_target: str | None = None  # source of the selector or receiver input_literal is typed into
 
 
+def parse_code(code: str) -> ast.Module | None:
+    # Stripping keeps Python that shares a line with a tag; commenting is the fallback for tag bodies that are not Python.
+    for mask in (strip_jinja_control_blocks, mask_jinja_control_blocks):
+        try:
+            return ast.parse(mask(code))
+        # CPython's parser reports source nested too deeply as MemoryError, not RecursionError.
+        except (SyntaxError, ValueError, RecursionError, MemoryError):
+            continue
+    return None
+
+
+_TEMPLATE_VALUE = re.compile(r"\{\{.*?\}\}")
+
+
+def parse_without_comments(code: str) -> tuple[str, ast.Module] | None:
+    """The code with its Python and Jinja comments taken out and every line kept, and its tree."""
+    code = strip_jinja_comments(code)
+    masked = blank_jinja_control_blocks(code)
+    # A template value can hold the quotes of the string around it, which is Python only once it is filled in.
+    for python in (masked, _TEMPLATE_VALUE.sub(lambda value: " " * len(value[0]), masked)):
+        lines = code.split("\n")
+        try:
+            # Inside brackets the tokenizer accepts any indentation.
+            for token in tokenize.generate_tokens(io.StringIO(f"(\n{python}\n)").readline):
+                if token.type == tokenize.COMMENT:
+                    row, column = token.start[0] - 2, token.start[1]
+                    lines[row] = lines[row][:column].rstrip()
+        except (SyntaxError, ValueError, tokenize.TokenError):
+            continue
+        bare = "\n".join(lines)
+        source = textwrap.dedent(bare)
+        if tree := parse_code(source) or parse_code(_TEMPLATE_VALUE.sub("0", source)):
+            return bare, tree
+    return None
+
+
+_OWN_SCOPE_NODES = (
+    ast.FunctionDef,
+    ast.AsyncFunctionDef,
+    ast.ClassDef,
+    ast.Lambda,
+    ast.ListComp,
+    ast.SetComp,
+    ast.DictComp,
+    ast.GeneratorExp,
+)
+
+
+def _string_text(node: ast.AST) -> str:
+    """The text that a string, an f-string or a sum of strings in the code stands for, without its unknown parts."""
+    if isinstance(node, ast.Constant) and isinstance(node.value, (str, bytes)):
+        return node.value if isinstance(node.value, str) else node.value.decode(errors="replace")
+    if isinstance(node, ast.JoinedStr):
+        return "".join(_string_text(part) for part in node.values)
+    if isinstance(node, ast.FormattedValue):
+        return _string_text(node.value)
+    if isinstance(node, ast.BinOp) and isinstance(node.op, ast.Add):
+        return _string_text(node.left) + _string_text(node.right)
+    return ""
+
+
+def code_strings(tree: ast.Module) -> Iterator[tuple[str, int, int]]:
+    """Each string that the code makes and each whole number in it, with its first and last line."""
+    for node in ast.walk(tree):
+        if not isinstance(node, ast.expr):
+            continue
+        number = node.value if isinstance(node, ast.Constant) and type(node.value) is int else None
+        if text := _string_text(node) if number is None else str(number):
+            yield text, node.lineno, node.end_lineno or node.lineno
+
+
+def outputs_its_variables(tree: ast.Module) -> bool:
+    nodes: list[ast.AST] = [tree]
+    sets_a_variable = False
+    while nodes:
+        node = nodes.pop()
+        if isinstance(node, ast.Return):
+            return False
+        sets_a_variable |= isinstance(node, ast.Name) and isinstance(node.ctx, ast.Store)
+        if not isinstance(node, _OWN_SCOPE_NODES):
+            nodes.extend(ast.iter_child_nodes(node))
+    return sets_a_variable
+
+
 def analyze_code_actions(code: str) -> list[CodeActionSpan]:
     """Find browser-action calls in `code` and map each to an action_type + exact line range."""
     if not code or not code.strip():
         return []
-    tree: ast.Module | None = None
-    # Stripping keeps Python that shares a line with a tag; commenting is the fallback for tag bodies that are not Python.
-    for mask in (strip_jinja_control_blocks, mask_jinja_control_blocks):
-        try:
-            tree = ast.parse(mask(code))
-            break
-        # CPython's parser reports source nested too deeply as MemoryError, not RecursionError.
-        except (SyntaxError, ValueError, RecursionError, MemoryError):
-            continue
+    tree = parse_code(code)
     if tree is None:
         return []
 

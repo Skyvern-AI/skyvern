@@ -23,6 +23,7 @@ from skyvern.forge.sdk.ember.tools.run_execution import (
 )
 from skyvern.forge.sdk.ember.tools.workflow_update import _input_binding_violations
 from skyvern.forge.sdk.workflow.models.parameter import WorkflowParameter, WorkflowParameterType
+from skyvern.forge.sdk.workflow.models.workflow import WorkflowRunParameter
 from skyvern.services import workflow_service as workflow_service_module
 from tests.unit.ember_test_helpers import (
     install_run_blocks_harness,
@@ -151,11 +152,17 @@ def test_origin_run_value_precedence(
     assert reused == expected_reused
 
 
-def test_origin_run_value_of_another_type_is_not_reused() -> None:
+@pytest.mark.parametrize(
+    "origin",
+    [
+        origin_run_input("resume", _ORIGIN_FILE, ptype=WorkflowParameterType.STRING),
+        origin_run_input("resume", SCRUBBED_VALUE),
+    ],
+    ids=["another_type", "scrubbed"],
+)
+def test_unusable_origin_run_file_is_not_reused(origin: tuple[WorkflowParameter, WorkflowRunParameter]) -> None:
     data, unbound, reused, _ = _resolve_run_data_and_unbound_keys(
-        [_wp("resume", ptype=WorkflowParameterType.FILE_URL)],
-        {},
-        origin_parameters=[origin_run_input("resume", _ORIGIN_FILE, ptype=WorkflowParameterType.STRING)],
+        [_wp("resume", ptype=WorkflowParameterType.FILE_URL)], {}, origin_parameters=[origin]
     )
     assert data == {"resume": ""}
     assert unbound == ["resume"]
@@ -179,17 +186,6 @@ def test_origin_run_placeholder_is_absent_only_when_a_ember_test_run_stored_it(
     assert data == {"attempts": 0}
     assert unbound == expected_unbound
     assert reused == expected_reused
-
-
-def test_scrubbed_origin_file_is_not_reused() -> None:
-    data, unbound, reused, _ = _resolve_run_data_and_unbound_keys(
-        [_wp("resume", ptype=WorkflowParameterType.FILE_URL)],
-        {},
-        origin_parameters=[origin_run_input("resume", SCRUBBED_VALUE)],
-    )
-    assert data == {"resume": ""}
-    assert unbound == ["resume"]
-    assert reused == []
 
 
 def test_origin_run_credential_is_not_reused() -> None:
