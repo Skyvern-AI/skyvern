@@ -3,11 +3,13 @@ from __future__ import annotations
 import asyncio
 import hashlib
 import io
+import os
 import subprocess
 import sys
 import threading
 import zipfile
 from pathlib import Path
+from unittest.mock import AsyncMock
 
 import docx
 import grpc
@@ -33,12 +35,17 @@ async def test_isolated_parser_contract_and_fail_closed_boundaries(
             sys.executable,
             "-c",
             (
-                "import sys; import skyvern.file_parser.service; "
+                "import sys; from skyvern.file_parser import service; "
+                "from skyvern.utils.token_counter import count_tokens; "
                 "forbidden = ('skyvern.config', 'cloud', 'skyvern.db', 'skyvern.forge.sdk.api.llm'); "
-                "assert not [name for name in sys.modules if name.startswith(forbidden)]"
+                "assert not [name for name in sys.modules if name.startswith(forbidden)]; "
+                "service._use_bundled_token_encoding(); assert count_tokens(' hello' * 200) == 200"
             ),
         ],
         check=True,
+        # As in the service's pod, nothing can be downloaded.
+        env={name: value for name, value in os.environ.items() if name != "TIKTOKEN_CACHE_DIR"}
+        | {"HTTPS_PROXY": "http://127.0.0.1:9"},
     )
     server = grpc.aio.server(options=GRPC_OPTIONS)
     file_parser_pb2_grpc.add_FileParserServicer_to_server(FileParserService(tmp_path), server)
@@ -193,11 +200,11 @@ async def test_isolated_parser_contract_and_fail_closed_boundaries(
     scratch = tmp_path / "admission"
     scratch.mkdir()
     service = FileParserService(scratch)
-    first_call = service.Parse(requests(), None)  # type: ignore[arg-type]
+    first_call = service.Parse(requests(), AsyncMock())
     first_response = asyncio.create_task(anext(first_call))
     assert await asyncio.to_thread(child_started.wait, 2)
 
-    second_call = service.Parse(requests(), None)  # type: ignore[arg-type]
+    second_call = service.Parse(requests(), AsyncMock())
     second_response = asyncio.create_task(anext(second_call))
     await asyncio.sleep(0)
     assert not second_response.done()
