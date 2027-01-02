@@ -1,10 +1,21 @@
+import asyncio
+import json
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, MagicMock, create_autospec
 
 import pytest
-from azure.core.exceptions import HttpResponseError, ResourceExistsError, ResourceNotFoundError
+from azure.core.exceptions import (
+    ClientAuthenticationError,
+    HttpResponseError,
+    ResourceExistsError,
+    ResourceNotFoundError,
+)
+from azure.core.pipeline.transport import AsyncHttpTransport
+from azure.core.rest import HttpRequest
+from azure.core.rest._http_response_impl_async import RestAsyncHttpClientTransportResponse
 from azure.keyvault.secrets.aio import SecretClient
 
+from skyvern.forge.sdk.api import real_azure
 from skyvern.forge.sdk.api.real_azure import RealAsyncAzureVaultClient
 
 
@@ -35,23 +46,15 @@ def _http_error(status_code: int) -> HttpResponseError:
     return error
 
 
-class _UnauthorizedVersionIterator:
+class _FailingVersionIterator:
     def __init__(self, status_code: int) -> None:
         self._status_code = status_code
 
-    def __aiter__(self) -> "_UnauthorizedVersionIterator":
+    def __aiter__(self) -> "_FailingVersionIterator":
         return self
 
     async def __anext__(self) -> object:
         raise _http_error(self._status_code)
-
-
-class _NonAuthErrorVersionIterator:
-    def __aiter__(self) -> "_NonAuthErrorVersionIterator":
-        return self
-
-    async def __anext__(self) -> object:
-        raise _http_error(500)
 
 
 class _PartialThenErrorVersionIterator:
@@ -96,30 +99,98 @@ def _vault_client(monkeypatch: pytest.MonkeyPatch, secret_client: MagicMock) -> 
     return client
 
 
+class _ScriptedVaultTransport(AsyncHttpTransport):
+    """Answers each request with the next scripted status, repeating the last one; None never answers."""
+
+    def __init__(self, *answers: int | Exception | None) -> None:
+        self._answers = answers
+        self.request_count = 0
+
+    async def send(self, request: HttpRequest, **_: object) -> RestAsyncHttpClientTransportResponse:
+        answer = self._answers[min(self.request_count, len(self._answers) - 1)]
+        self.request_count += 1
+        if answer is None:
+            await asyncio.Event().wait()
+        if isinstance(answer, Exception):
+            raise answer
+        body = json.dumps({"value": "stored-value", "id": "https://vault.vault.azure.net/secrets/my-secret/v1"})
+        raw_response = SimpleNamespace(
+            status=answer,
+            reason="",
+            getheaders=lambda: {"Content-Type": "application/json"},
+            read=lambda: body.encode() if answer == 200 else b"{}",
+        )
+        response = RestAsyncHttpClientTransportResponse(request=request, internal_response=raw_response)
+        await response.read()
+        return response
+
+    async def sleep(self, duration: float) -> None:
+        return None
+
+    async def open(self) -> None:
+        return None
+
+    async def close(self) -> None:
+        return None
+
+    async def __aexit__(self, *_: object) -> None:
+        return None
+
+
+def _vault_client_over(
+    monkeypatch: pytest.MonkeyPatch, transport: _ScriptedVaultTransport
+) -> RealAsyncAzureVaultClient:
+    secret_client = SecretClient("https://vault.vault.azure.net", credential=AsyncMock(), transport=transport)
+    return _vault_client(monkeypatch, secret_client)
+
+
 @pytest.mark.asyncio
-async def test_get_secret_returns_none_when_secret_is_not_found(monkeypatch: pytest.MonkeyPatch) -> None:
-    secret_client = MagicMock()
-    secret_client.get_secret = AsyncMock(side_effect=ResourceNotFoundError("secret not found"))
-    secret_client.close = AsyncMock()
-    client = _vault_client(monkeypatch, secret_client)
+async def test_get_secret_outlasts_repeated_server_errors(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Catches a read that gives up after the SDK's own 4 attempts, which fails the run that needs the secret."""
+    client = _vault_client_over(monkeypatch, _ScriptedVaultTransport(*[500] * 8, 200))
 
-    result = await client.get_secret("my-secret", "vault")
-
-    assert result is None
-    secret_client.close.assert_awaited_once()
+    assert await client.get_secret("my-secret", "vault") == "stored-value"
 
 
 @pytest.mark.asyncio
-async def test_get_secret_reraises_transient_read_failure(monkeypatch: pytest.MonkeyPatch) -> None:
-    secret_client = MagicMock()
-    secret_client.get_secret = AsyncMock(side_effect=RuntimeError("vault unavailable"))
-    secret_client.close = AsyncMock()
-    client = _vault_client(monkeypatch, secret_client)
+async def test_get_secret_stops_at_its_time_limit(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Catches a read with no limit on its total time, which hangs the run when the vault stops answering."""
+    monkeypatch.setattr(real_azure, "SECRET_READ_TIMEOUT_SECONDS", 1.0)
+    client = _vault_client_over(monkeypatch, _ScriptedVaultTransport(*[500] * 4, None))
 
-    with pytest.raises(RuntimeError, match="vault unavailable"):
-        await client.get_secret("my-secret", "vault")
+    with pytest.raises(HttpResponseError) as exc_info:
+        await asyncio.wait_for(client.get_secret("my-secret", "vault"), timeout=5)
 
-    secret_client.close.assert_awaited_once()
+    assert exc_info.value.status_code == 500
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("answer", "expected_requests"),
+    [
+        pytest.param(404, 1, id="missing"),
+        pytest.param(403, 1, id="forbidden"),
+        pytest.param(
+            ClientAuthenticationError(response=SimpleNamespace(status_code=503, reason="")), 1, id="sign-in-failed"
+        ),
+        pytest.param(429, 4, id="throttled"),
+        pytest.param(500, 12, id="server-error"),
+    ],
+)
+async def test_get_secret_bounds_requests_by_error(
+    monkeypatch: pytest.MonkeyPatch, answer: int | Exception, expected_requests: int
+) -> None:
+    """Catches repeating a read whose error cannot pass, or sending a throttling vault more than the SDK does."""
+    transport = _ScriptedVaultTransport(answer)
+    client = _vault_client_over(monkeypatch, transport)
+
+    if answer == 404:
+        assert await client.get_secret("my-secret", "vault") is None
+    else:
+        with pytest.raises(HttpResponseError):
+            await client.get_secret("my-secret", "vault")
+
+    assert transport.request_count == expected_requests
 
 
 @pytest.mark.asyncio
@@ -303,12 +374,12 @@ async def test_create_or_update_secret_does_not_recover_name_deleted_after_live_
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("status_code", [401, 403])
-async def test_create_or_update_secret_fails_when_version_listing_is_unauthorized(
+@pytest.mark.parametrize("status_code", [401, 403, 500])
+async def test_create_or_update_secret_fails_when_version_listing_fails(
     monkeypatch: pytest.MonkeyPatch,
     status_code: int,
 ) -> None:
-    secret_client = _secret_client(_UnauthorizedVersionIterator(status_code))
+    secret_client = _secret_client(_FailingVersionIterator(status_code))
     client = _vault_client(monkeypatch, secret_client)
 
     with pytest.raises(HttpResponseError) as exc_info:
@@ -317,22 +388,6 @@ async def test_create_or_update_secret_fails_when_version_listing_is_unauthorize
     assert exc_info.value.status_code == status_code
     secret_client.set_secret.assert_not_awaited()
     secret_client.update_secret_properties.assert_not_awaited()
-    secret_client.close.assert_awaited_once()
-
-
-@pytest.mark.asyncio
-async def test_create_or_update_secret_fails_when_version_listing_errors_non_auth(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    secret_client = _secret_client(_NonAuthErrorVersionIterator())
-    client = _vault_client(monkeypatch, secret_client)
-
-    with pytest.raises(HttpResponseError):
-        await client.create_or_update_secret("my-secret", "new-value", "vault")
-
-    # A non-authorization enumeration failure must fail the write so it retries, not proceed and leave
-    # prior versions enabled.
-    secret_client.set_secret.assert_not_awaited()
     secret_client.close.assert_awaited_once()
 
 
