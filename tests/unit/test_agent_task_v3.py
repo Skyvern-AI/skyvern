@@ -93,6 +93,7 @@ from skyvern.forge.sdk.workflow.models.run_limits import LimitReached
 from skyvern.forge.sdk.workflow.models.workflow import WorkflowRunStatus
 from skyvern.forge.sdk.workflow.page_derived_templates import CLOSE as PAGE_DERIVED_CLOSE
 from skyvern.forge.sdk.workflow.page_derived_templates import OPEN as PAGE_DERIVED_OPEN
+from skyvern.forge.sdk.workflow.service import WorkflowService
 from skyvern.forge.taskv3 import engine as taskv3_engine
 from skyvern.forge.taskv3 import input_dispatch
 from skyvern.forge.taskv3 import provider_downloads as taskv3_provider_downloads
@@ -141,8 +142,10 @@ from skyvern.schemas.llm import LLMConfig
 from skyvern.schemas.runs import RunEngine
 from skyvern.schemas.steps import StepToolCall
 from skyvern.schemas.workflows import MAX_STEPS_PER_RUN_DESCRIPTION, BlockType
+from skyvern.utils.action_redaction import REDACTED_INPUT_VALUE
 from skyvern.utils.secret_redaction import REDACTED_SECRET_PLACEHOLDER
 from skyvern.webeye.actions.actions import (
+    Action,
     ActionStatus,
     ActionType,
     ClickAction,
@@ -181,7 +184,7 @@ from tests.unit.helpers import (
 from tests.unit.scoped_asyncio import ScopedAsyncio
 from tests.unit.scoped_time import SkewedTime
 from tests.unit.test_taskv3_loop import _ScriptedCaller
-from tests.unit.test_taskv3_tools import _FakePage
+from tests.unit.test_taskv3_tools import _FakePage, _fixed_page_provider
 
 
 async def _run_execute_task_v3(
@@ -8032,6 +8035,77 @@ async def test_execute_task_v3_persists_typed_actions_that_hydrate_as_their_subc
         "https://files.example/cv.pdf",
     )
     assert isinstance(captcha, SolveCaptchaAction)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(("field_type", "hidden"), [("password", True), (None, True), ("email", False)])
+async def test_run_page_hides_a_typed_password_that_the_label_probe_did_not_recognize(
+    monkeypatch: pytest.MonkeyPatch, field_type: str | None, hidden: bool
+) -> None:
+    """The run page shows a password from an ordinary input when only the label probe can say which field took it."""
+    typed = "Maple-Harbor-42"
+    # This page has no isolated world, so the label probe finds neither a name nor a kind.
+    page = _FakePage()
+
+    async def read_field(_selector: str, js: str) -> Any:
+        if field_type is None:
+            raise PlaywrightError("Execution context was destroyed")
+        return [field_type, None, field_type] if "maxlength" in js else field_type
+
+    monkeypatch.setattr(page, "eval_on_selector", read_field)
+    stored: list[Action] = []
+
+    async def store(action: Action) -> Action:
+        stored.append(action)
+        return action
+
+    async def type_it(kwargs: dict[str, Any]) -> None:
+        monkeypatch.setattr(app.DATABASE.workflow_params, "create_action", store)
+        await run_agent_tool_loop(
+            llm_caller=_ScriptedCaller(
+                [
+                    [("type", {"selector": "#access-key", "text": typed})],
+                    [("finish", {"status": "completed", "reason": "done"})],
+                ]
+            ),
+            system_prompt="sys",
+            user_prompt="goal",
+            tools=taskv3_tools.build_browser_tools(_fixed_page_provider(page)) + [make_finish_tool()],
+            max_turns=5,
+            max_tool_calls=5,
+            on_action_round=kwargs["on_action_round"],
+        )
+
+    await _run_execute_task_v3(
+        monkeypatch,
+        LoopOutcome(status="completed", reason="done", billable_actions=["type"]),
+        on_loop_async=type_it,
+        workflow_run_id="wr_typed",
+        data_extraction_goal=None,
+        extracted_information_schema=None,
+    )
+    row = hydrate_action(make_action_row(action_type=stored[0].action_type, action_json=stored[0].model_dump()))
+    now = datetime.now(UTC)
+    block = WorkflowRunBlock(
+        workflow_run_block_id="wrb_typed",
+        workflow_run_id="wr_typed",
+        organization_id="o_test",
+        block_type=BlockType.NAVIGATION,
+        task_id=row.task_id,
+        finish_reason=f"Signed in with {typed}.",
+        created_at=now,
+        modified_at=now,
+    )
+    monkeypatch.setattr(app.DATABASE.observer, "get_workflow_run_blocks", AsyncMock(return_value=[block]))
+    monkeypatch.setattr(app.DATABASE.tasks, "get_tasks_actions", AsyncMock(return_value=[row]))
+
+    [item] = await WorkflowService().get_workflow_run_timeline(
+        workflow_run_id="wr_typed", organization_id="o_test", cap_output_values=True
+    )
+
+    assert item.block is not None
+    assert item.block.actions[0].text == (REDACTED_INPUT_VALUE if hidden else typed)
+    assert item.block.finish_reason == f"Signed in with {REDACTED_SECRET_PLACEHOLDER if hidden else typed}."
 
 
 @pytest.mark.asyncio

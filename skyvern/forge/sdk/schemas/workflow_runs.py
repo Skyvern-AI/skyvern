@@ -29,6 +29,33 @@ class AgentStepToolCall(BaseModel):
     child_workflow_run_block_id: str | None = None
 
 
+class ActionTargetDetails(BaseModel):
+    """The element that an action was on, as the run page names it."""
+
+    # Only x-internal fields reference this model, so the public schema drops it too.
+    model_config = ConfigDict(json_schema_extra={"x-internal": True})
+
+    name: str | None = None
+    kind: str | None = None
+    # How a person calls an element of this kind, such as "a button".
+    phrase: str
+
+
+class ActionDetails(BaseModel):
+    """What the run page shows of an action beside the action's own fields."""
+
+    # Only x-internal fields reference this model, so the public schema drops it too.
+    model_config = ConfigDict(json_schema_extra={"x-internal": True})
+
+    opened_site: str | None = None
+    pressed_key: str | None = None
+    wait_seconds: float | None = None
+    file_name: str | None = None
+    target: ActionTargetDetails | None = None
+    # Whether the action sent the form that was filled before it.
+    sent_form: bool = False
+
+
 class WorkflowRunBlock(BaseModel):
     workflow_run_block_id: str
     block_workflow_run_id: str | None = None
@@ -99,6 +126,9 @@ class WorkflowRunBlock(BaseModel):
 
     # An agent step's calls in run order, including the one still running.
     tool_calls: list[AgentStepToolCall] | None = Field(default=None, json_schema_extra={"x-internal": True})
+
+    # By action_id, and only for our run page.
+    action_details: dict[str, ActionDetails] | None = Field(default=None, json_schema_extra={"x-internal": True})
 
 
 class WorkflowRunTimelineType(StrEnum):

@@ -68,6 +68,7 @@ _ARTIFACT_FIELDS = frozenset(
         "workflow_screenshot_artifact_ids",
         "screenshot_artifact_id",
         "screenshot_artifact_ids",
+        "target_screenshot_artifact_id",
         "screenshot_url",
         "screenshot_urls",
         "action_screenshot_urls",

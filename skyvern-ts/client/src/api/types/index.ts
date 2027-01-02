@@ -209,6 +209,7 @@ export * from "./TagsResponse.js";
 export * from "./TagValue.js";
 export * from "./TagValueDeleteResponse.js";
 export * from "./TagValueRenameResponse.js";
+export * from "./TargetBox.js";
 export * from "./TaskBlock.js";
 export * from "./TaskBlockParametersItem.js";
 export * from "./TaskBlockYaml.js";

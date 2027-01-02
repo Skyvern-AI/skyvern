@@ -298,6 +298,7 @@ from skyvern.forge.sdk.workflow.page_derived_templates import (
     owner_render,
 )
 from skyvern.forge.taskv3 import input_dispatch
+from skyvern.forge.taskv3.action_places import ActionPlaces, FilledField, take_picture_of_fields
 from skyvern.forge.taskv3.blank_tab import PAGE_PAINTED_JS, blank_tab_fact, stop_stalled_load, tab_shows_nothing
 from skyvern.forge.taskv3.earlier_blocks import read_block_record, true_condition_of
 from skyvern.forge.taskv3.goal_check import (
@@ -350,7 +351,7 @@ from skyvern.forge.taskv3.run_arms import (
     run_arm_enabled,
 )
 from skyvern.forge.taskv3.skills import task_v3_skills
-from skyvern.forge.taskv3.target_label import compose_target_intention
+from skyvern.forge.taskv3.target_label import TARGET_VERBS, compose_target_intention, target_facts
 from skyvern.forge.taskv3.turn_dom import TurnDomCapture
 from skyvern.forge.validation_evidence_router import (
     ValidationRouterMode,
@@ -413,8 +414,10 @@ from skyvern.webeye.action_deadline import cancellation_pending
 from skyvern.webeye.actions.action_types import ActionType
 from skyvern.webeye.actions.actions import (
     TASK_V3_ACTION_DESCRIPTION_PREFIX,
+    UNREAD_FIELD_TYPE,
     Action,
     ActionStatus,
+    ActionTarget,
     ClickAction,
     ClosePageAction,
     CompleteAction,
@@ -786,6 +789,24 @@ def _taskv3_row_intention(
         return None
 
 
+def _taskv3_row_target(task: Task, round_action: RoundAction, secret_values: set[str]) -> ActionTarget | None:
+    """The name and the kind behind that label, for the run page. None for a tool that acts on no element."""
+    if round_action.tool not in TARGET_VERBS:
+        return None
+    try:
+        facts = target_facts(
+            round_action.tool,
+            round_action.target_name,
+            round_action.target_kind,
+            _taskv3_label_secret_values(task, secret_values),
+            round_action.target_shown,
+        )
+    except Exception:
+        LOG.warning("task_v3 failed to name an action's target", task_id=task.task_id)
+        return None
+    return ActionTarget(name=facts.name, kind=facts.kind)
+
+
 def _taskv3_row_secret_values(workflow_run_id: str | None) -> set[str]:
     """Scrubs model-hidden runtime values such as a magic sign-in link, but never the typed one-time code."""
     secret_values = (
@@ -917,29 +938,47 @@ _PAGE_FINGERPRINT_PROBE_JS = (
 )
 
 
-def _taskv3_action_for_tool_call(tool_name: str, args: dict[str, Any], **fields: Any) -> Action:
+def _taskv3_action_for_tool_call(
+    tool_name: str,
+    args: dict[str, Any],
+    *,
+    target: ActionTarget | None = None,
+    field_type: str | None = None,
+    sent_form: bool | None = None,
+    holds_hidden_value: bool | None = None,
+    **fields: Any,
+) -> Action:
     """Build the Action a v3 tool call persists as, carrying the fields its typed subclass requires so
     the row hydrates as that subclass instead of falling back to base Action on every read."""
     selector = str(args.get("selector") or "")
     if tool_name == "click":
-        return ClickAction(element_id=selector, **fields)
+        return ClickAction(element_id=selector, target=target, sent_form=sent_form, **fields)
     if tool_name == "download":
-        return ClickAction(element_id=selector, download=True, **fields)
+        return ClickAction(element_id=selector, download=True, target=target, sent_form=sent_form, **fields)
     if tool_name == "hover":
-        return HoverAction(element_id=selector, **fields)
+        return HoverAction(element_id=selector, target=target, **fields)
     if tool_name == "drag":
-        return DragAction(element_id=selector, **fields)
+        return DragAction(element_id=selector, target=target, **fields)
     if tool_name == "type":
-        return InputTextAction(element_id=selector, text=str(args.get("text") or ""), **fields)
+        return InputTextAction(
+            element_id=selector,
+            text=str(args.get("text") or ""),
+            field_type=field_type or UNREAD_FIELD_TYPE,
+            target=target,
+            sent_form=sent_form,
+            **fields,
+        )
     if tool_name in ("select_option", "select_combobox"):
         label, value = args.get("label"), args.get("value")
         option = SelectOption(label=None if label is None else str(label), value=None if value is None else str(value))
-        return SelectOptionAction(element_id=selector, option=option, **fields)
+        return SelectOptionAction(
+            element_id=selector, option=option, target=target, holds_hidden_value=holds_hidden_value, **fields
+        )
     if tool_name == "press_key":
         key = args.get("key")
-        return KeypressAction(keys=[str(key)] if key else [], **fields)
+        return KeypressAction(keys=[str(key)] if key else [], sent_form=sent_form, **fields)
     if tool_name == "file_upload":
-        return UploadFileAction(element_id=selector, file_url=str(args.get("file") or ""), **fields)
+        return UploadFileAction(element_id=selector, file_url=str(args.get("file") or ""), target=target, **fields)
     if tool_name == "navigate":
         return GotoUrlAction(url=str(args["url"] or ""), **fields) if "url" in args else ReloadPageAction(**fields)
     if tool_name == "reload_page":
@@ -2241,7 +2280,10 @@ class _V3ScreenshotPaintState:
 
 
 async def _take_v3_post_action_screenshot(
-    browser_state: BrowserState, state: _V3ScreenshotPaintState, only_page: Page | None = None
+    browser_state: BrowserState,
+    state: _V3ScreenshotPaintState,
+    only_page: Page | None = None,
+    fields: Sequence[FilledField] = (),
 ) -> bytes:
     await _settle_before_post_action_screenshot(browser_state)
 
@@ -2269,7 +2311,7 @@ async def _take_v3_post_action_screenshot(
 
     budget_before_probes = state.remaining_seconds
     before_page, before_document, before_painted = await probe()
-    screenshot = await browser_state.take_post_action_screenshot(scrolling_number=0, page=only_page)
+    screenshot = await take_picture_of_fields(browser_state, fields, only_page)
     page, document_id, painted = await probe()
     probe_seconds = budget_before_probes - state.remaining_seconds
     document_changed = (
@@ -2317,7 +2359,7 @@ async def _take_v3_post_action_screenshot(
         retry_started = time.monotonic()
         try:
             async with asyncio.timeout(min(_V3_SCREENSHOT_PAINT_TIMEOUT_SECONDS, state.remaining_seconds)):
-                screenshot = await browser_state.take_post_action_screenshot(scrolling_number=0, page=only_page)
+                screenshot = await take_picture_of_fields(browser_state, fields, only_page)
         except Exception:
             outcome = "retry_failed"
             LOG.debug("task_v3 could not recapture post-action screenshot", exc_info=True)
@@ -2372,7 +2414,9 @@ async def _v3_earlier_tab_url(
     return None
 
 
-async def _save_v3_start_screenshot(browser_state: BrowserState, step: Step, task_id: str) -> None:
+async def _save_v3_start_screenshot(
+    browser_state: BrowserState, step: Step, task_id: str, action_places: ActionPlaces | None = None
+) -> None:
     # The loop captures only after actions, so this is the only image of the page before the model acts.
     # Its own paint budget, so a slow first paint cannot starve the post-action captures of theirs.
     paint_state = _V3ScreenshotPaintState(remaining_seconds=_V3_SCREENSHOT_PAINT_RUN_BUDGET_SECONDS)
@@ -2388,9 +2432,11 @@ async def _save_v3_start_screenshot(browser_state: BrowserState, step: Step, tas
                 )
                 return
             screenshot = await _take_v3_post_action_screenshot(browser_state, paint_state, only_page=page)
-        await app.ARTIFACT_MANAGER.create_artifact(
+        artifact_id = await app.ARTIFACT_MANAGER.create_artifact(
             step=step, artifact_type=ArtifactType.SCREENSHOT_ACTION, data=screenshot
         )
+        if action_places is not None:
+            action_places.picture_stored(screenshot, artifact_id)
         LOG.info(
             "task_v3 start-page screenshot saved",
             task_id=task_id,
@@ -4643,6 +4689,19 @@ class ForgeAgent:
                 if round_done:
                     _close_v3_action_round()
 
+        async def _store_press_picture(picture: bytes) -> str | None:
+            return await app.ARTIFACT_MANAGER.create_artifact(
+                step=v3_turn_step or step, artifact_type=ArtifactType.SCREENSHOT_PRE_SUBMIT, data=picture
+            )
+
+        action_places: ActionPlaces | None = None
+        if not page_free_validation and app.AGENT_FUNCTION.may_record_runs(task.organization_id):
+            action_places = ActionPlaces(
+                browser_state,
+                _store_press_picture,
+                functools.partial(app.DATABASE.workflow_params.update_action_places, task.organization_id),
+            )
+
         async def _persist_v3_action_rows(round_actions: list[RoundAction], turn_reasoning: str | None) -> None:
             nonlocal v3_round_billed
             screenshot_artifact_id: str | None = None
@@ -4650,10 +4709,16 @@ class ForgeAgent:
                 # A tool call returns as soon as the page accepts it, so a navigating click leaves this
                 # capture racing the next paint and it lands on a blank page (SKY-18163). Settle first,
                 # bounded, the way the step engine's own post-action capture does.
-                screenshot = await _take_v3_post_action_screenshot(browser_state, v3_screenshot_paint_state)
+                screenshot = await _take_v3_post_action_screenshot(
+                    browser_state,
+                    v3_screenshot_paint_state,
+                    fields=[action.place for action in round_actions if isinstance(action.place, FilledField)],
+                )
                 screenshot_artifact_id = await app.ARTIFACT_MANAGER.create_artifact(
                     step=v3_turn_step or step, artifact_type=ArtifactType.SCREENSHOT_ACTION, data=screenshot
                 )
+                if action_places is not None:
+                    action_places.picture_stored(screenshot, screenshot_artifact_id)
             except Exception:
                 LOG.warning("task_v3 failed to capture post-action screenshot", task_id=task.task_id, exc_info=True)
             secret_values = _taskv3_row_secret_values(task.workflow_run_id)
@@ -4719,13 +4784,26 @@ class ForgeAgent:
                         screenshot_artifact_id=screenshot_artifact_id,
                         reasoning=turn_reasoning,
                         intention=_taskv3_row_intention(task, round_action, secret_values, tool_args),
+                        field_type=round_action.field_type,
+                        target=_taskv3_row_target(task, round_action, secret_values),
+                        sent_form=(round_action.place is not None and round_action.place.sends_form)
+                        if action_places is not None
+                        else None,
+                        holds_hidden_value=round_action.holds_hidden_value,
+                        **(
+                            await action_places.for_row(round_action.place, screenshot_artifact_id)
+                            if action_places is not None
+                            else {}
+                        ),
                     )
                     v3_persisted_actions.append(action)
-                    await app.DATABASE.workflow_params.create_action(
+                    row = await app.DATABASE.workflow_params.create_action(
                         action=action_for_multi_field_totp_persistence(
                             action, app.WORKFLOW_CONTEXT_MANAGER.get_one_time_codes_for_run(action.workflow_run_id)
                         )
                     )
+                    if action_places is not None:
+                        await action_places.row_written(round_action.place, row.action_id)
                 except Exception:
                     LOG.warning("task_v3 failed to persist action row", task_id=task.task_id, exc_info=True)
 
@@ -5057,7 +5135,7 @@ class ForgeAgent:
                 return f"{fact} No file was downloaded in this block." if no_file else fact
 
             if not page_free_validation and start_url_download is None:
-                await _save_v3_start_screenshot(browser_state, step, task.task_id)
+                await _save_v3_start_screenshot(browser_state, step, task.task_id, action_places)
             earlier_tab_url = await _v3_earlier_tab_url(
                 browser_state,
                 task,
@@ -5103,6 +5181,7 @@ class ForgeAgent:
                 if resolve_typed_text is not None and not page_free_validation and block_type != BlockType.EXTRACTION
                 else (),
                 asks_person=asks_person,
+                action_places=action_places,
                 page_free=page_free_validation,
                 page_fingerprint=_page_fingerprint,
                 settle_fingerprint=_settle_fingerprint,

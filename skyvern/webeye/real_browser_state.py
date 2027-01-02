@@ -2925,6 +2925,11 @@ class RealBrowserState(BrowserState):
         scrolling_number: int,
         file_path: str | None = None,
         page: Page | None = None,
+        *,
+        animations: Literal["allow", "disabled"] = "disabled",
+        caret: Literal["hide", "initial"] = "hide",
+        before_capture: Callable[[], Awaitable[None]] | None = None,
+        after_capture: Callable[[], Awaitable[None]] | None = None,
     ) -> bytes:
         """`page` is captured as it is; without one, the working page is looked up, and opened again if it was lost."""
         return await SkyvernFrame.take_scrolling_screenshot(
@@ -2935,6 +2940,10 @@ class RealBrowserState(BrowserState):
             engine_selection=self.engine_selection,
             runtime_context=self._runtime_event_context,
             keep_partial_on_timeout=True,
+            animations=animations,
+            caret=caret,
+            before_capture=before_capture,
+            after_capture=after_capture,
         )
 
 

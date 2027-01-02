@@ -43,6 +43,7 @@ from skyvern.forge.sdk.core import skyvern_context
 from skyvern.forge.sdk.core.skyvern_context import PageReloadRequest, RunArm
 from skyvern.forge.sdk.experimentation.providers import NoOpExperimentationProvider
 from skyvern.forge.sdk.workflow.models.credential_release import CredentialReleaseGuard
+from skyvern.forge.taskv3.action_places import ActionPlaces
 from skyvern.forge.taskv3.answer_basis_audit import apply_answer_basis_audit
 from skyvern.forge.taskv3.application_context import DECLARE_NOTICE, ApplicationContext, payload_check_reasons
 from skyvern.forge.taskv3.code_surface import apply_surface, configured_surface
@@ -456,6 +457,7 @@ async def run_task_v3_agent_loop(
     credential_totp_usable: bool = False,
     secret_placeholders: Collection[str] = (),
     asks_person: bool = False,
+    action_places: ActionPlaces | None = None,
     page_free: bool = False,
     page_fingerprint: Callable[[], Awaitable[str | None]] | None = None,
     settle_fingerprint: Callable[[], Awaitable[str | None]] | None = None,
@@ -711,6 +713,7 @@ async def run_task_v3_agent_loop(
             open_tabs=open_tabs,
             file_pickers=file_pickers,
             asks_person=asks_person,
+            action_places=action_places,
         )
     )
     last_submission_evidence: str | None = None

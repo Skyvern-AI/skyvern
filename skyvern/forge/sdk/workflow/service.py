@@ -246,7 +246,13 @@ from skyvern.forge.sdk.schemas.persistent_browser_sessions import (
     unusable_browser_session_error,
 )
 from skyvern.forge.sdk.schemas.tasks import Task, TaskStatus
-from skyvern.forge.sdk.schemas.workflow_runs import WorkflowRunBlock, WorkflowRunTimeline, WorkflowRunTimelineType
+from skyvern.forge.sdk.schemas.workflow_runs import (
+    ActionDetails,
+    ActionTargetDetails,
+    WorkflowRunBlock,
+    WorkflowRunTimeline,
+    WorkflowRunTimelineType,
+)
 from skyvern.forge.sdk.schemas.workflow_schedules import OneTimeDispatchStatus
 from skyvern.forge.sdk.services.artifact_read_access import authorize_artifact_read
 from skyvern.forge.sdk.services.artifact_reference_access import (
@@ -298,6 +304,7 @@ from skyvern.forge.sdk.workflow.browser_profile_key import (
 from skyvern.forge.sdk.workflow.browser_session_persistence import run_skips_legacy_session_archive
 from skyvern.forge.sdk.workflow.code_block_safety import is_safe_code
 from skyvern.forge.sdk.workflow.context_manager import (
+    RANDOM_SECRET_ID_PREFIX,
     WorkflowRunContext,
     jinja_sandbox_env,
     resolve_credential_parameter_binding,
@@ -499,6 +506,7 @@ from skyvern.forge.sdk.workflow.status_mapping import (
 )
 from skyvern.forge.sdk.workflow.unsaved_downloads import unsaved_downloads_failure_reason
 from skyvern.forge.sdk.workflow.workflow_definition_converter import convert_workflow_definition
+from skyvern.forge.taskv3.target_label import kind_phrase, kind_sends_form
 from skyvern.schemas.browser_session_close import BrowserSessionCloseReason
 from skyvern.schemas.browser_session_kind import BrowserSessionKind
 from skyvern.schemas.browser_session_timeouts import REUSE_MIN_REMAINING_LIFETIME_SECONDS, lived_full_lifetime
@@ -593,12 +601,14 @@ from skyvern.utils.action_redaction import (
 )
 from skyvern.utils.contained_effects import contained_effect
 from skyvern.utils.css_selector import build_action_summaries_with_timing  # shared with script_service
+from skyvern.utils.raw_secret_redaction import is_secret_shaped
 from skyvern.utils.redacted_input_values import (
     longest_redacted_values,
     redacted_value_leaves,
     redacted_value_text_scrubber,
     scrub_redacted_values_from_bytes,
 )
+from skyvern.utils.redacted_value_parts import with_value_parts
 from skyvern.utils.secret_headers import (
     SECRET_HEADER_MASK,
     UnresolvedMaskedHeader,
@@ -610,13 +620,29 @@ from skyvern.utils.secret_redaction import (
     redact_console_log_bytes,
     redact_har_bytes,
     redact_secrets_from_text,
+    saved_value_redactor,
 )
 from skyvern.utils.strings import is_uuid
 from skyvern.utils.url_validators import prepend_scheme_and_validate_url
 from skyvern.utils.url_validators import validate_url as validate_url_with_blocked_host_check
 from skyvern.utils.url_validators import validate_webhook_url
 from skyvern.webeye.actions.action_types import ActionType
-from skyvern.webeye.actions.actions import Action, InputTextAction, VerificationCodeAction
+from skyvern.webeye.actions.actions import (
+    UNREAD_FIELD_TYPE,
+    Action,
+    ActionTarget,
+    ClickAction,
+    DragAction,
+    GotoUrlAction,
+    InputTextAction,
+    KeypressAction,
+    SelectOption,
+    SelectOptionAction,
+    VerificationCodeAction,
+    WaitAction,
+    WebAction,
+)
+from skyvern.webeye.actions.key_names import key_writes_character, normalize_key_chord
 from skyvern.webeye.actions.responses import ActionResult
 from skyvern.webeye.browser_artifacts import BrowserArtifacts, CredentialProfileFinalizer
 from skyvern.webeye.browser_manager import SupersededRunClaim
@@ -1130,6 +1156,146 @@ def cap_action_payloads(action: Action, **log_context: Any) -> None:
         )
 
 
+_SECRET_PLACEHOLDER_RE = re.compile(rf"{RANDOM_SECRET_ID_PREFIX}\w+")
+_HIDDEN_VALUE_RE = re.compile(rf"{re.escape(REDACTED_SECRET_PLACEHOLDER)}|{_SECRET_PLACEHOLDER_RE.pattern}")
+_WITHHELD_TEXTS = frozenset({REDACTED_INPUT_VALUE, REDACTED_OTP_VALUE, REDACTED_SECRET_PLACEHOLDER})
+# A signed token can end an address, too, and it has dots of its own.
+_FILE_ENDING_RE = re.compile(r"[A-Za-z0-9]{1,5}")
+
+
+def _site_name(address: str) -> str | None:
+    """The website alone, because the path or the query of an address can hold a key."""
+    try:
+        parts = urlsplit(address)
+        return parts.hostname if parts.scheme in ("http", "https") else None
+    except ValueError:
+        return None
+
+
+def _uploaded_file_name(address: str) -> str | None:
+    """The file's own name, or None where the address ends with an id or a key."""
+    try:
+        name = (unquote(urlsplit(address).path) if "://" in address else address).rsplit("/", 1)[-1]
+    except ValueError:
+        return None
+    stem, _, ending = name.rpartition(".")
+    if not stem or not _FILE_ENDING_RE.fullmatch(ending) or is_uuid(stem) or is_secret_shaped(stem):
+        return None
+    return name
+
+
+def _target_of(action: Action) -> ActionTarget | None:
+    return action.target if isinstance(action, (WebAction, DragAction)) else None
+
+
+def _recorded_details(action: Action) -> ActionDetails:
+    details = ActionDetails()
+    if (target := _target_of(action)) is not None:
+        details.target = ActionTargetDetails(name=target.name, kind=target.kind, phrase=kind_phrase(target.kind))
+    if isinstance(action, GotoUrlAction):
+        hidden = REDACTED_SECRET_PLACEHOLDER if _HIDDEN_VALUE_RE.search(action.url) else None
+        details.opened_site = _site_name(action.url) or hidden
+    elif isinstance(action, KeypressAction):
+        chord = "+".join(action.keys)
+        # A code or a password can be typed key by key.
+        if chord and not key_writes_character(chord):
+            details.pressed_key = normalize_key_chord(chord)
+    elif isinstance(action, WaitAction) and "seconds" in action.model_fields_set:
+        details.wait_seconds = action.seconds
+    elif action.file_name:
+        details.file_name = action.file_name
+    elif action.file_url:
+        details.file_name = _uploaded_file_name(action.file_url)
+    return details
+
+
+def _sent_form(action: Action, pressed_key: str | None) -> bool:
+    """Whether the action sent the form that was filled before it. A click whose row does not say what it was on counts
+    as sent."""
+    if isinstance(action, (ClickAction, InputTextAction, KeypressAction)) and action.sent_form is not None:
+        return action.sent_form
+    if action.action_type in (ActionType.CLICK, ActionType.LEFT_MOUSE):
+        target = _target_of(action)
+        return target is None or kind_sends_form(target.kind)
+    return (pressed_key or "").endswith("Enter")
+
+
+def _action_details(action: Action, *, recorded: bool) -> ActionDetails | None:
+    """An account without recordings gets none of the texts."""
+    details = _recorded_details(action) if recorded else ActionDetails()
+    details.sent_form = _sent_form(action, details.pressed_key)
+    return details if details != ActionDetails() else None
+
+
+def _type_of_typed_field(action: Action) -> str | None:
+    """The type of the field that the text went into, or None on a row that does not say."""
+    if isinstance(action, InputTextAction) and action.field_type:
+        return action.field_type
+    attributes = (action.skyvern_element_data or {}).get("attributes")
+    return attributes.get("type") if isinstance(attributes, dict) else None
+
+
+def _typed_passwords(actions: Sequence[Action]) -> frozenset[str]:
+    """The passwords that a run typed from ordinary inputs. A text whose field could not be read counts as one, unless
+    the run also typed it into another field, picked it from a list, or pressed something with that name."""
+    passwords: set[str] = set()
+    unread: set[str] = set()
+    ordinary: list[str] = []
+    for action in actions:
+        text = (action.text or "").strip()
+        if not text:
+            if action.option is not None:
+                ordinary += filter(None, (action.option.label, action.option.value))
+            if (target := _target_of(action)) is not None and target.name:
+                ordinary.append(target.name)
+        elif text in _WITHHELD_TEXTS or _SECRET_PLACEHOLDER_RE.fullmatch(text):
+            continue
+        elif (field_type := _type_of_typed_field(action)) == "password":
+            passwords.add(text)
+        elif field_type == UNREAD_FIELD_TYPE:
+            unread.add(text)
+        else:
+            ordinary.append(text)
+    words = "\n".join(ordinary)
+    return frozenset(passwords | {text for text in unread if saved_value_redactor({text})(words) == words})
+
+
+def _typed_password_scrub(passwords: Collection[str]) -> Callable[[str], str]:
+    # A single character would also take every letter or digit that stands alone in a text.
+    return saved_value_redactor({password for password in passwords if len(password) > 1})
+
+
+def hide_typed_passwords(blocks: Sequence[WorkflowRunBlock]) -> None:
+    """Cover each password that the run typed from an ordinary input, in the rows and the reasons of all its steps. The
+    stored rows keep it, because a cached script types it again."""
+    passwords = _typed_passwords([action for block in blocks for action in block.actions])
+    if not passwords:
+        return
+    scrub = _typed_password_scrub(passwords)
+    for block in blocks:
+        block.actions = [
+            _scrub_action(
+                action.model_copy(
+                    update={name: REDACTED_INPUT_VALUE for name in ("text", "response") if getattr(action, name)}
+                )
+                if (action.text or "").strip() in passwords
+                else action,
+                scrub,
+            )
+            for action in block.actions
+        ]
+        block.finish_reason = block.finish_reason and scrub(block.finish_reason)
+        block.failure_reason = block.failure_reason and scrub(block.failure_reason)
+
+
+def hide_typed_passwords_in_run_status(
+    response: WorkflowRunResponseBase, actions: Sequence[Action]
+) -> WorkflowRunResponseBase:
+    """The same for the reasons that the run took over from its steps."""
+    scrub = _typed_password_scrub(_typed_passwords(actions))
+    return _scrub_run_status(response, scrub).model_copy(update={"errors": _scrub_reasonings(response.errors, scrub)})
+
+
 def redact_one_time_code_action(action: Action, *, withhold_untyped_input: bool = True) -> Action:
     payload = action.model_dump()
     marked = (
@@ -1159,6 +1325,7 @@ def redact_one_time_code_action(action: Action, *, withhold_untyped_input: bool 
             "description": None,
             "output": None,
             "skyvern_element_data": None,
+            **({"target": None} if _target_of(action) is not None else {}),
             "input_or_select_context": (
                 context.model_copy(update={k: None for k, v in context.model_dump().items() if isinstance(v, str)})
                 if context
@@ -1201,19 +1368,13 @@ def one_time_code_markers(actions: Sequence[Action]) -> tuple[set[str], set[str]
 
 
 def _scrub_one_time_codes(action: Action, values: set[str]) -> Action:
-    texts = {
-        "text": action.text,
-        "reasoning": action.reasoning,
-        "intention": action.intention,
-        "response": action.response,
-    }
-    scrubbed = {
-        field: redact_secrets_from_text(text, values, boundary_all_lengths=True)
-        for field, text in texts.items()
-        if text
-    }
-    changed = {field: text for field, text in scrubbed.items() if text != texts[field]}
-    return action.model_copy(update=changed) if changed else action
+    def scrub(text: str) -> str:
+        return redact_secrets_from_text(text, values, boundary_all_lengths=True)
+
+    action = _without_redacted_inputs(action, ("text", "reasoning", "intention", "response"), scrub)
+    target = _target_of(action)
+    cleaned = target and _without_redacted_inputs(target, ("name",), scrub)
+    return action if cleaned is target else action.model_copy(update={"target": cleaned})
 
 
 def redact_one_time_code_actions(actions: Sequence[Action]) -> list[Action]:
@@ -1301,6 +1462,7 @@ REDACTED_INPUT_ACTION_PARTS = {
     "input_or_select_context": ("intention", "field"),
     "option": ("label", "value"),
     "click_context": ("thought",),
+    "target": ("name",),
 }
 REDACTED_INPUT_BLOCK_FIELDS = tuple(f for f in UNBOUNDED_BLOCK_TEXT_FIELDS if f not in ("url", "final_url"))
 REDACTED_INPUT_THOUGHT_FIELDS = ("user_input", "observation", "thought", "answer")
@@ -1399,22 +1561,21 @@ def _without_redacted_inputs(model: _ModelT, fields: Iterable[str], scrub: Calla
     return model.model_copy(update=changed) if changed else model
 
 
+def _scrub_action(action: Action, scrub: Callable[[str], str]) -> Action:
+    action = _without_redacted_inputs(action, REDACTED_INPUT_ACTION_FIELDS, scrub)
+    update: dict[str, Any] = {
+        name: _without_redacted_inputs(part, fields, scrub)
+        for name, fields in REDACTED_INPUT_ACTION_PARTS.items()
+        if isinstance(part := getattr(action, name, None), BaseModel)
+    }
+    if action.errors:
+        update["errors"] = [_without_redacted_inputs(error, ("reasoning",), scrub) for error in action.errors]
+    return action.model_copy(update=update) if update else action
+
+
 def mask_redacted_inputs_in_actions(actions: Sequence[Action], values: frozenset[str]) -> list[Action]:
     scrub = redacted_value_text_scrubber(values)
-    if scrub is None:
-        return list(actions)
-    masked = []
-    for action in actions:
-        action = _without_redacted_inputs(action, REDACTED_INPUT_ACTION_FIELDS, scrub)
-        update: dict[str, Any] = {
-            name: _without_redacted_inputs(part, fields, scrub)
-            for name, fields in REDACTED_INPUT_ACTION_PARTS.items()
-            if isinstance(part := getattr(action, name, None), BaseModel)
-        }
-        if action.errors:
-            update["errors"] = [_without_redacted_inputs(error, ("reasoning",), scrub) for error in action.errors]
-        masked.append(action.model_copy(update=update) if update else action)
-    return masked
+    return list(actions) if scrub is None else [_scrub_action(action, scrub) for action in actions]
 
 
 def mask_redacted_inputs_in_step(step: Step, values: frozenset[str]) -> Step:
@@ -1441,29 +1602,36 @@ def mask_redacted_inputs_in_step(step: Step, values: frozenset[str]) -> Step:
     return step.model_copy(update={"output": output.model_copy(update=update)})
 
 
-def mask_redacted_inputs_in_run_status(
-    response: WorkflowRunResponseBase, values: frozenset[str]
-) -> WorkflowRunResponseBase:
-    scrub = redacted_value_text_scrubber(values)
-    if scrub is None:
-        return response
+def _scrub_reasonings(entries: list[dict[str, Any]] | None, scrub: Callable[[str], str]) -> list[dict[str, Any]] | None:
+    return entries and [
+        {**entry, "reasoning": scrub(reasoning)} if isinstance(reasoning := entry.get("reasoning"), str) else entry
+        for entry in entries
+    ]
+
+
+def _scrub_run_status(response: WorkflowRunResponseBase, scrub: Callable[[str], str]) -> WorkflowRunResponseBase:
     update: dict[str, Any] = {
         "attempts": [_without_redacted_inputs(attempt, ("failure_reason",), scrub) for attempt in response.attempts],
-        "failure_category": response.failure_category
-        and [
-            {**entry, "reasoning": scrub(reasoning)} if isinstance(reasoning := entry.get("reasoning"), str) else entry
-            for entry in response.failure_category
-        ],
+        "failure_category": _scrub_reasonings(response.failure_category, scrub),
     }
     return _without_redacted_inputs(response, ("failure_reason",), scrub).model_copy(update=update)
 
 
+def mask_redacted_inputs_in_run_status(
+    response: WorkflowRunResponseBase, values: frozenset[str]
+) -> WorkflowRunResponseBase:
+    scrub = redacted_value_text_scrubber(values)
+    return response if scrub is None else _scrub_run_status(response, scrub)
+
+
 def mask_redacted_inputs_in_timeline(
-    timeline: list[WorkflowRunTimeline], values: frozenset[str]
+    timeline: list[WorkflowRunTimeline], values: frozenset[str], *, for_run_page: bool = False
 ) -> list[WorkflowRunTimeline]:
     scrub = redacted_value_text_scrubber(values)
     if scrub is None:
         return timeline
+    # The scrub finds a whole value only, and these are parts of one that is an address.
+    parts = {part for value in values for part in (_site_name(value), _uploaded_file_name(value)) if part}
 
     def json_text(text: str | None) -> str | None:
         if not text:
@@ -1479,6 +1647,31 @@ def mask_redacted_inputs_in_timeline(
         except ValueError:
             return [REDACTED_ARTIFACT] if isinstance(value, list) else REDACTED_ARTIFACT
 
+    def masked_action(action: Action) -> Action:
+        action = _scrub_action(action, scrub)
+        option = action.option
+        if not for_run_page or option is None:
+            return action
+        hidden = {name: text for name, text in option if _HIDDEN_VALUE_RE.search(str(text))}
+        holds_value = action.holds_hidden_value if isinstance(action, SelectOptionAction) else None
+        # A list knows an option by two names, such as CT and Connecticut. A row with only one of them can leave out
+        # the marked one.
+        if holds_value is None and option.label and option.value and option.label != option.value:
+            holds_value = False
+        if not hidden and holds_value is False:
+            return action
+        response = action.response if _HIDDEN_VALUE_RE.search(action.response or "") else None
+        return action.model_copy(update={"option": SelectOption(**hidden), "response": response})
+
+    def masked_details(details: ActionDetails) -> ActionDetails:
+        names = ("opened_site", "file_name")
+        return _without_redacted_inputs(details, names, scrub).model_copy(
+            update={
+                "target": details.target and _without_redacted_inputs(details.target, ("name",), scrub),
+                **{name: REDACTED_SECRET_PLACEHOLDER for name in names if getattr(details, name) in parts},
+            }
+        )
+
     def block_fields(block: WorkflowRunBlock) -> WorkflowRunBlock:
         block = _without_redacted_inputs(block, REDACTED_INPUT_BLOCK_FIELDS, scrub)
         return block.model_copy(
@@ -1491,12 +1684,16 @@ def mask_redacted_inputs_in_timeline(
 
     masked = []
     for item in timeline:
-        update: dict[str, Any] = {"children": mask_redacted_inputs_in_timeline(item.children, values)}
+        update: dict[str, Any] = {
+            "children": mask_redacted_inputs_in_timeline(item.children, values, for_run_page=for_run_page)
+        }
         if item.block is not None:
             block = block_fields(item.block)
             update["block"] = block.model_copy(
                 update={
-                    "actions": mask_redacted_inputs_in_actions(block.actions, values),
+                    "actions": [masked_action(action) for action in block.actions],
+                    "action_details": block.action_details
+                    and {action_id: masked_details(details) for action_id, details in block.action_details.items()},
                     "tool_calls": block.tool_calls
                     and [
                         call.model_copy(update={"arguments": json_text(call.arguments), "block": json_text(call.block)})
@@ -19198,6 +19395,7 @@ class WorkflowService:
             LOG.warning(f"Workflow {workflow_permanent_id} not found")
             raise WorkflowNotFound(workflow_permanent_id=workflow_permanent_id)
 
+        every_task_id = [task.task_id for task in workflow_run_tasks]
         attempt_view = compute_attempt_view(
             workflow_run,
             attempt_rows,
@@ -19631,6 +19829,11 @@ class WorkflowService:
         has_failure_text = bool(
             response.failure_reason or response.failure_category or any(a.failure_reason for a in response.attempts)
         )
+        if cap_output_values and every_task_id and (has_failure_text or response.errors):
+            actions = await app.DATABASE.tasks.get_tasks_actions(
+                task_ids=every_task_id, organization_id=workflow_run.organization_id
+            )
+            response = hide_typed_passwords_in_run_status(response, redact_one_time_code_actions(actions))
         if has_failure_text and (
             workflow_run.parent_workflow_run_id
             or any(
@@ -19638,8 +19841,9 @@ class WorkflowService:
                 for p, _ in workflow_parameter_tuples
             )
         ):
+            marked_values = await redacted_input_values_for_stored_run(workflow_run_id)
             response = mask_redacted_inputs_in_run_status(
-                response, await redacted_input_values_for_stored_run(workflow_run_id)
+                response, with_value_parts(marked_values) if cap_output_values else marked_values
             )
         response = access.redact_output(response)
         if status_link_capture is not None and artifact_ids_by_url is not None:
@@ -22298,6 +22502,8 @@ class WorkflowService:
         for action in redact_one_time_code_actions(actions):
             if action.task_id:
                 task_id_to_block[action.task_id].actions.append(action)
+        if cap_output_values:
+            hide_typed_passwords(workflow_run_blocks)
 
         block_map: dict[str, WorkflowRunTimeline] = {}
         for block in workflow_run_blocks:
@@ -22396,6 +22602,12 @@ class WorkflowService:
                 )
                 for action in block.actions:
                     cap_action_payloads(action, workflow_run_id=workflow_run_id)
+                recorded = app.AGENT_FUNCTION.may_record_runs(organization_id)
+                block.action_details = {
+                    action.action_id: details
+                    for action in block.actions
+                    if action.action_id and (details := _action_details(action, recorded=recorded))
+                } or None
 
         result: list[WorkflowRunTimeline] = []
         for timeline in block_map.values():

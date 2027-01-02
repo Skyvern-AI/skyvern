@@ -82,6 +82,7 @@ from skyvern.forge.sdk.workflow.models.credential_release import (
     release_target_url,
 )
 from skyvern.forge.taskv3 import input_dispatch
+from skyvern.forge.taskv3.action_places import PLACE_TOOL_NAMES, ActionPlaces, with_place
 from skyvern.forge.taskv3.field_commit import (
     _ZERO_WIDTH_RE,
     OFFER_WHY,
@@ -193,6 +194,7 @@ from skyvern.forge.taskv3.pre_submit_capture import (
     hide_url_query,
 )
 from skyvern.forge.taskv3.preflight import PREFLIGHT_TOOL_NAMES, preflight_tool_action
+from skyvern.forge.taskv3.press_landing import TARGET_KINDS, keep_pressed_words_var, press_error_var
 from skyvern.forge.taskv3.run_arms import (
     CHOICE_GROUP_READBACK_FLAG,
     DATE_SEGMENT_AIM_FLAG,
@@ -251,7 +253,17 @@ from skyvern.webeye.navigation import (
     redact_url_secrets,
     refusal_that_ended,
 )
-from skyvern.webeye.redacted_screen_mask import cover_before_picture
+from skyvern.webeye.redacted_screen_mask import (
+    MOST_READINGS,
+    PickedOptions,
+    RedactedChoice,
+    cover_before_picture,
+    cover_chosen_redacted_values,
+    cover_picked_options,
+    hear_picked_options,
+    note_unread_pick,
+    read_redacted_choice,
+)
 from skyvern.webeye.session_downloads import SessionDownloadWatch, deciding_downloads
 from skyvern.webeye.typed_logins import before_typing, check_new_account_password_site, record_typed_login
 from skyvern.webeye.utils.challenge_signature import (
@@ -1162,6 +1174,11 @@ def _select_options_read(raw: object) -> list[_SelectOption] | None:
     if not all(isinstance(row, list) and len(row) == 3 and all(isinstance(x, str) for x in row) for row in raw):
         return None
     return [_SelectOption(*row) for row in raw]
+
+
+def _option_words(options: Iterable[_SelectOption]) -> list[str]:
+    """What a pick of one of these options gives their page: the words it shows and the value its form sends."""
+    return [words for option in options for words in (option.label, option.value)]
 
 
 def _match_select_option(
@@ -10388,6 +10405,29 @@ _IS_PASSWORD_INPUT_JS = """(el) => {
 }"""
 _SECRET_FIELD_PROBE_TIMEOUT_MS = 2000
 
+# The type of the field that takes the text: a label's own control, null for an element that is no field.
+_TYPED_FIELD_TYPE_JS = """(el) => {
+  if (!el.isContentEditable && !["INPUT", "TEXTAREA", "SELECT"].includes(el.tagName)) {
+    const label = el.closest ? el.closest("label") : null;
+    el = label && label.control;
+  }
+  return el && (el.tagName === "INPUT" ? el.type : el.tagName.toLowerCase());
+}"""
+# The same for the field that a selector or an XPath names: one message to the browser, and no wait for a field that is
+# gone.
+_NAMED_FIELD_TYPE_JS = (
+    r"""(sel) => {
+  const xpath = /^(?:xpath=|(?=\(*\/\/))(.*)$/s.exec(sel);
+  const el = xpath
+    ? document.evaluate(xpath[1], document, null, XPathResult.FIRST_ORDERED_NODE_TYPE, null).singleNodeValue
+    : document.querySelector(sel) || """
+    + _ROOT_QUERY_JS
+    + ".find(sel);\n  return el && ("
+    + _TYPED_FIELD_TYPE_JS
+    + ")(el);\n}"
+)
+_TYPED_FIELD_READ_SECONDS = 1.0
+
 # Keeps the saved-secret mark in step with what a write is about to do to the field. A replacing ordinary write only
 # starts a watch: the mark is off while the field holds a value without the old one, and back on if the old one is put
 # back. Each secret write or append renews the token, which ends a watch started earlier. A secret write also leaves the
@@ -10695,12 +10735,13 @@ _GRID_CELL_AT_JS = r"""(grid, [rowAt, col, key, want]) => {
 }"""
 
 _APPEND_SETTLE_S = 0.3
-# The only cell editors this path commits: a numeric <input> declaring no list. Any other editor (text, a typeahead,
-# rich text) is left to `type` on the opened editor itself, whose own typeahead and read-back checks then apply.
+# The only cell editors this path commits: a numeric <input> declaring no list, answered with its type. Any other editor
+# (text, a typeahead, rich text) is left to `type` on the opened editor itself, whose own typeahead and read-back checks
+# then apply.
 _NUMERIC_CELL_EDITOR_JS = r"""el => el.tagName === 'INPUT' && !el.hasAttribute('list') && !el.getAttribute('aria-autocomplete')
   && !el.getAttribute('aria-haspopup') && !/(^|\s)combobox(\s|$)/i.test(el.getAttribute('role') || '')
   && (['tel', 'number'].includes((el.getAttribute('type') || '').toLowerCase())
-    || ['numeric', 'decimal'].includes((el.getAttribute('inputmode') || '').toLowerCase()))"""
+    || ['numeric', 'decimal'].includes((el.getAttribute('inputmode') || '').toLowerCase())) && el.type"""
 
 
 def _rich_text(read: str) -> str:
@@ -11374,6 +11415,40 @@ _SELECT_READBACK_JS = (
 )
 
 _SELECT_OPTIONS_JS = "(el) => Array.from(el.options, (o) => [o.value, o.text, o.label])"
+_SELECT_HELD_JS = "(el) => (el.isConnected ? Array.from(el.selectedOptions, (o) => [o.value, o.text, o.label]) : null)"
+# The driver's own words for a pick in something else.
+_NOT_A_LIST = "Element is not a <select> element"
+# Its log of a pick: the start of each look at the list, and why a look picked nothing. Whole lines, because other lines
+# quote the page.
+_LOOK_AT_LIST_LOG_LINE = re.compile(
+    r"^ *(?:-|\d+ ×) (?:(waiting for element to be visible and enabled)|did not find some options"
+    r"|option being selected is not enabled|element is not (?:visible|enabled))$",
+    re.M,
+)
+
+
+def _picked_nothing(exc: BaseException) -> bool:
+    """Whether the driver says of each of its looks at the list that it picked nothing. The page may have taken the pick
+    of a look without an answer."""
+    looks = [bool(line[1]) for line in _LOOK_AT_LIST_LOG_LINE.finditer(str(exc))]
+    return bool(looks) and looks == [True, False] * (len(looks) // 2)
+
+
+async def _held_after_error(choice: RedactedChoice, heard: asyncio.Task[PickedOptions] | None) -> list[str] | None:
+    """The words of what a list holds after its pick ended in an error, and of what the browser said that it picked.
+    None if the list is gone or its page does not answer."""
+    if (element := choice.element) is None:
+        return None
+    try:
+        raw = await asyncio.wait_for(cancellable_driver_call(lambda: element.evaluate(_SELECT_HELD_JS)), 1)
+    except Exception:
+        return None
+    held = _select_options_read(raw)
+    if held is None:
+        return None
+    picked = heard.result() if heard is not None and heard.done() else None
+    return [*_option_words(held), *(words for option in picked or () for words in option)]
+
 
 # The native radio/checkbox a click on `el` actually toggles: itself, its <label>'s control, or the
 # sole native input a thin host wraps. An ARIA-only or ARIA-toggle-role host resolves to null on
@@ -11671,6 +11746,10 @@ def _timed_out_while_pressing(exc: BaseException) -> bool:
     return is_driver_timeout_error(exc) and str(exc).rstrip().split("\n")[-1].strip() == "- performing click action"
 
 
+def _sent_before_timeout(exc: BaseException) -> bool:
+    return driver_last_reported(exc, str(exc)) in (IN_FLIGHT_REASON, ACTION_DONE_REASON)
+
+
 async def _document_gone(handle: Any, until: float) -> bool:
     """Wait until ``until`` for the handle's document to be replaced: the handle raises from then on."""
     while (left := until - time.monotonic()) > 0:
@@ -11684,11 +11763,78 @@ async def _document_gone(handle: Any, until: float) -> bool:
     return False
 
 
+async def _page_answers(realm: input_dispatch.Realm) -> bool:
+    """Ask once the driver has given up on a pick: a page that took the pick can hang in its own code, or be gone."""
+    try:
+        await asyncio.wait_for(cancellable_driver_call(lambda: realm.evaluate("() => 0")), 1)
+    except Exception:
+        return False
+    return True
+
+
 async def _note_click_dispatch() -> None:
     # Only a reading that no armed document received the press, or that none was sent, says it never landed; an
     # unread one (a document that could not be armed or read, or was replaced) is the safe side.
     if (await input_dispatch.read_press_landed()).landed not in ("none", "not_sent"):
         record_click_dispatched()
+
+
+async def _refused(realm: input_dispatch.Realm, selector: str) -> bool:
+    """Whether the driver cannot look for this selector at all, on a page that answers."""
+    if not await _page_answers(realm):
+        return False
+    try:
+        await asyncio.wait_for(cancellable_driver_call(lambda: realm.query_selector(selector)), 1)
+    except TimeoutError:
+        return False
+    except Exception:
+        return True
+    return False
+
+
+async def _reached_target(
+    realm: input_dispatch.Realm, choice: RedactedChoice, selector: str | None = None
+) -> bool | None:
+    """Whether the last press of this call got to its target. None if nobody can tell."""
+    landed = (await input_dispatch.read_press_landed()).landed
+    if landed != "unread":
+        return landed in TARGET_KINDS
+    error = press_error_var.get()
+    if error is None or _sent_before_timeout(error):
+        # The driver sends a press only when its target is what the pointer would hit, so a press that took its own
+        # document away went to its target too.
+        return True
+    # A selector that the driver refuses failed before the press too.
+    if _locator_never_resolved(error) or (selector and choice.unread and await _refused(realm, selector)):
+        return False
+    return None
+
+
+async def _cover_pressed(realm: input_dispatch.Realm, choice: RedactedChoice, reached: bool | None) -> bool | None:
+    """If nobody can tell whether the press got there, the run stores no more pictures instead."""
+    if reached is None:
+        return note_unread_pick(choice, None if choice.unread else choice.readings)
+    if choice.unread and (pressed := await input_dispatch.pressed_target(realm)) is not None:
+        # It came to the page, or its page came back, after the call began. Only what it said at the press was chosen.
+        (element, words), names = pressed, choice.readings
+        choice = await read_redacted_choice(realm, element) or choice
+        return await cover_chosen_redacted_values(choice, [*words, *names][:MOST_READINGS])
+    return await cover_chosen_redacted_values(choice)
+
+
+async def _settle_press(
+    realm: input_dispatch.Realm, choice: RedactedChoice, selector: str | None, *, dispatched: bool = False
+) -> None:
+    """Cover what the press of this call got to. A call that is cut off while its page is asked leaves that unclear."""
+    try:
+        # A control that is hidden behind a drawn one is toggled by a script, which no reading sees.
+        by_script = dispatched and (await input_dispatch.read_press_landed()).landed == "not_sent"
+        reached = by_script or await _reached_target(realm, choice, selector)
+        if reached is not False:
+            await _cover_pressed(realm, choice, reached)
+    except asyncio.CancelledError:
+        await _cover_pressed(realm, choice, None)
+        raise
 
 
 async def _document_replaced(realm: input_dispatch.Realm) -> bool:
@@ -12994,6 +13140,95 @@ def _observe_quoted_field(masked: str, width: int, *, cut_before: bool) -> str:
     return f"{shown}\x00{max(cut, 0)}{' or more' if cut_before else ''}\x00"
 
 
+def _field_facts(e: dict[str, Any], field: Callable[..., str], options_max: int | None = None) -> str:
+    """What a control holds and accepts, as its digest line says it after the name."""
+    facts = ""
+    if e.get("value"):
+        facts += f" value={field(e['value'], OBSERVE_DISPLAY_WIDTHS['value'])}"
+    if e.get("placeholder"):
+        facts += f" placeholder={field(e['placeholder'], OBSERVE_DISPLAY_WIDTHS['placeholder'])}"
+    if e.get("options"):
+        # The page script sends options whole: cutting one at the retain width could split a second
+        # minted URL in it before the masker sees it whole.
+        listed = [
+            field(option, OBSERVE_DISPLAY_WIDTHS["value"], retained=e.get("optionsRetained", False))
+            for option in e["options"][:options_max]
+        ]
+        facts += f" options=[{', '.join(listed)}]"
+        # The page can redefine a select's `options`, so a total that is not a whole count is ignored.
+        options_total = e.get("optionsTotal")
+        if type(options_total) is not int:
+            options_total = len(e["options"])
+        if len(listed) < options_total:
+            facts += f" (showing {len(listed)} of {options_total} options)"
+    if e.get("selectedOptions") is not None:
+        held = e["selectedOptions"]
+        raw_total = e.get("selectedTotal")
+        total = len(held) if raw_total is None else int(raw_total)
+        shown: list[str] = []
+        for option in held:
+            text = field(option, OBSERVE_DISPLAY_WIDTHS["value"])
+            # Measured on the RENDERED list, not the raw strings: the line is emitted through
+            # repr, whose quotes and separators add about a third the budget charges for.
+            if len(_observe_render_clips(f"[{', '.join([*shown, text])}]")) > OBSERVE_SELECTED_OPTIONS_TOTAL_CAP:
+                break
+            shown.append(text)
+        # Joined by hand: repr of the list would escape the clip spans the pieces carry.
+        facts += f" selected_options=[{', '.join(shown)}]"
+        # A capped selection must say it was capped. Showing 60 of 75 with no marker reads as
+        # the complete set, and the model then reasons about a selection it believes it can
+        # see whole -- the same false-readout failure the set replaced el.value to fix.
+        if len(shown) < total:
+            facts += f" (showing {len(shown)} of {total} selected)"
+    if e.get("checked") is not None:
+        facts += f" checked={e['checked']}"
+    if e.get("selected") is not None:
+        facts += f" selected={e['selected']}"
+    if e.get("pressed") is not None:
+        facts += f" pressed={e['pressed']}"
+    if e.get("required"):
+        facts += " *required"
+    if e.get("disabled"):
+        facts += " *disabled"
+    if e.get("foldedFrame"):
+        facts += " *not on screen: in a [folded] frame"
+    if e.get("invalid"):
+        facts += (
+            " *invalid"
+            if e["invalid"] is True
+            else f" *invalid={field(e['invalid'], OBSERVE_DISPLAY_WIDTHS['invalid'])}"
+        )
+    return facts
+
+
+def _one_entry_per_question(records: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    """The unseen fields among `records`. The radios or checkboxes that answer one question are one field: it has the
+    question as its name and all their names as options, and is there when one of them is unseen."""
+    entries: list[dict[str, Any]] = []
+    questions: dict[int, dict[str, Any]] = {}
+    for e in records:
+        group = e.get("choice_group")
+        if not isinstance(group, int) or not e.get("question"):
+            if e.get("unseenField") is True:
+                entries.append(e)
+            continue
+        if group not in questions:
+            questions[group] = {"tag": e["tag"], "type": e.get("type"), "role": e.get("role"), "label": e["question"]}
+            # Labels, unlike a select's options, arrive cut at the retain width.
+            questions[group] |= {"options": [], "newOptions": [], "optionsRetained": True, "disabled": True}
+            entries.append(questions[group])
+        entry = questions[group]
+        entry["options"].append(e.get("label") or "")
+        if e.get("unseenField") is True:
+            entry["newOptions"].append(e.get("label") or "")
+        if e.get("checked") is True:
+            entry.setdefault("selectedOptions", []).append(e.get("label") or "")
+        entry["required"] = entry.get("required") or e.get("required")
+        entry["invalid"] = entry.get("invalid") or e.get("invalid")
+        entry["disabled"] = entry["disabled"] and e.get("disabled")
+    return [e for e in entries if e.get("newOptions") != []]
+
+
 def _near_name(n: dict[str, Any]) -> str:
     # The own-text marker comes from the page script's flag, so a slot the page names "(own text)" is stripped as usual.
     if n.get("own") is True:
@@ -13351,6 +13586,69 @@ _FIELD_SCREEN_JS = (
     || (el.tagName === 'INPUT' && _PHANTOM_TEXT_TYPES.test(String(el.type || '').toLowerCase())))
     && el.getAttribute('aria-hidden') === 'true' && el.getAttribute('tabindex') === '-1' && unnamed;
 """
+)
+
+# What `_FIELD_SCREEN_JS` calls, for a script that runs it outside observe's own.
+_FIELD_SCREEN_SETUP_JS = (
+    _PROTO_GETTERS_JS
+    + r"""
+  const _normText = (s) => (s || '').replace(/\s+/g, ' ').trim();
+  const _unseen = """
+    + _UNSEEN_JS
+    + r""";
+  const _composedParent = """
+    + _COMPOSED_PARENT_JS
+    + r""";
+  const _visibleProxy = """
+    + _VISIBLE_PROXY_JS
+    + r""";
+  const _offCanvas = """
+    + _OFF_CANVAS_JS
+    + r""";
+"""
+)
+# What `_holds_a_value` accepts, plus dropdown buttons, checkboxes, radios and switches, among what observe lists.
+_FORM_FIELD_SEL = (
+    "input:not([type=hidden],[type=button],[type=submit],[type=reset],[type=image]),select,textarea,"
+    "[contenteditable=true],[role=combobox],[aria-haspopup=listbox],[role=spinbutton],[role=checkbox],[role=radio],"
+    "[role=switch]"
+)
+# The form fields the document shows that are not in the set `known`: each field outside it is measured, so hidden ones
+# on every read. Those the browser calls drawn come first, as past `until` the rest is left out.
+_SHOWN_FIELDS_JS = (
+    "(function* (known, until = Infinity) {\n  const fields = [];\n  for (const root of ("
+    + _SHADOW_ROOTS_JS
+    + ")(document)) for (const el of root.querySelectorAll('"
+    + _FORM_FIELD_SEL
+    + r"""')) if (!known.has(el)) fields.push(el);
+  if (!fields.length) return;
+"""
+    + _FIELD_SCREEN_SETUP_JS
+    + _FIELD_SCREEN_JS
+    + r"""
+  const drawn = fields.filter((el) => el.checkVisibility({ checkOpacity: true, checkVisibilityCSS: true }));
+  for (const el of new Set([...drawn, ...fields])) {
+    if (performance.now() > until) return;
+    let shown = false;
+    try { shown = _screen(el, false).why === null; } catch (e) { /* a field that cannot be measured is not news */ }
+    if (shown) yield el;
+  }
+})"""
+)
+# Whether the document shows a field that neither its last observe saw nor a later result named. Its time limit keeps a
+# form with many hidden fields from using up the text read's budget.
+_SHOWS_NEW_FIELD_JS = (
+    "(() => { try { const known = window.__tv3_fields; return known instanceof WeakSet && !"
+    + _SHOWN_FIELDS_JS
+    + "(known, performance.now() + 50).next().done; } catch (e) { return false; } })()"
+)
+# Observe's records, those of the fields that `_SHOWS_NEW_FIELD_JS` answers for marked. Null without a set: the document
+# was replaced since that answer.
+_NEW_FIELD_RECORDS_JS = (
+    "(() => { const known = window.__tv3_fields; if (!(known instanceof WeakSet)) return null; const fresh = new Set("
+    + _SHOWN_FIELDS_JS
+    + "(known)); out.forEach((rec, k) => { rec.unseenField = fresh.has(outEls[k]); });"
+    " for (const el of fresh) known.add(el); return _ownStringify(out); })()"
 )
 
 # One element's rendered text: innerText where no form control is below, else child by child, and a closed dropdown
@@ -15855,6 +16153,8 @@ async (__tv3TextArgs) => {
     // recognition and leak its signing tail.
     const rec = { i, tag: el.tagName.toLowerCase(), type: (_typed && el.type) || null, selector, label: label.slice(0, _RETAIN_WIDTH) };
     if (bind) rec.bind = bind;
+    const nameAttr = el.getAttribute('name');
+    if (nameAttr) rec.nameAttr = nameAttr.slice(0, 200);
     if (pointerRoot) rec.pointerRoot = true;
     if (addedRole) rec.addedRole = true;
     if (summaryKind === 'opener') rec.opener = true;
@@ -16771,7 +17071,7 @@ async (__tv3TextArgs) => {
     const readable = _memo((el) => rendered(el) && styleOf(el).webkitTextSecurity === 'none');
     const pieces = [];
     const range = document.createRange();
-    let nodesLeft = 20000;
+    let nodesLeft = __OBSERVE_TEXT_NODES_MAX__;
     for (const root of allRoots) {
       const walker = document.createTreeWalker(root, 4);
       let blank = false;
@@ -17328,13 +17628,26 @@ async (__tv3TextArgs) => {
   let readyState = '';
   try { readyState = String(_getter(Document.prototype, 'readyState').call(document)); } catch (e) { readyState = ''; }
   const payload = _ownStringify({ unshownErrors: unshownErrors, unshownScanFailed: unshownScanFailed, textDelta: textDelta, refsFresh: refsFresh, unnamedNotIcon: _pointerState.notIcon, flutter: __OBSERVE_FLUTTER__, url: location.href, title: document.title, text: texts, textFull: texts.map((t) => { const f = fullText.get(t); return f && f !== t ? f : null; }), shortText: shortTexts, onScreenTexts: onScreenTexts, drawnTexts: drawnTexts, shortTextTruncated: shortTextFull, moreTexts: moreTexts, moreTextChars: moreTextChars, textTruncated: textFull, textDropped: textDropped, iframes: iframeInfo, frameCensus: frameCensus, dropped: dropped, truncated: truncated, iconsTruncated: iconsTruncated + _pointerState.iconOverflow, truncatedInComponents: truncatedInComponents, addedCapped: addedCapped, summariesCapped: summariesCapped, pointerCapped: pointerCapped, pointerTruncated: pointerTruncated, pointerDropped: pointerDropped, pointerListed: pointerListed, pointerScanStopped: _pointerState.scanStopped ? 1 : 0, pointerScanFailed: _pointerState.scanFailed ? 1 : 0, unreadableRoot: sawUnreadableRoot, undiscoveredRoots: undiscoveredRoots, rootCount: allRoots.length - 1, hiddenListed: hiddenListed, hiddenDropped: hiddenDropped, hiddenDroppedOffCanvas: hiddenDroppedOffCanvas, hiddenDroppedVisibility: hiddenDroppedVisibility, hiddenDroppedZeroRect: hiddenDroppedZeroRect, hiddenDroppedOffViewport: hiddenDroppedOffViewport, offViewportUnreachableUnnamed: offViewportUnreachableUnnamed, offViewportUnnamedHostExempt: offViewportUnnamedHostExempt, phantomDropped: phantomDropped, offScreenMarkedDropped: offScreenMarkedDropped, markersMinted: markersWritten, markersReused: markersReused, pageMutated: mutated, modalOpen: modalOpen, modalListed: modalListed, modalTruncated: modalTruncated, readyState: readyState, elements: out });
+  // The fields a later page read compares with, those left out of the listing too.
+  if (_MAY_MARK) {
+    try { window.__tv3_fields = new WeakSet("""
+    + _SHOWN_FIELDS_JS
+    + r"""(new WeakSet())); } catch (e) { window.__tv3_fields = null; }
+  }
   return __OBSERVE_RETURN__;
 }
 """
 )
 
 
-def _observe_js_returning(expression: str, retain_width: int, may_mark: bool = True, hides_values: bool = False) -> str:
+def _observe_js_returning(
+    expression: str,
+    retain_width: int,
+    may_mark: bool = True,
+    hides_values: bool = False,
+    *,
+    text_nodes_max: int = 20_000,
+) -> str:
     # Fresh per call and generated HERE, not in the page: the record property the element rides on
     # cannot be targeted by a page that poisoned Object.prototype before this script ran, because the
     # name did not exist then. Same principle as the act token.
@@ -17345,6 +17658,7 @@ def _observe_js_returning(expression: str, retain_width: int, may_mark: bool = T
         .replace("__OBSERVE_WIDGET_ROLES__", json.dumps(roles), 1)
         .replace("__OBSERVE_MAY_MARK__", json.dumps(may_mark), 1)
         .replace("__OBSERVE_HIDES_VALUES__", json.dumps(hides_values), 1)
+        .replace("__OBSERVE_TEXT_NODES_MAX__", str(text_nodes_max), 1)
         .replace("__OBSERVE_MORE_TEXT_MAX_CHARS__", str(OBSERVE_MORE_TEXT_MAX_CHARS), 1)
         .replace("__OBSERVE_BASE_SEL__", _control_selector(_BASE_ROLES), 1)
         .replace("__OBSERVE_CONTROL_SEL__", "summary," + _control_selector(roles), 1)
@@ -17821,21 +18135,8 @@ _FULL_PAGE_TEXT_JS = "(start) => (" + _PAGE_TEXT_JS + ")(start, undefined, undef
 _MARKED_PAGE_TEXT_JS = (
     "(start) => {"
     + OTP_INPUT_PRIVACY_JS
-    + _PROTO_GETTERS_JS
+    + _FIELD_SCREEN_SETUP_JS
     + r"""
-  const _normText = (s) => (s || '').replace(/\s+/g, ' ').trim();
-  const _unseen = """
-    + _UNSEEN_JS
-    + r""";
-  const _composedParent = """
-    + _COMPOSED_PARENT_JS
-    + r""";
-  const _visibleProxy = """
-    + _VISIBLE_PROXY_JS
-    + r""";
-  const _offCanvas = """
-    + _OFF_CANVAS_JS
-    + r""";
   const _isAutocomplete = """
     + _IS_AUTOCOMPLETE_JS
     + r""";
@@ -17966,6 +18267,10 @@ _TEXT_DELTA_MAX_FAILED_READS = 2
 # Past this many chars of rendered text a read reports nothing and keeps its baseline. Applied in the page,
 # so the text never leaves it; it also bounds each tab's baseline and seen-set.
 _TEXT_DELTA_TEXT_MAX_CHARS = 2_000_000
+# Naming new fields runs observe's own script, whose time grows with the form.
+_NEW_FIELDS_READ_TIMEOUT_SECONDS = 1.0
+_NEW_FIELDS_MAX = 8
+_NEW_FIELD_OPTIONS_MAX = 5
 # One evaluate, so the document identity and the text it is paired with come from the same document.
 # The nonce is the one the loop's page probe keys on; [seed, limit] arrive as an argument, never as source.
 # Unlike `_realm_document_id` the nonce is page-forgeable. That is acceptable: it saves a CDP call per action.
@@ -17977,7 +18282,9 @@ _TEXT_DELTA_READ_JS = (
   if (!nonce) { nonce = args[0]; window.__skyvern_doc_nonce = args[0]; }
   return [nonce, ("""
     + _PAGE_TEXT_JS
-    + r""")(undefined, '\n', args[1])];
+    + r""")(undefined, '\n', args[1]), """
+    + _SHOWS_NEW_FIELD_JS
+    + r"""];
 }"""
 )
 
@@ -18012,7 +18319,7 @@ _CONTROLS_JS = (
       return [el.localName, el.getAttribute('type'), el.getAttribute('role'), ...short].filter(Boolean).join(' ');
     })"""
 )
-_BOUNDED_PAGE_TEXT_JS = "(limit) => (" + _PAGE_TEXT_JS + ")(undefined, '\\n', limit)"
+_BOUNDED_PAGE_TEXT_JS = "(limit) => [(" + _PAGE_TEXT_JS + ")(undefined, '\\n', limit), " + _SHOWS_NEW_FIELD_JS + "]"
 # Past this many elements observe leaves the text to the wrapper's own bounded read, so a huge page
 # costs observe nothing extra. Observe's evaluate has no time budget of its own to reuse.
 _OBSERVE_TEXT_DELTA_MAX_ELEMENTS = 40_000
@@ -18091,6 +18398,8 @@ class _PageText(NamedTuple):
     # None when the child frames were not read this time; `frames_failed` says whether that was tried.
     frame_lines: list[str] | None
     frames_failed: bool
+    # The documents that showed a form field no result has named yet.
+    field_realms: tuple[Page | Frame, ...] = ()
 
 
 class _TextBaseline(NamedTuple):
@@ -18840,11 +19149,18 @@ _CLIPPED_ROW_CLICK_OFFSET_JS = (
 )
 
 
-async def _click_stamped_row(page: Any, stamp: str, want: str, timeout: int) -> bool:
+async def _click_stamped_row(
+    page: Any, stamp: str, want: str, timeout: int, *, values: Iterable[str], picks_hidden: list[bool | None]
+) -> bool:
+    """``values`` are what the row's field would send. Once the row has been picked, ``picks_hidden`` gets whether it
+    holds a hidden value."""
     handle = await page.query_selector(stamp)
     if handle is None:
         return False
+    choice: RedactedChoice | None = None
     try:
+        choice = await read_redacted_choice(page, handle, values)
+        keep_pressed_words_var.set(choice is not None and choice.unread)
         if not await handle.evaluate(_STAMPED_ROW_GUARD_JS, want):
             return False
         try:
@@ -18858,12 +19174,22 @@ async def _click_stamped_row(page: Any, stamp: str, want: str, timeout: int) -> 
             await input_dispatch.click_handle(page, handle, timeout=timeout, position=position)
         except Exception as exc:
             sent = _click_sent_before_timeout(exc)
-            if not sent and not _timed_out_while_pressing(exc):
-                raise
             # The page the click opens is still loading, and what the caller reads next must not be the page being left.
-            replaced = await _document_gone(handle, time.monotonic() + (_ACTION_TIMEOUT_MS - timeout) / 1000)
+            replaced = (sent or _timed_out_while_pressing(exc)) and await _document_gone(
+                handle, time.monotonic() + (_ACTION_TIMEOUT_MS - timeout) / 1000
+            )
             if not sent and not replaced:
+                if choice is not None:
+                    reached = await _reached_target(page, choice)
+                    if reached is not False:
+                        picks_hidden.append(await _cover_pressed(page, choice, reached))
                 raise
+        if choice is not None and (reached := await _reached_target(page, choice)) is not False:
+            picks_hidden.append(await _cover_pressed(page, choice, reached))
+    except asyncio.CancelledError:
+        if choice is not None:
+            await _cover_pressed(page, choice, None)
+        raise
     finally:
         try:
             await handle.dispose()
@@ -19847,6 +20173,7 @@ def build_browser_tools(
     file_pickers: FilePickerWatch | None = None,
     # The app can ask a person for a code in this run, so the model may get a placeholder for one.
     asks_person: bool = False,
+    action_places: ActionPlaces | None = None,
 ) -> list[ToolSpec]:
     """Raw-browser tools that resolve their page from `page_provider` on every call.
 
@@ -19871,6 +20198,13 @@ def build_browser_tools(
         # Retain exactly what the masker can recognise past the widest display window.
         window = opaque_url_echo_window(opaque_refs.refs.values()) if opaque_refs is not None else 0
         return max(OBSERVE_RETAIN_WIDTH_MIN, OBSERVE_FIELD_DISPLAY_MAX + window)
+
+    def _observe_field(retain_width: int, raw: object, width: int, *, retained: bool = True) -> str:
+        text = str(raw)
+        # A value that arrives at the retain width may have been cut by the page script, so its count
+        # is only a floor. The script's slice() counts UTF-16 code units, not code points.
+        reached = retained and len(text.encode("utf-16-le", "surrogatepass")) // 2 >= retain_width
+        return _observe_quoted_field(_mask_refs(text, cut=reached), width, cut_before=reached)
 
     def _observe_js() -> str:
         return observe_js(_observe_retain_width())
@@ -20353,6 +20687,14 @@ def build_browser_tools(
     # The live element handle the ref or mark resolved to, for the same single call, so a click can fall back to it
     # when the driver's selector engine cannot see the marker the resolver just wrote.
     _acted_handle: list[Any] = []
+    # The kind of the current call's target and whether it holds a hidden value, for the picture before its press.
+    _target_kind: list[str | None] = []
+    _target_hidden: list[bool] = []
+    # For each option that the current call has picked, whether it holds a hidden value.
+    _picks_hidden: list[bool | None] = []
+    # The pick that the current call is making, with the words of all that it was offered (None if they are unknown),
+    # until it is covered or surely did not happen.
+    _open_pick: list[tuple[RedactedChoice, Collection[str] | None]] = []
     # For a ref, the selector observe recorded for it, the tag the model was shown and the document it was read in, for
     # the same single call.
     _acted_rebind: list[tuple[str, str, str, dict[str, Any]]] = []
@@ -20572,6 +20914,11 @@ def build_browser_tools(
     # A tab and its controls as an observe or a wait through text changes last read them. Other calls leave this alone:
     # a control that shows after one of them is new to the model.
     seen_controls: list[tuple[Page, Counter[str]]] = []
+    # Per document, its controls at its last observe and the fields results named since, by ref. One without an entry is
+    # not checked for new fields until an observe reads it.
+    known_fields: weakref.WeakKeyDictionary[Page | Frame, dict[int | None, tuple[str, str, str]]] = (
+        weakref.WeakKeyDictionary()
+    )
 
     async def _handles_of(holder: Any) -> list[Any]:
         props = await holder.get_properties()
@@ -20600,6 +20947,8 @@ def build_browser_tools(
     ) -> tuple[dict[str, Any], list[Any], str, list[Any]]:
         """One realm's reading. `target` is the page (its main frame) or a child frame; the payload, the
         element handles and the listed frames' handles come from the SAME evaluate, which pairs them by index."""
+        if not _PASSIVE_READ.get():
+            known_fields.pop(target, None)
         before = await _realm_document_id(target)
         payload = await target.evaluate_handle(_observe_handles_js(), [*(text_args or (None, None)), shown_part])
         # Each get_property is its own remote-object reference, and observe runs on nearly every turn:
@@ -20640,6 +20989,8 @@ def build_browser_tools(
             await _dispose_all(handles)
             await _dispose_all(frame_handles)
             raise
+        if not _PASSIVE_READ.get():
+            known_fields[target] = {e.get("ref"): _field_identity(e) for e in data.get("elements") or []}
         inline = data.pop("textDelta", None)
         if text_args is not None:
             # Cleared on every main-frame attempt: a retry on a replacement document that yields no text
@@ -20785,6 +21136,9 @@ def build_browser_tools(
                 continue
             frame_data, frame_handles_here, frame_document, nested_handles = result
             documents[frame] = frame_document
+            if frame in folded:
+                # No result names a new field there: nothing in the frame is on screen until the page opens it.
+                known_fields.pop(frame, None)
             if frame in folded and include_folded:
                 for e in frame_data.get("elements") or []:
                     e["foldedFrame"] = True
@@ -21188,14 +21542,7 @@ def build_browser_tools(
         # Mask before capping: the masker matches a payload-minted URL by provenance over its WHOLE
         # text, so a display cap applied first (as the JS once did) leaves a fragment it cannot
         # recognise, signing tail included.
-        retain_width = _observe_retain_width()
-
-        def _field(raw: object, width: int, *, retained: bool = True) -> str:
-            text = str(raw)
-            # A value that arrives at the retain width may have been cut by the page script, so its count
-            # is only a floor. The script's slice() counts UTF-16 code units, not code points.
-            reached = retained and len(text.encode("utf-16-le", "surrogatepass")) // 2 >= retain_width
-            return _observe_quoted_field(_mask_refs(text, cut=reached), width, cut_before=reached)
+        _field = functools.partial(_observe_field, _observe_retain_width())
 
         texts = data.get("text") or []
         texts_full = data.get("textFull") or []
@@ -21422,7 +21769,7 @@ def build_browser_tools(
         to_omitted = 0
         for _render_idx, e in enumerate(elements):
             lead = shows_parts.get(_render_idx, "")
-            to_shown = extra = ""
+            to_shown = ""
             if e.get("to") and _link_destination_adds(str(e["to"]), str(e.get("label", ""))):
                 to_part = f" to={_field(e['to'], LINK_DESTINATION_MAX)}"
                 # As with shows=, once one is left off every later one is too, so the note's count is a tail.
@@ -21431,61 +21778,7 @@ def build_browser_tools(
                     to_shown = to_part
                 else:
                     to_omitted += 1
-            if e.get("value"):
-                extra += f" value={_field(e['value'], OBSERVE_DISPLAY_WIDTHS['value'])}"
-            if e.get("placeholder"):
-                extra += f" placeholder={_field(e['placeholder'], OBSERVE_DISPLAY_WIDTHS['placeholder'])}"
-            if e.get("options"):
-                # The page script sends options whole: cutting one at the retain width could split a second
-                # minted URL in it before the masker sees it whole.
-                listed = [_field(option, OBSERVE_DISPLAY_WIDTHS["value"], retained=False) for option in e["options"]]
-                extra += f" options=[{', '.join(listed)}]"
-                # The page can redefine a select's `options`, so a total that is not a whole count is ignored.
-                options_total = e.get("optionsTotal")
-                if type(options_total) is not int:
-                    options_total = len(listed)
-                if len(listed) < options_total:
-                    extra += f" (showing {len(listed)} of {options_total} options)"
-            if e.get("selectedOptions") is not None:
-                held = e["selectedOptions"]
-                raw_total = e.get("selectedTotal")
-                total = len(held) if raw_total is None else int(raw_total)
-                shown: list[str] = []
-                for option in held:
-                    text = _field(option, OBSERVE_DISPLAY_WIDTHS["value"])
-                    # Measured on the RENDERED list, not the raw strings: the line is emitted through
-                    # repr, whose quotes and separators add about a third the budget charges for.
-                    if (
-                        len(_observe_render_clips(f"[{', '.join([*shown, text])}]"))
-                        > OBSERVE_SELECTED_OPTIONS_TOTAL_CAP
-                    ):
-                        break
-                    shown.append(text)
-                # Joined by hand: repr of the list would escape the clip spans the pieces carry.
-                extra += f" selected_options=[{', '.join(shown)}]"
-                # A capped selection must say it was capped. Showing 60 of 75 with no marker reads as
-                # the complete set, and the model then reasons about a selection it believes it can
-                # see whole -- the same false-readout failure the set replaced el.value to fix.
-                if len(shown) < total:
-                    extra += f" (showing {len(shown)} of {total} selected)"
-            if e.get("checked") is not None:
-                extra += f" checked={e['checked']}"
-            if e.get("selected") is not None:
-                extra += f" selected={e['selected']}"
-            if e.get("pressed") is not None:
-                extra += f" pressed={e['pressed']}"
-            if e.get("required"):
-                extra += " *required"
-            if e.get("disabled"):
-                extra += " *disabled"
-            if e.get("foldedFrame"):
-                extra += " *not on screen: in a [folded] frame"
-            if e.get("invalid"):
-                extra += (
-                    " *invalid"
-                    if e["invalid"] is True
-                    else f" *invalid={_field(e['invalid'], OBSERVE_DISPLAY_WIDTHS['invalid'])}"
-                )
+            extra = _field_facts(e, _field)
             if e.get("autocomplete"):
                 extra += (
                     " [dropdown→select_combobox opens it and picks in one call]"
@@ -21540,15 +21833,7 @@ def build_browser_tools(
                 extra += f" group={_QUESTION_LEFT_OFF}"
             # Kept out of the body: a line's identity, its qualifiers and the duplicate count stay main's.
             near_suffixes.append(_near_suffix(e.get("near"), _field))
-            if e.get("a11yRemoved"):
-                # What the page declared, not a prediction: aria-hidden with a negative tabindex does
-                # not stop a click landing or a field filling (measured), and a control the page
-                # disowned can still be the only one there is. What it does do is tell a design
-                # system's own clickable surface apart from the native control it stands in for, when
-                # the two render the same caption and the digest lines would otherwise be identical.
-                extra += " [aria-hidden: the page keeps this out of its accessibility tree and tab order]"
-            if e.get("folded"):
-                extra += f" [not on screen: {_FOLD_FACTS[e['folded']]}]"
+            extra += _unreached_notes(e)
             # INVARIANT for this line and every line above it: no page-controlled byte reaches the
             # digest un-escaped, and the header's count and the number of element lines come from the
             # same list. Everything else here is either repr'd or a literal. `type` is the trap --
@@ -21831,7 +22116,12 @@ def build_browser_tools(
         return ToolResult.ok(text, data=data)
 
     async def _child_frame_text(
-        page: Page, limit: int | None = None, *, labelled: bool = True, script: str = _PAGE_TEXT_JS
+        page: Page,
+        limit: int | None = None,
+        *,
+        labelled: bool = True,
+        script: str = _PAGE_TEXT_JS,
+        field_realms: list[Page | Frame] | None = None,
     ) -> str | None:
         """Each readable child frame's rendered text, labelled, appended to the page's own.
 
@@ -21844,7 +22134,8 @@ def build_browser_tools(
         These reads have no timeout of their own: the calling tool's whole-call limit ends them. A per-frame timeout would
         not help, because the connection is serialised and a stalled frame blocks every read after it.
         A numeric `limit` bounds the frames' combined text in each frame's page, one line per rendered
-        block; None is then returned once it is passed.
+        block; None is then returned once it is passed. Such a read adds the frames that show a new form field to
+        `field_realms`.
         """
         frames, skipped, unjudged = await _observable_child_frames(page)
         if limit is not None and unjudged:
@@ -21858,7 +22149,10 @@ def build_browser_tools(
                 if limit is None:
                     text = await _page_rendered_text(frame, script)
                 else:
-                    text = await frame.evaluate(_BOUNDED_PAGE_TEXT_JS, max(limit - used, 0))
+                    raw = await frame.evaluate(_BOUNDED_PAGE_TEXT_JS, max(limit - used, 0))
+                    text, shows_new_field = raw if isinstance(raw, list) and len(raw) == 2 else (raw, False)
+                    if shows_new_field is True and field_realms is not None:
+                        field_realms.append(frame)
                     if text is None:
                         return None
                     used += len(text) if isinstance(text, str) else 0
@@ -22240,6 +22534,7 @@ def build_browser_tools(
         """None when the page's own text is unreadable. The child frames get what that read left of the
         budget; when they fail or run out of it, the page's own lines are still returned."""
         started = time.monotonic()
+        field_realms: list[Page | Frame] = []
 
         # Each stage runs whole inside the bounded read, so anything it raises fails the read, not the tool.
         async def own() -> tuple[str, int, list[str] | None] | None:
@@ -22247,16 +22542,18 @@ def build_browser_tools(
                 nonce, text = inline
             else:
                 raw = await page.evaluate(_TEXT_DELTA_READ_JS, [secrets.token_hex(8), _TEXT_DELTA_TEXT_MAX_CHARS])
-                if not (isinstance(raw, list) and len(raw) == 2 and isinstance(raw[0], str)):
+                if not (isinstance(raw, list) and len(raw) in (2, 3) and isinstance(raw[0], str)):
                     return None
                 if raw[1] is not None and not isinstance(raw[1], str):
                     return None
-                nonce, text = raw
+                nonce, text = raw[:2]
+                if raw[2:] == [True]:
+                    field_realms.append(page)
             return (nonce, 0, None) if text is None else (nonce, len(text), _hidden_lines(text))
 
         async def framed(limit: int) -> list[str] | None:
             # Frame bodies only: the ordinal headers are ours, and adding a frame renumbers every one of them.
-            text = await _child_frame_text(page, limit, labelled=False)
+            text = await _child_frame_text(page, limit, labelled=False, field_realms=field_realms)
             return None if text is None else _hidden_lines(text)
 
         read = await _bounded_text_read(own(), _TEXT_DELTA_READ_TIMEOUT_SECONDS, "page")
@@ -22266,27 +22563,91 @@ def build_browser_tools(
         if lines is None:
             return "over_bound"
         if not frames:
-            return _PageText(nonce, lines, None, False)
+            return _PageText(nonce, lines, None, False, tuple(field_realms))
         left = _TEXT_DELTA_READ_TIMEOUT_SECONDS - (time.monotonic() - started)
         frame_lines = (
             await _bounded_text_read(framed(_TEXT_DELTA_TEXT_MAX_CHARS - length), left, "frames") if left > 0 else None
         )
-        return _PageText(nonce, lines, frame_lines, frame_lines is None)
+        return _PageText(nonce, lines, frame_lines, frame_lines is None, tuple(field_realms))
 
     def _render_delta_line(line: str) -> str:
         ctx = skyvern_context.current()
         hidden = ctx.hide_from_model(line) if ctx is not None else line
         return _escape_tags_in_text(_mask_refs(hidden))
 
-    def _with_delta_section(result: ToolResult, section: str) -> ToolResult:
+    async def _new_fields(realm: Page | Frame) -> list[str]:
+        """The form fields `realm` shows that its last observe did not list, as observe would print them, each once."""
+        # Put back only after a full answer: the page script counts the fields as told even when its answer is lost.
+        known = known_fields.pop(realm, None)
+        if known is None:
+            return []
+        retain_width = _observe_retain_width()
+        # The records need none of the page's text, whose walk takes most of the time on a form with many options.
+        script = _observe_js_returning(_NEW_FIELD_RECORDS_JS, retain_width, may_mark=False, text_nodes_max=0)
+        raw = await realm.evaluate(script, [None, None, None])
+        if not isinstance(raw, str):
+            return []
+        records: list[dict[str, Any]] = json.loads(raw)
+        # A page can redraw its whole form, so a field that takes the place of an equal one that left is not new.
+        refs = {record.get("ref") for record in records}
+        for record in records:
+            if record.get("unseenField") is not True:
+                continue
+            identity = _field_identity(record)
+            left = next((ref for ref, was in known.items() if was == identity and ref not in refs), None)
+            if left is not None:
+                del known[left]
+                record["unseenField"] = False
+            known[record.get("ref")] = identity
+        field = functools.partial(_observe_field, retain_width)
+        widths = OBSERVE_DISPLAY_WIDTHS
+        lines = []
+        # Last, so that the hidden inputs a component library keeps behind its drawn ones take no drawn field's place.
+        for e in sorted(_one_entry_per_question(records), key=lambda e: bool(_unreached_notes(e))):
+            group = f" group={field(e['group'], widths['group'])}" if e.get("group") else ""
+            facts = _field_facts(e, field, _NEW_FIELD_OPTIONS_MAX) + group
+            added = e.get("newOptions") or []
+            if 0 < len(added) < len(e["options"]):
+                # The question itself was seen, so its new options are told apart from those it had.
+                facts += (
+                    f" (new:{_field_facts({'options': added, 'optionsRetained': True}, field, _NEW_FIELD_OPTIONS_MAX)})"
+                )
+            facts += _unreached_notes(e)
+            line = _mask_refs(f"{_observe_kind(e)} {field(e.get('label', ''), widths['label'])}{facts}")
+            lines.append(_escape_tags_in_text(_observe_render_clips(line)))
+        known_fields[realm] = known
+        return lines
+
+    async def _new_fields_line(read: _PageText, prior: _TextBaseline | None) -> tuple[str, int | None]:
+        """The line that names the form fields `read` was the first to see, and how many they are: None when no read
+        to name them ran and ended in time."""
+        named = await asyncio.gather(
+            *(
+                _bounded_text_read(_new_fields(realm), _NEW_FIELDS_READ_TIMEOUT_SECONDS, "fields")
+                for realm in read.field_realms
+                if realm in known_fields
+            )
+        )
+        fields = [field for lines in named for field in lines or []]
+        if not fields:
+            return "", None if all(lines is None for lines in named) else 0
+        what = "1 form field" if len(fields) == 1 else f"{len(fields)} form fields"
+        # As in the page's new text beside it, no name, value or option may show a part of a hidden value.
+        named_texts = [re.split(r"""(['"|])""", field) for field in fields[:_NEW_FIELDS_MAX]]
+        shown = _parts_hidden_from_model(named_texts, *_page_states(read, prior))
+        line = f"\n{what} appeared that the last observe did not list: {'; '.join(shown)}"
+        if len(fields) > _NEW_FIELDS_MAX:
+            line += f"; +{len(fields) - _NEW_FIELDS_MAX} more"
+        return line, len(fields)
+
+    def _with_delta_section(result: ToolResult, section: str, *, fields_only: bool = False) -> ToolResult:
         if not section:
             return result
         delta_at = len(result.content)
-        return dataclasses.replace(
-            result,
-            content=result.content + section,
-            data={**(result.data or {}), "delta_at": delta_at, "delta_end": delta_at + len(section)},
-        )
+        data = {**(result.data or {}), "delta_at": delta_at, "delta_end": delta_at + len(section)}
+        if fields_only:
+            data["delta_fields_only"] = True
+        return dataclasses.replace(result, content=result.content + section, data=data)
 
     def _apply_file_picker(specs: list[ToolSpec]) -> None:
         """Wrap every tool so its result says when the page opened a file picker that no result has reported."""
@@ -22697,6 +23058,10 @@ def build_browser_tools(
                             unseen_text.batch.append("\n" + shown_first)
                     if unseen_text is not None:
                         perceived.add(hash(read.nonce))
+                # Before the baseline moves: a deadline that ends the call here leaves the new text for the next read.
+                fields_line, new_fields = (
+                    await _new_fields_line(read, text_baselines.get(page)) if spec_name != "observe" else ("", None)
+                )
                 prior = text_baselines.get(page)
                 risen, since = _remember(page, read, seq)
                 landed = prior is None or prior.nonce != read.nonce
@@ -22724,8 +23089,10 @@ def build_browser_tools(
                     shown_fresh = sum(1 for i, (_, rank) in enumerate(risen) if rank != 0 and i not in left_out)
                 else:
                     shown_fresh = 0
+                fields_only = not section
+                section = fields_line + section
                 if not section:
-                    record_text_delta(time.monotonic() - started, 0)
+                    record_text_delta(time.monotonic() - started, 0, new_fields=new_fields)
                     return result
                 returned = sum(1 for _, rank in risen if rank == 0)
                 earlier = len(before) + held + returned - pending_held
@@ -22735,8 +23102,9 @@ def build_browser_tools(
                     len(section),
                     pending=earlier,
                     shown_fresh=shown_fresh,
+                    new_fields=new_fields,
                 )
-                return _with_delta_section(result, section)
+                return _with_delta_section(result, section, fields_only=fields_only)
 
             spec.handler = wrapped
 
@@ -22926,7 +23294,11 @@ def build_browser_tools(
                 navigated.add(page)  # else the next acting call skips its before-action read and reports nothing
             return ""
         section = _take_unreported(page, read, seq, before_this_call=before_this_call)
-        return _take_flushed(seq)[0] + section
+        section = _take_flushed(seq)[0] + section
+        if before_this_call and not section:
+            # A finish is held on any answer, and a new field alone is no reason to hold it.
+            return ""
+        return (await _new_fields_line(read, prior))[0] + section
 
     async def get_html(args: dict[str, Any]) -> ToolResult:
         page, error = await _resolve_page()
@@ -23406,7 +23778,7 @@ def build_browser_tools(
                 return {"x": x - box["x"] - border_left, "y": y - box["y"] - border_top}
         return None
 
-    def _with_target_label(handler: ToolHandler) -> ToolHandler:
+    def _with_target_label(handler: ToolHandler, *, presses: bool) -> ToolHandler:
         """Capture the target's page-visible name, kind and question BEFORE the handler runs and carry them on
         the result.
 
@@ -23418,6 +23790,7 @@ def build_browser_tools(
         async def wrapped(args: dict[str, Any]) -> ToolResult:
             selector = args.get("selector")
             target: dict[str, Any] = {}
+            choice: RedactedChoice | None = None
             # The page comes from the preflight handoff, read and not popped -- the handler's own
             # _resolve_page consumes it. Never page_provider(): a second must_get_working_page can
             # recover or relaunch a page, and a label is not worth a side effect. Every labelled tool
@@ -23446,13 +23819,39 @@ def build_browser_tools(
                 except Exception:
                     raw = None
                 target = _target_data(raw)
-            result = await handler(args)
+                if presses:
+                    choice = await read_redacted_choice(page, selector)
+            _target_kind[:] = [target.get(TARGET_KIND_DATA_KEY)]
+            _target_hidden[:] = [choice is not None and choice.holds_value]
+            keep_pressed_words_var.set(choice is not None and choice.unread)
+            _picks_hidden.clear()
+            _open_pick.clear()
+            try:
+                result = await handler(args)
+            except asyncio.CancelledError:
+                # The page gave no answer until the call was cut off, so nobody can tell whether the press got there.
+                if choice is not None:
+                    await _cover_pressed(page, choice, None)
+                raise
+            except Exception:
+                # A press can reach its target and still end in an error, such as when the next page loads too slowly.
+                if choice is not None:
+                    await _settle_press(page, choice, selector)
+                raise
+            finally:
+                for pick, offered in _open_pick:
+                    note_unread_pick(pick, offered)
+            if _picks_hidden:
+                result.holds_hidden_value = None if None in _picks_hidden else any(_picks_hidden)
             # Only a call that acted carries a name/kind. The probe resolves the selector on its own,
             # so on a refusal the two can disagree about which element the selector meant -- a cloned
             # marker matching twice resolves here to the clone and is then refused for exactly that
             # ambiguity, and naming the twin nobody touched is worse than naming nothing. A list that could not
             # settle a row is not a refusal: the control was opened and its list waits for a pick.
             acted = result.status == "ok" or result.error_class in OPENED_LIST_ERROR_CLASSES
+            if choice is not None:
+                dispatched = (result.data or {}).get(CLICK_DISPATCHED_DATA_KEY) is True
+                await _settle_press(page, choice, selector, dispatched=dispatched)
             if not target or not acted:
                 return result
             data = {**(result.data or {}), **target}
@@ -25198,6 +25597,10 @@ def build_browser_tools(
 
     # Placeholders of the current typing call that no saved value replaced.
     typed_as_text: list[str] = []
+    # The type of the field that the current typing call writes into, empty until it is read.
+    typed_into: list[str] = []
+    # Reads of that type after the write, which only the end of the typing call waits for.
+    typed_field_reads: list[asyncio.Task[None]] = []
 
     def _saying_it_closed(result: ToolResult, selector: str) -> ToolResult:
         line = f"The page scrolled to {selector}, and what was open over it closed."
@@ -26247,7 +26650,14 @@ def build_browser_tools(
         # candidate scoring (word-overlap with the TYPED query) can drop a row the widget still renders.
         rows_armed = await _arm_rows_at_press(page, selector)
         try:
-            if not await _click_stamped_row(page, stamp, best_txt, _SUGGESTION_ROW_CLICK_TIMEOUT_MS):
+            if not await _click_stamped_row(
+                page,
+                stamp,
+                best_txt,
+                _SUGGESTION_ROW_CLICK_TIMEOUT_MS,
+                values=declared,
+                picks_hidden=_picks_hidden,
+            ):
                 raise RuntimeError("stamped suggestion row is no longer the matched row")
             clicked = True
         except Exception:
@@ -26283,7 +26693,12 @@ def build_browser_tools(
                             LOG.debug("taskv3 commit-event arm failed", selector=selector)
                         rows_armed = await _arm_rows_at_press(page, selector)
                         clicked = await _click_stamped_row(
-                            page, f'[data-tv3-sugg="{idx}"]', best_txt, _SUGGESTION_ROW_CLICK_TIMEOUT_MS
+                            page,
+                            f'[data-tv3-sugg="{idx}"]',
+                            best_txt,
+                            _SUGGESTION_ROW_CLICK_TIMEOUT_MS,
+                            values=declared,
+                            picks_hidden=_picks_hidden,
                         )
             except Exception:
                 clicked = False
@@ -27013,6 +27428,7 @@ def build_browser_tools(
             "option (such as 'Other') only if a shorter search also returns nothing"
         )
         url = page.url
+        choice = await read_redacted_choice(page, selector)
         held_before = await _read_field_value(page, selector)
         selections_before = await _own_field_selections(page, selector)
         # The rows showing now are the widget's unfiltered list, not an answer to the query: only rows
@@ -27044,25 +27460,37 @@ def build_browser_tools(
             # box, is a commit: a result row rendered beside the input is an offer, whatever its text.
             added = await _added_selections()
             committed = added[0] if len(added) == 1 else (held.strip() if not added and held and held.strip() else None)
-            if committed is not None and _label_names_value(committed, value):
+            if committed is None:
+                return None
+            if added:
+                hidden = await cover_chosen_redacted_values(choice, [committed])
+            else:
+                # The box alone does not tell a pick from a search that the widget rewrote, so nothing is covered.
+                hidden = None if choice is None else note_unread_pick(choice, [value, committed])
+            _open_pick.clear()
+            if _label_names_value(committed, value):
+                _picks_hidden.append(hidden)
                 return ToolResult.ok(
                     f"selected {value!r} for {selector} (committed value: {_quoted_held(committed)}); the widget "
                     f"committed it itself when Enter searched for {typed!r}"
                 )
-            if committed is not None:
-                return ToolResult.error(
-                    f"pressing Enter in {selector} to search for {typed!r} made the widget commit "
-                    f"{_quoted_held(committed)} itself, not {value!r} — the field now holds "
-                    f"{_quoted_held(committed)}; if that is not acceptable, remove it, then "
-                    "call select_combobox again with press_enter=true and a search that returns several rows",
-                    error_class="enter_committed_other",
-                )
-            return None
+            return ToolResult.error(
+                f"pressing Enter in {selector} to search for {typed!r} made the widget commit "
+                f"{_quoted_held(committed)} itself, not {value!r} — the field now holds "
+                f"{_quoted_held(committed)}; if that is not acceptable, remove it, then "
+                "call select_combobox again with press_enter=true and a search that returns several rows",
+                error_class="enter_committed_other",
+            )
 
+        # A value that was typed in full is covered already.
+        if choice is not None and typed != value:
+            _open_pick[:] = [(choice, [value])]
         try:
             try:
                 await input_dispatch.press(page, selector, "Enter", timeout=5000)
-            except Exception:
+            except Exception as exc:
+                if _open_pick and not _sent_before_timeout(exc) and await _page_answers(page):
+                    _open_pick.clear()
                 return _settled(
                     ToolResult.error(
                         f"typed {typed!r} into {selector} but could not press Enter in it — the field is NOT "
@@ -27104,6 +27532,9 @@ def build_browser_tools(
                         error_class="enter_committed_other",
                     )
                 )
+            # A widget can take its box away with a pick, so a box that cannot be read tells nothing.
+            if held_before is not None and held is not None:
+                _open_pick.clear()
             if found is None:
                 why = await _unverifiable_because(page, selector)
                 if why:
@@ -27312,15 +27743,36 @@ def build_browser_tools(
             shape = await page.eval_on_selector(
                 selector,
                 "el => [el.tagName === 'TEXTAREA' ? 'textarea' : (el.getAttribute('type') || 'text').toLowerCase(),"
-                " el.getAttribute('maxlength')]",
+                f" el.getAttribute('maxlength'), ({_TYPED_FIELD_TYPE_JS})(el)]",
             )
         except Exception:
             return "text", None
-        if not isinstance(shape, list) or len(shape) != 2:
+        if not isinstance(shape, list) or len(shape) < 2:
             return "text", None
+        typed_into[:] = [kind for kind in shape[2:] if isinstance(kind, str)]
         field_type = shape[0] if isinstance(shape[0], str) and shape[0] else "text"
         raw_maxlength = shape[1].strip() if isinstance(shape[1], str) else ""
         return field_type, int(raw_maxlength) if re.fullmatch(r"\d+", raw_maxlength) else None
+
+    async def _read_typed_field_again(page: Any, selector: str) -> None:
+        with contextlib.suppress(Exception):
+            try:
+                kind = await page.evaluate(_NAMED_FIELD_TYPE_JS, selector)
+            except Exception:
+                # Only the driver reads its own selectors, and an Enter can take the field away first. Until its answer
+                # is there, the field counts as unread.
+                before = typed_into[:]
+                typed_into.clear()
+                kind = await page.eval_on_selector(selector, _TYPED_FIELD_TYPE_JS)
+                typed_into[:] = before
+            if kind == "password":
+                typed_into[:] = [kind]
+
+    def _note_typed_field(page: Any, selector: str) -> None:
+        # A page can turn its text field into a password field once it has the focus, so its type is read again after
+        # the write. An Enter that follows never waits for the answer.
+        if typed_into != ["password"]:
+            typed_field_reads.append(asyncio.create_task(_read_typed_field_again(page, selector)))
 
     async def _declares_spinbutton_role(page: Any, selector: str) -> bool | None:
         # A date segment declares role=spinbutton, so one property read answers "could this be one at
@@ -28414,14 +28866,21 @@ def build_browser_tools(
         result = None
         closed_by_scroll.clear()
         typed_as_text.clear()
+        typed_into.clear()
         try:
             result = await _type_text(args, write)
+            if typed_field_reads:
+                await asyncio.wait(typed_field_reads, timeout=_TYPED_FIELD_READ_SECONDS)
+            result.field_type = typed_into[0] if typed_into else None
             if typed_as_text and result.status != "error":
                 result.content += (
                     f"\n{', '.join(typed_as_text)} was typed as text: no saved value was put in its place."
                 )
             return _saying_it_closed(result, closed_by_scroll[0]) if closed_by_scroll else result
         finally:
+            for read in typed_field_reads:
+                read.cancel()
+            typed_field_reads.clear()
             centred_by_check.clear()
             if write:
                 await _end_date_write(write, result)
@@ -28477,6 +28936,7 @@ def build_browser_tools(
                     label for label in (order if isinstance(order, list) else []) if label in _DATE_SEGMENT_ORDER
                 ] or list(_DATE_SEGMENT_ORDER)
                 if group.get("ok"):
+                    typed_into[:] = ["date"]
                     # A whole date needs all three segments; a month/year or year-only group takes one
                     # component at a time.
                     date_components = (
@@ -28636,6 +29096,7 @@ def build_browser_tools(
             # some other unhandled widget; leave it on today's path rather than guess.
             await _start_row_search(page, selector)
             if not await _anchor_typeable(page, selector) and await _anchor_has_list_semantics(page, selector):
+                typed_into[:] = ["list"]
                 return await _open_observe_pick(page, selector, text)
             opened_by_typing = await _list_opened_on_an_empty_field(page, selector)
             result = await _type_typeahead_commit(
@@ -28647,6 +29108,7 @@ def build_browser_tools(
                 date_group=date_group,
                 without_click=without_click,
             )
+            _note_typed_field(page, selector)
             result = await _hidden_code_outcome(page, selector, text, result)
             result = await _close_own_list_on_exit(page, selector, result, opened_by_typing=opened_by_typing)
             return await _with_enter_search_fact(page, selector, text, result)
@@ -28818,6 +29280,7 @@ def build_browser_tools(
                 "the field kept the text. Re-observe the field before typing again.",
                 error_class="text_not_held",
             )
+        _note_typed_field(page, selector)
         entry = (
             await _one_time_code_read_back(
                 page, selector, written, native_release_url, secret=typed_secret, resolved_secret=resolved_secret
@@ -29048,9 +29511,10 @@ def build_browser_tools(
             )
         opened_with = await _read_typed_text(editor)
         try:
-            numeric = bool(await editor.evaluate(_NUMERIC_CELL_EDITOR_JS))
+            numeric = await editor.evaluate(_NUMERIC_CELL_EDITOR_JS)
         except Exception:
             numeric = False
+        typed_into[:] = [numeric] if isinstance(numeric, str) else []
         if not numeric:
             state, unchanged = await cancel(editor, opened_with)
             with contextlib.suppress(Exception):
@@ -30682,7 +31146,14 @@ def build_browser_tools(
         except Exception:
             LOG.debug("taskv3 menu list stamp failed", selector=selector)
         try:
-            if not await _click_stamped_row(page, f'[data-tv3-menu="{idx}"]', matched, 5000):
+            if not await _click_stamped_row(
+                page,
+                f'[data-tv3-menu="{idx}"]',
+                matched,
+                5000,
+                values=chosen_values,
+                picks_hidden=_picks_hidden,
+            ):
                 raise RuntimeError("stamped menu row is no longer the matched row")
         except Exception:
             return ToolResult.error(
@@ -31604,6 +32075,7 @@ def build_browser_tools(
         else:
             by_label, ask_text = False, ([str(value)] if value is not None else [])
         asked = await _resolved(ask_text)
+        choice = await read_redacted_choice(page, selector)
         picked: dict[int, tuple[str, str]] = {}
         started = steady_since = time.monotonic()
         seen: list[_SelectOption] | None = None
@@ -31641,21 +32113,45 @@ def build_browser_tools(
             if settled:
                 return _select_miss(selector, options, ask_text, found, steady=steady)
             await asyncio.sleep(0.25)
-        if picked:
-            await input_dispatch.select_option(
-                page, selector, index=list(picked), timeout=_ACTION_TIMEOUT_MS, force=force
-            )
-        else:
-            one = label_list is None and value_list is None
-            wanted = (asked[0] if asked else value) if one else asked
-            await input_dispatch.select_option(
-                page,
-                selector,
-                label=wanted if by_label else None,
-                value=None if by_label else wanted,
-                timeout=_ACTION_TIMEOUT_MS,
-                force=force,
-            )
+        heard = await hear_picked_options(choice, _ACTION_TIMEOUT_MS + 1000)
+        if choice is not None:
+            # A list that is not there yet has no words to read, only the label that was asked for.
+            late_words = [*map(str, asked)] if by_label else None
+            _open_pick[:] = [(choice, late_words if seen is None else _option_words(seen))]
+        try:
+            if picked:
+                taken = await input_dispatch.select_option(
+                    page, selector, index=list(picked), timeout=_ACTION_TIMEOUT_MS, force=force
+                )
+            else:
+                one = label_list is None and value_list is None
+                wanted = (asked[0] if asked else value) if one else asked
+                taken = await input_dispatch.select_option(
+                    page,
+                    selector,
+                    label=wanted if by_label else None,
+                    value=None if by_label else wanted,
+                    timeout=_ACTION_TIMEOUT_MS,
+                    force=force,
+                )
+        except Exception as exc:
+            if choice is not None:
+                if (
+                    _locator_never_resolved(exc)
+                    or _NOT_A_LIST in str(exc).split("\n", 1)[0]
+                    or _picked_nothing(exc)
+                    or (choice.unread and await _refused(page, selector))
+                ):
+                    # The driver never found the list or the option, so nothing was picked.
+                    _open_pick.clear()
+                elif seen is not None and (held_words := await _held_after_error(choice, heard)) is not None:
+                    # A page can take a pick and then reset its list, so what was asked for counts too.
+                    fits = [seen[at] for match in found for at in match.fits]
+                    _open_pick[:] = [(choice, [*map(str, asked), *_option_words(fits), *held_words])]
+            raise
+        hidden = None if choice is None else await cover_picked_options(choice, heard, taken)
+        if hidden is not None:
+            _open_pick.clear()
         # Every select is read back: a page handler can refuse or reset a choice, and a set-valued control's call
         # that discarded every prior selection otherwise reports the same bare success as one that added to them.
         record_entry_variant("select_native_multiple" if is_multi else "select_native")
@@ -31663,6 +32159,25 @@ def build_browser_tools(
             readback = await page.evaluate(_SELECT_READBACK_JS, await _probe_arg(page, selector))
         except Exception:
             readback = None
+        if choice is not None:
+            if hidden is None:
+                offered: list[str] | None
+                if seen is not None:
+                    held_now = readback if isinstance(readback, dict) else {}
+                    names = [*(held_now.get("selectedLabels") or []), *(held_now.get("selectedValues") or [])]
+                    offered = [*_option_words(seen), *taken, *map(str, names)]
+                elif by_label:
+                    # The list came late, so nothing heard the pick. The driver took the options with these labels.
+                    offered = [*asked, *taken]
+                else:
+                    late: list[_SelectOption] | None = None
+                    with contextlib.suppress(Exception):
+                        late = _select_options_read(await page.eval_on_selector(selector, _SELECT_OPTIONS_JS))
+                    picks = [option for option in late or () if option.value in taken]
+                    offered = _option_words(picks) if {option.value for option in picks} == {*taken} else None
+                hidden = note_unread_pick(choice, offered)
+                _open_pick.clear()
+            _picks_hidden.append(hidden)
         value_read: Any = None
         post: dict[str, Any] | None = None
         committed_value: bool | None = None
@@ -34003,10 +34518,22 @@ def build_browser_tools(
             _tool_spec.compactable = True
         if _tool_spec.name in ("observe", "look"):
             _tool_spec.issues_handles = True
+        # Inside the target label, which reads the target for this.
+        if action_places is not None and _tool_spec.name in PLACE_TOOL_NAMES:
+            _tool_spec.handler = with_place(
+                _tool_spec.name,
+                _tool_spec.handler,
+                action_places,
+                page_slot=_prefetched_page,
+                realm_slot=_acted_realm,
+                handle_slot=_acted_handle,
+                kind_slot=_target_kind,
+                hidden_slot=_target_hidden,
+            )
         if _tool_spec.name in _TARGET_LABEL_TOOL_NAMES:
             # Innermost of the selector wrappers: outside it the selector may still be a mark=N/ref=N
             # handle or an unnormalized `#id`, neither of which the probe can resolve.
-            _tool_spec.handler = _with_target_label(_tool_spec.handler)
+            _tool_spec.handler = _with_target_label(_tool_spec.handler, presses=_tool_spec.name == "click")
         if _tool_spec.name in _SELECTOR_GUARD_TOOL_NAMES - _READING_TOOL_NAMES:
             _tool_spec.handler = _with_fold_facts(_tool_spec.handler)
         if _tool_spec.name in _INERT_DIAGNOSIS_TOOL_NAMES:
@@ -34144,6 +34671,27 @@ def _holds_a_value(e: dict[str, Any]) -> bool:
 def _observe_kind(e: dict[str, Any]) -> str:
     sub = e.get("type") or e.get("role")
     return _digest_token(e["tag"], 40) + (f"/{_digest_token(sub, 40)}" if sub else "")
+
+
+def _unreached_notes(e: dict[str, Any]) -> str:
+    notes = ""
+    if e.get("a11yRemoved"):
+        # What the page declared, not a prediction: aria-hidden with a negative tabindex does
+        # not stop a click landing or a field filling (measured), and a control the page
+        # disowned can still be the only one there is. What it does do is tell a design
+        # system's own clickable surface apart from the native control it stands in for, when
+        # the two render the same caption and the digest lines would otherwise be identical.
+        notes += " [aria-hidden: the page keeps this out of its accessibility tree and tab order]"
+    if e.get("folded"):
+        notes += f" [not on screen: {_FOLD_FACTS[e['folded']]}]"
+    return notes
+
+
+def _field_identity(e: dict[str, Any]) -> tuple[str, str, str]:
+    """What a field keeps when the page redraws it. One without a label is listed by its value, which is no label."""
+    label = str(e.get("label") or "")
+    label = "" if label == str(e.get("value") or "").strip() else label
+    return _observe_kind(e), label, str(e.get("nameAttr") or e.get("question") or "")
 
 
 def _download_signal_identity(name: str) -> str:

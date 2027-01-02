@@ -32,17 +32,25 @@ function longAnswer(value: unknown): value is string {
   );
 }
 
-function AnswerText({ text }: { text: string }) {
+export function AnswerText({
+  text,
+  copy = true,
+}: {
+  text: string;
+  copy?: boolean;
+}) {
   return (
     <div className="flex shrink-0 items-start gap-1.5">
       <p className="min-w-0 max-w-prose whitespace-pre-wrap break-words text-xl leading-relaxed">
         {text}
       </p>
-      <CopyButton
-        value={text}
-        ariaLabel="Copy answer"
-        className="size-7 shrink-0 text-muted-foreground hover:text-foreground"
-      />
+      {copy && (
+        <CopyButton
+          value={text}
+          ariaLabel="Copy answer"
+          className="size-7 shrink-0 text-muted-foreground hover:text-foreground max-md:-my-1.5 max-md:size-10"
+        />
+      )}
     </div>
   );
 }

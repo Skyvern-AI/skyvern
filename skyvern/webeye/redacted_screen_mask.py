@@ -11,7 +11,7 @@ import re
 import secrets
 import urllib.parse
 import weakref
-from collections.abc import AsyncIterator, Hashable, Iterable, Iterator
+from collections.abc import AsyncIterator, Collection, Hashable, Iterable, Iterator
 from typing import cast
 
 import structlog
@@ -24,7 +24,9 @@ from skyvern.forge.sdk.credential_site_policy import origin_of, site_of
 from skyvern.utils.contained_effects import contained_effect
 from skyvern.utils.redacted_input_values import (
     WHOLE_TEXT_MARK,
+    redacted_value_finder,
     redacted_value_pattern_source,
+    redacted_values_chosen,
     redacted_values_sent,
 )
 from skyvern.utils.redacted_value_parts import with_value_parts
@@ -38,7 +40,17 @@ from skyvern.webeye.utils.page import (
 LOG = structlog.get_logger()
 
 _INSTALL_TIMEOUT_SECONDS = 5
+# The page tells of a pick while it is made, so this only ends the wait if the page's own code stopped the event.
+_HEARD_TIMEOUT_SECONDS = 1
 _WORLD_NAME = "redacted_cover"
+# A thing with more text is a region of the page, and pressing it chooses nothing.
+MOST_CHOSEN_TEXT = 400
+# As much as a row of a table says. With more text beside a value, a page could have written many guesses on the
+# one thing that the run presses.
+_MOST_TEXT_BESIDE_A_VALUE = 120
+# A row of a list has at most five texts of its own and declares at most twelve values. The page's own scripts can make
+# either answer longer.
+MOST_READINGS = 20
 # Chromium refuses a regex with too many pieces in a row ("Stack overflow"), and the site would then get no cover at
 # all. The shortest one that it refused had 56,000 signs, for a text of single letters.
 _LONGEST_REGEX = 30_000
@@ -62,6 +74,12 @@ def _site(url: str | None) -> Hashable | None:
         return None
 
 
+def _places(values: Collection[str], text: str) -> set[int]:
+    """The positions in ``text`` where one of ``values`` stands."""
+    finder = redacted_value_finder(values)
+    return {place for start, end in finder(text) for place in range(start, end)} if finder else set()
+
+
 def _halves(text: str) -> list[str]:
     """A very long text in two. Cut where no word or number touches the other half, both halves are found. Not near an
     end of the text: a half such as "Name:" stands all over a page."""
@@ -81,6 +99,9 @@ class _Cover:
     # Per site, each value the run sent there with the text that carried it. A site is covered for that text
     # only: a cover that knew more would tell a page which of the guesses it plants are right.
     given: dict[Hashable, set[tuple[str, str]]] = dataclasses.field(default_factory=dict)
+    # Per site, each value with the text and the names of a chosen thing that says much more than the value. Each of
+    # them is covered as one piece, which does not tell the page where in them the value is.
+    chosen: dict[Hashable, set[tuple[str, str]]] = dataclasses.field(default_factory=dict)
 
     def give(self, url: str | None, sent: set[tuple[str, str]]) -> bool:
         site = _site(url)
@@ -89,14 +110,40 @@ class _Cover:
         self.given.setdefault(site, set()).update(sent)
         return True
 
-    def source(self, url: str | None) -> str | None:
-        """One regex a line, several when the run typed a long list into the site."""
-        texts = {
+    def covers(self, url: str | None, words: str) -> bool:
+        """Whether the pages of that site hide each value in ``words`` already."""
+        values = {value for value, _ in redacted_values_chosen(words, self.values)}
+        return _places(values, words) <= _places(self._texts(_site(url)), words)
+
+    def choose(self, url: str | None, readings: Iterable[str]) -> bool:
+        """Count the values in the words of what the run chose on ``url`` as sent there. True if one is new. Each line
+        of a reading is a text of its own."""
+        site, new = _site(url), False
+        for words in readings if site is not None else ():
+            if self.covers(url, words):
+                continue
+            sent = redacted_values_chosen(words, self.values)
+            hidden = _places({value for value, _ in sent}, words)
+            if len(words) - len(hidden) <= _MOST_TEXT_BESIDE_A_VALUE:
+                new |= self.give(url, sent)
+                continue
+            whole = {(value, text) for value, _ in sent for text in words.split("\n")}
+            new |= not whole <= self.chosen.get(site, set())
+            self.chosen.setdefault(site, set()).update(whole)
+        return new
+
+    def _texts(self, site: Hashable | None) -> set[str]:
+        return {
             text + WHOLE_TEXT_MARK if value.endswith(WHOLE_TEXT_MARK) else text
-            for value, text in self.given.get(_site(url), ())
+            for value, text in self.given.get(site, ())
             if value in self.values
         }
-        return "\n".join(self._regexes(sorted(texts))) or None
+
+    def source(self, url: str | None) -> str | None:
+        """One regex a line, several when the run typed a long list into the site."""
+        site = _site(url)
+        chosen = {text + WHOLE_TEXT_MARK for value, text in self.chosen.get(site, ()) if value in self.values}
+        return "\n".join(self._regexes(sorted(self._texts(site) | chosen))) or None
 
     def _regexes(self, texts: list[str]) -> Iterator[str]:
         source = self._regex(set(texts))
@@ -256,8 +303,9 @@ _BARS_SCRIPT = """
     if (field.nodeName === "SELECT") {
       // A list box shows every option; a closed dropdown shows the selected one.
       const options = field.multiple || field.size > 1 ? field.options : field.selectedOptions;
-      // An option's label attribute is shown in place of its text.
-      shown = Array.from(options, (option) => option.label).join("\\n");
+      // An option's label attribute is shown in place of its text. Its value is what the form sends, and that can be
+      // the text to hide, such as CT for Connecticut.
+      shown = Array.from(options, (option) => option.label + "\\n" + option.value).join("\\n");
     }
     const match = patterns.some((pattern) => shown.search(pattern) >= 0);
     if (field.hasAttribute(held)) {
@@ -391,6 +439,76 @@ function () {
   return element;
 }
 """
+# The words of a thing that is about to be pressed: its text, its names, and the value its form sends. A text is read
+# node by node, as the cover reads a page, so that it is found again as one piece, and once more as shown, where one
+# word can stand in two nodes. The names of one reading stand on a line each.
+CHOSEN_WORDS_SCRIPT = """
+(element, limit) => {
+  // Pressing a list or an editable area chooses nothing that stands in it.
+  if (element.isContentEditable || ["SELECT", "TEXTAREA"].includes(element.nodeName)) return [];
+  const one = (...texts) => texts.filter(Boolean).join("\\n").replace(/\\s+/g, " ").trim();
+  const apart = (texts) => [...new Set(texts)].filter(Boolean).join("\\n");
+  const shown = (thing) => one(thing.innerText);
+  const text = (thing) => {
+    const nodes = new Set();
+    const slots = [];
+    let length = 0;
+    const read = (node) => {
+      if (length > limit || nodes.has(node)) return;
+      if (node.nodeType === Node.TEXT_NODE) {
+        nodes.add(node);
+        length += one(node.data).length;
+      } else if (!["SCRIPT", "STYLE", "NOSCRIPT"].includes(node.nodeName)) {
+        if (node.nodeName === "SLOT") slots.push(node);
+        if (node.shadowRoot) node.shadowRoot.childNodes.forEach((child) => read(child));
+        node.childNodes.forEach((child) => read(child));
+      }
+    };
+    read(thing);
+    for (const slot of slots) slot.assignedNodes({ flatten: true }).forEach((node) => read(node));
+    return one(...[...nodes].map((node) => node.data));
+  };
+  const own = text(element);
+  if (own.length > limit) return [];
+  const names = [];
+  for (const named of [element, ...element.querySelectorAll("[alt], [aria-label], [title]")]) {
+    for (const name of ["alt", "aria-label", "title"]) names.push(one(named.getAttribute(name)));
+  }
+  const root = element.getRootNode();
+  const labels = [...(element.labels || [])];
+  for (const id of (element.getAttribute("aria-labelledby") || "").split(/\\s+/)) {
+    const label = id && root.getElementById && root.getElementById(id);
+    if (label) labels.push(label);
+  }
+  const sends = ["button", "checkbox", "radio", "reset", "submit"].includes(element.type);
+  return [
+    own,
+    shown(element),
+    apart([...names, ...labels.map(text)]),
+    apart(labels.map(shown)),
+    sends ? one(element.value) : "",
+  ].filter((reading) => reading && reading.length <= limit);
+}
+"""
+# The names that a list's options have while the browser picks them. Afterwards the page can rename an option or empty
+# the list. Null if no pick was heard within ``limit`` milliseconds.
+_PICKED_OPTIONS_SCRIPT = """
+(list, limit) => new Promise((done) => {
+  const view = list.ownerDocument.defaultView;
+  const end = (picked) => {
+    view.removeEventListener("input", note, true);
+    done(picked);
+  };
+  const note = (event) => {
+    const changed = event.composedPath()[0];
+    // The page can have put a new list in the place of this one.
+    if (changed !== list && (list.isConnected || !changed.selectedOptions)) return;
+    end(Array.from(changed.selectedOptions, (option) => [option.label, option.value]));
+  };
+  view.addEventListener("input", note, true);
+  view.setTimeout(end, limit, null);
+})
+"""
 _MARK_SCRIPT = """
 function (attribute) {
   if (this.isContentEditable || ["INPUT", "TEXTAREA", "SELECT"].includes(this.nodeName)) this.setAttribute(attribute, "");
@@ -462,7 +580,7 @@ async def _draw(session: CDPSession, frame: dict, cover: _Cover, lift: bool = Fa
 
 async def _draw_bars(browser_context: BrowserContext, frame: Frame, lift: bool = False, picture: bool = False) -> None:
     cover = _covers[browser_context]
-    if not lift and not (cover.values and cover.given):
+    if not lift and not (cover.values and (cover.given or cover.chosen)):
         return
     try:
         async with asyncio.timeout(_INSTALL_TIMEOUT_SECONDS):
@@ -664,6 +782,35 @@ async def _cover_new_account_password(
         await cast(ElementHandle, target).evaluate(SECRET_VISUAL_MASK_SCRIPT)
 
 
+async def _receiver(
+    realm: Page | Frame | None, target: str | Locator | ElementHandle
+) -> tuple[ElementHandle, Frame] | None:
+    """The element behind ``target`` and the frame whose site gets what the run sends to it. None if that is unclear."""
+    field = frame = None
+    with contextlib.suppress(Exception):
+        if isinstance(target, str):
+            field = await cast(Page, realm).query_selector(target)
+        else:
+            field = await target.element_handle() if hasattr(target, "element_handle") else target
+        frame = await field.owner_frame()
+    # A field that is not there says nothing about which site would get the text.
+    if not field or not frame:
+        return None
+    # Keys sent to a frame element go to whatever has the focus in the document it holds.
+    if await field.content_frame():
+        return None
+    # A blank or srcdoc document belongs to the frame that holds it and a blob: URL names the origin that
+    # made it. A data: document belongs to no site.
+    blank = frame.url.startswith("about:")
+    while frame.parent_frame and frame.url.startswith("about:"):
+        frame = frame.parent_frame
+    # Another site can have made a blank document. Its own answer is read in the page's world, where it can
+    # be changed, so it only ever takes the text away from the frame that holds it.
+    if blank and _site(await field.evaluate("() => self.origin")) != _site(frame.url.removeprefix("blob:")):
+        return None
+    return field, frame
+
+
 async def cover_typed_redacted_values(
     realm: Page | Frame | None, target: str | Locator | ElementHandle | None, text: str
 ) -> None:
@@ -687,30 +834,10 @@ async def cover_typed_redacted_values(
             if target is None:
                 await _cover_focused(page, cover, sent)
                 return
-            field = frame = None
-            with contextlib.suppress(Exception):
-                if isinstance(target, str):
-                    field = await realm.query_selector(target)
-                else:
-                    field = await target.element_handle() if hasattr(target, "element_handle") else target
-                frame = await field.owner_frame()
-            # A field that is not there says nothing about which site would get the text.
-            if not field or not frame:
+            if (receiver := await _receiver(realm, target)) is None:
                 return
-            # Keys sent to a frame element go to whatever has the focus in the document it holds.
-            if await field.content_frame():
-                return
-            # A blank or srcdoc document belongs to the frame that holds it and a blob: URL names the origin that
-            # made it. A data: document belongs to no site.
-            blank = frame.url.startswith("about:")
-            while frame.parent_frame and frame.url.startswith("about:"):
-                frame = frame.parent_frame
-            # Another site can have made a blank document. Its own answer is read in the page's world, where it can
-            # be changed, so it only ever takes the text away from the frame that holds it.
-            holder = frame.url.removeprefix("blob:")
-            if blank and _site(await field.evaluate("() => self.origin")) != _site(holder):
-                return
-            if cover.give(holder, sent):
+            field, frame = receiver
+            if cover.give(frame.url.removeprefix("blob:"), sent):
                 await _draw_everywhere(page.context)
             # Hidden before the first key, so the value never shows half typed.
             await field.evaluate(_HOLD_SCRIPT, f"data-{cover.name}")
@@ -718,6 +845,131 @@ async def cover_typed_redacted_values(
     except Exception as error:
         # The error's text can quote what was typed, so only its kind is kept.
         LOG.warning("Failed to cover a redacted input value before typing it", error=type(error).__name__)
+
+
+@dataclasses.dataclass(frozen=True, repr=False)
+class RedactedChoice:
+    """What a run with hidden values is about to choose, read before the browser makes the choice."""
+
+    context: BrowserContext
+    # The address of the document that gets the choice. None if that is unclear.
+    url: str | None
+    readings: tuple[str, ...]
+    # Also True if the thing could not be read.
+    holds_value: bool
+    element: ElementHandle | None = None
+    # The thing was not on the page yet, or the page gave no answer, so ``readings`` are only the given names.
+    unread: bool = False
+
+
+async def read_redacted_choice(
+    realm: Page | Frame, target: str | ElementHandle, names: Iterable[str] = ()
+) -> RedactedChoice | None:
+    """Call before ``target`` is pressed or picked in, because that can take it off the page. ``names`` are words of the
+    choice that ``target`` does not show. Nothing is covered yet: a cover on words that the browser then does not choose
+    would tell the page which of its guesses are right. None if the browser has no hidden values.
+    """
+    choice = None
+    try:
+        context = (realm if is_page_like(realm) else realm.page).context
+        cover = _covers.get(context)
+        if not cover or not cover.values:
+            return None
+        choice = RedactedChoice(context, None, tuple(filter(None, names)), holds_value=True, unread=True)
+        async with asyncio.timeout(_INSTALL_TIMEOUT_SECONDS):
+            element = await realm.query_selector(target) if isinstance(target, str) else target
+            if element is not None:
+                # Asked for every choice, so that a page cannot tell from the calls which of its words match.
+                receiver, words = await asyncio.gather(
+                    _receiver(realm, element), element.evaluate(CHOSEN_WORDS_SCRIPT, MOST_CHOSEN_TEXT)
+                )
+                readings = (*words, *choice.readings)[:MOST_READINGS]
+                url = receiver[1].url.removeprefix("blob:") if receiver else None
+                holds_value = any(redacted_values_chosen(text, cover.values) for text in readings)
+                choice = RedactedChoice(context, url, readings, holds_value, element)
+    except Exception as error:
+        # The error's text can quote the page, so only its kind is kept.
+        LOG.warning("Failed to read what a run is about to choose", error=type(error).__name__)
+    return choice
+
+
+async def cover_chosen_redacted_values(
+    choice: RedactedChoice | None, readings: Collection[str] | None = None
+) -> bool | None:
+    """Call once the browser has made ``choice``, with ``readings`` if only then it is known what was chosen. The choice
+    gave the site the values in those words, as typing them does. True if there is one or that is unclear, None if the
+    browser has no hidden values. For an unread choice see ``note_unread_pick``.
+    """
+    if choice is None:
+        return None
+    if choice.unread:
+        return note_unread_pick(choice, readings)
+    holds_value = True
+    try:
+        cover = _covers[choice.context]
+        if readings is None:
+            readings, holds_value = choice.readings, choice.holds_value
+        else:
+            holds_value = any(redacted_values_chosen(text, cover.values) for text in readings)
+        if holds_value and cover.choose(choice.url, readings):
+            async with asyncio.timeout(_INSTALL_TIMEOUT_SECONDS):
+                await _draw_everywhere(choice.context)
+    except Exception as error:
+        # The error's text can quote the page, so only its kind is kept.
+        LOG.warning("Failed to cover a redacted input value after choosing it", error=type(error).__name__)
+    return holds_value
+
+
+# The label and the value of each option that the browser picked. None if the page did not tell them.
+PickedOptions = list[tuple[str, str]] | None
+
+
+async def _picked_options(element: ElementHandle, limit_ms: int) -> PickedOptions:
+    try:
+        options = await element.evaluate(_PICKED_OPTIONS_SCRIPT, limit_ms)
+        return None if options is None else [(str(label), str(value)) for label, value in options]
+    except Exception:
+        return None
+
+
+async def hear_picked_options(choice: RedactedChoice | None, limit_ms: int) -> asyncio.Task[PickedOptions] | None:
+    """Call right before the browser picks in the list of ``choice``, and give the result to ``cover_picked_options``."""
+    if choice is None or choice.element is None:
+        return None
+    heard = asyncio.create_task(_picked_options(choice.element, limit_ms))
+    # Its message leaves first, so the page listens before the pick, and the pick does not wait for an answer.
+    await asyncio.sleep(0)
+    return heard
+
+
+async def cover_picked_options(
+    choice: RedactedChoice, heard: asyncio.Task[PickedOptions] | None, taken: list[str]
+) -> bool | None:
+    """Call once the browser has picked in a list, with the values that it has ``taken``. True if a picked option holds a
+    hidden value. None if the page did not tell which options those are; then call ``note_unread_pick``.
+    """
+    options = None
+    if heard is not None:
+        await asyncio.wait({heard}, timeout=_HEARD_TIMEOUT_SECONDS)
+        options = heard.result() if heard.done() else None
+    if options is None or choice.url is None or [value for _, value in options] != taken:
+        return None
+    return await cover_chosen_redacted_values(choice, [words for option in options for words in option])
+
+
+def note_unread_pick(choice: RedactedChoice, offered: Collection[str] | None) -> bool | None:
+    """Call when nobody can tell what was chosen, with the words of all that was ``offered``: the options of a list before
+    and after the pick, or the pressed thing. None if they are unknown. False if none of them holds a hidden value, True
+    if the site hides each of those already. Else the run stores no more pictures, because nothing can be covered: a
+    cover on something that was not chosen would tell the page which of its guesses are right.
+    """
+    cover, context = _covers[choice.context], skyvern_context.current()
+    if offered is not None and all(cover.covers(choice.url, words) for words in offered):
+        return any(redacted_values_chosen(words, cover.values) for words in offered)
+    LOG.warning("Failed to read what a run chose, so the run stores no more pictures")
+    if context:
+        context.picture_can_show_hidden_value = True
+    return None
 
 
 def cover_opened_redacted_values(page: Page, url: str) -> None:

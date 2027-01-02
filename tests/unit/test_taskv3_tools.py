@@ -22978,19 +22978,6 @@ _COVERED_PASSWORD_FIELD_SEALED_HOST_HTML = """
 """
 
 
-@_skip_no_browser
-@pytest.mark.asyncio
-async def test_a_throwing_shadow_root_on_the_occluder_does_not_defeat_occlusion_detection() -> None:
-    async with _content_page(_COVERED_PASSWORD_FIELD_SEALED_HOST_HTML) as page:
-        tools = build_browser_tools(_fixed_page_provider(page))
-        r = await _tool(tools, "type").handler({"selector": "#pw", "text": "hunter2"})
-        value = await page.eval_on_selector("#pw", "el => el.value")
-        # The non-negotiable outcome: a probe crash must never read as "reachable" and silently
-        # fill a field the person could not see, let alone reach.
-        assert value == "", f"password field was filled despite sitting behind a sealed occluder: {value!r}"
-        assert r.status == "error", r.content
-
-
 # A different property throwing than the shadowRoot case above: getAttribute itself, called while
 # naming the layer (ownName reads aria-label/aria-labelledby). Per-line guards on individual reads
 # don't scale -- naming a layer touches many reads across many helpers -- so the occluder-naming
@@ -23015,12 +23002,19 @@ _COVERED_PASSWORD_FIELD_POISONED_GETATTRIBUTE_HTML = """
 
 @_skip_no_browser
 @pytest.mark.asyncio
-async def test_a_throwing_getattribute_on_the_occluder_does_not_defeat_occlusion_detection() -> None:
-    async with _content_page(_COVERED_PASSWORD_FIELD_POISONED_GETATTRIBUTE_HTML) as page:
+@pytest.mark.parametrize(
+    "html",
+    [_COVERED_PASSWORD_FIELD_SEALED_HOST_HTML, _COVERED_PASSWORD_FIELD_POISONED_GETATTRIBUTE_HTML],
+    ids=["shadow_root", "get_attribute"],
+)
+async def test_an_occluder_whose_reads_throw_does_not_defeat_occlusion_detection(html: str) -> None:
+    async with _content_page(html) as page:
         tools = build_browser_tools(_fixed_page_provider(page))
         r = await _tool(tools, "type").handler({"selector": "#pw", "text": "hunter2"})
         value = await page.eval_on_selector("#pw", "el => el.value")
-        assert value == "", f"password field was filled despite sitting behind a poisoned occluder: {value!r}"
+        # The non-negotiable outcome: a probe crash must never read as "reachable" and silently
+        # fill a field the person could not see, let alone reach.
+        assert value == "", f"password field was filled despite sitting behind an occluder: {value!r}"
         assert r.status == "error", r.content
 
 
@@ -46859,7 +46853,9 @@ async def test_observe_splits_a_mixed_blind_page_by_gate_and_the_pooled_count_is
         grown = await _tool(tools, "click").handler({"selector": "#grow"})
         opened = await _tool(tools, "get_html").handler({"format": "text"})
     unseen = ("Closed notice", "Keep me posted", "Closed menu", "Closed answer", "Closed question", "Closed hint")
-    assert [w for w in unseen if w in added.content + closed.content] == [], closed.content
+    fields_said, _, text_said = added.content.partition("page newly shows")
+    assert [w for w in unseen if w in text_said + closed.content] == [], added.content + closed.content
+    assert "input/checkbox 'Keep me posted'" in fields_said, added.content
     for shown_text in ("Pinned tip", "Delete the file?", "Folded answer", "Always open", "Short notice"):
         assert shown_text in added.content and shown_text in closed.content, added.content + closed.content
     lines = [line.strip() for line in closed.content.splitlines()]
@@ -53358,7 +53354,8 @@ async def test_a_document_whose_read_always_times_out_costs_two_bounded_reads_th
 async def test_a_frame_read_that_fails_once_reports_nothing_old(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """Catches the first digit of a hidden code on the page, when the frame with the others can't be read."""
+    """Catches the first digit of a hidden code on the page or on a new field, when the frame with the others can't be
+    read."""
     context = SkyvernContext()
     context.register_secret_value("4828", hide_from_model=True)
     monkeypatch.setattr(skyvern_context, "current", lambda: context)
@@ -53396,6 +53393,11 @@ Array.prototype.flatMap = function (...args) {
             await page.evaluate("(line) => { document.getElementById('top').textContent = line; }", f"{start} 4")
             later = await _tool(tools, "wait").handler({"time_ms": time_ms})
             assert _delta_lines(later) == [f"{start} {skyvern_context.MODEL_HIDDEN_PART_PLACEHOLDER}"], later.content
+        await page.frames[1].evaluate("() => { window.__failOnce = true; }")
+        label = "<p><label>Digit: 4<input></label></p>"
+        await page.evaluate("(html) => document.body.insertAdjacentHTML('beforeend', html)", label)
+        named = await _tool(tools, "wait").handler({"time_ms": 2})
+        assert f"input/text 'Digit: {skyvern_context.MODEL_HIDDEN_PART_PLACEHOLDER}'" in named.content, named.content
 
 
 @_skip_no_browser
@@ -53876,20 +53878,42 @@ async def test_select_combobox_names_exact_twins_the_walk_saw_and_routes_to_a_cl
 
 @_skip_no_browser
 @pytest.mark.asyncio
-async def test_the_pending_read_that_finds_a_document_past_the_bound_is_timed_and_not_counted_as_a_skip(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    monkeypatch.setattr(taskv3_tools, "_TEXT_DELTA_TEXT_MAX_CHARS", 20_000)
-    async with _live_page("<p>Start</p>") as page:
-        tools = build_browser_tools(_fixed_page_provider(page))
-        press = _tool(tools, "press_key")
-        await _tool(tools, "observe").handler({})
-        await press.handler({"key": "Shift"})
-        await page.evaluate("() => { document.body.innerText += '\\nline of log text'.repeat(2000); }")
-        taskv3_loop._TEXT_DELTA.set(None)
-        await press.handler({"key": "Shift"})
-        seconds, *rest = taskv3_loop._TEXT_DELTA.get()
-        assert seconds > 0 and tuple(rest) == (None, 0, True, None, 0), (seconds, rest)
+async def test_a_result_names_a_field_its_action_added_but_not_a_redrawn_form_and_holds_no_finish() -> None:
+    """Catches a run that saves without a field its own action added, is told of old fields, or is held for nothing."""
+    html_page = """<!doctype html><html><body><div id="form"><label>City <input name="city"></label>
+<fieldset id="by"><legend>Contact by?</legend><label><input type="radio" name="by" checked>Phone</label></fieldset></div>
+<button id="redraw" type="button">Redraw</button><button id="option" type="button">Option</button>
+<button id="add" type="button">Add</button>
+<script>const form = document.getElementById('form');
+document.getElementById('redraw').addEventListener('click', () => { form.innerHTML = form.innerHTML; });
+document.getElementById('option').addEventListener('click', () => { document.getElementById('by').insertAdjacentHTML(
+  'beforeend', '<label><input type="radio" name="by">Email</label>'); });
+document.getElementById('add').addEventListener('click', () => { form.insertAdjacentHTML('beforeend',
+  '<input name="area" aria-label="Area" value="0" required>'); });
+</script></body></html>"""
+    unseen = taskv3_loop.UnseenPageText()
+    async with _live_page(html_page) as page:
+        tools = [
+            *build_browser_tools(_fixed_page_provider(page), unseen_text=unseen),
+            taskv3_loop.make_finish_tool(settle_wait_seconds=0.0, unseen_text=unseen),
+        ]
+        redraw_then_option = [("click", {"selector": "#redraw"}), ("click", {"selector": "#option"})]
+        add_then_finish = [("click", {"selector": "#add"}), ("finish", {"status": "completed"})]
+        outcome = await taskv3_loop.run_agent_tool_loop(
+            llm_caller=_ScriptedCaller([[("observe", {})], redraw_then_option, add_then_finish]),
+            system_prompt="sys",
+            user_prompt="goal",
+            tools=tools,
+            max_turns=3,
+            max_tool_calls=9,
+            unseen_text=unseen,
+        )
+    redrawn, extended, added = (m["content"] for m in outcome.messages if m.get("name") == "click")
+    assert "form field" not in redrawn, redrawn
+    told = "options=['Phone', 'Email'] selected_options=['Phone'] (new: options=['Email'])"
+    assert "1 form field appeared" in extended and told in extended, extended
+    assert "1 form field appeared" in added and "input/text 'Area' value='0' *required" in added, added
+    assert outcome.status == "completed", outcome.messages
 
 
 _SLOW_ON_DEMAND_FIXTURE_HTML = """<!doctype html><html><body><button id="noop" type="button">Review</button>

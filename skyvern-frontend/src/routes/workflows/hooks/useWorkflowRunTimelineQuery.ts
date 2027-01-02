@@ -39,6 +39,28 @@ function timelineHasOpenBlock(items: Array<WorkflowRunTimelineItem>): boolean {
   );
 }
 
+function withActionDetails(
+  items: Array<WorkflowRunTimelineItem>,
+): Array<WorkflowRunTimelineItem> {
+  return items.map((item) => {
+    const children = withActionDetails(item.children);
+    if (!isBlockItem(item)) return { ...item, children };
+    const { actions, action_details: details } = item.block;
+    if (!actions || !details) return { ...item, children };
+    return {
+      ...item,
+      children,
+      block: {
+        ...item.block,
+        actions: actions.map((action) => ({
+          ...action,
+          ...details[action.action_id],
+        })),
+      },
+    };
+  });
+}
+
 function useWorkflowRunTimelineQuery(options?: {
   workflowRunId: string | undefined;
 }) {
@@ -95,7 +117,7 @@ function useWorkflowRunTimelineQuery(options?: {
       if (!Array.isArray(data)) {
         throw new Error("Workflow run timeline response was not an array");
       }
-      return data;
+      return withActionDetails(data);
     },
     // The header counted off this data used to refetch only when the 5s run query landed,
     // so it trailed the Ember chat's own 2.5s timeline poll and could report no actions

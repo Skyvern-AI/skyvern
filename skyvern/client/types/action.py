@@ -11,6 +11,7 @@ from .action_type import ActionType
 from .click_context import ClickContext
 from .input_or_select_context import InputOrSelectContext
 from .select_option import SelectOption
+from .target_box import TargetBox
 from .user_defined_error import UserDefinedError
 
 
@@ -36,6 +37,8 @@ class Action(UniversalBaseModel):
     screenshot_artifact_id: typing.Optional[str] = None
     tool_call_id: typing.Optional[str] = None
     xpath: typing.Optional[str] = None
+    target_box: typing.Optional[TargetBox] = None
+    target_screenshot_artifact_id: typing.Optional[str] = None
     errors: typing.Optional[typing.List[UserDefinedError]] = None
     terminal_user_errors: typing.Optional[bool] = None
     data_extraction_goal: typing.Optional[str] = None

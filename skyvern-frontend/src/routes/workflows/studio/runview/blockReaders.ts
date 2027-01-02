@@ -27,6 +27,7 @@ import {
 import { SECRET_ID_PATTERN } from "../../workflowRun/secretMarkers";
 import { getConditionalEvaluationError } from "../../workflowRun/workflowTimelineUtils";
 import { isEmptyRunValue } from "../runProjections";
+import { actionWords, HIDDEN } from "./actionWords";
 import { MASK, maskAddress, STORAGE_LABEL } from "./blockCardPrompt";
 import { failureOf, requestedHost } from "./blockFailure";
 import {
@@ -357,6 +358,19 @@ export const readExtraction: BlockReader = (source) => {
   };
 };
 
+/** For a step that says nothing itself. The server keeps the newest action first. */
+function lastActionSaid({ actions, block_type }: BlockSource["block"]) {
+  const newest = actions?.[0];
+  if (!newest) return null;
+  const words = actionWords(newest, block_type);
+  return (
+    words.reason ??
+    (words.value === HIDDEN
+      ? words.verb + (words.code ? " the code " : " ") + HIDDEN
+      : null)
+  );
+}
+
 export const readBrowserBlock: BlockReader = (source) => {
   const { block } = source;
   const output = recordOf(block.output);
@@ -370,10 +384,10 @@ export const readBrowserBlock: BlockReader = (source) => {
     (content && at(`${content.size} found`, "on", host)) ??
     (files.length > 0 ? `${counted(files.length, "file")} downloaded` : null) ??
     (opened ? `Opened ${host}` : null) ??
-    // The server keeps the newest action first.
-    textOf(block.actions?.[0]?.reasoning);
+    lastActionSaid(block);
   return {
     sentence: sentence ?? undefined,
+    value: output.extracted_information,
     made: [...(content?.parts ?? []), ...partsOf(filesPart(files))],
   };
 };
