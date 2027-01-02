@@ -5,7 +5,6 @@ from __future__ import annotations
 import asyncio
 import logging
 import re
-import time
 from datetime import datetime, timedelta, timezone
 from types import SimpleNamespace
 from typing import Any
@@ -213,12 +212,7 @@ async def test_get_verification_code_polling_budget_bounds_a_never_answering_sou
         "mailbox_needs_reconnect",
     ],
 )
-async def test_only_a_terminal_link_answer_refuses_a_completed_verdict(
-    monkeypatch: pytest.MonkeyPatch, case: str
-) -> None:
-    # A link the source never sent, or one the browser could not be sent to, refuses a completed verdict.
-    # The code tool's answers never do: it reports, and the model decides with the page in front of it.
-    # Nor does a link that waits in an inbox that Skyvern can't read: the model may have signed in another way.
+async def test_a_failed_code_or_link_answer_states_what_happened(monkeypatch: pytest.MonkeyPatch, case: str) -> None:
     monkeypatch.setattr(
         auth_tools,
         "settings",
@@ -289,18 +283,13 @@ async def test_only_a_terminal_link_answer_refuses_a_completed_verdict(
         "mailbox_needs_reconnect": "wait for a person to enter the sign-in link",
     }[case]
 
-    assert await state.block_finish("completed") is None
     result = await handler({})
     assert result.status == "error"
     if case.endswith("_streak"):
         # A single empty answer is a blip, not a verdict on the source; the second in a row is.
-        assert await state.block_finish("completed") is None
         result = await handler({})
         assert result.status == "error"
     assert expected in result.content
-    reports_only = code_tool or case == "mailbox_needs_reconnect"
-    expected_refusal = None if reports_only else auth_tools._COMPLETION_BLOCKED
-    assert await state.block_finish("completed") == expected_refusal
 
 
 # Every condition the module can arm with, and the record each must produce. `source_failed` is written
@@ -461,7 +450,6 @@ async def test_every_arming_narrates_the_condition_that_armed_the_latch(
     assert record["tool"] == tool
     assert record["log_level"] == "warning"
     assert record["values_delivered"] == 0
-    assert state.link_failed is (tool == _LINK_TOOL)
     # The identifying fields V1 carries, so the two engines' failures are triaged the same way. These
     # are the raw kwargs: `capture_logs` swaps out the processor chain, so what production actually
     # renders is pinned by test_the_rendered_record_masks_the_identifier_and_keeps_the_endpoint.
@@ -543,30 +531,11 @@ async def test_an_arming_a_later_delivery_unblocks_is_still_narrated(monkeypatch
         await handler({})
     late = [entry for entry in after_delivery if entry.get("event") == "task_v3 verification source failed"]
     assert [entry["values_delivered"] for entry in late] == [1]
-    assert await state.block_finish("completed") is None
 
 
-def test_the_latch_cannot_be_armed_without_narrating_a_named_condition() -> None:
-    # `link_failed` is derived from the recorded armings rather than settable on its own, the arming
-    # list is not an __init__ parameter, and the reason is a closed type, so no site can latch silently.
+def test_the_state_handed_on_as_a_bound_method_never_shows_the_task() -> None:
     state = auth_tools.VerificationState(task=_task(navigation_payload={"ssn": "000-00-0000"}))
-    # `block_finish` is handed to the loop as a bound method, so anything formatting that callback
-    # renders this repr; the task must not be in it.
-    assert "ssn" not in repr(state) and "ssn" not in repr(state.block_finish)
-    with pytest.raises(AttributeError):
-        state.link_failed = True  # type: ignore[misc]
-    with pytest.raises(TypeError):
-        auth_tools.VerificationState(task=_task(), _armings=[])  # type: ignore[call-arg]
-
-    with capture_logs() as logs:
-        state.arm(auth_tools.VerificationFailure.NO_CODE_TWICE, "get_verification_code")
-        assert state.link_failed is False
-        state.arm(auth_tools.VerificationFailure.PAGE_UNAVAILABLE, "open_verification_link")
-    assert state.link_failed is True
-    assert [entry["reason"] for entry in logs if entry.get("event") == "task_v3 verification source failed"] == [
-        "no_code_twice",
-        "page_unavailable",
-    ]
+    assert "ssn" not in repr(state) and "ssn" not in repr(state.page_engaged)
 
 
 def test_narration_never_costs_the_tool_its_answer(monkeypatch: pytest.MonkeyPatch) -> None:
@@ -578,7 +547,7 @@ def test_narration_never_costs_the_tool_its_answer(monkeypatch: pytest.MonkeyPat
     monkeypatch.setattr(auth_tools.LOG, "warning", _explode)
     state = auth_tools.VerificationState(task=_task())
     state.arm(auth_tools.VerificationFailure.LINK_REFUSED, "open_verification_link")
-    assert state.link_failed is True
+    assert state.arming_count == 1
 
 
 def test_a_polling_url_the_parser_rejects_costs_the_field_not_the_record() -> None:
@@ -674,7 +643,6 @@ async def test_lookup_error_streak_resets_on_a_usable_answer_that_is_not_a_deliv
         assert "did not finish opening" in (await handlers["open_verification_link"]({})).content
         assert "lookup failed" in (await handlers["get_verification_code"]({})).content
     assert [e for e in logs if e.get("event") == "task_v3 verification source failed"] == []
-    assert await state.block_finish("completed") is None
 
 
 @pytest.mark.asyncio
@@ -688,13 +656,12 @@ async def test_lookup_error_streak_resets_on_a_usable_answer_that_is_not_a_deliv
         "cookies_unreadable",
     ],
 )
-async def test_open_verification_link_failure_after_a_possible_sign_in_keeps_completion_open(
+async def test_open_verification_link_failure_after_a_possible_sign_in_says_so(
     monkeypatch: pytest.MonkeyPatch, failure: str
 ) -> None:
     # A goto that raised after a cookie landed (a load timeout, a download-triggering landing, a later
     # hop refused) may already have signed in; the model is told what is left of the sign-in, never to
-    # give up, so the gate must not pre-empt the completed verdict it may find. An unreadable jar fails
-    # open the same way.
+    # give up. An unreadable jar fails open the same way.
     monkeypatch.setattr(
         auth_tools,
         "settings",
@@ -738,7 +705,6 @@ async def test_open_verification_link_failure_after_a_possible_sign_in_keeps_com
     assert result.status == "error" and "may have signed in" in result.content
     assert all(part in result.content for part in [*expected, "the tab is now at https://app.test/login."])
     assert "failed" not in result.content and "abc" not in result.content
-    assert await state.block_finish("completed") is None
 
 
 @pytest.mark.asyncio
@@ -1934,7 +1900,6 @@ async def test_each_code_tool_answer_is_one_plain_status_the_run_keeps_as_its_la
     assert result.status == "error" and expected in result.content
     assert not _ORDER_WORDS.search(result.content)
     assert state.last_status == result.content
-    assert await state.block_finish("completed") is None
 
 
 @pytest.mark.asyncio
@@ -2085,7 +2050,6 @@ async def test_a_code_status_does_not_outlive_a_later_link_failure(
 
     assert failed.content == (auth_tools._PAGE_UNAVAILABLE if handoff else auth_tools._NO_LINK_AVAILABLE)
     assert state.last_status is None
-    assert await state.block_finish("failed") is None
 
 
 @pytest.mark.asyncio
@@ -2118,7 +2082,7 @@ async def test_a_not_yet_reports_the_polling_time_left_at_that_call(monkeypatch:
 
 
 @pytest.mark.asyncio
-async def test_a_slice_that_spends_the_budget_says_so_and_narrates_without_refusing_completion(
+async def test_a_slice_that_spends_the_budget_says_so_and_narrates(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     monkeypatch.setattr(auth_tools, "settings", SimpleNamespace(VERIFICATION_CODE_POLLING_TIMEOUT_MINS=0.55 / 60))
@@ -2142,94 +2106,6 @@ async def test_a_slice_that_spends_the_budget_says_so_and_narrates_without_refus
     assert first.content == second.content == auth_tools._CODE_BUDGET_SPENT
     armings = [e for e in logs if e.get("event") == "task_v3 verification source failed"]
     assert [e["reason"] for e in armings] == ["budget_exhausted", "budget_exhausted"]
-    assert await state.block_finish("completed") is None
-
-
-@pytest.mark.asyncio
-@pytest.mark.parametrize("resolver_result", ["returns_nothing", "source_errored", "lookup_raised"])
-async def test_only_the_link_tool_holds_a_give_up_and_refuses_a_completion(
-    monkeypatch: pytest.MonkeyPatch, resolver_result: str
-) -> None:
-    monkeypatch.setattr(auth_tools, "settings", SimpleNamespace(VERIFICATION_CODE_POLLING_TIMEOUT_MINS=10))
-    monkeypatch.setattr(auth_tools, "_PER_CALL_WAIT_SECONDS", 0.05)
-
-    async def _answer(*_a: Any, max_wait_seconds: float, **_k: Any) -> OTPValue | None:
-        await asyncio.sleep(max_wait_seconds)
-        if resolver_result == "returns_nothing":
-            return None
-        if resolver_result == "source_errored":
-            raise FailedToGetTOTPVerificationCode(task_id="tsk_1", reason="http_status=500")
-        raise RuntimeError("resolver exploded")
-
-    monkeypatch.setattr(auth_tools, "resolve_otp_value", _answer)
-    monkeypatch.setattr(otp_service, "has_credential_totp_candidate", lambda *_a, **_k: False)
-    for tool_name in ("get_verification_code", "open_verification_link"):
-        task = _task(totp_verification_url="https://totp.example")
-        state = auth_tools.VerificationState(task=task)
-        tools, _ = auth_tools.build_auth_tools(task, page_provider=AsyncMock(), state=state)
-        handler = {t.name: t.handler for t in tools}[tool_name]
-        link = tool_name == "open_verification_link"
-
-        await handler({})
-        assert await state.block_finish("completed") is None
-        held = await state.block_finish("failed")
-        assert (held is not None) is link
-        if link:
-            assert "open_verification_link" in held and "do not act on the page" in held
-        await handler({})
-        assert (await state.block_finish("completed") is not None) is link
-        assert await state.block_finish("failed") is None
-        state.record_delivery(tool_name)
-        assert await state.block_finish("completed") is None
-
-
-@pytest.mark.parametrize("awaiting", [True, False], ids=["awaiting", "not_awaiting"])
-@pytest.mark.parametrize("armed", [True, False], ids=["source_failed", "source_healthy"])
-@pytest.mark.parametrize("stale", [True, False], ids=["stale", "recent"])
-@pytest.mark.parametrize("spent", [True, False], ids=["budget_spent", "budget_left"])
-@pytest.mark.asyncio
-async def test_a_give_up_is_held_exactly_while_a_sign_in_link_it_has_budget_for_is_awaited(
-    awaiting: bool, armed: bool, stale: bool, spent: bool
-) -> None:
-    state = auth_tools.VerificationState(task=_task())
-    state.budget_seconds = 900.0
-    state.polling_spent_seconds = 900.0 - (auth_tools._MIN_SLICE_SECONDS / 2 if spent else 600.0)
-    if awaiting:
-        state.link_wait_since = time.monotonic() - (auth_tools._NOT_YET_RECENCY_SECONDS + 1 if stale else 0.0)
-    if armed:
-        state.arm(auth_tools.VerificationFailure.NO_LINK_TWICE, "open_verification_link")
-
-    held = await state.block_finish("failed")
-
-    assert (held is not None) is (awaiting and not armed and not stale and not spent)
-
-
-@pytest.mark.asyncio
-async def test_a_code_call_after_a_link_wait_releases_the_give_up_hold(monkeypatch: pytest.MonkeyPatch) -> None:
-    monkeypatch.setattr(auth_tools, "settings", SimpleNamespace(VERIFICATION_CODE_POLLING_TIMEOUT_MINS=10))
-    monkeypatch.setattr(auth_tools, "_PER_CALL_WAIT_SECONDS", 0.05)
-    monkeypatch.setattr(otp_service, "has_credential_totp_candidate", lambda *_a, **_k: False)
-    monkeypatch.setattr(
-        auth_tools, "resolve_otp_value", AsyncMock(side_effect=[None, NoTOTPVerificationCodeFound(task_id="tsk_1")])
-    )
-    task = _task(totp_verification_url="https://totp.example")
-    state = auth_tools.VerificationState(task=task)
-    tools, _ = auth_tools.build_auth_tools(task, page_provider=AsyncMock(), state=state)
-    handlers = {t.name: t.handler for t in tools}
-
-    await handlers["open_verification_link"]({})
-    assert state.link_wait_since is not None
-    await handlers["get_verification_code"]({})
-
-    assert state.link_wait_since is None
-    assert await state.block_finish("terminated") is None
-
-
-def test_the_give_up_headroom_reservation_still_covers_a_whole_poll_slice() -> None:
-    # loop.py cannot import auth_tools (auth_tools imports loop), so the relation is pinned here.
-    assert taskv3_loop.VERIFICATION_GIVEUP_MIN_DEADLINE_HEADROOM_SECONDS == (
-        auth_tools._PER_CALL_WAIT_SECONDS + taskv3_loop.FAILURE_EVIDENCE_MIN_DEADLINE_HEADROOM_SECONDS
-    )
 
 
 @pytest.mark.asyncio
@@ -2253,4 +2129,3 @@ async def test_the_spent_budget_answer_names_the_link_tool_on_a_link_run(monkeyp
     assert "no sign-in link available yet" in result.content
     assert "Do not call open_verification_link again" in result.content
     assert "get_verification_code" not in result.content
-    assert state.link_failed is True

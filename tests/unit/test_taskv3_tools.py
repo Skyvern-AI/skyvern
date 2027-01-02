@@ -71,7 +71,6 @@ from skyvern.forge.sdk.workflow.models.parameter import CredentialParameter
 from skyvern.forge.taskv3 import captcha_tools, input_dispatch, press_landing
 from skyvern.forge.taskv3.answer_basis_audit import RecordedAnswer, apply_answer_basis_audit
 from skyvern.forge.taskv3.auth_tools import (
-    VerificationFailure,
     VerificationState,
     _register_link_for_redaction,
     build_auth_tools,
@@ -3653,13 +3652,8 @@ async def test_a_credential_code_is_typed_only_where_its_credential_may_go(
     ) as run:
         text = _TOTP_PLACEHOLDER
         if bind_credential_codes is not None:
-            # A sign-in link that failed earlier blocks a completed verdict until a value is delivered.
-            run.state.arm(VerificationFailure.LINK_OPEN_FAILED, "open_verification_link")
             answer = await _tool(run.tools, "get_verification_code").handler({})
             assert answer.status == "ok"
-            # The answer is that delivery, placeholder or digits: whether the page needed the code stays the
-            # agent's verdict, so a completed verdict is accepted before anything is typed.
-            assert await run.state.block_finish("completed") is None
             text = answer.content.splitlines()[0].removeprefix("verification_code: ")
             assert (text == _TOTP_PLACEHOLDER) is bind_credential_codes
             assert bool(re.fullmatch(r"\d{6}", text)) is not bind_credential_codes

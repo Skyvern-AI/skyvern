@@ -97,7 +97,7 @@ from skyvern.forge.taskv3 import engine as taskv3_engine
 from skyvern.forge.taskv3 import input_dispatch
 from skyvern.forge.taskv3 import provider_downloads as taskv3_provider_downloads
 from skyvern.forge.taskv3 import tools as taskv3_tools
-from skyvern.forge.taskv3.auth_tools import VerificationFailure, VerificationState
+from skyvern.forge.taskv3.auth_tools import VerificationState
 from skyvern.forge.taskv3.engine import DEFAULT_MAX_SETTLE_DEFERRALS, MIN_ACTION_STEPS
 from skyvern.forge.taskv3.goal_check import (
     BLOCK_COMPLETION_CHECK_PROMPT_NAME,
@@ -6348,7 +6348,7 @@ async def test_execute_task_v3_reports_the_last_code_tool_status_as_the_failure_
     seen: dict[str, Any] = {}
 
     def _reported(kwargs: dict[str, Any]) -> None:
-        state = kwargs["verification_blocker"].__self__
+        state = kwargs["resolve_totp_placeholder"].__self__
         seen["tools"] = kwargs["extra_tools"]
         seen["resolver"] = kwargs["resolve_totp_placeholder"]
         seen["state"] = state
@@ -6389,7 +6389,7 @@ async def test_execute_task_v3_redacts_secrets_in_the_terminal_code_status_event
     monkeypatch.setattr("skyvern.forge.agent._task_v3_run_secret_values", lambda _task: {secret})
 
     def _reported(kwargs: dict[str, Any]) -> None:
-        kwargs["verification_blocker"].__self__.last_status = status_text
+        kwargs["resolve_totp_placeholder"].__self__.last_status = status_text
 
     with capture_logs() as logs:
         _step, task, _loop_mock, _post = await _run_execute_task_v3(
@@ -6471,7 +6471,7 @@ async def test_execute_task_v3_a_vetoed_completion_is_not_attributed_to_a_missin
     monkeypatch.setattr("skyvern.forge.agent.app.DATABASE.tasks.update_task", errors_update)
 
     def _refused_a_code(kwargs: dict[str, Any]) -> None:
-        kwargs["verification_blocker"].__self__.last_status = NO_ONE_TIME_CODE_SOURCE
+        kwargs["resolve_totp_placeholder"].__self__.last_status = NO_ONE_TIME_CODE_SOURCE
 
     _step, task, _loop_mock, _post = await _run_execute_task_v3(
         monkeypatch,
@@ -6505,7 +6505,7 @@ async def test_execute_task_v3_a_run_the_loop_ended_keeps_its_own_reason_over_a_
     monkeypatch.setattr("skyvern.forge.agent.app.DATABASE.tasks.update_task", errors_update)
 
     def _no_source(kwargs: dict[str, Any]) -> None:
-        kwargs["verification_blocker"].__self__.last_status = NO_ONE_TIME_CODE_SOURCE
+        kwargs["resolve_totp_placeholder"].__self__.last_status = NO_ONE_TIME_CODE_SOURCE
 
     _step, task, _loop_mock, _post = await _run_execute_task_v3(
         monkeypatch,
@@ -6530,7 +6530,7 @@ async def test_execute_task_v3_a_completion_gate_termination_keeps_the_gates_rea
     gate_reason = "the application was already submitted"
 
     async def _claims_completion(kwargs: dict[str, Any]) -> None:
-        kwargs["verification_blocker"].__self__.last_status = NO_ONE_TIME_CODE_SOURCE
+        kwargs["resolve_totp_placeholder"].__self__.last_status = NO_ONE_TIME_CODE_SOURCE
         if gate_runs == "in_loop":
             with pytest.raises(CompletionGateTerminationError):
                 await kwargs["completion_gate"]()
@@ -6662,7 +6662,7 @@ async def test_execute_task_v3_reports_the_built_in_missing_code_source_only_wit
     monkeypatch.setattr("skyvern.forge.agent.app.DATABASE.tasks.update_task", errors_update)
 
     def _no_source(kwargs: dict[str, Any]) -> None:
-        kwargs["verification_blocker"].__self__.last_status = NO_ONE_TIME_CODE_SOURCE
+        kwargs["resolve_totp_placeholder"].__self__.last_status = NO_ONE_TIME_CODE_SOURCE
 
     _step, task, _loop_mock, _post = await _run_execute_task_v3(
         monkeypatch,
@@ -7122,37 +7122,6 @@ async def test_execute_task_v3_router_selected_data_only_validation_goes_page_fr
     goal = loop_mock.await_args.kwargs["goal"]
     assert "page-free assessment" not in goal
     assert "read the page's visible text (get_html with format text) before concluding" in goal
-
-
-@pytest.mark.asyncio
-async def test_execute_task_v3_hands_the_loop_the_live_verification_gate(monkeypatch: pytest.MonkeyPatch) -> None:
-    # The finish gate the loop receives must be the same VerificationState the auth tools mutate;
-    # a fresh or detached state would let a refused source false-complete despite the blocker.
-    seen_states: list[Any] = []
-
-    def capturing_build(
-        task: Any,
-        page_provider: Any = None,
-        state: Any = None,
-        allowed_credential_parameter_keys: Any = None,
-        bind_credential_codes: bool = False,
-        deadline_at: float | None = None,
-        asks_person: bool = False,
-    ) -> tuple[list[Any], str]:
-        seen_states.append(state)
-        return [], ""
-
-    monkeypatch.setattr("skyvern.forge.taskv3.auth_tools.build_auth_tools", capturing_build)
-    outcome = LoopOutcome(status="completed", reason="done", billable_actions=[])
-    _step, _task, loop_mock, _post = await _run_execute_task_v3(
-        monkeypatch, outcome, data_extraction_goal=None, extracted_information_schema=None
-    )
-    blocker = loop_mock.await_args.kwargs["verification_blocker"]
-    assert blocker is not None
-    assert len(seen_states) == 1 and blocker.__self__ is seen_states[0]
-    assert await blocker("completed") is None
-    seen_states[0].arm(VerificationFailure.LINK_REFUSED, "open_verification_link")
-    assert await blocker("completed") is not None
 
 
 @pytest.mark.asyncio
