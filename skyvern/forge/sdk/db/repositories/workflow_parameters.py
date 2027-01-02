@@ -930,6 +930,7 @@ class WorkflowParametersRepository(BaseRepository):
         disposition: ProposalDisposition,
         expected_owner_turn_id: str | None,
         expected_revision: int | None,
+        keep_workflow_run: bool = False,
     ) -> EmberChat:
         async with self.Session() as session:
             chat = await self._locked_ember_chat(session, organization_id, workflow_copilot_chat_id)
@@ -945,6 +946,7 @@ class WorkflowParametersRepository(BaseRepository):
                 canonical_fingerprint=canonical_fingerprint,
                 canonical_title=canonical_title,
                 disposition=disposition,
+                workflow_run_id=current.workflow_run_id if keep_workflow_run and current is not None else None,
             )
             chat.proposed_workflow = {
                 **proposal,
