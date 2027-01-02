@@ -1423,6 +1423,8 @@ PERCEPTION_STALL_NUDGE_AFTER = 6
 # byte prefix of the next one.
 PERCEPTION_RETAIN_CHARS_LOW = 20_000
 PERCEPTION_RETAIN_CHARS_HIGH = 2 * PERCEPTION_RETAIN_CHARS_LOW
+# What an extraction block read is its answer: without the first pages of a list it leaves out rows or makes them up.
+EXTRACTION_RETAIN_CHARS_HIGH = 6 * PERCEPTION_RETAIN_CHARS_HIGH
 # However large they are, the newest reads the model has seen that an epoch keeps: two paged windows.
 PERCEPTION_RETAIN_MIN_READS = 2
 # A same-bytes marker replaces a body only when it saves most of it; on a short body it costs more.
@@ -4296,6 +4298,8 @@ class _PerceptionEntry:
     quoted: int = 0
     # How an observe names its page: `url=… title='…'`.
     page_name: str = ""
+    # What an observe that is kept whole becomes in an epoch, and the `quoted` that goes with it.
+    shortened: tuple[str, int] | None = None
 
     @property
     def key(self) -> tuple[str, str, str]:
@@ -4316,6 +4320,9 @@ class _PerceptionStore:
     that say where they lie, because they can be a whole page, and a short text that another page keeps already. They go
     before any read that the agent asked for.
 
+    Where the reads are the answer (`keeps_observes`), an older `observe` stays whole until an epoch, because a list row
+    that is a link or a button stands in no text line. Its refs do no harm: the tools never give a number out twice.
+
     A re-read whose bytes equal a body still shown becomes a marker citing it. Nothing is predicted: the
     read ran, and this compares what it returned. A marker is not an entry, and an epoch moves a cited
     body into the newest citing marker's slot before it elides anything, so a marker never outlives its body.
@@ -4331,6 +4338,8 @@ class _PerceptionStore:
     unchanged_marks: int = 0
     epoch_rewrites: int = 0
     retained_chars_peak: int = 0
+    retain_chars_high: int = PERCEPTION_RETAIN_CHARS_HIGH
+    keeps_observes: bool = False
 
     def admit(
         self,
@@ -4415,14 +4424,15 @@ class _PerceptionStore:
         read = self._read_bodies(last_assistant_idx)
         charged = sum(self._charge(messages, i) for i in read)
         quoted = [i for i in read if self.entries[i].quoted]
-        if charged > PERCEPTION_RETAIN_CHARS_HIGH and quoted:
+        if charged > self.retain_chars_high and quoted:
             # These lines make the room first, so that an explicit read goes only where such reads alone are too many.
             self.epoch_rewrites += 1
             shortened = []
             for i in quoted:
-                if charged <= PERCEPTION_RETAIN_CHARS_LOW:
+                if charged <= self.retain_chars_high // 2:
                     break
-                charged -= self._charge(messages, i)
+                left = (self.entries[i].shortened or ("", 0))[1]
+                charged -= self._charge(messages, i) - left
                 shortened.append(i)
             # Newest first: the earlier observe that a note points to still lists the text then.
             for i in reversed(shortened):
@@ -4430,7 +4440,7 @@ class _PerceptionStore:
             read = self._read_bodies(last_assistant_idx)
         # Two full-size reads (window plus its continuation notice) exceed HIGH, so without a floor an epoch
         # would break paging, which the count window kept at two. The floor never triggers an epoch on its own.
-        if charged > PERCEPTION_RETAIN_CHARS_HIGH and len(read) > len(self._floor(read, newest)):
+        if charged > self.retain_chars_high and len(read) > len(self._floor(read, newest)):
             self.epoch_rewrites += 1
             self._move_cited_bodies(messages)
             newest = {}
@@ -4443,7 +4453,7 @@ class _PerceptionStore:
             older = [i for i in read if newest[self.entries[i].key] != i]
             current = [i for i in read if newest[self.entries[i].key] == i]
             for i in older + current:
-                if charged <= PERCEPTION_RETAIN_CHARS_LOW:
+                if charged <= self.retain_chars_high // 2:
                     break
                 if i in floor:
                     continue
@@ -4469,9 +4479,20 @@ class _PerceptionStore:
 
     def _elide(self, messages: list[dict[str, Any]], index: int) -> None:
         entry = self.entries[index]
+        if entry.shortened:
+            messages[index]["content"], entry.quoted = entry.shortened
+            entry.shortened = None
+            return
         body = messages[index]["content"].removesuffix(entry.delta)
         texts = self._page_texts(messages, entry, body) if entry.tool == "observe" else ""
-        messages[index]["content"] = self._placeholder(entry) + texts + entry.delta
+        content = self._placeholder(entry) + texts + entry.delta
+        if self.keeps_observes and entry.shown and entry.tool == "observe":
+            entry.shortened = (content, entry.quoted)
+            content = (
+                f"{_COMPACTED_PREFIX}observe output; only the refs of the newest observe work]\n{body}{entry.delta}"
+            )
+            entry.quoted = len(content)
+        messages[index]["content"] = content
         entry.shown = False
 
     def _page_texts(self, messages: list[dict[str, Any]], entry: _PerceptionEntry, body: str) -> str:
@@ -4831,6 +4852,8 @@ async def run_agent_tool_loop(
     # Set for an extraction block: it reads, and may click to reveal what it reads, but it does not
     # author input, so every FILL_TOOLS call is refused at dispatch.
     refuse_input_entry: bool = False,
+    # Set for a block whose answer is what it reads: how many characters of its reads stay in the transcript.
+    answer_read_chars: int | None = None,
     refuse_navigation: bool = False,
     tool_trail: ToolTrail | None = None,
     # A block whose contract is one action: once one succeeded, a follow-up the step cap refuses offers
@@ -4879,6 +4902,10 @@ async def run_agent_tool_loop(
             {"role": "system", "content": system_prompt},
             {"role": "user", "content": user_prompt},
         ],
+        reads=_PerceptionStore(
+            retain_chars_high=answer_read_chars or PERCEPTION_RETAIN_CHARS_HIGH,
+            keeps_observes=answer_read_chars is not None,
+        ),
         progress=_ProgressLedger(window=progress_window) if progress_window is not None else None,
     )
     # Per run, never logged: the hashes it keys are stable within this run (the only scope any guard
@@ -6030,9 +6057,8 @@ async def run_agent_tool_loop(
                         "tool_call_id": tool_call_id,
                         "name": tool_name,
                         "content": (
-                            "refused: an extraction block does not type, select, or upload input. Extract what the "
-                            "page shows now (clicking to reveal content is allowed), or finish with a status "
-                            "that reflects it"
+                            "refused: an extraction block does not type, select, or upload input. Extract what you "
+                            "can without it (clicking is allowed), or finish with a status that reflects it"
                         ),
                     }
                 )
