@@ -7942,6 +7942,8 @@ class _FrameNavigation:
     parent: str | None = None
     # The reason of the navigation the page requested and the browser has not started yet.
     requested: str | None = None
+    # Whether a load for another document has started and neither committed nor ended.
+    loading: bool = False
     # Commits and same-document moves, so a history read can tell it still describes the document it was asked for.
     moves: int = 0
 
@@ -7978,6 +7980,7 @@ class _DocumentProvenance:
         "Page.frameNavigated",
         "Page.navigatedWithinDocument",
         "Page.frameDetached",
+        "Page.frameStoppedLoading",
     )
 
     def __init__(self, session: Any, loaded_again: set[str]) -> None:
@@ -7991,7 +7994,7 @@ class _DocumentProvenance:
         # The main frame's history read in flight, and whether the frame moved again since it started.
         self._reading: asyncio.Task[None] | None = None
         self._moved_since_read = False
-        handlers = (self._requested, self._started, self._navigated, self._moved, self._detached)
+        handlers = (self._requested, self._started, self._navigated, self._moved, self._detached, self._stopped)
         self._handlers: list[tuple[str, Callable[[dict[str, Any]], None]]] = []
         try:
             for event, handler in zip(self._EVENTS, handlers):
@@ -8059,6 +8062,7 @@ class _DocumentProvenance:
         else:
             return
         frame.requested = None
+        frame.loading = True
         self._starting[str(event.get("loaderId"))] = kind
         while len(self._starting) > _PROVENANCE_STARTS_KEPT:
             self._starting.pop(next(iter(self._starting)))
@@ -8072,6 +8076,7 @@ class _DocumentProvenance:
         frame.name = str(record.get("name") or "")
         frame.parent = record.get("parentId") or None
         requested, frame.requested = frame.requested, None
+        frame.loading = False
         frame.moves += 1
         if event.get("type") == "BackForwardCacheRestore":
             self.documents.setdefault(loader, "restored")
@@ -8096,6 +8101,15 @@ class _DocumentProvenance:
 
     def _detached(self, event: dict[str, Any]) -> None:
         self.frames.pop(str(event.get("frameId")), None)
+
+    def _stopped(self, event: dict[str, Any]) -> None:
+        self._frame(str(event.get("frameId"))).loading = False
+
+    async def stop_pending_load(self) -> None:
+        """Only with a load pending: the same command also aborts what a busy page is still sending."""
+        main = self.frames.get(self.main_frame or "")
+        if main is not None and main.loading:
+            await self._session.send("Page.stopLoading")
 
     def _read_entry(self) -> None:
         """Pairs the main frame's history entry with its document: one read at a time, and one more for the latest move
@@ -18636,6 +18650,9 @@ _NAVIGATE_MIN_COMMIT_TIMEOUT_MS = 5000
 # unreadable.
 _NAVIGATE_READINESS_PROBE_RESERVE_MS = 1000
 
+# In a week of production, 442 of 1,016,098 successful get_html calls took longer than this.
+_TAB_ANSWER_SECONDS = 10
+
 
 def _navigate_budgets() -> tuple[int, int]:
     """The (commit, readiness) millisecond budgets, which sum to BROWSER_LOADING_TIMEOUT_MS exactly."""
@@ -20661,6 +20678,8 @@ def build_browser_tools(
     _call_page: list[Any] = []
     _call_tabs: list[Any] = []
     _told_tabs: list[Any] = []
+    # The tabs that did not answer and that `navigate` left open, until calls run on them again.
+    _left_tabs: list[Page] = []
     # The tab the current call first resolved and its address then, for comparison only: it can hold a secret. A call
     # that said nothing of the address, such as one that raised, leaves it to the next call.
     _call_start: list[tuple[Any, str]] = []
@@ -20707,6 +20726,8 @@ def build_browser_tools(
         if page is None:
             return None, ToolResult.error(NO_WORKING_TAB_ERROR if _PASSIVE_READ.get() else PAGE_UNAVAILABLE_ERROR)
         _acted_page[:] = [page]
+        if page in _left_tabs:
+            _left_tabs.remove(page)
         if not _PASSIVE_READ.get():
             pickers.listen(page)
         if not _call_start and not _PASSIVE_READ.get():
@@ -32367,8 +32388,17 @@ def build_browser_tools(
         if error is not None:
             return error
         tab = _current_page()
-        if not any(other is not tab for other in await _open_tabs(tab)):
+        others = [other for other in await _open_tabs(tab) if other is not tab]
+        if not others:
             raise ToolRefusal("close_tab closed nothing: no other tab is open.", error_class="no_other_tab")
+        if args.get("silent") is True:
+            left = [other for other in _left_tabs if other in others]
+            if not left:
+                raise ToolRefusal(
+                    "close_tab closed nothing: navigate has left no tab open that did not answer.",
+                    error_class="no_other_tab",
+                )
+            tab = left[-1]
         closed = f"closed the tab at {await _tab_url(tab)}"
         quote: dict[str, Any] = {}
         # Said here because no read of a closed tab can be repeated, and the next observe elides the last one.
@@ -32397,6 +32427,21 @@ def build_browser_tools(
         return ToolResult.ok(
             f"{closed} — tool calls now run on the tab at {await _tab_url(_current_page())}", quote or None
         )
+
+    async def _answers(tab: Page) -> bool:
+        """Whether `tab` runs a trivial script. A load still waiting for its server holds that up too, so it is stopped
+        first: the load that `navigate` is about to send would replace it anyway."""
+        try:
+            async with asyncio.timeout(_TAB_ANSWER_SECONDS):
+                if (tap := _live_tap(tab)) is not None:
+                    await tap.stop_pending_load()
+                await cancellable_driver_call(lambda: tab.evaluate("() => 0"))
+        except TimeoutError:
+            return False
+        except Exception:
+            # An error is an answer too, such as a document that was replaced during the read.
+            return True
+        return True
 
     async def navigate(args: dict[str, Any]) -> ToolResult:
         from skyvern.utils.url_validators import validate_fetch_url
@@ -32444,7 +32489,12 @@ def build_browser_tools(
         if recovery is False:
             raise withheld
 
+        new_tab = ""
+
         async def last_check() -> None:
+            if new_tab:
+                # Checked before the new tab was opened, and a load there replaces nothing.
+                return
             if recovery and not await recovery.still_wanted(_current_page()):
                 raise withheld
             if not asked and (now := await _url(page)) != before:
@@ -32460,15 +32510,40 @@ def build_browser_tools(
         if not asked:
             # An error page's own address is not the one it failed to load, and landing there again is a reload.
             pre_nav_canonical = target_canonical
-            if requested != resolved:
-                _page_state(page).loaded_again.update(map(_address_without_fragment, (resolved, url)))
-        elif requested == resolved:
-            _page_state(page).loaded_again.discard(_address_without_fragment(url))
         # Commit first, then wait for readiness on THAT document, under budgets that sum to today's
         # single-attempt ceiling. A page whose bundle is starved still commits in under a second, so
         # one wait_until="load" attempt spends the whole ceiling and reports nothing about the page;
         # here the wait is bounded by the readiness budget and what it reached is reported either way.
         commit_timeout_ms, readiness_budget_ms = _navigate_budgets()
+        if not await _answers(silent := _current_page()):
+            await last_check()
+            # Not loaded in the silent tab: the load would replace its page once it recovers.
+            unanswered = f"The tab at {await _tab_url(silent)} did not answer within {_TAB_ANSWER_SECONDS} s"
+            # Before the new tab is asked for: one that opens after the limit still takes over from this one.
+            _left_tabs.append(silent)
+            try:
+                async with asyncio.timeout(_TAB_ANSWER_SECONDS):
+                    page = await cancellable_driver_call(silent.context.new_page)
+            except Exception as exc:
+                LOG.warning("taskv3 navigate could not open a tab beside a silent one", error_type=type(exc).__name__)
+                return ToolResult.error(
+                    f"navigation to {requested} was not started. {unanswered}, and no new tab could be opened.",
+                    error_class="navigation_failed",
+                )
+            LOG.info("taskv3 navigate opened a tab beside a silent one")
+            _told_tabs.append(page)
+            _prefetched_page[:] = [page]
+            await _resolve_page()
+            new_tab = (
+                f"\n{unanswered}, so this call used a new tab. The old tab is still open. Tool calls run on the newest "
+                "open tab. An open tab that does not answer can keep the browser's sign-in from being saved for later "
+                "runs; close_tab with silent=true closes it."
+            )
+        # On the page that loads it, which a silent tab made a new one.
+        if asked and requested == resolved:
+            _page_state(page).loaded_again.discard(_address_without_fragment(url))
+        elif not asked and requested != resolved:
+            _page_state(page).loaded_again.update(map(_address_without_fragment, (resolved, url)))
         began = time.monotonic()
         _page_state(page).failed_to_load_again = url if load_again else ""
         try:
@@ -32508,7 +32583,7 @@ def build_browser_tools(
             if nav_error_code is not None:
                 failure["nav_error_code"] = nav_error_code
             return ToolResult.error(
-                f"navigation to {requested} did not commit: {detail}",
+                f"navigation to {requested} did not commit: {detail}{new_tab}",
                 failure or None,
                 error_class="navigation_failed",
             )
@@ -32519,7 +32594,7 @@ def build_browser_tools(
             # The readiness wait swallows any driver refusal, so a page that died inside it would
             # otherwise report as a committed-but-unread page the model could act on.
             return ToolResult.error(
-                f"navigation to {requested} committed but the page closed before it finished loading",
+                f"navigation to {requested} committed but the page closed before it finished loading{new_tab}",
                 error_class="navigation_failed",
             )
         landed = await _url(page)
@@ -32609,6 +32684,7 @@ def build_browser_tools(
             if evidence is not None and evidence.document_is_current():
                 result.attributed_download_failure_status = evidence.status
                 result.target_site_document_check = evidence.is_current
+        result.content += new_tab
         return result
 
     async def file_upload(args: dict[str, Any]) -> ToolResult:
@@ -34465,15 +34541,17 @@ def build_browser_tools(
             "Navigate the browser to a URL. Without `url`, load the current page again with a GET request to its own "
             "address, also when that address is hidden or cut in what you were shown. What was entered on the page and "
             "not sent is lost, and data that a form posted to get here is not posted again. The result reports where it "
-            "landed, the HTTP status, and whether the page has finished loading.",
+            "landed, the HTTP status, and whether the page has finished loading. When the tab does not answer, the "
+            "address is loaded in a new tab and the old tab stays open.",
             _obj({"url": {"type": "string"}}),
             navigate,
         ),
         _spec(
             "close_tab",
-            "Close the tab tool calls run on. The result says what the closed tab showed and gives the address of "
-            "the tab calls run on next. With no other tab open it closes nothing.",
-            _obj({}),
+            "Close the tab tool calls run on, or with silent=true the tab that navigate left open because it did not "
+            "answer. The result says what the closed tab showed and gives the address of the tab calls run on next. "
+            "With no other tab open it closes nothing.",
+            _obj({"silent": {"type": "boolean"}}),
             close_tab,
         ),
         _spec(
@@ -35571,6 +35649,13 @@ def _request_address(url: str) -> tuple[str, str]:
     return parsed.netloc, parsed.path or "/"
 
 
+def _in_captcha_frame(request: Request) -> bool:
+    frame = request.frame
+    return frame.parent_frame is not None and bool(
+        CHALLENGE_VENDOR_FRAME_URL.search("".join(_request_address(frame.url)))
+    )
+
+
 class RequestRecord:
     """The last non-GET requests this run's pages sent from the start of an acting call, and how the site answered
     each.
@@ -35652,6 +35737,10 @@ class RequestRecord:
         if len(self._sent) < REQUEST_RECORD_MAX:
             return True
         others = [sent for sent in self._sent if sent.call != self._running]
+        if not others and self._sent[0].tool == "solve_captcha":
+            # A long challenge fills the record by itself, from its own frames, before the page can send its form. The
+            # form can be in a frame too.
+            others = [sent for sent in self._sent if not sent.navigation and _in_captcha_frame(sent.request)][:1]
         if not others:
             self._unlisted += 1
             return False
@@ -35730,7 +35819,8 @@ class RequestRecord:
                 sent.page = request.frame.page
             sent.waiter = asyncio.ensure_future(self._read_answer(sent))
             self._sent.append(sent)
-            if only_addresses is None:
+            # A captcha solve is no submission of the model's.
+            if only_addresses is None and tool != "solve_captcha":
                 self._add_to_submission(sent)
         except Exception:
             LOG.debug("taskv3 request record request hook failed", exc_info=True)
@@ -36070,11 +36160,11 @@ class RequestRecord:
 def apply_request_record(
     tools: list[ToolSpec], record: RequestRecord | None, unseen_text: UnseenPageText | None = None
 ) -> None:
-    """Every call that may submit starts recording the non-GET requests the run's pages send; every result reports the
-    record's answers it has not reported yet, and a read also the requests still unanswered and, once fields were
-    filled in after a submission the site answered with an error status, that nothing has gone to its addresses since.
-    A result that reports an answer from the page the call ended on also quotes that page when no read showed it to
-    the model. Every result also reports the browser dialogs no result has reported yet."""
+    """Every call that may submit, and a captcha solve, starts recording the non-GET requests the run's pages send;
+    every result reports the record's answers it has not reported yet, and a read also the requests still unanswered
+    and, once fields were filled in after a submission the site answered with an error status, that nothing has gone to
+    its addresses since. A result that reports an answer from the page the call ended on also quotes that page when no
+    read showed it to the model. Every result also reports the browser dialogs no result has reported yet."""
     if record is None:
         return
     for tool_spec in tools:
@@ -36089,7 +36179,9 @@ def apply_request_record(
             call = watched = None
             wait = unseen_text.during_wait if unseen_text is not None else None
             began = wait.started if wait is not None else time.monotonic()
-            if _may_submit(_tool_name, args):
+            # Google runs the page's own function when the solver ticks the box, and some pages send their form from it.
+            solving = _tool_name == "solve_captcha" and not args.get("image_selector")
+            if solving or _may_submit(_tool_name, args):
                 call = await record.listen(_tool_name)
             elif _tool_name not in _REQUEST_RECORD_PASSIVE:
                 watched = record.watch(_tool_name)
