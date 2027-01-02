@@ -499,7 +499,9 @@ def _levers(
             ),
         ),
         Lever(
-            mechanism="proxy_location", knowledge_topic="proxy_location", availability=proxy_location_lever_label(ctx)
+            mechanism="proxy_location",
+            knowledge_topic="proxy_location",
+            availability=proxy_location_lever_label(ctx, data),
         ),
         Lever(mechanism="browser_profile", knowledge_topic="proxy_location"),
         *update_levers,
@@ -535,7 +537,7 @@ def _solver_available_for_current_page(ctx: EmberContext, data: dict[str, Any] |
         return None
     # The remote browser vendor refuses a solver extension on a session with no proxy, so a
     # no-proxy run's browser may have had none regardless of the org-level answer.
-    return None if available and _declares_no_proxy(ctx) else available
+    return None if available and _may_have_had_no_proxy(ctx, data) else available
 
 
 _NO_PROXY_VALUES = {"NONE", "NULL", "NO_PROXY"}
@@ -554,10 +556,25 @@ def _raw_proxy_location(ctx: AgentContext, session_proxy_location: ProxyLocation
     return None
 
 
-def _declares_no_proxy(ctx: EmberContext) -> bool:
-    """True only when the run named a no-proxy location, never when it named nothing at all."""
-    raw = _raw_proxy_location(ctx)
-    if raw is None or isinstance(raw, (dict, GeoTarget)):
+def _ran_in_a_session(ctx: EmberContext, data: dict[str, Any] | None) -> bool:
+    return bool(data and data.get("workflow_run_id") and ctx.last_run_proxy_from_session)
+
+
+def _lever_proxy_location(ctx: EmberContext, data: dict[str, Any] | None) -> ProxyLocationInput:
+    """Without a run in the result, ctx can still hold an earlier run's proxy, so only the workflow answers.
+    A session whose proxy is unknown answers None; the workflow's setting would name a proxy the run never used."""
+    if _ran_in_a_session(ctx, data):
+        return ctx.last_run_proxy_location
+    return _raw_proxy_location(ctx)
+
+
+def _may_have_had_no_proxy(ctx: EmberContext, data: dict[str, Any] | None) -> bool:
+    """True for a no-proxy location and for a session whose proxy is unknown, never for a workflow
+    that leaves its proxy unset."""
+    raw = _lever_proxy_location(ctx, data)
+    if raw is None:
+        return _ran_in_a_session(ctx, data)
+    if isinstance(raw, (dict, GeoTarget)):
         return False
     return raw.strip().upper() in _NO_PROXY_VALUES
 
@@ -581,10 +598,10 @@ def effective_proxy_label(ctx: AgentContext, session_proxy_location: ProxyLocati
     return proxy_location_label(_raw_proxy_location(ctx, session_proxy_location))
 
 
-def proxy_location_lever_label(ctx: AgentContext) -> str | None:
+def proxy_location_lever_label(ctx: EmberContext, data: dict[str, Any]) -> str | None:
     """The lever's availability has to tell one geo target from another or the model can re-propose
     the location it just ran on, so it keeps the subdivision and city the hop label drops."""
-    raw = _raw_proxy_location(ctx)
+    raw = _lever_proxy_location(ctx, data)
     if not isinstance(raw, GeoTarget):
         return proxy_location_label(raw)
     parts = [str(part).strip() for part in (raw.country, raw.subdivision, raw.city) if part and str(part).strip()]

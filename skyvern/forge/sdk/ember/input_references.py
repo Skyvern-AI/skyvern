@@ -3,11 +3,17 @@ from __future__ import annotations
 import json
 import re
 from collections.abc import Collection, Mapping
-from typing import Any
+from typing import TYPE_CHECKING, Any
 
 from jinja2 import TemplateError, meta
 
-from skyvern.forge.sdk.workflow.models.block import jinja_sandbox_env
+from skyvern.forge.sdk.ember.secret_scrub import string_leaves
+from skyvern.forge.sdk.workflow.block_notes import definition_step_notes
+from skyvern.forge.sdk.workflow.models.block import get_all_blocks, jinja_sandbox_env
+from skyvern.schemas.workflows import BlockType
+
+if TYPE_CHECKING:
+    from skyvern.forge.sdk.workflow.models.workflow import Workflow
 
 _JINJA_IDENTIFIER = r"[A-Za-z_][A-Za-z0-9_]*"
 # Fallback only: this sees the identifier that opens an expression, so `{{ a ~ b }}` hides `b`.
@@ -17,6 +23,29 @@ JINJA_ROOT_RE = re.compile(rf"\{{\{{\s*({_JINJA_IDENTIFIER})")
 CREDENTIAL_REAL_VALUE_SUFFIXES = ("_real_username", "_real_password")
 
 _STRUCTURAL_BLOCK_FIELDS = frozenset({"label", "block_type", "next_block_label"})
+
+# What a declared parameter says about itself; the rest (source, default, bindings) can name another input.
+_PARAMETER_SELF_FIELDS = {
+    "key",
+    "description",
+    "parameter_type",
+    "workflow_parameter_type",
+    "workflow_id",
+    "workflow_parameter_id",
+    "output_parameter_id",
+}
+
+# What a block's dump says about itself, or for people: words there are no read of an input.
+_BLOCK_SELF_FIELDS: dict[str, Any] = {
+    "loop_blocks": True,
+    "label": True,
+    "next_block_label": True,
+    "description": True,
+    "doc_images": True,
+    "output_parameter": True,
+    "parameters": {"__all__": {"description"}},
+    "branch_conditions": {"__all__": {"next_block_label"}},
+}
 
 # Jinja analysis hides roots named like a global, so an input named `range` would read as unreferenced.
 _ANALYSIS_ENV = jinja_sandbox_env.overlay()
@@ -99,3 +128,26 @@ def block_read_keys(value: Mapping[str, Any], declared: Collection[str]) -> set[
         elif isinstance(item, list):
             stack.extend(item)
     return read
+
+
+def file_inputs_read(workflow: Workflow, labels: Collection[str], candidates: Collection[str]) -> set[str]:
+    """The candidate file inputs that a run of these labels may read. Doubt counts as a read: the run may start
+    without any file input not returned here."""
+    definition = workflow.workflow_definition
+    blocks = get_all_blocks([block for block in get_all_blocks(definition.blocks) if block.label in labels])
+    # An agent step can list every file of its run.
+    if any(block.block_type == BlockType.AGENT_STEP for block in blocks):
+        return set(candidates)
+    notes = definition_step_notes(definition)
+    config = {
+        "blocks": [block.model_dump(exclude=_BLOCK_SELF_FIELDS) for block in blocks],
+        "notes": [notes.get(block.label) for block in blocks],
+        "workflow": workflow.model_dump(exclude={"title", "description", "workflow_definition"}),
+        # The dump above masks header values.
+        "headers": [workflow.extra_http_headers, workflow.cdp_connect_headers],
+        "definition": definition.model_dump(exclude={"parameters", "blocks"}),
+        "parameters": [parameter.model_dump(exclude=_PARAMETER_SELF_FIELDS) for parameter in definition.parameters],
+    }
+    texts = list(string_leaves(config))
+    named = {key for key in candidates if any(re.search(rf"(?<!\w){re.escape(key)}(?!\w)", text) for text in texts)}
+    return named | block_read_keys(config, candidates)

@@ -89,6 +89,11 @@ def sanitize_handoff_url(url: str | None) -> str | None:
     return bare
 
 
+def site_origin(url: str | None) -> str | None:
+    bare_parts = _bare_parts(url)
+    return None if bare_parts is None else _joined(bare_parts[0], bare_parts[1], "")
+
+
 def _address_parts(url: str | None) -> tuple[str, str, list[str]] | None:
     bare_parts = _bare_parts(url)
     if bare_parts is None:

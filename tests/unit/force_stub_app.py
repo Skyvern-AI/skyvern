@@ -242,6 +242,7 @@ def create_forge_stub_app() -> ForgeApp:
         base_agent_function.get_task_v3_llm_route_treatment_key
     )
     fake_app_module.AGENT_FUNCTION.supports_image_captcha_ocr = base_agent_function.supports_image_captcha_ocr
+    fake_app_module.AGENT_FUNCTION.running_captcha_token_requests = base_agent_function.running_captcha_token_requests
     # Auto-mocked, the read-through would hand the Sheets routes a mock instead of the minted token.
     fake_app_module.AGENT_FUNCTION.get_or_mint_google_access_token = base_agent_function.get_or_mint_google_access_token
     fake_app_module.AGENT_FUNCTION.google_credential_access = base_agent_function.google_credential_access

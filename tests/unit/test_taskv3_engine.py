@@ -551,7 +551,7 @@ async def test_engine_page_lost_fails_cleanly_not_hang() -> None:
     )
     assert outcome.status == "budget_exhausted"
     tool_messages = [m for m in outcome.messages if m.get("role") == "tool"]
-    assert any(m["content"] == PAGE_UNAVAILABLE_ERROR for m in tool_messages)
+    assert any(m["content"].startswith(PAGE_UNAVAILABLE_ERROR) for m in tool_messages)
 
 
 @pytest.mark.parametrize(
@@ -1240,8 +1240,14 @@ _SIGNED_START = (
             ),
             "The starting page did not load: net::ERR_CONNECTION_REFUSED at {token} as [withheld: sign-in link]",
         ),
+        (
+            StartingPage(earlier_tab_url="https://portal.example.test/hunter2/accounts?session=4821"),
+            "Tool calls run on the newest open tab, and it is blank. "
+            "An earlier tab is still open at https://portal.example.test. "
+            "Closing the newest tab puts tool calls on the tab before it.",
+        ),
     ],
-    ids=["http_status", "load_error"],
+    ids=["http_status", "load_error", "earlier_tab"],
 )
 @pytest.mark.asyncio
 async def test_a_failed_start_reaches_the_model_beside_its_start_url_through_the_masking_boundary(
@@ -2324,9 +2330,9 @@ async def test_operator_defaults_ride_the_task_message_only_and_leave_the_system
                 goal="Apply.",
                 parameters={"resume": "text"},
             )
-        by_role = {m["role"]: m["content"] for m in outcome.messages if m.get("role") in ("system", "user")}
+        system, task = outcome.messages[:2]
         terminal = next(e for e in logs if e.get("event") == "taskv3 engine loop finished")
-        return by_role["system"], by_role["user"], terminal
+        return system["content"], task["content"], terminal
 
     base_system, base_user, base_log = await run(None, None)
     withheld_system, withheld_user, withheld_log = await run((None, "age_field_present"), None)

@@ -5834,6 +5834,7 @@ class WorkflowService:
         integration_platform: str | None = None,
         run_parameter_values: dict[str, dict[str, Any]] | None = None,
         event_inputs: str | None = None,
+        optional_file_parameter_keys: Collection[str] = (),
     ) -> WorkflowRun:
         """
         Create a workflow run and its parameters. Validate the workflow and the organization. If there are missing
@@ -6021,6 +6022,7 @@ class WorkflowService:
                         workflow_parameters=prevalidated_workflow_parameters,
                         request_data=workflow_request.data,
                         organization=organization,
+                        optional_file_parameter_keys=optional_file_parameter_keys,
                     )
                 except SkyvernHTTPException as e:
                     LOG.warning(
@@ -6203,7 +6205,7 @@ class WorkflowService:
             )
             try:
                 request_parameters = self._resolve_request_parameter_values(
-                    all_workflow_parameters, workflow_request.data
+                    all_workflow_parameters, workflow_request.data, optional_file_parameter_keys
                 )
                 workflow_parameter_values = request_parameters.values
 
@@ -7608,6 +7610,7 @@ class WorkflowService:
         self,
         workflow_parameters: list[WorkflowParameter],
         request_data: dict[str, Any] | None,
+        optional_file_parameter_keys: Collection[str] = (),
     ) -> RequestParameterValues:
         values: list[tuple[WorkflowParameter, Any]] = []
         missing: list[str] = []
@@ -7647,7 +7650,7 @@ class WorkflowService:
                 absent_credentials.append(workflow_parameter.key)
         return RequestParameterValues(
             values=values,
-            missing=missing,
+            missing=[key for key in missing if key not in optional_file_parameter_keys],
             unresolved_credentials=unresolved_credentials,
             absent_credentials=absent_credentials,
         )
@@ -7718,10 +7721,13 @@ class WorkflowService:
         workflow_parameters: list[WorkflowParameter],
         request_data: dict[str, Any] | None,
         organization: Organization,
+        optional_file_parameter_keys: Collection[str] = (),
     ) -> None:
         """Raise, before a run exists, each 4xx that setup_workflow_run would otherwise raise after writing it and
         that the request and workflow alone decide."""
-        request_parameters = self._resolve_request_parameter_values(workflow_parameters, request_data)
+        request_parameters = self._resolve_request_parameter_values(
+            workflow_parameters, request_data, optional_file_parameter_keys
+        )
         declared_parameter_keys = self._declared_request_parameter_keys(workflow, workflow_parameters)
         self._raise_if_credential_sent_under_unknown_key(
             sorted(set(request_data or {}) - declared_parameter_keys),

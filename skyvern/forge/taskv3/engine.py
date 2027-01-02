@@ -28,7 +28,7 @@ import functools
 import json
 import time
 from datetime import UTC, datetime
-from typing import Any, Awaitable, Callable, Collection, Mapping, Sequence
+from typing import Any, Awaitable, Callable, Collection, Literal, Mapping, Sequence
 
 import litellm
 import structlog
@@ -40,7 +40,7 @@ from skyvern.forge.sdk.api.llm.config_registry import LLMConfigRegistry
 from skyvern.forge.sdk.api.llm.exceptions import LLMProviderErrorRetryableTask
 from skyvern.forge.sdk.api.llm.schema_validator import json_type_name
 from skyvern.forge.sdk.core import skyvern_context
-from skyvern.forge.sdk.core.skyvern_context import RunArm
+from skyvern.forge.sdk.core.skyvern_context import PageReloadRequest, RunArm
 from skyvern.forge.sdk.experimentation.providers import NoOpExperimentationProvider
 from skyvern.forge.sdk.workflow.models.credential_release import CredentialReleaseGuard
 from skyvern.forge.taskv3.answer_basis_audit import apply_answer_basis_audit
@@ -75,6 +75,7 @@ from skyvern.forge.taskv3.loop import (
     PERCEPTION_RETAIN_CHARS_HIGH,
     ActionRoundSink,
     ActivityRecency,
+    BlankTabRead,
     CompletionGate,
     DownloadSettle,
     DownloadUntil,
@@ -469,6 +470,7 @@ async def run_task_v3_agent_loop(
     download_tally_before: DownloadTally | None = None,
     native_download_attempt: NativeDownloadAttempt | None = None,
     completion_gate: CompletionGate | None = None,
+    blank_tab: BlankTabRead | None = None,
     staged_downloads: set[str] | None = None,
     verification_blocker: VerificationBlocker | None = None,
     initial_navigation_status: int | None = None,
@@ -478,10 +480,11 @@ async def run_task_v3_agent_loop(
     swapped_literal_tokens: frozenset[str] = frozenset(),
     login_budget_exempt_tokens: Callable[[], Collection[str]] | None = None,
     page_probe: Callable[[], Awaitable[str | None]] | None = None,
+    running_captcha_token_requests: Callable[[], Awaitable[list[float] | None]] | None = None,
     reload_page: Callable[[], Awaitable[None]] | None = None,
     settle_reload_signal: Callable[[bool], Awaitable[bool | None]] | None = None,
     submission_evidence: Callable[[], Awaitable[str | None]] | None = None,
-    recover_page: Callable[[Any], Awaitable[bool | None]] | None = None,
+    take_reload_request: Callable[[Any], Awaitable[PageReloadRequest | Literal[False] | None]] | None = None,
     open_tabs: Callable[[], Awaitable[list[Any]]] | None = None,
     restore_page_url: Callable[[Any, str], Awaitable[None]] | None = None,
     download_attempts: Callable[[], int | None] | None = None,
@@ -643,11 +646,11 @@ async def run_task_v3_agent_loop(
         )
     )
 
-    async def _recover(page: Any) -> bool | None:
-        if recover_page is None:
+    async def _take_reload_request(page: Any) -> PageReloadRequest | Literal[False] | None:
+        if take_reload_request is None:
             return None
         async with asyncio.timeout(_deadline_remaining()):
-            return await recover_page(page)
+            return await take_reload_request(page)
 
     unseen_text = None if page_free else UnseenPageText()
     # The run's URL display: the sampled pre-submit capture's when it has one, else this run's own; closed below.
@@ -698,7 +701,7 @@ async def run_task_v3_agent_loop(
             uses_cell_downloads=uses_cell_downloads,
             download_tally=download_tally,
             session_downloads=session_downloads,
-            recover_page=_recover if recover_page is not None else None,
+            take_reload_request=_take_reload_request if take_reload_request is not None else None,
             url_display=display,
             open_tabs=open_tabs,
             file_pickers=file_pickers,
@@ -917,6 +920,7 @@ async def run_task_v3_agent_loop(
         verification_blocker=verification_blocker,
         terminate_premise=_terminate_premise if premise_on else None,
         completion_gate=None if page_free else completion_gate,
+        blank_tab=blank_tab,
         download_facts=download_facts,
         error_code_mapping=error_code_mapping,
         error_code_required=app.AGENT_FUNCTION.task_v3_error_code_required(organization_id=organization_id),
@@ -1155,6 +1159,7 @@ async def run_task_v3_agent_loop(
             swapped_literal_tokens=swapped_literal_tokens,
             login_budget_exempt_tokens=login_budget_exempt_tokens,
             page_probe=None if page_free else page_probe,
+            running_captcha_token_requests=None if page_free else running_captcha_token_requests,
             page_fingerprint=None if page_free else page_fingerprint,
             action_effect_fingerprint=None if page_free else action_effect_fingerprint,
             reload_page=None if page_free else reload_page,

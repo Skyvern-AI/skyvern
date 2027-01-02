@@ -466,6 +466,7 @@ from skyvern.forge.sdk.workflow.secret_encryption import (
     is_encrypted_secret,
 )
 from skyvern.forge.sdk.workflow.unsaved_downloads import save_landed_downloads, unsaved_downloads_failure_reason
+from skyvern.forge.taskv3.blank_tab import tab_shows_nothing
 from skyvern.forge.taskv3.goal_composition import (
     CodeExecutedCall,
     CodeProgressRecord,
@@ -3509,6 +3510,10 @@ class BaseTaskBlock(Block):
         while will_retry:
             task_order, task_retry = next_task_order or await self.get_task_order(workflow_run_id, current_retry)
             is_first_task = task_order == 0
+            engine = self.resolve_engine(workflow_run_id)
+            runs_task_v3 = await _runs_task_v3(
+                self, self, engine, run_id=workflow_run_id, organization_id=workflow_run.organization_id
+            )
             try:
                 task, step = await app.agent.create_task_and_step_from_block(
                     task_block=self,
@@ -3517,6 +3522,7 @@ class BaseTaskBlock(Block):
                     workflow_run_context=workflow_run_context,
                     task_order=task_order,
                     task_retry=task_retry,
+                    runs_task_v3=runs_task_v3,
                 )
             except ChildStartRefusedAfterLeaseLoss as refused:
                 # Another server owns the run, so no loop may continue past this block or into another iteration.
@@ -3534,7 +3540,7 @@ class BaseTaskBlock(Block):
                 task_id=task.task_id,
                 organization_id=organization_id,
                 # A retry reuses this row, which a step-engine fallback on the previous attempt relabeled.
-                engine=self.resolve_engine(workflow_run_id).value,
+                engine=engine.value,
             )
             current_running_task = task
             organization = await app.DATABASE.organizations.get_organization(
@@ -3543,8 +3549,6 @@ class BaseTaskBlock(Block):
             if not organization:
                 raise Exception(f"Organization is missing organization_id={workflow_run.organization_id}")
 
-            engine = self.resolve_engine(workflow_run_id)
-            runs_task_v3 = await _runs_task_v3(task, self, engine)
             browser_state: BrowserState | None = None
             navigation: bool | StartUrlDownload | StartUrlSiteError = False
             close_browser_on_completion = browser_session_id is None and not workflow_run.browser_address
@@ -3721,6 +3725,9 @@ class BaseTaskBlock(Block):
                     not self._allow_blank_start
                     and not (self.url and self.url.strip())
                     and working_page.url in ("about:blank", "", ":")
+                    # The task's own URL is set when it inherited an open tab. A session attached after that can
+                    # still show a page written by script.
+                    and not (runs_task_v3 and (task.url.strip() or await tab_shows_nothing(working_page) is False))
                 ):
                     missing_url_exc = MissingStarterUrl(block_label=self.label)
                     LOG.warning(
@@ -24929,33 +24936,41 @@ def _task_block_supports_v3(task_block: BaseTaskBlock) -> bool:
     return task_block.block_type in _TASK_V3_SUPPORTED_BLOCK_TYPES
 
 
-def _is_goto_only(task: Task) -> bool:
+def _is_goto_only(fields: Task | BaseTaskBlock) -> bool:
     return not (
-        task.navigation_goal or task.data_extraction_goal or task.complete_criterion or task.terminate_criterion
+        fields.navigation_goal or fields.data_extraction_goal or fields.complete_criterion or fields.terminate_criterion
     )
 
 
-async def _runs_task_v3(task: Task, task_block: BaseTaskBlock | None, engine: RunEngine) -> bool:
+async def _runs_task_v3(
+    fields: Task | BaseTaskBlock,
+    task_block: BaseTaskBlock | None,
+    engine: RunEngine,
+    *,
+    run_id: str,
+    organization_id: str | None,
+) -> bool:
     """Whether execute_step runs this task on Task V3. A caller that asks before setup passes the answer in."""
     # execute_step completes a goto-only task before it would dispatch.
-    if engine != RunEngine.skyvern_v3 or _is_goto_only(task):
+    if engine != RunEngine.skyvern_v3 or _is_goto_only(fields):
         return False
     if task_block is not None and not _task_block_supports_v3(task_block):
         LOG.info(
             "Task V3 block type unsupported; falling back to the step engine",
-            task_id=task.task_id,
+            run_id=run_id,
             block_label=task_block.label,
             block_type=task_block.block_type,
             reason="taskv3_unsupported_block",
         )
         return False
     try:
-        return not await task_v3_disabled(task.workflow_run_id or task.task_id, task.organization_id)
+        return not await task_v3_disabled(run_id, organization_id)
     except Exception:
         LOG.warning(
             "DISABLE_TASK_V3 could not be evaluated; falling back to the step engine",
-            task_id=task.task_id,
-            workflow_run_id=task.workflow_run_id,
+            run_id=run_id,
+            workflow_run_id=fields.workflow_run_id if isinstance(fields, Task) else run_id,
+            block_label=task_block.label if task_block is not None else None,
             # The arm still reads v3; cohort reads exclude these by this line.
             route_reason="flag_error",
             exc_info=True,

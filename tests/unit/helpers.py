@@ -75,7 +75,7 @@ def held_finish_restated(history: Sequence[dict[str, Any]]) -> list[tuple[str, d
         if message.get("role") == "assistant":
             calls = {call["id"]: call["function"] for call in message.get("tool_calls") or []}
             restated = []
-        elif message.get("role") == "tool" and message.get("content") == JUSTIFY_HOLD_MESSAGE:
+        elif message.get("role") == "tool" and str(message.get("content")).startswith(JUSTIFY_HOLD_MESSAGE):
             function = calls.get(message.get("tool_call_id"))
             if function is not None and function.get("name") == "finish":
                 restated = [("finish", json.loads(function.get("arguments") or "{}"))]

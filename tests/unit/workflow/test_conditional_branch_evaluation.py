@@ -3,6 +3,7 @@
 import copy
 import json
 from collections.abc import Iterator
+from contextlib import nullcontext
 from datetime import UTC, datetime
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, MagicMock, patch
@@ -1869,12 +1870,40 @@ async def test_first_prompt_conditional_uses_blank_page_but_task_requires_url(
 
         if reroll or page_url != "about:blank" or previous_task or child_frames:
             return
-        real_task = TaskBlock(label="real", output_parameter=_output_parameter("real_output"))
-        with (
-            patch.object(BaseTaskBlock, "_handle_task_failure_with_error_detection", new_callable=AsyncMock),
-            pytest.raises(MissingStarterUrl),
-        ):
-            await real_task.execute(workflow_run_id="wr", workflow_run_block_id="wrb", organization_id="org")
+        create_task = deps.agent.create_task_and_step_from_block
+        created_as_v3 = []
+        create_task.side_effect = lambda **kwargs: (
+            created_as_v3.append(kwargs["runs_task_v3"]) or create_task.return_value
+        )
+        for engine, url, inherited_url, shows_a_page, starts in [
+            (RunEngine.skyvern_v1, None, "", True, False),
+            (RunEngine.skyvern_v1, None, "about:blank", True, False),
+            (RunEngine.skyvern_v3, None, "", False, False),
+            (RunEngine.skyvern_v3, "", "", False, False),
+            (RunEngine.skyvern_v3, None, "", True, True),
+            (RunEngine.skyvern_v3, None, "about:blank", False, True),
+        ]:
+            observed_blank.clear()
+            page.evaluate = AsyncMock(return_value=["document", shows_a_page])
+            deps.task.url = inherited_url
+            real_task = TaskBlock(
+                label="real",
+                output_parameter=_output_parameter("real_output"),
+                engine=engine,
+                url=url,
+                navigation_goal="Do the task",
+            )
+            with (
+                patch.object(BaseTaskBlock, "_handle_task_failure_with_error_detection", new_callable=AsyncMock),
+                patch.object(BaseTaskBlock, "record_output_parameter_value", new_callable=AsyncMock),
+                patch.object(BaseTaskBlock, "build_block_result", new_callable=AsyncMock),
+                patch.object(block_module.TaskOutput, "from_task", return_value=task_output),
+                patch.object(block_module, "task_v3_disabled", AsyncMock(return_value=False)),
+                nullcontext() if starts else pytest.raises(MissingStarterUrl),
+            ):
+                await real_task.execute(workflow_run_id="wr", workflow_run_block_id="wrb", organization_id="org")
+            assert observed_blank == ([False] if starts else [])
+            assert created_as_v3.pop() == (engine == RunEngine.skyvern_v3)
 
 
 @pytest.mark.asyncio

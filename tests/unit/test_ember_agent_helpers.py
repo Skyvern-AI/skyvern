@@ -81,6 +81,7 @@ from skyvern.forge.sdk.ember.build_test_connect_failure import build_test_connec
 from skyvern.forge.sdk.ember.build_test_outcome import (
     ACTION_TRACE_PER_TASK_LIMIT,
     BuildTestConnectFailure,
+    BuildTestEvidencePacket,
     ChallengeEffects,
     Lever,
     PostRunPagePathFailure,
@@ -3030,6 +3031,28 @@ workflow_definition:
         "elapsed_ms": 30004,
         "superseded": False,
     }
+    _ABSENT_FILL: ClassVar[dict[str, Any]] = {
+        "status": "observed",
+        "match_count": 0,
+        "selected_visible": None,
+        "selected_enabled": None,
+        "selected_editable": None,
+    }
+    _READ_ONLY_FILL: ClassVar[dict[str, Any]] = {
+        "status": "observed",
+        "match_count": 1,
+        "selected_visible": True,
+        "selected_enabled": True,
+        "selected_editable": False,
+    }
+    _UNAVAILABLE_FILL: ClassVar[dict[str, Any]] = {**_ABSENT_FILL, "status": "unavailable", "match_count": None}
+    _FILL_WITH_RENAMED_KEY: ClassVar[dict[str, Any]] = {
+        "status": "observed",
+        "match_count": 1,
+        "selected_visible": True,
+        "selected_enabled": True,
+        "[redacted]": False,
+    }
     _FAILED_RUN: ClassVar[dict[str, Any]] = {
         "ok": False,
         "error": "The total was not available.",
@@ -3084,21 +3107,34 @@ workflow_definition:
     }
 
     @pytest.mark.parametrize(
-        ("recorded", "delivered"),
+        ("key", "recorded", "delivered"),
         [
-            pytest.param(record, record, id=case)
-            for case, record in (
-                ("committed_load_not_reported", _COMMITTED_GOTO),
-                ("superseded_after_commit", {**_COMMITTED_GOTO, "superseded": True}),
-                ("no_record", None),
+            pytest.param(key, record, record, id=case)
+            for case, key, record in (
+                ("committed_load_not_reported", "navigation_observation", _COMMITTED_GOTO),
+                ("superseded_after_commit", "navigation_observation", {**_COMMITTED_GOTO, "superseded": True}),
+                ("no_navigation_record", "navigation_observation", None),
+                ("fill_absent", "fill_timeout_observation", _ABSENT_FILL),
+                ("fill_read_only", "fill_timeout_observation", _READ_ONLY_FILL),
+                ("fill_unavailable", "fill_timeout_observation", _UNAVAILABLE_FILL),
+                ("no_fill_record", "fill_timeout_observation", None),
             )
         ]
-        + [pytest.param({**_COMMITTED_GOTO, "commit_ms": "[redacted]"}, None, id="malformed")],
+        + [
+            pytest.param(
+                "navigation_observation",
+                {**_COMMITTED_GOTO, "commit_ms": "[redacted]"},
+                None,
+                id="malformed_navigation",
+            ),
+            pytest.param("fill_timeout_observation", _FILL_WITH_RENAMED_KEY, None, id="fill_renamed_key"),
+        ],
     )
     @pytest.mark.asyncio
     async def test_same_saved_workflow_and_failed_run_share_one_packet_across_three_paths(
         self,
         monkeypatch: pytest.MonkeyPatch,
+        key: str,
         recorded: dict[str, Any] | None,
         delivered: dict[str, Any] | None,
     ) -> None:
@@ -3135,9 +3171,10 @@ workflow_definition:
             "covering_element": '<div id="cover" class="notice" data-note="' + "x" * 950 + '">',
             "receiver_url": "https://example.test/detail/7",
         }
+        failed_run["data"]["blocks"][0]["workflow_run_block_id"] = "wrb_packet_1"
         failed_run["data"]["blocks"][0]["output"]["failure_page_state"] = failure_page_state
         if recorded is not None:
-            failed_run["data"]["blocks"][0]["output"]["navigation_observation"] = recorded
+            failed_run["data"]["blocks"][0]["output"][key] = recorded
 
         async def fake_update_workflow(payload, ctx, **_kwargs):
             assert safe_load_no_dates(payload["workflow_yaml"]) == safe_load_no_dates(self._SAVED_WORKFLOW)
@@ -3234,11 +3271,19 @@ workflow_definition:
         assert packet["executed_block_labels"] == ["read_total"]
         assert packet["run"] == {"workflow_run_id": "wr_packet_1", "status": "failed"}
         assert packet["failure"]["block_label"] == "read_total"
-        for key, value in failure_page_state.items():
-            assert packet["failure"][key] == value
+        for field, value in failure_page_state.items():
+            assert packet["failure"][field] == value
         assert packet["failure"]["block_status"] == "failed"
-        assert ("navigation_observation" in packet["failure"]) is (delivered is not None)
-        assert packet["failure"].get("navigation_observation") == delivered
+        assert packet["failure"]["workflow_run_block_id"] == "wrb_packet_1"
+        assert packet["failure"]["reason"] == "The total was not available."
+        assert (key in packet["failure"]) is (delivered is not None)
+        assert packet["failure"].get(key) == delivered
+        assert not any(key in notice for notice in packet["omission_notices"])
+        read_back = BuildTestEvidencePacket.model_validate(
+            {**packet, "failure": {**packet["failure"], key: recorded}}
+        ).model_dump(mode="json", exclude_none=True)
+        assert read_back["failure"]["reason"] == packet["failure"]["reason"]
+        assert read_back["failure"].get(key) == delivered
         assert packet["failure"]["action_trace"] == ["NULL_ACTION failed response=missing total code_line=3"]
         assert packet["action_observations"] == ["NULL_ACTION failed response=missing total code_line=3"]
         assert packet["failure"]["page_state"]["result_summaries"] == [

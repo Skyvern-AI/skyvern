@@ -2037,6 +2037,7 @@ def _v3_download_block(block_cls: type[BaseTaskBlock], **overrides: Any) -> Base
         "label": "export",
         "output_parameter": output_parameter(),
         "url": "https://site.example/export",
+        "navigation_goal": "Export the report",
         "complete_on_download": True,
         "engine": RunEngine.skyvern_v3,
         **overrides,

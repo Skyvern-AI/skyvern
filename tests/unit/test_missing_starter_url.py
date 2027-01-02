@@ -9,7 +9,9 @@ Covers:
 
 from __future__ import annotations
 
+from contextlib import nullcontext
 from types import SimpleNamespace
+from typing import Any
 from unittest.mock import AsyncMock, MagicMock, patch
 
 import pytest
@@ -45,35 +47,69 @@ def _task_block_without_url() -> TaskBlock:
 
 
 @pytest.mark.asyncio
-async def test_create_task_rejects_about_blank_url_inherited_from_later_block() -> None:
-    """Keep the historical behavior for about:blank inherited task URLs."""
+@pytest.mark.parametrize(
+    ("runs_task_v3", "url", "task_order", "allow_blank_start", "tab_url", "stored_urls"),
+    [
+        (False, None, 5, False, "about:blank", []),
+        (False, "", 0, False, "about:blank", [""]),
+        (True, None, 5, False, "about:blank", ["about:blank"]),
+        (True, "", 0, False, "about:blank", ["about:blank"]),
+        (True, "", 0, False, None, [""]),
+        (False, None, 5, True, "about:blank", ["about:blank"]),
+    ],
+    ids=[
+        "skyvern-1.0",
+        "skyvern-1.0-first-block-with-an-empty-url",
+        "task-v3",
+        "task-v3-first-block-with-an-empty-url",
+        "task-v3-first-block-with-an-empty-url-and-a-lost-tab",
+        "blank-start-allowed",
+    ],
+)
+async def test_which_blocks_may_inherit_an_about_blank_tab(
+    runs_task_v3: bool,
+    url: str | None,
+    task_order: int,
+    allow_blank_start: bool,
+    tab_url: str | None,
+    stored_urls: list[str],
+) -> None:
+    """A Task V3 block without a URL is refused on about:blank or on a lost tab that its start would reopen, or a
+    skyvern-1.0 one starts on about:blank."""
+    stored: list[str] = []
+    created_task = SimpleNamespace(
+        task_id="tsk_blank_start", organization_id="o_test", url="about:blank", title="check", proxy_location=None
+    )
+
+    async def create_task(**fields: Any) -> SimpleNamespace:
+        stored.append(fields["url"])
+        return created_task
 
     browser_state = MagicMock()
-    browser_state.get_working_page = AsyncMock(return_value=SimpleNamespace(url="about:blank"))
-    browser_state.list_valid_pages = AsyncMock()
-
-    browser_manager = MagicMock()
-    browser_manager.get_for_workflow_run.return_value = browser_state
-
-    workflow = SimpleNamespace(workflow_id="w_missing_starter_url_test")
-    workflow_run = _workflow_run_for_create_task()
-    workflow_run_context = SimpleNamespace(get_value=MagicMock(), attempt_number=1)
+    browser_state.get_working_page = AsyncMock(return_value=tab_url and SimpleNamespace(url=tab_url))
+    tasks_db = MagicMock()
+    tasks_db.create_task = create_task
+    tasks_db.update_task = AsyncMock(return_value=created_task)
+    tasks_db.create_step = AsyncMock(return_value=SimpleNamespace(order=0, retry_index=0))
+    block = _task_block_without_url()
+    block.url = url
+    block._allow_blank_start = allow_blank_start
 
     with patch("skyvern.forge.agent.app") as mock_app:
-        mock_app.BROWSER_MANAGER = browser_manager
-
-        with pytest.raises(InvalidWorkflowTaskURLState):
+        mock_app.BROWSER_MANAGER.get_for_workflow_run.return_value = browser_state
+        mock_app.DATABASE.tasks = tasks_db
+        with nullcontext() if stored_urls else pytest.raises(InvalidWorkflowTaskURLState):
             await ForgeAgent().create_task_and_step_from_block(
-                task_block=_task_block_without_url(),
-                workflow=workflow,
-                workflow_run=workflow_run,
-                workflow_run_context=workflow_run_context,
-                task_order=5,
+                task_block=block,
+                workflow=SimpleNamespace(workflow_id="w_test"),
+                workflow_run=_workflow_run_for_create_task(),
+                workflow_run_context=SimpleNamespace(get_value=MagicMock(), attempt_number=1),
+                task_order=task_order,
                 task_retry=0,
+                runs_task_v3=runs_task_v3,
             )
 
-    browser_state.get_working_page.assert_awaited_once()
-    browser_state.list_valid_pages.assert_not_awaited()
+    assert stored == stored_urls
 
 
 @pytest.mark.asyncio
@@ -124,6 +160,7 @@ async def test_create_task_uses_latest_non_blank_page_for_inherited_marker_url()
             workflow_run_context=workflow_run_context,
             task_order=5,
             task_retry=0,
+            runs_task_v3=False,
         )
 
     assert task is created_task
@@ -189,35 +226,3 @@ async def test_resolved_inherited_marker_page_preserves_selected_tab() -> None:
 
     assert await resolve_inherited_workflow_task_page(browser_state, "wr_missing_starter_url_test") is selected_page
     assert await browser_state.get_working_page() is selected_page
-
-
-@pytest.mark.asyncio
-async def test_synthetic_extraction_creates_task_on_inherited_about_blank() -> None:
-    from skyvern.forge.sdk.workflow.models.block import ExtractionBlock
-
-    browser_state = MagicMock()
-    browser_state.get_working_page = AsyncMock(return_value=SimpleNamespace(url="about:blank"))
-    created_task = SimpleNamespace(
-        task_id="tsk_blank_eval", organization_id="o_test", url="about:blank", title="branch", proxy_location=None
-    )
-    tasks_db = MagicMock()
-    tasks_db.create_task = AsyncMock(return_value=created_task)
-    tasks_db.update_task = AsyncMock(return_value=created_task)
-    tasks_db.create_step = AsyncMock(return_value=SimpleNamespace(order=0, retry_index=0))
-    block = ExtractionBlock(label="branch", data_extraction_goal="condition", output_parameter=output_parameter())
-    block._allow_blank_start = True
-
-    with patch("skyvern.forge.agent.app") as mock_app:
-        mock_app.BROWSER_MANAGER.get_for_workflow_run.return_value = browser_state
-        mock_app.DATABASE.tasks = tasks_db
-        task, _ = await ForgeAgent().create_task_and_step_from_block(
-            task_block=block,
-            workflow=SimpleNamespace(workflow_id="w_test"),
-            workflow_run=_workflow_run_for_create_task(),
-            workflow_run_context=SimpleNamespace(get_value=MagicMock(), attempt_number=1),
-            task_order=1,
-            task_retry=0,
-        )
-
-    assert task is created_task
-    assert tasks_db.create_task.await_args.kwargs["url"] == "about:blank"

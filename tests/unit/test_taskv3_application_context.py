@@ -96,7 +96,7 @@ async def test_loop_appends_the_notice_and_the_defaults_as_user_messages_once() 
         [("observe", {})],
         [("finish", {"status": "completed", "reason": "done"})],
     ]
-    outcome, _ = await _run(script, tools, turn_notice=context.turn_notice)
+    outcome, _ = await _run(script, tools, turn_notice=context.turn_notice, max_action_steps=2)
     messages = outcome.messages
     users = [m["content"] for m in messages if m["role"] == "user"]
     assert users.count(DECLARE_NOTICE) == 1
@@ -104,6 +104,8 @@ async def test_loop_appends_the_notice_and_the_defaults_as_user_messages_once() 
     first_reply = next(i for i, m in enumerate(messages) if m["role"] == "assistant")
     assert next(i for i, m in enumerate(messages) if m.get("content") == DECLARE_NOTICE) < first_reply
     assert next(i for i, m in enumerate(messages) if m.get("content") == DEFAULTS) > first_reply
+    before_defaults = messages[messages.index({"role": "user", "content": DEFAULTS}) - 1]
+    assert before_defaults["role"] == "tool" and "Steps used: 0 of" in before_defaults["content"]
 
 
 @pytest.mark.asyncio
