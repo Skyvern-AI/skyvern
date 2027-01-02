@@ -123,8 +123,13 @@ async def _arming_key(delivery: ProgressDelivery) -> tuple[RequestPrincipal, str
     )
     if token is None or not token.valid or (token.expires_at is not None and token.expires_at <= naive_utc_now()):
         return None
+    profile = await app.AGENT_FUNCTION.resolve_api_key_profile(delivery.organization_id, token.id)
     principal = RequestPrincipal(
-        delivery.organization_id, AuthKind.api_key, api_key_token_id=token.id, api_key_access_mode="full_org"
+        delivery.organization_id,
+        AuthKind.api_key,
+        api_key_token_id=token.id,
+        api_key_access_mode="full_org",
+        api_key_name=profile.name if profile else None,
     )
     return principal, token.token
 

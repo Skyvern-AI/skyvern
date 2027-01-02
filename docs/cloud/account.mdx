@@ -458,7 +458,7 @@ The **Action** and **Resource** filters cover these rows, with **Artifact** and 
 
 Many change events are best effort: a successful change can lack a row if the audit store fails or times out. RBAC role, grant and RBAC settings changes write their audit events in the same transaction as the change. The access rows above are best effort in the same way, and ordinary workflow reads are not audited, so a missing entry is not proof that no activity occurred.
 
-Rows show who, what and when, where available. They are designed not to include request payloads, workflow parameter values or credential secrets; resource identifiers can include tag keys and values. Open **Details** on a row for more information.
+Rows show who, what and when, where available. For a request made with an API key, *who* is the key's name, without any email address in it. Rows are designed not to include request payloads, workflow parameter values or credential secrets; resource identifiers can include tag keys and values. Open **Details** on a row for more information.
 
 Choose **Date range** to view the last 24 hours, 7 days, 30 days or 90 days, or a **Custom range** within the last 90 days. The default is 30 days. On **Changes**, you can also filter by **Person**, **Action** and **Resource**; these filters aren't available on **Runs**. Use **Load more** to see further results.
 
