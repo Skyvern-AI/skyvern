@@ -1201,8 +1201,33 @@ export type ActionsApiResponse = {
   response: string | null;
   created_by: string | null;
   text: string | null;
+  option?: {
+    label?: string | null;
+    value?: string | null;
+    index?: number | null;
+  } | null;
+  input_or_select_context?: { field?: string | null } | null;
+  // Tells a password field. Nothing of it is shown.
+  skyvern_element_data?: { attributes?: { type?: string } | null } | null;
+  errors?: Array<{ reasoning?: string | null }> | null;
+  started_at?: string | null;
+  finished_at?: string | null;
+  target_box?: { x: number; y: number; width: number; height: number } | null;
+  target_screenshot_artifact_id?: string | null;
   screenshot_artifact_id?: string | null;
   created_at?: string | null;
+  // These five come from the block's action_details.
+  opened_site?: string | null;
+  pressed_key?: string | null;
+  wait_seconds?: number | null;
+  // The element that the action was on. Missing on a row from before it was saved.
+  target?: {
+    name?: string | null;
+    kind?: string | null;
+    phrase: string;
+  } | null;
+  // Whether it sent the form that was filled before it.
+  sent_form?: boolean;
   // On the base Action, so it survives the timeline's `list[Action]` serialization. Subclass-only
   // fields (url, keys) do not and must not be declared here.
   file_name?: string | null;

@@ -9,7 +9,7 @@ import { Fragment, type ReactNode, useEffect, useMemo, useState } from "react";
 import { Link } from "react-router-dom";
 
 import { artifactIdFromContentUrl, freshArtifactUrl } from "@/api/artifactUrls";
-import { Status } from "@/api/types";
+import { type ActionsApiResponse, Status } from "@/api/types";
 import { ArtifactDownloadLink } from "@/components/ArtifactDownloadLink";
 import { buttonVariants } from "@/components/ui/button-variants";
 import { Button } from "@/components/ui/button";
@@ -70,6 +70,8 @@ export type BlockInPane = {
   runStartedAt?: string | null;
   block: WorkflowRunBlock;
   frame?: ResultFrame;
+  action?: ActionsApiResponse;
+  loginId?: string;
   script?: string;
   // Null for a block that still runs, or that was skipped or canceled.
   view: BlockView | null;

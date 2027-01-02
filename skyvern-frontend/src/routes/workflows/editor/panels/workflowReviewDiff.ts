@@ -132,17 +132,23 @@ function nextCommonLabel(
 
 const ACRONYMS = new Set([
   "ai",
+  "api",
   "cdp",
   "css",
+  "csv",
   "http",
+  "https",
   "id",
   "ip",
   "json",
   "llm",
   "pdf",
+  "sku",
   "sql",
+  "ssn",
   "totp",
   "url",
+  "zip",
 ]);
 
 const FIELD_LABEL_OVERRIDES = new Map([
@@ -160,7 +166,13 @@ function humanizeKey(key: string): string {
     .split(/[_\s]+/)
     .filter(Boolean)
     .map((word) => word.toLowerCase())
-    .map((word) => (ACRONYMS.has(word) ? word.toUpperCase() : word));
+    .map((word) => {
+      if (ACRONYMS.has(word)) return word.toUpperCase();
+      const singular = word.slice(0, -1);
+      return word.endsWith("s") && ACRONYMS.has(singular)
+        ? singular.toUpperCase() + "s"
+        : word;
+    });
   const [first = "", ...rest] = words;
   return [first.charAt(0).toUpperCase() + first.slice(1), ...rest].join(" ");
 }

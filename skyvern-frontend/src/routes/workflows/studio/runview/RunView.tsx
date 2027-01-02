@@ -36,7 +36,6 @@ import {
   commitYamlDraft,
   useWorkflowYamlEditorStore,
 } from "@/store/WorkflowYamlEditorStore";
-import { useDocOnScreen } from "../../editor/doc/useDocOnScreen";
 import { useLocateBlockStore } from "../../editor/runValidation/useLocateBlockStore";
 import {
   type WorkflowRunMilestoneCardProps,
@@ -102,6 +101,7 @@ import {
 } from "../StudioShellContext";
 import { useBrowserPaneView } from "../useBrowserPaneView";
 import { useScrollEdges } from "../useScrollEdges";
+import { useSelectTimelineBlock } from "./useSelectTimelineBlock";
 import { useStudioPanes } from "../useStudioPanes";
 import { formatFailureReason } from "../../workflowRun/failureReasonFormat";
 import { codeFailureAdvice, matchFailureTips } from "./failureTips";
@@ -275,8 +275,8 @@ export function RunView({
   const deletedAt = useStudioWorkflowDeletedAt();
   const { panes: studioPanes, openPane, preserveNextEntry } = useStudioPanes();
   const runPaneOpen = studioPanes.includes("overview");
-  const docOnScreen = useDocOnScreen();
   const reviewsEmber = useWorkflowPanelStore(selectEmberComparison);
+  const selectBlock = useSelectTimelineBlock();
   const postHog = usePostHog();
   const navigate = useNavigate();
   const location = useLocation();
@@ -783,6 +783,8 @@ export function RunView({
   const { isPaneOnScreen } = useStudioShellContext();
   const inPane =
     blockResult &&
+    blockResult.frame?.draw !== "browserTask" &&
+    blockResult.frame?.draw !== "action" &&
     blockResult.block.workflow_run_block_id === cardBlockId &&
     isPaneOnScreen?.("browser")
       ? blockResult.frame?.draw === "file" || blockResult.pages === "none"
@@ -1154,26 +1156,8 @@ export function RunView({
   // endpoints; only a live run needs the ticking value.
   const liveElapsed =
     finalized || elapsedValue === ELAPSED_NEVER_STARTED ? null : elapsedValue;
-  // When the editor is open and the label is unique on the canvas, focus that
-  // block's node. Shared by the block row and its action rows.
-  const focusCanvasBlock = (block: WorkflowRunBlock) => {
-    const handle = useWorkflowBlockSearchStore.getState().handle;
-    if (!handle) {
-      return;
-    }
-    const nodeId = resolveTimelineBlockJumpNodeId({
-      editorOpen: studioPanes.includes("editor"),
-      targets: handle.getTargets(),
-      label: block.label,
-    });
-    if (!nodeId) return;
-    // The canvas stays mounted behind the Doc; the Doc scrolls to and flashes a located block instead.
-    if (docOnScreen) useLocateBlockStore.getState().requestLocate(nodeId);
-    else handle.focusBlock(nodeId);
-  };
   const selectTimelineBlock = (block: WorkflowRunBlock) => {
-    pinFrame(block.workflow_run_block_id);
-    focusCanvasBlock(block);
+    selectBlock(block);
     postHog.capture("run.block.opened", { block_type: block.block_type });
   };
   const refusal = parseAccountRefusal(workflowRun.failure_reason);
@@ -1388,8 +1372,7 @@ export function RunView({
                 // Pin first: the canvas→run sync sees a pin already inside
                 // this block and leaves it on the action instead of
                 // bouncing back to the block header.
-                pinFrame(item.action.action_id);
-                focusCanvasBlock(item.block);
+                selectBlock(item.block, item.action.action_id);
               }}
               onBlockItemSelected={selectTimelineBlock}
               onThoughtItemSelected={(thought) => {

@@ -13,7 +13,7 @@ import {
   WorkflowRunStatusApiResponseWithWorkflow,
 } from "@/api/types";
 
-import { statusIsAFailureType } from "@/routes/tasks/types";
+import { statusIsAFailureType, statusIsFinalized } from "@/routes/tasks/types";
 import {
   isAction,
   isObserverThought,
@@ -36,7 +36,13 @@ import {
   resolveScreenshotBlockId,
 } from "../workflowRun/workflowTimelineUtils";
 import type { BlockInPane } from "./runview/BlockResultViews";
-import { frameOf, paneOf, ROUND_FRAME } from "./runview/blockViews";
+import { loginIdFor } from "./runview/loginIdFor";
+import {
+  frameOf,
+  paneOf,
+  ROUND_FRAME,
+  type ResultFrame,
+} from "./runview/blockViews";
 import { type HeroSelection } from "./runview/HeroScreenshot";
 import { iterationResult } from "./runview/iterationResult";
 import {
@@ -53,6 +59,8 @@ import {
   resolveLandingSelectionId,
   runOutcomeFromStatus,
 } from "./runProjections";
+
+const ACTION_FRAME: ResultFrame = { picture: "Browser", draw: "action" };
 
 export type RunVisuals = {
   workflowRun: WorkflowRunStatusApiResponseWithWorkflow | undefined;
@@ -264,6 +272,12 @@ export function useRunVisuals(
       ),
     [frames],
   );
+  const pressedAction =
+    scrubbing &&
+    isAction(activeItem) &&
+    (statusIsFinalized(activeItem) || activeItem.status === Status.Skipped)
+      ? activeItem
+      : undefined;
   const selectedBlock = useMemo(() => {
     if (!withBlockResult) return null;
     if (iteration) return iteration.block;
@@ -274,6 +288,7 @@ export function useRunVisuals(
       timeline ?? [],
       activeItem.action_id,
     );
+    if (pressedAction && block && block.block_type !== "code") return block;
     if (
       block &&
       frameOf(block) &&
@@ -284,15 +299,28 @@ export function useRunVisuals(
       paneOf(block, definitionOf(block, workflowRun, timeline)) === "result"
       ? block
       : null;
-  }, [activeItem, timeline, withBlockResult, workflowRun, iteration]);
+  }, [
+    activeItem,
+    timeline,
+    withBlockResult,
+    workflowRun,
+    iteration,
+    pressedAction,
+  ]);
   const definition = useMemo(
     () => definitionOf(selectedBlock, workflowRun, timeline),
     [selectedBlock, workflowRun, timeline],
   );
   const pane = selectedBlock && paneOf(selectedBlock, definition);
-  const frame = selectedBlock
-    ? (frameOf(selectedBlock) ?? (iteration ? ROUND_FRAME : undefined))
-    : undefined;
+  const action =
+    selectedBlock && selectedBlock.block_type !== "code"
+      ? pressedAction
+      : undefined;
+  const frame = action
+    ? ACTION_FRAME
+    : selectedBlock
+      ? (frameOf(selectedBlock) ?? (iteration ? ROUND_FRAME : undefined))
+      : undefined;
   const script =
     frame?.script &&
     definition?.block_type === "code" &&
@@ -313,7 +341,11 @@ export function useRunVisuals(
     selectionScreenshot && !selectionScreenshot.archived,
   );
 
-  const blockView = useBlockView(selectedBlock, timeline, workflowRun);
+  const blockView = useBlockView(
+    action ? null : selectedBlock,
+    timeline,
+    workflowRun,
+  );
   const hidesAddress =
     isMarkedAbove(workflowRun) || hasInputMarked(workflowRun, ["redacted"]);
   const hidesFiles = filesStayClosed(workflowRun);
@@ -346,6 +378,11 @@ export function useRunVisuals(
     );
     const result: BlockInPane = {
       block: selectedBlock,
+      action,
+      loginId:
+        frame?.draw === "browserTask"
+          ? loginIdFor(definition, workflowRun)
+          : undefined,
       view: blockView,
       pages,
       runOver: finalized,
@@ -381,6 +418,7 @@ export function useRunVisuals(
     }
     return blockView || pane === "result" ? result : null;
   }, [
+    action,
     blockView,
     closed,
     definition,

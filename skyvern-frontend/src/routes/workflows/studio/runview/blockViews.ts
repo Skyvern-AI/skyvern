@@ -221,6 +221,8 @@ const readRounds: BlockReader = (source) => {
 };
 
 export type ResultDrawingName =
+  | "browserTask"
+  | "action"
   | "agent"
   | "check"
   | "answer"
@@ -250,6 +252,12 @@ type BlockKind = {
   whenFailed?: true;
   // The server keeps what this kind of block was given, with its placeholders filled in.
   storesInputs?: true;
+};
+
+const browserTask: BlockKind = {
+  frame: { picture: "Browser", draw: "browserTask" },
+  read: readers.readBrowserBlock,
+  pane: "browser",
 };
 
 // Every kind of block, once. A new kind needs its line here and nothing else.
@@ -339,11 +347,11 @@ const BLOCK_KINDS: Record<WorkflowBlockType, BlockKind> = {
     pane: "browser",
     frame: { picture: "Page", empty: "Nothing found" },
   },
-  login: { read: readers.readBrowserBlock, pane: "browser" },
-  navigation: { read: readers.readBrowserBlock, pane: "browser" },
-  task: { read: readers.readBrowserBlock, pane: "browser" },
+  login: browserTask,
+  navigation: browserTask,
+  task: browserTask,
   task_v2: { read: readers.readBrowserBlock, pane: "browser" },
-  action: { read: readers.readBrowserBlock, pane: "browser" },
+  action: browserTask,
   goto_url: {
     frame: { picture: null, draw: "page" },
     read: readers.readBrowserBlock,

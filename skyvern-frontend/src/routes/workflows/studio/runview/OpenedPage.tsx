@@ -20,7 +20,7 @@ import { hostOf } from "./blockResult";
 import { StepFailure } from "./StepFailure";
 import { openedTitle, pageAddress } from "./stepAnswers";
 
-function Address({
+export function Address({
   address,
   hostOnly = false,
   bar = false,
@@ -37,7 +37,7 @@ function Address({
   const className = cn(
     "flex items-center gap-2",
     bar
-      ? "border-b border-border bg-slate-elevation2 px-3 py-2 text-sm text-muted-foreground"
+      ? "border-b border-border bg-slate-elevation2 px-3 py-2 text-sm text-muted-foreground max-md:py-3"
       : "w-fit max-w-full text-lg",
   );
   const text = (
@@ -62,7 +62,8 @@ function Address({
       className={cn(
         className,
         "hover:underline",
-        bar && "hover:text-foreground",
+        bar &&
+          "hover:text-foreground focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-inset focus-visible:ring-ring",
       )}
     >
       {text}

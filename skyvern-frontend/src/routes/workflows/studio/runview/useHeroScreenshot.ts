@@ -148,7 +148,8 @@ export function useHeroScreenshot(
       : undefined;
   // Any step-index miss, mainly a trailing failed row with no shot of its own; a live row whose shot has not
   // arrived yet also lands here.
-  const stepMiss = useStepFallback && stepArtifacts != null && !fromStep;
+  const stepMiss =
+    useStepFallback && stepArtifacts != null && !fromStep && !action?.ownOnly;
   // Its own cache entry: the shared block key may hold a list fetched before the at-failure shot landed.
   const { data: fallbackArtifacts, isLoading: loadingFallback } = useQuery<
     Array<ArtifactApiResponse>

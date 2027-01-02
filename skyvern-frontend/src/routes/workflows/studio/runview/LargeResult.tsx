@@ -13,8 +13,9 @@ import { CutNote, ListEnd } from "./resultRows";
 import { useDrawnRows } from "./useDrawnRows";
 import { RunDataEntry } from "./RunDataTable";
 
-const COPY = "size-7 shrink-0 text-muted-foreground hover:text-foreground";
-const LABEL = "break-words text-xs text-muted-foreground";
+const COPY =
+  "size-7 shrink-0 text-muted-foreground hover:text-foreground max-md:size-10";
+const LABEL = "break-words text-xs text-muted-foreground max-md:text-[13px]";
 
 function display(value: unknown): string {
   if (typeof value === "boolean") return value ? "Yes" : "No";
@@ -63,7 +64,7 @@ function Field({
         <CopyButton
           value={text}
           ariaLabel={`Copy ${label || "value"}`}
-          className={COPY}
+          className={cn(COPY, long && "max-md:-my-1.5")}
         />
       </div>
     </div>
@@ -152,19 +153,19 @@ function ResultTable({
         {label ? (
           <h3 className="min-w-0 break-words text-base font-medium">{label}</h3>
         ) : null}
-        <span className="shrink-0 text-xs tabular-nums text-muted-foreground">
+        <span className="shrink-0 text-xs tabular-nums text-muted-foreground max-md:text-[13px]">
           {counted(total, "row")}
         </span>
         {rowCount * columns.length <= MAX_COPIED_CELLS ? (
           <CopyButton
             value={copy}
             ariaLabel={`Copy ${label || "table"}`}
-            className={COPY}
+            className={cn(COPY, "max-md:-my-1.5")}
           />
         ) : null}
       </div>
       <div
-        className="overflow-x-auto"
+        className="overflow-x-auto [container-type:inline-size]"
         tabIndex={0}
         role="region"
         aria-label={label || "Results"}
@@ -177,7 +178,7 @@ function ResultTable({
                   key={i}
                   scope="col"
                   className={cn(
-                    "whitespace-nowrap px-3 py-2 text-xs font-normal text-muted-foreground first:pl-0 last:pr-0",
+                    "whitespace-nowrap px-3 py-2 text-xs font-normal text-muted-foreground first:pl-0 last:pr-0 max-md:text-[13px]",
                     numeric[i] && "text-right",
                   )}
                 >
@@ -192,18 +193,26 @@ function ResultTable({
                 key={i}
                 className="border-t border-border [&:last-child>td]:pb-0"
               >
-                {columns.map((_, j) => (
-                  <td
-                    key={j}
-                    className={cn(
-                      "max-w-xs whitespace-pre-wrap break-words px-3 py-3 align-top first:pl-0 first:font-medium last:pr-0",
-                      AMOUNT.test(row[j] ?? "") &&
-                        "whitespace-nowrap text-right tabular-nums",
-                    )}
-                  >
-                    {row[j] ?? "—"}
-                  </td>
-                ))}
+                {columns.map((_, j) => {
+                  const cell = row[j] ?? "—";
+                  const spaced = /\s/.test(cell);
+                  return (
+                    <td
+                      key={j}
+                      className={cn(
+                        "max-w-xs whitespace-pre-wrap break-words px-3 py-3 align-top first:pl-0 first:font-medium last:pr-0",
+                        !spaced && cell.length <= 32 && "whitespace-nowrap",
+                        spaced &&
+                          cell.length > 16 &&
+                          "[@container_(max-width:640px)]:min-w-[160px]",
+                        AMOUNT.test(cell) &&
+                          "whitespace-nowrap text-right tabular-nums",
+                      )}
+                    >
+                      {cell}
+                    </td>
+                  );
+                })}
               </tr>
             ))}
           </tbody>
