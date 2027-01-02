@@ -12,7 +12,7 @@ from html.entities import html5
 
 # Every escape form below, and a no-break space written for a space, starts with one of these characters, so text
 # without them can hold none.
-ESCAPE_MARKERS = ("&", "%", "\\", "+", "\u00a0")
+ESCAPE_MARKERS = ("&", "%", "\\", "+", "\u00a0", '""')
 # A decoded secret shorter than this is not searched for alone, like SECRET_SUBSTRING_MIN_LENGTH: it would match
 # unrelated text.
 _DECODED_MIN_LENGTH = 5
@@ -40,7 +40,9 @@ def _hex(number: int, width: int = 0) -> str:
 
 def _character_forms(char: str) -> str:
     point = ord(char)
-    forms = [re.escape(char)]
+    # CSV writes a quote mark inside a cell twice.
+    forms = ['""'] if char == '"' else []
+    forms.append(re.escape(char))
     forms += [re.escape("&" + name) for name in sorted(_NAMED_REFERENCES.get(char, ()), key=len, reverse=True)]
     forms.append(f"&#0*{point};?")
     forms.append(f"&#[xX]0*{_hex(point)};?")
@@ -124,8 +126,8 @@ class EscapedSecret:
 
 def escaped_secret(secret: str) -> EscapedSecret:
     """``secret`` as text can write it: each character as it is, or as an HTML character reference (named, decimal or
-    hex), a percent escape of its UTF-8 bytes ('+' or a no-break space for a space), or a backslash escape (\\u, a
-    \\u surrogate pair, \\u{}, \\x, or before a symbol)."""
+    hex), a percent escape of its UTF-8 bytes ('+' or a no-break space for a space), a backslash escape (\\u, a
+    \\u surrogate pair, \\u{}, \\x, or before a symbol), or CSV's two quote marks for one."""
     decoded = _fully_decoded(secret)
     forms = [_character_forms(char) for char in secret]
     return EscapedSecret(

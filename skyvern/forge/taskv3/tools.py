@@ -35969,6 +35969,10 @@ def read_download_head(path: str | os.PathLike[str]) -> bytes | None:
         return None
 
 
+_NOT_PLAIN_TEXT_SENTENCE = "Its first bytes are not plain UTF-8 text."
+_READ_FILE_OPENS = "read_file opens PDF, Word, Excel, ZIP, picture and text files."
+
+
 def _download_head_sentence(head: bytes) -> str:
     whole = len(head) < _DOWNLOAD_HEAD_READ_BYTES
     try:
@@ -35988,7 +35992,7 @@ def _download_head_sentence(head: bytes) -> str:
         or any(ch in decoded for ch in _ASCII_SEPARATOR_CONTROLS)
         or not "".join(decoded.split()).isprintable()
     ):
-        return "Its first bytes are not plain UTF-8 text."
+        return _NOT_PLAIN_TEXT_SENTENCE
     if not whole:
         read = _human_download_size(_DOWNLOAD_HEAD_READ_BYTES)
         return f"Its first {read} is plain UTF-8 text; only a smaller file is quoted."
@@ -36051,8 +36055,12 @@ def downloaded_line(
     suggested_name: str | None = None,
 ) -> str:
     if in_session:
-        return f"Downloaded: {_shown_download_name(name)} (in the browser session's storage)"
-    return f"Downloaded: {_download_file_fact(name, size, head, suggested_name)}"
+        return f"Downloaded: {_shown_download_name(name)} (in the browser session's storage). {_READ_FILE_OPENS}"
+    line = f"Downloaded: {_download_file_fact(name, size, head, suggested_name)}"
+    # A text this short is in the line as a whole.
+    if head and (len(head) > _DOWNLOAD_HEAD_CHARS or line.endswith(_NOT_PLAIN_TEXT_SENTENCE)):
+        line += f"{'' if line.endswith('.') else '.'} {_READ_FILE_OPENS}"
+    return line
 
 
 def held_download_copy_fact(handle: str, copy: HeldDownloadCopy, head: bytes | None = None) -> str:
@@ -37404,7 +37412,8 @@ def _apply_download_signal(
             if uri in seen_session:
                 continue
             seen_session.add(uri)
-            name = os.path.basename(urlparse(uri).path)
+            # Not through urlparse: a storage address holds the file's name as it is, also with a "#" or "?" in it.
+            name = os.path.basename(uri)
             # A blob: download is written to downloads_dir as well; its local line already names it.
             if not name or name in seen_completed or name.endswith(BROWSER_DOWNLOADING_SUFFIX):
                 continue

@@ -105,6 +105,7 @@ from skyvern.forge.taskv3.new_account_password import (
 )
 from skyvern.forge.taskv3.opaque_refs import OpaqueUrlRefs, is_signed_url, mask_opaque_urls
 from skyvern.forge.taskv3.pre_submit_capture import UrlDisplay, hide_url_query
+from skyvern.forge.taskv3.read_file import build_read_file_tool
 from skyvern.forge.taskv3.run_arms import (
     ANSWER_AUDIT_LOG_ONLY_FLAG,
     APPLICATION_CONTEXT_FLAG,
@@ -466,7 +467,9 @@ async def run_task_v3_agent_loop(
     pending_marker: Callable[[str], Awaitable[str | None]] | None = None,
     download_wait: DownloadWait | None = None,
     download_until: DownloadUntil | None = None,
-    download_baseline: Collection[str] = (),
+    # What the browser session held before the block; None when that is not known.
+    download_baseline: Collection[str] | None = None,
+    names_before_rename: Mapping[tuple[int, int, int, int], str] | None = None,
     uses_cell_downloads: Callable[[], bool] | None = None,
     download_tally: Callable[[], DownloadTally | None] | None = None,
     session_downloads: SessionDownloadWatch | None = None,
@@ -705,7 +708,7 @@ async def run_task_v3_agent_loop(
             download_failures=failure_watch,
             download_wait=download_wait,
             download_until=download_until,
-            download_baseline=download_baseline,
+            download_baseline=download_baseline or (),
             uses_cell_downloads=uses_cell_downloads,
             download_tally=download_tally,
             session_downloads=session_downloads,
@@ -1068,6 +1071,19 @@ async def run_task_v3_agent_loop(
             **audit_options,
         )
     )
+    if downloads_dir and not page_free:
+        # After the wrappers above, because a file read touches no page.
+        tools.append(
+            build_read_file_tool(
+                downloads_dir,
+                refs=refs,
+                vision_enabled=vision_enabled,
+                staged_downloads=staged_downloads,
+                download_baseline=download_baseline,
+                names_before_rename=names_before_rename if names_before_rename is not None else {},
+                uses_cell_downloads=uses_cell_downloads,
+            )
+        )
     arm_fields = {"audit_mode_arm": current_run_arm(ANSWER_AUDIT_LOG_ONLY_FLAG)}
     declaration_only_audit = declaring and not application_payload_qualified
     apply_answer_basis_audit(

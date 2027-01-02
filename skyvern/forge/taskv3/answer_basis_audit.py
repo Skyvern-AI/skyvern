@@ -239,14 +239,15 @@ def apply_answer_basis_audit(
         questions = "; ".join(_named(field.question, _MAX_REASON_CHARS) for field in shown)
         end = GuardEnd(
             ANSWER_BASIS_HOLD_BOUND_GUARD,
-            f"Stopped without submitting: the answer audit found nothing in the data that supports the answer to "
-            f"{questions}.",
+            "Stopped without submitting: the answer audit found nothing in the task's data or instructions that "
+            f"supports the answer to {questions}. It cannot see downloaded files.",
         )
         raise ToolRefusal(
-            f"Not done: nothing in the data supports these answers: {named}. For each, choose the field's decline "
-            "option, such as prefer not to say, if it offers one. Otherwise, if the question is required, stop, naming "
-            "it; if it is optional, clear it and continue. Until each answered one is changed, only a click on that "
-            "field or on a row of its open list goes through.",
+            "Not done: nothing in the task's data or instructions supports these answers, and this check cannot see "
+            f"downloaded files: {named}. For each, choose the field's decline option, such as prefer not to say, if it "
+            "offers one. Otherwise, if the question is required, stop, naming it; if it is optional, clear it and "
+            "continue. Until each answered one is changed, only a click on that field or on a row of its open list "
+            "goes through.",
             error_class="answer_without_basis",
             data={GUARD_END_DATA_KEY: end} if holds >= ANSWER_BASIS_MAX_HOLDS else None,
         )

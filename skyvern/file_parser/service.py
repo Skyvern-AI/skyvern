@@ -156,6 +156,8 @@ class FileParserService(FileParserServicerBase):
                             start.force_ocr,
                             asdict(limits),
                             str(scratch_dir),
+                            start.first_page or 1,
+                            start.as_csv,
                             memory_limit_bytes=limits.pdf_memory_bytes,
                             max_result_bytes=limits.max_output_bytes + TRANSFER_CHUNK_BYTES,
                             timeout_seconds=limits.timeout_seconds,
@@ -236,7 +238,7 @@ class FileParserService(FileParserServicerBase):
                     error=_file_parser_pb2.ParseError(code="parse_limit_exceeded", message=PARSE_RESOURCE_LIMIT_MESSAGE)
                 )
             else:
-                code = "timeout" if exc.kind == "timeout" else "parse_failed"
+                code = exc.kind if exc.kind in ("timeout", "no_headroom") else "parse_failed"
                 yield _file_parser_pb2.ParseResponse(
                     error=_file_parser_pb2.ParseError(code=code, message=f"File parsing stopped ({exc.kind})")
                 )

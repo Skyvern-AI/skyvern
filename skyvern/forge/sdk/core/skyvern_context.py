@@ -864,12 +864,9 @@ def _without_spaces(text: str) -> str:
 
 def _split_at(whole: str, text: str) -> list[str]:
     """``text`` split wherever it shows ``whole``, with any spaces in it: every second item is a place that shows it."""
-    said, cuts = _without_spaces(text), [0]
-    at = said.find(whole)
-    places = [i for i, char in enumerate(text) if not char.isspace()] if at >= 0 else []
-    while at >= 0:
-        cuts += [places[at], places[at + len(whole) - 1] + 1]
-        at = said.find(whole, at + len(whole))
+    cuts = [0]
+    for shown in re.finditer(r"\s*".join(map(re.escape, whole)), text):
+        cuts += shown.span()
     return [text[start:end] for start, end in zip(cuts, [*cuts[1:], len(text)])]
 
 

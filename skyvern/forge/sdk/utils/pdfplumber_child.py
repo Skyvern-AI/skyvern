@@ -64,7 +64,12 @@ def _is_photo(page: pypdfium2.PdfPage) -> bool:
 
 
 def page_images(
-    file_path: str, max_pages: int | None, resolution: int, max_total_bytes: int, for_model: bool = False
+    file_path: str,
+    max_pages: int | None,
+    resolution: int,
+    max_total_bytes: int,
+    for_model: bool = False,
+    first_page: int = 1,
 ) -> tuple[list[bytes], list[tuple[int, int]], int]:
     pictures: list[bytes] = []
     grids: list[tuple[int, int]] = []
@@ -74,7 +79,8 @@ def page_images(
         pypdfium2.PdfDocument(file_path) if for_model else nullcontext() as document,
     ):
         total_pages = len(pdf.pages)
-        for index, page in enumerate(pdf.pages[:max_pages]):
+        last_page = None if max_pages is None else first_page - 1 + max_pages
+        for index, page in enumerate(pdf.pages[first_page - 1 : last_page], first_page - 1):
             dpi = _page_resolution(page, resolution, MAX_PICTURE_PIXELS if for_model else None)
             image = page.to_image(resolution=dpi).original
             page.close()
@@ -89,7 +95,7 @@ def page_images(
             total_bytes += sum(map(len, page_parts))
             if total_bytes > max_total_bytes:
                 raise PageImagesTooLarge(
-                    f"the first {index + 1} rendered pages pass the "
+                    f"the first {len(grids) + 1} rendered pages pass the "
                     f"{max_total_bytes // (1024 * 1024)} MiB limit on page images"
                 )
             pictures.extend(page_parts)

@@ -42,7 +42,9 @@ _MAX_ZIP_UNCOMPRESSED_BYTES = 1024**3
 _ZIP_JUNK_DIRS = ("__MACOSX",)
 _ZIP_JUNK_FILES = (".DS_Store", "Thumbs.db")
 _ZIP_EOCD_TAIL_BYTES = 65_557 + 20 + 56
-_OLE_CFB_MAGIC = b"\xd0\xcf\x11\xe0\xa1\xb1\x1a\xe1"
+OLE_CFB_MAGIC = b"\xd0\xcf\x11\xe0\xa1\xb1\x1a\xe1"
+# Metadata travels in one gRPC message.
+_MAX_SHEET_NAMES_BYTES = 64 * 1024
 
 csv.field_size_limit(_MAX_CSV_FIELD_SIZE_BYTES)
 
@@ -185,7 +187,7 @@ def _detect_file_type(file_name: str, file_path: Path, configured_file_type: str
     if mime and mime.startswith("image/"):
         return "image", "magic"
     with file_path.open("rb") as file:
-        if file.read(len(_OLE_CFB_MAGIC)) == _OLE_CFB_MAGIC:
+        if file.read(len(OLE_CFB_MAGIC)) == OLE_CFB_MAGIC:
             raise ParserFailure(
                 "Legacy .doc format (Word 97-2003) is not supported. Please convert the file to .docx format."
             )
@@ -308,7 +310,9 @@ def _parse_csv(file_path: Path, limits: TableLimits) -> list[dict[str, Any]]:
         return read_csv_rows_within_limits(csv.DictReader(file, delimiter=delimiter), limits)
 
 
-def _parse_excel(file_path: Path, worksheet: str | None, limits: TableLimits) -> list[dict[str, Any]]:
+def _read_sheet(
+    file_path: Path, worksheet: str | None, limits: TableLimits, **options: Any
+) -> tuple[pd.DataFrame, list[str]]:
     check_workbook_within_limits(file_path, limits)
     if worksheet:
         with pd.ExcelFile(file_path, engine="calamine") as workbook:
@@ -317,12 +321,9 @@ def _parse_excel(file_path: Path, worksheet: str | None, limits: TableLimits) ->
                     f'Worksheet "{worksheet}" was not found in the Excel file.', code="worksheet_not_found"
                 )
     try:
-        dataframe = pd.read_excel(
-            file_path,
-            sheet_name=worksheet or 0,
-            engine="calamine",
-            keep_default_na=False,
-        ).replace("", pd.NA)
+        with pd.ExcelFile(file_path, engine="calamine") as workbook:
+            sheet_names = [str(name) for name in workbook.sheet_names]
+            dataframe = pd.read_excel(workbook, sheet_name=worksheet or 0, keep_default_na=False, **options)
     except ParserFailure:
         raise
     except Exception as exc:
@@ -331,7 +332,23 @@ def _parse_excel(file_path: Path, worksheet: str | None, limits: TableLimits) ->
     rows, columns = dataframe.shape
     _check_table_limit("Excel", rows, limits.max_rows, "rows")
     _check_table_limit("Excel", (rows + 1) * columns, limits.max_cells, "cells")
-    return _clean_dataframe_for_json(dataframe)
+    return dataframe, sheet_names
+
+
+def _parse_excel(file_path: Path, worksheet: str | None, limits: TableLimits) -> list[dict[str, Any]]:
+    dataframe, _ = _read_sheet(file_path, worksheet, limits)
+    return _clean_dataframe_for_json(dataframe.replace("", pd.NA))
+
+
+def _excel_csv(file_path: Path, worksheet: str | None, limits: TableLimits) -> tuple[bytes, dict[str, Any]]:
+    """The sheet as CSV text with every cell as it is stored: the first row is a row, and "00123" stays as it is."""
+    dataframe, sheet_names = _read_sheet(file_path, worksheet, limits, header=None, dtype=object)
+    data = dataframe.to_csv(header=False, index=False, lineterminator="\n").encode()
+    _check_table_limit("Excel", len(data), limits.max_decoded_bytes, "bytes")
+    metadata: dict[str, Any] = {"rows": len(dataframe)}
+    if _encoded_size_within(sheet_names, _MAX_SHEET_NAMES_BYTES) <= _MAX_SHEET_NAMES_BYTES:
+        metadata["sheet_names"] = sheet_names
+    return data, metadata
 
 
 def _rebuilt_value_size(value: object) -> int:
@@ -413,7 +430,7 @@ def _parse_docx(file_path: Path, max_tokens: int) -> tuple[str, bool, int]:
 
 
 def _parse_pdf(
-    file_path: Path, force_ocr: bool, limits: ParserLimits
+    file_path: Path, force_ocr: bool, limits: ParserLimits, first_page: int = 1
 ) -> tuple[ParserKind, list[ParserPart], dict[str, Any]]:
     stats = PdfExtractStats()
     extracted_text = ""
@@ -435,6 +452,7 @@ def _parse_pdf(
             str(file_path),
             file_identifier=file_path.name,
             memory_limit_bytes=limits.pdf_memory_bytes,
+            stats=stats,
         )
 
     if ocr_reason is not None:
@@ -445,8 +463,9 @@ def _parse_pdf(
             timeout_seconds=limits.timeout_seconds,
             memory_limit_bytes=limits.pdf_memory_bytes,
             max_result_bytes=limits.pdf_result_bytes,
+            first_page=first_page,
         )
-        if rendered.pictures:
+        if rendered.pictures or first_page > 1:
             return (
                 "images",
                 [ParserPart(f"page-{index}", data=image) for index, image in enumerate(rendered.pictures, 1)],
@@ -454,6 +473,8 @@ def _parse_pdf(
                     "ocr_reason": ocr_reason,
                     "total_pages": rendered.total_pages,
                     "page_grids": [list(grid) for grid in rendered.grids],
+                    "first_page": first_page,
+                    "pages_filled_in": stats.pages_filled_in,
                 },
             )
     return (
@@ -464,6 +485,8 @@ def _parse_pdf(
             "total_pages": stats.page_count,
             "pages_included": stats.pages_included,
             "pages_maybe_scanned": stats.pages_maybe_scanned,
+            "scanned_pages": stats.scanned_pages,
+            "pages_filled_in": stats.pages_filled_in,
         },
     )
 
@@ -505,7 +528,7 @@ def _read_zip_entry_count(file_path: Path) -> int | None:
         return None
 
 
-def _extract_zip(file_path: Path, scratch_dir: Path) -> list[ParserPart]:
+def _extract_zip(file_path: Path, scratch_dir: Path, max_output_bytes: int) -> list[ParserPart]:
     archive_size = file_path.stat().st_size
     if archive_size > _MAX_ZIP_ARCHIVE_BYTES:
         raise ParserFailure(
@@ -529,6 +552,11 @@ def _extract_zip(file_path: Path, scratch_dir: Path) -> list[ParserPart]:
         if declared_size > _MAX_ZIP_UNCOMPRESSED_BYTES:
             raise ParserFailure(
                 f"ZIP archive uncompressed size ({declared_size} bytes) exceeds the limit of {_MAX_ZIP_UNCOMPRESSED_BYTES} bytes"
+            )
+        if declared_size > max_output_bytes:
+            raise ParserFailure(
+                f"ZIP archive uncompressed size ({declared_size} bytes) exceeds the limit of {max_output_bytes} bytes",
+                code="output_too_large",
             )
         if any(member.flag_bits & 0x1 for member in members):
             raise ParserFailure("Password-protected ZIP archives are not supported")
@@ -559,6 +587,8 @@ def parse_file(
     force_ocr: bool,
     limits: ParserLimits,
     scratch_dir: Path,
+    first_page: int = 1,
+    as_csv: bool = False,
 ) -> ParserResult:
     file_size = file_path.stat().st_size
     if file_size > limits.max_input_bytes:
@@ -572,10 +602,14 @@ def parse_file(
         data = json.dumps(_parse_csv(file_path, limits.table), separators=(",", ":"), ensure_ascii=False).encode()
         result = ParserResult(file_type, detection_source, "json", [ParserPart("content.json", data=data)])
     elif file_type == "excel":
-        data = _excel_json(file_path, worksheet, limits.table)
-        result = ParserResult(file_type, detection_source, "json", [ParserPart("content.json", data=data)])
+        if as_csv:
+            data, metadata = _excel_csv(file_path, worksheet, limits.table)
+            result = ParserResult(file_type, detection_source, "text", [ParserPart("content.csv", data=data)], metadata)
+        else:
+            data = _excel_json(file_path, worksheet, limits.table)
+            result = ParserResult(file_type, detection_source, "json", [ParserPart("content.json", data=data)])
     elif file_type == "pdf":
-        kind, parts, metadata = _parse_pdf(file_path, force_ocr, limits)
+        kind, parts, metadata = _parse_pdf(file_path, force_ocr, limits, first_page)
         result = ParserResult(file_type, detection_source, kind, parts, metadata)
     elif file_type == "image":
         images, grids = _normalize_image(file_path)
@@ -596,7 +630,9 @@ def parse_file(
             {"truncated": truncated, "tokens_included": tokens},
         )
     elif file_type == "zip":
-        result = ParserResult(file_type, detection_source, "files", _extract_zip(file_path, scratch_dir))
+        result = ParserResult(
+            file_type, detection_source, "files", _extract_zip(file_path, scratch_dir, limits.max_output_bytes)
+        )
     else:
         raise ParserFailure(f"Unsupported file type: {file_type}", code="unsupported_type")
 
@@ -617,6 +653,8 @@ def parse_file_plain(
     force_ocr: bool,
     limits: dict[str, Any],
     scratch_dir: str,
+    first_page: int = 1,
+    as_csv: bool = False,
 ) -> dict[str, Any]:
     """Subprocess boundary: return only inert builtins accepted by the capped-process reader."""
     try:
@@ -628,6 +666,8 @@ def parse_file_plain(
             force_ocr=force_ocr,
             limits=ParserLimits(**limits),
             scratch_dir=Path(scratch_dir),
+            first_page=first_page,
+            as_csv=as_csv,
         )
     except ParserFailure as exc:
         return {"error_code": exc.code, "error_message": str(exc)}
