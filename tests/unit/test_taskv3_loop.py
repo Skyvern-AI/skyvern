@@ -251,7 +251,7 @@ def _recording_tool(
     return ToolSpec(
         name=name,
         description=name,
-        parameters={"type": "object", "properties": {}},
+        parameters={"type": "object"},
         handler=handler,
         billable=billable,
         toggle_probe=toggle_probe,
@@ -297,7 +297,7 @@ def _erroring_tool(
     return ToolSpec(
         name=name,
         description=name,
-        parameters={"type": "object", "properties": {}},
+        parameters={"type": "object"},
         handler=handler,
         billable=billable,
         recordable=recordable,
@@ -1255,7 +1255,7 @@ async def test_a_tool_that_never_returns_is_stopped_and_the_run_ends_on_its_dead
     hung = ToolSpec(
         name="click",
         description="click",
-        parameters={"type": "object", "properties": {}},
+        parameters={"type": "object"},
         handler=_never_returns,
         billable=True,
     )
@@ -1355,7 +1355,7 @@ async def test_expired_deadline_skips_the_rest_of_a_tool_batch(
     observe = ToolSpec(
         name="observe",
         description="observe",
-        parameters={"type": "object", "properties": {}},
+        parameters={"type": "object"},
         handler=_observe,
         compactable=True,
     )
@@ -3019,7 +3019,7 @@ async def test_mid_batch_look_defers_every_later_mark_call(look_fails: bool) -> 
         ToolSpec(
             name="type",
             description="type",
-            parameters={"type": "object", "properties": {}},
+            parameters={"type": "object"},
             handler=type_handler,
             billable=True,
         ),
@@ -3059,9 +3059,7 @@ async def test_non_page_action_failure_does_not_mark_its_selector_or_arm_the_bat
         return ToolResult.error("wait timed out")
 
     tools = [
-        ToolSpec(
-            name="wait", description="wait", parameters={"type": "object", "properties": {}}, handler=wait_handler
-        ),
+        ToolSpec(name="wait", description="wait", parameters={"type": "object"}, handler=wait_handler),
         _recording_tool("click", click_calls),
         make_finish_tool(),
     ]
@@ -3094,9 +3092,7 @@ async def test_non_billable_failure_that_moved_the_page_still_stops_the_batch(af
         return ToolResult.error("wait timed out")
 
     tools = [
-        ToolSpec(
-            name="wait", description="wait", parameters={"type": "object", "properties": {}}, handler=wait_handler
-        ),
+        ToolSpec(name="wait", description="wait", parameters={"type": "object"}, handler=wait_handler),
         _recording_tool("click", click_calls),
         make_finish_tool(),
     ]
@@ -3131,7 +3127,7 @@ async def test_a_batch_stopped_for_an_open_list_tells_the_skipped_calls_why(data
         ToolSpec(
             name="select_combobox",
             description="select_combobox",
-            parameters={"type": "object", "properties": {}},
+            parameters={"type": "object"},
             handler=pick_handler,
         ),
         _recording_tool("click", click_calls),
@@ -3169,7 +3165,7 @@ async def test_hung_page_probe_is_bounded_and_reads_as_poisoned(monkeypatch: pyt
         ToolSpec(
             name="type",
             description="type",
-            parameters={"type": "object", "properties": {}},
+            parameters={"type": "object"},
             handler=type_handler,
             billable=True,
         ),
@@ -3203,7 +3199,7 @@ async def test_look_that_fails_before_renumbering_keeps_mark_dependents() -> Non
         ToolSpec(
             name="type",
             description="type",
-            parameters={"type": "object", "properties": {}},
+            parameters={"type": "object"},
             handler=type_handler,
             billable=True,
         ),
@@ -3255,7 +3251,7 @@ async def test_any_finish_deferred_after_batch_failure(
         ToolSpec(
             name=failing_tool,
             description=failing_tool,
-            parameters={"type": "object", "properties": {}},
+            parameters={"type": "object"},
             handler=failing_handler,
             billable=billable,
         ),
@@ -3287,9 +3283,7 @@ async def test_cross_selector_dependent_call_still_dispatches_and_fails_on_its_o
         return ToolResult.error(f"no element for selector {args['selector']!r}")
 
     tools = [
-        ToolSpec(
-            name="select_option", description="s", parameters={"type": "object", "properties": {}}, handler=handler
-        ),
+        ToolSpec(name="select_option", description="s", parameters={"type": "object"}, handler=handler),
         make_finish_tool(),
     ]
     script = [
@@ -3352,7 +3346,7 @@ async def test_click_and_enter_submit_skipped_after_batch_failure_but_other_fiel
         ToolSpec(
             name="type",
             description="type",
-            parameters={"type": "object", "properties": {}},
+            parameters={"type": "object"},
             handler=type_handler,
             billable=True,
         ),
@@ -3610,7 +3604,7 @@ async def test_page_unavailable_tool_error_still_stops_batch() -> None:
 
     type_calls: list[tuple[str, dict[str, Any]]] = []
     tools = [
-        ToolSpec(name="click", description="c", parameters={"type": "object", "properties": {}}, handler=handler),
+        ToolSpec(name="click", description="c", parameters={"type": "object"}, handler=handler),
         _recording_tool("type", type_calls),
         make_finish_tool(),
     ]
@@ -3971,7 +3965,7 @@ async def test_action_step_budget_no_extension_without_page_change_evidence(
     async def page_probe() -> str:
         return f"https://page.test/?q=try|{len(actions)}|document-1"
 
-    tool = ToolSpec(tool_name, tool_name, {"type": "object", "properties": {}}, handler, billable=True)
+    tool = ToolSpec(tool_name, tool_name, {"type": "object"}, handler, billable=True)
     with capture_logs() as logs:
         outcome, _ = await _run(
             script,
@@ -4007,16 +4001,14 @@ async def test_action_step_budget_extension_repeats_but_is_bounded_at_a_multiple
         picked = args["selector"] == option
         return ToolResult.ok("clicked", data={PICKED_OPTION_DATA_KEY: "No"} if picked else {"menu_note": "listed"})
 
-    click = ToolSpec("click", "click", {"type": "object", "properties": {}}, click_handler, billable=True)
+    click = ToolSpec("click", "click", {"type": "object"}, click_handler, billable=True)
     type_text = _recording_tool("type", actions, billable=True)
 
     async def no_match_handler(args: dict[str, Any]) -> ToolResult:
         actions.append(("select_combobox", args))
         return ToolResult.error("no option matches; the list is open", error_class="list_no_match")
 
-    combobox = ToolSpec(
-        "select_combobox", "pick", {"type": "object", "properties": {}}, no_match_handler, billable=True
-    )
+    combobox = ToolSpec("select_combobox", "pick", {"type": "object"}, no_match_handler, billable=True)
     observe = _perception_tool("observe", [f"page {i}" for i in range(1, 20)])
     script: list[list[tuple[str, dict[str, Any]]]] = []
     for i in range(14):
@@ -4200,14 +4192,14 @@ async def test_action_step_budget_extension_recovers_after_an_early_stall_window
     click = ToolSpec(
         name="click",
         description="c",
-        parameters={"type": "object", "properties": {}},
+        parameters={"type": "object"},
         handler=plain_handler,
         billable=True,
     )
     click_transition = ToolSpec(
         name="click_transition",
         description="c",
-        parameters={"type": "object", "properties": {}},
+        parameters={"type": "object"},
         handler=transition_handler,
         billable=True,
     )
@@ -4258,7 +4250,7 @@ async def test_action_step_budget_extension_not_granted_on_pre_reload_evidence()
     click = ToolSpec(
         name="click",
         description="c",
-        parameters={"type": "object", "properties": {}},
+        parameters={"type": "object"},
         handler=click_handler,
         billable=True,
     )
@@ -4374,7 +4366,7 @@ def _click_then(first: ToolResult | ToolRefusal, sink: list[tuple[str, dict[str,
     return ToolSpec(
         name="click",
         description="click",
-        parameters={"type": "object", "properties": {}},
+        parameters={"type": "object"},
         handler=handler,
         billable=True,
     )
@@ -4470,9 +4462,7 @@ async def test_an_atomic_block_that_is_refused_forever_ends_after_the_grace_with
             data={"page_state_changed": True},
         )
 
-    click = ToolSpec(
-        name="click", description="c", parameters={"type": "object", "properties": {}}, handler=handler, billable=True
-    )
+    click = ToolSpec(name="click", description="c", parameters={"type": "object"}, handler=handler, billable=True)
     script = [[("click", {"n": i})] for i in range(30)]
     outcome, _ = await _run(
         script, [click, make_finish_tool()], max_action_steps=1, max_action_steps_ceiling=1, max_turns=40
@@ -4494,9 +4484,7 @@ async def test_action_step_budget_extension_not_laundered_by_same_url_reload() -
     async def nav_handler(args: dict[str, Any]) -> ToolResult:
         return ToolResult.ok("navigated", data={"page_state_changed": True, "same_url_reload": True})
 
-    navigate = ToolSpec(
-        name="navigate", description="n", parameters={"type": "object", "properties": {}}, handler=nav_handler
-    )
+    navigate = ToolSpec(name="navigate", description="n", parameters={"type": "object"}, handler=nav_handler)
     script = [
         [("click", {"selector": "#a"})],
         [("click", {"selector": "#b"})],  # cap
@@ -4571,18 +4559,14 @@ async def test_action_step_budget_extension_not_stamped_by_nav_revisit() -> None
     async def nav_handler(args: dict[str, Any]) -> ToolResult:
         return ToolResult.ok("navigated", data={"page_state_changed": True, "nav_revisit": True})
 
-    navigate = ToolSpec(
-        name="navigate", description="n", parameters={"type": "object", "properties": {}}, handler=nav_handler
-    )
+    navigate = ToolSpec(name="navigate", description="n", parameters={"type": "object"}, handler=nav_handler)
     fresh_nav_calls: list[None] = []
 
     async def fresh_nav_handler(args: dict[str, Any]) -> ToolResult:
         fresh_nav_calls.append(None)
         return ToolResult.ok("navigated", data={"page_state_changed": True})
 
-    fresh_navigate = ToolSpec(
-        name="goto", description="n", parameters={"type": "object", "properties": {}}, handler=fresh_nav_handler
-    )
+    fresh_navigate = ToolSpec(name="goto", description="n", parameters={"type": "object"}, handler=fresh_nav_handler)
     # The real two-hop shape: the A->B hop stamps genuine fresh-page evidence, then the B->A
     # revisit must CLEAR it — navigation is non-billable, so the action-round clock never advances
     # and a surviving stamp would stay maximally recent forever.
@@ -4619,9 +4603,7 @@ async def test_action_step_budget_extension_not_laundered_by_post_reload_observe
     async def nav_handler(args: dict[str, Any]) -> ToolResult:
         return ToolResult.ok("navigated", data={"page_state_changed": True, "same_url_reload": True})
 
-    navigate = ToolSpec(
-        name="navigate", description="n", parameters={"type": "object", "properties": {}}, handler=nav_handler
-    )
+    navigate = ToolSpec(name="navigate", description="n", parameters={"type": "object"}, handler=nav_handler)
     script = [
         [("observe", {})],
         [("click", {"selector": "#a"})],
@@ -4659,7 +4641,7 @@ async def test_action_step_budget_extension_not_stamped_by_url_only_transitions(
     click = ToolSpec(
         name="click",
         description="c",
-        parameters={"type": "object", "properties": {}},
+        parameters={"type": "object"},
         handler=push_state_click,
         billable=True,
     )
@@ -4919,7 +4901,7 @@ async def test_page_state_stall_not_defeated_by_url_only_transitions() -> None:
     click = ToolSpec(
         name="click",
         description="c",
-        parameters={"type": "object", "properties": {}},
+        parameters={"type": "object"},
         handler=push_state_click,
         billable=True,
     )
@@ -4955,7 +4937,7 @@ async def test_page_state_stall_resets_when_new_downloads_land() -> None:
     click = ToolSpec(
         name="click",
         description="c",
-        parameters={"type": "object", "properties": {}},
+        parameters={"type": "object"},
         handler=download_click,
         billable=True,
     )
@@ -5268,7 +5250,7 @@ async def test_an_action_that_failed_before_counts_as_new_when_it_first_succeeds
     type_tool = ToolSpec(
         name="type",
         description="type",
-        parameters={"type": "object", "properties": {}},
+        parameters={"type": "object"},
         handler=flaky_type,
         billable=True,
     )
@@ -6535,9 +6517,7 @@ def _perception_tool(name: str, contents: str | list[str]) -> ToolSpec:
         calls["n"] += 1
         return ToolResult.ok(content)
 
-    return ToolSpec(
-        name=name, description=name, parameters={"type": "object", "properties": {}}, handler=handler, compactable=True
-    )
+    return ToolSpec(name=name, description=name, parameters={"type": "object"}, handler=handler, compactable=True)
 
 
 def _observe_with_alternating_screenshot_lines(body: str) -> ToolSpec:
@@ -6707,9 +6687,7 @@ def _billable_tool(
         sink.append((name, args))
         return ToolResult.ok(f"{name} done", data=data)
 
-    return ToolSpec(
-        name=name, description=name, parameters={"type": "object", "properties": {}}, handler=handler, billable=True
-    )
+    return ToolSpec(name=name, description=name, parameters={"type": "object"}, handler=handler, billable=True)
 
 
 _REJECTION_OBSERVE = "url=x text: 'We couldn't submit your application. Please submit your application again.'"
@@ -6990,7 +6968,7 @@ async def test_interleaved_changing_probe_draws_no_unchanged_page_warning() -> N
     probe = ToolSpec(
         name="get_html",
         description="g",
-        parameters={"type": "object", "properties": {}},
+        parameters={"type": "object"},
         handler=handler,
         compactable=True,
     )
@@ -7017,7 +6995,7 @@ async def test_frozen_observe_with_a_ticking_sibling_probe_is_still_warned() -> 
     sibling = ToolSpec(
         name="get_html",
         description="g",
-        parameters={"type": "object", "properties": {}},
+        parameters={"type": "object"},
         handler=ticking,
         compactable=True,
     )
@@ -7042,7 +7020,7 @@ async def test_double_reading_many_regions_is_neither_a_stall_nor_a_disarmed_def
     probe = ToolSpec(
         name="get_html",
         description="g",
-        parameters={"type": "object", "properties": {}},
+        parameters={"type": "object"},
         handler=handler,
         compactable=True,
     )
@@ -7113,7 +7091,7 @@ async def test_one_warning_per_stall_not_one_per_probe() -> None:
     probe = ToolSpec(
         name="get_html",
         description="g",
-        parameters={"type": "object", "properties": {}},
+        parameters={"type": "object"},
         handler=handler,
         compactable=True,
     )
@@ -7269,9 +7247,7 @@ async def test_navigate_resets_action_counters() -> None:
     async def nav_handler(args: dict[str, Any]) -> ToolResult:
         return ToolResult.ok("navigated", data={"page_state_changed": True})
 
-    nav = ToolSpec(
-        name="navigate", description="n", parameters={"type": "object", "properties": {}}, handler=nav_handler
-    )
+    nav = ToolSpec(name="navigate", description="n", parameters={"type": "object"}, handler=nav_handler)
     clicks: list[tuple[str, dict[str, Any]]] = []
     script = (
         [[("click", {"selector": "#submit"})] for _ in range(5)]
@@ -7303,7 +7279,7 @@ def _recordable_navigate(sink: list[tuple[str, dict[str, Any]]], *, outcome: dic
     return ToolSpec(
         name="navigate",
         description="n",
-        parameters={"type": "object", "properties": {}},
+        parameters={"type": "object"},
         handler=handler,
         recordable=True,
     )
@@ -9317,7 +9293,7 @@ async def test_pre_batch_fingerprint_sample_is_bounded_by_an_already_elapsed_dea
         ToolSpec(
             name="click",
             description="click",
-            parameters={"type": "object", "properties": {}},
+            parameters={"type": "object"},
             handler=click_handler,
             billable=True,
         ),
@@ -9802,7 +9778,7 @@ async def test_every_tool_streak_is_warned_about_exactly_once(seed: int) -> None
     probe = ToolSpec(
         name="get_html",
         description="g",
-        parameters={"type": "object", "properties": {}},
+        parameters={"type": "object"},
         handler=handler,
         compactable=True,
     )
@@ -10107,7 +10083,7 @@ async def test_on_pre_action_fires_before_dispatch_only_for_submit_shaped_action
             events.append(f"run:{name}")
             return ToolResult.ok("ok")
 
-        spec = ToolSpec(name=name, description=name, parameters={"type": "object", "properties": {}}, handler=handler)
+        spec = ToolSpec(name=name, description=name, parameters={"type": "object"}, handler=handler)
         spec.billable = name != "observe"
         return spec
 
@@ -10773,9 +10749,7 @@ async def test_finish_shows_at_most_the_capped_download_failures() -> None:
             facts.add(f"Request failed: GET /api/{args['batch']}{i} returned HTTP 503", repeat=True)
         return ToolResult.ok("clicked")
 
-    click_tool = ToolSpec(
-        name="click", description="click", parameters={"type": "object", "properties": {}}, handler=click
-    )
+    click_tool = ToolSpec(name="click", description="click", parameters={"type": "object"}, handler=click)
     script = [
         [("click", {"batch": "a"})],
         [("finish", {"status": "completed", "reason": "done"})],
@@ -11528,7 +11502,7 @@ def _refresh_signaling_click(sink: list[tuple[str, dict[str, Any]]]) -> ToolSpec
     return ToolSpec(
         name="click",
         description="click",
-        parameters={"type": "object", "properties": {}},
+        parameters={"type": "object"},
         handler=handler,
         billable=True,
     )
@@ -12616,9 +12590,7 @@ def _error_billable_tool(name: str, sink: list[tuple[str, dict[str, Any]]]) -> T
         sink.append((name, args))
         return ToolResult.error(f"{name} refused")
 
-    return ToolSpec(
-        name=name, description=name, parameters={"type": "object", "properties": {}}, handler=handler, billable=True
-    )
+    return ToolSpec(name=name, description=name, parameters={"type": "object"}, handler=handler, billable=True)
 
 
 @pytest.mark.asyncio
@@ -12797,9 +12769,7 @@ async def test_canonical_loop_event_suppressed_when_the_completing_touch_progres
             return ToolResult.error("fill refused")
         return ToolResult.ok("fill landed", data={"page_state_changed": True})
 
-    fill = ToolSpec(
-        name="fill", description="fill", parameters={"type": "object", "properties": {}}, handler=handler, billable=True
-    )
+    fill = ToolSpec(name="fill", description="fill", parameters={"type": "object"}, handler=handler, billable=True)
     script = [
         [("fill", {"selector": "#code", "value": "a"})],
         [("fill", {"selector": "#code", "value": "b"})],
@@ -12924,7 +12894,7 @@ async def test_canonical_loop_absorbs_movement_in_a_terminal_batch_before_emitti
     click = ToolSpec(
         name="click",
         description="click",
-        parameters={"type": "object", "properties": {}},
+        parameters={"type": "object"},
         handler=handler,
         billable=True,
     )
@@ -13638,8 +13608,10 @@ def test_the_understood_tools_keep_their_existing_submit_verdicts() -> None:
     assert _arms_failure_evidence("download", {}, True) is False
     assert _may_submit("press_key", {"key": "Enter"}) is True
     assert _may_submit("type", {"text": "x", "press_enter": True}) is True
+    assert _may_submit("press_outside", {"selector": "#a", "press_layer": "k3x9f2"}) is True
 
     for tool, args in (
+        ("press_outside", {"selector": "#a", "close_dialog": True}),
         ("type", {"text": "x"}),
         ("press_key", {"key": "Tab"}),
         ("hover", {}),
@@ -13678,7 +13650,7 @@ async def test_a_round_carries_billability_from_the_spec_not_from_a_name_list() 
     async def handler(args: dict[str, Any]) -> ToolResult:
         return ToolResult.ok("done")
 
-    novel = ToolSpec("execute_python", "run python", {"type": "object", "properties": {}}, handler, billable=True)
+    novel = ToolSpec("execute_python", "run python", {"type": "object"}, handler, billable=True)
     caller = _ScriptedCaller(
         [
             [("execute_python", {"code": "pass"})],
@@ -14577,24 +14549,39 @@ async def test_loop_no_argument_can_split_the_key_of_a_tool_that_issues_handles(
     assert len([lk for lk in looks if lk.startswith("LEGEND ")]) == 1, [lk[:30] for lk in looks]
 
 
-def test_declared_args_key_ignores_what_the_spec_does_not_declare() -> None:
-    from skyvern.forge.taskv3.loop import _declared_args_key
+@pytest.mark.asyncio
+async def test_an_undeclared_argument_leaves_the_stored_call_and_the_result_says_so() -> None:
+    """Bug: a page list that the model made up stays in its `observe` call, and it clicks by that list's numbers."""
+    received: list[dict[str, Any]] = []
 
-    argumentless = ToolSpec(
-        name="observe", description="o", parameters={"type": "object", "properties": {}}, handler=make_finish_tool
-    )
-    assert _declared_args_key(argumentless, {}) == _declared_args_key(argumentless, {"reason": "why"})
+    async def observe(args: dict[str, Any]) -> ToolResult:
+        received.append(dict(args))
+        return ToolResult.ok("ref=6 a 'Contact us'\nref=11 a 'Open'")
 
-    reading = ToolSpec(
-        name="get_html",
-        description="g",
-        parameters={"type": "object", "properties": {"selector": {}, "offset": {}}},
-        handler=make_finish_tool,
-    )
-    # Declared arguments still separate genuinely different reads — the whole point of the key.
-    assert _declared_args_key(reading, {"offset": 0}) != _declared_args_key(reading, {"offset": 20000})
-    # ...and an undeclared one rides along without changing the read's identity.
-    assert _declared_args_key(reading, {"selector": "#a"}) == _declared_args_key(reading, {"selector": "#a", "z": 1})
+    async def click(args: dict[str, Any]) -> ToolResult:
+        received.append(dict(args))
+        return ToolResult.ok("clicked")
+
+    observe_spec = ToolSpec("observe", "o", {"type": "object", "properties": {}}, observe)
+    observe_spec.compactable = observe_spec.issues_handles = True
+    click_spec = ToolSpec("click", "c", {"type": "object", "properties": {"selector": {"type": "string"}}}, click)
+    script = [
+        [("observe", {"elements": [{"ref": "6", "label": "Open"}]})],
+        [("click", {"selector": "ref=11", "force": True})],
+        [("finish", {"status": "completed", "reason": "ok", "rows": ["a"]})],
+        [("finish", {"status": "completed", "reason": "ok", "extracted_output": ["a"]})],
+    ]
+    outcome, _ = await _run(script, [observe_spec, click_spec, make_finish_tool(extraction_requested=True)])
+
+    assert received == [{}, {"selector": "ref=11"}]
+    calls = [call["function"] for m in outcome.messages for call in m.get("tool_calls") or []]
+    assert [json.loads(call["arguments"]) for call in calls[:2]] == received
+    observed, clicked = (m["content"].split("\n") for m in outcome.messages if m.get("name") in ("observe", "click"))
+    assert observed[:2] == ["ref=6 a 'Contact us'", "ref=11 a 'Open'"]
+    assert observed[2].startswith("note: ") and '"elements"' in observed[2]
+    assert clicked[1].startswith("note: ") and '"force"' in clicked[1]
+    # Output under a wrong name stays in the refused `finish`: it can be the only copy left of what the run read.
+    assert json.loads(calls[2]["arguments"])["rows"] == ["a"]
 
 
 @pytest.mark.asyncio
@@ -14716,7 +14703,7 @@ def _url_changing_tool(name: str, sink: list[tuple[str, dict[str, Any]]]) -> Too
     return ToolSpec(
         name=name,
         description=name,
-        parameters={"type": "object", "properties": {}},
+        parameters={"type": "object"},
         handler=handler,
         recordable=name == "navigate",
         engages_page=name == "open_verification_link",
@@ -14826,7 +14813,7 @@ async def test_a_typing_reach_fact_rides_only_the_call_that_recorded_it() -> Non
     type_tool = ToolSpec(
         name="type",
         description="type",
-        parameters={"type": "object", "properties": {}},
+        parameters={"type": "object"},
         handler=probing_type,
         billable=True,
     )
@@ -14860,7 +14847,7 @@ async def test_the_resubmit_refusal_counts_the_charges_whose_call_failed() -> No
     click = ToolSpec(
         name="click",
         description="click",
-        parameters={"type": "object", "properties": {}},
+        parameters={"type": "object"},
         handler=stale_click,
         billable=True,
     )

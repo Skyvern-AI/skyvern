@@ -2371,6 +2371,7 @@ def test_preflight_tool_set_matches_builder() -> None:
     assert PREFLIGHT_TOOL_NAMES == {
         "click",
         "hover",
+        "press_outside",
         "drag",
         "type",
         "select_combobox",
@@ -2382,6 +2383,7 @@ def test_preflight_tool_set_matches_builder() -> None:
     rep = {
         "click": {"selector": "#x"},
         "hover": {"selector": "#x"},
+        "press_outside": {"selector": "#x"},
         "drag": {"selector": "#x", "target": "#y"},
         "type": {"selector": "#x", "text": "y"},
         "select_combobox": {"selector": "#x", "value": "v"},
@@ -32951,6 +32953,23 @@ async def test_a_layer_named_by_its_own_text_is_quoted_by_what_it_shows_masked_b
         assert '"Received. Do not send it again."' in titled.content and "It reads" not in titled.content, (
             titled.content
         )
+
+        # A label is shown in part: what is past that part is still said, and half a hidden value at a cut is not.
+        message = (
+            "The delivery date you chose is in the past, so your order was not saved. Choose a date after 14 March."
+        )
+        cut_short = _text_named_layer_html(
+            f'<h2>{message}</h2><button id="pay" aria-label="{"Confirm the address. " * 4}Pay now">Pay now</button>'
+            f'<button id="half" aria-label="x{" " * 19985}{secret}"></button>'
+            f'<img alt="{"Open your account " * 3}{secret}" style="width:40px;height:40px;cursor:pointer">'
+        )
+        async with _content_page(cut_short) as page:
+            partly = await _tool(build_browser_tools(_fixed_page_provider(page)), "type").handler(
+                {"selector": "#email", "text": "x"}
+            )
+        assert message in partly.content and 'shows "Pay now"' in partly.content, partly.content
+        assert "#half" in partly.content and "Open your account" in partly.content, partly.content
+        assert secret[:4] not in partly.content, partly.content
     finally:
         skyvern_context.reset()
 
@@ -32968,6 +32987,13 @@ def test_a_layer_text_read_cut_inside_a_hidden_value_quotes_no_part_of_it() -> N
                 {"text": ["." * start, secret[: 2000 - start]], "textCut": True}, "#n"
             )
             assert "cut short" in said and secret[:4] not in said, (start, said)
+        spaced = taskv3_tools._layer_text_clause({"text": ["Read this. ", "Qz7K p4Wm\n9Xr2"], "textCut": True}, "#n")
+        assert "Read this." in spaced and "Qz7K" not in spaced and "9Xr2" not in spaced, spaced
+        for value in ("Hx5Tn8Wq2Jd6", "Rb3Yk7Mz4Cf9", "Vg6Ls1Pf8Ka3"):
+            ctx.register_secret_value(value, hide_from_model=True)
+        for starts in itertools.permutations(("Hx5T", "Rb3Y", "Vg6L")):
+            chained = taskv3_tools._layer_text_clause({"text": ["Read this. ", *starts], "textCut": True}, "#n")
+            assert "Read this." in chained and not any(start in chained for start in starts), (starts, chained)
     finally:
         skyvern_context.reset()
 
@@ -43329,9 +43355,27 @@ async def test_select_combobox_leaves_a_held_chip_only_when_its_list_is_known_cl
             "() => [document.body.getAttribute('data-committed'), window.__rowClicks,"
             " Number(document.getElementById('fld').getAttribute('data-inputs'))]"
         )
-    assert r.status == "ok" and "already selected" in r.content, r.content
+    assert r.status == "ok" and "nothing was picked" in r.content, r.content
     assert state == [shape["target"], 0, 0], state
     assert _already_selected_log(logs, shape["target"]) == ("chip", True)
+
+
+@_skip_no_browser
+@pytest.mark.asyncio
+@pytest.mark.parametrize("drawn", ["over-the-field", "beside-it"])
+async def test_select_combobox_does_not_call_a_field_filled_from_an_item_that_offers_the_value(drawn: str) -> None:
+    """An empty field reported as already holding the value, because an item with an Add button shows it there."""
+    style = "position:absolute;inset:0;background:#fff" if drawn == "over-the-field" else ""
+    async with _content_page(
+        f"""<div style="position:relative;width:340px"><label for="contract">Contract</label>
+        <input id="contract" role="combobox" aria-expanded="false" autocomplete="off">
+        <div style="{style}"><div class="token-option">Contract A <button type="button">Add</button></div></div></div>"""
+    ) as page:
+        tools = build_browser_tools(_fixed_page_provider(page))
+        r = await _tool(tools, "select_combobox").handler({"selector": "#contract", "value": "Contract A"})
+        assert await page.input_value("#contract") == ""
+    assert r.status != "ok" or r.entry_unconfirmed, r.content
+    assert "already selected" not in r.content, r.content
 
 
 @_skip_no_browser
@@ -43363,7 +43407,7 @@ async def test_select_combobox_already_held_chip_inside_an_expanded_accordion() 
             " document.getElementById('acc').getAttribute('aria-expanded')]"
         )
     committed, escapes, row_clicks, acc_expanded = state
-    assert "already selected" not in r.content and row_clicks == 1, (r.content, state)
+    assert "nothing was picked" not in r.content and row_clicks == 1, (r.content, state)
     assert r.status != "ok" or committed == shape["target"], (r.content, state)
     assert escapes == 0 and acc_expanded == "true", state
 
@@ -45594,39 +45638,6 @@ async def test_select_combobox_stale_pre_click_surface_does_not_mask_an_escape_r
         assert await page.eval_on_selector("#city6", "el => el.value") == "Springfield"
 
 
-# A typeable field sharing a wrapper with a BUTTON-based sibling picker (no input of its own): the
-# sibling's committed pill must not vouch for this field, so the covered-field "already holds" read
-# may not escape the shared wrapper.
-_SIBLING_BUTTON_PICKER_HTML = """
-<!doctype html><html><body style="margin:0;font:14px sans-serif">
-<div id="wrap" style="position:absolute;top:0;left:0;width:340px">
-  <label for="city7">City</label>
-  <input id="city7" type="text" autocomplete="off"
-         style="width:300px;height:26px">
-  <div id="overlay" style="position:absolute;top:0;left:0;width:340px;height:60px;background:#fffc;z-index:50">Springfield, Sangamon, IL</div>
-  <div class="sibling-picker">
-    <button type="button" aria-haspopup="listbox" aria-expanded="false">Region</button>
-    <span class="pill">Springfield, Sangamon, IL</span>
-  </div>
-</div>
-</body></html>
-"""
-
-
-@_skip_no_browser
-@pytest.mark.asyncio
-async def test_select_combobox_sibling_pickers_pill_does_not_vouch_for_a_covered_field() -> None:
-    # The overlay text and the SIBLING's pill both hold the value, but this field committed nothing —
-    # the covered refusal must stand rather than reading the neighbor's pill as this field's commit.
-    async with _content_page(_SIBLING_BUTTON_PICKER_HTML) as page:
-        tools = build_browser_tools(_fixed_page_provider(page))
-        picked = await _tool(tools, "select_combobox").handler(
-            {"selector": "#city7", "value": "Springfield, Sangamon, IL"}
-        )
-        assert picked.status == "error", picked.content
-        assert await page.eval_on_selector("#city7", "el => el.value") == ""
-
-
 # A DECLARED reactive typeahead whose rows land only after a slow (4.5s) fetch behind a visible
 # progress row — past the reaction poll's base budget, within its busy-extended cap.
 _DECLARED_SLOW_BUSY_TYPEAHEAD_HTML = """
@@ -45914,34 +45925,6 @@ async def test_select_combobox_pill_commit_inside_a_shadow_root_verifies_off_the
         )
         assert picked.status == "ok", picked.content
         assert await page.eval_on_selector("#city9", "el => el.value") == "fc77a91e"
-
-
-# Codex round-8: a proper-name suffix that merely CONTAINS an action word ("Austin, Clear Lake")
-# must not be stripped as a widget instruction — the field holds a DIFFERENT value than requested,
-# and "already holds" would be a false success.
-_ACTION_WORD_SUFFIX_HTML = """
-<!doctype html><html><body style="margin:0;font:14px sans-serif">
-<div id="wrap" style="position:absolute;top:0;left:0;width:340px">
-  <label for="city10">City</label>
-  <input id="city10" type="text" autocomplete="off"
-         style="width:300px;height:26px">
-  <span class="pill">Austin, Clear Lake</span>
-</div>
-<div id="overlay" style="position:absolute;top:0;left:0;width:340px;height:60px;background:#fffc;z-index:50">Austin, Clear Lake</div>
-</body></html>
-"""
-
-
-@_skip_no_browser
-@pytest.mark.asyncio
-async def test_select_combobox_action_word_place_name_suffix_is_not_an_instruction_clause() -> None:
-    # The committed surface holds 'Austin, Clear Lake'; requesting 'Austin' must not read that as
-    # already-committed by stripping 'Clear Lake' as if it were a clearing instruction.
-    async with _content_page(_ACTION_WORD_SUFFIX_HTML) as page:
-        tools = build_browser_tools(_fixed_page_provider(page))
-        picked = await _tool(tools, "select_combobox").handler({"selector": "#city10", "value": "Austin"})
-        assert picked.status == "error", picked.content
-        assert "already holds" not in picked.content, picked.content
 
 
 @_skip_no_browser
@@ -46486,17 +46469,14 @@ async def test_select_combobox_prefix_completion_commit_is_accepted() -> None:
         )
 
 
-# SKY-15364: a committed pill whose label is the requested value plus a parenthesized decoration
-# ("United Kingdom (+44)") must satisfy the covered-field already-holds read — and nothing looser.
-def _decorated_pill_covered_html(pill_label: str) -> str:
-    return f"""
+_COVERED_COMBOBOX_HTML = """
 <!doctype html><html><body style="margin:0;font:14px sans-serif">
-<div id="wrapd" style="position:absolute;top:0;left:0;width:340px">
-  <label for="cityd">Phone code</label>
-  <input id="cityd" type="text" autocomplete="off" style="width:300px;height:26px">
-  <span class="pill">{pill_label}</span>
+<div style="position:absolute;top:0;left:0;width:340px">
+  <label for="cityd">Contract</label>
+  <input id="cityd" role="combobox" aria-expanded="false" autocomplete="off" style="width:300px;height:26px">
+  {beside}
 </div>
-<div id="overlayd" style="position:absolute;top:0;left:0;width:340px;height:60px;background:#fffc;z-index:50">{pill_label}</div>
+{over}
 </body></html>
 """
 
@@ -46504,26 +46484,37 @@ def _decorated_pill_covered_html(pill_label: str) -> str:
 @_skip_no_browser
 @pytest.mark.asyncio
 @pytest.mark.parametrize(
-    ("pill", "value", "expect_ok"),
+    ("beside", "over"),
     [
-        ("United Kingdom (+44), press delete to clear value.", "United Kingdom", True),
-        ("United Kingdom (+44)", "United Kingdom", True),
-        # Precision: a shorter request must not match a longer decorated label...
-        ("United Kingdom (+44), press delete to clear value.", "United", False),
-        # ...and a non-parenthetical suffix is not a decoration.
-        ("United Kingdom +44, press delete to clear value.", "United Kingdom", False),
+        (
+            '<div role="listbox" style="position:absolute;inset:0;background:#fff">'
+            '<div role="option" class="token-option" style="height:60px">Contract A</div></div>',
+            "",
+        ),
+        (
+            '<span class="chip">Contract A, press delete to remove</span>',
+            '<div role="dialog" aria-label="Help" style="position:fixed;inset:0;z-index:50;background:#ddd">'
+            '<img alt="Contract A" style="cursor:pointer;width:200px;height:90px"></div>',
+        ),
+        (
+            "",
+            '<form style="position:absolute;top:0;width:340px;height:60px;background:#fff">Contract A'
+            '<output name="parentElement"></output><output name="parentNode"></output></form>',
+        ),
     ],
-    ids=["decorated-with-instruction", "decorated-bare", "shorter-request-refused", "non-parenthetical-refused"],
+    ids=[
+        "offered-row-over-it",
+        "chip-beside-it-and-image-in-a-dialog",
+        "form-controls-named-like-page-properties",
+    ],
 )
-async def test_covered_field_decorated_pill_already_holds(pill: str, value: str, expect_ok: bool) -> None:
-    async with _content_page(_decorated_pill_covered_html(pill)) as page:
+async def test_select_combobox_reports_a_covered_empty_field_with_the_matching_text(beside: str, over: str) -> None:
+    """An empty field reported as filled, because what covers it shows the requested value."""
+    async with _content_page(_COVERED_COMBOBOX_HTML.format(beside=beside, over=over)) as page:
         tools = build_browser_tools(_fixed_page_provider(page))
-        picked = await _tool(tools, "select_combobox").handler({"selector": "#cityd", "value": value})
-        if expect_ok:
-            assert picked.status == "ok", picked.content
-            assert "already" in picked.content, picked.content
-        else:
-            assert picked.status == "error", picked.content
+        picked = await _tool(tools, "select_combobox").handler({"selector": "#cityd", "value": "Contract A"})
+        assert picked.error_class == "covered", picked.content
+        assert "Contract A" in picked.content, picked.content
 
 
 @_skip_no_browser
@@ -49612,6 +49603,7 @@ _SURFACE_OFF_TOOL_NAMES = frozenset(
         "look",
         "click",
         "hover",
+        "press_outside",
         "drag",
         "type",
         "select_option",
@@ -57745,11 +57737,11 @@ async def test_select_combobox_picks_past_a_chip_it_cannot_prove_is_the_fields_o
         assert results[i].status == "ok" and "committed value" in results[i].content, (i, results[i].content)
         assert pills[i] == ["Glass harp"], (i, pills[i])
     assert results[3].error_class == "did_not_commit" and pills[3] == [], results[3].content
-    assert results[4].status == "ok" and "already selected" in results[4].content and pills[4] == ["Glass harp"]
+    assert results[4].status == "ok" and "nothing was picked" in results[4].content and pills[4] == ["Glass harp"]
     assert hidden_slot_chips == []
     assert results[7].error_class == "did_not_commit" and pills[7] == ["Glass harp case"], results[7].content
     assert results[8].error_class == "did_not_commit" and pills[8] == ["Glass harp"], results[8].content
-    assert results[9].status == "ok" and "already selected" in results[9].content and pair[0] == ["Glass harp"]
+    assert results[9].status == "ok" and "nothing was picked" in results[9].content and pair[0] == ["Glass harp"]
     assert results[10].status == "ok" and "committed value" in results[10].content and pair[1] == ["Glass harp"]
 
 
