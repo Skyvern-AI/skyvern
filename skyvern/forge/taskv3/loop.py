@@ -256,6 +256,8 @@ ToolOkClass = Literal[
     # `solve_captcha` with `image_selector`: characters were read off the image. Not "solved" -- only the
     # page can say whether they were right, after the model types them.
     "image_text_read",
+    # `tell_page_captcha_solved`: the page's own function was called with the token.
+    "page_told",
     # Discovery returned a candidate listing without reading or solving a challenge.
     "image_candidates_listed",
     "image_discovery_incomplete",
@@ -2020,6 +2022,8 @@ CODE_TOOL_NAME = "execute_python"
 
 # `download` on a control runs click's own handler, so every guard that keys on a click holds for it too.
 CLICK_TOOL_NAMES = frozenset({"click", "download"})
+# Runs the page's own function for a solved captcha, from which the page can send its form.
+TELL_PAGE_TOOL_NAME = "tell_page_captcha_solved"
 
 
 def _supersedes_target_site_status(result: ToolResult, spec: ToolSpec | None, *, click_dispatched: bool) -> bool:
@@ -2039,7 +2043,9 @@ def _may_submit(tool_name: str, args: dict[str, Any]) -> bool:
     The code tool counts too: its body is opaque to the loop, so it is treated as possibly having
     submitted rather than as certainly not having.
     """
-    return tool_name in CLICK_TOOL_NAMES | {"drag", CODE_TOOL_NAME} or _is_enter_submit(tool_name, args)
+    return tool_name in CLICK_TOOL_NAMES | {"drag", TELL_PAGE_TOOL_NAME, CODE_TOOL_NAME} or _is_enter_submit(
+        tool_name, args
+    )
 
 
 # Secret values reach the model only as `placeholder_...` tokens (a password v3 made: `new_account_password_...`),
@@ -6132,11 +6138,11 @@ async def run_agent_tool_loop(
                         "name": tool_name,
                         "content": (
                             "refused: this secret value has been entered and then followed by a click, an Enter or "
-                            f"Space press, a drag or a code call {refused_count} times in this task, counting calls "
-                            f"that failed, and the limit is {refused_limit}. The limit exists because a site can "
-                            f"{refused_why}. The count does not check whether the site accepted these. Retyping it, "
-                            "rewording it or putting it in a different field is refused the same way. Continue with "
-                            "whatever does not need it, or finish"
+                            f"Space press, a drag, a {TELL_PAGE_TOOL_NAME} or a code call {refused_count} times in "
+                            f"this task, counting calls that failed, and the limit is {refused_limit}. The limit exists "
+                            f"because a site can {refused_why}. The count does not check whether the site accepted these. "
+                            "Retyping it, rewording it or putting it in a different field is refused the same way. Continue "
+                            "with whatever does not need it, or finish"
                         ),
                     }
                 )
@@ -7319,6 +7325,14 @@ async def run_agent_tool_loop(
                         after_tool=tool_name,
                         tool_call_seq=st.total_tool_calls,
                     )
+
+            # No later turn can read the page and give a verdict again, so one queued next on the last turn stands.
+            last_verdict_next = st.final_turn_started and any(
+                _is_finish(name) for _, name, _ in _after_leading_observes(tool_calls[idx + 1 :])[:1]
+            )
+            if result.status == "ok" and result.ok_class in ("solved", "page_told") and not last_verdict_next:
+                # The page's own function for a solve can send the form a moment later, whoever called it.
+                page_opened_hold = "the captcha was just solved and the page may be sending its form"
 
             # A toggle can auto-advance a wizard, leaving the batch's failed field on the step behind it.
             # Read off the click's own before/after URL comparison, so the check costs nothing extra.

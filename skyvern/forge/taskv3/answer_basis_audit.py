@@ -27,6 +27,7 @@ from skyvern.forge.taskv3.loop import (
     TARGET_LABEL_DATA_KEY,
     TARGET_LABEL_IS_PLACEHOLDER_DATA_KEY,
     TARGET_QUESTION_DATA_KEY,
+    TELL_PAGE_TOOL_NAME,
     GuardEnd,
     TargetQuestion,
     ToolRefusal,
@@ -257,6 +258,7 @@ def apply_answer_basis_audit(
             "select_option",
             "select_combobox",
             "press_key",
+            TELL_PAGE_TOOL_NAME,
             CODE_TOOL_NAME,
         }:
             continue

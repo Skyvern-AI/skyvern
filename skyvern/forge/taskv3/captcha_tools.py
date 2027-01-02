@@ -31,6 +31,7 @@ from typing import Any
 from urllib.parse import urlsplit
 
 import structlog
+from playwright.async_api import Error as PlaywrightError
 
 from skyvern.config import settings
 from skyvern.forge import app
@@ -40,6 +41,8 @@ from skyvern.forge.taskv3 import input_dispatch
 from skyvern.forge.taskv3.loop import (
     PASSIVE_OBSERVATION_DATA_KEY,
     REF_SELECTOR_RE,
+    TELL_PAGE_TOOL_NAME,
+    ToolRefusal,
     ToolResult,
     ToolSpec,
     current_tool_call_seq,
@@ -135,12 +138,97 @@ _TOKEN_WRITTEN_UNCONFIRMED = (
     "a reCAPTCHA token was written into the page, but the page was not rechecked afterwards: whether the site "
     "accepted it is unconfirmed, and the challenge may still be showing. Re-observe the page."
 )
+_PAGE_NOT_TOLD = (
+    " This page also gave Google a function of its own to call once the reCAPTCHA is solved. It has not been called, "
+    "so the page may still treat the captcha as open. Calling it can send the page's form. To call it, use "
+    f"{TELL_PAGE_TOOL_NAME} with widget="
+)
 _RECAPTCHA_RESPONSE_LIFETIME = (
     " The page's reCAPTCHA response field holds a value. Google documents responses as expiring 2 minutes "
     "after issuance and usable for one server-side verification. This observation does not establish issuance time, "
     "freshness, consumption, or site acceptance."
 )
 _RECAPTCHA_RESPONSE_PROBE_TIMEOUT_SECONDS = 1.0
+_TELL_PAGE_TIMEOUT_SECONDS = 5.0
+# So a form the function sends at once is listed in this call's result.
+_TELL_PAGE_SETTLE_SECONDS = 0.5
+# A frame below the fold is still shown; one parked left of or above the page is not.
+_FRAME_SHOWN_JS = """(frame) => {
+  const box = frame.getBoundingClientRect();
+  let [right, bottom] = [box.right, box.bottom];
+  for (let parent = frame.parentElement; parent; parent = parent.parentElement) {
+    right += parent.scrollLeft;
+    bottom += parent.scrollTop;
+  }
+  return frame.checkVisibility({visibilityProperty: true, opacityProperty: true}) &&
+    frame.clientWidth > 0 && frame.clientHeight > 0 && right > 0 && bottom > 0;
+}"""
+# Lists a document's shown reCAPTCHAs, and which of them hold a token we wrote while the function their page passed to
+# `grecaptcha.render` waits; Google keeps that function only in its private client registry. With `target`, looks at that
+# widget alone and also calls its function with the token.
+_PAGE_FUNCTION_JS = """(target) => {
+  const named = (path) => path.split('.').reduce((value, key) => value?.[key], window);
+  const children = (value) =>
+    value && typeof value === 'object' && !(value instanceof Node) ? Object.values(value) : [];
+  const shown = SHOWN;
+  const covered = (frame) => {
+    const box = frame.getBoundingClientRect();
+    return ![frame, null].includes(document.elementFromPoint(box.x + box.width / 2, box.y + box.height / 2));
+  };
+  const anchors = 'iframe[name^="a-"][src*="/recaptcha/"]';
+  const firstText = (box, selector, read) => [...box.querySelectorAll(selector)]
+    .filter((element) => element.checkVisibility({visibilityProperty: true}))
+    .map((element) => (read(element) || '').trim()).find(Boolean) || '';
+  // What tells the widget's form from the others. Looks no further than that form, nor in a part of the page that holds
+  // another form or widget, so nothing of theirs is named.
+  const landmarks = (anchor) => {
+    const near = {field: '', button: ''};
+    for (let box = anchor.parentElement; box; box = box.parentElement) {
+      if (box.querySelector('form') || box.querySelectorAll(anchors).length > 1) break;
+      near.field ||= firstText(box, 'input:not([type=submit], [type=button], [type=image]), select, textarea',
+        (element) => element.labels?.[0]?.innerText || element.ariaLabel || element.placeholder || element.name);
+      near.button ||= firstText(box, 'button, input[type=submit], input[type=button], input[type=image], [role=button]',
+        (element) => element.innerText || element.value || element.ariaLabel || element.alt);
+    }
+    return near;
+  };
+  const waitingFunction = (anchor, name, field) => {
+    // Google's own solve sets only the value and calls the function itself; writing a token sets the default text too.
+    if (!field?.value || field.value !== field.defaultValue) return null;
+    // Writing the token called the function that such an element names in data-callback.
+    const declared = anchor.closest('.g-recaptcha[data-sitekey], [data-sitekey][class*="recaptcha" i]');
+    if (declared?.dataset.callback) return null;
+    const key = new URL(anchor.src).searchParams.get('k');
+    const client = children(window.___grecaptcha_cfg?.clients).find((entry) => children(entry).includes(name));
+    const options = children(client).flatMap(children).find((value) => value?.sitekey === key);
+    const registered = typeof options?.callback === 'string' ? named(options.callback) : options?.callback;
+    return typeof registered === 'function' ? {field, registered} : null;
+  };
+  const widgets = [];
+  for (const anchor of document.querySelectorAll(anchors)) {
+    const name = anchor.name.slice(2);
+    // The name goes to the model, and only Google's own kind of name is passed on.
+    if (target ? name !== target : !/^\\w{1,40}$/.test(name)) continue;
+    const size = new URL(anchor.src).searchParams.get('size');
+    const challenge = document.getElementsByName(`c-${name}`)[0];
+    // An idle invisible widget is not one the model answered.
+    const frame = challenge && shown(challenge) ? challenge
+      : ['normal', 'compact'].includes(size) && shown(anchor) ? anchor : null;
+    if (!frame) continue;
+    const field = anchor.parentElement?.parentElement?.querySelector('textarea[name^="g-recaptcha"]');
+    const waiting = waitingFunction(anchor, name, field);
+    widgets.push({name, covered: covered(frame), near: landmarks(anchor), token: Boolean(field?.value), waiting});
+  }
+  if (target && widgets[0]?.waiting) {
+    const {field, registered} = widgets[0].waiting;
+    const token = field.value;
+    // The field then looks as after Google's own solve, so a second call does not send the form again.
+    field.defaultValue = '';
+    // After this script returns, so a function that leaves the page or throws does not fail the call.
+    setTimeout(() => registered(token), 0);
+  }
+  return widgets.map(({waiting, ...widget}) => ({...widget, waits: Boolean(waiting)}));
+}""".replace("SHOWN", _FRAME_SHOWN_JS)
 # GPT-6 migration arm only.
 _UNSOLVED_SUBMIT_HINT = (
     " If no submit on this page has been blocked by a challenge yet, an invisible or idle captcha frame often passes "
@@ -172,6 +260,67 @@ async def _recaptcha_response_present(page: Any) -> bool | None:
             return await _recaptcha_token_populated(page)
     except Exception:
         return None
+
+
+async def _frame_shown(frame: Any) -> bool:
+    """Whether the iframes around this document are shown, which the document itself cannot tell."""
+    while frame.parent_frame is not None:
+        if not await (await frame.frame_element()).evaluate(_FRAME_SHOWN_JS):
+            return False
+        frame = frame.parent_frame
+    return True
+
+
+async def _page_function(page: Any, target: str | None = None) -> list[dict[str, Any]] | None:
+    """The shown reCAPTCHAs of the page and its frames when one waits for a function of the page's own to be called with
+    the written token, else []; `target` names the widget to call it for. None when that could not be read, and with
+    `target` it may have run."""
+    widgets: list[dict[str, Any]] = []
+    unread = False
+    try:
+        async with asyncio.timeout(_TELL_PAGE_TIMEOUT_SECONDS):
+            for frame in page.frames:
+                try:
+                    if await _frame_shown(frame):
+                        widgets += await frame.evaluate(_PAGE_FUNCTION_JS, target)
+                except PlaywrightError:
+                    unread = True
+                if target and any(widget["waits"] for widget in widgets):
+                    break
+    except Exception:
+        LOG.info("taskv3 captcha page function could not be read", called=bool(target), exc_info=True)
+        unread = True
+    if any(widget["waits"] for widget in widgets):
+        return widgets
+    return None if unread else []
+
+
+def _page_not_told(widgets: list[dict[str, Any]]) -> str:
+    if len(widgets) == 1:
+        return f"{_PAGE_NOT_TOLD}{widgets[0]['name']}."
+    # Without a landmark the model cannot tell which form a reCAPTCHA belongs to, and calls the function of another one.
+    states = ""
+    for number, widget in enumerate(widgets, 1):
+        near = " and ".join(
+            f"the {kind} {json.dumps(' '.join(text.split())[:40], ensure_ascii=False)}"
+            for kind, text in widget["near"].items()
+            if text
+        )
+        states += (
+            f" reCAPTCHA {number}"
+            + (f", by {near}," if near else "")
+            + (" is covered by something now and" if widget["covered"] else "")
+            + (
+                " has a function of its own, which has not been called, so its form may still treat the captcha as open "
+                f"(widget={widget['name']})."
+                if widget["waits"]
+                else f" holds {'the' if widget['token'] else 'no'} token and has no function of its own waiting."
+            )
+        )
+    return (
+        f" The page shows {len(widgets)} reCAPTCHAs.{states} Calling such a function can send its form. To call one, "
+        f"use {TELL_PAGE_TOOL_NAME} with its widget."
+    )
 
 
 async def _describe_element(locator: Any, *, visible_listing: bool = False) -> str:
@@ -536,6 +685,43 @@ def build_captcha_tools(
     def _levers_on() -> bool:
         return run_arm_enabled(GPT6_MIGRATION_FLAG, settings.TASK_V3_GPT6_MIGRATION)
 
+    async def _tell_page(args: dict[str, Any]) -> ToolResult:
+        widget = args.get("widget")
+        if not isinstance(widget, str) or not widget:
+            return ToolRefusal(
+                "nothing was called: `widget` is the name that the solve_captcha result gave.", error_class="other"
+            ).as_result()
+        try:
+            page = await page_provider()
+        except Exception:
+            page = None
+        if page is None:
+            return ToolResult.error(_PAGE_UNAVAILABLE, error_class="page_unavailable")
+        called = await _page_function(page, widget)
+        LOG.info(
+            "taskv3 captcha page function",
+            called=None if called is None else bool(called),
+            tool_call_seq=current_tool_call_seq(),
+        )
+        if called is None:
+            return ToolResult.error(
+                "the page could not be read, so its function may have been called and may have sent the page's form. "
+                "Re-observe before you submit anything.",
+                error_class="timeout_other",
+            )
+        if not called:
+            return ToolRefusal(
+                "nothing was called: that widget is gone or hidden, or its page is not waiting to be told about a "
+                "written token. Re-observe the page.",
+                error_class="other",
+            ).as_result()
+        await asyncio.sleep(_TELL_PAGE_SETTLE_SECONDS)
+        return ToolResult.ok(
+            "called the page's own function with the reCAPTCHA token. The page may have sent its form: re-observe "
+            "before you submit anything.",
+            ok_class="page_told",
+        )
+
     async def _solve_captcha(args: dict[str, Any]) -> ToolResult:
         nonlocal failed_attempts, no_target_reports
         image_selector = args.get("image_selector") if reads_images else None
@@ -672,14 +858,22 @@ def build_captcha_tools(
             lifetime = _RECAPTCHA_RESPONSE_LIFETIME if response_present else ""
             read = (turnstiles_sentence(outcome.turnstiles), outcome.other_captchas_sentence())
             widgets = "".join(f" {sentence}" for sentence in read if sentence)
+            waiting_widgets = None
+            if outcome.arm == "token":
+                waiting_widgets = await _page_function(page)
+                LOG.info("taskv3 captcha page function read", waits=bool(waiting_widgets))
             if outcome.arm == "token" and outcome.page_state == "not_rechecked":
                 # Writing a token is a change on our side only, so the result must not claim the site accepted it.
                 solved = _TOKEN_WRITTEN_UNCONFIRMED
+            elif waiting_widgets:
+                solved = "a reCAPTCHA token was written into the page."
             elif outcome.other_captchas or not all(turnstile.passed for turnstile in outcome.turnstiles):
                 # Another captcha can still be open, so the model decides from the readings whether to submit.
                 solved = f"The {outcome.extension_label or 'challenge'} widget has passed."
             else:
                 solved = "captcha solved; re-observe the page and continue (e.g. retry submit)."
+            if waiting_widgets:
+                solved += _page_not_told(waiting_widgets)
             return ToolResult.ok(solved + widgets + lifetime + recorded, ok_class="solved")
         image_hint = (
             " This detects widget captchas only: an image of distorted characters is not detected here -- "
@@ -744,4 +938,20 @@ def build_captcha_tools(
         # no-op "absent"/"max attempts" ok must never meter like a real page action.
         recordable=True,
     )
-    return [tool], _GUIDANCE + (_IMAGE_GUIDANCE if reads_images else "")
+    tell_page = ToolSpec(
+        name=TELL_PAGE_TOOL_NAME,
+        description=(
+            "Call the page's own function for a solved reCAPTCHA with the token that solve_captcha wrote, which can "
+            "send the page's form. Only after a solve_captcha result says that function has not been called."
+        ),
+        parameters={
+            "type": "object",
+            "properties": {
+                "widget": {"type": "string", "description": "The widget name that the solve_captcha result gave."}
+            },
+            "required": ["widget"],
+        },
+        handler=_tell_page,
+        billable=True,
+    )
+    return [tool, tell_page], _GUIDANCE + (_IMAGE_GUIDANCE if reads_images else "")

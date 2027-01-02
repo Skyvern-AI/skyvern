@@ -313,6 +313,7 @@ from skyvern.forge.taskv3.loop import (
     ACTION_BLOCK_TARGET_ACTION_RESERVE,
     COMPLETION_GATE_GUARD,
     DEFAULT_MAX_SETTLE_DEFERRALS,
+    TELL_PAGE_TOOL_NAME,
     DownloadSettle,
     DownloadUntil,
     DownloadWait,
@@ -427,6 +428,7 @@ from skyvern.webeye.actions.actions import (
     DecisiveAction,
     DownloadFileAction,
     DragAction,
+    ExecuteJsAction,
     ExtractAction,
     GotoUrlAction,
     HoverAction,
@@ -741,6 +743,7 @@ _TASKV3_TOOL_ACTION_TYPES = {
     "wait": ActionType.WAIT,
     "solve_captcha": ActionType.SOLVE_CAPTCHA,
     "reload_page": ActionType.RELOAD_PAGE,
+    TELL_PAGE_TOOL_NAME: ActionType.EXECUTE_JS,
 }
 
 
@@ -983,6 +986,8 @@ def _taskv3_action_for_tool_call(
         return UploadFileAction(element_id=selector, file_url=str(args.get("file") or ""), target=target, **fields)
     if tool_name == "navigate":
         return GotoUrlAction(url=str(args["url"] or ""), **fields) if "url" in args else ReloadPageAction(**fields)
+    if tool_name == TELL_PAGE_TOOL_NAME:
+        return ExecuteJsAction(js_code="", **fields)
     if tool_name == "reload_page":
         # fields carries reasoning=turn_reasoning; popped to avoid a duplicate kwarg. Loop-injected
         # reloads always set a "reason" arg, so the turn-text fallback is future-proofing only.

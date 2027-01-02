@@ -79,7 +79,7 @@ _TOOL_BY_ACTION = {
 _WORDS_WITHOUT_A_TARGET = {
     ActionType.CLOSE_PAGE: ("Closed a tab", "Tried to close a tab"),
     ActionType.DOWNLOAD_FILE: ("Downloaded a file", "Tried to download a file"),
-    ActionType.EXECUTE_JS: ("Ran a script on the page", "Ran a script on the page, which raised an error"),
+    ActionType.EXECUTE_JS: ("Ran a script on the page", "Tried to run a script on the page"),
     ActionType.GO_BACK: ("Went back a page", "Tried to go back a page"),
     ActionType.GO_FORWARD: ("Went forward a page", "Tried to go forward a page"),
     ActionType.LEFT_MOUSE: ("Used the mouse button", "Tried to use the mouse button"),
