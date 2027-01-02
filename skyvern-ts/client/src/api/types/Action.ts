@@ -24,6 +24,8 @@ export interface Action {
     screenshot_artifact_id?: string;
     tool_call_id?: string;
     xpath?: string;
+    target_box?: Skyvern.TargetBox;
+    target_screenshot_artifact_id?: string;
     errors?: Skyvern.UserDefinedError[];
     terminal_user_errors?: boolean;
     data_extraction_goal?: string;
