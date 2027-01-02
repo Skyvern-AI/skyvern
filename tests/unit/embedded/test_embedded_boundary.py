@@ -3,6 +3,9 @@
 They do NOT require an LLM key or Playwright — they test infrastructure only.
 """
 
+import subprocess
+import sys
+
 import pytest
 
 
@@ -56,3 +59,17 @@ async def test_second_client_fails_fast() -> None:
             Skyvern.local(use_in_memory_db=True)
     finally:
         await skyvern1.aclose()
+
+
+def test_local_starts_without_server_only_packages() -> None:
+    """skyvern[local] does not install openai-agents or fastmcp, so starting up must not import them."""
+    script = """
+import sys
+
+sys.modules["agents"] = None
+sys.modules["fastmcp"] = None
+from skyvern import Skyvern
+
+Skyvern.local(use_in_memory_db=True)
+"""
+    subprocess.run([sys.executable, "-c", script], check=True, timeout=120)
