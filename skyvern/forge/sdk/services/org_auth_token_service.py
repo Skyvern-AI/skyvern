@@ -1,7 +1,6 @@
 import math
 from datetime import UTC, datetime, timedelta
 
-import jwt
 import structlog
 from fastapi import HTTPException, status
 from jwt.exceptions import PyJWTError
@@ -17,12 +16,7 @@ LOG = structlog.get_logger()
 
 def _ui_session_expiration(token: OrganizationAuthToken, org_id: str) -> int | None:
     try:
-        payload = jwt.decode(
-            token.token,
-            settings.SECRET_KEY,
-            algorithms=[settings.SIGNATURE_ALGORITHM],
-            options={"verify_exp": False},
-        )
+        payload = security.decode_signed_token(token.token)
     except PyJWTError:
         return None
     expires_at = payload.get("exp")

@@ -6,7 +6,6 @@ from dataclasses import dataclass
 from datetime import UTC, datetime
 from typing import Annotated
 
-import jwt
 import structlog
 from cachetools import TTLCache
 from fastapi import Depends, Header, HTTPException, status
@@ -34,6 +33,7 @@ from skyvern.forge.sdk.core.security import (
     api_key_generation,
     api_key_hint,
     api_key_lookup_digest,
+    decode_signed_token,
 )
 from skyvern.forge.sdk.db.agent_db import AgentDB
 from skyvern.forge.sdk.db.exceptions import is_connection_failure
@@ -54,7 +54,6 @@ LOG = structlog.get_logger()
 
 AUTHENTICATION_TTL = 60  # one minute
 CACHE_SIZE = 128
-ALGORITHM = "HS256"
 SKYVERN_UI_USER_AGENT = "skyvern-ui"
 POSTHOG_ATTRIBUTION_HEADER = "X-PostHog-Attribution"
 # Older CLIs recognize these errors by their prefixes.
@@ -203,13 +202,8 @@ def _get_api_key_debug_fields(
         return debug_fields
 
     try:
-        payload = jwt.decode(
-            normalized_api_key,
-            settings.SECRET_KEY,
-            algorithms=[ALGORITHM],
-            # Diagnostic only: determine whether the token shape is valid regardless of expiry.
-            options={"verify_exp": False},
-        )
+        # Diagnostic only: determine whether the token shape is valid regardless of expiry.
+        payload = decode_signed_token(normalized_api_key)
         api_key_data = TokenPayload(**payload)
         debug_fields["normalized_api_key_decodes"] = True
         debug_fields["normalized_api_key_would_be_expired"] = api_key_data.exp < time.time()
@@ -770,12 +764,7 @@ async def revalidate_api_key_state(
 
 def _decode_token_before_cache(x_api_key: str) -> dict[str, object] | None:
     try:
-        return jwt.decode(
-            x_api_key,
-            settings.SECRET_KEY,
-            algorithms=[ALGORITHM],
-            options={"verify_exp": False},
-        )
+        return decode_signed_token(x_api_key)
     except PyJWTError:
         return None
 
@@ -857,12 +846,7 @@ async def resolve_org_from_api_key(
     """Decode and validate the API key against the database."""
     record_api_key_hint(x_api_key)
     try:
-        payload = jwt.decode(
-            x_api_key,
-            settings.SECRET_KEY,
-            algorithms=[ALGORITHM],
-            options={"verify_exp": False},
-        )
+        payload = decode_signed_token(x_api_key)
         api_key_data = TokenPayload(**payload)
     except (PyJWTError, ValidationError) as exc:
         set_request_auth_failure_reason(AuthFailureReason.invalid)
