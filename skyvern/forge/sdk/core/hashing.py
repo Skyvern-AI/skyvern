@@ -2,10 +2,10 @@ import hashlib
 import hmac
 import ipaddress
 
-from skyvern.config import settings
 from skyvern.forge.sdk.core.security import secret_key_is_public
+from skyvern.forge.sdk.core.signing_secrets import SigningScope, signing_secrets
 
-# Domain separator so this fingerprint can never collide with any other use of SECRET_KEY (e.g. auth
+# Domain separator so this fingerprint can never collide with any other use of the same secret (e.g. auth
 # token signing). Bump the version suffix if the construction ever changes.
 _FP_DOMAIN = b"skyvern.download_suffix.diagnostic_fingerprint.v1"
 _EXIT_ID_DOMAIN = b"skyvern.browser_session.exit_identity.v1"
@@ -17,7 +17,7 @@ def generate_url_hash(url: str) -> str:
 
 def _fingerprint_key() -> bytes | None:
     """The server-side HMAC key, or None when no real secret is configured (fail closed)."""
-    key = settings.SECRET_KEY
+    key = signing_secrets(SigningScope.shared)[0]
     if secret_key_is_public(key):
         return None
     return key.encode("utf-8")
@@ -27,7 +27,7 @@ def diagnostic_fingerprint(value: str | None) -> str:
     """Keyed, non-reversible tag for correlating a possibly-sensitive string across logs.
 
     Returns ``none`` for None and ``empty:0`` for the empty string. Otherwise returns
-    ``<hmac_sha256(SECRET_KEY, value)[:12]>:<len>`` — keyed by the deployment secret so equal values map
+    ``<hmac_sha256(secret, value)[:12]>:<len>`` — keyed by the deployment secret so equal values map
     to equal tags for correlation, while the raw value (a download_suffix is often a low-entropy,
     account-number-bearing filename) cannot be recovered by brute force from log access alone; a bare
     unsalted hash of a low-entropy value is trivially reversible. Fails closed to ``unkeyed`` when no

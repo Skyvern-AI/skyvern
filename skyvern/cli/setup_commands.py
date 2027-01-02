@@ -171,7 +171,8 @@ def _build_mcp_remote_bridge_entry(api_key: str, url: str = _DEFAULT_REMOTE_URL)
     """Build an npx mcp-remote entry for clients that only support stdio (e.g. Claude Desktop)."""
     args = [_MCP_REMOTE_PACKAGE, url]
     if api_key:
-        args.extend(["--header", f"x-api-key:{api_key}"])
+        # Without --no-oauth, a 401 sends this header to whatever authorization server the remote names.
+        args.extend(["--header", f"x-api-key:{api_key}", "--no-oauth"])
     return {
         "command": "npx",
         "args": args,

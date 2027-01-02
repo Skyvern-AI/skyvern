@@ -21,6 +21,7 @@ from skyvern.cli.core.page_read import (
 from skyvern.cli.core.result import BrowserContext
 from skyvern.cli.mcp_tools import inspection
 from skyvern.cli.mcp_tools.inspection import skyvern_page
+from skyvern.config import settings
 
 
 def _binding(*, session: int = 1, page: int = 10, frame: int | None = None) -> tuple[int, int, int | None, str]:
@@ -170,7 +171,7 @@ async def test_cursor_uses_real_binding_across_replicas(monkeypatch: pytest.Monk
         )
 
     monkeypatch.setattr(inspection, "get_page", fake_get_page)
-    monkeypatch.setattr(page_read.settings, "SECRET_KEY", "shared-replica-test-key")
+    monkeypatch.setattr(settings, "SECRET_KEY", "shared-replica-test-key")
     monkeypatch.setattr(page_read, "_CURSOR_FALLBACK_SECRET", b"replica-a")
 
     first = await inspection.skyvern_page(
@@ -347,36 +348,23 @@ async def test_read_page_text_mode_propagates_unrelated_errors_from_inner_text()
     assert page.locator_scope.target.text_content_calls == 0
 
 
-def test_cursor_local_placeholder_uses_process_fallback(monkeypatch: pytest.MonkeyPatch) -> None:
-    content = "x" * 150_000
-    placeholder = type(page_read.settings).model_fields["SECRET_KEY"].default
-    monkeypatch.setattr(page_read.settings, "SECRET_KEY", placeholder)
-    monkeypatch.setattr(page_read, "_CURSOR_FALLBACK_SECRET", b"local-process-a")
-    cursor = paginate_content(content, binding=_binding(), max_chars=50_000)["cursor_next"]
-    assert cursor is not None
-    paginate_content(content, binding=_binding(), max_chars=50_000, cursor=cursor)
-
-    monkeypatch.setattr(page_read, "_CURSOR_FALLBACK_SECRET", b"local-process-b")
-    with pytest.raises(CursorError, match="expired or invalid"):
-        paginate_content(content, binding=_binding(), max_chars=50_000, cursor=cursor)
-
-
 def test_cursor_signature_failure_names_secret_key_when_fallback_signed(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     content = "x" * 150_000
-    placeholder = type(page_read.settings).model_fields["SECRET_KEY"].default
-    monkeypatch.setattr(page_read.settings, "SECRET_KEY", placeholder)
+    placeholder = type(settings).model_fields["SECRET_KEY"].default
+    monkeypatch.setattr(settings, "SECRET_KEY", placeholder)
     monkeypatch.setattr(page_read, "_CURSOR_FALLBACK_SECRET", b"process-a")
     cursor = paginate_content(content, binding=_binding(), max_chars=50_000)["cursor_next"]
     assert cursor is not None
+    paginate_content(content, binding=_binding(), max_chars=50_000, cursor=cursor)
 
     monkeypatch.setattr(page_read, "_CURSOR_FALLBACK_SECRET", b"process-b")
     with pytest.raises(CursorError, match="expired or invalid") as excinfo:
         paginate_content(content, binding=_binding(), max_chars=50_000, cursor=cursor)
     assert "SECRET_KEY" in excinfo.value.hint
 
-    monkeypatch.setattr(page_read.settings, "SECRET_KEY", "a-real-configured-secret")
+    monkeypatch.setattr(settings, "SECRET_KEY", "a-real-configured-secret")
     configured_cursor = paginate_content(content, binding=_binding(), max_chars=50_000)["cursor_next"]
     assert configured_cursor is not None
     replacement = "A" if configured_cursor[-2] != "A" else "B"
@@ -388,7 +376,7 @@ def test_cursor_signature_failure_names_secret_key_when_fallback_signed(
 
     # A truncated cursor is malformed input, not evidence about the key: under the same
     # fallback-signed process it must keep the plain hint, not blame SECRET_KEY.
-    monkeypatch.setattr(page_read.settings, "SECRET_KEY", placeholder)
+    monkeypatch.setattr(settings, "SECRET_KEY", placeholder)
     short_cursor = base64.urlsafe_b64encode(b"tiny").rstrip(b"=").decode()
     with pytest.raises(CursorError, match="expired or invalid") as truncated_excinfo:
         paginate_content(content, binding=_binding(), max_chars=50_000, cursor=short_cursor)

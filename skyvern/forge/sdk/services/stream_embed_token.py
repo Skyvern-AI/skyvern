@@ -4,16 +4,18 @@ import hashlib
 import hmac
 import re
 import uuid
+from contextlib import suppress
 from dataclasses import dataclass, field
 from datetime import UTC, datetime, timedelta
 from enum import StrEnum
+from typing import Any
 from urllib.parse import urlsplit
 
 import idna
 import jwt
-from jwt.exceptions import PyJWTError
+from jwt.exceptions import InvalidSignatureError, PyJWTError
 
-from skyvern.config import settings
+from skyvern.forge.sdk.core.signing_secrets import SigningScope, signing_secrets
 
 EMBED_TOKEN_TYPE = "skyvern.stream_embed.v1"
 EMBED_BOOTSTRAP_TOKEN_TYPE = "skyvern.stream_embed_bootstrap.v1"
@@ -57,9 +59,20 @@ class EmbedPolicy:
     allow_file_uploads: bool = True
 
 
-def _signing_key() -> bytes:
-    # Derived rather than SECRET_KEY itself, so an embed token can never verify as an API key and vice versa.
-    return hmac.new(settings.SECRET_KEY.encode(), _SIGNING_KEY_CONTEXT, hashlib.sha256).digest()
+def _signing_keys() -> list[bytes]:
+    # Derived rather than the secret itself, so an embed token can never verify as an API key and vice versa.
+    return [
+        hmac.new(secret.encode(), _SIGNING_KEY_CONTEXT, hashlib.sha256).digest()
+        for secret in signing_secrets(SigningScope.api_only)
+    ]
+
+
+def _decode(token: str, options: dict[str, Any]) -> dict[str, Any]:
+    *other_keys, last_key = _signing_keys()
+    for key in other_keys:
+        with suppress(InvalidSignatureError):
+            return jwt.decode(token, key, algorithms=["HS256"], audience=EMBED_TOKEN_AUDIENCE, options=options)
+    return jwt.decode(token, last_key, algorithms=["HS256"], audience=EMBED_TOKEN_AUDIENCE, options=options)
 
 
 def normalize_parent_origin(origin: str) -> str:
@@ -144,7 +157,7 @@ def _encode(token_type: str, claims: dict[str, str | int], ttl: timedelta) -> tu
             "exp": expires_at,
             "jti": token_id,
         },
-        _signing_key(),
+        _signing_keys()[0],
         algorithm="HS256",
     )
     return token, expires_at, token_id
@@ -194,12 +207,8 @@ def mint_embed_viewer_token(bootstrap: EmbedTokenClaims) -> tuple[str, datetime]
 
 def _verify(token: str, token_type: str) -> EmbedTokenClaims:
     try:
-        payload = jwt.decode(
-            token,
-            _signing_key(),
-            algorithms=["HS256"],
-            audience=EMBED_TOKEN_AUDIENCE,
-            options={"require": ["exp", "iat", "aud", "typ", "jti", "org", "sid", "perm", "kid", "origin"]},
+        payload = _decode(
+            token, {"require": ["exp", "iat", "aud", "typ", "jti", "org", "sid", "perm", "kid", "origin"]}
         )
     except PyJWTError as e:
         raise InvalidEmbedToken(type(e).__name__) from e
@@ -272,13 +281,7 @@ def verify_browser_embed_token(
     if kind != BrowserEmbedTokenType.ticket:
         fields.append("sid")
     try:
-        payload = jwt.decode(
-            token,
-            _signing_key(),
-            algorithms=["HS256"],
-            audience=EMBED_TOKEN_AUDIENCE,
-            options={"require": ["exp", "iat", "aud", "typ", *fields], "verify_exp": not allow_expired},
-        )
+        payload = _decode(token, {"require": ["exp", "iat", "aud", "typ", *fields], "verify_exp": not allow_expired})
         if payload["typ"] != kind or not all(isinstance(payload[k], str) and payload[k] for k in fields):
             raise InvalidEmbedToken("Invalid browser embed claims")
         return BrowserEmbedClaims(

@@ -2,7 +2,7 @@ import asyncio
 import contextlib
 import hmac
 import json
-from collections.abc import AsyncIterator, Mapping, Sequence
+from collections.abc import AsyncIterator, Callable, Mapping, Sequence
 from datetime import timedelta
 from hashlib import sha256
 from typing import Any
@@ -269,7 +269,7 @@ async def test_a_mistyped_value_in_any_item_rejects_the_whole_group(env: GroupEn
 
 @pytest.mark.asyncio
 async def test_identical_retry_after_workflow_saves_returns_the_same_group(
-    env: GroupEnv, monkeypatch: pytest.MonkeyPatch
+    env: GroupEnv, monkeypatch: pytest.MonkeyPatch, replace_secret_key: Callable[[], None]
 ) -> None:
     async with env.database.Session() as session:
         session.add(
@@ -301,6 +301,7 @@ async def test_identical_retry_after_workflow_saves_returns_the_same_group(
         await session.commit()
     retry = await group_service.submit_workflow_run_group(env.organization, _request())
     monkeypatch.setattr(settings, "WORKFLOW_RUN_GROUPS_SUBMIT_ENABLED", False)
+    replace_secret_key()
     retry_while_disabled = await group_service.submit_workflow_run_group(env.organization, _request())
     with pytest.raises(SkyvernHTTPException) as exc_info:
         await group_service.submit_workflow_run_group(env.organization, _request(key="sub-2"))
@@ -1034,7 +1035,9 @@ async def test_the_child_after_a_failed_preparation_prepares_in_its_own_context(
 
 
 @pytest.mark.asyncio
-async def test_scrubbed_group_keeps_no_caller_keys_and_a_replay_of_its_key_conflicts(env: GroupEnv) -> None:
+async def test_scrubbed_group_keeps_no_caller_keys_and_a_replay_of_its_key_conflicts(
+    env: GroupEnv, replace_secret_key: Callable[[], None]
+) -> None:
     group_id = await _submit(env)
     run_ids = await _run_ids(env, group_id)
 
@@ -1050,9 +1053,12 @@ async def test_scrubbed_group_keeps_no_caller_keys_and_a_replay_of_its_key_confl
     await group_service.advance_workflow_run_group(group_id)
     child_parameters = await env.database.workflow_runs.get_workflow_run_parameters(run_ids[0])
     assert [parameter.value for _, parameter in child_parameters] == ["cred_2"]
-    with pytest.raises(SkyvernHTTPException) as exc_info:
-        await _submit(env)
-    assert exc_info.value.status_code == 409
+    for before_replay in (None, replace_secret_key):
+        if before_replay is not None:
+            before_replay()
+        with pytest.raises(SkyvernHTTPException) as exc_info:
+            await _submit(env)
+        assert exc_info.value.status_code == 409
     assert await count_rows(env, WorkflowRunGroupModel) == 1
     with pytest.raises(ValidationError):
         _request(key=stored[0])
@@ -1203,8 +1209,9 @@ async def test_unfresh_trigger_under_a_group_child_fails_before_creating_a_run(
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("item_keys", [("cred_race", "cred_race"), ("row_old_digest", "row_new_digest")])
 async def test_two_concurrent_repeat_checked_creations_on_postgres_admit_one_group(
-    monkeypatch: pytest.MonkeyPatch,
+    monkeypatch: pytest.MonkeyPatch, item_keys: tuple[str, str]
 ) -> None:
     if make_url(str(settings.DATABASE_STRING)).get_backend_name() != "postgresql":
         pytest.skip("requires PostgreSQL row and advisory locks")
@@ -1240,7 +1247,7 @@ async def test_two_concurrent_repeat_checked_creations_on_postgres_admit_one_gro
         )
         await session.commit()
 
-    async def create(label: str) -> object:
+    async def create(label: str, item_key: str) -> object:
         try:
             return await database.workflow_run_groups.create_group(
                 organization_id=organization.organization_id,
@@ -1249,14 +1256,14 @@ async def test_two_concurrent_repeat_checked_creations_on_postgres_admit_one_gro
                 workflow_id=workflow_id,
                 submission_key=f"copilot:{label}:key",
                 input_fingerprint=label,
-                items=[("cred_race", {})],
-                expected_latest_groups=("copilot:", {}),
+                items=[(item_key, {})],
+                expected_latest_groups=("copilot:", dict.fromkeys(item_keys)),
             )
         except GroupAccountsRanSinceReview as e:
             return e
 
     try:
-        results = await asyncio.gather(create("a"), create("b"))
+        results = await asyncio.gather(create("a", item_keys[0]), create("b", item_keys[1]))
     finally:
         await database.engine.dispose()
 

@@ -125,9 +125,9 @@ def test_diagnostic_fingerprint_changes_with_key() -> None:
     from skyvern.forge.sdk.core.hashing import diagnostic_fingerprint
 
     value = _rendered_suffix(ACCOUNTS[0])
-    with patch("skyvern.forge.sdk.core.hashing.settings.SECRET_KEY", "key-alpha"):
+    with patch("skyvern.config.settings.SECRET_KEY", "key-alpha"):
         fp_a = diagnostic_fingerprint(value)
-    with patch("skyvern.forge.sdk.core.hashing.settings.SECRET_KEY", "key-beta"):
+    with patch("skyvern.config.settings.SECRET_KEY", "key-beta"):
         fp_b = diagnostic_fingerprint(value)
     assert fp_a != fp_b  # keyed: a different secret yields a different tag
     assert fp_a == expected_fingerprint(value, key="key-alpha")
@@ -149,7 +149,7 @@ def test_diagnostic_fingerprint_fails_closed_without_key() -> None:
 
     value = _rendered_suffix(ACCOUNTS[0])
     for missing_key in ("PLACEHOLDER", ""):
-        with patch("skyvern.forge.sdk.core.hashing.settings.SECRET_KEY", missing_key):
+        with patch("skyvern.config.settings.SECRET_KEY", missing_key):
             fp = diagnostic_fingerprint(value)
             assert fp == "unkeyed"  # fail closed: never emit a brute-forceable bare hash
             assert fp != bare_sha256_fingerprint(value)
