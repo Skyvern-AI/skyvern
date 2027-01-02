@@ -148,7 +148,7 @@ class _ScriptedCaller:
 
     def __init__(
         self,
-        script: list[list[tuple[str, dict[str, Any]]]],
+        script: list[list[tuple[str, dict[str, Any] | str]]],
         texts: list[str] | None = None,
         reasoning_contents: list[str | None] | None = None,
         turn_tokens: int = 15,
@@ -217,7 +217,12 @@ class _ScriptedCaller:
             message["reasoning_content"] = reasoning_content
         if turn:
             message["tool_calls"] = [
-                {"id": f"call_{i}", "type": "function", "function": {"name": name, "arguments": json.dumps(args)}}
+                {
+                    "id": f"call_{i}",
+                    "type": "function",
+                    # A string stands for the raw text of arguments that the model did not write as valid JSON.
+                    "function": {"name": name, "arguments": args if isinstance(args, str) else json.dumps(args)},
+                }
                 for i, (name, args) in enumerate(turn)
             ]
         usage = (
@@ -332,6 +337,10 @@ async def _run(
         **defaults,
     )
     return outcome, caller
+
+
+def _limits_lines(caller: _ScriptedCaller) -> list[str]:
+    return re.findall(r"Steps used:.*", "\n".join(m.get("content") or "" for m in caller.message_history))
 
 
 @pytest.mark.asyncio
@@ -808,14 +817,20 @@ async def test_no_tool_call_triggers_nudge_and_continues() -> None:
 
 
 @pytest.mark.asyncio
-async def test_unknown_tool_is_reported_and_loop_continues() -> None:
-    tools = [make_finish_tool()]
-    script = [[("does_not_exist", {})], [("finish", {"status": "completed", "reason": "ok"})]]
-    outcome, _ = await _run(script, tools)
+@pytest.mark.parametrize(
+    ("tool_name", "arguments", "told"),
+    [("does_not_exist", "{}", "unknown_tool: does_not_exist"), ("navigate", '{"url": "https://a.test/fo', "cut off")],
+)
+async def test_call_that_cannot_run_is_reported_and_loop_continues(tool_name: str, arguments: str, told: str) -> None:
+    """Catches a `navigate` with cut-off arguments running as one without a url, which erases what was entered."""
+    ran: list[Any] = []
+    script: list[Any] = [[(tool_name, arguments)], [("finish", {"status": "completed", "reason": "ok"})]]
+    outcome, _ = await _run(script, [_url_changing_tool("navigate", ran), make_finish_tool()])
 
     assert outcome.status == "completed"
     tool_messages = [m for m in outcome.messages if m.get("role") == "tool"]
-    assert any("unknown_tool: does_not_exist" in m["content"] for m in tool_messages)
+    assert any(told in m["content"] for m in tool_messages)
+    assert ran == []
 
 
 @pytest.mark.asyncio
@@ -2455,17 +2470,23 @@ async def test_a_click_that_raised_after_the_page_received_it_gets_no_reserve_ro
 async def test_the_target_action_reserve_is_bounded() -> None:
     clicks: list[dict[str, Any]] = []
     script = [[("click", {})] for _ in range(8)]
-    outcome, _ = await _run(
-        script,
-        [_flaky_click(clicks, fail_first=99), make_finish_tool()],
-        single_action_block=True,
-        block_completion_check=_achieved_block_check,
-        max_action_steps=1,
-        target_action_reserve=ACTION_BLOCK_TARGET_ACTION_RESERVE,
-    )
+    workflow_ends_at = asyncio.get_running_loop().time() + 60
+    with skyvern_context.scoped(SkyvernContext(max_elapsed_deadline=workflow_ends_at)):
+        outcome, caller = await _run(
+            script,
+            [_flaky_click(clicks, fail_first=99), make_finish_tool()],
+            single_action_block=True,
+            block_completion_check=_achieved_block_check,
+            max_action_steps=1,
+            target_action_reserve=ACTION_BLOCK_TARGET_ACTION_RESERVE,
+            deadline_seconds=600,
+        )
 
     assert outcome.status == "budget_exhausted"
     assert len(clicks) == 1 + ACTION_BLOCK_TARGET_ACTION_RESERVE
+    lines = _limits_lines(caller)
+    assert f"0 of at most {1 + ACTION_BLOCK_TARGET_ACTION_RESERVE}. The limit is 1 now and can rise until " in lines[0]
+    assert all("of 60 seconds." in line for line in lines), "showed time the workflow's own limit takes away"
 
 
 @pytest.mark.asyncio
@@ -3893,12 +3914,26 @@ async def test_action_step_budget_extends_once_for_a_progressing_run() -> None:
         [("finish", {"status": "completed", "reason": "done"})],
     ]
     with capture_logs() as logs:
-        outcome, _ = await _run(script, [observe, click, make_finish_tool()], max_action_steps=2, max_turns=20)
+        outcome, caller = await _run(script, [observe, click, make_finish_tool()], max_action_steps=2, max_turns=20)
     assert outcome.status == "completed"
     assert outcome.action_steps == 3
     assert len(clicks) == 3
     extended = [entry for entry in logs if entry["event"] == ACTION_BUDGET_EXTENDED_EVENT]
     assert len(extended) == 1 and extended[0]["extension"] == 1 and extended[0]["original_cap"] == 2
+    lines = _limits_lines(caller)
+    assert [re.findall(r"\d+", line) for line in lines] == [
+        ["0", "6", "2"],
+        ["0", "6", "2"],
+        ["1", "6", "2"],
+        ["1", "6", "2"],
+        ["2", "6", "2"],
+        ["2", "6", "2"],
+        ["3", "6", "3"],
+    ]
+    carriers = [m["role"] for m in caller.message_history if "Steps used:" in (m.get("content") or "")]
+    assert carriers == ["user"] + ["tool"] * 6, (
+        "sent after a tool result as its own message, it makes the model misjudge"
+    )
 
 
 @pytest.mark.asyncio
@@ -4267,12 +4302,13 @@ async def test_action_step_budget_extension_respects_workflow_run_ceiling() -> N
         [("click", {"selector": "#c"})],
     ]
     with capture_logs() as logs:
-        outcome, _ = await _run(
+        outcome, caller = await _run(
             script,
             [observe, click, make_finish_tool()],
             max_action_steps=2,
             max_action_steps_ceiling=2,
             max_turns=20,
+            deadline_seconds=600,
         )
     assert outcome.status == "budget_exhausted"
     # Deliberate contract change: the refused-extension step-cap exit grants one final observed
@@ -4282,6 +4318,10 @@ async def test_action_step_budget_extension_respects_workflow_run_ceiling() -> N
     assert len(clicks) == 2
     refused = [entry for entry in logs if entry["event"] == ACTION_BUDGET_EXTENSION_REFUSED_EVENT]
     assert refused and refused[0]["gate_reason"] == "hard_step_ceiling"
+    lines = _limits_lines(caller)
+    # The final turn gets the budget notice instead.
+    assert len(lines) == caller.calls - 1
+    assert all("of at most 2. Time" in line and "of 600 seconds" in line for line in lines)
 
 
 @pytest.mark.asyncio
@@ -5014,6 +5054,7 @@ async def test_extension_releases_a_final_turn_granted_by_a_guard_it_just_raised
         )
     released = [entry for entry in logs if entry["event"] == FINAL_TURN_RELEASED_EVENT]
     assert [entry["cap"] for entry in released] == ["max_tokens (135) reached"]
+    assert all("of at most 12." in line for line in _limits_lines(caller)), "showed a limit the run went on to pass"
     assert outcome.cap_trip != "max_tokens (135) reached", "died on a budget the grant had relieved"
     # Releasing the counter is only half of it: the model was TOLD it was on its final turn, and that
     # message rides the transcript forever. Left standing it steers the model to wrap up early, which
@@ -10418,9 +10459,9 @@ def test_canonicalization_normalizes_only_engine_minted_marker_values() -> None:
     assert _canonical_perception_content('<a data-tv3="decoy">x</a>') != _canonical_perception_content(
         '<a data-tv3="other">x</a>'
     )
-    # The positional menu markers are stable on a frozen page and stay significant.
-    assert _canonical_perception_content('[[data-tv3-menu="2"]] row') != _canonical_perception_content(
-        '[[data-tv3-menu="3"]] row'
+    # A menu row's number is a handle too: a frozen page's rows can get new numbers when they are listed again.
+    assert _canonical_perception_content('<li data-tv3-menu="2">row</li>') == _canonical_perception_content(
+        '<li data-tv3-menu="7">row</li>'
     )
 
 

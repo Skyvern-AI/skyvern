@@ -25,6 +25,7 @@ from jinja2.sandbox import SandboxedEnvironment
 from openai.types.responses import Response, ResponseCompletedEvent, ResponseOutputMessage, ResponseOutputText
 
 from skyvern.constants import SCRUBBED_VALUE
+from skyvern.exceptions import MissingValueForParameter
 from skyvern.forge import app
 from skyvern.forge.sdk.ember import agent as agent_module
 from skyvern.forge.sdk.ember import repair_origin_run as repair_origin_run_module
@@ -84,17 +85,21 @@ from skyvern.forge.sdk.ember.tools.run_execution import (
 )
 from skyvern.forge.sdk.schemas.ember import EmberChatRequest, EmberStreamMessageType
 from skyvern.forge.sdk.schemas.workflow_runs import WorkflowRunBlock
-from skyvern.forge.sdk.workflow.models.parameter import RESERVED_PARAMETER_KEYS
+from skyvern.forge.sdk.workflow.models.parameter import RESERVED_PARAMETER_KEYS, WorkflowParameter
 from skyvern.forge.sdk.workflow.models.workflow import (
     EMBER_TEST_WORKFLOW_CREATOR,
     Workflow,
     WorkflowDefinition,
+    WorkflowRequestBody,
+    WorkflowRun,
     WorkflowRunOutputParameter,
     WorkflowRunStatus,
 )
+from skyvern.forge.sdk.workflow.service import WorkflowService
 from skyvern.forge.sdk.workflow.workflow_definition_converter import convert_workflow_definition
 from skyvern.schemas.proxy_location import ProxyLocation
 from skyvern.schemas.workflows import BlockType, WorkflowCreateYAMLRequest
+from skyvern.services import workflow_service as workflow_service_module
 from tests.unit.ember_test_helpers import (
     INERT_APPROVAL_WORKFLOW_YAML,
     ORIGIN_OUTPUT_SENTINEL,
@@ -111,6 +116,7 @@ from tests.unit.ember_test_helpers import (
     origin_run_input,
     origin_run_row,
     recorded_session,
+    terminal_extraction_block,
 )
 
 
@@ -2346,6 +2352,75 @@ async def test_completed_run_credits_only_blocks_that_ran_and_settles_only_the_u
     assert {block["label"]: block["duration_seconds"] for block in data["blocks"]} == {"route": 1, "take_branch": 41}
     assert ctx.verified_prefix_labels == credited
     assert ctx.untaken_branch_labels == settled
+
+
+_UNREAD_FILE_WORKFLOW_YAML = """
+title: upload a resume
+workflow_definition:
+  parameters:
+    - parameter_type: workflow
+      workflow_parameter_type: file_url
+      key: resume
+  blocks:
+    - block_type: navigation
+      label: open_form
+      url: https://example.com
+      navigation_goal: Open the application form.
+    - block_type: navigation
+      label: send_form
+      navigation_goal: Attach {{ resume }} to the form.
+    - block_type: agent_step
+      label: work_case
+      prompt: Finish the application.
+      blocks: []
+"""
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("label", ["open_form", "send_form", "work_case"])
+async def test_a_test_run_needs_a_file_only_when_a_step_it_runs_reads_it(
+    monkeypatch: pytest.MonkeyPatch, label: str
+) -> None:
+    """Catches a test refused for a file its steps never read, or a form sent on a live site without its file."""
+    harness = await install_run_blocks_harness(
+        monkeypatch,
+        workflow_yaml=_UNREAD_FILE_WORKFLOW_YAML,
+        polled_status="completed",
+        terminal_blocks=[terminal_extraction_block("completed", label=label)],
+    )
+    app.WORKFLOW_SERVICE.create_ember_dispatch_draft_version.side_effect = lambda *, runtime_workflow, **_: (
+        runtime_workflow
+    )
+    workflow_run = await workflow_service_module.prepare_workflow()
+    parameters = [p for p in harness["workflow"].workflow_definition.parameters if isinstance(p, WorkflowParameter)]
+    stored: list[dict[str, Any]] = []
+
+    async def prepare(
+        *, workflow_request: WorkflowRequestBody, optional_file_parameter_keys: list[str], **_: object
+    ) -> WorkflowRun:
+        resolved = WorkflowService()._resolve_request_parameter_values(
+            parameters, workflow_request.data, optional_file_parameter_keys
+        )
+        if resolved.missing:
+            raise MissingValueForParameter(", ".join(resolved.missing), "wfp-1", "wr_refused")
+        stored.append({parameter.key: value for parameter, value in resolved.values})
+        return workflow_run
+
+    monkeypatch.setattr(workflow_service_module, "prepare_workflow", prepare)
+    ctx = make_ember_ctx(browser_session_id="pbs_chat", user_message="Open the form and upload my resume.")
+    ctx.staged_workflow = harness["workflow"]
+    ctx.frontier_resume_session_id = "pbs_run"
+
+    result = await run_execution_module._run_blocks_and_collect_debug({"block_labels": [label], "parameters": {}}, ctx)
+
+    if label == "open_form":
+        assert result["data"]["executed_block_labels"] == [label]
+        assert stored == [{}]
+        assert ctx.unbound_required_parameter_keys == ["resume"]
+    else:
+        assert result["ok"] is False
+        assert "resume" in result["error"]
+        assert stored == []
 
 
 @pytest.mark.asyncio
