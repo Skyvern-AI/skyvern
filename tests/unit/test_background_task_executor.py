@@ -4635,14 +4635,23 @@ def _workflow_rows(
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize(
-    "stored_reason",
+    ("stored_reason", "secret_replaced"),
     # A write whose run secrets could not be read stores the withheld stub, then its finalizer raises.
-    [None, run_data_scrub._withheld_text(_REAP_REASON.encode())],
-    ids=["finalized", "withheld_reason_committed_before_finalizer_failed"],
+    [(None, False), *((run_data_scrub._withheld_text(_REAP_REASON.encode()), replaced) for replaced in (False, True))],
+    ids=[
+        "finalized",
+        "withheld_reason_committed_before_finalizer_failed",
+        "withheld_reason_committed_before_the_secret_was_replaced",
+    ],
 )
 async def test_reaper_fails_a_workflow_run_whose_dispatcher_stopped_before_starting_it(
-    monkeypatch: pytest.MonkeyPatch, stored_reason: str | None
+    monkeypatch: pytest.MonkeyPatch,
+    replace_secret_key: Callable[[], None],
+    stored_reason: str | None,
+    secret_replaced: bool,
 ) -> None:
+    if secret_replaced:
+        replace_secret_key()
     run = _workflow_rows(monkeypatch, WorkflowRunStatus.queued, attempts=[], stored_reason=stored_reason)
     monkeypatch.setattr(orphaned_run_reaper, "_finish_committed_failure", AsyncMock())
 

@@ -413,16 +413,22 @@ async def test_refused_selection_shows_no_card_and_submits_nothing(chat: Chat, c
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("case", ["clean", "no_run", "older_version_child", "failed_branch", "other_account"])
-async def test_the_card_reports_whether_the_saved_version_ran_cleanly_without_refusing(chat: Chat, case: str) -> None:
+@pytest.mark.parametrize(
+    "case", ["clean", "clean_before_new_secret", "no_run", "older_version_child", "failed_branch", "other_account"]
+)
+async def test_the_card_reports_whether_the_saved_version_ran_cleanly_without_refusing(
+    chat: Chat, case: str, replace_secret_key: Callable[[], None]
+) -> None:
     async with chat.env.database.Session() as session:
         await session.execute(delete(WorkflowRunModel))
         await session.commit()
-    if case == "clean":
+    if case.startswith("clean"):
         await _seed_run(
             chat.env,
             blocks=(("login", "completed", None), ("branch", "completed", None), ("unused_arm", "skipped", "branch")),
         )
+    if case == "clean_before_new_secret":
+        replace_secret_key()
     if case == "older_version_child":
         await _seed_run(chat.env)
         await _add_version(chat)
@@ -438,7 +444,7 @@ async def test_the_card_reports_whether_the_saved_version_ran_cleanly_without_re
 
     card = await _card(chat)
     review = card["account_group_review"]
-    assert (review["clean_group_run_id"] is not None) is (case == "clean")
+    assert (review["clean_group_run_id"] is not None) is case.startswith("clean")
     assert [row["preselected"] for row in review["rows"]] == [True, True]
     assert await _decide(chat, card, {"approved": False}) == 200
     await asyncio.wait_for(task, 5)
@@ -2350,8 +2356,9 @@ async def _complete_first(chat: Chat, group_id: str, count: int) -> None:
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("secret_replaced", [False, True])
 async def test_input_rows_run_once_each_under_one_card_and_rerun_rows_start_unchecked(
-    chat: Chat, monkeypatch: pytest.MonkeyPatch
+    chat: Chat, monkeypatch: pytest.MonkeyPatch, secret_replaced: bool, replace_secret_key: Callable[[], None]
 ) -> None:
     _limit_groups(monkeypatch, max_items=100, max_concurrency=2)
     _metered(monkeypatch)
@@ -2365,6 +2372,8 @@ async def test_input_rows_run_once_each_under_one_card_and_rerun_rows_start_unch
     assert [row["inputs"] for row in review["rows"]] == rows
     assert review["cost"]["runs_to_start"] == 3
     keys = [row["credential_id"] for row in review["rows"]]
+    if secret_replaced:
+        replace_secret_key()
     assert await _decide(chat, card, {"approved": True, "credential_ids": keys}) == 409
     assert await _decide(chat, card, {"approved": True, "item_keys": keys}) == 200
     result = await asyncio.wait_for(task, 5)
@@ -2396,8 +2405,10 @@ async def test_input_rows_run_once_each_under_one_card_and_rerun_rows_start_unch
         ("note: alpha", False),
         ("note: beta", False),
     ]
-    assert await _decide(chat, later_card, {"approved": False}) == 200
-    await asyncio.wait_for(later, 5)
+    rerun = [row["credential_id"] for row in later_card["account_group_review"]["rows"][:2]]
+    assert await _decide(chat, later_card, {"approved": True, "item_keys": rerun}) == 200
+    rerun_result = await asyncio.wait_for(later, 5)
+    assert isinstance(rerun_result, AccountGroupSubmission) and rerun_result.dispatched
 
     cancel = asyncio.create_task(
         cancel_account_group(chat.ctx, tool_call_id="call-cancel", workflow_run_group_id=group_id)

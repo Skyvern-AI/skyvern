@@ -38,6 +38,7 @@ from playwright.async_api import Error as PlaywrightError
 from playwright.async_api import Page
 from playwright.async_api import TimeoutError as PlaywrightTimeoutError
 from playwright.async_api import ViewportSize, async_playwright
+from pydantic import SecretStr
 from sqlalchemy import Engine, create_engine, event, func, select
 from sqlalchemy.engine import URL, make_url
 from sqlalchemy.ext.asyncio import AsyncEngine, create_async_engine
@@ -191,6 +192,20 @@ def fingerprint_secret_key(monkeypatch: pytest.MonkeyPatch) -> str:
 
     monkeypatch.setattr(settings, "SECRET_KEY", FINGERPRINT_TEST_SECRET_KEY)
     return FINGERPRINT_TEST_SECRET_KEY
+
+
+@pytest.fixture
+def replace_secret_key(monkeypatch: pytest.MonkeyPatch) -> Callable[[], None]:
+    """Replace ``SECRET_KEY`` and keep its old value only for comparing stored digests."""
+
+    def _replace() -> None:
+        monkeypatch.setattr(settings, "PREVIOUS_DIGEST_SECRET", SecretStr(settings.SECRET_KEY))
+        monkeypatch.setattr(settings, "SECRET_KEY", "replaced-secret-key")
+        monkeypatch.setattr(settings, "API_ONLY_SIGNING_SECRET", SecretStr("api-only-signing-secret"))
+        monkeypatch.setattr(settings, "SHARED_SIGNING_SECRET", SecretStr("shared-signing-secret"))
+        monkeypatch.setattr(settings, "SIGN_WITH_SCOPED_SECRETS", True)
+
+    return _replace
 
 
 @pytest.fixture
