@@ -3348,6 +3348,7 @@ _CLOSED_CONNECTION_RECEIPT = DocumentFailureReceipt(
 )
 async def test_a_wait_behind_a_failed_redirected_document_carries_the_driver_receipt(wait_text: str) -> None:
     page = DocumentEventPage()
+    started_at = page.url
     recording = RecordingPage(page)
     error = await _submit_then_wait(
         page, recording, _redirect_to_a_closed_connection, wait_error=PlaywrightTimeoutError(wait_text)
@@ -3363,7 +3364,7 @@ async def test_a_wait_behind_a_failed_redirected_document_carries_the_driver_rec
     page.url = "https://app.fixture.test:8443/home#kept"
     (submit,) = recording._call_effects().values()
     assert [(request.method, request.existing_response.status) for request in submit.sent] == [("POST", 302)]
-    assert submit.moved_to == page.url
+    assert (submit.started_at, submit.moved_to) == (started_at, page.url)
 
 
 @pytest.mark.asyncio
