@@ -18,6 +18,8 @@ from skyvern.forge.sdk.browser_action_policy import (
     BrowserActionRequest,
     BrowserOrigin,
     ElementDestination,
+    EnforcementMode,
+    ExecutionOutcome,
     ObservationVerdict,
     ObservedElement,
     PageObservation,
@@ -36,6 +38,7 @@ from skyvern.forge.sdk.browser_action_policy import (
     declare_origin,
     declare_policy,
     hydrate_destination,
+    resolve_execution_outcome,
     with_resolved_target,
 )
 from skyvern.webeye.actions.action_types import ActionType
@@ -132,6 +135,7 @@ def build_request(
     omit_evidence: bool = False,
     authority: RuntimeOriginAuthority = FULL_AUTHORITY,
     destination: ElementDestination | None = None,
+    enforcement_mode: EnforcementMode | str = EnforcementMode.AUDIT_ONLY,
 ) -> BrowserActionRequest:
     if not omit_evidence and evidence is None:
         evidence = PageObservation(
@@ -153,6 +157,7 @@ def build_request(
         evidence=None if omit_evidence else evidence,
         request_epoch=request_epoch,
         protected_references=protected_references,
+        enforcement_mode=enforcement_mode,
     )
 
 
@@ -1124,6 +1129,60 @@ class TestDestinationHydration:
         rogue.action_type = "teleport"  # type: ignore[assignment]
         assert project_for(rogue).target.complete is False
         assert project_for(ClickAction(element_id="1", action_type=ActionType.GOTO_URL)).target.complete is False
+
+
+class TestEnforcementModeAndExecutionOutcome:
+    def test_enforce_mode_blocks_a_denied_decision(self) -> None:
+        decision = decide_browser_action(
+            build_request(ClickAction(element_id="1"), enforcement_mode=EnforcementMode.ENFORCE)
+        )
+        assert decision.outcome is PolicyOutcome.DENIED
+        assert decision.enforcement_mode is EnforcementMode.ENFORCE
+        assert decision.execution_outcome is ExecutionOutcome.BLOCKED
+        assert decision.advisory is False
+
+    def test_audit_only_mode_allows_execution_of_a_denied_decision(self) -> None:
+        decision = decide_browser_action(
+            build_request(ClickAction(element_id="1"), enforcement_mode=EnforcementMode.AUDIT_ONLY)
+        )
+        assert decision.outcome is PolicyOutcome.DENIED
+        assert decision.enforcement_mode is EnforcementMode.AUDIT_ONLY
+        assert decision.execution_outcome is ExecutionOutcome.ALLOWED
+        assert decision.advisory is True
+        assert decision.as_dict() == {
+            "enforcement_mode": "audit_only",
+            "policy_outcome": "denied",
+            "execution_outcome": "allowed",
+            "advisory": True,
+            "reasons": [reason.value for reason in decision.reasons],
+        }
+
+    def test_default_path_is_audit_only_and_allowed(self) -> None:
+        decision = decide_browser_action(build_request(GotoUrlAction(url=HOME)))
+        assert decision == PolicyDecision(outcome=PolicyOutcome.ALLOWED, reasons=())
+        assert decision.enforcement_mode is EnforcementMode.AUDIT_ONLY
+        assert decision.execution_outcome is ExecutionOutcome.ALLOWED
+        assert decision.advisory is False
+
+    def test_mode_synonyms_and_paused_outcome_are_supported(self) -> None:
+        assert EnforcementMode("informational") is EnforcementMode.AUDIT_ONLY
+        assert EnforcementMode("advisory") is EnforcementMode.AUDIT_ONLY
+        assert ExecutionOutcome("paused_for_user") is ExecutionOutcome.PAUSED
+        assert (
+            resolve_execution_outcome(
+                PolicyOutcome.DENIED,
+                EnforcementMode.ENFORCE,
+                paused=True,
+            )
+            is ExecutionOutcome.PAUSED
+        )
+        paused = PolicyDecision(
+            outcome=PolicyOutcome.DENIED,
+            enforcement_mode=EnforcementMode.ENFORCE,
+            execution_outcome=ExecutionOutcome.PAUSED,
+        )
+        assert paused.execution_outcome is ExecutionOutcome.PAUSED
+        assert paused.as_dict()["execution_outcome"] == "paused"
 
 
 class TestHappyPath:
