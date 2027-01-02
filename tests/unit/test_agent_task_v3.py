@@ -861,7 +861,7 @@ async def test_execute_task_v3_tells_an_extraction_block_it_only_reports(monkeyp
         data_extraction_goal="the license status",
     )
 
-    assert "This block only reads the page" in loop_mock.await_args.kwargs["goal"]
+    assert "Earlier blocks own navigating" in loop_mock.await_args.kwargs["goal"]
 
 
 @pytest.mark.asyncio

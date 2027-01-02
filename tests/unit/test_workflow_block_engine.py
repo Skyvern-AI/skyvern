@@ -988,7 +988,7 @@ async def test_branch_eval_synthetic_block_gets_no_extraction_report_framing(sco
     (block,) = captured
     now = datetime.now(UTC)
     task = make_task(now, make_organization(now), navigation_goal=None, data_extraction_goal=block.data_extraction_goal)
-    assert "This block only reads the page" not in render_block_context(task, block)
+    assert "Earlier blocks own navigating" not in render_block_context(task, block)
 
 
 @pytest.mark.asyncio

@@ -5991,6 +5991,21 @@ def test_perception_store_elides_superseded_handle_reads_and_names_them() -> Non
     shortened = [m["content"] for m in messages if m.get("role") == "tool"][:2]
     assert shortened == [f"{elided}\n{PAGE_TEXT_LINE}{row}", f"{elided}\n{EARLIER_PAGE_TEXTS_LINE}"]
 
+    # An extraction block answers with what it read: rows that are links stay until the budget is spent.
+    store, messages = _PerceptionStore(retain_chars_high=10_000, keeps_observes=True), []
+    for turn in range(1, 5):
+        page = f"url=https://portal.test/jobs title='Jobs'\n{PAGE_TEXT_LINE}'Page {turn}'\nref=7 a 'Job {turn} {'j' * 3_000}'"
+        _store_round(store, messages, turn, [("observe", "{}", page)])
+        store.compact(messages)
+        if turn == 3:
+            assert all(f"ref=7 a 'Job {n} " in messages[2 * n - 1]["content"] for n in (1, 2))
+    _store_round(store, messages, 5, [("observe", "{}", "url=https://portal.test/jobs title='Jobs'")])
+    _store_round(store, messages, 6, [])
+    store.compact(messages)
+    shown = [m["content"] for m in messages if m.get("role") == "tool"]
+    assert [f"Job {n} " in shown[n - 1] for n in range(1, 5)] == [False, False, False, True]
+    assert shown[0] == f"{elided}\n{PAGE_TEXT_LINE}'Page 1'"
+
 
 def test_perception_store_keeps_unread_latest_round() -> None:
     # A single turn can batch several perception calls; compaction runs before the model reads them, so
