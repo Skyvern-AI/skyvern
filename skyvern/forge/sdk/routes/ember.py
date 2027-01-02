@@ -336,6 +336,7 @@ from skyvern.forge.sdk.services.route_authorization import (
 )
 from skyvern.forge.sdk.streaming.user_control import mark_user_ever_controlled
 from skyvern.forge.sdk.workflow.authoring_yaml import runs_in_list_order, workflow_to_authoring_yaml
+from skyvern.forge.sdk.workflow.code_block_steps import derive_code_block_steps_in_yaml
 from skyvern.forge.sdk.workflow.exceptions import BaseWorkflowHTTPException
 from skyvern.forge.sdk.workflow.models.credential_release import normalize_extra_site_urls
 from skyvern.forge.sdk.workflow.models.parameter import WorkflowParameterSensitivity
@@ -1276,6 +1277,24 @@ def _inherited_settings(proposal: dict[str, Any]) -> dict[str, Any]:
     }
 
 
+def _offers_stored_draft(
+    stored: object, stored_yaml: str | None, offered: dict[str, Any], answered_yaml: str | None
+) -> bool:
+    return (
+        isinstance(stored, dict)
+        and (
+            stored_yaml == offered.get(EMBER_PROPOSAL_YAML_KEY)
+            # A rename saved since publication re-titles a turn that answered with the stored bytes;
+            # Accept resolves the rename.
+            or (stored_yaml is not None and stored_yaml == strip_ember_yaml_headers(answered_yaml))
+        )
+        and private_workflow_settings_from_proposal(stored) == private_workflow_settings_from_proposal(offered)
+        # The YAML can leave a sensitivity or a setting out, so equal bytes can still offer a different one.
+        and _input_sensitivities(stored) == _input_sensitivities(offered)
+        and _inherited_settings(stored) == _inherited_settings(offered)
+    )
+
+
 def _client_visible_proposal(proposal: dict[str, Any], stored: Workflow | None) -> dict[str, Any]:
     submitted = private_workflow_settings_from_proposal(proposal)
     private_settings = submitted_private_workflow_settings(stored.model_dump(mode="json")) if stored else {}
@@ -1439,19 +1458,8 @@ async def _persist_proposed_workflow_state(
                 if isinstance(chat.proposed_workflow, dict)
                 else None
             )
-            same_bytes = (
-                isinstance(chat.proposed_workflow, dict)
-                and (
-                    stored_yaml == proposed_workflow_data.get(EMBER_PROPOSAL_YAML_KEY)
-                    # A rename saved since publication re-titles a turn that answered with the stored bytes;
-                    # Accept resolves the rename.
-                    or (stored_yaml is not None and stored_yaml == strip_ember_yaml_headers(agent_result.workflow_yaml))
-                )
-                and private_workflow_settings_from_proposal(chat.proposed_workflow)
-                == private_workflow_settings_from_proposal(proposed_workflow_data)
-                # The YAML can leave a sensitivity or a setting out, so equal bytes can still offer a different one.
-                and _input_sensitivities(chat.proposed_workflow) == _input_sensitivities(proposed_workflow_data)
-                and _inherited_settings(chat.proposed_workflow) == _inherited_settings(proposed_workflow_data)
+            same_bytes = _offers_stored_draft(
+                chat.proposed_workflow, stored_yaml, proposed_workflow_data, agent_result.workflow_yaml
             )
             if same_bytes:
                 # Same candidate: keep the bytes publication stored and overlay only this turn's
@@ -1480,6 +1488,14 @@ async def _persist_proposed_workflow_state(
                         disposition=_proposal_disposition(agent_result),
                     )
                 else:
+                    # The turn's end writes each code block's outline into the YAML. That draft still runs the
+                    # same, so it keeps its test run.
+                    only_outlines_added = stored_yaml is not None and _offers_stored_draft(
+                        chat.proposed_workflow,
+                        derive_code_block_steps_in_yaml(stored_yaml),
+                        proposed_workflow_data,
+                        agent_result.workflow_yaml,
+                    )
                     # The turn's answer is a different workflow — a salvaged last-good shape after a
                     # later edit failed. That is a new candidate, not a marker update, so it takes a
                     # revision of its own; enriching would be refused for changing the bytes and
@@ -1505,6 +1521,7 @@ async def _persist_proposed_workflow_state(
                         disposition=_proposal_disposition(agent_result),
                         expected_owner_turn_id=agent_result.proposal_owner_turn_id,
                         expected_revision=agent_result.proposal_revision,
+                        keep_workflow_run=only_outlines_added,
                     )
                     republished = ember_proposal_metadata(updated_chat.proposed_workflow)
                     if republished is not None:
