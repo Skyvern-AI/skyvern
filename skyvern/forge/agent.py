@@ -5318,6 +5318,7 @@ class ForgeAgent:
                 target_action_reserve=target_action_reserve,
                 block_completion_judge=block_completion_judge,
                 code_typed_values=recovery_code_progress.typed_values if recovery_code_progress else (),
+                failed_block_code=recovery_code_progress.code if recovery_code_progress else "",
                 anthropic_cache_markers=uses_only_anthropic_models(llm_caller.llm_config),
             )
         finally:

@@ -229,6 +229,7 @@ ToolErrorClass = Literal[
     "failure_evidence_hold",
     "file_landed_hold",
     "justify_hold",
+    "block_code_hold",
     "canceled_during_finish",
     "download_candidate_hold",
     "download_save_failed",
@@ -1164,6 +1165,13 @@ _JUSTIFY_HOLD = (
 JUSTIFY_HOLD_MESSAGE = _JUSTIFY_HOLD.format(sources="the goal, its criteria or these instructions")
 _JUSTIFY_HOLD_WITH_SKILLS = _JUSTIFY_HOLD.format(sources="the goal, its criteria, these instructions or a loaded skill")
 _JUSTIFY_HOLD_SKIP = "queued after a finish that was held; read the hold above, then decide"
+BLOCK_CODE_HOLD_MESSAGE = (
+    "verdict held once: this block's output is what its code returns once the block's work is done, and you have not "
+    "seen that code yet (a record of what the block does and returns, not steps to perform; a value filled in from the "
+    "data shows as its {{{{ }}}} template):\n{code}\n"
+    "This code failed on this page before it ended, and you finished the block's work in its place. The output has the "
+    "keys that this code returns, beside any other key you were asked for. Finish again; that verdict will stand."
+)
 FILE_LANDED_HOLD_MESSAGE = (
     "verdict held once: these files landed in this block:\n{landed}\nFinish again; that verdict will stand."
 )
@@ -3255,6 +3263,7 @@ def make_finish_tool(
     late_request_lines: Callable[[], RequestAnswers | None] | None = None,
     late_dialogs: Callable[[], str] | None = None,
     extraction_requested: bool = False,
+    failed_block_code: str = "",
 ) -> ToolSpec:
     """`page_fingerprint` samples an opaque fingerprint of the page's rendered content (None when no
     page is available). A finish(completed) is deferred (bounded by `max_settle_deferrals`, then
@@ -3282,9 +3291,11 @@ def make_finish_tool(
     probe that fails reports nothing, and nothing is not evidence of pending, so it accepts rather
     than holding a run on probe flakiness.
 
-    `completion_gate` runs after every other completed-side gate, and only while the run has the turns and
-    action steps to act on a refusal; without them, or when the gate errors, the caller's post-loop check
-    decides. It refuses at most once per run, and a completed verdict the model sends after that stands.
+    `completion_gate` runs after every other completed-side gate but the block code's hold, and only while the run
+    has the turns and action steps to act on a refusal; without them, or when the gate errors, the caller's
+    post-loop check decides. It refuses at most once per run, and a completed verdict the model sends after that stands.
+
+    `failed_block_code` is shown once, on the first completed verdict that every gate above let through.
 
     `unseen_text` holds a completed verdict, on its own budget, while the page shows text no result the model read
     carried, or a result in the finish's own batch carried page text or download lines.
@@ -3336,6 +3347,7 @@ def make_finish_tool(
     file_landed_held = False
     copy_error_shown: str | None = None
     unseen_facts_checked = False
+    block_code_shown = False
     unsaved_held = False
     held_reason_key: str | None = None
     gate_refused = False
@@ -3550,6 +3562,7 @@ def make_finish_tool(
         nonlocal submission_hold_turn, submission_hold_message
         nonlocal retry_offered, retry_would_offer, retry_granted_on
         nonlocal justify_spent, held_reason_key, file_landed_held, copy_error_shown, unsaved_held, unseen_facts_checked
+        nonlocal block_code_shown
         status = args.get("status")
         if status not in ("completed", "failed", "terminated"):
             return ToolResult.error(
@@ -3854,6 +3867,16 @@ def make_finish_tool(
                 or not activity.final_turn_active
                 and (activity.turns_remaining is None or activity.turns_remaining > 0)
                 and (activity.tool_calls_remaining is None or activity.tool_calls_remaining > 0)
+            )
+
+        # The code comes this late because the same code in the goal made the model do finished steps again.
+        if status == "completed" and failed_block_code and not block_code_shown and _verdict_turn_left():
+            block_code_shown = True
+            LOG.info("taskv3 finish held to show the failed block's code", turn=activity.turn if activity else None)
+            return ToolResult.error(
+                BLOCK_CODE_HOLD_MESSAGE.format(code=failed_block_code),
+                {"stop_batch": _JUSTIFY_HOLD_SKIP},
+                error_class="block_code_hold",
             )
 
         async def _canceled_during_settle() -> bool:
