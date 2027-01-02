@@ -1,10 +1,12 @@
 import asyncio
+import hmac
 import time
 import weakref
-from collections.abc import Awaitable, Callable, Sequence
+from collections.abc import Awaitable, Sequence
 from dataclasses import dataclass
 from datetime import UTC, datetime
-from typing import Annotated
+from functools import partial
+from typing import Annotated, Any, Protocol
 
 import structlog
 from cachetools import TTLCache
@@ -34,6 +36,8 @@ from skyvern.forge.sdk.core.security import (
     api_key_hint,
     api_key_lookup_digest,
     decode_signed_token,
+    stored_api_key_lookup_digests,
+    unverified_jti_key_claims,
 )
 from skyvern.forge.sdk.db.agent_db import AgentDB
 from skyvern.forge.sdk.db.exceptions import is_connection_failure
@@ -732,16 +736,75 @@ def _api_key_expired(expires_at: datetime | None) -> bool:
     return expires_at <= datetime.now(UTC)
 
 
+class LookupDigestResolver(Protocol):
+    def __call__(
+        self, organization_id: str, lookup_digest: str, *, include_revoked: bool = False
+    ) -> Awaitable[OrganizationAuthToken | None]: ...
+
+
+def _lookup_digest_resolver(db: AgentDB, resolver: LookupDigestResolver | None) -> LookupDigestResolver:
+    return resolver or partial(app.AGENT_FUNCTION.resolve_api_key_by_lookup_digest, db)
+
+
 async def _resolve_api_key_by_lookup_digest(
-    x_api_key: str,
-    db: AgentDB,
-    organization_id: str,
-    resolver: Callable[[str, str], Awaitable[OrganizationAuthToken | None]] | None = None,
+    x_api_key: str, organization_id: str, resolver: LookupDigestResolver
 ) -> OrganizationAuthToken | None:
+    for lookup_digest in stored_api_key_lookup_digests(x_api_key):
+        token = await resolver(organization_id, lookup_digest)
+        if token is not None:
+            return token
+    return None
+
+
+@dataclass(frozen=True)
+class _ExactMatch:
+    """An HS256 API key with a jti, and the stored key that equals it, if there is one."""
+
+    claims: dict[str, Any]
+    stored: OrganizationAuthToken | None
+
+
+# A client that keeps sending a key we do not have costs one lookup per entry lifetime.
+_unknown_jti_keys: TTLCache = TTLCache(maxsize=4096, ttl=30)
+
+
+async def _find_exact_match(
+    x_api_key: str, token_types: Sequence[OrganizationAuthTokenType], resolver: LookupDigestResolver
+) -> _ExactMatch | None:
+    """Look up a key that may be accepted by an exact match. None when only its signature can decide."""
+    if settings.API_KEY_JTI_CHECK == "signature" or not x_api_key or OrganizationAuthTokenType.api not in token_types:
+        return None
+    claims = unverified_jti_key_claims(x_api_key)
+    if claims is None:
+        return None
     lookup_digest = api_key_lookup_digest(x_api_key)
-    if resolver is not None:
-        return await resolver(organization_id, lookup_digest)
-    return await app.AGENT_FUNCTION.resolve_api_key_by_lookup_digest(db, organization_id, lookup_digest)
+    if lookup_digest in _unknown_jti_keys:
+        return _ExactMatch(claims, None)
+    try:
+        stored = await resolver(claims["sub"], lookup_digest, include_revoked=True)
+    except Exception as exc:
+        if settings.API_KEY_JTI_CHECK == "exact_match":
+            raise
+        LOG.warning("Could not compare the two API key checks", error_type=type(exc).__name__)
+        return None
+    if stored is None or not hmac.compare_digest(stored.token, x_api_key):
+        _unknown_jti_keys[lookup_digest] = True
+        return _ExactMatch(claims, None)
+    return _ExactMatch(claims, stored)
+
+
+def _log_if_checks_disagree(exact_match: _ExactMatch | None, signed_key: OrganizationAuthToken | None) -> None:
+    if exact_match is None or settings.API_KEY_JTI_CHECK != "compare":
+        return
+    stored = exact_match.stored
+    if (stored and stored.valid) == (signed_key and signed_key.valid):
+        return
+    LOG.warning(
+        "The two API key checks disagree",
+        organization_id=exact_match.claims["sub"],
+        signature_check_token_id=signed_key.id if signed_key else None,
+        exact_match_token_id=stored.id if stored else None,
+    )
 
 
 async def revalidate_api_key_state(
@@ -763,6 +826,8 @@ async def revalidate_api_key_state(
 
 
 def _decode_token_before_cache(x_api_key: str) -> dict[str, object] | None:
+    if settings.API_KEY_JTI_CHECK == "exact_match" and (claims := unverified_jti_key_claims(x_api_key)) is not None:
+        return claims
     try:
         return decode_signed_token(x_api_key)
     except PyJWTError:
@@ -841,14 +906,21 @@ async def resolve_org_from_api_key(
     fern_language: str | None = None,
     *,
     allow_scoped_key: bool = False,
-    lookup_digest_resolver: Callable[[str, str], Awaitable[OrganizationAuthToken | None]] | None = None,
+    lookup_digest_resolver: LookupDigestResolver | None = None,
 ) -> ApiKeyValidationResult:
     """Decode and validate the API key against the database."""
     record_api_key_hint(x_api_key)
+    resolver = _lookup_digest_resolver(db, lookup_digest_resolver)
+    exact_match = await _find_exact_match(x_api_key, token_types, resolver)
+    accepted_match = exact_match if settings.API_KEY_JTI_CHECK == "exact_match" else None
+    if accepted_match is not None and accepted_match.stored is None:
+        set_request_auth_failure_reason(AuthFailureReason.not_found)
+        raise HTTPException(status_code=status.HTTP_403_FORBIDDEN, detail=_INVALID_API_KEY_DETAIL)
     try:
-        payload = decode_signed_token(x_api_key)
+        payload = accepted_match.claims if accepted_match is not None else decode_signed_token(x_api_key)
         api_key_data = TokenPayload(**payload)
     except (PyJWTError, ValidationError) as exc:
+        _log_if_checks_disagree(exact_match, None)
         set_request_auth_failure_reason(AuthFailureReason.invalid)
         try:
             if x_api_key is None:
@@ -884,17 +956,13 @@ async def resolve_org_from_api_key(
         LOG.warning("Organization not found", organization_id=api_key_data.sub)
         raise HTTPException(status_code=404, detail="Organization not found")
 
-    api_key_db_obj: OrganizationAuthToken | None = None
+    api_key_db_obj: OrganizationAuthToken | None = accepted_match.stored if accepted_match is not None else None
     if (
-        OrganizationAuthTokenType.api in token_types
+        api_key_db_obj is None
+        and OrganizationAuthTokenType.api in token_types
         and payload.get("token_type") != OrganizationAuthTokenType.ui_session.value
     ):
-        api_key_db_obj = await _resolve_api_key_by_lookup_digest(
-            x_api_key,
-            db,
-            organization.organization_id,
-            lookup_digest_resolver,
-        )
+        api_key_db_obj = await _resolve_api_key_by_lookup_digest(x_api_key, organization.organization_id, resolver)
     # Try token types in priority order and stop at the first valid match.
     if api_key_db_obj is None:
         for token_type in token_types:
@@ -906,6 +974,7 @@ async def resolve_org_from_api_key(
             )
             if api_key_db_obj:
                 break
+    _log_if_checks_disagree(exact_match, api_key_db_obj)
 
     if not api_key_db_obj:
         if generation is not None:

@@ -2752,7 +2752,7 @@ class AgentFunction:
         return APIKeyAuthProfile("full_org", None, True)
 
     async def resolve_api_key_by_lookup_digest(
-        self, db: AgentDB, organization_id: str, lookup_digest: str
+        self, db: AgentDB, organization_id: str, lookup_digest: str, *, include_revoked: bool = False
     ) -> OrganizationAuthToken | None:
         return None
 
