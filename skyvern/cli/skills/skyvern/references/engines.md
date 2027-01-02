@@ -7,7 +7,7 @@ doing a throwaway trial and do not want to keep the result.
 
 - The task spans multiple pages.
 - The user says `set this up`, `automate`, `workflow`, `reusable`, `repeat`, or `schedule`.
-- You want block-level observability, reruns, parameters, or cached scripts.
+- You want block-level observability, reruns, or parameters.
 - You expect to debug or hand the automation to someone else later.
 
 ## Prefer `skyvern_run_task`

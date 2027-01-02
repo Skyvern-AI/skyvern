@@ -11,8 +11,8 @@ from skyvern.exceptions import SkyvernException
 from skyvern.forge.sdk.event.factory import EventStrategyFactory
 from skyvern.webeye.actions import handler_utils
 from skyvern.webeye.browser_artifacts import BrowserArtifacts
-from skyvern.webeye.redacted_screen_mask import cover_typed_redacted_values
 from skyvern.webeye.scraper.scraped_page import ScrapedPage
+from skyvern.webeye.typed_logins import before_typing
 from skyvern.webeye.utils.dom import DomUtil
 
 LOG = structlog.get_logger()
@@ -57,13 +57,21 @@ class ComputerSurface(Protocol):
 
 
 class ComputerSurfaceError(Exception):
-    """A surface refused one call. `code` says why; `stops_run` means the run must send the surface nothing more, and
-    `reason`, when set, is the run's failure reason."""
+    """A surface refused one call. `code` says why, with the numbers in `facts`; `stops_run` means the run must send the
+    surface nothing more, and `reason`, when set, is the run's failure reason."""
 
-    def __init__(self, code: str, *, stops_run: bool = False, reason: str | None = None) -> None:
+    def __init__(
+        self,
+        code: str,
+        *,
+        stops_run: bool = False,
+        reason: str | None = None,
+        facts: dict[str, int] | None = None,
+    ) -> None:
         self.code = code
         self.stops_run = stops_run
         self.reason = reason
+        self.facts = facts or {}
         super().__init__(code)
 
     @property
@@ -92,8 +100,7 @@ class SurfaceBrowserState:
     browser_context = None
     browser_context_route_policy_url = None
     engine_selection = None
-    last_navigation_status = None
-    last_navigation_url = None
+    last_navigation_error = None
 
     def __init__(self, surface: ComputerSurface) -> None:
         self.surface = surface
@@ -105,7 +112,9 @@ class SurfaceBrowserState:
     async def get_working_page(self, *, prune_excess_pages: bool = True) -> None:
         return None
 
-    async def take_post_action_screenshot(self, scrolling_number: int, file_path: str | None = None) -> bytes:
+    async def take_post_action_screenshot(
+        self, scrolling_number: int, file_path: str | None = None, page: Page | None = None
+    ) -> bytes:
         return (await self.surface.get_frame()).screenshots[0]
 
     async def take_fullpage_screenshot(
@@ -194,7 +203,7 @@ class BrowserComputerSurface:
             raise ValueError(f"Invalid repeat value: {repeat}")
 
     async def type_text(self, text: str) -> None:
-        await cover_typed_redacted_values(self.page, None, text)
+        await before_typing(self.page, None, text)
         await EventStrategyFactory.type_text(self.page, None, text)
 
     async def key(self, keys: list[str], hold: bool = False, duration: float = 0, repeat: int = 1) -> None:

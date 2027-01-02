@@ -24,10 +24,12 @@ export function composerPlaceholder({
   skillsAvailable?: boolean;
 }): string {
   if (isDemonstrating) return "Add context Ember can't see…";
-  if (queuedPrompt === "add") return "Add to the queued message…";
-  if (queuedPrompt === "replace") return "Type to replace the queued message…";
+  // What is typed while a question is open answers it, and never joins the queue.
+  if (queuedPrompt && !latestTurnIsAsk)
+    return queuedPrompt === "add"
+      ? "Add to the queued message…"
+      : "Type to replace the queued message…";
   if (isLoading) return "Type to queue a message…";
-  if (isWaitingForLiveBrowser) return "Type a prompt to send when ready...";
   // While a question is pending the composer is the text field for the question on screen, so
   // it says so rather than inviting an unrelated new request.
   if (latestTurnIsAsk && detailPrompt) return detailPrompt;
@@ -37,7 +39,8 @@ export function composerPlaceholder({
       : askPartChoices === "unpicked"
         ? "Or type your own…"
         : "Type your answer…";
+  if (isWaitingForLiveBrowser) return "Type a prompt to send when ready...";
   return skillsAvailable
-    ? "Ask Ember to build or change your workflow, or type / for skills…"
-    : "Ask Ember to build or change your workflow…";
+    ? "Tell Ember what to do, or type / for skills…"
+    : "Tell Ember what to do";
 }

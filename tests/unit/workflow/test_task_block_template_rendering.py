@@ -709,14 +709,17 @@ def test_a_split_credential_in_a_json_payload_registers_only_its_own_value() -> 
     }
 
 
+@pytest.mark.parametrize("mask_secrets", [False, True])
 @pytest.mark.parametrize("also_a_secret_parameter", [False, True])
 def test_text_derived_from_a_login_username_reaches_the_model_unless_another_secret_holds_it(
-    also_a_secret_parameter: bool,
+    also_a_secret_parameter: bool, mask_secrets: bool
 ) -> None:
     username = "jdoe.user@example.com"
     ctx = _make_workflow_run_context({"mfa_email": username, "login": {"username": username, "password": _SECRET}})
     ctx.secrets.update({"placeholder_user": username, "placeholder_pass": _SECRET})
     ctx.login_identifier_secret_ids.add("placeholder_user")
+    if not mask_secrets:
+        ctx.username_secret_ids.add("placeholder_user")
     if also_a_secret_parameter:
         ctx.secrets["placeholder_param"] = username
     manager = WorkflowContextManager()
@@ -738,6 +741,31 @@ def test_text_derived_from_a_login_username_reaches_the_model_unless_another_sec
         assert redacted == f"First: {hidden}"
     else:
         assert redacted == f"First: j\nPick the matching option.\nLast: r\nCode {hidden} for {hidden}"
+
+
+@pytest.mark.parametrize("username", ["1832244", "jdoe", "jdoe.smith", "jdoe.smith1", "jdoe.smith12"])
+@pytest.mark.parametrize("secret", [_SECRET, "1234", "48213"])
+@pytest.mark.parametrize("username_first", [True, False])
+def test_an_output_keeps_text_made_from_a_username_and_hides_text_a_secret_is_mixed_into(
+    username: str, secret: str, username_first: bool
+) -> None:
+    """A PIN or password joined to a username in a template would become readable if the result counted as a username."""
+    ctx = _make_workflow_run_context({"option": f"Checking - {username}", "user": username, "secret": secret})
+    registered = [("placeholder_user", username), ("placeholder_pass", secret)]
+    ctx.secrets.update(registered if username_first else reversed(registered))
+    ctx.username_secret_ids.add("placeholder_user")
+    block = TaskBlock(label="sign_in", output_parameter=_make_output_parameter(), title="sign in")
+
+    def render(template: str) -> str:
+        return block.format_block_parameter_template_from_workflow_run_context(template, ctx)
+
+    readable = [render("{{ option }}"), render("{{ option|upper }}"), render("{{ option.encode().hex() }}")]
+    mixed = [render("{{ (user ~ ':' ~ secret).encode().hex() }}"), render("{{ (user ~ secret)|reverse }}")]
+    render("{{ user }}{{ secret }}")
+
+    assert ctx.mask_secrets_in_output(readable) == readable
+    assert ctx.mask_secrets_in_output(mixed) == ctx.mask_secrets_in_data(mixed)
+    assert not set(mixed) & set(ctx.mask_secrets_in_output(mixed))
 
 
 def test_rendering_a_secret_in_a_loop_registers_a_bounded_set_of_values() -> None:

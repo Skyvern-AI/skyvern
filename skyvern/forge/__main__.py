@@ -64,7 +64,9 @@ if __name__ == "__main__":
     from skyvern.forge.forge_app_initializer import _ensure_server_logging_configured
 
     _ensure_server_logging_configured()
-    analytics.capture("skyvern-oss-run-server")
+    # Cloud settings register later, inside the app factory, so read the distribution from the configured modules.
+    distribution = "cloud" if "cloud" in settings.ADDITIONAL_MODULES else settings.ANALYTICS_DISTRIBUTION
+    analytics.capture("skyvern-oss-run-server", {"skyvern_distribution": distribution})
     port = settings.PORT
     LOG.info("Agent server starting.", host="0.0.0.0", port=port)
     load_dotenv()

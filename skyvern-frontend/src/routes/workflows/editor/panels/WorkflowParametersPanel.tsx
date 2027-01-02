@@ -26,7 +26,11 @@ import {
   removeJinjaReferenceFromNodes,
   removeKeyFromNodesParameterKeys,
 } from "../workflowEditorUtils";
-import { renameParameterInNodes, replaceParameter } from "../parameterEdits";
+import {
+  removeParameter,
+  renameParameterInNodes,
+  replaceParameter,
+} from "../parameterEdits";
 import { ConfirmDialog } from "@/components/ui/confirm-dialog";
 import { AffectedBlocksNotice } from "../AffectedBlocksNotice";
 import { inputDeleteTarget } from "../jinjaReferences";
@@ -86,9 +90,7 @@ function WorkflowParametersPanel({ onMouseDownCapture }: Props) {
   const handleDeleteParameter = (parameter: ParametersState[number]) => {
     if (refuseMutationDuringYamlCommit()) return;
     const target = inputDeleteTarget(parameter);
-    setWorkflowParameters(
-      workflowParameters.filter((p) => p.key !== parameter.key),
-    );
+    setWorkflowParameters(removeParameter(workflowParameters, parameter.key));
     setHasChanges(true);
     setNodes((nodes) =>
       target.parameterKeys.reduce(

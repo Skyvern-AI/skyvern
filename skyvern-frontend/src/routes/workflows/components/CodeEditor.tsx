@@ -1,6 +1,6 @@
 import {
+  useWorkflowFieldsReadOnly,
   useWorkflowScopeId,
-  useWorkflowScopeReadOnly,
 } from "@/routes/workflows/editor/WorkflowScopeContext";
 import { useDeferredLockedEdit } from "@/hooks/useDeferredLockedEdit";
 import CodeMirror, { EditorView, type Extension } from "@uiw/react-codemirror";
@@ -62,7 +62,8 @@ type Props = {
    * Pass a stable (e.g. module-level) reference to avoid editor churn.
    */
   extraExtensions?: Extension[];
-} & Pick<React.HTMLAttributes<HTMLDivElement>, "aria-required">;
+} & Pick<React.ComponentProps<typeof CodeMirror>, "basicSetup"> &
+  Pick<React.HTMLAttributes<HTMLDivElement>, "aria-required">;
 
 const fullHeightExtension = EditorView.theme({
   "&": { height: "100%" },
@@ -98,7 +99,7 @@ function CodeEditorImpl({
   // undefined.
   const safeValue = value ?? "";
   const workflowId = useWorkflowScopeId();
-  const scopeReadOnly = useWorkflowScopeReadOnly();
+  const scopeReadOnly = useWorkflowFieldsReadOnly();
   const {
     value: internalValue,
     onChange: handleChange,

@@ -78,6 +78,7 @@ async def test_run_detail_returns_run_when_parent_workflow_soft_deleted(
             browser_sessions=SimpleNamespace(
                 get_persistent_browser_session_by_runnable_id=get_browser_session_mock,
             ),
+            workflow_runs=SimpleNamespace(has_marked_input_above=AsyncMock(return_value=False)),
         ),
     )
 

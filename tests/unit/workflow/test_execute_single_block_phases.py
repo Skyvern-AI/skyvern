@@ -56,7 +56,6 @@ from skyvern.webeye.actions.actions import Action
 from skyvern.webeye.browser_artifacts import BrowserArtifacts
 from skyvern.webeye.real_browser_manager import RealBrowserManager
 from tests.unit._task_block_fakes import lost_browser_state, run_bound_browser_state
-from tests.unit.fake_workflow_run_context import FakeWorkflowRunContext
 from tests.unit.scoped_asyncio import ScopedAsyncio
 
 
@@ -1299,14 +1298,14 @@ async def test_login_block_does_not_clobber_explicit_override(
 
 
 @pytest.mark.asyncio
-async def test_adaptive_caching_script_failure_records_and_updates_fallback_episode(
+async def test_adaptive_caching_script_failure_falls_back_to_the_agent(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     service = WorkflowService()
     block = _navigation_block("cached_nav")
     monkeypatch.setattr(NavigationBlock, "_apply_workflow_system_prompt", lambda self, ctx: None)
     # Script code runs cleanly ("1 + 1") but the recorded block failed, so the
-    # method resets the result and records a fallback episode before AI retry.
+    # method resets the result before the AI retry.
     failed_row = SimpleNamespace(
         label="cached_nav",
         created_at=datetime.now(UTC),
@@ -1316,8 +1315,6 @@ async def test_adaptive_caching_script_failure_records_and_updates_fallback_epis
         workflow_run_block_id="wrb_script_1",
     )
     monkeypatch.setattr(app.DATABASE.observer, "get_workflow_run_blocks", AsyncMock(return_value=[failed_row]))
-    record_episode = AsyncMock(return_value=("ep_1", None))
-    monkeypatch.setattr(WorkflowService, "_record_fallback_episode", record_episode)
     monkeypatch.setattr(WorkflowService, "_mark_script_fallback_triggered", AsyncMock())
     ai_result = BlockResult(
         success=True,
@@ -1325,8 +1322,6 @@ async def test_adaptive_caching_script_failure_records_and_updates_fallback_epis
         status=BlockStatus.completed,
     )
     monkeypatch.setattr(NavigationBlock, "execute_safe", AsyncMock(return_value=ai_result))
-    update_episode = AsyncMock()
-    monkeypatch.setattr(app.DATABASE.scripts, "update_fallback_episode", update_episode)
 
     _, _, block_result, should_stop, _ = await _run_single_block(
         service,
@@ -1337,77 +1332,8 @@ async def test_adaptive_caching_script_failure_records_and_updates_fallback_epis
         loaded_script_module=SimpleNamespace(),
     )
 
-    record_episode.assert_awaited_once()
-    assert record_episode.await_args.kwargs["error_message"].startswith("Script completed but block failed:")
-    update_episode.assert_awaited_once()
-    assert update_episode.await_args.kwargs["episode_id"] == "ep_1"
-    assert update_episode.await_args.kwargs["fallback_succeeded"] is True
     assert block_result is ai_result
     assert should_stop is False
-
-
-@pytest.mark.asyncio
-@pytest.mark.parametrize(
-    ("first_expression", "plan", "branch_taken", "records_episode"),
-    [
-        pytest.param("{{ plan == 'pro' }}", "pro", "paid", True, id="branch_matched"),
-        pytest.param("{{ plan == 'pro' }}", "basic", "free", True, id="every_condition_false_takes_default"),
-        pytest.param("{{ plan == 'pro' || plan == 'team' }}", "basic", "free", False, id="errored_takes_default"),
-        pytest.param("{{ plan == 'pro' || plan == 'team' }}", "trial", "trial", False, id="errored_then_later_match"),
-    ],
-)
-async def test_conditional_episode_is_recorded_only_when_every_walked_branch_was_evaluated(
-    monkeypatch: pytest.MonkeyPatch,
-    first_expression: str,
-    plan: str,
-    branch_taken: str,
-    records_episode: bool,
-) -> None:
-    block = ConditionalBlock(
-        label="cond",
-        output_parameter=_output_parameter("cond_output"),
-        branch_conditions=[
-            BranchCondition(criteria=JinjaBranchCriteria(expression=first_expression), next_block_label="paid"),
-            BranchCondition(criteria=JinjaBranchCriteria(expression="{{ plan == 'trial' }}"), next_block_label="trial"),
-            BranchCondition(is_default=True, next_block_label="free"),
-        ],
-    )
-    # The block itself runs, so the episode gate is exercised against the output a real evaluation writes.
-    _wire_real_execute_safe(monkeypatch, [WorkflowRunStatus.running])
-    monkeypatch.setattr(
-        app.WORKFLOW_CONTEXT_MANAGER,
-        "get_workflow_run_context",
-        MagicMock(return_value=FakeWorkflowRunContext(values={"plan": plan})),
-    )
-    monkeypatch.setattr(ConditionalBlock, "record_output_parameter_value", AsyncMock())
-    monkeypatch.setattr(WorkflowService, "_mark_script_fallback_triggered", AsyncMock())
-    create_episode = AsyncMock(return_value=SimpleNamespace(episode_id="cep_1"))
-    update_episode = AsyncMock()
-    monkeypatch.setattr(app.DATABASE.scripts, "create_fallback_episode", create_episode)
-    monkeypatch.setattr(app.DATABASE.scripts, "update_fallback_episode", update_episode)
-
-    _, _, block_result, should_stop, branch_metadata = await _run_single_block(
-        WorkflowService(),
-        block,
-        workflow=_adaptive_workflow(),
-        is_script_run=True,
-        script_blocks_by_label={"cond": _script_block("cond", "True", requires_agent=True)},
-    )
-
-    # Every case routes and reports completed, including the two whose first branch could not be evaluated.
-    assert block_result is not None
-    assert block_result.status == BlockStatus.completed
-    assert branch_metadata is not None
-    assert branch_metadata["branch_taken"] == branch_taken
-    assert should_stop is False
-    if records_episode:
-        create_episode.assert_awaited_once()
-        assert create_episode.await_args.kwargs["fallback_type"] == "conditional_agent"
-        assert create_episode.await_args.kwargs["agent_actions"]["branch_taken"] == branch_taken
-        update_episode.assert_awaited_once_with(episode_id="cep_1", organization_id="org_test", fallback_succeeded=True)
-    else:
-        create_episode.assert_not_awaited()
-        update_episode.assert_not_awaited()
 
 
 @pytest.mark.asyncio

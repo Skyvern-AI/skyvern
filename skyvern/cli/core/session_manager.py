@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import asyncio
 import itertools
+import os
 import re
 import secrets
 import time
@@ -15,17 +16,19 @@ from urllib.parse import urlsplit
 
 import httpx
 import structlog
+from pydantic import AnyUrl, ValidationError
 
 from skyvern.browser_extension.runtime import BrowserExtensionRuntime
 from skyvern.client.core.api_error import ApiError
 from skyvern.config import settings
-from skyvern.exceptions import get_user_facing_exception_message, is_stalled_attach_handshake
+from skyvern.exceptions import BlockedHost, get_user_facing_exception_message, is_stalled_attach_handshake
 from skyvern.webeye.browser_errors import is_context_lost_message, is_target_closed_message
 
 from .api_key_hash import hash_api_key_for_cache
 from .client import get_active_api_key, get_skyvern, has_api_key_override, is_standalone_http_server
 from .ember_sessions import registered_ember_session, unregister_ember_session
 from .result import BrowserContext, ErrorCode, count_browser_attach, make_error
+from .session_tabs import SessionTabs
 from .trajectory_store import delete_session_trajectories
 
 LOG = structlog.get_logger(__name__)
@@ -36,6 +39,7 @@ _TAB_RECONNECT_ADOPTION_TIMEOUT_SECONDS = 10.0
 if TYPE_CHECKING:
     from playwright.async_api import Frame, Page, Playwright, Request
 
+    from skyvern.library.skyvern import Skyvern
     from skyvern.library.skyvern_browser import SkyvernBrowser
     from skyvern.library.skyvern_browser_page import SkyvernBrowserPage
     from skyvern.webeye.browser_engine import EngineFrame
@@ -126,8 +130,11 @@ class SessionState:
     _har_entries: deque[dict[str, Any]] = field(default_factory=lambda: deque(maxlen=5000))
     # -- Active page tracking (tab management) --
     # True only when a caller retains this state beyond one tool call (stdio/global session,
-    # organization registry, copilot registry); tab switch/close/wait_for_new refuse otherwise.
+    # organization registry, copilot registry). Otherwise tab wait_for_new refuses, and so do
+    # tab switch/close without stored_tabs.
     tab_state_persists: bool = False
+    # Set for a stateless call on a cloud browser session.
+    stored_tabs: SessionTabs | None = None
     _active_page: Page | None = None
     _implicit_page: Page | None = None
     selection_lost: bool = False
@@ -176,6 +183,7 @@ class StatelessCallEndedError(RuntimeError):
 class _CallConnections:
     """What one stateless tool call holds: the CDP connections it opened and its leases on shared drivers."""
 
+    states: list[SessionState] = field(default_factory=list)
     browsers: list[SkyvernBrowser] = field(default_factory=list)
     leases: list[HostedDriver] = field(default_factory=list)
     ended: bool = False
@@ -500,6 +508,11 @@ def request_session_scope(organization_id: str) -> Iterator[None]:
         _current_organization_id.reset(organization_token)
 
 
+def session_organization_id() -> str | None:
+    owner = _current_organization_id.get()
+    return owner.partition("/")[0] if owner else None  # A scoped API key's owner is "<organization>/<key>".
+
+
 @asynccontextmanager
 async def scoped_session(state: SessionState) -> AsyncIterator[None]:
     """Temporarily push a SessionState into ContextVar scope.
@@ -544,6 +557,21 @@ def _own_call_connection(browser: SkyvernBrowser) -> None:
         owned.browsers.append(browser)
 
 
+async def _restore_call_tabs(state: SessionState, session_id: str) -> None:
+    owned = _call_connections.get()
+    if owned is not None:
+        state.stored_tabs = SessionTabs(session_id, session_organization_id())
+        owned.states.append(state)
+        await state.stored_tabs.restore(state)
+
+
+async def start_next_run_in(page: SkyvernBrowserPage) -> None:
+    """Let the run that a tool is about to start work in the tab of this call."""
+    tabs = get_current_session().stored_tabs
+    if tabs is not None:
+        await tabs.start_next_run_in(tabs.id_of(page.page))
+
+
 async def stateless_call_playwright(driver: HostedDriver) -> Playwright:
     """``driver``'s Playwright, leased by the current stateless tool call until its connections are released."""
     owned = _call_connections.get()
@@ -586,6 +614,9 @@ async def _disconnect_call_connection(browser: SkyvernBrowser) -> None:
 
 async def _release_call_connections(owned: _CallConnections) -> None:
     try:
+        for state in owned.states:
+            if state.stored_tabs is not None:
+                await state.stored_tabs.save(state)
         if owned.browsers:
             disconnects = [asyncio.create_task(_disconnect_call_connection(browser)) for browser in owned.browsers]
             _, pending = await asyncio.wait(disconnects, timeout=_CALL_CONNECTION_DISCONNECT_TIMEOUT_SECONDS)
@@ -793,6 +824,9 @@ async def resolve_browser(
             set_current_session(registered)
             return registered.browser, registered.context
 
+    if session_id and not re.fullmatch(r"pbs_[A-Za-z0-9_]+", session_id):
+        raise BrowserSessionNotFoundError(session_id)
+
     browser: SkyvernBrowser | None = None
     # Rollback may only end a browser session this call created. On the attach paths the session
     # belongs to the caller, so a failure there must drop our CDP connection and nothing else.
@@ -806,7 +840,9 @@ async def resolve_browser(
                 session_id=session_id,
                 can_access_localhost=_explicit_cloud_session_can_access_localhost(),
             )
-            set_current_session(SessionState(browser=browser, context=ctx, api_key_hash=active_api_key_hash))
+            state = SessionState(browser=browser, context=ctx, api_key_hash=active_api_key_hash)
+            set_current_session(state)
+            await _restore_call_tabs(state, session_id)
             return browser, ctx
 
         if extension_runtime is not None:
@@ -817,7 +853,10 @@ async def resolve_browser(
             return browser, ctx
 
         if cdp_url:
-            browser = await skyvern.connect_to_browser_over_cdp(cdp_url)
+            if settings.ENABLE_URL_VALIDATION and cdp_url != configured_cdp_url():
+                browser = await _connect_to_checked_address(skyvern, cdp_url)
+            else:
+                browser = await skyvern.connect_to_browser_over_cdp(cdp_url)
             _own_call_connection(browser)
             ctx = BrowserContext(mode="cdp", cdp_url=cdp_url)
             set_current_session(SessionState(browser=browser, context=ctx, api_key_hash=active_api_key_hash))
@@ -841,6 +880,9 @@ async def resolve_browser(
             )
             set_current_session(SessionState(browser=browser, context=ctx, api_key_hash=active_api_key_hash))
             return browser, ctx
+    except CdpHostBlockedError:
+        # Nothing was connected, so the current session stays.
+        raise
     except Exception as exc:
         if browser is not None:
             try:
@@ -873,6 +915,30 @@ async def resolve_browser(
             return healed
 
     raise BrowserNotAvailableError()
+
+
+def configured_cdp_url() -> str | None:
+    """The address of the browser that the server's own settings name, or None when they name none."""
+    if os.environ.get("BROWSER_TYPE") != "cdp-connect":
+        return None
+    return os.environ.get("BROWSER_REMOTE_DEBUGGING_URL", "http://127.0.0.1:9222")
+
+
+async def _connect_to_checked_address(skyvern: Skyvern, cdp_url: str) -> SkyvernBrowser:
+    try:
+        # AnyUrl reads an address as the browser driver does; urllib reads a backslash in it differently.
+        address = AnyUrl(cdp_url)
+    except ValidationError as exc:
+        raise CdpHostBlockedError("Invalid url: malformed.") from exc
+    if address.scheme not in _CDP_URL_SCHEMES:
+        raise CdpHostBlockedError("Invalid url: malformed.")
+    try:
+        return await skyvern._connect_to_browser_over_cdp(cdp_url, address_to_check=str(address))
+    except BlockedHost as exc:
+        raise CdpHostBlockedError(str(exc)) from exc
+    except Exception as exc:
+        LOG.warning("Browser session connection failed", cdp_host=address.host, error_type=type(exc).__name__)
+        raise BrowserSessionConnectionError(f"connect_over_cdp: {exc!r}") from exc
 
 
 async def _reconnect_extension_session(
@@ -1346,6 +1412,10 @@ class CdpUrlNotAllowedError(BrowserNotAvailableError):
     """The hosted MCP server attaches only to the caller's own Skyvern browser sessions."""
 
 
+class CdpHostBlockedError(CdpUrlNotAllowedError):
+    """The address check does not allow the host of the browser address."""
+
+
 class BrowserSessionNotFoundError(BrowserNotAvailableError):
     def __init__(self, session_id: str) -> None:
         super().__init__(session_id)
@@ -1429,6 +1499,8 @@ def _wrap_browser_connection_failure(exc: Exception) -> BrowserSessionConnection
 
 
 def no_browser_error(exc: BrowserNotAvailableError | None = None) -> dict[str, Any]:
+    if isinstance(exc, CdpHostBlockedError):
+        return make_error(ErrorCode.INVALID_INPUT, str(exc), "Use a public browser address")
     if isinstance(exc, CdpUrlNotAllowedError):
         return make_error(
             ErrorCode.INVALID_INPUT,

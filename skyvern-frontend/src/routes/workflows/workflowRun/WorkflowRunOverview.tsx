@@ -98,7 +98,7 @@ function WorkflowRunOverviewAttempt() {
     return (
       <AspectRatio ratio={16 / 9}>
         <div className="flex h-full items-center justify-center">
-          Retry pending. The browser reconnects when the next attempt starts.
+          Retry pending. The live view reconnects when the next attempt starts.
         </div>
       </AspectRatio>
     );

@@ -19,7 +19,7 @@ export type IntegrationState =
 export type IntegrationAccountsStatus = {
   id: string;
   state: IntegrationState;
-  connectVia: "broker" | "native" | null;
+  connectVia: "native" | null;
   accounts: Array<{ state: string }>;
 };
 

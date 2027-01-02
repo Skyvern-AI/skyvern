@@ -16,8 +16,8 @@ from skyvern.forge.sdk.integrations.google.client import (
     error_from_response,
     is_rate_limit_refusal,
 )
-from skyvern.forge.sdk.integrations.http import compute_backoff
-from skyvern.services.email.response_limits import EMAIL_MAX_RESPONSE_BYTES, ResponseTooLargeError, get_capped
+from skyvern.forge.sdk.integrations.http import ResponseTooLargeError, compute_backoff
+from skyvern.services.email.response_limits import EMAIL_MAX_RESPONSE_BYTES, get_capped
 
 GMAIL_API_BASE = "https://gmail.googleapis.com/gmail/v1"
 GMAIL_RATE_LIMIT_REASONS = RATE_LIMIT_REASONS
@@ -34,10 +34,10 @@ def _as_utc(value: datetime) -> datetime:
     return value.replace(tzinfo=timezone.utc) if value.tzinfo is None else value.astimezone(timezone.utc)
 
 
-def _newer_than_query(created_after: datetime | None) -> str:
+def _newer_than_query(created_after: datetime | None, now: datetime | None = None) -> str:
     if not created_after:
         return "newer_than:1d"
-    seconds = max(1, (datetime.now(timezone.utc) - _as_utc(created_after)).total_seconds())
+    seconds = max(1, ((now or datetime.now(timezone.utc)) - _as_utc(created_after)).total_seconds())
     days = max(1, ceil(seconds / 86_400))
     return f"newer_than:{days}d"
 
@@ -62,9 +62,9 @@ def matching_label_id(labels: Mapping[str, object], label: str) -> str | None:
     )
 
 
-def received_after_query(received_after: datetime) -> str:
+def received_after_query(received_after: datetime, now: datetime | None = None) -> str:
     """newer_than: in whole days plus after: in epoch seconds; callers still drop by internalDate."""
-    return f"{_newer_than_query(received_after)} after:{int(_as_utc(received_after).timestamp()) - 1}"
+    return f"{_newer_than_query(received_after, now)} after:{int(_as_utc(received_after).timestamp()) - 1}"
 
 
 def raw_message_passes(raw: Mapping[str, Any], *, skip_label_id: str | None, received_after: datetime | None) -> bool:
@@ -130,6 +130,9 @@ async def get_json(
             status=413, code="message_too_large", message="Gmail response exceeded the read size limit"
         ) from None
     if response.is_success:
+        # Gmail answers 204 without a body when a message search selects fields and nothing matches.
+        if response.status_code == 204 and url == f"{GMAIL_API_BASE}/users/me/messages":
+            return {}
         return response.json() or {}
 
     raise error_from_response(
@@ -228,11 +231,9 @@ def body_text(decoded: str, mime_type: str) -> str:
     if mime_type != "text/html":
         return decoded
 
-    from bs4 import BeautifulSoup
-
     from skyvern.forge.sdk.api.email import _plain_text
 
-    return _plain_text(BeautifulSoup(decoded, "html.parser")).strip()
+    return _plain_text(decoded).strip()
 
 
 def payload_text(payload: dict[str, Any]) -> list[str]:

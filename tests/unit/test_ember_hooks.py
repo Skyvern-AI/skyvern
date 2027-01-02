@@ -394,6 +394,14 @@ async def test_on_tool_end_list_integrations_keeps_the_sheets_connections_a_flat
         credential.id for credential in google_credentials if credential.state == "active"
     } | {"msoac_1"}
 
+    # Asking for one entry's schemas keeps the accounts the whole list showed.
+    listed = listed_connection_ids(ctx.tool_activity)
+    one = await _list_integrations({"integration_id": "google_sheets"}, ctx)
+    await EmberRunHooks(ctx).on_tool_end(_UNUSED, _UNUSED, fake_tool("list_integrations"), json.dumps(one))
+    assert [entry["id"] for entry in one["data"]["integrations"]] == ["google_sheets"]
+    assert all(action["inputs"] for action in one["data"]["integrations"][0]["actions"])
+    assert listed_connection_ids(ctx.tool_activity) == listed
+
 
 @pytest.mark.asyncio
 async def test_on_tool_end_exact_credential_preserves_identity_for_structured_context() -> None:
@@ -664,6 +672,7 @@ class TestMCPFailedStepLoopDetection:
         initial_flow_evidence = [{"step": 1, "evidence": {"source_tool": "existing"}}]
         initial_pending_observation = SimpleNamespace(tool_name="click", url="https://existing")
         ctx = SimpleNamespace(
+            api_key="sk-test",
             organization_id="o_test",
             workflow_permanent_id="wpid_test",
             browser_session_continuity_generation=0,
@@ -1088,13 +1097,6 @@ class TestNewToolOverlayConfigs:
         assert overlay.requires_browser is True
         assert overlay.post_hook is not None
 
-    def test_console_messages_overlay(self) -> None:
-        from skyvern.forge.sdk.ember.tools import _build_skyvern_mcp_overlays
-
-        overlay = _build_skyvern_mcp_overlays()["console_messages"]
-        assert overlay.hide_params == frozenset({"session_id", "cdp_url"})
-        assert overlay.requires_browser is True
-
     def test_tab_control_overlays_wire_their_pre_hooks(self) -> None:
         from skyvern.forge.sdk.ember.tools import _build_skyvern_mcp_overlays
 
@@ -1190,6 +1192,7 @@ class TestNewToolSummaries:
     def test_press_key_summary(self) -> None:
         result = {"ok": True, "data": {"key": "Enter"}}
         assert "Enter" in self._summarize("press_key", result)
+        assert self._summarize("press_key", {"ok": True, "data": {"key": "h"}}) == "Pressed a character"
 
 
 class TestObservationToolsSet:

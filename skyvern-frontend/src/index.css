@@ -156,3 +156,95 @@ body,
   -moz-user-select: none !important;
   -ms-user-select: none !important;
 }
+
+/* Phone width: a dropdown menu opens as a sheet from the bottom edge. Its
+   wrapper fills the screen as the backdrop, so a tap outside closes the menu
+   and does not reach the page. */
+@media not all and (min-width: 768px) {
+  [data-radix-popper-content-wrapper]:has(> [role="menu"]) {
+    position: fixed !important;
+    inset: 0 !important;
+    transform: none !important;
+    min-width: 0 !important;
+    display: flex;
+    flex-direction: column;
+    justify-content: flex-end;
+    background: rgb(0 0 0 / 0.6);
+    touch-action: none;
+  }
+  /* A submenu is a second sheet over its parent menu. */
+  [role="menu"] [data-radix-popper-content-wrapper]:has(> [role="menu"]) {
+    background: rgb(0 0 0 / 0.4);
+  }
+  [data-radix-popper-content-wrapper] > [role="menu"] {
+    width: 100% !important;
+    max-width: none !important;
+    max-height: 75dvh !important;
+    overflow-y: auto;
+    overscroll-behavior: contain;
+    border-radius: 1rem 1rem 0 0;
+    border-width: 1px 0 0;
+    padding: 0.375rem 0.5rem max(0.75rem, env(safe-area-inset-bottom));
+  }
+  /* The second animation blocks the menu for a moment: the click that a tap
+     sends after the menu opened must not choose the item that slid in under
+     the finger. */
+  [data-radix-popper-content-wrapper] > [role="menu"][data-state="open"] {
+    animation:
+      phone-sheet-in 180ms cubic-bezier(0.32, 0.72, 0, 1),
+      phone-sheet-arm 500ms linear !important;
+  }
+  [data-radix-popper-content-wrapper] > [role="menu"][data-state="closed"] {
+    animation: phone-sheet-out 140ms ease-in !important;
+  }
+  @media (prefers-reduced-motion: reduce) {
+    [data-radix-popper-content-wrapper] > [role="menu"][data-state="open"] {
+      animation: phone-sheet-arm 500ms linear !important;
+    }
+    [data-radix-popper-content-wrapper] > [role="menu"][data-state="closed"] {
+      animation: none !important;
+    }
+  }
+  [data-radix-popper-content-wrapper] > [role="menu"]::before {
+    content: "";
+    display: block;
+    width: 2.25rem;
+    height: 0.25rem;
+    margin: 0.25rem auto 0.5rem;
+    border-radius: 9999px;
+    background: hsl(var(--muted-foreground) / 0.4);
+  }
+  [data-radix-popper-content-wrapper] > [role="menu"] [role^="menuitem"] {
+    min-height: 2.75rem;
+    border-radius: 0.5rem;
+    font-size: 1rem;
+    line-height: 1.5rem;
+  }
+  [data-radix-popper-content-wrapper]
+    > [role="menu"]
+    [role="menuitem"]:not([class*="pl-8"]) {
+    padding-left: 0.75rem;
+    padding-right: 0.75rem;
+  }
+}
+
+@keyframes phone-sheet-arm {
+  from {
+    pointer-events: none;
+  }
+}
+
+@keyframes phone-sheet-out {
+  to {
+    transform: translateY(100%);
+  }
+}
+
+@keyframes phone-sheet-in {
+  from {
+    transform: translateY(100%);
+  }
+  to {
+    transform: translateY(0);
+  }
+}

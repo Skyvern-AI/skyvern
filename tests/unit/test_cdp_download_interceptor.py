@@ -9,6 +9,7 @@ import json
 import threading
 import weakref
 import zipfile
+from collections import Counter
 from pathlib import Path
 from typing import Any
 from unittest.mock import ANY, AsyncMock, MagicMock, call, patch
@@ -2970,20 +2971,22 @@ class TestBlobDownloadCapture:
         assert names == ["invoice.pdf", "prior.pdf"]
 
     @pytest.mark.asyncio
-    async def test_blob_replay_dedupes_identical_and_reports_different(self, tmp_path: Path) -> None:
-        """A byte-identical re-emitted blob dedupes without re-adding its URL, while a same-name different blob still fails closed and is reported."""
+    async def test_blob_replay_dedupes_identical_and_numbers_different(self, tmp_path: Path) -> None:
+        """A byte-identical re-emitted blob adds no file, a different one of the same name gets a numbered file that its repeats resolve to, and bytes that contradict the type are reported."""
         interceptor = _make_interceptor(output_dir=str(tmp_path))
         interceptor._browser_context = self._context()
         payload = b"%PDF-1.4 blob-sink-invoice bytes"
+        other = b"%PDF-1.4 another invoice, same name"
 
-        async def replay(url: str) -> None:
-            await interceptor._handle_browser_download({"url": url, "suggestedFilename": "report.pdf"})
+        async def replay(url: str, guid: str = "") -> None:
+            await interceptor._handle_browser_download({"url": url, "suggestedFilename": "report.pdf", "guid": guid})
 
         read = AsyncMock(
             side_effect=[
                 self._blob_result(payload, "application/pdf"),
                 self._blob_result(payload, "application/pdf"),
-                self._blob_result(b"a different blob, same name", "application/pdf"),
+                self._blob_result(other, "application/pdf"),
+                self._blob_result(b"not a PDF, same name", "application/pdf"),
             ]
         )
         with patch(self._READ_BLOB, new=read):
@@ -3001,10 +3004,18 @@ class TestBlobDownloadCapture:
             assert interceptor._downloaded_urls == {"blob:https://example.com/one"}
 
             await replay("blob:https://example.com/three")  # genuinely different bytes, same name
+            await replay("blob:https://example.com/three", guid="repeat")
+            assert interceptor.consume_unsolicited_download_error() is None
+            assert interceptor.saved_browser_download("repeat") == tmp_path / "report (1).pdf"
+
+            await replay("blob:https://example.com/four")
         genuine = interceptor.consume_unsolicited_download_error()
         assert genuine is not None
         assert genuine["error_code"] == "BROWSER_DOWNLOAD_PARTIAL_FAILURE"
-        assert (tmp_path / "report.pdf").read_bytes() == payload
+        assert {path.name: path.read_bytes() for path in tmp_path.iterdir()} == {
+            "report.pdf": payload,
+            "report (1).pdf": other,
+        }
 
     @pytest.mark.asyncio
     async def test_blob_dedupe_rejects_a_stale_scope_queued_event(self, tmp_path: Path) -> None:
@@ -3026,58 +3037,99 @@ class TestBlobDownloadCapture:
         assert (tmp_path / "report.pdf").read_bytes() == payload
 
     @pytest.mark.asyncio
-    async def test_blob_download_no_context_is_noop(self, tmp_path: Path) -> None:
+    @pytest.mark.parametrize(
+        ("steps", "files", "repeats"),
+        [
+            pytest.param(["response", "event"], ["report.pdf"], {}, id="one-click-seen-twice"),
+            pytest.param(["response", "event"] * 3, ["report.pdf"] * 3, {"report.pdf": 2}, id="third-click"),
+            pytest.param(["failed_response", "event"], [None], {}, id="skipped-after-a-failed-capture"),
+            pytest.param(
+                ["response", "event", "failed_response", "event"], ["report.pdf", None], {}, id="later-capture-failed"
+            ),
+            pytest.param(["response", "event", "event"], ["report.pdf", None], {}, id="one-capture-is-one-download"),
+            pytest.param(["response", "blob"], ["report.pdf"], {}, id="one-click-seen-at-two-addresses"),
+            pytest.param(
+                ["response", "blob"] * 2, ["report.pdf"] * 2, {"report.pdf": 1}, id="second-click-at-two-addresses"
+            ),
+            pytest.param(["blob", "blob"], ["report.pdf"] * 2, {"report.pdf": 1}, id="same-blob"),
+            pytest.param(["blob", "blob_renamed"], ["report.pdf", None], {}, id="same-blob-under-another-name"),
+            pytest.param(["blob", "fresh_blob"], ["report.pdf"] * 2, {"report.pdf": 1}, id="fresh-blob-of-same-bytes"),
+            pytest.param(["data", "data"], ["report.pdf"] * 2, {"report.pdf": 1}, id="same-data-url"),
+            pytest.param(["blob", "removed", "blob"], ["report.pdf", None], {}, id="saved-file-is-gone"),
+            pytest.param(["blob", "removed", "fresh_blob"], ["report.pdf"] * 2, {}, id="new-file-under-a-freed-name"),
+            pytest.param(
+                ["blob", "renamed", "other_blob", "blob"],
+                ["report.pdf", "report.pdf", None],
+                {},
+                id="saved-files-name-taken-by-another",
+            ),
+        ],
+    )
+    async def test_each_browser_download_names_the_file_that_holds_its_bytes(
+        self, tmp_path: Path, steps: list[str], files: list[str | None], repeats: dict[str, int]
+    ) -> None:
+        """Bug: a lost download counts as saved, or one click counts as a repeat, so a file is lost or misreported."""
         interceptor = _make_interceptor(output_dir=str(tmp_path))
-        with patch(self._READ_BLOB, new=AsyncMock()) as read:
-            await interceptor._handle_browser_download(
-                {"url": "blob:https://example.com/none", "suggestedFilename": "x.pdf"}
-            )
-        read.assert_not_awaited()
-        assert list(tmp_path.iterdir()) == []
-
-    @pytest.mark.asyncio
-    async def test_blob_download_already_captured_via_fetch_is_skipped(self, tmp_path: Path) -> None:
-        interceptor = _make_interceptor(output_dir=str(tmp_path))
-        url = "blob:https://example.com/dup"
-        interceptor._downloaded_urls.add(url)
         interceptor._browser_context = self._context()
+        interceptor._accepting_browser_downloads = True
+        payload = b"%PDF-1.4 quarterly report"
+        address = "https://example.com/report.pdf"
+        headers = _raw_headers(content_type="application/pdf", content_disposition='attachment; filename="report.pdf"')
+        urls = {
+            "event": address,
+            "blob": "blob:https://example.com/one",
+            "blob_renamed": "blob:https://example.com/one",
+            "fresh_blob": "blob:https://example.com/two",
+            "other_blob": "blob:https://example.com/three",
+            "data": "data:application/pdf;base64," + base64.b64encode(payload).decode(),
+        }
 
-        with patch(self._READ_BLOB, new=AsyncMock()) as read:
-            await interceptor._handle_browser_download({"url": url, "suggestedFilename": "x.pdf"})
+        async def read_blob(*, blob_url: str, **_kwargs: Any) -> Any:
+            body = payload + b" revised" if blob_url == urls["other_blob"] else payload
+            return self._blob_result(body, "application/pdf")
 
-        read.assert_not_awaited()
-        assert list(tmp_path.iterdir()) == []
+        with patch(self._READ_BLOB, new=read_blob):
+            for step in steps:
+                if step == "removed":
+                    (tmp_path / "report.pdf").unlink()
+                elif step == "renamed":
+                    (tmp_path / "report.pdf").rename(tmp_path / "delivered.pdf")
+                elif step in urls:
+                    name = "copy.pdf" if step == "blob_renamed" else "report.pdf"
+                    interceptor._schedule_browser_download_handler({"url": urls[step], "suggestedFilename": name})
+                    async with interceptor.settle_browser_downloads():
+                        pass
+                else:
+                    error = RuntimeError("stream refused") if step == "failed_response" else None
+                    await _drive_download(
+                        interceptor, _StreamCDP(chunks=[payload], take_error=error), headers, url=address
+                    )
+
+        downloads = interceptor.browser_downloads_since(0)
+        assert [download.file for download in downloads] == files
+        told = [repeat for repeat in interceptor.download_tally().repeats if repeat.pair_began is None]
+        assert Counter(file for repeat in told for file in repeat.files) == repeats and all(
+            repeat.by_browser for repeat in told
+        )
 
     @pytest.mark.asyncio
     async def test_empty_blob_does_not_clobber_captured_artifact(self, tmp_path: Path) -> None:
-        # A large-response empty-body fulfill can make page JS re-emit a 0-byte blob with the same
-        # suggestedFilename as a just-captured real download. Since _resolve_save_path overwrites on
-        # collision, an empty blob must never be persisted — else it truncates the real artifact.
+        # Fulfilling a large response with an empty body can make the page re-emit a 0-byte blob under
+        # the same name. Never save it, or an empty file would appear beside the real download.
+        # An empty blob of any other name is not a file either.
         interceptor = _make_interceptor(output_dir=str(tmp_path))
         interceptor._browser_context = self._context()
         real_bytes = b"%PDF-1.4 real captured document bytes"
         (tmp_path / "report.pdf").write_bytes(real_bytes)
 
         with patch(self._READ_BLOB, new=AsyncMock(return_value=self._blob_result(b""))):
-            await interceptor._handle_browser_download(
-                {"url": "blob:https://example.com/empty", "suggestedFilename": "report.pdf"}
-            )
+            for name in ("report.pdf", "other.pdf"):
+                await interceptor._handle_browser_download(
+                    {"url": f"blob:https://example.com/{name}", "suggestedFilename": name}
+                )
 
         assert (tmp_path / "report.pdf").read_bytes() == real_bytes
         assert [p.name for p in tmp_path.iterdir()] == ["report.pdf"]
-
-    @pytest.mark.asyncio
-    async def test_empty_blob_writes_no_artifact(self, tmp_path: Path) -> None:
-        # A genuinely empty blob is not a useful download and is skipped (no 0-byte file created).
-        interceptor = _make_interceptor(output_dir=str(tmp_path))
-        interceptor._browser_context = self._context()
-
-        with patch(self._READ_BLOB, new=AsyncMock(return_value=self._blob_result(b""))):
-            await interceptor._handle_browser_download(
-                {"url": "blob:https://example.com/empty2", "suggestedFilename": "x.pdf"}
-            )
-
-        assert list(tmp_path.iterdir()) == []
 
 
 class TestDataUrlDownloadCapture:
@@ -3355,9 +3407,7 @@ class TestDataUrlDownloadCapture:
         assert len(interceptor._downloaded_urls) == 1
 
     @pytest.mark.asyncio
-    async def test_concurrent_distinct_data_urls_with_same_filename_fail_closed_on_collision(
-        self, tmp_path: Path
-    ) -> None:
+    async def test_concurrent_distinct_data_urls_with_same_filename_both_stay(self, tmp_path: Path) -> None:
         interceptor = _make_interceptor(output_dir=str(tmp_path))
         first = {"url": "data:text/plain,first", "suggestedFilename": "note.txt"}
         second = {"url": "data:text/plain,second", "suggestedFilename": "note.txt"}
@@ -3370,9 +3420,14 @@ class TestDataUrlDownloadCapture:
             timeout=2,
         )
 
-        assert (tmp_path / "note.txt").read_bytes() in {b"first", b"second"}
-        assert len(interceptor._downloaded_urls) == 1
-        assert not list(tmp_path.glob("*.crdownload"))
+        await interceptor._handle_browser_download({**second, "guid": "repeat"})
+
+        assert {path.name: path.read_bytes() for path in tmp_path.iterdir()} == {
+            "note.txt": b"first",
+            "note (1).txt": b"second",
+        }
+        assert interceptor.saved_browser_download("repeat") == tmp_path / "note (1).txt"
+        assert len(interceptor._downloaded_urls) == 2
 
     @pytest.mark.asyncio
     async def test_digest_is_off_loop_and_invalid_shape_rejected_before_digest(self, tmp_path: Path) -> None:
@@ -4535,12 +4590,13 @@ class TestDirectHttpDownloadAuthAndHtmlGuard:
         assert (tmp_path / "report.pdf").read_bytes() == self._MINIMAL_PDF
 
     @pytest.mark.asyncio
-    async def test_browser_native_replay_dedupes_identical_and_reports_different(self, tmp_path: Path) -> None:
-        """A byte-identical browser-native replay of an already-saved file dedupes with no unsolicited failure, while a same-name different payload still fails closed and is reported."""
+    async def test_browser_native_replay_dedupes_identical_and_numbers_different(self, tmp_path: Path) -> None:
+        """A byte-identical browser-native replay adds no file, a different file of the same name gets a numbered one, and bytes that contradict the type are reported."""
         interceptor = _make_interceptor(output_dir=str(tmp_path))
         interceptor._redirect_hop_authorizer = AsyncMock()
         interceptor._browser_context = self._context()
         payload = b"%PDF-1.7\ndirect-sink-statement\n"
+        other = b"%PDF-1.7\nanother statement, same name\n"
 
         def resp(body: bytes) -> MagicMock:
             return MagicMock(body=body, content_type="application/pdf", filename="report.pdf")
@@ -4548,7 +4604,7 @@ class TestDirectHttpDownloadAuthAndHtmlGuard:
         async def replay(url: str) -> None:
             await interceptor._handle_browser_download({"url": url, "suggestedFilename": "report.pdf"})
 
-        fetch = AsyncMock(side_effect=[resp(payload), resp(payload), resp(b"a different file, same name")])
+        fetch = AsyncMock(side_effect=[resp(payload), resp(payload), resp(other), resp(b"not a PDF, same name")])
         with patch.object(mod.file_api, "fetch_file_bytes", fetch, create=True):
             await replay("https://site.example/dl?tok=1")  # first capture saves the file
             assert (tmp_path / "report.pdf").read_bytes() == payload
@@ -4560,10 +4616,16 @@ class TestDirectHttpDownloadAuthAndHtmlGuard:
             assert (tmp_path / "report.pdf").read_bytes() == payload
 
             await replay("https://site.example/dl?tok=3")  # genuinely different file, same name
+            assert interceptor.consume_unsolicited_download_error() is None
+
+            await replay("https://site.example/dl?tok=4")
         genuine = interceptor.consume_unsolicited_download_error()
         assert genuine is not None
         assert genuine["error_code"] == "BROWSER_DOWNLOAD_PARTIAL_FAILURE"
-        assert (tmp_path / "report.pdf").read_bytes() == payload
+        assert {path.name: path.read_bytes() for path in tmp_path.iterdir()} == {
+            "report.pdf": payload,
+            "report (1).pdf": other,
+        }
 
     @pytest.mark.asyncio
     async def test_html_gate_recovery_uses_post_replacement_run_budget(self, tmp_path: Path) -> None:
@@ -4739,12 +4801,13 @@ class TestDirectHttpDownloadAuthAndHtmlGuard:
         assert saved[0].read_bytes() == recovered
 
     @pytest.mark.asyncio
-    async def test_recovery_arm_dedupes_identical_replay_and_reports_different(self, tmp_path: Path) -> None:
-        """The in-page HTML-gate recovery write dedupes a byte-identical already-saved payload and still fails closed on different bytes."""
+    async def test_recovery_arm_dedupes_identical_replay_and_numbers_different(self, tmp_path: Path) -> None:
+        """The in-page HTML-gate recovery adds no file for a byte-identical payload, numbers a different one, and reports bytes that contradict the type."""
         interceptor = _make_interceptor(output_dir=str(tmp_path))
         interceptor._redirect_hop_authorizer = AsyncMock()
         interceptor._browser_context = self._context()
         payload = b"%PDF-1.7\nrecovery-sink-statement\n"
+        other = b"%PDF-1.7\nanother recovered statement, same name\n"
 
         def resp(body: bytes, content_type: str) -> MagicMock:
             return MagicMock(body=body, content_type=content_type, filename="report.pdf")
@@ -4757,9 +4820,10 @@ class TestDirectHttpDownloadAuthAndHtmlGuard:
                 resp(payload, "application/pdf"),  # first capture saves the file directly
                 resp(self._LOGIN_HTML, "text/html"),  # replay hits the session gate, recovery kicks in
                 resp(self._LOGIN_HTML, "text/html"),
+                resp(self._LOGIN_HTML, "text/html"),
             ]
         )
-        in_page = AsyncMock(side_effect=[payload, b"a different recovered file, same name"])
+        in_page = AsyncMock(side_effect=[payload, other, b"not a PDF, same name"])
         with (
             patch.object(mod.file_api, "fetch_file_bytes", fetch, create=True),
             patch.object(interceptor, "_fetch_download_bytes_in_page", in_page),
@@ -4777,10 +4841,16 @@ class TestDirectHttpDownloadAuthAndHtmlGuard:
             assert interceptor._run_download_bytes == 2 * len(payload)  # duplicate bytes stay charged (no refund)
 
             await replay("https://site.example/dl?tok=3")  # gate masquerade; recovery returns different bytes
+            assert interceptor.consume_unsolicited_download_error() is None
+
+            await replay("https://site.example/dl?tok=4")
         genuine = interceptor.consume_unsolicited_download_error()
         assert genuine is not None
         assert genuine["error_code"] == "BROWSER_DOWNLOAD_PARTIAL_FAILURE"
-        assert (tmp_path / "report.pdf").read_bytes() == payload
+        assert {path.name: path.read_bytes() for path in tmp_path.iterdir()} == {
+            "report.pdf": payload,
+            "report (1).pdf": other,
+        }
 
     @pytest.mark.asyncio
     async def test_direct_dedupe_rejects_a_stale_scope_queued_event(self, tmp_path: Path) -> None:
@@ -6332,7 +6402,7 @@ class TestTwoPathDownloadStreaming:
 
 
 def test_duplicate_identical_publish_is_not_reported_as_unsolicited_failure(tmp_path: Path) -> None:
-    """A byte-identical duplicate of an already-saved publish dedupes with no unsolicited failure, while a same-name different payload still fails closed and is reported."""
+    """Each distinct payload gets one file, even when published twice under the same name."""
     interceptor = _make_interceptor(output_dir=str(tmp_path))
     payload = b"%PDF-1.7\nstatement-bytes-A\n"
 
@@ -6347,12 +6417,15 @@ def test_duplicate_identical_publish_is_not_reported_as_unsolicited_failure(tmp_
     assert len(list(tmp_path.glob("*.pdf"))) == 1  # no duplicate copy written
     assert saved.read_bytes() == payload  # original file untouched
 
-    # A genuinely different file colliding on the same name is a real miss and must still surface.
-    interceptor.publish_download_bytes(b"%PDF-1.7\nstatement-bytes-B\n", "statement.pdf", "application/pdf")
-    genuine = interceptor.consume_unsolicited_download_error()
-    assert genuine is not None
-    assert genuine["error_code"] == "BROWSER_DOWNLOAD_PARTIAL_FAILURE"
-    assert saved.read_bytes() == payload  # genuine collision fails closed; no overwrite
+    other = b"%PDF-1.7\nstatement-bytes-B\n"
+    numbered = tmp_path / "statement (1).pdf"
+    for _ in range(2):
+        assert interceptor.publish_download_bytes(other, "statement.pdf", "application/pdf") == numbered
+        assert interceptor.consume_unsolicited_download_error() is None
+    assert {path.name: path.read_bytes() for path in tmp_path.iterdir()} == {
+        "statement.pdf": payload,
+        "statement (1).pdf": other,
+    }
 
 
 def test_publish_rejects_identical_malformed_existing_artifact(tmp_path: Path) -> None:
@@ -6449,13 +6522,34 @@ def test_publish_accepts_bom_prefixed_xlsx_across_streaming_threshold(tmp_path: 
     assert saved is not None and saved.read_bytes() == payload
 
 
-def test_publish_accepts_pdf_header_after_leading_newline(tmp_path: Path) -> None:
+@pytest.mark.parametrize("streamed", [False, True], ids=["buffered", "streamed"])
+@pytest.mark.parametrize(
+    ("payload", "saved"),
+    [
+        pytest.param(b"\n%PDF-1.7 report", True, id="newline"),
+        pytest.param(b"[BEGIN]\n%PDF-1.4\n1 0 obj<<>>endobj\ntrailer<<>>\n%%EOF\n", True, id="text_line"),
+        pytest.param(
+            b"--part\r\nContent-Type: application/pdf\r\n\r\n"
+            b"%PDF-1.4\n1 0 obj<<>>endobj\ntrailer<<>>\n%%EOF\r\n--part--\r\n",
+            True,
+            id="multipart_envelope",
+        ),
+        pytest.param(b"Export failed. A PDF starts with\n%PDF-1.7\n", False, id="text_error_quotes_header"),
+        pytest.param(b'{"error":"bad source: %PDF-1.4 1 0 obj"}', False, id="json_error_quotes_header_and_object"),
+    ],
+)
+def test_publish_pdf_with_bytes_before_header(tmp_path: Path, payload: bytes, saved: bool, streamed: bool) -> None:
+    """Catches a real PDF behind a text line being dropped, and an error body that quotes the header being saved."""
     interceptor = _make_interceptor(output_dir=str(tmp_path))
-    payload = b"\n%PDF-1.7 report"
+    threshold = len(payload) if streamed else len(payload) + 1
+    with _stream_limits(threshold=threshold, cap=len(payload) + 1):
+        result = interceptor.publish_download_bytes(payload, "report.pdf", "application/pdf")
 
-    saved = interceptor.publish_download_bytes(payload, "report.pdf", "application/pdf")
-
-    assert saved is not None and saved.read_bytes() == payload
+    if saved:
+        assert result is not None and result.read_bytes() == payload
+    else:
+        assert result is None
+        assert list(tmp_path.iterdir()) == []
 
 
 @pytest.mark.parametrize(
@@ -6489,7 +6583,7 @@ def test_publish_validates_the_fully_decoded_filename_extension(tmp_path: Path) 
 def test_download_tally_survives_consume_and_restarts_on_accounting_reset(tmp_path: Path) -> None:
     interceptor = _make_interceptor(output_dir=str(tmp_path / "first"))
     assert interceptor.publish_download_bytes(b"first", "statement.txt", "text/plain") is not None
-    assert interceptor.publish_download_bytes(b"other", "statement.txt", "text/plain") is None
+    assert interceptor.publish_download_bytes(_SMALL_HTML_ERROR, "statement.pdf", "application/pdf") is None
     before = interceptor.download_tally()
 
     consumed = interceptor.consume_unsolicited_download_error()
@@ -6506,8 +6600,8 @@ def test_download_tally_survives_consume_and_restarts_on_accounting_reset(tmp_pa
     assert (after_reset.saved, after_reset.unsolicited_failures) == (0, {})
 
 
-def test_requested_duplicate_is_satisfied_but_different_bytes_still_fails(tmp_path: Path) -> None:
-    """Inside a requested-download bracket a byte-identical duplicate resolves as satisfied, while same-name different bytes still returns BROWSER_DOWNLOAD_FAILED."""
+def test_a_requested_duplicate_and_different_bytes_of_one_name_are_both_satisfied(tmp_path: Path) -> None:
+    """A requested repeat reuses the original file and a different payload gets a numbered file."""
     interceptor = _make_interceptor(output_dir=str(tmp_path))
     payload = b"%PDF-1.7\nrequested-statement\n"
 
@@ -6521,10 +6615,10 @@ def test_requested_duplicate_is_satisfied_but_different_bytes_still_fails(tmp_pa
     assert len(list(tmp_path.glob("*.pdf"))) == 1
 
     token_different = interceptor.begin_requested_download()
-    interceptor.publish_download_bytes(b"%PDF-1.7\ndifferent-requested-file\n", "statement.pdf", "application/pdf")
-    outcome = interceptor.finish_requested_download(token_different)
-    assert outcome is not None
-    assert outcome["error_code"] == "BROWSER_DOWNLOAD_FAILED"
+    other = b"%PDF-1.7\ndifferent-requested-file\n"
+    different = interceptor.publish_download_bytes(other, "statement.pdf", "application/pdf")
+    assert different == tmp_path / "statement (1).pdf"
+    assert interceptor.finish_requested_download(token_different) is None
     assert first.read_bytes() == payload
 
 

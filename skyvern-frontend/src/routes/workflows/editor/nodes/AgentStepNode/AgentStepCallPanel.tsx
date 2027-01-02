@@ -19,23 +19,31 @@ import {
   TooltipProvider,
   TooltipTrigger,
 } from "@/components/ui/tooltip";
+import { useWorkflowRunWithWorkflowQuery } from "@/routes/workflows/hooks/useWorkflowRunWithWorkflowQuery";
 import {
   type AgentStepTrailEntry,
+  apiBlockFromYAML,
   toolCallArgumentFields,
   toolCallBlock,
   toolCallTitle,
 } from "@/routes/workflows/studio/agentStepTrail";
 import {
+  holdsDots,
+  withDots,
+} from "@/routes/workflows/studio/runview/filledPdf";
+import { valuesStayClosed } from "@/routes/workflows/studio/runview/markedInputs";
+import { ShowValues } from "@/routes/workflows/studio/runview/ShowValues";
+import {
   useAgentStepTrail,
   useSelectedAgentStepCall,
 } from "@/routes/workflows/studio/useAgentStepTrail";
+import { useStudioRunId } from "@/routes/workflows/studio/useStudioRunId";
 import { StatusDot } from "@/routes/workflows/workflowRun/StatusDot";
 import { useLogging } from "@/hooks/useLogging";
 import { useRunViewStore } from "@/store/RunViewStore";
 import { useWorkflowPanelStore } from "@/store/WorkflowPanelStore";
 import { cn } from "@/util/utils";
 
-import type { WorkflowBlock } from "../../../types/workflowTypes";
 import type { BlockYAML } from "../../../types/workflowYamlTypes";
 import {
   BLOCK_FORMS,
@@ -100,21 +108,6 @@ const READ_ONLY_HANDLERS = {
     }
   },
 };
-
-// The stored block is workflow YAML parsed from JSON. The form reads the API shape, which always carries the list and
-// JSON fields YAML may omit; API-only fields such as output_parameter are never read by the form, so none are invented.
-const YAML_OMITTED_DEFAULTS = {
-  data_schema: null,
-  json_schema: null,
-  error_code_mapping: null,
-  recipients: [],
-  file_attachments: [],
-};
-
-function apiBlockFromYAML(block: BlockYAML): WorkflowBlock {
-  const parsed: unknown = { ...YAML_OMITTED_DEFAULTS, ...block };
-  return parsed as WorkflowBlock;
-}
 
 function ReadOnlyBlockSettings({ block }: { block: BlockYAML }) {
   const form = useRef<HTMLDivElement>(null);
@@ -189,6 +182,14 @@ function ArgumentFields({ entry }: { entry: AgentStepTrailEntry }) {
 
 function CallOutput({ entry }: { entry: AgentStepTrailEntry }) {
   const child = entry.child?.block;
+  const { data: run } = useWorkflowRunWithWorkflowQuery({
+    workflowRunId: useStudioRunId(),
+  });
+  const hidesValues = useRunViewStore(
+    (s) =>
+      child !== undefined &&
+      valuesStayClosed(run, s.openedFiles, child.workflow_run_block_id),
+  );
   if (!child) {
     const status = entry.running
       ? "running"
@@ -203,20 +204,26 @@ function CallOutput({ entry }: { entry: AgentStepTrailEntry }) {
     );
   }
   const failed = child.output == null && Boolean(child.failure_reason);
-  const output = failed ? child.failure_reason : (child.output ?? null);
+  const result = failed ? child.failure_reason : (child.output ?? null);
+  const output = hidesValues ? withDots(result) : result;
   return (
-    <pre
-      className={cn(
-        "whitespace-pre-wrap break-words rounded-md bg-slate-elevation5 p-3 text-xs",
-        failed && "text-destructive",
-      )}
-    >
-      {output === null || output === undefined
-        ? "No output yet."
-        : typeof output === "string"
-          ? output
-          : JSON.stringify(output, null, 2)}
-    </pre>
+    <div className="space-y-3">
+      {hidesValues && holdsDots(output) ? (
+        <ShowValues blockId={child.workflow_run_block_id} />
+      ) : null}
+      <pre
+        className={cn(
+          "whitespace-pre-wrap break-words rounded-md bg-slate-elevation5 p-3 text-xs",
+          failed && "text-destructive",
+        )}
+      >
+        {output === null || output === undefined
+          ? "No output yet."
+          : typeof output === "string"
+            ? output
+            : JSON.stringify(output, null, 2)}
+      </pre>
+    </div>
   );
 }
 

@@ -26,9 +26,9 @@ _INPUT_PRICE_ABOVE_PROMPT_SIZE = re.compile(r"input_cost_per_token_above_(\d+)k_
 # Sonnet 5.5; captured inputs billed up to 1.37x on Sonnet 5.5.
 _OPENAI_COUNTS = (1.0, 30_000)
 _CLAUDE_COUNTS = (1.4, 65_000)
-# Sonnet 5.5's 1M window less its 128k max output. LiteLLM's table leaves the window out, and adding it there would
+# Each model's 1M window less its 128k max output. LiteLLM's table leaves the window out, and adding it there would
 # also raise Task V3's prompt limit, which counts OpenAI tokens.
-_CLAUDE_INPUT_LIMITS = {"claude-sonnet-5-5": 872_000}
+_CLAUDE_INPUT_LIMITS = {"claude-sonnet-5-5": 872_000, "claude-opus-5-6": 872_000, "claude-sonnet-5-6": 872_000}
 
 
 def _model_token_budget(model: str, model_info: dict[str, Any]) -> int:

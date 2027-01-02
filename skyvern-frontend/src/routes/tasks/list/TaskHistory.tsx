@@ -17,6 +17,7 @@ import { TagChipList } from "@/routes/workflows/components/tagging/TagChipList";
 import { useTagKeysQuery } from "@/routes/workflows/hooks/useTagKeysQuery";
 import { useTagValuesQuery } from "@/routes/workflows/hooks/useTagValuesQuery";
 import { basicLocalTimeFormat, basicTimeFormat } from "@/util/timeFormat";
+import { parsePageParam } from "@/util/utils";
 import { useQuery } from "@tanstack/react-query";
 import { useMemo, useState } from "react";
 import { useNavigate, useSearchParams } from "react-router-dom";
@@ -34,7 +35,7 @@ const PAGE_SIZE = 10;
 function TaskHistory() {
   const credentialGetter = useCredentialGetter();
   const [searchParams, setSearchParams] = useSearchParams();
-  const page = searchParams.get("page") ? Number(searchParams.get("page")) : 1;
+  const page = parsePageParam(searchParams.get("page"));
   const navigate = useNavigate();
   const [statusFilters, setStatusFilters] = useState<Array<Status>>([]);
   const taggingEnabled = useWorkflowTaggingEnabled();
@@ -135,7 +136,7 @@ function TaskHistory() {
   return (
     <div className="space-y-4">
       <header className="flex flex-wrap items-center justify-between gap-y-2">
-        <h1 className="text-2xl">Task Runs</h1>
+        <h1 className="text-2xl max-md:font-semibold">Task Runs</h1>
         <div className="flex flex-wrap gap-2">
           <StatusFilterDropdown
             values={statusFilters}

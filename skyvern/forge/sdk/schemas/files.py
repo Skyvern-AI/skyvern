@@ -29,6 +29,20 @@ class UploadedFileSignedUrl(BaseModel):
     content_type: str = Field(..., description="The sniffed raster image type")
 
 
+class FilePage(BaseModel):
+    page: int
+    width: int
+    height: int
+    image: str
+    # Each word with its left, top, right and bottom in the image.
+    words: list[tuple[str, int, int, int, int]]
+
+
+class FilePages(BaseModel):
+    page_count: int
+    pages: list[FilePage]
+
+
 class UploadedFile(BaseModel):
     """A file uploaded through ``POST /v1/upload_file``.
 

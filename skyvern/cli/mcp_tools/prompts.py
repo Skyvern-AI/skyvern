@@ -392,34 +392,21 @@ or what the data looks like), not the schema.
 - Use `skyvern_validate` for page-level assertions before extracting \
 ("Is this the search results page?" / "Are there at least 10 results visible?").
 
-## Caching Considerations
+## Execution Mode
 
-When omitted, run_with defaults to "agent" and code_version defaults to 2 for workflows created \
-via MCP, for both JSON and YAML definitions. Set run_with="code" on the workflow (or at run time) \
-to opt into cached script execution.
+Leave run_with and code_version out. Workflows created via MCP then use run_with="agent" and \
+code_version=2, for both JSON and YAML definitions.
 
-### What this means for workflow design
+Runs save no new scripts, and Skyvern Cloud replays none: there, \
+run_with="code" runs the AI agent too. A self-hosted server can replay a script that an earlier \
+version saved.
 
-- **run_with="agent" (default)**: Every run uses the AI agent end-to-end. Higher LLM cost but most \
-flexible — recommended for workflows that are still being designed or that target sites that change often.
-- **run_with="code"**: First run uses the AI agent and records a cached script; subsequent runs replay \
-the script deterministically (10-100x faster, no LLM costs). If the script encounters an element it \
-cannot find, it falls back to the AI agent for that step.
+### Write goals that work on every run
 
-### Design for cacheability (only matters when you opt into run_with="code")
-
-1. Use stable selectors: navigation goals that reference exact field labels cache better than vague \
-descriptions. "Fill in the 'Company Name' field" caches better than "fill in the first text box."
-2. Avoid dynamic page content in goals: if a page shows different content each time, the cached script \
-may need frequent AI fallbacks. Consider splitting dynamic sections into separate blocks.
-3. Parameterize all variable data: cached scripts substitute parameters at runtime. Hardcoded values \
-in navigation_goal become part of the script literally.
-
-### Overriding execution mode at run time
-
-Pass `run_with="code"` to `skyvern_workflow_run` to force cached-script execution for a single run \
-without changing the workflow definition (only meaningful once a script exists). Pass \
-`run_with="agent"` to force AI execution for debugging or after a site redesign.
+1. Name the exact field label: "Fill in the 'Company Name' field", not "fill in the first text box."
+2. If a page shows different content each time, give it its own block.
+3. Make a parameter of everything that changes between runs. A value typed into navigation_goal \
+stays the same in every run.
 """
 
 
@@ -600,33 +587,12 @@ skyvern_browser_session_create(local=true, headless=false, timeout=15)
 ```
 Use `local=true` so the browser can reach `localhost`.
 
-#### Option B: Local browser via tunnel
-
-If local session creation fails because the MCP server is remote, the cloud browser cannot reach
-`localhost`. Tell the user to run:
-
-```bash
-# Terminal 1: Launch a local browser with CDP exposed
-skyvern browser serve --port 9222
-
-# Terminal 2: Tunnel it to the internet
-ngrok http 9222
-```
-
-Then connect:
-
-```text
-skyvern_browser_session_connect(cdp_url="wss://<ngrok-subdomain>.ngrok-free.app/devtools/browser/<id>")
-```
-
-The user can get the browser ID from the `skyvern browser serve` output or by calling the
-ngrok URL's `/json` endpoint.
-
-#### Option C: Cloud browser
+#### Option B: Cloud browser
 ```text
 skyvern_browser_session_create(timeout=15)
 ```
-Only works for publicly reachable URLs. `localhost` URLs will not work here.
+Only works for publicly reachable URLs. `localhost` URLs will not work here. If the app runs only on `localhost`
+and the MCP server is remote, ask the user for a public URL, or to run the MCP server on their own machine.
 
 ### Generate frontend/browser test cases
 
@@ -788,12 +754,11 @@ one-off client if that is clearer than shell quoting.
 Examples:
 
 ```bash
-curl -sS -H "Authorization: Bearer <token>" \
+echo "Authorization: Bearer $TOKEN" | curl -sS -H @- \
   "http://localhost:<port>/api/..."
 
-curl -sS -X POST \
+echo "<auth-header>: $TOKEN" | curl -sS -X POST -H @- \
   -H "Content-Type: application/json" \
-  -H "<auth-header>: <token>" \
   -d '{"example":"value"}' \
   "http://localhost:<port>/api/..."
 ```

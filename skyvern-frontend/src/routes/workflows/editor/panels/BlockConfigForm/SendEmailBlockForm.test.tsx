@@ -258,13 +258,13 @@ describe("SendEmailBlockForm (SKY-9379)", () => {
 
     render(<SendEmailBlockForm blockId="b1" />);
 
-    expect(screen.getByText("Recipients")).toBeDefined();
+    expect(screen.getByText("To")).toBeDefined();
     expect(screen.getByText("Subject")).toBeDefined();
     expect(screen.getByText("Body")).toBeDefined();
     expect(screen.getByText("File Attachments")).toBeDefined();
 
     expect(
-      screen.getByPlaceholderText("example@gmail.com, example2@gmail.com..."),
+      screen.getByPlaceholderText("you@example.com, teammate@example.com..."),
     ).toBeDefined();
     expect(
       screen.getByPlaceholderText("Your Run is Finished {{workflow_run_id}}"),
@@ -305,7 +305,7 @@ describe("SendEmailBlockForm (SKY-9379)", () => {
     render(<SendEmailBlockForm blockId="b1" />);
 
     const input = screen.getByPlaceholderText(
-      "example@gmail.com, example2@gmail.com...",
+      "you@example.com, teammate@example.com...",
     ) as HTMLInputElement;
     fireEvent.change(input, { target: { value: "bob@example.com" } });
 
@@ -435,10 +435,10 @@ describe("SendEmailBlockForm (SKY-9379)", () => {
     fireEvent.click(screen.getByText("Advanced Settings"));
 
     expect(screen.getByPlaceholderText("smtp.example.com")).toBeDefined();
-    expect(screen.getByText("SMTP Host")).toBeDefined();
-    expect(screen.getByText("SMTP Port")).toBeDefined();
-    expect(screen.getByText("SMTP Username")).toBeDefined();
-    expect(screen.getByText("SMTP Password")).toBeDefined();
+    expect(screen.getByText("SMTP host")).toBeDefined();
+    expect(screen.getByText("SMTP port")).toBeDefined();
+    expect(screen.getByText("SMTP username")).toBeDefined();
+    expect(screen.getByText("SMTP password")).toBeDefined();
     expect(screen.getByText("Sender (From)")).toBeDefined();
   });
 

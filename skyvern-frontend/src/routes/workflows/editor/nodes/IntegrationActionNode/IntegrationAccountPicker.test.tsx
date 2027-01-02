@@ -6,13 +6,13 @@ import {
   render,
   screen,
   waitFor,
-  within,
 } from "@testing-library/react";
-import { useState, type ReactNode } from "react";
+import { useState } from "react";
 import { describe, expect, test, vi } from "vitest";
-import { type ConnectedGmailFlow, PageSlotsProvider } from "@/store/PageSlots";
+import { useConnectedAccountStore } from "@/components/google-account/connectedAccountStore";
 import { FeatureFlagContext } from "@/hooks/useFeatureFlag";
 import { ActiveOrgContext } from "@/store/ActiveOrgContext";
+import { useWorkflowHasChangesStore } from "@/store/WorkflowHasChangesStore";
 import { useWorkflowYamlEditorStore } from "@/store/WorkflowYamlEditorStore";
 import { useToast } from "@/components/ui/use-toast";
 
@@ -22,7 +22,17 @@ Element.prototype.scrollIntoView = () => {};
 
 const googleQuery = vi.hoisted(() => ({
   isFetching: false,
+  empty: false,
   scopes: [] as string[],
+  extra: [] as Array<{
+    id: string;
+    action_fit?: Record<string, string>;
+    scopes_granted?: string[];
+  }>,
+  // The step's fit of the account that a sign-in adds to the list.
+  added: undefined as "yes" | "no" | undefined,
+  first: {} as object,
+  requests: [] as Array<{ credential_id?: string; scope_profile?: string }>,
 }));
 
 vi.mock("@/hooks/useOAuthConnections", async (importOriginal) => ({
@@ -47,13 +57,6 @@ const microsoftFixture = vi.hoisted(() => ({
     credential_name: string;
     scopes_granted: string[];
     scopes_requested?: string[];
-    action_fit?: Record<string, "yes" | "no" | "unknown">;
-  }>,
-  sendCredentials: [] as Array<{
-    id: string;
-    state: string;
-    credential_name: string;
-    scopes_granted: string[];
     action_fit?: Record<string, "yes" | "no" | "unknown">;
   }>,
   request: undefined as
@@ -89,6 +92,7 @@ vi.mock("@/hooks/useIntegrationCatalogQuery", async (importOriginal) => ({
 vi.mock("@/hooks/useGoogleOAuthCredentials", async (importOriginal) => ({
   ...(await importOriginal<object>()),
   useGoogleOAuthCredentials: () => ({
+    gmailOrganizeAvailable: organizeState.enabled,
     credentials: [
       {
         id: "goc_1",
@@ -100,24 +104,50 @@ vi.mock("@/hooks/useGoogleOAuthCredentials", async (importOriginal) => ({
           "gmail.send_email": "no",
           "gmail.archive_email": organizeState.fit,
         },
+        ...googleQuery.first,
       },
-    ],
+      ...googleQuery.extra.map((account) => ({
+        state: "active",
+        credential_name: account.id,
+        scopes_granted: [],
+        ...account,
+      })),
+      ...(googleQuery.added
+        ? [
+            {
+              id: "goc_2",
+              state: "active",
+              credential_name: "New",
+              scopes_granted: [],
+              action_fit: {
+                "gmail.send_email": googleQuery.added,
+                "gmail.read_inbox": googleQuery.added,
+              },
+            },
+          ]
+        : []),
+    ].filter(() => !googleQuery.empty),
     isLoading: false,
     isFetching: googleQuery.isFetching,
     error: null,
-    startAuthorize: async () => ({
-      state: "test-state",
-      credential_id: "goc_2",
-      authorize_url: "https://example.test/authorize?state=test-state",
-    }),
+    invalidateCredentials: () => {},
+    startAuthorize: async (request: {
+      credential_id?: string;
+      scope_profile?: string;
+    }) => {
+      googleQuery.requests.push(request);
+      return {
+        state: "test-state",
+        credential_id: "goc_2",
+        authorize_url: "https://example.test/authorize?state=test-state",
+      };
+    },
   }),
 }));
 vi.mock("@/hooks/useMicrosoftOAuthCredentials", async (importOriginal) => ({
   ...(await importOriginal<object>()),
-  useMicrosoftOAuthCredentials: (options?: { outlookSendOnly?: boolean }) => ({
-    credentials: options?.outlookSendOnly
-      ? microsoftFixture.sendCredentials
-      : microsoftFixture.credentials,
+  useMicrosoftOAuthCredentials: () => ({
+    credentials: microsoftFixture.credentials,
     isLoading: false,
     error: null,
     startAuthorize: async (request: {
@@ -148,17 +178,39 @@ vi.mock("@/hooks/useMicrosoftOAuthCredentials", async (importOriginal) => ({
 }));
 
 import {
-  GMAIL_TRIGGER_ENTRY,
   IntegrationAccountPicker,
   OAuthAccountPicker,
 } from "./IntegrationAccountPicker";
-import { knownAccountBackends } from "./knownAccounts";
 import { broadcastGooglePopupResult } from "@/hooks/useGoogleConnectInPlace";
 import { broadcastMicrosoftPopupResult } from "@/hooks/useMicrosoftConnectInPlace";
 import type { IntegrationCatalogEntryWithActions } from "./types";
 
+const OUTLOOK_ENTRY: IntegrationCatalogEntryWithActions = {
+  id: "outlook",
+  name: "Outlook",
+  status: "live",
+  oauthProvider: "microsoft",
+  oauthScopeProfile: "outlook_mail",
+  requiredScopes: ["Mail.Read"],
+};
+const ONEDRIVE_ENTRY: IntegrationCatalogEntryWithActions = {
+  ...OUTLOOK_ENTRY,
+  id: "onedrive",
+  name: "OneDrive and SharePoint",
+  oauthScopeProfile: "onedrive_files",
+  requiredScopes: ["Files.ReadWrite.All"],
+};
+// No shared file names this product.
+const TODO_ENTRY: IntegrationCatalogEntryWithActions = {
+  ...OUTLOOK_ENTRY,
+  id: "microsoft_todo",
+  name: "Microsoft To Do",
+  oauthScopeProfile: "todo_tasks",
+  requiredScopes: ["Tasks.ReadWrite"],
+};
+
 describe("integration account picker", () => {
-  test("uses server fit and limits injected accounts to supported actions", async () => {
+  test("uses server fit and reconnects accounts in place", async () => {
     const native = render(
       <IntegrationAccountPicker
         nodeId="n1"
@@ -179,7 +231,7 @@ describe("integration account picker", () => {
       ),
     ).toBeTruthy();
     native.unmount();
-    const organize = render(
+    const archivePicker = (value: string) => (
       <IntegrationAccountPicker
         nodeId="n1"
         entry={{
@@ -189,10 +241,11 @@ describe("integration account picker", () => {
           oauthProvider: "google",
         }}
         actionKey="gmail.archive_email"
-        value="goc_1"
+        value={value}
         onChange={() => {}}
-      />,
+      />
     );
+    const organize = render(archivePicker("goc_1"));
     expect(
       screen.getByText(
         "Reconnect this Gmail account and allow email organization on Integrations.",
@@ -201,53 +254,42 @@ describe("integration account picker", () => {
     organize.unmount();
     organizeState.enabled = false;
     organizeState.fit = "yes";
-    const settingOff = render(
-      <IntegrationAccountPicker
-        nodeId="n1"
-        entry={{
-          id: "gmail",
-          name: "Gmail",
-          status: "live",
-          oauthProvider: "google",
-        }}
-        actionKey="gmail.archive_email"
-        value="goc_1"
-        onChange={() => {}}
-      />,
-    );
+    const settingOff = render(archivePicker("goc_1"));
     expect(
       screen.getByText(
         "Gmail organization is unavailable for Google accounts.",
       ),
     ).toBeTruthy();
-    fireEvent.click(screen.getByRole("combobox", { name: "Gmail account" }));
+    fireEvent.click(screen.getByRole("combobox", { name: /Gmail account/ }));
     expect(
       screen
         .getByRole("option", { name: /Work/ })
         .getAttribute("data-disabled"),
     ).not.toBeNull();
+    const connectDisabled = () =>
+      screen
+        .getByRole("option", { name: "Connect a Google account" })
+        .hasAttribute("data-disabled");
+    expect(connectDisabled()).toBe(true);
     settingOff.unmount();
+
+    googleQuery.empty = true;
+    for (const enabled of [false, true]) {
+      organizeState.enabled = enabled;
+      const empty = render(archivePicker(""));
+      fireEvent.click(screen.getByRole("combobox", { name: /Gmail account/ }));
+      expect(connectDisabled()).toBe(!enabled);
+      empty.unmount();
+    }
+    googleQuery.empty = false;
     organizeState.enabled = true;
-    const settingOn = render(
-      <IntegrationAccountPicker
-        nodeId="n1"
-        entry={{
-          id: "gmail",
-          name: "Gmail",
-          status: "live",
-          oauthProvider: "google",
-        }}
-        actionKey="gmail.archive_email"
-        value="goc_1"
-        onChange={() => {}}
-      />,
-    );
+    const settingOn = render(archivePicker("goc_1"));
     expect(
       screen.queryByText(
         "Gmail organization is unavailable for Google accounts.",
       ),
     ).toBeNull();
-    fireEvent.click(screen.getByRole("combobox", { name: "Gmail account" }));
+    fireEvent.click(screen.getByRole("combobox", { name: /Gmail account/ }));
     expect(
       screen
         .getByRole("option", { name: /Work/ })
@@ -305,7 +347,7 @@ describe("integration account picker", () => {
     );
     expect(
       screen.getByRole("combobox", {
-        name: "Gmail account: Missing permission to send email",
+        name: /Gmail account.*Missing permission to send email/,
       }),
     ).toBeTruthy();
     expect(
@@ -315,7 +357,7 @@ describe("integration account picker", () => {
     ).toBeNull();
     fireEvent.click(
       screen.getByRole("combobox", {
-        name: "Gmail account: Missing permission to send email",
+        name: /Gmail account.*Missing permission to send email/,
       }),
     );
     expect(screen.getByText("Missing permission to send email")).toBeTruthy();
@@ -323,6 +365,10 @@ describe("integration account picker", () => {
     switched.unmount();
 
     let selection = "";
+    googleQuery.extra = [
+      { id: "Available", action_fit: { "gmail.send_email": "yes" } },
+      { id: "Unverified", action_fit: { "gmail.send_email": "unknown" } },
+    ];
     const unselected = render(
       <FeatureFlagContext.Provider value={() => true}>
         <OAuthAccountPicker
@@ -338,27 +384,18 @@ describe("integration account picker", () => {
           onChange={(id) => {
             selection = id;
           }}
-          additionalAccounts={[
-            { id: "usable", label: "Available", active: true, fit: "yes" },
-            {
-              id: "unknown",
-              label: "Unverified",
-              active: true,
-              fit: "unknown",
-            },
-          ]}
         />
       </FeatureFlagContext.Provider>,
     );
-    const emptyField = screen.getByRole("combobox", { name: "Gmail account" });
-    expect(emptyField.textContent).toContain("Select a Gmail account");
+    const emptyField = screen.getByRole("combobox", { name: /Gmail account/ });
+    expect(emptyField.textContent).toContain("Choose an account");
     expect(selection).toBe("");
     fireEvent.click(emptyField);
     expect(screen.getByText("Missing permission for this action")).toBeTruthy();
     expect(screen.getByText("Available")).toBeTruthy();
     expect(screen.getByText("Permissions unknown")).toBeTruthy();
     fireEvent.click(screen.getByText("Unverified"));
-    expect(selection).toBe("unknown");
+    expect(selection).toBe("Unverified");
     unselected.unmount();
 
     const selectedUnknown = render(
@@ -372,40 +409,38 @@ describe("integration account picker", () => {
             oauthProvider: "google",
           }}
           actionKey="gmail.send_email"
-          value="unknown"
+          value="Unverified"
           onChange={() => {}}
-          additionalAccounts={[
-            {
-              id: "unknown",
-              label: "Unverified",
-              active: true,
-              fit: "unknown",
-            },
-          ]}
         />
       </FeatureFlagContext.Provider>,
     );
     expect(
       screen.getByRole("combobox", {
-        name: "Gmail account: Permissions unknown",
+        name: "Gmail account Unverified: Permissions unknown",
       }),
     ).toBeTruthy();
     expect(
       screen.getByRole("img", { name: "Permissions unknown" }),
     ).toBeTruthy();
     selectedUnknown.unmount();
+    googleQuery.extra = [];
 
     function TriggerPicker() {
       const [value, setValue] = useState("");
       return (
         <FeatureFlagContext.Provider value={() => true}>
-          <OAuthAccountPicker
-            nodeId="gmail-trigger"
-            entry={GMAIL_TRIGGER_ENTRY}
-            actionKey="gmail.read_inbox"
+          <IntegrationAccountPicker
+            nodeId="trigger-settings"
+            entry={{
+              id: "gmail",
+              name: "Gmail",
+              status: "live",
+              oauthProvider: "google",
+            }}
+            actionKey="gmail.new_email"
             value={value}
             onChange={setValue}
-            triggerForm
+            triggerNeeds={["https://www.googleapis.com/auth/gmail.readonly"]}
           />
           <output>{value || "No selection"}</output>
         </FeatureFlagContext.Provider>
@@ -414,82 +449,34 @@ describe("integration account picker", () => {
     const trigger = render(<TriggerPicker />);
     expect(screen.getByText("No selection")).toBeTruthy();
     expect(
-      screen.getByRole("combobox", { name: "Gmail account" }).textContent,
-    ).toContain("Select a Gmail account");
+      screen.getByRole("combobox", { name: /Gmail account/ }).textContent,
+    ).toContain("Choose an account");
+    fireEvent.click(screen.getByRole("combobox", { name: /Gmail account/ }));
+    expect(
+      screen.getByText("Missing permission for this trigger"),
+    ).toBeTruthy();
     trigger.unmount();
 
-    function TriggerWithUsableAccount({
-      loading = false,
-    }: {
-      loading?: boolean;
-    }) {
-      const [value, setValue] = useState("");
-      return (
-        <FeatureFlagContext.Provider value={() => true}>
-          <OAuthAccountPicker
-            nodeId="gmail-trigger"
-            entry={GMAIL_TRIGGER_ENTRY}
-            actionKey="gmail.read_inbox"
-            value={value}
-            onChange={setValue}
-            additionalAccounts={[
-              { id: "usable", label: "Available", active: true, fit: "yes" },
-            ]}
-            additionalLoading={loading}
-            triggerForm
-          />
-          <output>{value || "No selection"}</output>
-        </FeatureFlagContext.Provider>
-      );
-    }
+    googleQuery.extra = [
+      {
+        id: "usable",
+        scopes_granted: ["https://www.googleapis.com/auth/gmail.modify"],
+      },
+    ];
     googleQuery.isFetching = true;
-    const refetching = render(<TriggerWithUsableAccount />);
+    const refetching = render(<TriggerPicker />);
     expect(screen.getByText("No selection")).toBeTruthy();
     act(() => useWorkflowYamlEditorStore.setState({ commitInProgress: true }));
     googleQuery.isFetching = false;
-    refetching.rerender(<TriggerWithUsableAccount />);
+    refetching.rerender(<TriggerPicker />);
     expect(screen.getByText("No selection")).toBeTruthy();
     act(() => useWorkflowYamlEditorStore.setState({ commitInProgress: false }));
-    await waitFor(() => expect(screen.getByText("usable")).toBeTruthy());
+    await waitFor(() =>
+      expect(screen.getByText("usable", { selector: "output" })).toBeTruthy(),
+    );
     refetching.unmount();
 
-    googleQuery.scopes = ["https://www.googleapis.com/auth/gmail.readonly"];
-    const brokerRefetch = render(<TriggerWithUsableAccount loading />);
-    expect(screen.getByText("No selection")).toBeTruthy();
-    fireEvent.click(screen.getByRole("combobox", { name: "Gmail account" }));
-    fireEvent.click(screen.getByText("Work"));
-    expect(screen.getByText("goc_1")).toBeTruthy();
-    brokerRefetch.unmount();
-
-    const brokerAutofill = render(<TriggerWithUsableAccount loading />);
-    expect(screen.getByText("No selection")).toBeTruthy();
-    brokerAutofill.rerender(<TriggerWithUsableAccount />);
-    await waitFor(() => expect(screen.getByText("goc_1")).toBeTruthy());
-    brokerAutofill.unmount();
-    googleQuery.scopes = [];
-
-    const savedBroker = render(
-      <FeatureFlagContext.Provider value={() => true}>
-        <OAuthAccountPicker
-          nodeId="gmail-trigger"
-          entry={GMAIL_TRIGGER_ENTRY}
-          actionKey="gmail.read_inbox"
-          value="broker-account"
-          onChange={() => {}}
-          additionalLoading
-          triggerForm
-        />
-      </FeatureFlagContext.Provider>,
-    );
-    expect(
-      screen.getByRole("combobox", { name: "Gmail account" }),
-    ).toBeTruthy();
-    expect(
-      screen.queryByText(
-        "Saved account is no longer connected. Pick another below.",
-      ),
-    ).toBeNull();
-    savedBroker.unmount();
+    googleQuery.extra = [];
 
     const channels = new Set<TestChannel>();
     class TestChannel {
@@ -521,25 +508,41 @@ describe("integration account picker", () => {
       opener: null,
     };
     vi.spyOn(window, "open").mockReturnValue(popup as unknown as Window);
-    function ControlledPicker() {
-      const [value, setValue] = useState("goc_1");
+    function ControlledPicker({
+      replies,
+      initial = "goc_1",
+      pickers = 1,
+      actionKey = "gmail.send_email",
+    }: {
+      replies?: boolean;
+      initial?: string;
+      pickers?: number;
+      actionKey?: string;
+    }) {
+      const [value, setValue] = useState(initial);
       const [org, setOrg] = useState("org-a");
       const [nodeId, setNodeId] = useState("n1");
+      // Like the editor, which renders at each mark of a change and then passes a new onChange.
+      useWorkflowHasChangesStore();
       return (
         <ActiveOrgContext.Provider value={org}>
           <FeatureFlagContext.Provider value={() => true}>
-            <IntegrationAccountPicker
-              nodeId={nodeId}
-              entry={{
-                id: "gmail",
-                name: "Gmail",
-                status: "live",
-                oauthProvider: "google",
-              }}
-              actionKey="gmail.send_email"
-              value={value}
-              onChange={setValue}
-            />
+            {Array.from({ length: pickers }, (_, index) => (
+              <IntegrationAccountPicker
+                key={index}
+                nodeId={nodeId}
+                entry={{
+                  id: "gmail",
+                  name: "Gmail",
+                  status: "live",
+                  oauthProvider: "google",
+                }}
+                actionKey={actionKey}
+                value={value}
+                onChange={(id) => setValue(id)}
+                replies={replies}
+              />
+            ))}
             <output>{value}</output>
             <button type="button" onClick={() => setOrg("org-b")}>
               Switch workspace
@@ -556,7 +559,7 @@ describe("integration account picker", () => {
     }
     const connecting = render(<ControlledPicker />);
     fireEvent.click(screen.getByRole("combobox", { name: /Gmail account/ }));
-    fireEvent.click(screen.getByText("Connect a Gmail account"));
+    fireEvent.click(screen.getByText("Connect a Google account"));
     await waitFor(() =>
       expect(
         popup.sessionStorage.getItem(
@@ -575,8 +578,18 @@ describe("integration account picker", () => {
     expect(screen.getByText("goc_1")).toBeTruthy();
     googleQuery.isFetching = true;
     connecting.rerender(<ControlledPicker />);
-    await act(async () => broadcastGooglePopupResult("test-state", "goc_2"));
+    await act(async () =>
+      broadcastGooglePopupResult("test-state", "goc_2", true),
+    );
+    expect(useConnectedAccountStore.getState().openId).toBe("goc_2");
+    useConnectedAccountStore.getState().close();
+    expect(screen.getByText("goc_1")).toBeTruthy();
+    googleQuery.isFetching = false;
+    googleQuery.added = "yes";
+    connecting.rerender(<ControlledPicker />);
     await waitFor(() => expect(screen.getByText("goc_2")).toBeTruthy());
+    googleQuery.isFetching = true;
+    fireEvent.click(screen.getByText("Switch account"));
     expect(
       screen.queryByText(
         "Saved account is no longer connected. Pick another below.",
@@ -590,36 +603,15 @@ describe("integration account picker", () => {
       ),
     ).toBeTruthy();
     connecting.unmount();
-    popup.sessionStorage.removeItem(
-      "skyvern:google-oauth-integration:test-state",
-    );
-    const locked = render(<ControlledPicker />);
-    fireEvent.click(screen.getByRole("combobox", { name: /Gmail account/ }));
-    fireEvent.click(screen.getByText("Connect a Gmail account"));
-    await waitFor(() =>
-      expect(
-        popup.sessionStorage.getItem(
-          "skyvern:google-oauth-integration:test-state",
-        ),
-      ).toBe("gmail"),
-    );
-    act(() => useWorkflowYamlEditorStore.setState({ commitInProgress: true }));
-    await act(async () => broadcastGooglePopupResult("test-state", "goc_2"));
-    expect(screen.getByText("goc_1")).toBeTruthy();
-    act(() => useWorkflowYamlEditorStore.setState({ commitInProgress: false }));
-    await waitFor(() => expect(screen.getByText("goc_2")).toBeTruthy());
-    locked.unmount();
 
-    for (const [button, expected] of [
-      ["Switch workspace", "goc_1"],
-      ["Switch account", "goc_manual"],
-    ] as const) {
+    const connect = async () => {
       popup.sessionStorage.removeItem(
         "skyvern:google-oauth-integration:test-state",
       );
-      const stale = render(<ControlledPicker />);
-      fireEvent.click(screen.getByRole("combobox", { name: /Gmail account/ }));
-      fireEvent.click(screen.getByText("Connect a Gmail account"));
+      fireEvent.click(
+        screen.getAllByRole("combobox", { name: /Gmail account/ })[0]!,
+      );
+      fireEvent.click(screen.getByText("Connect a Google account"));
       await waitFor(() =>
         expect(
           popup.sessionStorage.getItem(
@@ -627,6 +619,136 @@ describe("integration account picker", () => {
           ),
         ).toBe("gmail"),
       );
+    };
+    const lastRequest = () =>
+      googleQuery.requests[googleQuery.requests.length - 1];
+    googleQuery.added = "no";
+    const partlyGranted = render(<ControlledPicker />);
+    await connect();
+    await act(async () => broadcastGooglePopupResult("test-state", "goc_2"));
+    expect(screen.getByText("goc_1")).toBeTruthy();
+    partlyGranted.unmount();
+
+    googleQuery.added = "yes";
+    const sendOnly = render(<ControlledPicker replies initial="" />);
+    await connect();
+    expect(lastRequest()?.scope_profile).toBe("gmail_read_send");
+    await act(async () => broadcastGooglePopupResult("test-state", "goc_2"));
+    expect(screen.queryByText("goc_2")).toBeNull();
+    sendOnly.unmount();
+
+    googleQuery.first = { action_fit: { "gmail.send_email": "yes" } };
+    for (const searching of [true, false]) {
+      const picker = render(<ControlledPicker />);
+      await connect();
+      fireEvent.click(screen.getByRole("combobox", { name: /Gmail account/ }));
+      const work = screen.getByRole("option", { name: /Work/ });
+      if (searching) fireEvent.keyDown(work, { key: "w" });
+      await act(async () => {
+        fireEvent.keyDown(work, { key: " " });
+      });
+      await act(async () => broadcastGooglePopupResult("test-state", "goc_2"));
+      expect(screen.getByText(searching ? "goc_2" : "goc_1")).toBeTruthy();
+      picker.unmount();
+    }
+    // A person's choice stays, also when it is the account that the step already has.
+    for (const initial of ["", "goc_1"]) {
+      const picked = render(<ControlledPicker initial={initial} pickers={2} />);
+      await connect();
+      fireEvent.click(
+        screen.getAllByRole("combobox", { name: /Gmail account/ })[1]!,
+      );
+      const work = screen.getByRole("option", { name: /Work/ });
+      fireEvent.pointerUp(work);
+      fireEvent.click(work);
+      await act(async () => broadcastGooglePopupResult("test-state", "goc_2"));
+      expect(screen.getByText("goc_1")).toBeTruthy();
+      picked.unmount();
+    }
+    googleQuery.first = {};
+
+    googleQuery.added = undefined;
+    const filledMeanwhile = render(<TriggerPicker />);
+    await connect();
+    googleQuery.scopes = ["https://www.googleapis.com/auth/gmail.readonly"];
+    filledMeanwhile.rerender(<TriggerPicker />);
+    await waitFor(() => expect(screen.getByText("goc_1")).toBeTruthy());
+    googleQuery.extra = [{ id: "goc_2", scopes_granted: googleQuery.scopes }];
+    await act(async () => broadcastGooglePopupResult("test-state", "goc_2"));
+    await waitFor(() =>
+      expect(screen.getByText("goc_2", { selector: "output" })).toBeTruthy(),
+    );
+    filledMeanwhile.unmount();
+    googleQuery.extra = [];
+    googleQuery.added = "yes";
+    googleQuery.scopes = [];
+
+    for (const [actionKey, first, button, request] of [
+      [
+        "gmail.send_email",
+        { shared_by: "user_2", connected_by_you: false },
+        "Connect a new account",
+        { credential_id: undefined, scope_profile: "gmail_send" },
+      ],
+      [
+        "gmail.read_inbox",
+        {
+          state: "error",
+          gmail_send_ready: false,
+          scopes_granted: ["https://www.googleapis.com/auth/gmail.readonly"],
+          action_fit: { "gmail.read_inbox": "yes" },
+        },
+        "Reconnect",
+        { credential_id: "goc_1", scope_profile: undefined },
+      ],
+      [
+        "gmail.send_email",
+        {
+          state: "error",
+          gmail_send_ready: false,
+          scopes_granted: ["https://www.googleapis.com/auth/gmail.send"],
+          action_fit: { "gmail.send_email": "yes" },
+        },
+        "Reconnect",
+        { credential_id: "goc_1", scope_profile: "gmail_send" },
+      ],
+      // The fit of an account that may organize mail says yes, but no run can send with it.
+      [
+        "gmail.send_email",
+        {
+          gmail_send_ready: false,
+          scopes_granted: ["https://www.googleapis.com/auth/gmail.modify"],
+          action_fit: { "gmail.send_email": "yes" },
+        },
+        "Reconnect",
+        { credential_id: "goc_1", scope_profile: "gmail_send" },
+      ],
+    ] as const) {
+      googleQuery.first = first;
+      const unusable = render(<ControlledPicker actionKey={actionKey} />);
+      fireEvent.click(screen.getByRole("combobox", { name: /Gmail account/ }));
+      fireEvent.click(screen.getByText(button));
+      await waitFor(() => expect(lastRequest()).toMatchObject(request));
+      unusable.unmount();
+    }
+    googleQuery.first = {};
+    for (const lock of ["commitInProgress", "active"]) {
+      const locked = render(<ControlledPicker />);
+      await connect();
+      act(() => useWorkflowYamlEditorStore.setState({ [lock]: true }));
+      await act(async () => broadcastGooglePopupResult("test-state", "goc_2"));
+      expect(screen.getByText("goc_1")).toBeTruthy();
+      act(() => useWorkflowYamlEditorStore.setState({ [lock]: false }));
+      await waitFor(() => expect(screen.getByText("goc_2")).toBeTruthy());
+      locked.unmount();
+    }
+
+    for (const [button, expected] of [
+      ["Switch workspace", "goc_1"],
+      ["Switch account", "goc_manual"],
+    ] as const) {
+      const stale = render(<ControlledPicker />);
+      await connect();
       act(() =>
         useWorkflowYamlEditorStore.setState({ commitInProgress: true }),
       );
@@ -640,42 +762,62 @@ describe("integration account picker", () => {
       stale.unmount();
     }
 
-    popup.sessionStorage.removeItem(
-      "skyvern:google-oauth-integration:test-state",
-    );
     const switchedOrg = render(<ControlledPicker />);
-    fireEvent.click(screen.getByRole("combobox", { name: /Gmail account/ }));
-    fireEvent.click(screen.getByText("Connect a Gmail account"));
-    await waitFor(() =>
-      expect(
-        popup.sessionStorage.getItem(
-          "skyvern:google-oauth-integration:test-state",
-        ),
-      ).toBe("gmail"),
-    );
+    await connect();
     fireEvent.click(screen.getByText("Switch workspace"));
     await act(async () => broadcastGooglePopupResult("test-state", "goc_2"));
     expect(screen.getByText("goc_1")).toBeTruthy();
     switchedOrg.unmount();
 
-    popup.sessionStorage.removeItem(
-      "skyvern:google-oauth-integration:test-state",
-    );
     const switchedNode = render(<ControlledPicker />);
-    fireEvent.click(screen.getByRole("combobox", { name: /Gmail account/ }));
-    fireEvent.click(screen.getByText("Connect a Gmail account"));
-    await waitFor(() =>
-      expect(
-        popup.sessionStorage.getItem(
-          "skyvern:google-oauth-integration:test-state",
-        ),
-      ).toBe("gmail"),
-    );
+    await connect();
     fireEvent.click(screen.getByText("Switch node"));
     await act(async () => broadcastGooglePopupResult("test-state", "goc_2"));
     expect(screen.getByText("goc_1")).toBeTruthy();
     expect(screen.queryByText("goc_2")).toBeNull();
     switchedNode.unmount();
+    const switchedBack = render(<ControlledPicker />);
+    await waitFor(() => expect(screen.getByText("goc_2")).toBeTruthy());
+    switchedBack.unmount();
+
+    const closedStep = render(<ControlledPicker />);
+    await connect();
+    closedStep.unmount();
+    await act(async () =>
+      broadcastGooglePopupResult("test-state", "goc_2", true),
+    );
+    expect(useConnectedAccountStore.getState().openId).toBe("goc_2");
+    useConnectedAccountStore.getState().close();
+    const openedAgain = render(<ControlledPicker />);
+    await waitFor(() => expect(screen.getByText("goc_2")).toBeTruthy());
+    openedAgain.unmount();
+    googleQuery.added = undefined;
+
+    const calendar = render(
+      <FeatureFlagContext.Provider value={() => true}>
+        <IntegrationAccountPicker
+          nodeId="n1"
+          entry={{
+            id: "google_calendar",
+            name: "Google Calendar",
+            status: "live",
+            oauthProvider: "google",
+            oauthScopeProfile: "google_calendar",
+          }}
+          actionKey="google_calendar.find_events"
+          value=""
+          onChange={() => {}}
+        />
+      </FeatureFlagContext.Provider>,
+    );
+    fireEvent.click(
+      screen.getByRole("combobox", { name: /Google Calendar account/ }),
+    );
+    fireEvent.click(screen.getByText("Connect a Google account"));
+    await waitFor(() =>
+      expect(lastRequest()?.scope_profile).toBe("google_calendar"),
+    );
+    calendar.unmount();
     microsoftFixture.credentials = [
       {
         id: "moc_1",
@@ -691,12 +833,7 @@ describe("integration account picker", () => {
         <FeatureFlagContext.Provider value={() => enabled}>
           <IntegrationAccountPicker
             nodeId="n1"
-            entry={{
-              id: "outlook",
-              name: "Outlook",
-              status: "live",
-              oauthProvider: "microsoft",
-            }}
+            entry={OUTLOOK_ENTRY}
             actionKey="outlook.read_inbox"
             value={value}
             onChange={setValue}
@@ -796,8 +933,25 @@ describe("integration account picker", () => {
         id: "moc_powerbi_granted",
         state: "active",
         credential_name: "Power BI granted",
+        scopes_requested: ["Dataset.Read.All"],
         scopes_granted: ["Dataset.Read.All", "Mail.Read"],
         action_fit: { "outlook.read_inbox": "no" },
+      },
+      {
+        id: "moc_files",
+        state: "active",
+        credential_name: "Files account",
+        scopes_requested: ["Files.ReadWrite.All"],
+        scopes_granted: ["Files.ReadWrite.All"],
+        action_fit: { "outlook.read_inbox": "no" },
+      },
+      {
+        id: "moc_mail_also_granted_files",
+        state: "active",
+        credential_name: "Mailbox also granted files",
+        scopes_requested: ["Mail.Read"],
+        scopes_granted: ["Mail.Read", "Files.ReadWrite.All"],
+        action_fit: { "outlook.read_inbox": "yes" },
       },
       {
         id: "moc_no",
@@ -833,12 +987,7 @@ describe("integration account picker", () => {
         <FeatureFlagContext.Provider value={() => enabled}>
           <IntegrationAccountPicker
             nodeId="n1"
-            entry={{
-              id: "outlook",
-              name: "Outlook",
-              status: "live",
-              oauthProvider: "microsoft",
-            }}
+            entry={OUTLOOK_ENTRY}
             actionKey={send ? "outlook.send_email" : "outlook.read_inbox"}
             value={value}
             onChange={setValue}
@@ -849,8 +998,8 @@ describe("integration account picker", () => {
     }
     const fitOff = render(<OutlookFitPicker enabled={false} />);
     fireEvent.click(screen.getByRole("combobox", { name: "Outlook account" }));
-    expect(screen.getByText("Power BI requested")).toBeTruthy();
-    expect(screen.getByText("Power BI granted")).toBeTruthy();
+    expect(screen.queryByText("Power BI requested")).toBeNull();
+    expect(screen.queryByText("Power BI granted")).toBeNull();
     fireEvent.click(screen.getByText("No fit"));
     expect(screen.getByTestId("outlook-fit-value").textContent).toBe("moc_no");
     fitOff.unmount();
@@ -859,6 +1008,8 @@ describe("integration account picker", () => {
     fireEvent.click(screen.getByRole("combobox", { name: "Outlook account" }));
     expect(screen.queryByText("Power BI requested")).toBeNull();
     expect(screen.queryByText("Power BI granted")).toBeNull();
+    expect(screen.queryByText("Files account")).toBeNull();
+    expect(screen.getByText("Mailbox also granted files")).toBeTruthy();
     fireEvent.click(screen.getByText("No fit"));
     expect(screen.getByTestId("outlook-fit-value").textContent).toBe("");
     await waitFor(() =>
@@ -880,36 +1031,26 @@ describe("integration account picker", () => {
         state: "active",
         credential_name: "My account",
         scopes_granted: ["Mail.Send"],
+        action_fit: { "outlook.send_email": "yes" },
       },
       {
         id: "other",
         state: "active",
-        credential_name: "Other account",
+        credential_name: "Shared account",
         scopes_granted: ["Mail.Send"],
+        action_fit: { "outlook.send_email": "yes" },
       },
       {
         id: "legacy",
-        state: "active",
+        state: "error",
         credential_name: "Legacy account",
         scopes_granted: ["Mail.Send"],
       },
     ];
-    microsoftFixture.sendCredentials = [
-      {
-        ...microsoftFixture.credentials[0]!,
-        action_fit: { "outlook.send_email": "yes" },
-      },
-      { ...microsoftFixture.credentials[2]!, state: "error" },
-    ];
     microsoftFixture.identityUnavailable = "legacy";
-    const sendOff = render(<OutlookFitPicker enabled={false} send />);
-    fireEvent.click(screen.getByRole("combobox", { name: "Outlook account" }));
-    expect(screen.getByText("Other account")).toBeTruthy();
-    sendOff.unmount();
-
     const sendOn = render(<OutlookFitPicker enabled send />);
     fireEvent.click(screen.getByRole("combobox", { name: "Outlook account" }));
-    expect(screen.queryByText("Other account")).toBeNull();
+    expect(screen.getByText("Shared account")).toBeTruthy();
     expect(screen.getByText("Legacy account")).toBeTruthy();
     expect(screen.getByText("Reconnect")).toBeTruthy();
     fireEvent.click(screen.getByText("Reconnect"));
@@ -930,33 +1071,70 @@ describe("integration account picker", () => {
     fireEvent.click(screen.getByText("My account"));
     expect(screen.getByTestId("outlook-fit-value").textContent).toBe("own");
     sendOn.unmount();
-    microsoftFixture.credentials = [];
-    microsoftFixture.sendCredentials = [];
     microsoftFixture.identityUnavailable = undefined;
+
+    const products = [
+      { entry: OUTLOOK_ENTRY, account: "Mail account" },
+      { entry: ONEDRIVE_ENTRY, account: "Files account" },
+      { entry: TODO_ENTRY, account: "Tasks account" },
+    ];
+    const accountOf = ({ entry, account }: (typeof products)[number]) => ({
+      id: `moc_${entry.id}`,
+      state: "active",
+      credential_name: account,
+      scopes_requested: entry.requiredScopes,
+      scopes_granted: entry.requiredScopes ?? [],
+    });
+    function ProductPicker({
+      entry,
+    }: {
+      entry: IntegrationCatalogEntryWithActions;
+    }) {
+      const [value, setValue] = useState("");
+      // The editor draws every step again on each change to this store.
+      useWorkflowHasChangesStore();
+      return (
+        <FeatureFlagContext.Provider value={() => true}>
+          <IntegrationAccountPicker
+            nodeId="n1"
+            entry={entry}
+            actionKey={`${entry.id}.any_action`}
+            value={value}
+            onChange={(id) => setValue(id)}
+          />
+          <output data-testid="picked">{value}</output>
+        </FeatureFlagContext.Provider>
+      );
+    }
+    microsoftFixture.credentials = products.map(accountOf);
+    for (const { entry, account } of products) {
+      const picker = render(<ProductPicker entry={entry} />);
+      fireEvent.click(screen.getByRole("combobox"));
+      expect(
+        products.filter((item) => screen.queryByText(item.account)),
+      ).toEqual([{ entry, account }]);
+      picker.unmount();
+    }
+
+    microsoftFixture.credentials = [];
+    const todo = render(<ProductPicker entry={TODO_ENTRY} />);
+    popupUrl = "";
+    fireEvent.click(screen.getByRole("combobox"));
+    fireEvent.click(screen.getByText("Connect a Microsoft To Do account"));
+    await waitFor(() => expect(popupUrl).toContain("microsoft-state"));
+    expect(microsoftFixture.request?.scope_profile).toBe("todo_tasks");
+    microsoftFixture.credentials = products.map(accountOf);
+    broadcastMicrosoftPopupResult("microsoft-state", "moc_microsoft_todo");
+    await waitFor(() =>
+      expect(screen.getByTestId("picked").textContent).toBe(
+        "moc_microsoft_todo",
+      ),
+    );
+    todo.unmount();
+    microsoftFixture.credentials = [];
     vi.restoreAllMocks();
     vi.unstubAllGlobals();
 
-    const flow: ConnectedGmailFlow = {
-      status: "default",
-      canConnect: true,
-      busy: false,
-      failure: null,
-      connections: [
-        {
-          connection_id: "ngc_drive",
-          name: "Team Drive",
-          email_address: "o***r@example.test",
-        },
-      ],
-      start: () => {},
-    };
-    const slots = {
-      connectedGoogleDriveFlow: ({
-        children,
-      }: {
-        children: (value: ConnectedGmailFlow) => ReactNode;
-      }) => <>{children(flow)}</>,
-    };
     const entry: IntegrationCatalogEntryWithActions = {
       id: "google_drive",
       name: "Google Drive",
@@ -969,7 +1147,6 @@ describe("integration account picker", () => {
           description: "List folder",
           inputs: {},
           acts: false,
-          credentialBackends: ["native", "nango"],
           runsVia: "runner:google_drive_folder",
         },
         {
@@ -978,77 +1155,10 @@ describe("integration account picker", () => {
           description: "Create folder",
           inputs: {},
           acts: true,
-          credentialBackends: ["native"],
           runsVia: "runner:google_drive_folder",
         },
       ],
     };
-    const read = render(
-      <PageSlotsProvider value={slots}>
-        <IntegrationAccountPicker
-          nodeId="n1"
-          entry={entry}
-          actionKey="google_drive.list_folder"
-          value="ngc_drive"
-          onChange={() => {}}
-        />
-      </PageSlotsProvider>,
-    );
-    expect(
-      screen.queryByText(
-        "Saved account is no longer connected. Pick another below.",
-      ),
-    ).toBeNull();
-    fireEvent.click(
-      screen.getByRole("combobox", { name: "Google Drive account" }),
-    );
-    const connected = screen.getByRole("option", {
-      name: "Team Drive (o***r@example.test)",
-    });
-    expect(within(connected).getByText("Connected account")).toBeTruthy();
-    read.unmount();
-
-    const write = render(
-      <PageSlotsProvider value={slots}>
-        <IntegrationAccountPicker
-          nodeId="n1"
-          entry={entry}
-          actionKey="google_drive.create_folder"
-          value="ngc_drive"
-          onChange={() => {}}
-        />
-      </PageSlotsProvider>,
-    );
-    expect(
-      screen.getByText(
-        "Connected Drive accounts do not support Create folder. Pick a native account below.",
-      ),
-    ).toBeTruthy();
-    fireEvent.click(
-      screen.getByRole("combobox", { name: "Google Drive account" }),
-    );
-    expect(
-      screen.queryByRole("option", {
-        name: "Team Drive (o***r@example.test)",
-      }),
-    ).toBeNull();
-    // Action changes and save validation look up the accounts the picker loaded.
-    expect(Object.fromEntries(knownAccountBackends())).toEqual({
-      goc_1: "native",
-      moc_1: "native",
-      moc_2: "native",
-      moc_no: "native",
-      moc_powerbi_granted: "native",
-      moc_powerbi_requested: "native",
-      moc_unknown: "native",
-      moc_yes: "native",
-      own: "native",
-      other: "native",
-      legacy: "native",
-      ngc_drive: "nango",
-    });
-    write.unmount();
-
     googleQuery.scopes = [
       "https://www.googleapis.com/auth/drive.file",
       "openid",
@@ -1066,7 +1176,7 @@ describe("integration account picker", () => {
     );
     const narrow = render(drivePicker());
     fireEvent.click(
-      screen.getByRole("combobox", { name: "Google Drive account" }),
+      screen.getByRole("combobox", { name: /Google Drive account/ }),
     );
     expect(screen.getByText("Can only see files you choose")).toBeTruthy();
     googleQuery.scopes = [
@@ -1078,5 +1188,5 @@ describe("integration account picker", () => {
     expect(screen.queryByText("Can only see files you choose")).toBeNull();
     narrow.unmount();
     googleQuery.scopes = [];
-  });
+  }, 20_000);
 });

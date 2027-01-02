@@ -74,7 +74,8 @@ LEGACY_TOOL_MANIFEST_DIGESTS = {
     "skyvern_har_start": "b2f70d8ead9b17caf850651f6846195b790308f25b979807c07c51c6ce182f4e",
     "skyvern_har_stop": "8055b6b0e6d802436b8e92a3838eb0f000d00d2d6eb53b4a9316e7a1a103b5f6",
     "skyvern_hover": "f70ab88acb034caf0c20edd08b9f601a00ad31710ed6ff60935c5163e8c152ab",
-    "skyvern_login": "16d39b5015531fe80cbfd5c40cd3b699c5c325a48c2bd5416a0a4b0b151a9074",
+    # Re-frozen for SKY-23986: the description says nobody has to paste a password into the chat. Description text only.
+    "skyvern_login": "ee1471886e2796270e1a2be4e52b26a208a7a37bc913deec5d3c3e625d03106f",
     "skyvern_navigate": "c59ad7604d90a5c62caf89e779cd4cd7002a17067dfed1622a03c9987c62945b",
     "skyvern_navigate_and_screenshot": "c07c89e60429c0f2e10e53e6ea493de8438357b09437dafe652b5af83432f391",
     "skyvern_navigate_extract_and_screenshot": "1b700d5a6d082a91664376adb95284f2f8c7f30a74e7f73e39ef287006fd73a1",
@@ -110,9 +111,11 @@ LEGACY_TOOL_MANIFEST_DIGESTS = {
     "skyvern_scroll": "a0869aaec726312b99cd0dc720ea6e3948ce70e0ff8a82082ef6a4c02625963c",
     "skyvern_select_option": "40fe9f92c652fb90252f8d48928e259fe10a813226433e12ebb31224cfa20b41",
     "skyvern_set_session_storage": "1cdfee7cdab1cae10099634f8888b834d73e2d37e251eb78079337c3d91d092d",
-    "skyvern_state_load": "0a0e90bab93ce9c33d61cd1e5f9965bf34a516a03936f6ff3e99b8d28fe15dbe",
+    # Re-frozen for SKY-24255: the description says that storage from another origin is skipped. Description text only.
+    "skyvern_state_load": "d6854726b51b425f58507f4ffb610dd78ff1784c5b93a8050ad6c0877d8e91c6",
     "skyvern_state_save": "59ec8d8dddef8e351e3cd786ae4fb5d205dee4c45187ec7fe8d48d3a60429a2f",
-    "skyvern_tab_close": "273b18bbace4c75ea1c23ba7056ba0770224a27f6e81aa72c09a925b6a8a0873",
+    # Re-frozen for the optional extension-only hand_back parameter.
+    "skyvern_tab_close": "1e1e02b67f22c0060db1f762785699db047287e5d88566538e123c026e9e07d8",
     # Re-frozen for SKY-22840: the description names the extension-only `browser_tab_id`. Description text only.
     "skyvern_tab_list": "ba0caa64ce08c27a937e519270edd9f974c6caec6e1fb6a39b6b34249b6929ca",
     "skyvern_tab_new": "677fc2136550cc9ee2a4328cee890a3ef0439c41c7febc275af195bfd21c0a33",
@@ -125,18 +128,25 @@ LEGACY_TOOL_MANIFEST_DIGESTS = {
     "skyvern_wait": "7f9b8d8d39762eaa2c2962ab3b1e4b997454d9a1039ee2fee1b5aaa07019786a",
     "skyvern_wait_for_either_state": "b4b127498f91a7d9e1536d11a8993cb9d1cbf7b1557f9bec832afaa127ea1613",
     "skyvern_workflow_cancel": "0ee1a599421c3a116bf09906613574807b7f0a4e7f72b6a79adf6cfb84edb3d1",
-    "skyvern_workflow_create": "4c50218485845f791ba363b7c991b9e78604b05103a590ade6a653ec8db2ebb6",
+    # Re-frozen: the description no longer says that a later run replays a cached script. Description text only.
+    "skyvern_workflow_create": "12de53fd47f7a337cc0a19c147f66b1b7922d26b11398d7a2d06e9790fdc75c0",
     "skyvern_workflow_delete": "4b8b6574f78122c5d6bf8ee12f5b3cedeb83832d08462445889259cfd0c8b861",
     "skyvern_workflow_get": "c2cfb1b0f365f85ce19ad68142811c98f50c824a54e7b4f5dbb7b746d6ffa785",
     "skyvern_workflow_list": "3b651992b2f20e020305fe308e0b1cde38d330e4dc3ee243887efaa212a2516a",
     "skyvern_workflow_retry": "da8782d457ba3bcc8b87fffb90ce9dbc287943f28260816d699233a7427b6978",
     # Re-frozen for SKY-17978: adds the optional `max_steps_override` and `ai_fallback` params the SDK accepts.
-    "skyvern_workflow_run": "4c5351d5dce73a8c4513d9ea7de548ccb74c6e6aa613ad2b382f0719a270ef76",
+    # Re-frozen for SKY-22851: adds the optional `browser_profile_id` param the SDK accepts.
+    # Re-frozen: the `run_with` and `ai_fallback` descriptions say which server can still replay a saved script.
+    # Description text only.
+    "skyvern_workflow_run": "e37e6ef0556f2199cd6c23ff69d0ec9ff1bf412388b29377e6625b88a921419d",
     # Re-frozen for SKY-15975: the `search_key` description now names webhook callback URLs and the
     # exact-match browser profile, browser session and credential IDs. Description text only.
-    "skyvern_workflow_run_list": "4e86472ab42dfd49f42bb882a6b966dde69ae34f9fa0cb603b25d84529e46333",
+    # Re-frozen for SKY-22851: adds the optional `tags` filter the API accepts.
+    "skyvern_workflow_run_list": "69658d96f7f6b44945c702fb7c880e94eed7a897803b0c696fedebf4540fc916",
     "skyvern_workflow_status": "730fd46aae7cb9e974b631abdca8fdbc5c5c8a77917c22c3bd76735388103487",
-    "skyvern_workflow_update": "5a121e079995156b2759f87a1babe14374db2b9cee206f883c4fe28f7d881287",
+    # Re-frozen for SKY-22851: the description says an omitted `retry_policy`, `browser_settings` or
+    # `completion_contract` is kept. Description text only; the schema is unchanged.
+    "skyvern_workflow_update": "8633d99618ba5d6c08ed4bdb939f656394d1462074476657d9cc470bf132b6cb",
     "skyvern_workflow_update_folder": "52efdfa02cf84cb9995bfbeb6d00562fdd1364e832e297e853d233ff6f68392d",
     "skyvern_write_grid": "84fb23a7e4a2436c9956d3dd756041b2e786368f4b680877fea49a4fc6058a06",
 }
@@ -144,8 +154,8 @@ LEGACY_TOOL_MANIFEST_DIGESTS = {
 # Resolved memberships of the three pre-existing scopes; a membership change must update these on purpose.
 LEGACY_SCOPE_MEMBERSHIP_DIGESTS: dict[MCPScope, tuple[int, str]] = {
     "browser": (55, "8e5cfe12a7983984a3f0f26b2032e4a06c587f80136ff5a5d691ce5ac9127d07"),
-    "build": (72, "25b5ae91615d39c98a64ae105ba0536039875ba8f0a594ebfe9a8981ddf07b80"),
-    "operate": (40, "b8ce660c3b04433ae004442904615e901c6615124733d34123c1412bddb4ae55"),
+    "build": (73, "327a13cdda1fe32efe9fb010a97007b2812fd95ccc51b1faf2ad3aec0cce0032"),
+    "operate": (41, "c72db9abb3297994655e7edb5dc6b692b2631a1fca39e83ff6938b661f931ebe"),
 }
 
 

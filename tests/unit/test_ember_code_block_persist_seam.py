@@ -52,6 +52,7 @@ from skyvern.forge.sdk.ember.workflow_yaml import (
     apply_block_edit,
     delete_block_from_workflow,
 )
+from skyvern.forge.sdk.schemas.ember import EMBER_PROPOSAL_CODE_ARTIFACT_METADATA_KEY, EMBER_PROPOSAL_YAML_KEY
 from skyvern.utils.secret_scrub import REDACTED_SECRET_PLACEHOLDER, encoded_secret_variants
 from skyvern.utils.yaml_loader import dump_workflow_yaml, safe_load_no_dates
 from tests.unit._ember_workflow_fakes import fake_workflow
@@ -100,6 +101,7 @@ def _code_yaml(
         f"    label: {label}\n"
         f"{prompt_line}"
         f"{owned_lines}"
+        "    waits_for_page: true\n"
         "    code: |\n"
         f"{indented}\n"
     )
@@ -826,13 +828,42 @@ async def test_requested_output_contract_does_not_rewrite_model_code(monkeypatch
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "other_file",
+    [
+        None,
+        "of_the_saved_agent",
+        "in_the_submitted_text",
+        "of_the_same_step",
+        "of_a_step_that_is_gone",
+        "of_the_same_step_in_the_submitted_text",
+        "of_the_saved_agent_that_promises_both",
+    ],
+)
 async def test_model_declared_download_contract_is_written_into_proposed_yaml(
-    monkeypatch: pytest.MonkeyPatch,
+    monkeypatch: pytest.MonkeyPatch, other_file: str | None
 ) -> None:
+    """Catches a declared file that drops another step's promise or keeps the one it replaces: runs end wrongly."""
     persisted: list[str] = []
     _stub_successful_update(monkeypatch, persisted)
     ctx = _ctx()
     submitted = _code_yaml('return {"attempted": True}', label="download_statement")
+    declared = {"id": "deliver_statement", "kind": "registered_download", "min_count": 1}
+    others = [{"id": "monthly_report", "kind": "generated_file", "min_count": 1}] if other_file else []
+    contract = {"schema_version": 1, "criteria": others}
+    if other_file == "of_the_saved_agent_that_promises_both":
+        contract["criteria"] = [declared, *others]
+    old_step = {"of_the_saved_agent": None, "of_a_step_that_is_gone": "write_report"}.get(
+        other_file or "", "download_statement"
+    )
+    if other_file and other_file.endswith("in_the_submitted_text"):
+        submitted = submitted.replace("  blocks:", f"  completion_contract: {json.dumps(contract)}\n  blocks:")
+    if other_file and other_file.startswith("of_"):
+        ctx.saved_workflow = fake_workflow(workflow_definition=SimpleNamespace(completion_contract=contract))
+        if old_step:
+            old_yaml = _code_yaml('return {"written": True}', label=old_step)
+            ctx.workflow_yaml = ctx.prior_ember_workflow_yaml = old_yaml
+    replaced = other_file in ("of_the_same_step", "of_a_step_that_is_gone")
     normalized_metadata = {
         "download_statement": {
             "block_label": "download_statement",
@@ -865,15 +896,19 @@ async def test_model_declared_download_contract_is_written_into_proposed_yaml(
     parsed = parse_workflow_yaml(ctx.workflow_yaml)
     assert parsed["workflow_definition"]["completion_contract"] == {
         "schema_version": 1,
-        "criteria": [{"id": "deliver_statement", "kind": "registered_download", "min_count": 1}],
+        "criteria": [declared, *([] if replaced else others)],
     }
+    assert result["data"].get("completion_contract_dropped") == (others if replaced else None)
     assert _single_code(ctx.workflow_yaml) == _single_code(submitted)
     assert persisted == [ctx.workflow_yaml]
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "deleted_by", ["block_edit", "full_rewrite", "full_rewrite_after_refused_edit", "later_turn_on_a_saved_agent"]
+)
 async def test_deleting_download_block_removes_its_model_declared_contract(
-    monkeypatch: pytest.MonkeyPatch,
+    monkeypatch: pytest.MonkeyPatch, deleted_by: str
 ) -> None:
     persisted: list[str] = []
     _stub_successful_update(monkeypatch, persisted)
@@ -898,19 +933,27 @@ async def test_deleting_download_block_removes_its_model_declared_contract(
               return {{"status": "ready"}}
         """
     )
+    ctx.draft_declared_contract = prior_contract
+    delivery = {
+        "id": "deliver_statement",
+        "text": "The requested statement is delivered as a registered file.",
+        "deliverable_kind": "registered_download",
+    }
     ctx.code_artifact_metadata = {
         "download_statement": {
             "block_label": "download_statement",
-            "completion_criteria": [
-                {
-                    "id": "deliver_statement",
-                    "text": "The requested statement is delivered as a registered file.",
-                    "deliverable_kind": "registered_download",
-                }
-            ],
+            "completion_criteria": [] if deleted_by == "full_rewrite_after_refused_edit" else [delivery],
         }
     }
-    submitted = delete_block_from_workflow(ctx.workflow_yaml, "download_statement")
+    if deleted_by == "block_edit":
+        submitted = delete_block_from_workflow(ctx.workflow_yaml, "download_statement")
+    else:
+        submitted = _code_yaml('return {"status": "ready"}', label="keep_status")
+    later_turn = deleted_by == "later_turn_on_a_saved_agent"
+    if later_turn:
+        ctx.saved_workflow = fake_workflow(workflow_definition=SimpleNamespace(completion_contract=prior_contract))
+        ctx.workflow_yaml = _code_yaml('return {"attempted": True}', label="download_statement")
+        ctx.draft_declared_contract, ctx.code_artifact_metadata = None, {}
     normalized_metadata = {
         "keep_status": {
             "block_label": "keep_status",
@@ -935,10 +978,103 @@ async def test_deleting_download_block_removes_its_model_declared_contract(
 
     assert result["ok"] is True
     parsed = parse_workflow_yaml(ctx.workflow_yaml)
-    assert "completion_contract" not in parsed["workflow_definition"]
+    if later_turn:
+        assert "completion_contract" not in parsed["workflow_definition"]
+        assert result["data"]["completion_contract_kept"] == prior_contract["criteria"]
+    else:
+        assert parsed["workflow_definition"]["completion_contract"] is None
+        assert "completion_contract_kept" not in result["data"]
+        assert result["data"]["completion_contract_dropped"] == prior_contract["criteria"]
     assert set(ctx.code_artifact_metadata) == {"keep_status"}
-    assert ctx.clear_persisted_completion_contract is True
     assert persisted == [ctx.workflow_yaml]
+    if later_turn:
+        parsed["title"] = "Find"
+        parsed["workflow_definition"]["blocks"][0]["code"] += "\n"
+        result = await _update_workflow({"workflow_yaml": dump_workflow_yaml(parsed)}, ctx)
+        assert result["ok"] is True and "completion_contract_kept" not in result["data"]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "edit",
+    [
+        "step_deleted",
+        "step_renamed",
+        "null_sent",
+        "step_rewritten",
+        "other_step_rewritten",
+        "title",
+        "refused_before",
+        "second_file_stated",
+        "other_file_stated",
+        "one_of_its_two_files_stated",
+    ],
+)
+async def test_later_message_tells_what_its_edit_does_to_the_file_promise_of_a_waiting_draft(
+    monkeypatch: pytest.MonkeyPatch, edit: str
+) -> None:
+    """Catches a file promise that outlives its step: every run of the accepted agent then ends as terminated."""
+    _stub_successful_update(monkeypatch)
+    criteria = [{"id": "statement", "kind": "generated_file", "min_count": 1}]
+    other = [{"id": "receipt", "kind": "generated_file", "min_count": 1}]
+    promised = criteria + other if edit == "one_of_its_two_files_stated" else criteria
+    contract = {"schema_version": 1, "criteria": promised}
+    stated = {
+        "second_file_stated": {"schema_version": 1, "criteria": criteria + other},
+        "other_file_stated": {"schema_version": 1, "criteria": other},
+        "one_of_its_two_files_stated": {"schema_version": 1, "criteria": other},
+    }.get(edit)
+    waiting = _yaml(
+        f"""
+        title: Search
+        workflow_definition:
+          completion_contract: {json.dumps(contract)}
+          blocks:
+          - block_type: code
+            label: write_statement
+            code: |
+              return {{"written": True}}
+          - block_type: code
+            label: keep_status
+            code: |
+              return {{"status": "ready"}}
+        """
+    )
+    files = ["other_file"] if edit == "refused_before" else [item["id"] for item in promised]
+    declared = [{"id": file, "deliverable_kind": "generated_file"} for file in files]
+    proposal = {
+        EMBER_PROPOSAL_YAML_KEY: waiting,
+        EMBER_PROPOSAL_CODE_ARTIFACT_METADATA_KEY: {"write_statement": {"completion_criteria": declared}},
+    }
+    monkeypatch.setattr(workflow_update_module, "_stored_candidate_proposal", AsyncMock(return_value=proposal))
+    monkeypatch.setattr(
+        app.DATABASE.workflows, "get_workflow_by_permanent_id", AsyncMock(return_value=None), raising=False
+    )
+    ctx = _ctx()
+    await workflow_update_module.restore_pending_workflow_proposal(ctx)
+    submitted = {
+        "step_deleted": lambda: delete_block_from_workflow(waiting, "write_statement"),
+        "step_renamed": lambda: apply_block_edit(waiting, "write_statement", fields={"label": "send_statement"}),
+        "null_sent": lambda: waiting.replace(json.dumps(contract), "null").replace("True", "False"),
+        "step_rewritten": lambda: waiting.replace("True", "False"),
+        "other_step_rewritten": lambda: waiting.replace("ready", "done"),
+        "title": lambda: waiting.replace("title: Search", "title: Find"),
+        "refused_before": lambda: delete_block_from_workflow(waiting, "write_statement"),
+    }.get(edit, lambda: waiting.replace(json.dumps(contract), json.dumps(stated)))()
+
+    result = await _update_workflow({"workflow_yaml": submitted}, ctx)
+
+    assert result["ok"] is True
+    after_run = carry_author_time_findings(result, {})
+    gone = edit in ("step_deleted", "step_renamed", "null_sent", "other_file_stated", "one_of_its_two_files_stated")
+    told = {"second_file_stated": other, "other_file_stated": other}.get(edit)
+    if edit in ("step_rewritten", "refused_before"):
+        told = criteria
+    left = parse_workflow_yaml(ctx.workflow_yaml)["workflow_definition"]["completion_contract"]
+    assert left == (stated or (None if gone else contract))
+    for data in (result["data"], after_run.get("data", {})):
+        assert data.get("completion_contract_dropped") == (criteria if gone else None)
+        assert data.get("completion_contract_kept") == told
 
 
 @pytest.mark.asyncio

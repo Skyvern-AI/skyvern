@@ -1,26 +1,32 @@
 """Real implementations of Azure clients (Vault and Storage) and their factories."""
 
+import contextlib
 import os
-from collections.abc import Callable
+import uuid
+from collections.abc import AsyncGenerator, Callable
 from datetime import datetime, timedelta, timezone
 from mimetypes import add_type, guess_type
+from pathlib import Path
 from typing import IO, Self
+from urllib.parse import quote
 
 import structlog
 from azure.core import MatchConditions
 from azure.core.exceptions import ResourceExistsError, ResourceModifiedError, ResourceNotFoundError
 from azure.identity.aio import ClientSecretCredential, DefaultAzureCredential
 from azure.keyvault.secrets.aio import SecretClient
-from azure.storage.blob import BlobSasPermissions, ContentSettings, StandardBlobTier, generate_blob_sas
+from azure.storage.blob import BlobBlock, BlobSasPermissions, ContentSettings, StandardBlobTier, generate_blob_sas
 from azure.storage.blob.aio import BlobServiceClient, StorageStreamDownloader
 
 from skyvern.config import settings
+from skyvern.exceptions import DownloadCopyError
 from skyvern.forge.sdk.api.azure import (
     AsyncAzureStorageClient,
     AsyncAzureVaultClient,
     AzureClientFactory,
     AzureUri,
 )
+from skyvern.forge.sdk.artifact.utils import write_download_copy
 from skyvern.forge.sdk.schemas.organizations import AzureClientSecretCredential
 from skyvern.utils.content_disposition import build_attachment_disposition
 
@@ -212,6 +218,46 @@ class RealAsyncAzureStorageClient(AsyncAzureStorageClient):
             if existing.size != len(data) or (existing.metadata or {}).get("sha256_checksum") != checksum:
                 raise ValueError("existing object differs from the confirmed download") from None
 
+    async def put_parts_if_absent(
+        self,
+        uri: str,
+        parts: AsyncGenerator[bytes],
+        size: int,
+        checksum: str,
+        tier: StandardBlobTier = StandardBlobTier.HOT,
+    ) -> None:
+        """put_file_if_absent for a blob too large for memory: one part is held at a time.
+
+        Nothing is stored when parts raises: Azure drops blocks that are never committed after a week."""
+        parsed = AzureUri(uri)
+        await self._ensure_container_exists(parsed.container)
+        blob = self._get_blob_service_client().get_container_client(parsed.container).get_blob_client(parsed.blob_path)
+        # Uncommitted blocks belong to the path, so two savers of one download need different ids.
+        prefix = uuid.uuid4().hex
+        blocks: list[BlobBlock] = []
+        async with contextlib.aclosing(parts):
+            async for part in parts:
+                block_id = f"{prefix}{len(blocks):06d}"
+                await blob.stage_block(block_id, part, length=len(part), validate_content=True)
+                blocks.append(BlobBlock(block_id=block_id))
+                # Freed before the next part is asked for, or two would be held.
+                del part
+        try:
+            await blob.commit_block_list(
+                blocks,
+                metadata={"sha256_checksum": checksum},
+                standard_blob_tier=tier,
+                match_condition=MatchConditions.IfMissing,
+            )
+        except Exception as exc:
+            # Either the blob was already there, or the answer to a commit that worked was lost.
+            try:
+                existing = await blob.get_blob_properties()
+            except Exception:
+                raise exc from None
+            if existing.size != size or (existing.metadata or {}).get("sha256_checksum") != checksum:
+                raise ValueError("existing object differs from the confirmed download") from None
+
     async def put_file_if_match(
         self,
         uri: str,
@@ -326,6 +372,23 @@ class RealAsyncAzureStorageClient(AsyncAzureStorageClient):
                 raise
             return None
 
+    async def download_file_to_path(self, uri: str, path: Path) -> bool:
+        """Stream the blob to ``path``; False, after logging, when it cannot be read. A failed local write raises."""
+        parsed = AzureUri(uri)
+        try:
+            container_client = self._get_blob_service_client().get_container_client(parsed.container)
+            download = await container_client.get_blob_client(parsed.blob_path).download_blob()
+            await write_download_copy(download.chunks(), path, Path(uri).name)
+        except DownloadCopyError:
+            raise
+        except ResourceNotFoundError:
+            LOG.warning("Azure blob not found", uri=uri)
+            return False
+        except Exception:
+            LOG.exception("Failed to download from Azure", uri=uri)
+            return False
+        return True
+
     async def open_blob_download(self, uri: str, etag: str) -> StorageStreamDownloader[bytes]:
         """A chunked download that fails once the blob is no longer the ``etag`` version."""
         parsed = AzureUri(uri)
@@ -420,9 +483,8 @@ class RealAsyncAzureStorageClient(AsyncAzureStorageClient):
                 content_disposition=content_disposition,
                 content_type=content_type,
             )
-            return (
-                f"https://{self.account_name}.blob.core.windows.net/{parsed.container}/{parsed.blob_path}?{sas_token}"
-            )
+            blob_path = quote(parsed.blob_path)
+            return f"https://{self.account_name}.blob.core.windows.net/{parsed.container}/{blob_path}?{sas_token}"
         except Exception:
             LOG.exception("Failed to create SAS URL", uri=uri)
             return None

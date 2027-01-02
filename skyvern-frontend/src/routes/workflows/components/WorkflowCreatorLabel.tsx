@@ -20,7 +20,7 @@ function WorkflowCreatorLabel({ createdBy, requestedBy, placeholder }: Props) {
   // Non-member values: null for API-key creates and pre-attribution rows, "{org_id}_user" for the shared UI key.
   const name = isEmber
     ? (requester ?? "Ember")
-    : createdBy === "curator"
+    : createdBy === "curator" || createdBy === "skyvern_support"
       ? "Skyvern"
       : createdBy
         ? resolveMemberName(createdBy)

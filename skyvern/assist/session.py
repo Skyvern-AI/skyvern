@@ -20,6 +20,7 @@ from skyvern.schemas.workflows import ComputerUseBlockYAML, WorkflowCreateYAMLRe
 
 MAX_GOAL_STEPS = 60
 MAX_TYPED_PREVIEW = 60
+MAX_TARGET = 40
 # The log never keeps typed text. After the person allows a sign-in, the saved workflow keeps none of it either.
 SECRET_CONFIRM = re.compile(
     r"sign[ -]?in|log[ -]?in|password|passcode|credential|2fa|one[- ]time|verification code", re.I
@@ -28,6 +29,17 @@ SECRET_CONFIRM = re.compile(
 
 def assist_home() -> Path:
     return Path(os.environ.get("SKYVERN_ASSIST_HOME") or Path.home() / ".skyvern-assist")
+
+
+def private_folder(name: str) -> Path:
+    """A folder in Assist's home that only this account can open; mkdir's mode skips the parents it makes."""
+    home = assist_home()
+    home.mkdir(mode=0o700, parents=True, exist_ok=True)
+    directory = home / name
+    directory.mkdir(mode=0o700, exist_ok=True)
+    # Folders made by earlier versions are open to other accounts.
+    directory.chmod(0o700)
+    return directory
 
 
 @dataclass
@@ -58,9 +70,9 @@ class Session:
     def start(cls, request: str, model: str, provider: str, log: bool = True) -> Session:
         session = cls(request, model, provider)
         if log:
-            directory = assist_home() / "sessions"
-            directory.mkdir(mode=0o700, parents=True, exist_ok=True)
-            session.path = directory / f"{datetime.now(timezone.utc).strftime('%Y%m%dT%H%M%S%fZ')}.jsonl"
+            session.path = (
+                private_folder("sessions") / f"{datetime.now(timezone.utc).strftime('%Y%m%dT%H%M%S%fZ')}.jsonl"
+            )
             session.path.touch(mode=0o600)
         session.write("start", request=request, model=model, provider=provider)
         return session
@@ -95,13 +107,22 @@ class Session:
 
 
 def step_line(step: Step) -> str:
+    line = action_line(step)
+    target = "" if step.secret else str(step.action.get("target") or "")
+    if len(target) > MAX_TARGET:
+        target = target[:MAX_TARGET] + "..."
+    return f"{line} on {target}" if target else line
+
+
+def action_line(step: Step) -> str:
     action = step.action
     kind = action.get("kind")
     if kind == "type":
         if step.secret:
             return "type the sign-in value (not saved)"
         text = str(action.get("text") or "")
-        return f"type {text[:MAX_TYPED_PREVIEW]!r}" + ("..." if len(text) > MAX_TYPED_PREVIEW else "")
+        verb = "replace the text with" if action.get("replace") else "type"
+        return f"{verb} {text[:MAX_TYPED_PREVIEW]!r}" + ("..." if len(text) > MAX_TYPED_PREVIEW else "")
     if kind == "key":
         return f"press {'+'.join(action.get('keys') or [])}"
     if kind == "click":
@@ -112,6 +133,10 @@ def step_line(step: Step) -> str:
         return "drag"
     if kind == "wait":
         return f"wait {action.get('seconds')}s"
+    if kind == "launch":
+        return f"open {action.get('app')}"
+    if kind == "select":
+        return f"choose {action.get('option')!r}"
     return str(kind)
 
 
@@ -194,8 +219,7 @@ def save_workflow(session: Session, http: httpx.Client | None = None) -> str:
 
 
 def write_local(session: Session, definition: str) -> Path:
-    directory = assist_home() / "workflows"
-    directory.mkdir(parents=True, exist_ok=True)
+    directory = private_folder("workflows")
     stem = session.path.stem if session.path is not None else datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%SZ")
     path = directory / f"{stem}.yaml"
     path.write_text(definition, encoding="utf-8")

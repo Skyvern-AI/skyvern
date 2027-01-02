@@ -24,7 +24,7 @@ class TOTPCodeBase(BaseModel):
     )
     workflow_id: str | None = Field(
         default=None,
-        description="The workflow ID the TOTP code is for. It can be the workflow ID of the workflow that the TOTP code is for.",
+        description="The ID of the agent that the TOTP code is for (`wpid_...`), or of one of its saved versions (`w_...`). Without `workflow_run_id` or `task_id`, the code reaches the waiting runs of that agent, and the runs that they started. The response repeats the ID that you sent. The list of codes shows the ID of a saved version.",
         examples=["wpid_123456"],
     )
     workflow_run_id: str | None = Field(
@@ -119,6 +119,14 @@ class RawTOTPCode(BaseModel):
     expired_at: datetime | None
 
 
+class VerificationCodeRequest(BaseModel):
+    """A run that waits for a code that a person has to type."""
+
+    workflow_run_id: str
+    workflow_title: str
+    verification_code_polling_started_at: datetime
+
+
 async def totp_code_from_row(row: TOTPCodeModel) -> TOTPCode:
     totp_code = TOTPCode.model_validate(row)
     if row.fields_encrypted:
@@ -153,3 +161,9 @@ class RawTOTPCodeAccepted(TOTPCode):
             modified_at=raw_row.created_at,
             expired_at=raw_row.expired_at,
         )
+
+
+class ForwardedEmailWithoutCode(RawTOTPCodeAccepted):
+    """An email in a forwarding inbox that no run has read a code from. It never carries the email's text."""
+
+    forwarding_address_id: str

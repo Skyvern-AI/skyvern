@@ -1,5 +1,6 @@
 import { AxiosError } from "axios";
 import {
+  ChevronLeftIcon,
   ExclamationTriangleIcon,
   PlayIcon,
   ReloadIcon,
@@ -45,6 +46,7 @@ import { toast } from "@/components/ui/use-toast";
 import { useCopyApiCredential } from "@/hooks/useApiCredential";
 import { useCredentialGetter } from "@/hooks/useCredentialGetter";
 import { usePageSlots } from "@/store/PageSlots";
+import { CallbackUrlWarning } from "@/routes/workflows/components/CallbackUrlWarning";
 import { useWorkflowQuery } from "@/routes/workflows/hooks/useWorkflowQuery";
 import { useWorkflowStudioEnabled } from "@/hooks/useWorkflowStudioEnabled";
 import { workflowEditorPath } from "./studioNavigation";
@@ -63,16 +65,12 @@ import {
   isIntegrationActionNode,
   type IntegrationCatalogEntryWithActions,
 } from "./editor/nodes/IntegrationActionNode/types";
-import { knownAccountBackends } from "./editor/nodes/IntegrationActionNode/knownAccounts";
 import { validateIntegrationActionNode } from "./editor/nodes/IntegrationActionNode/validate";
 import { EXPERIMENT } from "@/util/onboarding/experimentConfig";
 import { isActivationRun } from "@/util/onboarding/rolloutGating";
 import { useOnboardingStateOptional } from "@/store/onboarding/useOnboardingState";
-import {
-  API_KEY_PLACEHOLDER,
-  type ApiCommandOptions,
-} from "@/util/apiCommands";
-import { runsApiBaseUrl } from "@/util/env";
+import { workflowRunApiCommandOptions } from "@/util/apiCommands";
+import { getErrorDetail } from "@/util/getErrorDetail";
 import { parseHeaderJson } from "@/util/secretHeaders";
 import {
   getRecoveryGuidanceRetryContext,
@@ -459,16 +457,16 @@ function FallbackCredentialList({
         {fallbackCredentialIds.map((credentialId, index) => (
           <li
             key={credentialId}
-            className="flex min-w-0 items-center gap-2 rounded border border-slate-700/60 bg-slate-950/40 px-2 py-1.5 text-xs text-slate-200"
+            className="flex min-w-0 items-center gap-2 rounded border border-slate-700/60 bg-background/40 px-2 py-1.5 text-xs text-foreground dark:bg-slate-950/40 dark:text-slate-200"
           >
-            <span className="shrink-0 text-slate-400">{index + 1}.</span>
+            <span className="shrink-0 text-muted-foreground">{index + 1}.</span>
             <span className="truncate">
               {credentialNamesById.get(credentialId) ?? credentialId}
             </span>
           </li>
         ))}
       </ol>
-      <p className="text-xs text-slate-400">
+      <p className="text-xs text-muted-foreground">
         If the run fails {triggerText}, Skyvern retries it automatically with
         the next fallback.
       </p>
@@ -603,7 +601,6 @@ function RunWorkflowForm({
           validateIntegrationActionNode(
             node,
             catalog.isError ? undefined : catalog.data,
-            knownAccountBackends(),
             true,
           ),
         )
@@ -794,11 +791,10 @@ function RunWorkflowForm({
       );
     },
     onError: (error: AxiosError) => {
-      const detail = (error.response?.data as { detail?: string })?.detail;
       toast({
         variant: "destructive",
         title: "Failed to start agent run",
-        description: detail ?? error.message,
+        description: getErrorDetail(error),
       });
     },
   });
@@ -906,19 +902,29 @@ function RunWorkflowForm({
     <Form {...form}>
       <form
         onSubmit={form.handleSubmit(onSubmit, handleInvalid)}
-        className="space-y-8"
+        className="space-y-8 max-md:pb-16"
       >
-        <header className="flex items-end justify-between gap-4">
-          <div className="space-y-5">
-            <h1 className="text-3xl">
+        <header className="flex flex-col gap-4 md:flex-row md:items-end md:justify-between">
+          <Link
+            to={`/agents/${workflowPermanentId}/runs`}
+            className="-mb-4 -ml-1 inline-flex h-9 w-fit items-center gap-0.5 text-sm font-medium text-muted-foreground hover:text-foreground md:hidden"
+          >
+            <ChevronLeftIcon className="size-4" />
+            Agent
+          </Link>
+          <div className="min-w-0 space-y-2 md:space-y-5">
+            <h1 className="break-words text-2xl max-md:text-[22px] max-md:font-semibold max-md:leading-7 md:text-3xl">
               Inputs{workflow?.title ? ` - ${workflow.title}` : ""}
             </h1>
-            <h2 className="text-lg text-muted-foreground">
+            <h2 className="text-base text-muted-foreground max-md:text-sm md:text-lg">
               Fill the placeholder values that you have linked throughout your
               agent.
             </h2>
           </div>
-          <div className="flex shrink-0 gap-2">
+          <div
+            data-phone-action-bar
+            className="flex shrink-0 flex-wrap gap-2 max-md:fixed max-md:inset-x-0 max-md:bottom-[var(--phone-tab-bar-height,0px)] max-md:z-30 max-md:flex-nowrap max-md:border-t max-md:border-border max-md:bg-background max-md:px-4 max-md:py-2.5 max-md:[&>button:last-child]:flex-1 max-md:[&>button]:h-11"
+          >
             <CopyApiCommandDropdown
               getOptions={() => {
                 const values = form.getValues();
@@ -933,20 +939,12 @@ function RunWorkflowForm({
                   workflowPermanentId,
                 );
 
-                // Build headers - x-max-steps-override is optional and can be added manually if needed
-                const headers: Record<string, string> = {
-                  "Content-Type": "application/json",
-                  "x-api-key": copyApiCredential ?? API_KEY_PLACEHOLDER,
-                };
-
-                return {
-                  method: "POST",
-                  url: `${runsApiBaseUrl}/run/workflows`,
-                  body: runMachineId
+                return workflowRunApiCommandOptions(
+                  runMachineId
                     ? { ...transformedBody, desktop_machine_id: runMachineId }
                     : transformedBody,
-                  headers,
-                } satisfies ApiCommandOptions;
+                  copyApiCredential,
+                );
               }}
             />
             <Button
@@ -1106,7 +1104,7 @@ function RunWorkflowForm({
         )}
 
         {loginCredentialInputs.length > 0 && (
-          <div className="space-y-8 rounded-lg bg-slate-elevation3 px-6 py-5">
+          <div className="space-y-8 rounded-lg bg-slate-elevation3 px-4 py-5 md:px-6">
             <header>
               <h1 className="text-lg">Login credentials</h1>
             </header>
@@ -1154,9 +1152,9 @@ function RunWorkflowForm({
                     }}
                     render={({ field }) => (
                       <FormItem>
-                        <div className="flex gap-16">
+                        <div className="flex flex-col gap-3 md:flex-row md:gap-16">
                           <FormLabel className="!text-foreground">
-                            <div className="w-72">
+                            <div className="w-full md:w-72">
                               <div className="flex items-center gap-2 text-lg">
                                 {title}
                                 <span className="text-sm text-muted-foreground">
@@ -1198,18 +1196,23 @@ function RunWorkflowForm({
                 const primaryCredentialId =
                   credentialIds[0] ?? parameter.credential_id;
                 return (
-                  <div key={parameter.key} className="flex gap-16">
-                    <div className="w-72 shrink-0 text-slate-50">
+                  <div
+                    key={parameter.key}
+                    className="flex flex-col gap-3 md:flex-row md:gap-16"
+                  >
+                    <div className="w-full shrink-0 text-foreground md:w-72">
                       <div className="flex items-center gap-2 text-lg">
                         {title}
-                        <span className="text-sm text-slate-400">
+                        <span className="text-sm text-muted-foreground">
                           credential
                         </span>
                       </div>
-                      <h2 className="text-sm text-slate-400">{description}</h2>
+                      <h2 className="text-sm text-muted-foreground">
+                        {description}
+                      </h2>
                     </div>
                     <div className="w-full space-y-2">
-                      <div className="flex min-w-0 items-center gap-2 rounded border border-slate-700/60 bg-slate-950/40 px-2 py-1.5 text-xs text-slate-200">
+                      <div className="flex min-w-0 items-center gap-2 rounded border border-slate-700/60 bg-background/40 px-2 py-1.5 text-xs text-foreground dark:bg-slate-950/40 dark:text-slate-200">
                         <span className="min-w-0 truncate">
                           {credentialNamesById.get(primaryCredentialId) ??
                             primaryCredentialId}
@@ -1266,7 +1269,7 @@ function RunWorkflowForm({
         )}
 
         {showGenericInputs && (
-          <div className="space-y-8 rounded-lg bg-slate-elevation3 px-6 py-5">
+          <div className="space-y-8 rounded-lg bg-slate-elevation3 px-4 py-5 md:px-6">
             <header>
               <h1 className="text-lg">
                 {loginCredentialInputs.length > 0 ? "Other inputs" : "Inputs"}
@@ -1345,9 +1348,9 @@ function RunWorkflowForm({
                   render={({ field }) => {
                     return (
                       <FormItem>
-                        <div className="flex gap-16">
+                        <div className="flex flex-col gap-3 md:flex-row md:gap-16">
                           <FormLabel className="!text-foreground">
-                            <div className="w-72">
+                            <div className="w-full md:w-72">
                               <div className="flex items-center gap-2 text-lg">
                                 {parameter.key}
                                 <span className="text-sm text-muted-foreground">
@@ -1405,7 +1408,7 @@ function RunWorkflowForm({
           </div>
         )}
 
-        <div className="space-y-8 rounded-lg bg-slate-elevation3 px-6 py-5">
+        <div className="space-y-8 rounded-lg bg-slate-elevation3 px-4 py-5 md:px-6">
           <header>
             <h1 className="text-lg">Settings</h1>
           </header>
@@ -1431,9 +1434,9 @@ function RunWorkflowForm({
             render={({ field }) => {
               return (
                 <FormItem>
-                  <div className="flex gap-16">
+                  <div className="flex flex-col gap-3 md:flex-row md:gap-16">
                     <FormLabel>
-                      <div className="w-72">
+                      <div className="w-full md:w-72">
                         <div className="flex items-center gap-2 text-lg">
                           Webhook Callback URL
                         </div>
@@ -1454,6 +1457,7 @@ function RunWorkflowForm({
                           }
                         />
                       </FormControl>
+                      <CallbackUrlWarning url={field.value as string | null} />
                       <FormMessage />
                     </div>
                   </div>
@@ -1468,9 +1472,9 @@ function RunWorkflowForm({
             render={({ field }) => {
               return (
                 <FormItem>
-                  <div className="flex gap-16">
+                  <div className="flex flex-col gap-3 md:flex-row md:gap-16">
                     <FormLabel>
-                      <div className="w-72">
+                      <div className="w-full md:w-72">
                         <div className="flex items-center gap-2 text-lg">
                           Proxy Location
                         </div>
@@ -1496,7 +1500,7 @@ function RunWorkflowForm({
           />
         </div>
 
-        <div className="space-y-8 rounded-lg bg-slate-elevation3 px-6 py-5">
+        <div className="space-y-8 rounded-lg bg-slate-elevation3 px-4 py-5 md:px-6">
           <Accordion type="single" collapsible>
             <AccordionItem value="advanced" className="border-b-0">
               <AccordionTrigger className="py-0">
@@ -1518,9 +1522,9 @@ function RunWorkflowForm({
                             : (field.value as string);
                         return (
                           <FormItem>
-                            <div className="flex gap-16">
+                            <div className="flex flex-col gap-3 md:flex-row md:gap-16">
                               <FormLabel>
-                                <div className="w-72">
+                                <div className="w-full md:w-72">
                                   <div className="flex items-center gap-2 text-lg">
                                     Browser Type
                                   </div>
@@ -1583,9 +1587,9 @@ function RunWorkflowForm({
                     render={({ field }) => {
                       return (
                         <FormItem>
-                          <div className="flex gap-16">
+                          <div className="flex flex-col gap-3 md:flex-row md:gap-16">
                             <FormLabel>
-                              <div className="w-72">
+                              <div className="w-full md:w-72">
                                 <div className="flex items-center gap-2 text-lg">
                                   Browser Session ID
                                 </div>
@@ -1619,9 +1623,9 @@ function RunWorkflowForm({
                     name="reuseBrowserSession"
                     render={({ field }) => (
                       <FormItem>
-                        <div className="flex gap-16">
+                        <div className="flex flex-col gap-3 md:flex-row md:gap-16">
                           <FormLabel>
-                            <div className="w-72">
+                            <div className="w-full md:w-72">
                               <div className="flex items-center gap-2 text-lg">
                                 Reuse browser session
                               </div>
@@ -1681,9 +1685,9 @@ function RunWorkflowForm({
                     render={({ field }) => {
                       return (
                         <FormItem>
-                          <div className="flex gap-16">
+                          <div className="flex flex-col gap-3 md:flex-row md:gap-16">
                             <FormLabel>
-                              <div className="w-72">
+                              <div className="w-full md:w-72">
                                 <div className="flex items-center gap-2 text-lg">
                                   Browser Profile
                                 </div>
@@ -1786,9 +1790,9 @@ function RunWorkflowForm({
                     render={({ field }) => {
                       return (
                         <FormItem>
-                          <div className="flex gap-16">
+                          <div className="flex flex-col gap-3 md:flex-row md:gap-16">
                             <FormLabel>
-                              <div className="w-72">
+                              <div className="w-full md:w-72">
                                 <div className="flex items-center gap-2 text-lg">
                                   Browser Address
                                 </div>
@@ -1824,9 +1828,9 @@ function RunWorkflowForm({
                     render={({ field }) => {
                       return (
                         <FormItem>
-                          <div className="flex gap-16">
+                          <div className="flex flex-col gap-3 md:flex-row md:gap-16">
                             <FormLabel>
-                              <div className="w-72">
+                              <div className="w-full md:w-72">
                                 <div className="flex items-center gap-2 text-lg">
                                   Extra HTTP Headers
                                 </div>
@@ -1858,9 +1862,9 @@ function RunWorkflowForm({
                     render={({ field }) => {
                       return (
                         <FormItem>
-                          <div className="flex gap-16">
+                          <div className="flex flex-col gap-3 md:flex-row md:gap-16">
                             <FormLabel>
-                              <div className="w-72">
+                              <div className="w-full md:w-72">
                                 <div className="flex items-center gap-2 text-lg">
                                   CDP Connect Headers
                                 </div>
@@ -1894,9 +1898,9 @@ function RunWorkflowForm({
                     render={({ field }) => {
                       return (
                         <FormItem>
-                          <div className="flex gap-16">
+                          <div className="flex flex-col gap-3 md:flex-row md:gap-16">
                             <FormLabel>
-                              <div className="w-72">
+                              <div className="w-full md:w-72">
                                 <div className="flex items-center gap-2 text-lg">
                                   Max Screenshot Scrolls
                                 </div>

@@ -22,6 +22,7 @@ from skyvern.forge.sdk.ember.ask_user import (
     RUN_GROUP_CHECK_BACK_TOOL_NAME,
     RUN_GROUP_RESULTS_TOOL_NAME,
     SINGLE_RUN_TOOL_NAME,
+    WORKFLOW_COPY_TOOL_NAME,
 )
 from skyvern.forge.sdk.ember.code_write_diff import CodeWriteDiff
 from skyvern.forge.sdk.ember.context import (
@@ -118,6 +119,8 @@ _TOOL_ACTIVITY_DISPLAY_LABELS = {
     "fill_credential_field": "Entering saved credentials",
     "solve_page_challenge": "Solving the page's verification challenge",
     "start_fresh_browser": "Starting a fresh browser",
+    "list_running_browsers": "Checking your running browsers",
+    "use_browser_session": "Switching browsers",
     "extend_browser_session": "Extending the browser session",
     "upload_attached_file": "Attaching your file to the page",
     "read_attached_pdf": "Reading your attached document",
@@ -140,6 +143,7 @@ _TOOL_ACTIVITY_DISPLAY_LABELS = {
     ACCOUNT_GROUP_RESUME_TOOL_NAME: "Reviewing a resume with you",
     RUN_GROUP_CHECK_BACK_TOOL_NAME: "Setting a check-back",
     CREDENTIAL_DELETE_TOOL_NAME: "Reviewing a credential deletion with you",
+    WORKFLOW_COPY_TOOL_NAME: "Reviewing an agent copy with you",
     "set_work_plan": "Updating its plan",
 }
 

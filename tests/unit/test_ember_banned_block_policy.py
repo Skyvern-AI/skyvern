@@ -1105,6 +1105,9 @@ async def test_agent_step_is_served_listed_and_saved_only_with_the_org_grant_and
         step_tools = schema["data"]["tools_the_step_can_call"]
         assert {"browser_task", "web_search", "file_download", "http_request", "finish", "fail"} <= set(step_tools)
         assert "run_block" not in step_tools
+        account_arguments = schema["data"]["connected_account_arguments"]
+        assert account_arguments["google_sheets__write_rows"] == ["connection_id"]
+        assert "login" not in account_arguments
         assert ctx.workflow_yaml == _AGENT_STEP_THEN_BRANCH
     else:
         assert "check_page (agent_step, block_type_unavailable)" in write["error"]

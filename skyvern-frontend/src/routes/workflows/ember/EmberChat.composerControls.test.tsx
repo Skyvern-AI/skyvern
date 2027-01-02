@@ -543,9 +543,7 @@ describe("EmberChat — unflagged S4 composer", () => {
     await renderChat({ codeBlockMode: true });
     const ta = textarea();
 
-    expect(ta.getAttribute("placeholder")).toBe(
-      "Ask Ember to build or change your workflow…",
-    );
+    expect(ta.getAttribute("placeholder")).toBe("Tell Ember what to do");
     // Border + focus ring moved off the textarea onto the wrapping container.
     expect(ta.className).not.toContain("border-input");
     expect(ta.closest("[class*='focus-within']")).not.toBeNull();

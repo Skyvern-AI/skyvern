@@ -55,6 +55,7 @@ from skyvern.forge.sdk.workflow.reached_download_target import (
     can_deliver_registered_download,
 )
 from skyvern.utils.url_validators import scrub_url_for_code_literal
+from skyvern.webeye.actions.key_names import TYPED_CHARACTER, split_key_chord
 
 LOG = structlog.get_logger()
 
@@ -1675,16 +1676,24 @@ def _is_anonymous_structural_dismissal_click(interaction: Mapping[str, Any]) -> 
     return _is_structural_dismissal_click(interaction) and not _is_optional_dismissal_click(interaction)
 
 
+def _replayable_key(interaction: Mapping[str, Any]) -> str:
+    key = str(interaction.get("key") or "")
+    if key.strip() == TYPED_CHARACTER:
+        # It says that a key was pressed, not which one.
+        return ""
+    return "+".join("Space" if part == " " else part.strip() for part in split_key_chord(key))
+
+
 def _last_action_interaction_index(trajectory: Sequence[Mapping[str, Any]]) -> int:
     last = -1
     for index, interaction in enumerate(trajectory):
         tool_name = str(interaction.get("tool_name") or "")
         if tool_name not in _ENTRY_TARGET_TOOLS:
             continue
-        # An empty-key press_key is dropped as missing_key and emits nothing, so it must not claim the
+        # A press_key without a key to replay is dropped as missing_key and emits nothing, so it must not claim the
         # terminal index — otherwise a trailing empty keypress steals it from a real terminal dismissal
         # click and defeats the reclassify-to-required guard.
-        if tool_name == "press_key" and not str(interaction.get("key") or "").strip():
+        if tool_name == "press_key" and not _replayable_key(interaction):
             continue
         last = index
     return last
@@ -2365,7 +2374,7 @@ def synthesize_code_block(
 
         if tool_name == "press_key":
             emit_snapshot_recovery(trajectory_index, action_indent)
-            key = str(interaction.get("key") or "").strip()
+            key = _replayable_key(interaction)
             if not key:
                 notes.append("dropped a press_key interaction with no recorded key")
                 diagnostics.dropped_interactions.append(

@@ -4,6 +4,7 @@ import os
 import platform
 import random
 import re
+import secrets
 import time
 
 # 6/20/2022 12AM
@@ -97,6 +98,9 @@ TAG_VALUE_PREFIX = "tval"
 UPLOADED_FILE_PREFIX = "file"
 RUN_FEEDBACK_PREFIX = "fb"
 AGENT_FEEDBACK_PREFIX = "afb"
+EMPLOYEE_PREFIX = "emp"
+EMPLOYEE_CASE_PREFIX = "empc"
+EMPLOYEE_ENTRY_PREFIX = "empe"
 
 
 def generate_workflow_id() -> str:
@@ -269,6 +273,11 @@ def generate_proxy_usage_id() -> str:
     return f"{PROXY_USAGE_PREFIX}_{int_id}"
 
 
+def generate_browser_embed_id() -> str:
+    # Whoever knows this ID can open the browser, so it must not follow from the clock.
+    return f"be_{secrets.token_hex(16)}"
+
+
 def generate_browser_profile_id() -> str:
     int_id = generate_id()
     return f"{BROWSER_PROFILE_PREFIX}_{int_id}"
@@ -350,6 +359,21 @@ def generate_run_feedback_id() -> str:
 def generate_agent_feedback_id() -> str:
     int_id = generate_id()
     return f"{AGENT_FEEDBACK_PREFIX}_{int_id}"
+
+
+def generate_employee_id() -> str:
+    int_id = generate_id()
+    return f"{EMPLOYEE_PREFIX}_{int_id}"
+
+
+def generate_employee_case_id() -> str:
+    int_id = generate_id()
+    return f"{EMPLOYEE_CASE_PREFIX}_{int_id}"
+
+
+def generate_employee_entry_id() -> str:
+    int_id = generate_id()
+    return f"{EMPLOYEE_ENTRY_PREFIX}_{int_id}"
 
 
 def generate_gmail_send_dispatch_id() -> str:

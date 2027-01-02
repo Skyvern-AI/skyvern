@@ -28,6 +28,11 @@ class FileParserBlock(UniversalBaseModel):
     file_url: str
     file_type: typing.Optional[FileType] = None
     json_schema: typing.Optional[typing.Dict[str, typing.Optional[typing.Any]]] = None
+    worksheet: typing.Optional[str] = None
+    force_ocr: typing.Optional[bool] = pydantic.Field(default=None)
+    """
+    PDF only: ignore the PDF's embedded text layer and read the pages with vision OCR instead. Use it when a PDF's text layer is unreadable in a way Skyvern does not detect on its own. OCR reads at most the first 50 pages, so a longer PDF loses the rest; leave this off unless the text layer is unusable.
+    """
 
     if IS_PYDANTIC_V2:
         model_config: typing.ClassVar[pydantic.ConfigDict] = pydantic.ConfigDict(extra="allow", frozen=True)  # type: ignore # Pydantic v2

@@ -1,7 +1,6 @@
 from __future__ import annotations
 
 import uuid
-from collections.abc import Callable
 from contextlib import nullcontext
 from datetime import datetime, timedelta
 from typing import cast
@@ -63,6 +62,7 @@ from skyvern.forge.sdk.schemas.persistent_browser_sessions import (
     EXTERNAL_CDP_BROWSER_VENDOR,
     FINAL_STATUSES,
     SESSION_RETIREMENT_RUNNABLE_TYPE,
+    BeforeSessionCommit,
     Extensions,
     PersistentBrowserSession,
     PersistentBrowserSessionStatus,
@@ -141,11 +141,21 @@ def clear_terminal_session_fields(row: PersistentBrowserSessionModel) -> None:
         row.upstream_cdp_url = None
 
 
-def complete_browser_session_row(row: PersistentBrowserSessionModel, close_reason: str | None = None) -> bool:
+def session_end_within_time_limit(row: PersistentBrowserSessionModel, ended_at: datetime) -> datetime:
+    """``ended_at``, but no later than the session's own time limit and never before its start."""
+    if row.started_at is None or row.timeout_minutes is None:
+        return ended_at
+    return max(row.started_at, min(ended_at, row.started_at + timedelta(minutes=row.timeout_minutes)))
+
+
+def complete_browser_session_row(
+    row: PersistentBrowserSessionModel, close_reason: str | None = None, *, end_within_time_limit: bool = False
+) -> bool:
     """Apply the normal completed outcome to a locked row. The caller commits."""
     if row.completed_at is not None:
         return False
-    row.completed_at = naive_utc_now()
+    now = naive_utc_now()
+    row.completed_at = session_end_within_time_limit(row, now) if end_within_time_limit else now
     row.close_reason = row.close_reason or close_reason
     row.status = resolve_terminal_status("completed", row.close_reason)
     clear_terminal_session_fields(row)
@@ -1413,6 +1423,19 @@ class BrowserSessionsRepository(BaseRepository):
             )
             await session.commit()
 
+    @db_operation("set_current_target_id")
+    async def set_current_target_id(self, session_id: str, organization_id: str, current_target_id: str) -> None:
+        """Name the tab in which the session's next run starts. A run names its own when it releases the session."""
+        async with self.Session() as session:
+            await session.execute(
+                update(PersistentBrowserSessionModel)
+                .where(PersistentBrowserSessionModel.persistent_browser_session_id == session_id)
+                .where(PersistentBrowserSessionModel.organization_id == organization_id)
+                .where(PersistentBrowserSessionModel.deleted_at.is_(None))
+                .values(current_target_id=current_target_id)
+            )
+            await session.commit()
+
     @db_operation("mark_persistent_browser_session_close_requested")
     async def mark_persistent_browser_session_close_requested(
         self, session_id: str, organization_id: str, close_requested_at: datetime | None = None
@@ -1572,7 +1595,7 @@ class BrowserSessionsRepository(BaseRepository):
         browser_settings: BrowserSettings | None = None,
         created_for_workflow_run_id: str | None = None,
         created_for_workflow_permanent_id: str | None = None,
-        stage_infra: Callable[[AsyncSession, str], None] | None = None,
+        before_commit: BeforeSessionCommit | None = None,
     ) -> PersistentBrowserSession:
         """Create a new persistent browser session."""
         extensions_str: list[str] | None = (
@@ -1655,8 +1678,8 @@ class BrowserSessionsRepository(BaseRepository):
                 run.browser_session_id = browser_session.persistent_browser_session_id
             # Validate after this flush (the proxy pin's UPDATE stamps modified_at) and before commit expires the row.
             await session.flush()
-            if stage_infra is not None:
-                stage_infra(session, browser_session.persistent_browser_session_id)
+            if before_commit is not None:
+                await before_commit(session, browser_session.persistent_browser_session_id)
             created = self._session_from_row(browser_session)
             await session.commit()
             return created
@@ -2196,6 +2219,7 @@ class BrowserSessionsRepository(BaseRepository):
         *,
         workflow_run_id: str | None = None,
         close_reason: str | None = None,
+        end_within_time_limit: bool = False,
     ) -> PersistentBrowserSession:
         """Close a specific persistent browser session."""
         # Cloud consumes this out-of-band context when close emits lifecycle telemetry.
@@ -2210,7 +2234,9 @@ class BrowserSessionsRepository(BaseRepository):
                 )
             ).first()
             if persistent_browser_session:
-                if not complete_browser_session_row(persistent_browser_session, close_reason):
+                if not complete_browser_session_row(
+                    persistent_browser_session, close_reason, end_within_time_limit=end_within_time_limit
+                ):
                     return self._session_from_row(persistent_browser_session)
                 await session.commit()
                 await session.refresh(persistent_browser_session)

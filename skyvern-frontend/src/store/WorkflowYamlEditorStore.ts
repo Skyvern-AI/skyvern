@@ -88,6 +88,14 @@ export function selectEditorMutationLocked(
   return state.commitInProgress || state.emberAcceptance !== null;
 }
 
+// While a person edits the YAML, a change that the app makes by itself would make that draft stale, and it could not
+// be saved.
+export function selectAutomaticEditsLocked(
+  state: WorkflowYamlEditorState,
+): boolean {
+  return state.active || selectEditorMutationLocked(state);
+}
+
 export const AUTHORING_SAVE_MESSAGE =
   "Finish the current authoring action before saving";
 

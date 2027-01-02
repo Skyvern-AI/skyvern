@@ -75,6 +75,7 @@ export class TabScope {
     this.onScopeChange = onScopeChange;
     this.scopedTabIds = new Set();
     this.scopeAdmissions = new Map();
+    this.provisionalAdmissions = new Map();
     this.pendingReleases = new Map();
     this.quarantinedTabIds = new Set();
     this.activeCloses = new Map();
@@ -138,6 +139,7 @@ export class TabScope {
     });
     chrome.tabs.onRemoved.addListener((tabId) => {
       this.debuggerRouter?.closeWatchers?.get(tabId)?.disarm();
+      this.activeCloses.get(tabId)?.resolveGone?.(true);
       this.activeCloses.delete(tabId);
       this.observeCreation({ tabId, removed: true });
       this.cancelTabOperations(
@@ -291,6 +293,7 @@ export class TabScope {
     this.scopedTabIds.clear();
     for (const tabId of scopedTabIds) this.notifyScopeChange(tabId, false);
     this.pendingAdoptions.clear();
+    this.provisionalAdmissions.clear();
     this.scopedGroupIds.clear();
     this.expectedGroupTransitions.clear();
     this.tabOperations.clear();
@@ -329,6 +332,7 @@ export class TabScope {
 
   recordScopeAdmission(tabId) {
     this.scopeAdmissions.set(tabId, (this.scopeAdmissions.get(tabId) ?? 0) + 1);
+    this.provisionalAdmissions.delete(tabId);
     this.pendingReleases.delete(tabId);
   }
 
@@ -935,6 +939,8 @@ export class TabScope {
     const values = requireArgs(args);
     const tabId = requireTabId(values.tabId);
     const release = this.beginRelease(tabId);
+    const generation = this.operationGeneration;
+    const close = { watcher: null, gone: null };
     try {
       return await this.runTabOperation(tabId, async (lease) => {
         const created = this.createdTabIds.has(tabId);
@@ -953,7 +959,6 @@ export class TabScope {
           );
         }
         lease.assertCurrent();
-        const close = { watcher: null, nativeStarted: false };
         this.activeCloses.set(tabId, close);
         const endQuarantine = () => {
           if (this.activeCloses.get(tabId) !== close) return;
@@ -962,7 +967,7 @@ export class TabScope {
         };
         lease.onCancel(() => {
           close.watcher?.disarm();
-          if (!close.nativeStarted) endQuarantine();
+          if (!close.gone) endQuarantine();
         });
         let previousActiveTab = null;
         if (this.debuggerRouter?.attachedTabs.has(tabId)) {
@@ -991,15 +996,20 @@ export class TabScope {
         this.quarantinedTabIds.add(tabId);
         let removePromise;
         try {
-          close.nativeStarted = true;
+          close.gone = new Promise((resolve) => {
+            close.resolveGone = resolve;
+          });
           removePromise = chrome.tabs.remove(tabId);
         } catch (error) {
+          close.gone = null;
           close.watcher?.disarm();
           endQuarantine();
           throw error;
         }
-        const trackedRemove =
-          Promise.resolve(removePromise).finally(endQuarantine);
+        const trackedRemove = Promise.resolve(removePromise).finally(() => {
+          close.resolveGone(false);
+          endQuarantine();
+        });
         void trackedRemove.catch(() => undefined);
         let kept = false;
         try {
@@ -1068,9 +1078,30 @@ export class TabScope {
         }
         return {};
       });
+    } catch (error) {
+      if (!close.gone || !isScopeRevocation(error)) throw error;
+      // Chrome can ungroup or remove a closing tab before it answers.
+      return this.resolveClose(tabId, close.gone, generation, error);
     } finally {
       this.endRelease(tabId, release);
     }
+  }
+
+  async resolveClose(tabId, gone, generation, error) {
+    const current = () => generation === this.operationGeneration;
+    const closed = await this.debuggerRouter
+      ?.withTimeout(async () => {
+        if (!(await gone)) {
+          const tabs = await chrome.tabs.query({});
+          if (tabs.some((tab) => tab.id === tabId)) return false;
+        }
+        if (!current()) return false;
+        await this.handleTabRemoved(tabId);
+        return true;
+      }, CLOSE_CLEANUP_TIMEOUT_MS)
+      .catch(() => false);
+    if (!closed || !current()) throw error;
+    return {};
   }
 
   async handBackKeptTab(tabId, previousActiveTab, lease) {
@@ -1255,7 +1286,7 @@ export class TabScope {
     }
     const generation = this.operationGeneration;
     const adoption = await this.adoptPopup(tab, generation);
-    if (generation !== this.operationGeneration) return;
+    let admitted = false;
     const admitCreatedTab = async () => {
       if (
         this.quarantinedTabIds.has(tab.id) ||
@@ -1263,6 +1294,7 @@ export class TabScope {
       )
         return;
       await this.runTabOperation(tab.openerTabId, async (openerLease) => {
+        if (this.provisionalAdmissions.has(tab.openerTabId)) return;
         try {
           await this.assertControllableLocked(tab.openerTabId, openerLease);
         } catch (error) {
@@ -1274,69 +1306,99 @@ export class TabScope {
         if (isTabRestricted(tab)) {
           return;
         }
-        await this.runTabOperation(tab.id, async (lease) => {
-          openerLease.assertCurrent();
-          await this.assertControllableLocked(tab.openerTabId, openerLease);
-          this.assertCreationAdmission(tab.id);
-          try {
-            this.createdTabIds.add(tab.id);
-            this.assertAdoptionCurrent(adoption);
-            await this.persistScope(lease);
-            const scopedTab = await this.addToScopeLocked(tab, lease);
+        const openerGroupId = this.scopedGroupIds.get(tab.openerTabId);
+        const initialAdmission = this.scopeAdmission(tab.id);
+        let provisional;
+        const rollback = (lease) => {
+          if (this.scopeAdmission(tab.id) === provisional.admission) {
+            return this.removeFromScopeLocked(tab.id, "unshared", true, lease);
+          }
+        };
+        try {
+          await this.runTabOperation(tab.id, async (lease) => {
             openerLease.assertCurrent();
             await this.assertControllableLocked(tab.openerTabId, openerLease);
-            lease.assertCurrent();
+            this.assertCreationAdmission(tab.id);
             this.assertAdoptionCurrent(adoption);
-            this.notifyScopeChange(scopedTab.id, true);
-            this.sendEvent(EVENTS.TABS_CREATED, {
-              tabId: scopedTab.id,
-              openerTabId: tab.openerTabId,
-              url: tabUrl(scopedTab),
-            });
+            // Let the initial URL update arrive before scope makes it cancel admission.
+            await this.persistScope(lease);
+            if (!this.isScoped(tab.id) && this.scopeAdmission(tab.id) > 0) {
+              // It was handed back. Keep the adoption record for its late move event.
+              admitted = true;
+              return;
+            }
+            const scopedTab = await this.addToScopeLocked(
+              tab,
+              lease,
+              (admission) => {
+                provisional = { admission, lease };
+                this.provisionalAdmissions.set(tab.id, provisional);
+              },
+            );
+            try {
+              openerLease.assertCurrent();
+              await this.assertControllableLocked(tab.openerTabId, openerLease);
+              lease.assertCurrent();
+              this.assertAdoptionCurrent(adoption);
+              this.notifyScopeChange(scopedTab.id, true);
+              this.sendEvent(EVENTS.TABS_CREATED, {
+                tabId: scopedTab.id,
+                openerTabId: tab.openerTabId,
+                url: tabUrl(scopedTab),
+              });
+            } catch (error) {
+              if (provisional && lease.isCurrent()) {
+                try {
+                  await rollback(lease);
+                } catch {}
+              }
+              throw error;
+            }
+            admitted = true;
+            this.provisionalAdmissions.delete(tab.id);
             if (adoption?.openerActive) {
               try {
                 await chrome.tabs.update(tab.id, { active: true });
               } catch {}
             }
-          } catch (error) {
-            if (error.creationIdentification) {
-              // An adopted popup cannot be the explicit creation's normal tab.
-              // Keep ownership so reset can close it while admission waits.
-              if (!adoption) {
-                this.createdTabIds.delete(tab.id);
-                await this.persistScope();
-              }
-              throw error;
-            }
-            if (this.scopedTabIds.has(tab.id)) {
-              try {
-                await this.removeFromScopeLocked(
-                  tab.id,
-                  "unshared",
-                  true,
-                  lease,
-                );
-              } catch {
-                // Continue closing the child tab.
-              }
-            }
+          });
+        } catch (error) {
+          if (provisional && !admitted && !provisional.lease.isCurrent()) {
+            // Cancellation releases the queue before the original callback finishes.
             try {
-              await this.closeCreatedTab(tab.id);
-            } catch {
-              // Preserve the original setup error. The tab-removal event retries persistence.
-            }
-            throw error;
+              await this.runTabOperation(tab.id, rollback, generation, false);
+            } catch {}
           }
-        });
+          if (
+            !admitted &&
+            !error.creationIdentification &&
+            !this.isScoped(tab.id)
+          ) {
+            const admission = provisional?.admission ?? initialAdmission;
+            await this.ungroupTabLocked(
+              tab.id,
+              openerGroupId,
+              () =>
+                !this.isScoped(tab.id) &&
+                this.scopeAdmission(tab.id) === admission,
+            );
+          }
+          throw error;
+        } finally {
+          if (this.provisionalAdmissions.get(tab.id) === provisional) {
+            this.provisionalAdmissions.delete(tab.id);
+          }
+        }
       });
     };
     try {
+      if (generation !== this.operationGeneration) return;
       return await this.runCreationAdmission(tab.id, admitCreatedTab, true);
     } finally {
       if (adoption) {
         adoption.admissionDone = true;
         if (
-          adoption.matched &&
+          (!admitted || adoption.matched) &&
           this.pendingAdoptions.get(tab.id) === adoption
         ) {
           this.pendingAdoptions.delete(tab.id);
@@ -1361,6 +1423,13 @@ export class TabScope {
             await this.removeFromScopeLocked(tabId, "closed", false, lease);
           } else if (ownershipChanged) {
             await this.persistScope(lease);
+          }
+          if (this.debuggerRouter?.attachedTabs.has(tabId)) {
+            this.debuggerRouter.clearDetachedState(
+              tabId,
+              null,
+              "target_closed",
+            );
           }
         },
         this.operationGeneration,
@@ -1563,7 +1632,7 @@ export class TabScope {
     return !tabExists;
   }
 
-  async addToScopeLocked(tab, lease = null) {
+  async addToScopeLocked(tab, lease = null, onAdmission = null) {
     if (!Number.isInteger(tab.id)) {
       throw new ProtocolError(
         ERROR_CODES.TAB_NOT_FOUND,
@@ -1578,9 +1647,15 @@ export class TabScope {
         "The requested tab is still being reconciled after reset.",
       );
     }
+    if (this.isScoped(tab.id)) {
+      await this.groupTabLocked(tab, lease);
+      return this.assertControllableLocked(tab.id, lease);
+    }
     this.recordCreationOwnershipTransfer(tab.id);
     this.scopedTabIds.add(tab.id);
     this.recordScopeAdmission(tab.id);
+    const admission = this.scopeAdmission(tab.id);
+    onAdmission?.(admission);
     try {
       await this.persistScope(lease);
       lease?.assertCurrent();
@@ -1588,14 +1663,16 @@ export class TabScope {
       lease?.assertCurrent();
       return await this.assertControllableLocked(tab.id, lease);
     } catch (error) {
+      const isCurrent = () => this.scopeAdmission(tab.id) === admission;
+      if (!isCurrent()) throw error;
       const scopedGroupId = this.scopedGroupIds.get(tab.id);
       this.scopedTabIds.delete(tab.id);
       this.notifyScopeChange(tab.id, false);
       this.scopedGroupIds.delete(tab.id);
       if (Number.isInteger(scopedGroupId) && scopedGroupId >= 0) {
-        await this.ungroupTabLocked(tab.id, scopedGroupId);
+        await this.ungroupTabLocked(tab.id, scopedGroupId, isCurrent);
       }
-      await this.persistScope(lease);
+      if (isCurrent()) await this.persistScope(lease);
       throw error;
     }
   }
@@ -1629,6 +1706,14 @@ export class TabScope {
     if (!this.scopedTabIds.delete(tabId)) {
       return;
     }
+    let announced = false;
+    const announce = () => {
+      if (announced) return;
+      announced = true;
+      this.sendEvent(EVENTS.SCOPE_TAB_REMOVED, { tabId, reason });
+    };
+    // The broker needs this event to release the tab, also when cleanup stops.
+    lease?.onCancel(announce);
     this.notifyScopeChange(tabId, false);
     // Hand the tab back to the operator. A later reset must not close it.
     this.createdTabIds.delete(tabId);
@@ -1648,7 +1733,7 @@ export class TabScope {
         lease?.assertCurrent();
         await this.ungroupTabLocked(tabId, scopedGroupId);
         lease?.assertCurrent();
-        this.sendEvent(EVENTS.SCOPE_TAB_REMOVED, { tabId, reason });
+        announce();
       }
     }
   }
@@ -1696,6 +1781,8 @@ export class TabScope {
       await this.persistScope(lease);
       return;
     }
+    const admission = this.scopeAdmission(tabId);
+    const previousGroupId = this.scopedGroupIds.get(tabId);
     let groupId;
     try {
       let existingGroup;
@@ -1715,6 +1802,12 @@ export class TabScope {
       }
       lease?.assertCurrent();
       this.assertAdoptionCurrent(adoption);
+      if (
+        previousGroupId !== undefined &&
+        previousGroupId !== existingGroup?.id
+      ) {
+        return;
+      }
       const expectedGroupId = existingGroup?.id ?? ANY_GROUP_ID;
       const transition = this.expectGroupTransition(tabId, expectedGroupId);
       let grouped = false;
@@ -1758,13 +1851,18 @@ export class TabScope {
       }
       lease?.assertCurrent();
     } catch (error) {
-      // A cancelled lease must still undo a completed Chrome grouping.
-      if (Number.isInteger(groupId)) {
-        await this.ungroupTabLocked(tabId, groupId);
+      if (previousGroupId === undefined) {
+        if (Number.isInteger(groupId)) {
+          await this.ungroupTabLocked(
+            tabId,
+            groupId,
+            () => this.scopeAdmission(tabId) === admission,
+          );
+        }
+        lease?.assertCurrent();
+        this.scopedGroupIds.delete(tabId);
+        await this.persistScope(lease);
       }
-      lease?.assertCurrent();
-      this.scopedGroupIds.delete(tabId);
-      await this.persistScope(lease);
       if (error instanceof ProtocolError) {
         throw error;
       }

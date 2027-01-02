@@ -26,15 +26,23 @@ import { useBrowserProfileUsageQuery } from "./hooks/useBrowserProfileUsageQuery
 
 type Props = {
   profile: BrowserProfileApiResponse;
+  dialog?: { open: boolean; onOpenChange: (open: boolean) => void };
   // When set, render a labeled button (detail page); otherwise an icon button (list row).
   label?: string;
   // Open the dialog on mount (detail page reached via ?refresh from the credentials fix-by-hand link).
   autoOpen?: boolean;
 };
 
-function RefreshBrowserProfileButton({ profile, label, autoOpen }: Props) {
-  const [open, setOpen] = useState(autoOpen ?? false);
+function RefreshBrowserProfileButton({
+  profile,
+  dialog,
+  label,
+  autoOpen,
+}: Props) {
+  const [localOpen, setLocalOpen] = useState(autoOpen ?? false);
   const createSession = useCreateBrowserSessionMutation();
+  const open = dialog?.open ?? localOpen;
+  const setOpen = dialog?.onOpenChange ?? setLocalOpen;
   const { data: usage, isLoading } = useBrowserProfileUsageQuery(
     profile.browser_profile_id,
     { enabled: open },
@@ -73,15 +81,20 @@ function RefreshBrowserProfileButton({ profile, label, autoOpen }: Props) {
 
   return (
     <Dialog open={open} onOpenChange={setOpen}>
-      <TooltipProvider>
-        <Tooltip>
-          <TooltipTrigger asChild>
-            <DialogTrigger asChild>{trigger}</DialogTrigger>
-          </TooltipTrigger>
-          <TooltipContent>Refresh browser profile</TooltipContent>
-        </Tooltip>
-      </TooltipProvider>
-      <DialogContent onCloseAutoFocus={(e) => e.preventDefault()}>
+      {!dialog && (
+        <TooltipProvider>
+          <Tooltip>
+            <TooltipTrigger asChild>
+              <DialogTrigger asChild>{trigger}</DialogTrigger>
+            </TooltipTrigger>
+            <TooltipContent>Refresh browser profile</TooltipContent>
+          </Tooltip>
+        </TooltipProvider>
+      )}
+      <DialogContent
+        className="max-md:[&_input]:h-11"
+        onCloseAutoFocus={(e) => e.preventDefault()}
+      >
         <DialogHeader>
           <DialogTitle>Open a live browser with this profile</DialogTitle>
           <DialogDescription>

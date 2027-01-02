@@ -48,6 +48,7 @@ type SidebarNavLinkProps = Omit<ComponentPropsWithoutRef<"a">, "href"> & {
 };
 
 type Props = {
+  rowClassName?: string;
   items: Array<SidebarNavItem>;
   collapsed?: boolean;
 };
@@ -172,7 +173,8 @@ function hasActiveChild(
   );
   return (
     item.children?.some((child) => {
-      if (child.active === false || !child.to) {
+      if (child.active !== undefined) return child.active;
+      if (!child.to) {
         return false;
       }
       const requireExactQuery =
@@ -262,7 +264,7 @@ function CollapsedNavItem({
             </span>
             <span className="min-w-0 flex-1 truncate">{item.label}</span>
             {item.badge ? (
-              <span className="rounded bg-neutral-200 px-1.5 py-0.5 text-[9px] font-medium uppercase leading-none text-neutral-500 dark:bg-white/[0.06] dark:text-neutral-400">
+              <span className="rounded bg-neutral-200 px-1.5 py-0.5 text-[9px] font-medium uppercase leading-none text-neutral-500 dark:bg-white/[0.06] dark:text-neutral-400 max-md:text-[13px]">
                 {item.badge}
               </span>
             ) : null}
@@ -336,7 +338,11 @@ function CollapsedNavItem({
   );
 }
 
-function SidebarTreeNav({ items, collapsed: collapsedOverride }: Props) {
+function SidebarTreeNav({
+  items,
+  collapsed: collapsedOverride,
+  rowClassName,
+}: Props) {
   const collapsedFromStore = useSidebarStore((state) => state.collapsed);
   const collapsed = collapsedOverride ?? collapsedFromStore;
   const isActive = useIsActive();
@@ -450,6 +456,7 @@ function SidebarTreeNav({ items, collapsed: collapsedOverride }: Props) {
             "text-neutral-950 dark:text-neutral-100":
               active && hasChildren && !collapsed,
           },
+          rowClassName,
         );
         const topLevelIconClassName = cn(
           "flex size-4 shrink-0 items-center justify-center text-neutral-500 transition-colors duration-100 group-hover:text-neutral-900 dark:text-neutral-500 dark:group-hover:text-neutral-300",
@@ -485,7 +492,7 @@ function SidebarTreeNav({ items, collapsed: collapsedOverride }: Props) {
                   {item.label}
                 </span>
                 {item.badge ? (
-                  <span className="rounded bg-neutral-200 px-1.5 py-0.5 text-[9px] font-medium uppercase leading-none text-neutral-500 dark:bg-white/[0.06] dark:text-neutral-400">
+                  <span className="rounded bg-neutral-200 px-1.5 py-0.5 text-[9px] font-medium uppercase leading-none text-neutral-500 dark:bg-white/[0.06] dark:text-neutral-400 max-md:text-[13px]">
                     {item.badge}
                   </span>
                 ) : null}
@@ -517,7 +524,7 @@ function SidebarTreeNav({ items, collapsed: collapsedOverride }: Props) {
                   <span className="min-w-0 flex-1 truncate">{item.label}</span>
                 )}
                 {!collapsed && item.badge ? (
-                  <span className="rounded bg-neutral-200 px-1.5 py-0.5 text-[9px] font-medium uppercase leading-none text-neutral-500 dark:bg-white/[0.06] dark:text-neutral-400">
+                  <span className="rounded bg-neutral-200 px-1.5 py-0.5 text-[9px] font-medium uppercase leading-none text-neutral-500 dark:bg-white/[0.06] dark:text-neutral-400 max-md:text-[13px]">
                     {item.badge}
                   </span>
                 ) : null}
@@ -535,7 +542,8 @@ function SidebarTreeNav({ items, collapsed: collapsedOverride }: Props) {
                       hiddenChildCount > 0 &&
                       childIndex === item.initialVisibleChildren;
                     const childActive =
-                      child.active === false || !child.to || child.external
+                      child.active ??
+                      (!child.to || child.external
                         ? false
                         : isActive(
                             child.to,
@@ -544,7 +552,7 @@ function SidebarTreeNav({ items, collapsed: collapsedOverride }: Props) {
                               childPathsWithQuerySiblings.has(
                                 normalizePath(child.to),
                               ),
-                          );
+                          ));
                     const childClassName = cn(
                       "group/child flex h-7 w-full items-center gap-2 rounded-md px-2 text-left text-[13px] font-medium leading-5 text-neutral-500 transition-colors duration-100 hover:bg-neutral-200/70 hover:text-neutral-950 dark:text-neutral-400 dark:hover:bg-white/[0.04] dark:hover:text-neutral-200",
                       {
@@ -553,6 +561,7 @@ function SidebarTreeNav({ items, collapsed: collapsedOverride }: Props) {
                         "pointer-events-none opacity-50": child.disabled,
                         "opacity-60": partiallyHidden && !child.disabled,
                       },
+                      rowClassName,
                     );
                     const childStyle = partiallyHidden
                       ? {
@@ -638,7 +647,10 @@ function SidebarTreeNav({ items, collapsed: collapsedOverride }: Props) {
                 hiddenChildCount > 0 ? (
                   <button
                     type="button"
-                    className="flex h-7 w-full items-center gap-2 rounded-md px-2 text-left text-[13px] font-medium leading-5 text-neutral-500 transition-colors duration-100 hover:bg-neutral-200/70 hover:text-neutral-950 dark:text-neutral-400 dark:hover:bg-white/[0.04] dark:hover:text-neutral-200"
+                    className={cn(
+                      "flex h-7 w-full items-center gap-2 rounded-md px-2 text-left text-[13px] font-medium leading-5 text-neutral-500 transition-colors duration-100 hover:bg-neutral-200/70 hover:text-neutral-950 dark:text-neutral-400 dark:hover:bg-white/[0.04] dark:hover:text-neutral-200",
+                      rowClassName,
+                    )}
                     onClick={() => {
                       setExpandedChildren((value) => ({
                         ...value,

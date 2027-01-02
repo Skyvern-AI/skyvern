@@ -1,7 +1,7 @@
 import { useCallback, useEffect, useRef, useState } from "react";
 import { useCredentialGetter } from "@/hooks/useCredentialGetter";
 import { useLogging } from "@/hooks/useLogging";
-import { getWebSocketProtocols } from "@/util/env";
+import { getWebSocketProtocols, hasWebSocketCredential } from "@/util/env";
 import {
   heldButtonName,
   mouseButtonName,
@@ -13,10 +13,18 @@ import {
   virtualKeyCodeFor,
 } from "./cdpInputUtils";
 import { STREAM_POPUP_ATTRIBUTE } from "./SelectPopupList";
+import {
+  STREAM_MAX_RECONNECT_ATTEMPTS,
+  streamReconnectDelayMs,
+} from "./streamLifecycle";
 
-// 4411 is emitted mid-session (page resolution or dispatch failed), so unlike a setup-time close it
-// leaves a channel the user still believes is live; without a reconnect, input is dead until reload.
-const RECONNECTABLE_CODES = new Set([1006, 1011, 4408, 4410, 4411]);
+const FINAL_CLOSE_CODES = new Set([
+  1000, // closed on purpose
+  1002, // sign-in refused
+  4403, // access denied or revoked
+  4404, // session or run missing or closed by its owner
+  4409, // the run is closing
+]);
 const MOUSE_MOVE_BUFFER_THRESHOLD = 64 * 1024;
 const DRAG_DEAD_ZONE_PX = 3;
 const NATIVE_PASTE_WAIT_MS = 250;
@@ -25,6 +33,8 @@ const LATE_NATIVE_PASTE_WINDOW_MS = 2_000;
 const CONSOLE_CLIENT_TIMEOUT_MS = 45_000;
 // The server answers each navigation within about 35 s; this only covers an answer that never comes.
 const NAVIGATION_SIGN_LIMIT_MS = 45_000;
+
+export type InputOutage = "reconnecting" | "lost";
 
 export type ConsoleStatus =
   | "ok"
@@ -41,9 +51,13 @@ export interface ConsoleResult {
 }
 
 interface UseCdpInputOptions {
+  autoControl?: boolean;
+  onSocketClose?: () => void;
   clientId: string;
   inputWsUrl: string | null;
   interactive: boolean;
+  // True while the view that holds containerRef is mounted.
+  pictureShown: boolean;
   viewportWidth: number;
   viewportHeight: number;
   onClipboardPaste?: (text: string) => void;
@@ -80,6 +94,7 @@ interface UseCdpInputReturn {
   userIsControlling: boolean;
   setUserIsControlling: (v: boolean) => void;
   inputReady: boolean;
+  inputOutage: InputOutage | null;
   containerRef: React.RefObject<HTMLDivElement>;
   handlers: {
     handleMouseDown: (e: React.MouseEvent<HTMLImageElement>) => void;
@@ -116,6 +131,10 @@ const NAVIGATE_ERROR_MESSAGES: Record<string, string> = {
   invalid_url: "Enter a valid http(s) URL.",
 };
 
+function hostBlockedMessage(host: string) {
+  return `${host} isn't allowed. Ask your admin to add it.`;
+}
+
 function isEditableTarget(target: EventTarget | null) {
   return (
     target instanceof HTMLInputElement ||
@@ -125,9 +144,12 @@ function isEditableTarget(target: EventTarget | null) {
 }
 
 export function useCdpInput({
+  autoControl = false,
+  onSocketClose,
   clientId,
   inputWsUrl,
   interactive,
+  pictureShown,
   viewportWidth,
   viewportHeight,
   onClipboardPaste,
@@ -139,8 +161,21 @@ export function useCdpInput({
   onInput,
   onToggleConsole,
 }: UseCdpInputOptions): UseCdpInputReturn {
-  const [userIsControlling, setUserIsControlling] = useState(false);
+  // Keep control through reconnects without carrying it to another browser.
+  const [controlledUrl, setControlledUrl] = useState<string | null>(null);
+  if (controlledUrl !== null && controlledUrl !== inputWsUrl) {
+    setControlledUrl(null);
+  }
+  const controlTaken = autoControl || controlledUrl !== null;
+  const onSocketCloseRef = useRef(onSocketClose);
+  onSocketCloseRef.current = onSocketClose;
+  const setUserIsControlling = useCallback(
+    (taken: boolean) => setControlledUrl(taken ? inputWsUrl : null),
+    [inputWsUrl],
+  );
   const [inputReady, setInputReady] = useState(false);
+  const [inputOutage, setInputOutage] = useState<InputOutage | null>(null);
+  const userIsControlling = controlTaken && inputReady;
   const [navigateError, setNavigateError] = useState<string | null>(null);
   const [pendingNavigations, setPendingNavigations] = useState(0);
   const [consoleAvailable, setConsoleAvailable] = useState(false);
@@ -177,12 +212,10 @@ export function useCdpInput({
   const serverClipboardRef = useRef(false);
   const serverNavigateDoneRef = useRef(false);
   const containerRef = useRef<HTMLDivElement>(null);
-  const userIsControllingRef = useRef(false);
   const inputReconnectTimerRef = useRef<ReturnType<typeof setTimeout> | null>(
     null,
   );
   const inputReconnectAttemptsRef = useRef(0);
-  const inputStoppedRef = useRef(false);
   const parseFailureLoggedRef = useRef(false);
   const gaveUpLoggedRef = useRef(false);
   const inputEventCountRef = useRef(0);
@@ -248,7 +281,9 @@ export function useCdpInput({
   useEffect(() => {
     if (!interactive || !inputWsUrl) return;
 
-    inputStoppedRef.current = false;
+    let lastRefusal = -Infinity;
+    let hadInput = false;
+    let stopped = false;
     inputReconnectAttemptsRef.current = 0;
     parseFailureLoggedRef.current = false;
     gaveUpLoggedRef.current = false;
@@ -263,7 +298,6 @@ export function useCdpInput({
     const workflowRunId = targetType === "workflow_run" ? targetId : null;
 
     function connectInputWs(protocols: string[]) {
-      if (inputStoppedRef.current) return;
       if (inputSocketRef.current) {
         inputSocketRef.current.close();
       }
@@ -272,13 +306,12 @@ export function useCdpInput({
         protocols,
       );
       inputSocketRef.current = ws;
+      // Not at "ready": before it, the server can already name a website that it left.
+      setNavigateError(null);
 
       ws.addEventListener("open", () => {
         if (inputSocketRef.current !== ws) return;
         console.log("[cdp-input] WebSocket connected");
-        if (userIsControllingRef.current) {
-          ws.send(JSON.stringify({ kind: "take-control" }));
-        }
       });
       ws.addEventListener("error", (e) => {
         console.error("[cdp-input] WebSocket error", e);
@@ -288,18 +321,14 @@ export function useCdpInput({
         try {
           const msg = JSON.parse(event.data);
           if (msg.kind === "ready") {
-            console.log(
-              "[cdp-input] Server ready, sending current control state",
-            );
+            console.log("[cdp-input] Server ready");
+            hadInput = true;
+            setInputOutage(null);
             inputReconnectAttemptsRef.current = 0;
             serverClipboardRef.current = msg.clipboard === true;
             serverNavigateDoneRef.current = msg.navigateDone === true;
             setInputReady(true);
-            setNavigateError(null);
             setPendingNavigations(0);
-            if (userIsControllingRef.current) {
-              ws.send(JSON.stringify({ kind: "take-control" }));
-            }
           }
           if (msg.kind === "console") {
             setConsoleAvailable(msg.available === true);
@@ -345,9 +374,14 @@ export function useCdpInput({
           }
           if (msg.kind === "navigate-error") {
             setNavigateError(
-              NAVIGATE_ERROR_MESSAGES[msg.reason] ??
-                "Couldn't navigate to that URL.",
+              msg.host
+                ? hostBlockedMessage(msg.host)
+                : (NAVIGATE_ERROR_MESSAGES[msg.reason] ??
+                    "Couldn't navigate to that URL."),
             );
+          }
+          if (msg.kind === "host-blocked") {
+            setNavigateError(hostBlockedMessage(msg.host));
           }
           if (msg.kind === "navigate-done" || msg.kind === "navigate-error") {
             setPendingNavigations((count) => Math.max(0, count - 1));
@@ -372,24 +406,44 @@ export function useCdpInput({
         serverNavigateDoneRef.current = false;
         setConsoleAvailable(false);
         settlePendingEvaluations("The connection to the browser closed.");
-        userIsControllingRef.current = false;
-        setUserIsControlling(false);
         inputSocketRef.current = null;
 
-        if (!inputStoppedRef.current && RECONNECTABLE_CODES.has(event.code)) {
-          if (inputReconnectTimerRef.current) {
-            clearTimeout(inputReconnectTimerRef.current);
+        onSocketCloseRef.current?.();
+        if (autoControl && event.code === 4411) {
+          const now = Date.now();
+          if (now - lastRefusal < 10_000) {
+            setInputOutage("lost");
+            return;
           }
-          inputReconnectTimerRef.current = setTimeout(() => {
-            reconnectInputWs();
-          }, 2000);
+          lastRefusal = now;
         }
+        // An embed can replace an expired pass while the socket reconnects.
+        if (
+          FINAL_CLOSE_CODES.has(event.code) &&
+          !(autoControl && (event.code === 1002 || event.code === 4403))
+        ) {
+          setControlledUrl(null);
+          // The picture itself says that the browser is gone, and a refresh does not bring it back.
+          const browserGone = event.code === 4404 || event.code === 4409;
+          setInputOutage(
+            (hadInput || autoControl) && !browserGone ? "lost" : null,
+          );
+          return;
+        }
+        if (!autoControl && event.code === 4411) {
+          // The server also sends 4411 when it refuses control. Retaking it
+          // could loop because ready resets the retry count.
+          setControlledUrl(null);
+        }
+        scheduleReconnect();
       });
     }
 
-    async function reconnectInputWs() {
-      if (inputStoppedRef.current) return;
-      if (inputReconnectAttemptsRef.current >= 5) {
+    function scheduleReconnect() {
+      const maxAttempts = autoControl ? STREAM_MAX_RECONNECT_ATTEMPTS : 5;
+      if (inputReconnectAttemptsRef.current >= maxAttempts) {
+        setControlledUrl(null);
+        setInputOutage("lost");
         console.log("[cdp-input] Max reconnect attempts reached, giving up");
         if (!gaveUpLoggedRef.current) {
           gaveUpLoggedRef.current = true;
@@ -403,24 +457,36 @@ export function useCdpInput({
         }
         return;
       }
-      inputReconnectAttemptsRef.current += 1;
-      console.log(
-        `[cdp-input] Reconnecting (attempt ${inputReconnectAttemptsRef.current}/5)`,
-      );
+      setInputOutage("reconnecting");
+      inputReconnectTimerRef.current = setTimeout(() => {
+        inputReconnectAttemptsRef.current += 1;
+        console.log(
+          `[cdp-input] Reconnecting (attempt ${inputReconnectAttemptsRef.current}/${maxAttempts})`,
+        );
+        void dialInputWs();
+      }, streamReconnectDelayMs(inputReconnectAttemptsRef.current));
+    }
+
+    async function dialInputWs() {
       try {
         const protocols = await getWebSocketProtocols(credentialGetter);
+        if (stopped) return;
+        // A missing token can be temporary. Connecting without it causes a final close.
+        if (!hasWebSocketCredential(protocols)) {
+          throw new Error("No credential");
+        }
         connectInputWs(protocols);
       } catch (e) {
-        console.error("[cdp-input] Failed to get credentials for reconnect", e);
+        if (stopped) return;
+        console.error("[cdp-input] Failed to connect to input socket", e);
+        scheduleReconnect();
       }
     }
 
-    getWebSocketProtocols(credentialGetter).then((protocols) => {
-      connectInputWs(protocols);
-    });
+    void dialInputWs();
 
     return () => {
-      inputStoppedRef.current = true;
+      stopped = true;
       if (inputReconnectTimerRef.current) {
         clearTimeout(inputReconnectTimerRef.current);
         inputReconnectTimerRef.current = null;
@@ -429,23 +495,28 @@ export function useCdpInput({
         inputSocketRef.current.close();
         inputSocketRef.current = null;
       }
+      setInputReady(false);
+      setInputOutage(null);
       setConsoleAvailable(false);
       settlePendingEvaluations("The connection to the browser closed.");
       cancelPendingMouseMove();
     };
-  }, [interactive, inputWsUrl, credentialGetter, clientId, logging]);
+  }, [
+    autoControl,
+    interactive,
+    inputWsUrl,
+    credentialGetter,
+    clientId,
+    logging,
+  ]);
 
   useEffect(() => {
-    userIsControllingRef.current = userIsControlling;
     return () => {
       cancelPendingMouseMove();
     };
   }, [userIsControlling]);
 
   useEffect(() => {
-    // A stale error from a prior take-control stint should not linger next to a page
-    // that has since been ceded, retaken, and possibly navigated by other means.
-    setNavigateError(null);
     setPendingNavigations(0);
     setSelectPopupState(null);
     const ws = inputSocketRef.current;
@@ -461,16 +532,32 @@ export function useCdpInput({
   }, [userIsControlling]);
 
   useEffect(() => {
-    if (userIsControlling) {
+    // A stale error from a prior take-control stint should not linger next to a page
+    // that has since been ceded, retaken, and possibly navigated by other means.
+    setNavigateError(null);
+    if (controlTaken) {
       containerRef.current?.focus();
     } else {
       containerRef.current?.blur();
     }
-  }, [userIsControlling]);
+  }, [controlTaken]);
+
+  useEffect(() => {
+    // An outage removes the address field at once and the whole picture later, each with its focus.
+    // Take the focus back only if nothing else has it, in this page or around an embedded view.
+    if (
+      userIsControlling &&
+      pictureShown &&
+      document.hasFocus() &&
+      document.activeElement === document.body
+    ) {
+      containerRef.current?.focus({ preventScroll: true });
+    }
+  }, [userIsControlling, pictureShown]);
 
   // Wheel event listener (needs non-passive to preventDefault)
   useEffect(() => {
-    if (!interactive || !userIsControlling) return;
+    if (!interactive || !userIsControlling || !pictureShown) return;
     const el = containerRef.current;
     if (!el) return;
 
@@ -544,7 +631,13 @@ export function useCdpInput({
       }
       wheelAccumulatorRef.current = null;
     };
-  }, [interactive, userIsControlling, viewportWidth, viewportHeight]);
+  }, [
+    interactive,
+    userIsControlling,
+    pictureShown,
+    viewportWidth,
+    viewportHeight,
+  ]);
 
   const sendInputEvent = useCallback((payload: Record<string, unknown>) => {
     const ws = inputSocketRef.current;
@@ -1030,6 +1123,7 @@ export function useCdpInput({
     userIsControlling,
     setUserIsControlling,
     inputReady,
+    inputOutage,
     containerRef,
     handlers: {
       handleMouseDown,

@@ -55,9 +55,11 @@ from skyvern.forge.sdk.workflow.models.block import (
     CodeBlock,
     CodeBlockStep,
     ErrorCode,
+    _ai_fallback_skip_note,
     _published_capture_formats,
     code_failure_source_line,
 )
+from skyvern.forge.sdk.workflow.models.code_block_recorder import CallEffect
 from skyvern.forge.sdk.workflow.models.parameter import (
     BitwardenCreditCardDataParameter,
     CredentialParameter,
@@ -67,6 +69,7 @@ from skyvern.forge.sdk.workflow.models.parameter import (
     WorkflowParameter,
     WorkflowParameterType,
 )
+from skyvern.forge.sdk.workflow.models.run_limits import LimitReached
 from skyvern.forge.sdk.workflow.models.workflow import WorkflowDefinition, WorkflowRun
 from skyvern.forge.sdk.workflow.reached_download_target import (
     GENERATED_FILE_ARTIFACT_IDS_KEY,
@@ -796,6 +799,7 @@ def _install_db_fakes(
     downloaded_files: list[FileInfo] | None = None,
     extracted_information: ExtractedInformation | _Unset = _UNSET,
     ember_lineage: bool = False,
+    limit_reached: LimitReached | None = None,
 ) -> dict[str, Any]:
     created_task = _FakeTask("tsk_escalation", TaskStatus.running)
     updated_after_run = _FakeTask("tsk_escalation", final_status, extracted_information=extracted_information)
@@ -833,6 +837,8 @@ def _install_db_fakes(
     async def _execute_step(*args: object, **kwargs: object) -> tuple[None, None, None]:
         state["execute_step_calls"] += 1
         state["execute_step_kwargs"] = kwargs
+        if limit_reached is not None:
+            skyvern_context.ensure_context().task_limits_reached[created_task.task_id] = limit_reached
         return None, None, None
 
     async def _get_current_attempt_downloaded_files(*args: object, **kwargs: object) -> list[FileInfo]:
@@ -1078,9 +1084,9 @@ async def _execute_inline_failure_with_download_output(
 @pytest.mark.asyncio
 async def test_rendered_error_code_misuse_returns_and_records_failed_result(monkeypatch: pytest.MonkeyPatch) -> None:
     _install_db_fakes(monkeypatch, final_status=TaskStatus.completed)
-    block = _make_code_block(code="raise ErrorCode({{ arguments }})")
+    block = _make_code_block(code="raise ErrorCode(code='{{ error_code }}', reasoning='why')")
     context = _make_context()
-    context.values["arguments"] = "code='A', reasoning='why'"
+    context.values["error_code"] = "A"
     fake_page = MagicMock()
     fake_browser_state = SimpleNamespace(
         get_working_page=AsyncMock(return_value=fake_page), engine_selection=None, browser_artifacts=BrowserArtifacts()
@@ -2530,24 +2536,33 @@ async def test_dead_nav_seat_navigates_live_page_before_escalation_runs(
     directly for a dead-nav seat."""
     ai_fallback_flag("o_test")
     monkeypatch.setattr(CodeBlock, "record_output_parameter_value", AsyncMock(return_value=None))
-    _install_db_fakes(monkeypatch, final_status=TaskStatus.completed)
+    state = _install_db_fakes(monkeypatch, final_status=TaskStatus.completed)
     target_url = "https://dead-nav.example.com/login"
     block = _make_code_block(code=f'await page.goto("{target_url}")')
     exc = RuntimeError("navigation failed")
     browser_state = _browser_state()
     live_page = MagicMock(name="live_page")
+    addresses = ["https://h/left-by-the-code"]
+    browser_state.navigate_to_url.side_effect = lambda *, page, url: addresses.append(url)
+    recording_page = _recording_page(exc)
+    recording_page.recorded_actions = MagicMock(
+        return_value=[_recorded_call(0, None, "locator.click #go", ActionStatus.completed)]
+    )
+    recording_page._call_effects = lambda: {"act_0": CallEffect(moved_to=addresses[-1])}
 
     result = await _heal(
         block,
         _make_context(),
         exc,
-        _recording_page(exc),
+        recording_page,
         browser_state=browser_state,
         page=live_page,
     )
 
     assert result is not None and result.success is True
     browser_state.navigate_to_url.assert_awaited_once_with(page=live_page, url=target_url)
+    (call,) = state["execute_step_kwargs"]["recovery_code_progress"].executed_calls
+    assert call.moved_to == "https://h/left-by-the-code"
 
 
 @pytest.mark.asyncio
@@ -3815,30 +3830,69 @@ async def test_escalation_runs_its_own_task(
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("mask_secrets", "shown_username", "shown_address", "release_keys"),
+    [
+        (False, "jdoe.smith", "placeholder_card_address", ["card", "site", "desk"]),
+        (True, "*****", "*****", ["site", "desk"]),
+    ],
+)
 async def test_secret_value_never_leaks_into_goal_or_task(
-    monkeypatch: pytest.MonkeyPatch, ai_fallback_flag: Callable[[str | None], None]
+    monkeypatch: pytest.MonkeyPatch,
+    ai_fallback_flag: Callable[[str | None], None],
+    mask_secrets: bool,
+    shown_username: str,
+    shown_address: str,
+    release_keys: list[str],
 ) -> None:
     ai_fallback_flag("o_test")
     state = _install_db_fakes(monkeypatch, final_status=TaskStatus.completed)
     monkeypatch.setattr(CodeBlock, "record_output_parameter_value", AsyncMock(return_value=None))
+    address = "12 Elm Street"
     block = _make_code_block(
         steps=[CodeBlockStep(description=f"submit token {SECRET_VALUE}", line_start=1, line_end=1)],
-        prompt=f"Sign in with {SECRET_VALUE} and download",
-        data_schema={"type": "object", "properties": {f"receipt_{SECRET_VALUE}": {"type": "string"}}},
+        prompt=f"Sign in with {SECRET_VALUE} as jdoe.smith, enter {address}, get the code at +15550100 and download "
+        "with placeholder_site_pin",
+        data_schema={
+            "type": "object",
+            "properties": {f"receipt_{SECRET_VALUE}": {"type": "string", "description": "for jdoe.smith"}},
+        },
+        error_code_mapping={"LOCKED": "account placeholder_desk_username is locked"},
     )
     exc = RuntimeError("rotted selector")
+    context = _make_context(with_secret=True)
+    for key, field, value in (
+        ("card", "address", address),
+        ("login", "username", "jdoe.smith"),
+        ("login", "totp_identifier", "+15550100"),
+        ("site", "pin", "8d-pin-41"),
+        ("desk", "username", "elm.desk"),
+    ):
+        context.secrets[f"placeholder_{key}_{field}"] = value
+        context.values.setdefault(key, {})[field] = f"placeholder_{key}_{field}"
+        context.parameters[key] = WorkflowParameter.model_construct(
+            key=key, workflow_parameter_type=WorkflowParameterType.CREDENTIAL_ID
+        )
+    context.mask_secrets = mask_secrets
+    context._register_username_id("placeholder_login_username")
 
-    result = await _heal(block, _make_context(with_secret=True), exc, _recording_page(exc))
+    result = await _heal(block, context, exc, _recording_page(exc))
 
     assert result is not None
     goal = state["create_task_kwargs"]["navigation_goal"]
-    assert SECRET_VALUE not in goal
-    assert "*****" in goal
+    assert goal == (
+        f"Sign in with ***** as {shown_username}, enter {shown_address}, get the code at ***** and download "
+        "with placeholder_site_pin"
+    )
+    assert f"for {shown_username}" in _string_values(state["create_task_kwargs"]["extracted_information_schema"])
+    # The block declares none of these credentials, so their placeholders are what bring their saved-site checks along.
+    assert sorted(state["execute_step_kwargs"]["recovery_release_parameter_keys"]) == sorted(release_keys)
     assert state["execute_step_kwargs"]["recovery_code_progress"].failed_step == "submit token *****"
     assert _string_values(state["create_task_kwargs"]["extracted_information_schema"])
     assert "receipt_*****" in state["create_task_kwargs"]["data_extraction_goal"]
     for value in state["create_task_kwargs"].values():
         assert SECRET_VALUE not in str(value)
+        assert address not in str(value)
 
 
 @pytest.mark.asyncio
@@ -3851,15 +3905,25 @@ async def test_completed_heal_masks_secret_in_recorded_output(
     _install_db_fakes(
         monkeypatch,
         final_status=TaskStatus.completed,
-        extracted_information={"token": SECRET_VALUE},
+        extracted_information={
+            "token": SECRET_VALUE,
+            "card": "CVV placeholder_card_cvv",
+            "account": "Checking - placeholder_user",
+        },
     )
     block = _make_code_block(steps=[CodeBlockStep(description="read the token", line_start=1, line_end=1)])
     exc = RuntimeError("rotted selector")
+    context = _make_context(with_secret=True)
+    context.secrets |= {"placeholder_card_cvv": "123", "placeholder_user": "1832244"}
+    context.mask_secrets = False
+    context._register_username_id("placeholder_user")
 
-    result = await _heal(block, _make_context(with_secret=True), exc, _recording_page(exc))
+    result = await _heal(block, context, exc, _recording_page(exc))
 
     assert result is not None
     recorded = record.await_args.args[2]
+    # A placeholder left in the output would be turned into the card's code by a later HTTP Request block.
+    assert recorded == {"token": "*****", "card": "CVV *****", "account": "Checking - 1832244"}
     assert SECRET_VALUE not in str(recorded)
     assert SECRET_VALUE not in str(result.output_parameter_value)
 
@@ -3950,7 +4014,7 @@ async def test_heal_max_steps_capped_by_org(
     ai_fallback_flag("o_test")
     monkeypatch.setattr("skyvern.config.settings.MAX_STEPS_PER_RUN", 25, raising=False)
     monkeypatch.setattr(CodeBlock, "record_output_parameter_value", AsyncMock(return_value=None))
-    # Org caps runs at 4 steps; the heal must not exceed it even though the global default is 25.
+    # The task carries the org's own limit, not the global default of 25.
     state = _install_db_fakes(
         monkeypatch,
         final_status=TaskStatus.completed,
@@ -3996,7 +4060,8 @@ async def test_recovery_child_block_created_and_finalized(
 ) -> None:
     ai_fallback_flag("o_test")
     monkeypatch.setattr(CodeBlock, "record_output_parameter_value", AsyncMock(return_value=None))
-    state = _install_db_fakes(monkeypatch, final_status=TaskStatus.completed)
+    limit = LimitReached(name="max_seconds", value=1800)
+    state = _install_db_fakes(monkeypatch, final_status=TaskStatus.completed, limit_reached=limit)
     block = _make_code_block(steps=[CodeBlockStep(description="download", line_start=1, line_end=1)])
     exc = RuntimeError("rotted selector")
 
@@ -4012,7 +4077,9 @@ async def test_recovery_child_block_created_and_finalized(
     assert rb["block_type"] == BlockType.TASK
     assert rb["label"]
     # the recovery block is finalized to the heal outcome, not left dangling in `running`.
-    assert any(u.get("status") == BlockStatus.completed for u in state["recovery_block_updates"])
+    completed = next(u for u in state["recovery_block_updates"] if u.get("status") == BlockStatus.completed)
+    assert completed["output"] == {"limit_reached": limit.model_dump()}
+    assert result.output_parameter_value == {"report": "ok"}
 
 
 @pytest.mark.asyncio
@@ -4037,6 +4104,7 @@ def _recorded_call(
     description."""
     method, _, target = description.partition(" ")
     fields = {
+        "action_id": f"act_{order}",
         "status": status,
         "action_order": order,
         "description": f"{description} {argument}" if argument else description,
@@ -4059,6 +4127,7 @@ def _progress_descriptions(
         failing_line=None,
         authored_code=None,
         recorded_actions=recorded,
+        call_effects={},
         redaction_parameters=parameters or {},
     )
     assert record is not None
@@ -4088,6 +4157,7 @@ async def test_executed_calls_reach_the_recovery_without_secrets_or_parameter_va
     recording_page = _recording_page(exc)
     url_secret = "p@ss/w0rd!X"
     quoted = urllib.parse.quote(url_secret, safe="")
+    link_secret = "https://h/invite/QmZtRkWpLs?sig=8a7f"
     recording_page.recorded_actions = MagicMock(
         return_value=[
             _recorded_call(0, None, "locator.click #size-m", ActionStatus.completed),
@@ -4100,12 +4170,44 @@ async def test_executed_calls_reach_the_recovery_without_secrets_or_parameter_va
             _recorded_call(5, 7, "page.goto https://h/login?page=2#top", ActionStatus.completed),
             _recorded_call(6, 7, f"page.goto https://h/{quoted}", ActionStatus.completed),
             _recorded_call(7, 7, "locator.click #add", ActionStatus.completed),
-            _recorded_call(8, 8, "locator.click #open-panel", ActionStatus.failed),
+            _recorded_call(8, 8, "page.goto https://h/records/12", ActionStatus.completed),
+            _recorded_call(9, 8, "locator.click #open-panel", ActionStatus.failed),
         ]
+    )
+
+    def sent(method: str, url: str, status: int | None, failure: str | None = None) -> Any:
+        answer = SimpleNamespace(status=status) if status else None
+        return SimpleNamespace(method=method, url=url, existing_response=answer, failure=failure)
+
+    recording_page._call_effects = MagicMock(
+        return_value={
+            "act_0": CallEffect(
+                sent=(
+                    *(sent("POST", "https://h/size", 200),) * 6,
+                    *(sent("POST", f"https://h/log/{word}", 204) for word in "abcdef"),
+                )
+            ),
+            "act_3": CallEffect(moved_to=f"https://h/people/{quoted}"),
+            "act_4": CallEffect((sent("POST", "https://h/seen", 204),), f"https://u:{quoted}@h/login?k={quoted}#f"),
+            "act_7": CallEffect(
+                (
+                    sent("POST", "https://h/bag/Grace%20Param;sid=8F2%2FQX7?n=1", 303),
+                    sent("PUT", "https://h/orchid", None),
+                    sent("POST", "https://h/receipt", 200, "net::ERR_ABORTED"),
+                    sent("POST", "https://h/cart", None, "net::ERR_ABORTED"),
+                    sent("POST", "https://h/order", None, "net::ERR_INTERNET_DISCONNECTED"),
+                ),
+                "https://h/bag/Grace%20Param?page=2",
+            ),
+            "act_8": CallEffect(moved_to="https://h/records/34"),
+            "act_9": CallEffect((sent("POST", link_secret, 200, "net::ERR_FAILED"),), f"{link_secret}#done"),
+        }
     )
     redaction_parameters = {"contact_name": "Grace Param"}
     workflow_run_context = _make_context(with_secret=True)
-    workflow_run_context.secrets["k_url_secret"] = url_secret
+    workflow_run_context.secrets.update(
+        {"k_url_secret": url_secret, "k_word_secret": "orchid", "k_link_secret": link_secret}
+    )
 
     with skyvern_context.scoped(SkyvernContext(organization_id="o_test", workflow_run_id="wr_test")):
         await block._attempt_self_heal(
@@ -4128,19 +4230,43 @@ async def test_executed_calls_reach_the_recovery_without_secrets_or_parameter_va
     goal = compose_goal(DEFAULT_PROMPT, GoalDirectives(code_progress=record))
     assert goal.split("\n\n")[1].split("\n") == [
         EXECUTED_CALLS_HEADER,
-        '- "locator.click #size-m" returned',
+        (
+            '- "locator.click #size-m" returned; the page sent POST "https://h/size", answered 200; '
+            + "; ".join(f'POST "https://h/log/{word}", answered 204' for word in "abcd")
+            + "; 2 more requests not listed"
+        ),
         '- Line 4: "locator.fill #password" returned',
         '- Line 5: "locator.click #promo" returned',
-        "- Line 6: \"locator.click [name='[redacted]']\" returned",
-        '- Line 7: "(description withheld)" returned',
+        '- Line 6: "locator.click [name=\'[redacted]\']" returned; the page went to "(address withheld)"',
+        '- Line 7: "(description withheld)" returned; the page sent POST "https://h/seen", answered 204',
         '- Line 7: "page.goto https://h/login" returned',
         '- Line 7: "(description withheld)" returned',
-        '- Line 7: "locator.click #add" returned',
-        '- Line 8: "locator.click #open-panel" raised an error',
+        (
+            '- Line 7: "locator.click #add" returned; the page sent POST "https://h/bag/***", answered 303; '
+            'PUT "(address withheld)", no answer seen; POST "https://h/receipt", answered 200; '
+            'POST "https://h/cart", no answer seen; '
+            'POST "https://h/order", no answer, the browser reported net::ERR_INTERNET_DISCONNECTED; '
+            'the page went to "https://h/bag/***"'
+        ),
+        '- Line 8: "page.goto https://h/records/12" returned; the page went to "https://h/records/***"',
+        (
+            '- Line 8: "locator.click #open-panel" raised an error; the page sent POST "(address withheld)", '
+            'answered 200; the page went to "(address withheld)"'
+        ),
     ]
     assert (record.failed_line, "Code outline" in goal) == (failing_line, failing_line is not None)
-    for leaked in (SECRET_VALUE, SECRET_VALUE[:8], "Grace Param", "*****", "w0rd", url_secret, quoted):
+    for leaked in (SECRET_VALUE[:8], "Grace Param", "*****", "w0rd", url_secret, quoted, "8F2", "orchid", "QmZt"):
         assert leaked not in goal
+
+    with skyvern_context.scoped(SkyvernContext(holds_sign_in_link=True)):
+        calls = block._secret_free_executed_calls(
+            workflow_run_context=workflow_run_context,
+            recorded_actions=recording_page.recorded_actions(),
+            call_effects=recording_page._call_effects(),
+            redaction_parameters=redaction_parameters,
+        )
+    addresses = {request.address for call in calls for request in call.sent} | {call.moved_to for call in calls}
+    assert addresses == {None, "(address withheld)"}
 
 
 def _b64(text: str) -> str:
@@ -4313,6 +4439,7 @@ def test_a_credential_typed_one_key_per_call_is_not_spelled_out_but_named_keys_s
         failing_line=None,
         authored_code=None,
         recorded_actions=recorded,
+        call_effects={},
         redaction_parameters={},
     )
 
@@ -4969,7 +5096,7 @@ async def test_secure_failure_records_a_sign_in_form_only_on_the_page_it_failed_
             "net::ERR_TUNNEL_CONNECTION_FAILED",
             "net::ERR_TUNNEL_CONNECTION_FAILED",
             False,
-            [],
+            [(HealStatus.skipped, HealSkipReason.unclassifiable)],
             id="proxy_tunnel_already_unhealable",
         ),
         pytest.param(
@@ -5025,6 +5152,7 @@ async def test_secure_proxy_transport_failure_skips_the_ai_fallback(
         fake_browser_state=fake_browser_state,
         use_codeblock_runner=True,
     )
+    _install_parameter_redaction(monkeypatch, "no")
     monkeypatch.setattr(
         app.AGENT_FUNCTION,
         "execute_code_block_override",
@@ -5034,7 +5162,7 @@ async def test_secure_proxy_transport_failure_skips_the_ai_fallback(
                 failure=CodeBlockEngineFailure(
                     error_code="browser_operation_failed",
                     safe_message=None,
-                    failure_reason="Page.goto: net::ERR_TUNNEL_CONNECTION_FAILED at https://x.test/",
+                    failure_reason="Page.goto: net::ERR_TUNNEL_CONNECTION_FAILED at https://x.test/?reply=no",
                     exception_class="playwright._impl._errors.Error",
                     failing_line=1,
                     healability_hint=healability_hint,
@@ -5057,6 +5185,23 @@ async def test_secure_proxy_transport_failure_skips_the_ai_fallback(
 
     assert result.success is False
     assert [(episode["status"], episode["skip_reason"]) for episode in state["heal_episodes"]] == expected_episodes
+    written_reason = next(
+        update["failure_reason"]
+        for update in state["workflow_run_block_updates"]
+        if update.get("status") == BlockStatus.failed
+    )
+    skip_reason = next((reason for status, reason in expected_episodes if status == HealStatus.skipped), None)
+    expected_note = _ai_fallback_skip_note(skip_reason) if skip_reason is not None else None
+    if expected_note is not None:
+        assert expected_note != _ai_fallback_skip_note(HealSkipReason.timeout_class)
+    for reason in (result.failure_reason, written_reason):
+        if expected_note is None:
+            assert "AI fallback: not started." not in (reason or "")
+        else:
+            assert reason is not None
+            assert "?reply=[redacted]\n" in reason
+            assert reason.endswith(f"\n{expected_note}")
+            assert reason.count("AI fallback: not started.") == 1
     if expected_episodes == [(HealStatus.skipped, HealSkipReason.proxy_transport)]:
         assert result.error_codes == ["browser_operation_failed", "net::ERR_TUNNEL_CONNECTION_FAILED"]
 
@@ -6143,10 +6288,11 @@ async def test_block_without_prompt_skips_recovery_without_an_llm_call(
     exception = PlaywrightTimeoutError("timeout")
     recorder = SimpleNamespace(recording_page=_recording_page(exception), finalize=AsyncMock())
 
-    async def _build_failure() -> BlockResult:
+    async def _build_failure(note: str | None = None) -> BlockResult:
+        reason = "Failed to execute code block."
         return await block.build_block_result(
             success=False,
-            failure_reason="Failed to execute code block.",
+            failure_reason=f"{reason}\n{note}" if note else reason,
             output_parameter_value=None,
             status=BlockStatus.failed,
             workflow_run_block_id="wrb_test",
@@ -6170,6 +6316,12 @@ async def test_block_without_prompt_skips_recovery_without_an_llm_call(
         )
 
     assert result.success is False
+    expected_note = _ai_fallback_skip_note(HealSkipReason.no_goal)
+    assert expected_note != _ai_fallback_skip_note(HealSkipReason.timeout_class)
+    for reason in (result.failure_reason, state["workflow_run_block_updates"][-1]["failure_reason"]):
+        assert reason is not None
+        assert reason.endswith(f"\n{expected_note}")
+        assert reason.count("AI fallback: not started.") == 1
     assert state["create_task_kwargs"] is None
     assert state["execute_step_calls"] == 0
     assert len(state["heal_episodes"]) == 1
@@ -6205,7 +6357,13 @@ async def test_failed_recovery_outcome_carries_task_id_and_action_count(
     block = _make_code_block()
     context = _make_context()
     exception = PlaywrightTimeoutError("timeout")
-    recorder = SimpleNamespace(recording_page=_recording_page(exception), finalize=AsyncMock())
+    recording_page = _recording_page(exception)
+    recording_page.recorded_actions = MagicMock(
+        return_value=[_recorded_call(0, None, "locator.click #go", ActionStatus.completed)]
+    )
+    order = SimpleNamespace(method="POST", url="https://h/orders", existing_response=None, failure=None)
+    recording_page._call_effects = MagicMock(return_value={"act_0": CallEffect(sent=(order,))})
+    recorder = SimpleNamespace(recording_page=recording_page, finalize=AsyncMock())
 
     async def _build_failure() -> BlockResult:
         return await block.build_block_result(
@@ -6217,7 +6375,8 @@ async def test_failed_recovery_outcome_carries_task_id_and_action_count(
             organization_id="o_test",
         )
 
-    with capture_logs() as logs:
+    run = SkyvernContext(organization_id="o_test", workflow_run_id="wr_test")
+    with skyvern_context.scoped(run), capture_logs() as logs:
         result = await block._resolve_failure_with_heal(
             authored_code=None,
             code_failure_reason=None,
@@ -6244,6 +6403,7 @@ async def test_failed_recovery_outcome_carries_task_id_and_action_count(
     assert len(outcome_lines) == 1
     assert outcome_lines[0]["task_id"] == "tsk_escalation"
     assert outcome_lines[0]["action_count"] == 2
+    assert outcome_lines[0]["code_sent_requests"] == 1
 
 
 @pytest.mark.asyncio

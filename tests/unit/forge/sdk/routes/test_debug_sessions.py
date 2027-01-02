@@ -495,6 +495,7 @@ async def test_new_debug_session_uses_workflow_proxy_default_for_created_browser
         organization_id="org_123",
         timeout_minutes=debug_sessions_mod.settings.DEBUG_SESSION_TIMEOUT_MINUTES,
         proxy_location=expected_proxy_location,
+        proxy_session_id=None,
         wait_for_startup=False,
         # A debug session exists to be watched in the studio, so it always declares it.
         needs_live_view=True,

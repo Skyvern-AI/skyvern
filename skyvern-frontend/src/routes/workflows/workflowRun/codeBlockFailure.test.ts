@@ -97,6 +97,7 @@ describe("describeCodeBlockFailure", () => {
     "busy",
     "code_block_browser_not_acquired",
     "code_block_browser_access_refused",
+    "code_block_browser_capture_failed",
   ])("%s is an infrastructure state, not a code defect", (code) => {
     expect(
       describeCodeBlockFailure(block({ error_codes: [code] })),
@@ -243,6 +244,7 @@ describe("describeCodeBlockFailure", () => {
         "user_code_error",
         "insecure_code_detected",
         "unsupported_page_operation",
+        "page_operation_limit_exceeded",
         "unsupported_skyvern_helper",
         "browser_operation_failed",
         "timeout",
@@ -259,6 +261,7 @@ describe("describeCodeBlockFailure", () => {
       ...[
         "codeblock.page_operation_broker.PageOperationLimitExceeded",
         "codeblock.page_operation_broker.HandleLimitExceeded",
+        "codeblock.page_operation_broker.ArgumentLimitExceeded",
         "codeblock.page_operation_broker.BlockedEgressError",
       ].map((runnerClass) =>
         describeCodeBlockFailure(
@@ -289,7 +292,10 @@ describe("describeCodeBlockFailure", () => {
     expect(
       describeCodeBlockFailure(
         block({
-          error_codes: ["browser_operation_failed"],
+          error_codes: [
+            "browser_operation_failed",
+            "net::ERR_CONNECTION_CLOSED",
+          ],
           failure_reason:
             "CodeBlock failed because a browser operation failed at line 12: net::ERR_CONNECTION_CLOSED",
         }),
@@ -561,7 +567,7 @@ describe("findRunCodeBlockFailure", () => {
 });
 
 describe("guard denials under unsupported_page_operation", () => {
-  // All five guards report the same error code, so the code alone cannot pick the remedy.
+  // All six guards report the same error code, so the code alone cannot pick the remedy.
   // The regression these guard against: telling someone who exhausted the per-run operation
   // budget, or who navigated somewhere refused, to "use a supported page method" instead.
   const denial = (exceptionClass: string | null): FailedBlock =>
@@ -590,6 +596,21 @@ describe("guard denials under unsupported_page_operation", () => {
     expect(egress?.guidance).not.toMatch(/supported page method/i);
     expect(quota?.guidance).toMatch(/split the work|narrow/i);
     expect(egress?.guidance).toMatch(/url|destination/i);
+
+    const typedQuota = describeCodeBlockFailure(
+      block({
+        error_codes: ["page_operation_limit_exceeded"],
+        failure_reason:
+          "CodeBlock reached its limit of 1000 browser operations at line 4.",
+        output: {
+          status: "failed",
+          runner_exception_class:
+            "codeblock.page_operation_broker.PageOperationLimitExceeded",
+        },
+      }),
+    );
+    expect(typedQuota?.code).toBe("page_operation_limit_exceeded");
+    expect(typedQuota?.title).toBe(quota?.title);
   });
 
   test("a handle-table breach is told apart from the operation quota", () => {

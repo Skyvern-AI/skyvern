@@ -31,6 +31,7 @@ from ._ember_http import (
     WriteUnconfirmed,
     cancel,
     chat_id_of,
+    delete_file,
     get_artifact_url,
     get_browser_session,
     get_debug_session_browser_id,
@@ -145,6 +146,10 @@ _HINTS = {
     ),
     ErrorCode.CHAT_NOT_FOUND: "Call skyvern_ember_list to find the chat's ember_chat_id.",
     ErrorCode.EMBER_UNAVAILABLE: "Upgrade the Skyvern server to a version that serves Ember's API.",
+    ErrorCode.EMBER_OFF: (
+        "Tell the user, and build or change the workflow yourself with skyvern_workflow_create or "
+        "skyvern_workflow_update."
+    ),
     ErrorCode.PERMISSION_DENIED: "Ask an Admin for the workflow.update and workflow_copilot permissions.",
     ErrorCode.RETRY_LATER: "Retry the call in a few seconds.",
     ErrorCode.INVALID_INPUT: "Fix the arguments and call again.",
@@ -1170,6 +1175,15 @@ async def _upload_files(payloads: list[FilePayload], call_deadline: float) -> li
     return file_ids
 
 
+async def _delete_refused_files(file_ids: list[str]) -> str:
+    """Ember took no message with these files, so nothing else would delete them. Returns a note on any that stay."""
+    deleted = await asyncio.gather(*(delete_file(file_id, timeout=READ_TIMEOUT_SECONDS) for file_id in file_ids))
+    kept = [file_id for file_id, gone in zip(file_ids, deleted) if not gone]
+    if not kept:
+        return ""
+    return f" These uploaded files could not be deleted and are still stored: {', '.join(kept)}."
+
+
 async def _start_browser(workflow_permanent_id: str, call_deadline: float) -> str | None:
     budget = _remaining(call_deadline) - TURN_START_MIN_SECONDS
     if budget <= 0:
@@ -1336,6 +1350,7 @@ async def skyvern_ember_send(
         if invalid or text is None:
             return _error(action_name, ErrorCode.INVALID_INPUT, invalid or "message is required.", timer)
         created_workflow = False
+        attached_file_ids: list[str] = []
         try:
             attachments = [_read_attachment(raw_path) for raw_path in file_paths or []]
             target_history: dict[str, Any] | None = None
@@ -1517,6 +1532,7 @@ async def skyvern_ember_send(
                 "supports_credential_delete_card": True,
                 "supports_connection_card": True,
                 "supports_demonstration_offer": False,
+                "supports_workflow_copy_card": False,
                 "client_detached": True,
                 "refuse_if_turn_running": True,
             }
@@ -1569,10 +1585,15 @@ async def skyvern_ember_send(
             state |= {"delivered_as": "new_turn", "created_workflow": created_workflow}
             return make_result(action_name, data=state, timing_ms=timer.timing_ms)
         except EmberError as exc:
-            if created_workflow:
-                exc = EmberError(
-                    exc.code, exc.message + _created_note(workflow_permanent_id), retry_after=exc.retry_after
-                )
+            note = ""
+            if exc.code == ErrorCode.EMBER_OFF:
+                if created_workflow:
+                    note = f" Blank workflow {workflow_permanent_id} was already created; change that one."
+                note += await _delete_refused_files(attached_file_ids)
+            elif created_workflow:
+                note = _created_note(workflow_permanent_id)
+            if note:
+                exc = EmberError(exc.code, exc.message + note, retry_after=exc.retry_after)
             return _ember_error(action_name, exc, timer)
         except NotFoundError:
             return _error(action_name, ErrorCode.WORKFLOW_NOT_FOUND, f"Workflow {workflow_id!r} not found.", timer)

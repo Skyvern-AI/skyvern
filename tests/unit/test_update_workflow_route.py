@@ -139,9 +139,16 @@ def test_update_workflow_without_definition_returns_422(client: TestClient) -> N
 
 
 @pytest.mark.parametrize("legacy", [False, True], ids=["current", "legacy"])
-def test_workflow_save_lock_timeout_returns_retryable_conflict(client: TestClient, legacy: bool) -> None:
+@pytest.mark.parametrize(
+    ("error", "status"),
+    [
+        (WorkflowCreationLockTimeout(), 409),
+        (RuntimeError('relation "workflows" does not exist'), 500),
+    ],
+)
+def test_workflow_save_errors(client: TestClient, legacy: bool, error: Exception, status: int) -> None:
     mock_app = MagicMock()
-    mock_app.WORKFLOW_SERVICE.create_workflow_from_request = AsyncMock(side_effect=WorkflowCreationLockTimeout())
+    mock_app.WORKFLOW_SERVICE.create_workflow_from_request = AsyncMock(side_effect=error)
     yaml_definition = "title: t\nworkflow_definition:\n  parameters: []\n  blocks: []\n"
     with (
         patch("skyvern.forge.sdk.routes.agent_protocol.app", mock_app),
@@ -157,8 +164,14 @@ def test_workflow_save_lock_timeout_returns_retryable_conflict(client: TestClien
         else:
             response = client.post("/v1/workflows/wpid_test", json={"yaml_definition": yaml_definition})
 
-    assert response.status_code == 409, response.text
-    assert "retry" in response.json()["detail"].lower()
+    assert response.status_code == status, response.text
+    detail = response.json()["detail"]
+    if status == 409:
+        assert "retry" in detail.lower()
+    else:
+        assert "An unexpected error occurred" in detail
+        assert str(error) not in detail
+        assert "RuntimeError" not in detail
     mock_app.WORKFLOW_SERVICE.create_workflow_from_request.assert_awaited_once()
 
 

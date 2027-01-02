@@ -14,7 +14,9 @@ from skyvern.utils.env_paths import EnvIntent
 from .commands._output import resolve_inline_or_file, run_tool
 from .lazy import SkyvernTyperGroup
 
-workflow_app = typer.Typer(cls=SkyvernTyperGroup, help="Manage Skyvern workflows.", no_args_is_help=True)
+workflow_app = typer.Typer(
+    cls=SkyvernTyperGroup, help="Create, run, and manage agents (workflows).", no_args_is_help=True
+)
 
 
 async def tool_workflow_list(**kwargs: Any) -> dict[str, Any]:
@@ -87,7 +89,7 @@ def workflow_callback(
     ),
 ) -> None:
     """Load workflow CLI environment and optional API key override."""
-    prepare_cli_runtime(intent=EnvIntent.CLOUD)
+    prepare_cli_runtime(intent=EnvIntent.CLOUD, uses_saved_key=not api_key)
     if api_key:
         from skyvern.config import settings  # noqa: PLC0415
 
@@ -179,6 +181,16 @@ def workflow_runs(
     status: list[str] | None = typer.Option(None, "--status", help="Filter by workflow run status."),
     search_key: str | None = typer.Option(None, "--search-key", help="Search run IDs, parameters, and headers."),
     error_code: str | None = typer.Option(None, "--error-code", help="Filter by task error code."),
+    tags: list[str] | None = typer.Option(
+        None,
+        "--tag",
+        help="Filter by run tag: a label (production), a group (env:*) or group:label (env:prod). Repeat for several.",
+    ),
+    include_child_runs: bool = typer.Option(
+        False,
+        "--include-child-runs",
+        help="Also list child runs, which other workflow runs started.",
+    ),
     json_output: bool = typer.Option(False, "--json", help="Output as JSON."),
 ) -> None:
     """List runs for a workflow."""
@@ -191,6 +203,8 @@ def workflow_runs(
             status=status,
             search_key=search_key,
             error_code=error_code,
+            include_child_runs=include_child_runs,
+            tags=tags or None,
         )
 
     run_tool(
@@ -301,6 +315,9 @@ def workflow_run(
         help="Workflow parameters as JSON string or @file path.",
     ),
     session: str | None = typer.Option(None, "--session", help="Browser session ID (pbs_...) to reuse."),
+    browser_profile_id: str | None = typer.Option(
+        None, "--browser-profile-id", help="Browser profile ID (bp_...) to start this run's browser from."
+    ),
     webhook: str | None = typer.Option(None, "--webhook", help="Status webhook callback URL."),
     proxy: str | None = typer.Option(None, "--proxy", help="Proxy location (e.g., RESIDENTIAL)."),
     wait: bool = typer.Option(False, "--wait", help="Wait for workflow completion before returning."),
@@ -311,7 +328,12 @@ def workflow_run(
         max=3600,
         help="Max wait time in seconds when --wait is set.",
     ),
-    run_with: str | None = typer.Option(None, "--run-with", help="Execution mode (e.g., 'code' for cached script)."),
+    run_with: str | None = typer.Option(
+        None,
+        "--run-with",
+        help="Execution mode: 'agent' or 'code'. 'code' replays a script that an earlier version saved, "
+        "on a self-hosted server only.",
+    ),
     json_output: bool = typer.Option(False, "--json", help="Output as JSON."),
 ) -> None:
     """Run a workflow."""
@@ -322,6 +344,7 @@ def workflow_run(
             workflow_id=workflow_id,
             parameters=resolved_params,
             browser_session_id=session,
+            browser_profile_id=browser_profile_id,
             webhook_url=webhook,
             proxy_location=proxy,
             wait=wait,

@@ -1,6 +1,7 @@
 import { isRecord } from "@/util/utils";
 import { UNFINISHED_OUTCOMES } from "../ember/cards/runGroup";
 import type { AccountGroupOutcome } from "../ember/emberTypes";
+import { isEmptyRunValue } from "../studio/runProjections";
 import {
   isTaskVariantBlock,
   type WorkflowBlockType,
@@ -17,8 +18,6 @@ const CSV_FORMULA_PREFIXES = ["=", "+", "-", "@"];
 const CSV_CONTROL_PREFIXES = ["\t", "\r", "\n"];
 const ENVELOPE_URL_KEYS: ReadonlySet<string> = new Set([
   "downloaded_file_urls",
-  "task_screenshots",
-  "workflow_screenshots",
   "artifact_url",
 ]);
 const ENVELOPE_URL_LIST_FIELDS: ReadonlyArray<[string, string]> = [
@@ -34,6 +33,13 @@ const LINK_ENVELOPE_BLOCK_TYPES: ReadonlySet<WorkflowBlockType> = new Set([
 const LOOP_BLOCK_TYPES: ReadonlySet<WorkflowBlockType> = new Set([
   "for_loop",
   "while_loop",
+]);
+// Steps that only steer a run. Task steps that do so, such as goto_url, are not listed: they record no data.
+const STEERING_BLOCK_TYPES: ReadonlySet<WorkflowBlockType> = new Set([
+  "conditional",
+  "human_interaction",
+  "terminate",
+  "wait",
 ]);
 
 const UNAVAILABLE = "[unavailable]";
@@ -78,9 +84,19 @@ type GroupRowSnapshot = {
   run_status: string | null;
 };
 
+// What one step of a loop gave. An item whose steps gave nothing has one entry without an output.
+type LoopEntry = {
+  // The item of each for loop around the step: `loop_value`, then `loop_value_2` for a loop inside it.
+  loopValues: Record<string, unknown>;
+  output?: unknown;
+  isTaskData?: boolean;
+};
+
 type FinalOutput = {
   state: OutputState;
   value?: unknown;
+  // The entries behind `value` when the last step is a loop that holds a task step.
+  loopEntries?: LoopEntry[];
   reason?: "definition_changed";
 };
 
@@ -146,7 +162,8 @@ function safeInputs(run: GroupRunRead): Record<string, unknown> | null {
   );
 }
 
-// The final output is what the last top-level block of the version the run executed recorded under its output key.
+// The final output is what the last top-level block of the version the run executed recorded under its output key;
+// of a task step's record, only the data it read.
 function finalOutput(
   row: GroupRowSnapshot,
   run: GroupRunRead | null | undefined,
@@ -173,21 +190,24 @@ function finalOutput(
     return { state: "unavailable" };
   }
   const recorded = run.outputs[key];
-  if (recorded === SCRUBBED_VALUE) {
+  const types = blockTypesByKey([lastBlock!]);
+  const entries =
+    Array.isArray(recorded) && isTaskLoop(lastBlock!.block_type, types)
+      ? loopEntries(recorded, types)
+      : undefined;
+  const value = entries
+    ? shownEntries(entries)
+    : shownOutput(recorded, lastBlock!.block_type, types);
+  if (value === SCRUBBED_VALUE) {
     return { state: "unavailable" };
   }
-  if (typeof recorded === "string" && REDACTION_MARKERS.has(recorded)) {
-    return { state: "redacted", value: recorded };
+  if (typeof value === "string" && REDACTION_MARKERS.has(value)) {
+    return { state: "redacted", value };
   }
-  const value = withoutArtifactUrls(
-    recorded,
-    lastBlock!.block_type,
-    blockTypesByKey([lastBlock!]),
-  );
   if (isCappedValue(recorded)) {
     return { state: "truncated", value };
   }
-  return { state: "recorded", value };
+  return { state: "recorded", value, loopEntries: entries };
 }
 
 function blockTypesByKey(
@@ -205,45 +225,134 @@ function hasLink(value: unknown): boolean {
   return Array.isArray(value) ? value.some(Boolean) : Boolean(value);
 }
 
-function withoutArtifactUrls(
-  value: unknown,
+// A computer_use step records the same fields as a task step.
+function isTaskStep(blockType: WorkflowBlockType): boolean {
+  return (
+    blockType === "computer_use" ||
+    isTaskVariantBlock({ block_type: blockType })
+  );
+}
+
+function isTaskLoop(
+  blockType: WorkflowBlockType,
+  types: Map<string, WorkflowBlockType>,
+): boolean {
+  return (
+    LOOP_BLOCK_TYPES.has(blockType) &&
+    [...types.values()].some((type) => isTaskStep(type))
+  );
+}
+
+// A task step's record wraps the data it read in ids, a status and screenshots. A step that read nothing shows the
+// answer it wrote (task_v2 puts it into `summary`), else the names of the files it saved, else nothing.
+function taskData(recorded: unknown): unknown {
+  if (!isRecord(recorded) || recorded.truncated === true) {
+    return recorded ?? undefined;
+  }
+  const given = [recorded.extracted_information, recorded.summary].find(
+    (value) => !isEmptyRunValue(value),
+  );
+  if (given !== undefined) {
+    return given;
+  }
+  // An Extraction that also writes a Parquet file lists it under `export`.
+  const names = [recorded, recorded.export]
+    .flatMap((part) => (isRecord(part) ? part.downloaded_files : []))
+    .flatMap((file) => (isRecord(file) ? (file.filename ?? []) : []));
+  return names.length > 0
+    ? names.join(", ")
+    : (recorded.file_name ?? undefined);
+}
+
+function stepType(
+  entry: Record<string, unknown>,
+  types: Map<string, WorkflowBlockType>,
+): WorkflowBlockType | undefined {
+  const parameter = entry.output_parameter;
+  return isRecord(parameter) && typeof parameter.key === "string"
+    ? types.get(parameter.key)
+    : undefined;
+}
+
+function loopEntries(
+  iterations: unknown[],
+  types: Map<string, WorkflowBlockType>,
+  outerValues: Record<string, unknown> = {},
+): LoopEntry[] {
+  const depth = Object.keys(outerValues).length + 1;
+  const name = depth === 1 ? "loop_value" : `loop_value_${depth}`;
+  return iterations.flatMap((iteration) => {
+    const steps = [iteration].flat();
+    const first = steps[0];
+    // Only a for loop records a loop value.
+    const item = isRecord(first) ? first.loop_value : undefined;
+    const loopValues =
+      item === undefined ? outerValues : { ...outerValues, [name]: item };
+    const entries = steps.flatMap((step): LoopEntry[] => {
+      if (!isRecord(step) || !("output_value" in step)) {
+        return [{ loopValues, output: step }];
+      }
+      const type = stepType(step, types);
+      const recorded = step.output_value ?? undefined;
+      if (type && LOOP_BLOCK_TYPES.has(type) && Array.isArray(recorded)) {
+        return loopEntries(recorded, types, loopValues);
+      }
+      const output =
+        type && STEERING_BLOCK_TYPES.has(type)
+          ? undefined
+          : shownOutput(recorded, type, types);
+      const isTaskData = type !== undefined && isTaskStep(type);
+      return output === undefined ? [] : [{ loopValues, output, isTaskData }];
+    });
+    return entries.length > 0 || item === undefined
+      ? entries
+      : [{ loopValues }];
+  });
+}
+
+function shownEntries(entries: LoopEntry[]): unknown {
+  return entries.length > 0
+    ? entries.map(({ loopValues, output }) => ({
+        ...loopValues,
+        output_value: output,
+      }))
+    : undefined;
+}
+
+function shownOutput(
+  recorded: unknown,
   blockType: WorkflowBlockType | undefined,
   types: Map<string, WorkflowBlockType>,
 ): unknown {
-  if (blockType && LOOP_BLOCK_TYPES.has(blockType) && Array.isArray(value)) {
-    return value.map((iteration) =>
+  if (!blockType) {
+    return recorded;
+  }
+  if (LOOP_BLOCK_TYPES.has(blockType) && Array.isArray(recorded)) {
+    return recorded.map((iteration) =>
       Array.isArray(iteration)
-        ? iteration.map((entry) => {
-            const parameter = isRecord(entry) ? entry.output_parameter : null;
-            const childKey = isRecord(parameter) ? parameter.key : null;
-            return isRecord(entry) &&
-              typeof childKey === "string" &&
-              "output_value" in entry
+        ? iteration.map((entry) =>
+            isRecord(entry) && "output_value" in entry
               ? {
                   ...entry,
-                  output_value: withoutArtifactUrls(
+                  output_value: shownOutput(
                     entry.output_value,
-                    types.get(childKey),
+                    stepType(entry, types),
                     types,
                   ),
                 }
-              : entry;
-          })
+              : entry,
+          )
         : iteration,
     );
   }
-  if (
-    !blockType ||
-    !(
-      isTaskVariantBlock({ block_type: blockType }) ||
-      LINK_ENVELOPE_BLOCK_TYPES.has(blockType)
-    ) ||
-    !isRecord(value)
-  ) {
-    return value;
+  if (isTaskStep(blockType)) {
+    return taskData(recorded);
+  }
+  if (!LINK_ENVELOPE_BLOCK_TYPES.has(blockType) || !isRecord(recorded)) {
+    return recorded;
   }
   const kept: Record<string, unknown> = {};
-  for (const [key, field] of Object.entries(value)) {
+  for (const [key, field] of Object.entries(recorded)) {
     if (!(ENVELOPE_URL_KEYS.has(key) && hasLink(field))) {
       kept[key] = field;
     }
@@ -284,8 +393,6 @@ function elementFields(listName: string, element: unknown) {
   return fields;
 }
 
-// A top-level list of flat records becomes one line per record; an object with named lists becomes one line per
-// list element, carrying the list name and the object's other fields.
 function outputLines(output: FinalOutput): Record<string, string>[] {
   if (output.state !== "recorded" || output.value === undefined) {
     return [
@@ -297,7 +404,28 @@ function outputLines(output: FinalOutput): Record<string, string>[] {
       },
     ];
   }
-  const value = output.value;
+  if (!output.loopEntries) {
+    return valueLines(output.value);
+  }
+  return output.loopEntries.flatMap(
+    ({ loopValues, output: given, isTaskData }) => {
+      const lines: Record<string, string>[] = isTaskData
+        ? valueLines(given)
+        : [{ output: given === undefined ? "" : cellText(given) }];
+      const values = Object.fromEntries(
+        Object.entries(loopValues).map(([name, value]) => [
+          `output:${name}`,
+          cellText(value),
+        ]),
+      );
+      return lines.map((line) => ({ ...values, ...line }));
+    },
+  );
+}
+
+// A top-level list of flat records becomes one line per record; an object with named lists becomes one line per
+// list element, carrying the list name and the object's other fields.
+function valueLines(value: unknown): Record<string, string>[] {
   if (
     Array.isArray(value) &&
     value.length > 0 &&

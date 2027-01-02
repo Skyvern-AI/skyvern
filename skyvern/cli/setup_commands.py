@@ -13,22 +13,35 @@ from dataclasses import dataclass
 from datetime import datetime
 from enum import Enum
 from pathlib import Path
-from typing import Any, Callable, cast
+from typing import Any, Callable, Mapping, cast
 from urllib.parse import urlparse
 
 import json5
 import typer
 import yaml
+from dotenv import load_dotenv
 from rich.panel import Panel
 from rich.prompt import Prompt
 from rich.syntax import Syntax
 from rich.table import Table
 
+from skyvern._cli_bootstrap import environment_at_start
 from skyvern.cli.auth_command import run_signup
+from skyvern.cli.commands._output import output_error
+from skyvern.cli.commands._tty import is_interactive, own_env_values, questions_off
 from skyvern.cli.console import console
 from skyvern.cli.skill_commands import get_skill_dirs
 from skyvern.utils import detect_os, get_windows_appdata_roaming
-from skyvern.utils.env_paths import EnvIntent, load_backend_env_files
+from skyvern.utils.env_paths import (
+    BACKEND_ENV_BASENAMES,
+    BACKEND_ENV_FILE_ENV_VAR,
+    BACKEND_ENV_INTENT_ENV_VAR,
+    EnvIntent,
+    EnvScope,
+    load_backend_env_files,
+    read_backend_env_value,
+    resolve_backend_env_path,
+)
 
 # NOTE: These helpers back both `skyvern setup ...` commands and the
 # interactive MCP step used by `skyvern init` / `skyvern quickstart`, plus
@@ -41,6 +54,10 @@ setup_app = typer.Typer(
 )
 
 _DEFAULT_REMOTE_URL = "https://api.skyvern.com/mcp/"
+_MCP_REMOTE_PACKAGE = "mcp-remote@0.19.0"
+_DEVIN_DESKTOP = "Devin Desktop"
+# Devin Desktop allows comments in its settings file, and it still reads Windsurf's.
+_APPS_WITH_COMMENTS = (_DEVIN_DESKTOP, "Windsurf")
 _DEFAULT_CLAUDE_DESKTOP_BUNDLE_URL = (
     "https://github.com/Skyvern-AI/skyvern/raw/main/skyvern/cli/mcpb/releases/skyvern-claude-desktop.mcpb"
 )
@@ -63,22 +80,61 @@ class MCPToolScope(str, Enum):  # Keep in sync with scopes.MCPScope; ratchet tes
 # ---------------------------------------------------------------------------
 
 
-def _get_env_credentials() -> tuple[str, str]:
+def _get_env_credentials(uses_saved_key: bool = True) -> tuple[str, str]:
     """Read cloud SKYVERN_API_KEY and SKYVERN_BASE_URL from environment or scoped env files."""
-    load_backend_env_files(intent=EnvIntent.CLOUD)
+    if questions_off():
+        return _get_own_credentials(uses_saved_key)
+
+    load_backend_env_files(intent=EnvIntent.CLOUD, uses_saved_key=uses_saved_key)
 
     api_key = os.environ.get("SKYVERN_API_KEY", "")
     base_url = os.environ.get("SKYVERN_BASE_URL", "https://api.skyvern.com")
     return api_key, base_url
 
 
-def _get_local_env_credentials() -> tuple[str, str]:
-    """Read local SKYVERN_API_KEY and SKYVERN_BASE_URL from legacy server env."""
-    load_backend_env_files(intent=EnvIntent.SERVER)
+def _get_own_credentials(uses_saved_key: bool) -> tuple[str, str]:
+    """Read key and address from the environment or the files of ~/.skyvern, not from the current folder."""
+    os.environ[BACKEND_ENV_INTENT_ENV_VAR] = EnvIntent.CLOUD.value
+    env_paths = [resolve_backend_env_path(name, scope=EnvScope.GLOBAL) for name in BACKEND_ENV_BASENAMES]
+    if BACKEND_ENV_FILE_ENV_VAR in own_env_values():
+        # The files beside the chosen one can be files of the current folder.
+        env_paths = env_paths[:1]
+    own = own_env_values(*env_paths)
+    # The files can hold more settings, for example SKYVERN_TELEMETRY.
+    for env_path in reversed(env_paths):
+        load_dotenv(env_path)
+    api_key = own.get("SKYVERN_API_KEY") or ""
+    if uses_saved_key and not api_key and read_backend_env_value("SKYVERN_API_KEY", intent=EnvIntent.CLOUD):
+        console.print("The .env files of this folder hold an API key. It isn't used while questions are turned off.")
+    return api_key, own.get("SKYVERN_BASE_URL") or "https://api.skyvern.com"
 
-    api_key = os.environ.get("SKYVERN_API_KEY", "")
-    base_url = os.environ.get("SKYVERN_BASE_URL", "")
-    return api_key, base_url
+
+def _local_env(uses_saved_key: bool = True) -> Mapping[str, str]:
+    """Return the settings of the local server from environment or legacy server env."""
+    if not questions_off():
+        load_backend_env_files(intent=EnvIntent.SERVER)
+        return os.environ
+
+    os.environ[BACKEND_ENV_INTENT_ENV_VAR] = EnvIntent.SERVER.value
+    env_paths = [resolve_backend_env_path(name, intent=EnvIntent.SERVER) for name in BACKEND_ENV_BASENAMES]
+    server = own_env_values(*env_paths)
+    own = own_env_values()
+    if BACKEND_ENV_FILE_ENV_VAR in own:
+        own = own_env_values(env_paths[0])
+    has_own_key = not uses_saved_key or server.get("SKYVERN_API_KEY", "") == own.get("SKYVERN_API_KEY")
+    if has_own_key and "SKYVERN_BASE_URL" in server and server["SKYVERN_BASE_URL"] != own.get("SKYVERN_BASE_URL"):
+        del server["SKYVERN_BASE_URL"]
+        console.print(
+            "The .env files of this folder hold a server address. It isn't used for your own API key "
+            "while questions are turned off. To use it, set SKYVERN_BASE_URL in the environment."
+        )
+    return server
+
+
+def _get_local_env_credentials(uses_saved_key: bool = True) -> tuple[str, str]:
+    """Read local SKYVERN_API_KEY and SKYVERN_BASE_URL from legacy server env."""
+    local_env = _local_env(uses_saved_key)
+    return local_env.get("SKYVERN_API_KEY", ""), local_env.get("SKYVERN_BASE_URL", "")
 
 
 def capture_setup_event(
@@ -113,7 +169,7 @@ def _build_remote_mcp_entry(api_key: str, url: str = _DEFAULT_REMOTE_URL) -> dic
 
 def _build_mcp_remote_bridge_entry(api_key: str, url: str = _DEFAULT_REMOTE_URL) -> dict:
     """Build an npx mcp-remote entry for clients that only support stdio (e.g. Claude Desktop)."""
-    args = ["mcp-remote", url]
+    args = [_MCP_REMOTE_PACKAGE, url]
     if api_key:
         args.extend(["--header", f"x-api-key:{api_key}"])
     return {
@@ -201,7 +257,7 @@ def _prompt_mcp_scope_for_wizard(
     dry_run: bool = False,
 ) -> MCPToolScope:
     _validate_scope_for_transport(local=local, scope=scope)
-    if not local or yes or dry_run or _scope_value(scope) != MCPToolScope.all.value or not sys.stdin.isatty():
+    if not local or yes or dry_run or _scope_value(scope) != MCPToolScope.all.value or not is_interactive():
         return scope if isinstance(scope, MCPToolScope) else MCPToolScope(scope)
 
     return MCPToolScope(
@@ -373,6 +429,7 @@ def _load_yaml_config(path: Path) -> dict | None:
 def _save_yaml_config(path: Path, data: dict) -> None:
     """Write a dict to a YAML config file, creating parent dirs as needed."""
     path.parent.mkdir(parents=True, exist_ok=True)
+    path.touch(mode=0o600)
     with open(path, "w") as f:
         yaml.safe_dump(data, f, default_flow_style=False, sort_keys=False)
 
@@ -381,31 +438,19 @@ def _mask_secrets(entry: dict) -> dict:
     """Return a copy of an MCP config entry with API keys masked for display."""
     masked = copy.deepcopy(entry)
 
-    # Remote HTTP format: headers.x-api-key
-    if "headers" in masked and "x-api-key" in masked["headers"]:
-        key = masked["headers"]["x-api-key"]
-        masked["headers"]["x-api-key"] = _mask_key(key)
-
-    if "http_headers" in masked and "x-api-key" in masked["http_headers"]:
-        key = masked["http_headers"]["x-api-key"]
-        masked["http_headers"]["x-api-key"] = _mask_key(key)
-
-    # Local stdio format: env.SKYVERN_API_KEY
-    if "env" in masked and "SKYVERN_API_KEY" in masked["env"]:
-        key = masked["env"]["SKYVERN_API_KEY"]
-        masked["env"]["SKYVERN_API_KEY"] = _mask_key(key)
-
-    # OpenCode local stdio format: environment.SKYVERN_API_KEY
-    if "environment" in masked and "SKYVERN_API_KEY" in masked["environment"]:
-        key = masked["environment"]["SKYVERN_API_KEY"]
-        masked["environment"]["SKYVERN_API_KEY"] = _mask_key(key)
+    for field in ("headers", "http_headers", "env", "environment"):
+        if isinstance(masked.get(field), dict):
+            masked[field] = {
+                name: _mask_key(str(value)) if str(name).lower() in ("x-api-key", "skyvern_api_key") else value
+                for name, value in masked[field].items()
+            }
 
     # mcp-remote bridge format: args contain "x-api-key:..."
-    if "args" in masked:
+    if isinstance(masked.get("args"), list):
         masked["args"] = [
             (
-                "x-api-key:" + _mask_key(a[len("x-api-key:") :])
-                if isinstance(a, str) and a.startswith("x-api-key:")
+                a[: len("x-api-key:")] + _mask_key(a[len("x-api-key:") :])
+                if isinstance(a, str) and a.lower().startswith("x-api-key:")
                 else a
             )
             for a in masked["args"]
@@ -414,14 +459,16 @@ def _mask_secrets(entry: dict) -> dict:
     return masked
 
 
-def _load_mcp_config(config_path: Path) -> tuple[dict | None, str | None]:
+def _load_mcp_config(config_path: Path, *, allow_comments: bool = False) -> tuple[dict | None, str | None]:
     """Load and validate an MCP config file, returning (config, error)."""
-    if not config_path.exists():
-        return {}, None
-
     try:
-        existing = json.loads(config_path.read_text(encoding="utf-8"))
-    except json.JSONDecodeError:
+        if not config_path.exists():
+            return {}, None
+        raw_text = config_path.read_text(encoding="utf-8")
+        existing = json5.loads(raw_text) if allow_comments else json.loads(raw_text)
+    except OSError as error:
+        return None, f"Cannot read {config_path}: {error.strerror or error}."
+    except ValueError:
         return None, f"Cannot parse {config_path}. Fix the JSON and re-run."
 
     if not isinstance(existing, dict):
@@ -475,9 +522,9 @@ def _load_openclaw_config(config_path: Path) -> tuple[dict | None, str | None]:
     return existing, None
 
 
-def _read_mcp_config(config_path: Path) -> dict:
+def _read_mcp_config(config_path: Path, *, allow_comments: bool = False) -> dict:
     """Load an MCP config or exit with a user-friendly message."""
-    existing, error = _load_mcp_config(config_path)
+    existing, error = _load_mcp_config(config_path, allow_comments=allow_comments)
     if error:
         console.print(f"[red]{error}[/red]")
         raise typer.Exit(code=1)
@@ -494,11 +541,11 @@ def _find_server_key(servers: dict[object, object], preferred: str = "skyvern") 
 
 def _skyvern_user_config_dir() -> Path:
     if platform.system() == "Windows":
-        appdata = os.environ.get("APPDATA")
+        appdata = environment_at_start().get("APPDATA")
         if appdata:
             return Path(appdata) / "skyvern"
 
-    xdg_config_home = os.environ.get("XDG_CONFIG_HOME")
+    xdg_config_home = environment_at_start().get("XDG_CONFIG_HOME")
     if xdg_config_home:
         return Path(xdg_config_home) / "skyvern"
 
@@ -532,6 +579,8 @@ def _write_mcp_config(config_path: Path, config: dict, create_backup: bool = Tru
     if create_backup and config_path.exists():
         backup_path = _backup_config(config_path)
 
+    # The file holds the API key. The mode applies only if the file is new.
+    config_path.touch(mode=0o600)
     config_path.write_text(json.dumps(config, indent=2) + "\n", encoding="utf-8")
     return backup_path
 
@@ -561,8 +610,8 @@ def _preview_upsert_change(current: dict | None, new_entry: dict, tool_name: str
     return True
 
 
-def _warn_openclaw_json_normalization(config_path: Path, *, dry_run: bool) -> None:
-    """Warn before rewriting an existing OpenClaw config as standard JSON."""
+def _warn_json_normalization(config_path: Path, *, dry_run: bool) -> None:
+    """Warn before rewriting an existing config with comments or JSON5 syntax as standard JSON."""
     if not config_path.exists():
         return
     try:
@@ -575,8 +624,8 @@ def _warn_openclaw_json_normalization(config_path: Path, *, dry_run: bool) -> No
     prefix = "Dry run note:" if dry_run else "Note:"
     console.print(
         "[yellow]"
-        f"{prefix} OpenClaw accepts JSON5 in {config_path.name}, but Skyvern rewrites the file as standard JSON. "
-        "Comments and JSON5-only formatting, if present, will not be preserved."
+        f"{prefix} Skyvern rewrites the file as standard JSON. "
+        f"Comments and JSON5-only formatting in {config_path.name}, if present, will not be preserved."
         "[/yellow]"
     )
 
@@ -609,7 +658,7 @@ def _strip_double_quoted_strings(raw_text: str) -> str:
 
         if char == '"':
             in_string = True
-            stripped.append(" ")
+            stripped.append(char)
             continue
 
         stripped.append(char)
@@ -618,8 +667,20 @@ def _strip_double_quoted_strings(raw_text: str) -> str:
 
 
 def _write_openclaw_config(config_path: Path, config: dict) -> Path | None:
-    _warn_openclaw_json_normalization(config_path, dry_run=False)
+    _warn_json_normalization(config_path, dry_run=False)
     return _write_mcp_config(config_path, config, create_backup=True)
+
+
+def _confirm_changes(yes: bool) -> None:
+    if yes:
+        return
+    if questions_off():
+        output_error(
+            "No file was changed, because questions are turned off.",
+            hint="To make the change above, run the command again with --yes",
+        )
+    if not typer.confirm("\nApply changes?"):
+        raise typer.Abort()
 
 
 def _upsert_mcp_config(
@@ -631,22 +692,38 @@ def _upsert_mcp_config(
     yes: bool = False,
 ) -> None:
     """Read config, diff, prompt, and write. Idempotent."""
-    existing = _read_mcp_config(config_path)
+    windsurf_key: str | None = None
+    if tool_name == _DEVIN_DESKTOP:
+        # Its settings know no "type". It merges servers by name, so ours keeps the one that Windsurf's file has.
+        skyvern_entry = {name: value for name, value in skyvern_entry.items() if name != "type"}
+        windsurf_key, error = _windsurf_server_key()
+        if error:
+            console.print(f"[yellow]Skipping Windsurf's settings file. {error}[/yellow]")
+        server_key = windsurf_key or server_key
+    allow_comments = tool_name in _APPS_WITH_COMMENTS
+    existing = _read_mcp_config(config_path, allow_comments=allow_comments)
     servers = existing.setdefault("mcpServers", {})
     resolved_server_key = _find_server_key(servers, preferred=server_key) or server_key
     current = servers.get(resolved_server_key)
+    rename = windsurf_key is not None and resolved_server_key != windsurf_key
+    if rename:
+        console.print(
+            f"[yellow]Renaming {resolved_server_key} to {windsurf_key}, the name in Windsurf's settings file[/yellow]"
+        )
 
-    if not _preview_upsert_change(current, skyvern_entry, tool_name):
+    if not (rename and current == skyvern_entry) and not _preview_upsert_change(current, skyvern_entry, tool_name):
         return
 
+    if allow_comments:
+        _warn_json_normalization(config_path, dry_run=dry_run)
     if dry_run:
         console.print(f"\n[yellow]Dry run -- no changes written to {config_path}[/yellow]")
         return
 
-    if not yes:
-        if not typer.confirm("\nApply changes?"):
-            raise typer.Abort()
-
+    _confirm_changes(yes)
+    if rename:
+        del servers[resolved_server_key]
+        resolved_server_key = server_key
     servers[resolved_server_key] = skyvern_entry
     backup_path = _write_mcp_config(config_path, existing, create_backup=True)
     console.print(f"[green]Configured {tool_name} at {config_path}[/green]")
@@ -712,11 +789,28 @@ def _is_cursor_installed() -> bool:
         return False
 
 
-def _is_windsurf_installed() -> bool:
+def _is_devin_installed() -> bool:
     try:
-        return _windsurf_config_path().parent.is_dir()
+        return _devin_config_path().parent.is_dir()
     except typer.Exit:
         return False
+
+
+def _windsurf_server_key() -> tuple[str | None, str | None]:
+    """The name of Skyvern's entry in Windsurf's settings file, and the error if the file can't be read."""
+    config, error = _load_mcp_config(_windsurf_config_path(), allow_comments=True)
+    return _find_server_key((config or {}).get("mcpServers") or {}), error
+
+
+def _is_windsurf_installed() -> bool:
+    try:
+        config_path = _windsurf_config_path()
+    except typer.Exit:
+        return False
+    if not _is_devin_installed():
+        return config_path.parent.is_dir()
+    # Devin Desktop still reads Windsurf's file, so an entry of ours in it must not keep an old key.
+    return _windsurf_server_key()[0] is not None
 
 
 def _is_claude_desktop_installed() -> bool:
@@ -753,6 +847,11 @@ def _get_known_tools() -> list[DetectedTool]:
             name="Cursor",
             config_path_fn=_cursor_config_path,
             is_installed_fn=_is_cursor_installed,
+        ),
+        DetectedTool(
+            name=_DEVIN_DESKTOP,
+            config_path_fn=_devin_config_path,
+            is_installed_fn=_is_devin_installed,
         ),
         DetectedTool(
             name="Windsurf",
@@ -803,7 +902,7 @@ def _acquire_api_key(api_key_flag: str | None, yes: bool) -> str:
     if env_key:
         return env_key
 
-    if yes:
+    if yes or questions_off():
         console.print(
             "[red bold]Error:[/red bold] No API key found. Use --api-key to provide one, or run `skyvern login` first."
         )
@@ -821,7 +920,7 @@ def _acquire_api_key(api_key_flag: str | None, yes: bool) -> str:
 def _resolve_setup_credentials(*, api_key_flag: str | None, yes: bool, local: bool) -> tuple[str, str]:
     """Resolve credentials/base URL for local or remote MCP setup."""
     if local:
-        env_key, env_url = _get_local_env_credentials()
+        env_key, env_url = _get_local_env_credentials(uses_saved_key=not api_key_flag)
         resolved_key = api_key_flag or env_key
         if not env_url or not resolved_key:
             console.print(
@@ -832,7 +931,7 @@ def _resolve_setup_credentials(*, api_key_flag: str | None, yes: bool, local: bo
         return resolved_key, env_url
 
     resolved_key = _acquire_api_key(api_key_flag, yes)
-    _, env_url = _get_env_credentials()
+    _, env_url = _get_env_credentials(uses_saved_key=not api_key_flag)
     return resolved_key, env_url
 
 
@@ -883,6 +982,17 @@ def _cursor_config_path() -> Path:
     if detect_os() == "wsl":
         return _wsl_windows_user_home() / ".cursor" / "mcp.json"
     return Path.home() / ".cursor" / "mcp.json"
+
+
+def _devin_config_path() -> Path:
+    system = detect_os()
+    if system == "wsl":
+        config_home = _wsl_windows_user_home() / "AppData" / "Roaming"
+    elif system == "windows":
+        config_home = Path(os.environ.get("APPDATA") or Path.home() / "AppData" / "Roaming")
+    else:
+        config_home = Path.home() / ".config"
+    return config_home / "devin" / "mcp_config.json"
 
 
 def _windsurf_config_path() -> Path:
@@ -952,7 +1062,8 @@ def _claude_code_config_target(
 
     if project:
         return working_dir / ".mcp.json", True
-    if global_config:
+    # A project's .mcp.json is often in git, and nobody is there to see that the key goes into it.
+    if global_config or questions_off():
         return _claude_code_global_config_path(), in_project
     if in_project:
         return working_dir / ".mcp.json", True
@@ -1150,7 +1261,7 @@ def setup_guided(
             "You can configure a specific tool manually:\n"
             "  skyvern setup claude-code\n"
             "  skyvern setup cursor\n"
-            "  skyvern setup windsurf\n"
+            "  skyvern setup windsurf  (Devin Desktop)\n"
             "  skyvern setup claude\n"
             "  skyvern setup opencode"
         )
@@ -1161,7 +1272,7 @@ def setup_guided(
     tool_names = ", ".join(t.name for t in detected)
     console.print(f"[bold]Step 3: Configuring {len(detected)} tool(s)...[/bold]")
 
-    if not yes and not dry_run:
+    if not yes and not dry_run and not questions_off():
         if not typer.confirm(f"Configure Skyvern MCP for: {tool_names}?", default=True):
             console.print("[yellow]Setup cancelled.[/yellow]")
             raise typer.Abort()
@@ -1169,6 +1280,7 @@ def setup_guided(
     configured: list[str] = []
     failed: list[str] = []
     bundle_recommended: list[str] = []
+    local_env = _local_env(uses_saved_key=not api_key) if local else {}
 
     for tool in detected:
         try:
@@ -1181,8 +1293,8 @@ def setup_guided(
                 )
                 continue
             # Pass browser config from env for local mode
-            env_browser_type = os.environ.get("BROWSER_TYPE") if local else None
-            env_browser_url = os.environ.get("BROWSER_REMOTE_DEBUGGING_URL") if local else None
+            env_browser_type = local_env.get("BROWSER_TYPE")
+            env_browser_url = local_env.get("BROWSER_REMOTE_DEBUGGING_URL")
             if tool.name == "OpenCode":
                 if local:
                     entry = _build_opencode_local_mcp_entry(
@@ -1342,7 +1454,7 @@ def setup_claude_code(
     """Register Skyvern MCP with Claude Code and install skills (remote by default)."""
     config_path, install_skills = _claude_code_config_target(project=project, global_config=global_config)
     if not project and not global_config:
-        target_label = ".mcp.json in the current project" if install_skills else "~/.claude.json"
+        target_label = ".mcp.json in the current project" if config_path.name == ".mcp.json" else "~/.claude.json"
         console.print(f"[dim]Claude Code target: {target_label}[/dim]")
     _run_setup(
         "Claude Code",
@@ -1408,20 +1520,25 @@ def setup_windsurf(
     browser_type: str | None = None,
     browser_remote_debugging_url: str | None = None,
 ) -> None:
-    """Register Skyvern MCP with Windsurf (remote by default)."""
-    _run_setup(
-        "Windsurf",
-        _windsurf_config_path(),
-        api_key,
-        dry_run,
-        yes,
-        local,
-        use_python_path,
-        url,
+    """Register Skyvern MCP with Devin Desktop, formerly Windsurf (remote by default)."""
+    targets = [("Windsurf", _windsurf_config_path())] if _is_windsurf_installed() else []
+    if _is_devin_installed() or not targets:
+        targets.insert(0, (_DEVIN_DESKTOP, _devin_config_path()))
+
+    _validate_scope_for_transport(local=local, scope=scope)
+    resolved_key, env_url = _resolve_setup_credentials(api_key_flag=api_key, yes=yes, local=local)
+    entry = _build_entry(
+        resolved_key,
+        env_url,
+        local=local,
+        use_python_path=use_python_path,
+        url=url,
         browser_type=browser_type,
         browser_remote_debugging_url=browser_remote_debugging_url,
         scope=scope,
     )
+    for tool_name, config_path in targets:
+        _upsert_mcp_config(config_path, tool_name, entry, dry_run=dry_run, yes=yes)
 
 
 def _merge_openclaw_remote_entry(current: dict | None, desired: dict) -> dict:
@@ -1489,13 +1606,11 @@ def setup_openclaw(
         return
 
     if dry_run:
-        _warn_openclaw_json_normalization(config_path, dry_run=True)
+        _warn_json_normalization(config_path, dry_run=True)
         console.print(f"\n[yellow]Dry run -- no changes written to {config_path}[/yellow]")
         return
 
-    if not yes and not typer.confirm("\nApply changes?"):
-        raise typer.Abort()
-
+    _confirm_changes(yes)
     servers[server_key] = next_entry
     backup_path = _write_openclaw_config(config_path, config)
     console.print(f"[green]Configured OpenClaw at {config_path}[/green]")
@@ -1536,9 +1651,7 @@ def _upsert_opencode_config(
         console.print(f"\n[yellow]Dry run -- no changes written to {config_path}[/yellow]")
         return
 
-    if not yes and not typer.confirm("\nApply changes?"):
-        raise typer.Abort()
-
+    _confirm_changes(yes)
     servers[server_key] = skyvern_entry
     backup_path = _write_mcp_config(config_path, config)
     console.print(f"[green]Configured {tool_name} at {config_path}[/green]")
@@ -1608,7 +1721,7 @@ def setup_hermes(
     _validate_scope_for_transport(local=local, scope=scope)
     if local:
         # Local stdio mode: Hermes spawns `skyvern run mcp` as a child process
-        local_key, local_base_url = _get_local_env_credentials()
+        local_key, local_base_url = _get_local_env_credentials(uses_saved_key=not api_key)
         resolved_local_key = api_key or local_key or ""
         resolved_base_url = local_base_url or ""
         if not resolved_base_url:
@@ -1633,7 +1746,7 @@ def setup_hermes(
         resolved_key = resolved_local_key
     else:
         # Remote HTTP mode: Hermes connects to hosted MCP server
-        env_key, _ = _get_env_credentials()
+        env_key, _ = _get_env_credentials(uses_saved_key=not api_key)
         resolved_key = api_key or env_key
         if not resolved_key:
             console.print(
@@ -1687,8 +1800,7 @@ def setup_hermes(
     if not yes:
         paths_str = "\n".join(f"  - {cp}" for cp in config_paths)
         console.print(f"[bold]Will add Skyvern MCP to {len(config_paths)} Hermes config(s):[/bold]\n{paths_str}")
-        if not typer.confirm("Apply changes?"):
-            raise typer.Abort()
+        _confirm_changes(yes)
 
     updated: list[str] = []
     backups: list[Path] = []

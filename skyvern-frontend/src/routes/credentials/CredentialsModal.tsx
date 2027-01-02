@@ -16,6 +16,14 @@ import {
   type PasswordCredentialContentValues,
 } from "./PasswordCredentialContent";
 import { SecretCredentialContent } from "./SecretCredentialContent";
+import { CredentialFolderSelector } from "./CredentialFolderSelector";
+import {
+  MailboxReconnectButton,
+  MailboxReconnectDescription,
+  MailboxReconnectTitle,
+} from "./MailboxReconnect";
+import { closeLoginTestToast } from "./loginTestToast";
+import type { CredentialFolder } from "./types/credentialFolderTypes";
 import { useState, useEffect, useCallback, useRef } from "react";
 import { Button } from "@/components/ui/button";
 import {
@@ -24,6 +32,7 @@ import {
 } from "./CreditCardCredentialContent";
 import { useMutation, useQueryClient } from "@tanstack/react-query";
 import {
+  type AccountToReconnect,
   type CreateCredentialRequest,
   type CreditCardBillingAddress,
   type CreditCardCredential,
@@ -42,6 +51,7 @@ import { useCredentialGetter } from "@/hooks/useCredentialGetter";
 import { toast } from "@/components/ui/use-toast";
 import { AxiosError } from "axios";
 import {
+  CaretSortIcon,
   CheckCircledIcon,
   CrossCircledIcon,
   ExternalLinkIcon,
@@ -60,6 +70,10 @@ import { useBrowserProfileQuery } from "@/routes/browserProfiles/hooks/useBrowse
 import { useBrowserProfileUsageQuery } from "@/routes/browserProfiles/hooks/useBrowserProfileUsageQuery";
 import { credentialAttachWarning } from "@/routes/workflows/components/browserProfileControlModel";
 import { useInfiniteBrowserProfilesQuery } from "@/routes/workflows/hooks/useInfiniteBrowserProfilesQuery";
+import {
+  failureCause,
+  formatFailureReason,
+} from "@/routes/workflows/workflowRun/failureReasonFormat";
 import { getHostname } from "@/util/getHostname";
 import { useCustomCredentialServiceConfig } from "@/hooks/useCustomCredentialServiceConfig";
 import { useHasCapability, usePageSlots } from "@/store/PageSlots";
@@ -281,6 +295,15 @@ type Props = {
     url: string,
     userContext?: string,
   ) => void;
+  allowFolderSelection?: boolean;
+};
+
+type CreatedLogin = {
+  id: string;
+  name: string;
+  shouldTest: boolean;
+  testUrl: string;
+  userContext: string;
 };
 
 type ProxyPinPayload = {
@@ -307,6 +330,7 @@ function CredentialsModal({
   defaultTotpType,
   heading,
   onStartBackgroundTest,
+  allowFolderSelection = false,
 }: Props) {
   const credentialGetter = useCredentialGetter();
   const queryClient = useQueryClient();
@@ -397,6 +421,13 @@ function CredentialsModal({
   const [authenticatorSaveError, setAuthenticatorSaveError] =
     useState<AuthenticatorSaveError | null>(null);
   const [confirmRemoval, setConfirmRemoval] = useState(false);
+  const [targetFolder, setTargetFolder] = useState<CredentialFolder | null>(
+    null,
+  );
+  const [savedInFolder, setSavedInFolder] = useState<
+    (CreatedLogin & { folderTitle: string }) | null
+  >(null);
+  const folderTitle = targetFolder?.title ?? "";
 
   const handlePasswordCredentialChange = useCallback(
     (next: PasswordCredentialContentValues) => {
@@ -450,6 +481,10 @@ function CredentialsModal({
       value === passwordCredentialValues.totp_type &&
       !(gate?.locked && value !== configuredAdditionalTwoFactorMethod?.value),
   );
+  const canPickFolder = allowFolderSelection && isLogin && !isEditMode;
+  const isPasskey =
+    selectedAdditionalTwoFactorMethod?.requestType === "passkey";
+  const requestFolder = canPickFolder && !isPasskey ? targetFolder : null;
   const twoFactorLabel = (method?: string) =>
     [...BUILT_IN_METHODS, ...additionalTwoFactorMethods].find(
       ({ value }) => value === method,
@@ -568,6 +603,8 @@ function CredentialsModal({
   const [testFailureReason, setTestFailureReason] = useState<string | null>(
     null,
   );
+  const [accountToReconnect, setAccountToReconnect] =
+    useState<AccountToReconnect | null>(null);
   // The temporary credential ID and workflow run ID created by the test-login endpoint
   const [testCredentialId, setTestCredentialId] = useState<string | null>(null);
   // Workflow run ID used to render the "watch live" link — must be state so the
@@ -795,6 +832,8 @@ function CredentialsModal({
     setNoPassword(false);
     setAuthenticatorSaveError(null);
     setConfirmRemoval(false);
+    setTargetFolder(null);
+    setSavedInFolder(null);
     setBrowserProfileId(null);
     setAutoProfileDisabled(false);
     setChosenSameIp(null);
@@ -805,6 +844,7 @@ function CredentialsModal({
     setAttempted(false);
     setTestStatus("idle");
     setTestFailureReason(null);
+    setAccountToReconnect(null);
     setTestCredentialId(null);
     setTestWorkflowRunId(null);
     testCredentialIdRef.current = null;
@@ -822,7 +862,11 @@ function CredentialsModal({
   }
 
   const pollTestStatus = useCallback(
-    async (credentialId: string, workflowRunId: string) => {
+    async (
+      credentialId: string,
+      workflowRunId: string,
+      lastAccount?: AccountToReconnect | null,
+    ) => {
       // Bail out if test was canceled/closed while this request was in-flight
       if (pollCancelledRef.current) return;
 
@@ -833,15 +877,19 @@ function CredentialsModal({
       ) {
         pollIntervalRef.current = null;
         setTestStatus("failed");
-        setTestFailureReason(
-          "The test timed out after 10 minutes. The login may be taking too long or requires manual interaction.",
-        );
-        toast({
-          title: "Credential test timed out",
-          description:
-            "The test did not complete within 10 minutes. Please try again.",
-          variant: "destructive",
-        });
+        if (lastAccount) {
+          setAccountToReconnect(lastAccount);
+        } else {
+          setTestFailureReason(
+            "The test timed out after 10 minutes. The login may be taking too long or requires manual interaction.",
+          );
+          toast({
+            title: "Credential test timed out",
+            description:
+              "The test did not complete within 10 minutes. Please try again.",
+            variant: "destructive",
+          });
+        }
         // Cancel the backend workflow run so it stops consuming resources
         getClient(credentialGetter, "sans-api-v1")
           .then((client) =>
@@ -903,7 +951,13 @@ function CredentialsModal({
         ) {
           pollIntervalRef.current = null;
           setTestStatus("failed");
-          setTestFailureReason(data.failure_reason ?? "Unknown error");
+          if (data.account_to_reconnect) {
+            setAccountToReconnect(data.account_to_reconnect);
+            return;
+          }
+          const reason =
+            data.failure_reason ?? "The login test did not succeed";
+          setTestFailureReason(failureCause(reason));
           const failedHost =
             (data.tested_url ? getHostname(data.tested_url) : null) ??
             (testUrl ? getHostname(testUrl) : null) ??
@@ -912,15 +966,18 @@ function CredentialsModal({
             title: failedHost
               ? `Unable to save browser session for ${failedHost}`
               : "Unable to save browser session",
-            description:
-              data.failure_reason ?? "The login test did not succeed",
+            description: formatFailureReason(reason).headline,
             variant: "destructive",
           });
           return;
         }
         // Still running — schedule next poll
         pollIntervalRef.current = setTimeout(() => {
-          pollTestStatus(credentialId, workflowRunId);
+          pollTestStatus(
+            credentialId,
+            workflowRunId,
+            data.account_to_reconnect,
+          );
         }, 3000);
       } catch {
         pollErrorCountRef.current++;
@@ -940,7 +997,7 @@ function CredentialsModal({
         }
         // Network error — retry after delay
         pollIntervalRef.current = setTimeout(() => {
-          pollTestStatus(credentialId, workflowRunId);
+          pollTestStatus(credentialId, workflowRunId, lastAccount);
         }, 3000);
       }
     },
@@ -948,6 +1005,7 @@ function CredentialsModal({
   );
 
   const startTest = useCallback(async () => {
+    closeLoginTestToast();
     setAuthenticatorSaveError(null);
     try {
       const client = await getClient(credentialGetter, "sans-api-v1");
@@ -1015,6 +1073,42 @@ function CredentialsModal({
     reportCredentialSaveError,
   ]);
 
+  const finishCreate = ({
+    id,
+    name,
+    shouldTest,
+    testUrl,
+    userContext,
+  }: CreatedLogin) => {
+    onCredentialCreated?.(id, name);
+    reset();
+    setIsOpen(false);
+
+    if (shouldTest && onStartBackgroundTest) {
+      onStartBackgroundTest(id, testUrl, userContext || undefined);
+      toast({
+        title: "Credential saved",
+        description:
+          "Testing browser profile in the background. You'll be notified when it's ready.",
+        variant: "success",
+      });
+    } else if (shouldTest) {
+      // Background test hook not available in this context (e.g. workflow editor)
+      toast({
+        title: "Credential saved",
+        description:
+          "To set up a browser profile, test this credential from the Credentials page.",
+        variant: "success",
+      });
+    } else {
+      toast({
+        title: "Credential created",
+        description: "Your credential has been created successfully",
+        variant: "success",
+      });
+    }
+  };
+
   const createCredentialMutation = useMutation({
     mutationFn: async (request: CreateCredentialRequest) => {
       const isPasskeySetup =
@@ -1030,7 +1124,25 @@ function CredentialsModal({
       );
       return response.data;
     },
-    onSuccess: async (data) => {
+    onSuccess: async (data, request) => {
+      if (request.folder_id && data.folder_id !== request.folder_id) {
+        const removed = await cleanupTestCredential(data.credential_id).then(
+          () => true,
+          () => false,
+        );
+        queryClient.invalidateQueries({ queryKey: ["credentials"] });
+        toast({
+          title: `Login not saved in “${folderTitle}”`,
+          description: removed
+            ? "Pick another folder, or add it again."
+            : `“${data.name}” was saved outside that folder and could not be removed. You can find it on the Credentials page.`,
+          variant: "destructive",
+        });
+        return;
+      }
+      if (request.folder_id && testCredentialIdRef.current) {
+        cleanupTestCredential(testCredentialIdRef.current).catch(() => {});
+      }
       const {
         shouldTestAfterSave,
         saveBrowserSessionIntent,
@@ -1081,40 +1193,29 @@ function CredentialsModal({
       queryClient.invalidateQueries({
         queryKey: ["credentials"],
       });
-      onCredentialCreated?.(data.credential_id, data.name);
-      reset();
-      setIsOpen(false);
-
-      if (shouldTestAfterSave && onStartBackgroundTest) {
-        onStartBackgroundTest(
-          data.credential_id,
-          capturedTestUrl,
-          capturedUserContext || undefined,
-        );
-        toast({
-          title: "Credential saved",
-          description:
-            "Testing browser profile in the background. You'll be notified when it's ready.",
-          variant: "success",
-        });
-      } else if (shouldTestAfterSave) {
-        // Background test hook not available in this context (e.g. workflow editor)
-        toast({
-          title: "Credential saved",
-          description:
-            "To set up a browser profile, test this credential from the Credentials page.",
-          variant: "success",
-        });
-      } else {
-        toast({
-          title: "Credential created",
-          description: "Your credential has been created successfully",
-          variant: "success",
-        });
+      const login: CreatedLogin = {
+        id: data.credential_id,
+        name: data.name,
+        shouldTest: shouldTestAfterSave,
+        testUrl: capturedTestUrl,
+        userContext: capturedUserContext,
+      };
+      const closedWhileSaving = saveIntentRef.current === EMPTY_SAVE_INTENT;
+      if (request.folder_id && !closedWhileSaving) {
+        setSavedInFolder({ ...login, folderTitle });
+        return;
       }
+      finishCreate(login);
     },
-    onError: (error: AxiosError) => {
-      reportCredentialSaveError(error);
+    onError: (error: AxiosError, request) => {
+      reportCredentialSaveError(
+        error,
+        request.folder_id ? `Login not saved in “${folderTitle}”` : undefined,
+      );
+    },
+    onSettled: (_data, _error, request) => {
+      if (request.folder_id)
+        queryClient.invalidateQueries({ queryKey: ["credential-folders"] });
     },
   });
 
@@ -1530,6 +1631,7 @@ function CredentialsModal({
       // instead of creating a duplicate.
       if (
         !isEditMode &&
+        !requestFolder &&
         hasCompletedInlineTest &&
         testCredentialId &&
         !selectedAdditionalTwoFactorMethod
@@ -1557,7 +1659,8 @@ function CredentialsModal({
       // checkbox is togglable post-test with no side effect on testStatus, so
       // gating on testAndSave here silently leaked the temp credential (and
       // the secret it holds) whenever the box was unchecked before saving.
-      if (testCredentialId) {
+      // A folder save removes it in onSuccess, because the server may refuse the folder.
+      if (testCredentialId && !requestFolder) {
         const tempCredentialId = testCredentialId;
         cleanupTestCredential(tempCredentialId).catch(() => {
           // Best-effort cleanup
@@ -1577,7 +1680,8 @@ function CredentialsModal({
           !browserMemoryEnabled &&
           testAndSave &&
           (testStatus !== "completed" ||
-            (isEditMode && hasCompletedInlineTest)) &&
+            ((isEditMode || requestFolder !== null) &&
+              hasCompletedInlineTest)) &&
           testUrl.trim() !== "",
         saveBrowserSessionIntent: supportsInlineTest && testAndSave,
         testUrl: testUrl.trim(),
@@ -1623,6 +1727,7 @@ function CredentialsModal({
                 ),
           totp_identifier: totpIdentifier === "" ? null : totpIdentifier,
         },
+        ...(requestFolder ? { folder_id: requestFolder.folder_id } : {}),
         ...(vaultType === "custom" ? { vault_type: "custom" } : {}),
         ...ipPayload,
         ...(browserMemoryEnabled
@@ -1746,6 +1851,18 @@ function CredentialsModal({
     testStatus === "completed" ||
     testStatus === "failed" ||
     testStatus === "profile_failed";
+  const testRunLink = (label: string) =>
+    testWorkflowRunId && (
+      <a
+        href={`/runs/${testWorkflowRunId}/overview`}
+        target="_blank"
+        rel="noopener noreferrer"
+        className="cw-link inline-flex items-center gap-1"
+      >
+        <ExternalLinkIcon className="size-3" />
+        {label}
+      </a>
+    );
 
   const [testMessageIndex, setTestMessageIndex] = useState(0);
   useEffect(() => {
@@ -1895,17 +2012,7 @@ function CredentialsModal({
                   <ReloadIcon className="size-4 animate-spin" />
                   <span>{TEST_STATUS_MESSAGES[testMessageIndex]}</span>
                 </div>
-                {testWorkflowRunId && (
-                  <a
-                    href={`/runs/${testWorkflowRunId}/overview`}
-                    target="_blank"
-                    rel="noopener noreferrer"
-                    className="cw-link inline-flex items-center gap-1"
-                  >
-                    <ExternalLinkIcon className="size-3" />
-                    Watch Skyvern test login live
-                  </a>
-                )}
+                {testRunLink("Watch Skyvern test login live")}
               </div>
             )}
             {supportsInlineTest && testStatus === "completed" && (
@@ -1917,7 +2024,22 @@ function CredentialsModal({
               </div>
             )}
             {supportsInlineTest &&
-              (testStatus === "profile_failed" || testStatus === "failed") && (
+              (testStatus === "profile_failed" || testStatus === "failed") &&
+              (accountToReconnect ? (
+                <div className="cw-step cw-error" role="alert">
+                  <div className="flex items-center gap-2">
+                    <CrossCircledIcon className="size-4 shrink-0" />
+                    <MailboxReconnectTitle account={accountToReconnect} />
+                  </div>
+                  <p>
+                    <MailboxReconnectDescription account={accountToReconnect} />
+                  </p>
+                  <MailboxReconnectButton
+                    account={accountToReconnect}
+                    onConnected={() => handleTest()}
+                  />
+                </div>
+              ) : (
                 <div className="cw-step cw-error" role="alert">
                   <div className="flex items-center gap-2">
                     <CrossCircledIcon className="size-4" />
@@ -1929,9 +2051,12 @@ function CredentialsModal({
                           : "Unable to save browser session"}
                     </span>
                   </div>
-                  {testFailureReason && <p>{testFailureReason}</p>}
+                  {testFailureReason && (
+                    <p className="whitespace-pre-line">{testFailureReason}</p>
+                  )}
+                  {testRunLink("View login test")}
                 </div>
-              )}
+              ))}
           </>
         ))}
       <Setting
@@ -2061,6 +2186,34 @@ function CredentialsModal({
     );
   })();
 
+  const folderRow =
+    canPickFolder &&
+    (isPasskey ? (
+      <p className="cw-step">
+        Passkey logins can’t be saved in a folder.
+        {targetFolder &&
+          ` This login will be saved without “${targetFolder.title}”.`}
+      </p>
+    ) : (
+      <CredentialFolderSelector
+        currentFolderId={targetFolder?.folder_id ?? null}
+        onFolderSelect={setTargetFolder}
+        trigger={
+          <button
+            type="button"
+            className="cw-cell cw-pick cw-wide"
+            disabled={saving}
+          >
+            <span className="cw-label">Folder</span>
+            <span>{targetFolder?.title ?? "No folder"}</span>
+            <span className="cw-pick-icon">
+              <CaretSortIcon width={18} height={18} />
+            </span>
+          </button>
+        }
+      />
+    ));
+
   const handleTest = () => {
     setAttempted(true);
     if (testUrl.trim() === "") {
@@ -2112,7 +2265,9 @@ function CredentialsModal({
     pollCancelledRef.current = false;
     setTestStatus("testing");
     setTestFailureReason(null);
+    setAccountToReconnect(null);
     setTestCredentialId(null);
+    setTestWorkflowRunId(null);
     startTest();
   };
 
@@ -2169,6 +2324,10 @@ function CredentialsModal({
     !isTestInProgress;
 
   const handleOpenChange = (open: boolean) => {
+    if (!open && savedInFolder) {
+      finishCreate(savedInFolder);
+      return;
+    }
     if (!open) {
       // Prevent in-flight poll responses from updating state after close
       pollCancelledRef.current = true;
@@ -2211,6 +2370,7 @@ function CredentialsModal({
           saving={saving}
           saveDisabled={saveDisabled}
           onSave={() => handleSave()}
+          confirmation={savedInFolder}
           testButton={
             showTestButton && (
               <button
@@ -2229,6 +2389,7 @@ function CredentialsModal({
           }
         >
           {credentialContent}
+          {folderRow}
         </CredentialWindow>
       </Dialog>
       <Dialog open={confirmRemoval} onOpenChange={setConfirmRemoval}>

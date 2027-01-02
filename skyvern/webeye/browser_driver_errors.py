@@ -1,11 +1,15 @@
-"""Driver-native error identities for callers with no pinned ``BrowserEngineSelection``."""
+"""Driver-native error identities and browser engine timeout checks."""
 
 from __future__ import annotations
 
 import importlib
+from typing import TYPE_CHECKING
 
 from playwright.async_api import Error as _ImportedDriverError
 from playwright.async_api import TimeoutError as _ImportedDriverTimeoutError
+
+if TYPE_CHECKING:
+    from skyvern.webeye.browser_engine import BrowserEngineSelection
 
 # Two Playwright-family driver packages can be live in one process: scripts/patch_browser.sh repoints
 # this file's driver import to the fork across the browser image but deliberately skips
@@ -44,3 +48,27 @@ def is_driver_error(exc: BaseException) -> bool:
 
 def is_driver_timeout_error(exc: BaseException) -> bool:
     return isinstance(exc, DRIVER_TIMEOUT_ERROR_TYPES)
+
+
+def is_engine_timeout_error(exc: BaseException, engine_selection: BrowserEngineSelection | None = None) -> bool:
+    """Whether ``exc`` is THIS run's engine timeout. Same selection-vs-driver routing as
+    ``is_engine_error``."""
+    return (
+        engine_selection.is_engine_timeout_error(exc) if engine_selection is not None else is_driver_timeout_error(exc)
+    )
+
+
+def is_post_dispatch_click_timeout(
+    exc: BaseException,
+    engine_selection: BrowserEngineSelection | None = None,
+) -> bool:
+    """A Playwright `TimeoutError` whose message references the post-click
+    auto-wait for scheduled navigations means the click was physically
+    dispatched (Playwright logs ``click action done`` immediately before this
+    wait) and only the post-action wait timed out — typical for clicks that
+    trigger downloads, dialogs, or pseudo-navigations. Retrying via a fallback
+    chain would duplicate the already-applied side effect.
+    """
+    if not is_engine_timeout_error(exc, engine_selection):
+        return False
+    return "scheduled navigation" in str(exc).lower()

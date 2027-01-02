@@ -30,6 +30,8 @@ export interface Action {
     output?: Action.Output;
     file_name?: string;
     file_url?: string;
+    /** Origin URL recorded by a download action. */
+    download_url?: string;
     download?: boolean;
     download_triggered?: boolean;
     downloaded_files?: string[];
@@ -43,6 +45,8 @@ export interface Action {
     totp_timing_info?: Record<string, unknown>;
     has_mini_agent?: boolean;
     skip_auto_complete_tab?: boolean;
+    started_at?: string;
+    finished_at?: string;
     created_at?: string;
     modified_at?: string;
     created_by?: string;

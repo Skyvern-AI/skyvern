@@ -14,7 +14,7 @@ from .lazy import SkyvernTyperGroup
 
 credential_app = typer.Typer(
     cls=SkyvernTyperGroup,
-    help="MCP-parity credential commands (list/get/delete). Use `skyvern credentials add` for secure creation.",
+    help="List, show, and delete saved logins. To add one: skyvern credentials add",
     no_args_is_help=True,
 )
 
@@ -47,7 +47,7 @@ def credential_callback(
     ),
 ) -> None:
     """Load environment and optional API key override."""
-    prepare_cli_runtime(intent=EnvIntent.CLOUD)
+    prepare_cli_runtime(intent=EnvIntent.CLOUD, uses_saved_key=not api_key)
     if api_key:
         from skyvern.config import settings  # noqa: PLC0415
 

@@ -24,7 +24,7 @@ class TurnDomCapture:
     def __init__(
         self,
         read_page: Callable[[], Awaitable[str | None]],
-        store: Callable[[Step, bytes], str],
+        store: Callable[[Step, bytes], str | None],
         cap_seconds: float = TURN_DOM_CAP_SECONDS,
     ) -> None:
         self._read_page = read_page
@@ -110,8 +110,11 @@ class TurnDomCapture:
                 page_dom = StepPageDom(status="deduped", artifact_id=self._last_artifact_id)
             else:
                 artifact_id = self._store(step, data)
-                self._last_digest, self._last_artifact_id = digest, artifact_id
-                page_dom = StepPageDom(status="stored", artifact_id=artifact_id)
+                if artifact_id is None:
+                    page_dom = StepPageDom(status="skipped", reason="not_recorded")
+                else:
+                    self._last_digest, self._last_artifact_id = digest, artifact_id
+                    page_dom = StepPageDom(status="stored", artifact_id=artifact_id)
         except Exception as exc:
             page_dom = StepPageDom(status="skipped", reason=type(exc).__name__)
         return page_dom, size, time.monotonic() - started

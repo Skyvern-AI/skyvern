@@ -15,6 +15,7 @@ from fastapi import Depends, FastAPI, HTTPException, WebSocket
 from fastapi.testclient import TestClient
 from freezegun import freeze_time
 from sqlalchemy.exc import OperationalError
+from sqlalchemy.exc import TimeoutError as ConnectionPoolTimeoutError
 
 from skyvern.config import settings
 from skyvern.forge import request_logging
@@ -1742,14 +1743,23 @@ async def test_credential_route_intersects_scoped_api_key_with_valid_bearer(
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("lookup_error", "expected"),
+    [
+        (RuntimeError("profile lookup unavailable"), (401, None)),
+        (OperationalError("SELECT", {}, psycopg.OperationalError("max clients reached")), (503, "1")),
+        (ConnectionPoolTimeoutError("QueuePool limit reached"), (503, "1")),
+    ],
+    ids=["unexpected-error", "connection-refused", "pool-exhausted"],
+)
 async def test_credential_route_fails_closed_when_validated_key_profile_lookup_fails(
-    monkeypatch: pytest.MonkeyPatch,
+    monkeypatch: pytest.MonkeyPatch, lookup_error: Exception, expected: tuple[int, str | None]
 ) -> None:
     headers, organization_id, identity_provider = await _principal_credentials(
         monkeypatch, "api", "Bearer admin-bearer"
     )
     _use_bearer_authentication(monkeypatch, _make_org(organization_id))
-    profile_lookup = AsyncMock(side_effect=RuntimeError("profile lookup unavailable"))
+    profile_lookup = AsyncMock(side_effect=lookup_error)
     monkeypatch.setattr(identity_provider, "resolve_api_key_profile", profile_lookup)
     app = FastAPI()
     handler_calls = 0
@@ -1765,7 +1775,7 @@ async def test_credential_route_fails_closed_when_validated_key_profile_lookup_f
     with TestClient(app) as client:
         response = client.post("/credential", headers=headers)
 
-    assert response.status_code == 401
+    assert (response.status_code, response.headers.get("retry-after")) == expected
     assert handler_calls == 0
     profile_lookup.assert_awaited_once_with(organization_id, "test-token-id-1")
 

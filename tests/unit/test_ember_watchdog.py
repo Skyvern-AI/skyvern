@@ -61,6 +61,7 @@ def _fake_run(status: str = "running", modified_at: datetime | None = None) -> A
         failure_reason=None,
         credits_used=0,
         cached_credits_used=0,
+        waiting_for_verification_code=None,
     )
 
 

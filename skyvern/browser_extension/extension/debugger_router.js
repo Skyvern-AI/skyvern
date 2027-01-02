@@ -278,7 +278,7 @@ export class DebuggerRouter {
     const release = this.tabScope.beginRelease?.(tabId);
     this.cancelRecovery(tabId);
     try {
-      return await this.tabScope.runTabOperation(tabId, async (lease) => {
+      const detach = async (lease) => {
         await this.tabScope.assertScoped(tabId);
         if (!this.attachedTabs.has(tabId)) {
           await this.tabScope.handleDebuggerDetachLocked(tabId, lease);
@@ -331,7 +331,13 @@ export class DebuggerRouter {
         this.clearDetachedState(tabId, token, "detached");
         await this.tabScope.handleDebuggerDetachLocked(tabId, lease);
         return {};
-      });
+      };
+      return await this.tabScope.runTabOperation(
+        tabId,
+        detach,
+        this.tabScope.operationGeneration,
+        false,
+      );
     } finally {
       this.tabScope.endRelease?.(tabId, release);
     }
@@ -785,7 +791,7 @@ export class DebuggerRouter {
   }
 
   async compensateLateAttach(tabId, token) {
-    await this.tabScope.runTabOperation(tabId, async () => {
+    const detach = async () => {
       if (this.attachStates.get(tabId)?.token !== token) {
         return;
       }
@@ -814,7 +820,13 @@ export class DebuggerRouter {
           this.clearDetachedState(tabId, token, "attach_failed");
         }
       }
-    });
+    };
+    await this.tabScope.runTabOperation(
+      tabId,
+      detach,
+      this.tabScope.operationGeneration,
+      false,
+    );
   }
 
   async clearLateAttachFailure(tabId, token) {

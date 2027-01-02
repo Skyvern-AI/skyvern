@@ -14,7 +14,7 @@ from datetime import datetime
 from typing import TYPE_CHECKING, Any, Literal, get_args
 
 import structlog
-from pydantic import AliasChoices, BaseModel, ConfigDict, Field, ValidationError, field_validator
+from pydantic import AliasChoices, BaseModel, ConfigDict, Field, JsonValue, ValidationError, field_validator
 from typing_extensions import NotRequired, TypedDict
 
 from skyvern.constants import EMBER_TEST_RUN_UNSUPPORTED_CODE
@@ -38,10 +38,14 @@ from skyvern.forge.sdk.ember.verification_evidence import WorkflowVerificationEv
 from skyvern.forge.sdk.workflow.block_notes import block_field_texts
 from skyvern.forge.sdk.workflow.code_block_steps import CREDENTIAL_FILL_TOOL_NAME
 from skyvern.forge.sdk.workflow.models.workflow import Workflow
-from skyvern.schemas.emails import GMAIL_TRIGGER_EMAIL_UNAVAILABLE_ERROR_CODE
+from skyvern.schemas.emails import (
+    GMAIL_TRIGGER_EMAIL_UNAVAILABLE_ERROR_CODE,
+    OUTLOOK_TRIGGER_EMAIL_UNAVAILABLE_ERROR_CODE,
+)
 from skyvern.schemas.proxy_location import ProxyLocationInput
 from skyvern.utils.raw_secret_redaction import redact_raw_secrets_for_structured_prompt
 from skyvern.utils.strings import join_phrases
+from skyvern.webeye.actions.key_names import TYPED_CHARACTER, key_writes_character, normalize_key_name
 
 LOG = structlog.get_logger()
 
@@ -82,6 +86,8 @@ BLANK_BROWSER_TEST_TOOL_NAME = "test_workflow_from_blank_browser"
 CREATE_WEBHOOK_TRIGGER_TOOL_NAME = "create_webhook_trigger"
 CREATE_GOOGLE_SHEET_TOOL_NAME = "create_google_sheet"
 FRESH_BROWSER_TOOL_NAME = "start_fresh_browser"
+USE_BROWSER_SESSION_TOOL_NAME = "use_browser_session"
+LIST_RUNNING_BROWSERS_TOOL_NAME = "list_running_browsers"
 BLOCK_RUNNING_TOOLS = frozenset(
     {RUN_BLOCKS_TOOL_NAME, UPDATE_AND_RUN_BLOCKS_TOOL_NAME, EDIT_BLOCK_AND_RUN_TOOL_NAME, BLANK_BROWSER_TEST_TOOL_NAME}
 )
@@ -200,7 +206,13 @@ class NarrativeBlockAttempt(TypedDict):
 
 
 # A failed block carrying one of these was refused access to an account, so the review card says it could not test.
-ACCESS_REFUSAL_ERROR_CODES = frozenset({EMBER_TEST_RUN_UNSUPPORTED_CODE, GMAIL_TRIGGER_EMAIL_UNAVAILABLE_ERROR_CODE})
+ACCESS_REFUSAL_ERROR_CODES = frozenset(
+    {
+        EMBER_TEST_RUN_UNSUPPORTED_CODE,
+        GMAIL_TRIGGER_EMAIL_UNAVAILABLE_ERROR_CODE,
+        OUTLOOK_TRIGGER_EMAIL_UNAVAILABLE_ERROR_CODE,
+    }
+)
 
 
 # Only the platform's connected-account blocks write the refusal code (saved app actions run as integration_action);
@@ -378,6 +390,25 @@ class NarrativeCreatedTrigger(TypedDict):
     connectionId: str | None
 
 
+NextStepJob = Literal["Fetch it", "Check it", "Submit it", "Send it", "Update it", "Book it", "Order it", "Run it"]
+NextStepWay = Literal["schedule", "email", "api", "batch"]
+
+
+class NarrativeNextStep(TypedDict):
+    # False when the small model's call failed, came too late, came back empty or never started. `way` is then None
+    # even if the user named one.
+    chatRead: bool
+    job: NextStepJob | None
+    brings: str | None
+    way: NextStepWay | None
+    cron: str | None
+    timezone: str | None
+    emailFrom: str | None
+    emailSubject: str | None
+    # The turn that owns the tested draft, or None when the saved workflow itself ran.
+    draftTurnId: str | None
+
+
 class CanonicalWorkflowUnavailableFacts(TypedDict):
     workflow_permanent_id: str
     candidate_published: NotRequired[Literal[False]]
@@ -411,6 +442,7 @@ class TurnNarrativePayload(TypedDict):
     connectionCards: NotRequired[list[ConnectionCardPayload]]
     demonstrationOffer: NotRequired[bool]
     createdTriggers: NotRequired[list[NarrativeCreatedTrigger]]
+    nextStep: NotRequired[NarrativeNextStep]
     canonicalWorkflowUnavailable: NotRequired[CanonicalWorkflowUnavailableFacts]
     designStarted: bool
     designEnded: bool
@@ -444,6 +476,7 @@ class LiveTurnNarrative(TurnNarrativePayload):
 if TYPE_CHECKING:
     from agents.items import ModelResponse
 
+    from skyvern.forge.sdk.ember.ask_user import QuestionInteraction
     from skyvern.forge.sdk.ember.blocker_signal import EmberToolBlockerSignal
     from skyvern.forge.sdk.ember.build_test_outcome import (
         RecordedBuildTestOutcome,
@@ -458,7 +491,7 @@ if TYPE_CHECKING:
     from skyvern.forge.sdk.ember.run_outcome import RecordedRunOutcome
     from skyvern.forge.sdk.ember.turn_context import TurnContextPacket
     from skyvern.forge.sdk.ember.turn_halt import TurnHalt
-    from skyvern.forge.sdk.schemas.ember import EmberChatSender
+    from skyvern.forge.sdk.schemas.ember import EmberChatHistoryMessage, EmberChatSender
     from skyvern.forge.sdk.schemas.ember_turn_outcome import (
         ConnectedAccountChoice,
         DeliveredOutputFile,
@@ -526,12 +559,27 @@ class ObservedPage(BaseModel):
 # The fields ScoutedInteraction declares turn-ephemeral. Everything else on an
 # interaction crosses the turn boundary as captured: the turn boundary is not a
 # disclosure boundary, so there is no field roster here to keep in step with the record.
+# The one exception is a pressed character (``_without_typed_character``).
 # ``input_value`` is the private same-turn literal; the model sees ``input_id``, which does
 # cross. ``typed_value`` is absent because the record no longer has one — it was retired
 # with the literal, and is discarded when a legacy payload is migrated below.
 _TURN_EPHEMERAL_INTERACTION_FIELDS = frozenset({"input_value", "read_result_value", "selector_match_count"})
 # Held by chats persisted before the record exposed secret-safe input identities.
 _RETIRED_INTERACTION_FIELDS = frozenset({"typed_value"})
+
+
+# A Space on one of these presses the control and types nothing.
+_ROLES_PRESSED_BY_SPACE = ("button", "checkbox", "radio", "switch")
+
+
+def _without_typed_character(entry: dict[str, Any]) -> dict[str, Any]:
+    key = entry.get("key")
+    # The demonstration recorder sends no typed character: its Space is a press on a button or a checkbox.
+    if entry.get("actor") == "user" or not isinstance(key, str) or not key_writes_character(key):
+        return entry
+    if normalize_key_name(key) == " " and entry.get("role") in _ROLES_PRESSED_BY_SPACE:
+        return entry
+    return {**entry, "key": TYPED_CHARACTER}
 
 
 class PageObstructionSelectorCandidate(BaseModel):
@@ -631,6 +679,7 @@ class CodeAuthoringRepairContext(BaseModel):
     page_obstructions: list[PageObstruction] = Field(default_factory=list)
     page_obstruction_omission_notices: list[str] = Field(default_factory=list)
     repair_instruction: str = ""
+    test_lacked_start: bool = False
 
 
 class StructuredContext(BaseModel):
@@ -674,10 +723,12 @@ class StructuredContext(BaseModel):
             return value
         dropped = _RETIRED_INTERACTION_FIELDS | _TURN_EPHEMERAL_INTERACTION_FIELDS
         return [
-            {
-                **({"executed_selector": entry["selector"]} if isinstance(entry.get("selector"), str) else {}),
-                **{key: item for key, item in entry.items() if key not in dropped and key != "selector"},
-            }
+            _without_typed_character(
+                {
+                    **({"executed_selector": entry["selector"]} if isinstance(entry.get("selector"), str) else {}),
+                    **{key: item for key, item in entry.items() if key not in dropped and key != "selector"},
+                }
+            )
             if isinstance(entry, dict)
             else entry
             for entry in value
@@ -844,7 +895,7 @@ def _carried_trajectory_from_scout_trajectory(
         inventory = (credential_field_inventory or {}).get(credential_id) if isinstance(credential_id, str) else None
         if inventory:
             entry["available_fields"] = sorted(inventory)
-        carried.append(entry)
+        carried.append(_without_typed_character(entry))
     return carried[-_MAX_CARRIED_INTERACTIONS:]
 
 
@@ -1338,9 +1389,6 @@ class AgentResult:
     # Legacy marker for turns that wrote canonical before snapshot isolation.
     # Terminal handlers retain rollback support for those persisted turns.
     canonical_was_persisted_due_to_param_change: bool = False
-    # Exact model-owned contract deletion must survive to the auto-accept write; ordinary saves
-    # still preserve a stored contract when their rebuilt definition omits this Copilot field.
-    clear_persisted_completion_contract: bool = False
     # Criteria lifecycle decision + adjudication counters the route persists
     # after the turn; None when persisted criteria are disabled.
     completion_criteria_turn_state: CompletionCriteriaTurnState | None = None
@@ -1450,6 +1498,7 @@ class EmberContext(AgentContext):
     client_supports_credential_pause_recovery: bool = False
     client_supports_account_question_part: bool = False
     client_supports_credential_generation: bool = False
+    client_supports_credential_email_setup: bool = False
     credential_recovery_token_digest: str | None = field(default=None, repr=False)
     credential_recovery_armed: bool = False
     # One update card (add an authenticator, or replace values a site refused) may follow an answered
@@ -1470,6 +1519,15 @@ class EmberContext(AgentContext):
     demonstration_insertion: dict[str, str | None] | None = None
     demonstration_items: list[str] = field(default_factory=list)
     demonstration_offered: bool = False
+    client_supports_next_step_card: bool = False
+    # Every row of this chat before the turn, with secrets redacted.
+    prior_user_messages: Sequence[EmberChatHistoryMessage] = field(default=(), repr=False)
+    # Each question answered this turn, and from where to where its typed answers stand in the turn's message.
+    answered_questions: list[tuple[int, int, QuestionInteraction]] = field(default_factory=list, repr=False)
+    # The user's words, and the background call that reads from them what the next-step card starts with.
+    next_step_reading: tuple[list[str], asyncio.Task[dict[str, JsonValue] | None]] | None = field(
+        init=False, default=None, repr=False
+    )
     # Each trigger created this turn gets a card that opens it, switched off, among the agent's triggers.
     created_triggers: list[NarrativeCreatedTrigger] = field(default_factory=list)
     # Set while a ``request_credential`` ask is open, so tool calls issued alongside it in the same
@@ -1482,6 +1540,7 @@ class EmberContext(AgentContext):
     # Set once background naming renames the placeholder, so a title the model mints afterwards on
     # this turn is recognised as a mint rather than a rename.
     agent_named_title: str | None = field(init=False, default=None)
+    agent_naming_task: asyncio.Task[str | None] | None = field(init=False, default=None, repr=False)
     # The saved row's title as the turn opened. Independent of the saved YAML, which a workflow with
     # no blocks does not have, and of the submitted canvas, which can carry an unsaved rename.
     opening_workflow_title: str | None = None
@@ -1690,7 +1749,6 @@ class EmberContext(AgentContext):
     # Legacy marker for turns that wrote canonical before snapshot isolation.
     # Terminal handlers retain rollback support for those persisted turns.
     canonical_was_persisted_due_to_param_change: bool = False
-    clear_persisted_completion_contract: bool = False
     completion_criteria_turn_state: CompletionCriteriaTurnState | None = None
     prior_block_count: int | None = None
     narrative_block_attempts: dict[str, NarrativeBlockAttempt] = field(default_factory=dict)

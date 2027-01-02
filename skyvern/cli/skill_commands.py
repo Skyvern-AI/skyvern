@@ -15,7 +15,7 @@ from rich.table import Table
 
 from skyvern.cli.console import console
 
-skill_app = typer.Typer(help="Manage bundled skill reference files.")
+skill_app = typer.Typer(help="Show or copy the guide for AI agents.")
 
 SKILLS_DIR = Path(__file__).parent / "skills"
 

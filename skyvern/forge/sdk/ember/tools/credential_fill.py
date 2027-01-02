@@ -2,7 +2,8 @@ from __future__ import annotations
 
 import asyncio
 import time
-from collections.abc import Callable, Iterable
+from collections.abc import Awaitable, Callable, Iterable
+from contextlib import suppress
 from dataclasses import dataclass
 from dataclasses import field as dataclass_field
 from dataclasses import replace
@@ -12,6 +13,7 @@ from urllib.parse import urlsplit, urlunsplit
 
 import structlog
 
+from skyvern.cli.core.browser_ops import get_observe_document_id
 from skyvern.cli.core.session_manager import get_page
 from skyvern.forge import app
 from skyvern.forge.sdk.browser_action_policy import canonicalize_origin
@@ -36,12 +38,18 @@ from skyvern.forge.sdk.ember.credential_generation import (
 )
 from skyvern.forge.sdk.ember.credential_pause import (
     CARD_CLOSED_BY_MESSAGE_TEXT,
+    READ_ONLY_VAULT_NAMES,
     CredentialPauseResolution,
+    OneTimeCodeChallenge,
+    OneTimeCodeFailure,
+    OneTimeCodeSubmitted,
     SignedInProfile,
     credential_pause_transport_ready,
     defang_card_text,
     login_saved_for_site,
+    one_time_code_failure,
     raw_secret_card_urls,
+    read_managed_address_setup,
     request_credential_pause,
     signed_in_facts,
     site_answer_unused_text,
@@ -68,6 +76,8 @@ from skyvern.forge.sdk.ember.request_policy import (
 )
 from skyvern.forge.sdk.ember.runtime import (
     AgentContext,
+    EnteredCodeNotRegistered,
+    RunSecretsNotRegistered,
     browser_evidence_commit_lock,
     browser_session_turn,
     effective_browser_session_id,
@@ -77,6 +87,7 @@ from skyvern.forge.sdk.ember.runtime import (
 from skyvern.forge.sdk.ember.secret_scrub import (
     register_secret_field_value,
     register_secret_scrub_value,
+    scrub_secrets_from_structure,
     scrub_secrets_from_text,
 )
 from skyvern.forge.sdk.ember.vault_logins import VAULT_LOGIN_REF_PREFIX, load_vault_logins, vault_login_credential
@@ -90,12 +101,17 @@ from skyvern.forge.sdk.schemas.credentials import (
     PasswordCredential,
     TotpType,
 )
+from skyvern.forge.sdk.schemas.email_forwarding import ManagedAddressSetup
 from skyvern.forge.sdk.schemas.ember import CredentialRegistration, EmberCredentialRegistration
 from skyvern.forge.sdk.services.audit_events import AuditEvent
 from skyvern.forge.sdk.services.credentials import generate_totp_code, normalize_totp_config
 from skyvern.forge.sdk.services.request_principal import get_request_principal
 from skyvern.forge.sdk.workflow.code_block_steps import CREDENTIAL_FILL_TOOL_NAME
 from skyvern.forge.sdk.workflow.models.credential_release import saved_site_urls
+from skyvern.forge.sdk.workflow.runtime_secret_bridge import (
+    consume_ember_runtime_secret_values,
+    one_time_code_handoff_id,
+)
 from skyvern.utils.secret_scrub import REDACTED_SECRET_PLACEHOLDER
 from skyvern.webeye.utils.dom import is_post_dispatch_click_timeout
 
@@ -125,6 +141,7 @@ from .scouting import (
     _probe_target_facts,
     _record_scouted_interaction,
     _register_scout_interaction_observation,
+    _scout_act_observe_page_evidence,
     _selector_live_match_count,
 )
 
@@ -204,6 +221,16 @@ class _CredentialFillOriginMismatchError(Exception):
     def __init__(self, target_url: str | None) -> None:
         super().__init__()
         self.target_url = target_url
+
+
+# Restarts the open browser with a login's fixed IP address and returns facts for the tool's result.
+LoginRestart = Callable[[], Awaitable[dict[str, Any]]]
+
+
+class _LoginRestartFirst(Exception):
+    def __init__(self, restart: LoginRestart) -> None:
+        super().__init__()
+        self.restart = restart
 
 
 def _no_frame_origin_result() -> dict[str, Any]:
@@ -377,12 +404,17 @@ def _credential_submit_page_unreadable_notice() -> str:
     )
 
 
-def _credential_fill_release_guard(grant: _CredentialFillOriginGrant) -> Callable[[str | None], None]:
-    """Bind the fill grant to the resolved element's document at the release seam."""
+def _credential_fill_release_guard(
+    grant: _CredentialFillOriginGrant, restart: LoginRestart | None
+) -> Callable[[str | None], None]:
+    """Bind the fill grant to the resolved element's document at the release seam. A restart waits for this seam, because
+    a fill that is refused must not cost the open page and its sign-ins."""
 
     def guard(target_url: str | None) -> None:
         if not _within_grant(target_url, grant):
             raise _CredentialFillOriginMismatchError(target_url)
+        if restart is not None:
+            raise _LoginRestartFirst(restart)
 
     return guard
 
@@ -528,13 +560,7 @@ _REGISTRATION_OUTCOME_NOTES: dict[str, dict[str, str]] = {
 }
 
 
-def _registration_ask_error(
-    registration: CredentialRegistration, policy: RequestPolicy, credential_id: str | None
-) -> dict[str, Any] | None:
-    if credential_id:
-        return {"ok": False, "error": "Pass either `registration` or `credential_id`, not both."}
-    if policy.raw_secret_detected:
-        return {"ok": False, "error": "Generating a credential is unavailable on a turn that contains a secret."}
+def _registration_ask_error(registration: CredentialRegistration) -> dict[str, Any] | None:
     if not registration.username.strip() or not registration.credential_name.strip():
         return {"ok": False, "error": "`registration` needs a non-empty `username` and `credential_name`."}
     if not REGISTRATION_PASSWORD_MIN_LENGTH <= registration.password_length <= REGISTRATION_PASSWORD_MAX_LENGTH:
@@ -555,6 +581,55 @@ def _missing_totp_card_fallback(credential_name: str) -> str:
         "Credentials page and add its authenticator (2FA), then say when it is done. Never ask for the "
         "authenticator secret or a code in chat."
     )
+
+
+_UPDATE_CARD_REPLACED_TEXT = (
+    "not shown: a fill on this site refused the login it named, so the card asked the user to pick a login"
+)
+
+
+def _email_setup_card_fallback(credential_name: str, setup: ManagedAddressSetup) -> str | None:
+    if setup.status != "setup_required":
+        return None
+    first = "turning off its current code method, saving, and then " if setup.reason == "other_code_method" else ""
+    return (
+        "The user can also set this up without the card: on the Credentials page, by editing "
+        f"{defang_card_text(credential_name)}, {first}choosing Email as its two-factor method."
+    )
+
+
+def _email_setup_state(credential_id: str, setup: ManagedAddressSetup) -> dict[str, str | None]:
+    return {
+        "credential_id": credential_id,
+        "setup_status": setup.status,
+        "reason": setup.reason,
+        "code_method": setup.code_method,
+    }
+
+
+_EMAIL_SETUP_REASON_FACTS: dict[str, str] = {
+    "not_offered": "this Skyvern deployment does not offer one",
+    "plan": "this workspace's plan does not include one",
+    "role_denied": "this user's role may not set one up",
+    "login_not_accessible": "this user cannot use the login",
+    "address_disabled": "it has one, turned off under Email Forwarding in Settings",
+    "address_limit": "this workspace has reached its limit of Skyvern addresses",
+    "address_revoked": "its earlier one was revoked, and the user can create another",
+    "address_detached": "it has one but no longer uses it",
+    "other_code_method": "it uses another code method",
+}
+
+
+def _email_setup_fact_at_close(name: str, setup: ManagedAddressSetup) -> str:
+    if setup.status == "ready":
+        return f"When the card closed, {name} had a live Skyvern address saved for its email codes."
+    if setup.reason == "check_failed":
+        return f"When the card closed, whether {name} had a Skyvern address could not be checked."
+    reason = f": {_EMAIL_SETUP_REASON_FACTS.get(setup.reason, setup.reason)}" if setup.reason else ""
+    if setup.status == "setup_required":
+        return f"When the card closed, email codes for {name} were not set up at a Skyvern address{reason}."
+    # Most `unavailable` reasons are decided before any address is read, so this never says that none exists.
+    return f"When the card closed, a Skyvern address was unavailable for {name}{reason}."
 
 
 def _password_totp_method(credential: PasswordCredential) -> Literal["authenticator", "out_of_band", "none"]:
@@ -645,6 +720,9 @@ async def _request_credential(
     anchor_tool_call_id: str | None = None,
     registration: CredentialRegistration | None = None,
     suggested_credential_id: str | None = None,
+    code_field_selector: str | None = None,
+    code_submit_selector: str | None = None,
+    email_code_setup: bool = False,
 ) -> dict[str, Any]:
     policy = ember_ctx.request_policy
     if not isinstance(policy, RequestPolicy) or (policy.raw_secret_detected and not policy.raw_secret_redacted_draft):
@@ -652,23 +730,31 @@ async def _request_credential(
     ask_origin = canonicalize_origin(login_page_url)
     if not is_resolved_page_url(login_page_url) or ask_origin is None:
         return {"ok": False, "error": "Provide the absolute HTTP(S) sign-in page URL for the credential card."}
+    if email_code_setup and (not credential_id or rejected_by_site or registration is not None):
+        return {
+            "ok": False,
+            "error": (
+                "No card was shown: `email_code_setup` needs the `credential_id` of a saved login, without "
+                "`rejected_by_site` or `registration`. A call without `email_code_setup` lets the user add or pick one."
+            ),
+        }
     card_registration: EmberCredentialRegistration | None = None
+    generation_unavailable = registration is not None and (
+        policy.raw_secret_detected or not ember_ctx.client_supports_credential_generation
+    )
     if registration is not None:
-        registration_error = _registration_ask_error(registration, policy, credential_id)
-        if registration_error is not None:
-            return registration_error
+        if credential_id:
+            return {"ok": False, "error": "Pass either `registration` or `credential_id`, not both."}
         if ember_ctx.credential_generation_spent:
             return {
                 "ok": True,
                 "status": "already_generated",
                 "detail": "Generate and save already ran on this turn, so no second generate card was shown.",
             }
-        if not ember_ctx.client_supports_credential_generation:
-            return {
-                "ok": True,
-                "status": "unavailable",
-                "detail": "Generating a credential from the card is not available on this turn.",
-            }
+    if registration is not None and not generation_unavailable:
+        registration_error = _registration_ask_error(registration)
+        if registration_error is not None:
+            return registration_error
         card_registration = EmberCredentialRegistration(
             username=registration.username.strip(),
             credential_name=registration.credential_name.strip(),
@@ -712,6 +798,7 @@ async def _request_credential(
     if update_ask_replaced:
         credential_id = None
         rejected_by_site = False
+        email_code_setup = False
         reason = _refused_login_recovery_card_text(ask_origin.canonical)
     # The authenticator update card grants no origin, so it has its own latch and never spends the recovery's.
     # Any pick ask on a site where a fill was refused this turn gets a recovery card, so a plain card cannot bind a
@@ -728,21 +815,80 @@ async def _request_credential(
         )
 
     update_name: str | None = None
+    email_setup_state: dict[str, dict[str, str | None]] = {}
+    email_setup_fallback: str | None = None
     site_rejected = bool(credential_id) and rejected_by_site
-    if credential_id:
+    if credential_id and email_code_setup:
+        setup, setup_login = await read_managed_address_setup(ember_ctx.organization_id, credential_id)
+        email_setup_state = {"email_code_setup": _email_setup_state(credential_id, setup)}
+        if setup.reason == "login_not_accessible":
+            return {
+                "ok": True,
+                "status": "unavailable",
+                "detail": (
+                    f"No card was shown: {defang_card_text(credential_id)} is not a saved username and password "
+                    "login that this user can use."
+                ),
+                **email_setup_state,
+            }
+        update_name = setup_login.name if setup_login is not None else credential_id
+        email_setup_fallback = _email_setup_card_fallback(update_name, setup)
+        if setup.reason == "login_read_only" and setup_login is not None:
+            vault_name = READ_ONLY_VAULT_NAMES[setup_login.vault_type or CredentialVaultType.BITWARDEN]
+            return {
+                "ok": True,
+                "status": "unavailable",
+                "credential_id": credential_id,
+                "credential_name": update_name,
+                "detail": (
+                    f"No card was shown. This login is imported from {vault_name}, which the credential card cannot "
+                    f"edit. The user updates it in {vault_name}."
+                ),
+                **email_setup_state,
+            }
+        if not ember_ctx.client_supports_credential_email_setup:
+            return {
+                "ok": True,
+                "status": "unavailable",
+                "detail": "The email-code setup card cannot be shown on this turn.",
+                "fallback": email_setup_fallback,
+                **email_setup_state,
+            }
+    elif credential_id:
         update_name, early_result = await _update_ask_target(ember_ctx, credential_id, site_rejected=site_rejected)
         if early_result is not None:
             return early_result
     update_ask = update_name is not None
 
-    # The update ask awaits the vault above, so a card raised meanwhile by a parallel call must still win.
+    code_field_selector = (code_field_selector or "").strip()
+    challenge_or_reason: OneTimeCodeChallenge | str = ""
+    if code_field_selector:
+        challenge_or_reason = (
+            await _bind_one_time_code_challenge(
+                ember_ctx, credential_id, code_field_selector, (code_submit_selector or "").strip() or None
+            )
+            if credential_id and update_ask and not site_rejected and not email_code_setup
+            else "Only a card asking to add an authenticator to a saved login takes a code."
+        )
+    one_time_code = challenge_or_reason if isinstance(challenge_or_reason, OneTimeCodeChallenge) else None
+    if one_time_code is not None and not same_release_scope(one_time_code.origin, login_page_url):
+        challenge_or_reason = f"The code field is on {one_time_code.origin}, which is not the site of `login_page_url`."
+        one_time_code = None
+    code_entry_fact = (
+        {"one_time_code_offered": False, "one_time_code_detail": challenge_or_reason}
+        if code_field_selector and one_time_code is None
+        else {}
+    )
+
+    # The update ask awaits the vault and the page above, so a card a parallel call raised meanwhile must still win.
     if ember_ctx.credential_ask_in_flight:
         return {
             "ok": True,
             "status": "already_asked",
             "next": "A credential card is already open; its answer returns on the call that opened it.",
+            **email_setup_state,
         }
-    if update_ask and ember_ctx.credential_totp_update_asked:
+    if update_ask and not email_code_setup and ember_ctx.credential_totp_update_asked:
         return {
             "ok": True,
             "status": "already_asked",
@@ -763,7 +909,25 @@ async def _request_credential(
                 if update_name is None
                 else _rejected_credential_card_fallback(update_name)
                 if site_rejected
+                else email_setup_fallback
+                if email_code_setup
                 else _missing_totp_card_fallback(update_name)
+            ),
+            **email_setup_state,
+        }
+
+    if generation_unavailable:
+        cause = (
+            "on a turn that contains a secret"
+            if ember_ctx.client_supports_credential_generation
+            else "in this chat client"
+        )
+        return {
+            "ok": True,
+            "status": "unavailable",
+            "detail": (
+                f"Generating a credential is unavailable {cause}. The card where the user adds or picks a login for "
+                "this site is available on this turn: this call opens it without `registration`."
             ),
         }
 
@@ -784,35 +948,72 @@ async def _request_credential(
             stream=ember_ctx.stream,
             ember_config=config,
             update_credential_id=credential_id if update_name is not None else None,
-            update_reason="credential_rejected_by_site" if site_rejected else "credential_missing_totp",
+            update_reason=(
+                "credential_rejected_by_site"
+                if site_rejected
+                else "credential_email_setup"
+                if email_code_setup
+                else "credential_missing_totp"
+            ),
             admit_connected=admit_connected,
             anchor_tool_call_id=anchor_tool_call_id,
             registration=card_registration,
             lead_credential_id=recovery.refused_credential_id if recovery is not None else None,
             suggested_credential_id=suggested_credential_id,
+            one_time_code=one_time_code,
         )
     except BaseException:
         if recovery is not None:
             _decline_credential_origin_recovery(ember_ctx, recovery, "error")
+        # A stopped turn hides the code too: the next one can read the same browser.
+        if one_time_code is not None and await one_time_code_failure(ember_ctx) not in (None, "not_entered"):
+            await _hide_entered_code(ember_ctx, one_time_code.browser_session_id)
         raise
     credential = resolution.credential if resolution is not None else None
+    code_submitted = resolution.code_submitted if resolution is not None else None
+    failure = await one_time_code_failure(ember_ctx) if one_time_code is not None and code_submitted is None else None
+    if one_time_code is not None and (code_submitted is not None or failure not in (None, "not_entered")):
+        await _hide_entered_code(ember_ctx, one_time_code.browser_session_id)
+    if failure is not None:
+        code_entry_fact = {
+            "one_time_code_entry": failure,
+            "one_time_code_detail": _ONE_TIME_CODE_FAILURE_DETAILS[failure],
+        }
     if update_name is not None and credential_id:
+        closed_by_message = ember_ctx.credential_pause_closed_by_message
+        email_setup = resolution.email_setup if resolution is not None else None
+        if email_code_setup and email_setup is None:
+            email_setup, _ = await read_managed_address_setup(ember_ctx.organization_id, credential_id)
         if resolution is not None and resolution.signed_in is not None:
             signed_in = _signed_in_result(resolution.signed_in)
+            name = defang_card_text(update_name)
             binding = CREDENTIAL_BINDING_FACTS[credential_binding(policy, credential_id)]
-            signed_in["detail"] += f" {defang_card_text(update_name)} was not updated. {binding}"
-            return signed_in
+            if email_setup is None:
+                signed_in["detail"] += f" {name} was not updated. {binding}"
+            else:
+                signed_in["detail"] += (
+                    f" {name} was not chosen on this card. {_email_setup_fact_at_close(name, email_setup)} {binding}"
+                )
+                signed_in["email_code_setup"] = _email_setup_state(credential_id, email_setup)
+            return signed_in | code_entry_fact
+        if code_submitted is not None:
+            binding = CREDENTIAL_BINDING_FACTS[credential_binding(policy, credential_id)]
+            return await _one_time_code_submitted_result(ember_ctx, code_submitted, update_name, binding)
         if site_rejected:
             update_result = _rejected_credential_ask_outcome(
                 credential, update_name, credential_id, policy, answered=resolution
+            )
+        elif email_setup is not None:
+            update_result = _email_setup_ask_outcome(
+                update_name, credential_id, policy, email_setup, answered=resolution
             )
         else:
             update_result = await _missing_totp_ask_outcome(
                 ember_ctx, credential, update_name, credential_id, policy, answered=resolution
             )
-        if ember_ctx.credential_pause_closed_by_message:
+        if closed_by_message:
             update_result["outcome"] = "user_message"
-        return update_result
+        return update_result | code_entry_fact
     if recovery is not None:
         bound_origin = (
             canonicalize_origin(policy.live_page_admitted_urls.get(credential.credential_id))
@@ -830,6 +1031,8 @@ async def _request_credential(
             else:
                 status = "connected_other_site"
             declined = _decline_credential_origin_recovery(ember_ctx, recovery, status)
+            if update_ask_replaced:
+                declined["update_card"] = _UPDATE_CARD_REPLACED_TEXT
             if ember_ctx.credential_pause_closed_by_message:
                 declined["outcome"] = "user_message"
             return declined
@@ -898,9 +1101,7 @@ async def _request_credential(
         "credential_name": credential.name,
     }
     if update_ask_replaced:
-        connected["update_card"] = (
-            "not shown: a fill on this site refused the login it named, so the card asked the user to pick a login"
-        )
+        connected["update_card"] = _UPDATE_CARD_REPLACED_TEXT
     if site_answer is not None:
         connected["saved_site_change"] = (
             f"The user allowed this login on {site_answer.site_b}; it still signs in on {site_answer.saved_sites_text}."
@@ -928,6 +1129,84 @@ def _signed_in_result(signed_in: SignedInProfile) -> dict[str, Any]:
         "credential_provided": False,
         "detail": signed_in_facts(signed_in),
     }
+
+
+_ONE_TIME_CODE_FAILURE_DETAILS: dict[OneTimeCodeFailure, str] = {
+    "not_accepted": (
+        "The user typed one code on the card. Skyvern typed it into the code field, the page was still on the code "
+        "step a few seconds later, and Skyvern cleared the code from it."
+    ),
+    "not_submitted": (
+        "The user typed one code on the card. Skyvern typed it into the code field but did not submit it, because the "
+        "field did not keep the code as typed or the submit control could not be clicked, and cleared the code."
+    ),
+    "not_entered": (
+        "The user typed one code on the card. Skyvern could not arrange to hide it from this chat, so the code was "
+        "not entered."
+    ),
+    "expired": (
+        "The user typed one code on the card, but the code field it was for was no longer there, so the code was "
+        "not entered."
+    ),
+    "unknown": "The user typed one code on the card. Skyvern could not confirm whether it was entered or submitted.",
+}
+
+
+async def _hide_entered_code(ember_ctx: EmberContext, browser_session_id: str) -> None:
+    """Scrub the code the card's route typed from every later read of this browser, withheld until that is done."""
+    handoff_id = one_time_code_handoff_id(ember_ctx.turn_id or "")
+    owed = (browser_session_id, handoff_id)
+
+    async def settle() -> None:
+        values = await consume_ember_runtime_secret_values(
+            organization_id=ember_ctx.organization_id, workflow_run_id=handoff_id
+        )
+        if values is None:
+            raise EnteredCodeNotRegistered(handoff_id)
+        for value in values:
+            register_secret_scrub_value(ember_ctx, value)
+            register_secret_field_value(ember_ctx, value, session_id=browser_session_id)
+        ember_ctx.awaited_run_secret_handoffs.pop(owed, None)
+
+    ember_ctx.awaited_run_secret_handoffs[owed] = settle
+    with suppress(EnteredCodeNotRegistered):
+        await settle()
+
+
+async def _one_time_code_submitted_result(
+    ember_ctx: EmberContext, submitted: OneTimeCodeSubmitted, credential_name: str, binding: str
+) -> dict[str, Any]:
+    """The code entry with the page it led to, as a password submit reports its own."""
+    entered = "and submitted the form" if submitted.submit_dispatched else "without pressing a submit control"
+    data: dict[str, Any] = {}
+    result: dict[str, Any] = {
+        "ok": True,
+        "status": "one_time_code_submitted",
+        "origin": submitted.origin,
+        "submit_dispatched": submitted.submit_dispatched,
+        "credential_provided": False,
+        "detail": (
+            f"The user typed a one-time code into the credential card. Skyvern entered it into the code field on "
+            f"{submitted.origin} in this chat's browser {entered}; afterwards that code field was no longer on the "
+            f"page. The code was not saved, and {defang_card_text(credential_name)} was not updated and still has no "
+            f"authenticator. {binding}"
+        ),
+        "data": data,
+    }
+    try:
+        async with browser_session_turn(ember_ctx), browser_evidence_commit_lock(ember_ctx):
+            url = await _live_working_page_url(ember_ctx) or ""
+            data["submit_url"] = safe_page_origin(url) or ""
+            page_evidence = await _scout_act_observe_page_evidence(ember_ctx, url=url) if url else None
+            scrubbed = scrub_secrets_from_structure(ember_ctx, page_evidence) if page_evidence is not None else None
+            if isinstance(scrubbed, dict):
+                _attach_scout_page_summary(ember_ctx, result, scrubbed)
+            await _capture_post_interaction_screenshot(ember_ctx, source_tool="request_credential", captured_url=url)
+    except EnteredCodeNotRegistered:
+        data["page_not_read"] = "Skyvern could not arrange to hide the code, so it did not read the page."
+    except RunSecretsNotRegistered:
+        data["page_not_read"] = "A test run in this browser has not handed over its secret values yet."
+    return result
 
 
 async def _missing_totp_ask_outcome(
@@ -966,6 +1245,43 @@ async def _missing_totp_ask_outcome(
         "credential_id": credential.credential_id,
         "credential_name": credential.name,
     }
+
+
+def _email_setup_ask_outcome(
+    credential_name: str,
+    credential_id: str,
+    policy: RequestPolicy,
+    setup: ManagedAddressSetup,
+    *,
+    answered: CredentialPauseResolution | None,
+) -> dict[str, Any]:
+    name = defang_card_text(credential_name)
+    binding = CREDENTIAL_BINDING_FACTS[credential_binding(policy, credential_id)]
+    result: dict[str, Any] = {"ok": True, "credential_id": credential_id, "credential_name": credential_name}
+    if answered is None or answered.email_setup is None:
+        not_chosen = (
+            f"The user did not choose {name} on this card."
+            if answered is None
+            else f"The user skipped this card, so {name} was not chosen on it."
+        )
+        return {
+            **result,
+            "status": "unanswered" if answered is None else "skipped",
+            **({"outcome": "timeout"} if answered is None else {}),
+            "detail": f"{not_chosen} {_email_setup_fact_at_close(name, setup)} {binding}",
+            "email_code_setup": _email_setup_state(credential_id, setup),
+        }
+    chosen = answered.credential is not None
+    result |= {
+        "status": "answered" if chosen else "not_chosen",
+        "detail": (
+            f"The user chose {name} for this sign-in. {binding}"
+            if chosen
+            else f"{name} was not chosen: whether the user may use it could not be confirmed when they answered. {binding}"
+        ),
+        "email_code_setup": _email_setup_state(credential_id, setup),
+    }
+    return result
 
 
 def _rejected_credential_ask_outcome(
@@ -1077,12 +1393,6 @@ async def _import_vault_login_for_fill(
     return imported_id, _CredentialFillOriginGrant(page_url, whole_site=site.whole_site), None
 
 
-_READ_ONLY_VAULT_NAMES = {
-    CredentialVaultType.ONEPASSWORD: "1Password",
-    CredentialVaultType.BITWARDEN_CONNECTED: "the connected Bitwarden vault",
-}
-
-
 async def _load_vault_credential_item(
     ember_ctx: AgentContext, credential_id: str, *, for_update_card: bool = False
 ) -> tuple[CredentialItem | None, str]:
@@ -1111,7 +1421,7 @@ async def _load_vault_credential_item(
         return None, _missing_credential_reference_tool_error([credential_id])
 
     vault_type = db_credential.vault_type or CredentialVaultType.BITWARDEN
-    if for_update_card and (vault_name := _READ_ONLY_VAULT_NAMES.get(vault_type)):
+    if for_update_card and (vault_name := READ_ONLY_VAULT_NAMES.get(vault_type)):
         return None, (
             f"`{credential_id}` is a login imported from {vault_name}, which the credential card cannot edit. "
             f"The user updates it in {vault_name}."
@@ -1154,6 +1464,10 @@ async def _load_vault_credential_item(
 
 
 MISSING_AUTHENTICATOR = "missing_authenticator"
+_ONE_TIME_CODE_MIN_LENGTH = 4
+_CODE_FIELD_FACTS_JS = (
+    "(el) => ({ tag: (el.tagName || '').toLowerCase(), max_length: el.maxLength, url: el.ownerDocument.URL })"
+)
 
 
 @dataclass(frozen=True)
@@ -1162,8 +1476,9 @@ class MissingAuthenticator:
 
 
 def _missing_authenticator_fill_error(
-    ember_ctx: AgentContext, credential_id: str, credential_name: str
+    ember_ctx: AgentContext, credential_id: str, credential_name: str, *, selector: str | None, submit_selector: str
 ) -> dict[str, Any]:
+    """`selector` is the code field when the card could take a code for it, so None leaves that out."""
     already_asked = isinstance(ember_ctx, EmberContext) and ember_ctx.credential_totp_update_asked
     if already_asked:
         next_step = (
@@ -1175,6 +1490,12 @@ def _missing_authenticator_fill_error(
             f"Call `request_credential` with credential_id `{credential_id}` so the user can add its "
             "authenticator, then retry this fill with the same `target`."
         )
+        if selector is not None:
+            submit_arg = f" and code_submit_selector `{submit_selector}`" if submit_selector else ""
+            next_step += (
+                f" With code_field_selector `{selector}`{submit_arg}, that card also takes one code from the user "
+                "for this field."
+            )
     return {
         "ok": False,
         "status": MISSING_AUTHENTICATOR,
@@ -1318,6 +1639,77 @@ async def _probe_scout_target(ember_ctx: AgentContext, selector: str, *, fingerp
     )
 
 
+async def _live_document_id(ember_ctx: AgentContext) -> str | None:
+    session_id = ember_ctx.browser_session_id
+    try:
+        async with mcp_browser_context(ember_ctx, session_id_override=session_id):
+            page, _ = await get_page(session_id=session_id)
+            return await get_observe_document_id(page)
+    except Exception:
+        return None
+
+
+async def _bind_one_time_code_challenge(
+    ember_ctx: AgentContext, credential_id: str, selector: str, submit_selector: str | None
+) -> OneTimeCodeChallenge | str:
+    """The code field a probe saw once in the chat's browser, on a page the login's fill grant admits, in a document
+    that held through the probe; else what was seen instead."""
+    session_id = ember_ctx.browser_session_id
+    document_before = await _live_document_id(ember_ctx)
+    if session_id is None or document_before is None:
+        return "The page in this chat's browser could not be read."
+    grant, _ = await _credential_fill_origin_grant(ember_ctx, credential_id)
+    if grant is None:
+        return "This login may not be filled on the page in this chat's browser."
+    named = f"`{defang_card_text(selector)}`"
+    packet, fingerprint = await _probe_target_facts(ember_ctx, selector, fingerprint=True)
+    match_count = _non_negative_count(packet.get("selector_match_count"))
+    if match_count is not None and match_count != 1:
+        return f"{named} matches {match_count} elements on the page in this chat's browser."
+    unreadable = f"The element {named} names could not be read in this chat's browser."
+    if match_count is None or not fingerprint:
+        return unreadable
+    try:
+        async with mcp_browser_context(ember_ctx, session_id_override=session_id):
+            page, _ = await get_page(session_id=session_id)
+            facts = await asyncio.wait_for(
+                page.locator(selector).first.evaluate(_CODE_FIELD_FACTS_JS),
+                timeout=_CREDENTIAL_FILL_READBACK_TIMEOUT_SECONDS,
+            )
+            document_after = await get_observe_document_id(page)
+    except Exception:
+        return unreadable
+    if document_after != document_before:
+        return "The page in this chat's browser changed while its code field was read."
+    if not isinstance(facts, dict):
+        return unreadable
+    tag, max_length, url = facts.get("tag"), facts.get("max_length"), facts.get("url")
+    if tag not in ("input", "textarea") or not isinstance(max_length, int):
+        return f"{named} is not an input or textarea."
+    # An unset maxLength reads -1; a field that holds fewer characters than a code is one box of a split widget.
+    if 0 <= max_length < _ONE_TIME_CODE_MIN_LENGTH:
+        return f"{named} takes at most {max_length} characters, fewer than a code has."
+    origin = canonicalize_origin(url) if isinstance(url, str) else None
+    if origin is None:
+        return unreadable
+    scoped_sites = ember_ctx.scoped_login_sites_by_credential_id.get(credential_id)
+    if scoped_sites is not None:
+        grant = replace(grant, vault_sites=tuple(scoped_sites))
+    if isinstance(policy := ember_ctx.request_policy, RequestPolicy):
+        grant = replace(grant, saved_site_urls=tuple(policy.credential_saved_site_urls(credential_id)))
+    if not _within_grant(url, grant):
+        return f"The code field is on {origin.canonical}, where this login may not be filled."
+    return OneTimeCodeChallenge(
+        credential_id=credential_id,
+        browser_session_id=session_id,
+        origin=origin.canonical,
+        document_id=document_before,
+        selector=selector,
+        fingerprint=fingerprint,
+        submit_selector=submit_selector,
+    )
+
+
 @dataclass(frozen=True)
 class _CredentialSubmitOutcome:
     clicked: bool
@@ -1422,15 +1814,28 @@ async def fill_credential_field(
     field: str,
     submit_selector: str | None = None,
     frame: dict[str, str] | None = None,
+    *,
+    find_restart: Callable[[str], Awaitable[LoginRestart | None]] | None = None,
 ) -> dict[str, Any]:
     lock = getattr(ember_ctx, "credential_fill_lock", None)
     if not isinstance(lock, asyncio.Lock):
         lock = asyncio.Lock()
         ember_ctx.credential_fill_lock = lock
-    async with lock, browser_session_turn(ember_ctx), browser_evidence_commit_lock(ember_ctx):
-        return await _fill_credential_field_impl_serial(
-            ember_ctx, selector, credential_id, field, submit_selector, frame
-        )
+    replacements = dict(ember_ctx.browser_session_replacements) if find_restart else {}
+    async with lock:
+        facts: dict[str, Any] = {}
+        while True:
+            if find_restart is not None and ember_ctx.browser_session_replacements != replacements:
+                # The new browser has nothing that was typed in the old one, so the model looks at it before it fills.
+                return {"ok": False, "error": "Nothing was filled, because the browser restarted first.", **facts}
+            async with browser_session_turn(ember_ctx), browser_evidence_commit_lock(ember_ctx):
+                result = await _fill_credential_field_impl_serial(
+                    ember_ctx, selector, credential_id, field, submit_selector, frame, find_restart
+                )
+            if isinstance(result, dict):
+                return {**result, **facts}
+            # The restart takes the browser's turn itself, and it happens once for each login.
+            facts = await result()
 
 
 async def _fill_credential_field_impl_serial(
@@ -1440,7 +1845,9 @@ async def _fill_credential_field_impl_serial(
     field: str,
     submit_selector: str | None = None,
     frame: dict[str, str] | None = None,
-) -> dict[str, Any]:
+    find_restart: Callable[[str], Awaitable[LoginRestart | None]] | None = None,
+) -> dict[str, Any] | LoginRestart:
+    """The tool's result, or the restart that must come before a fill that is otherwise in order."""
     arguments: dict[str, Any] = {"selector": selector, "credential_id": credential_id, "field": field}
     if submit_selector:
         arguments["submit_selector"] = submit_selector
@@ -1483,6 +1890,8 @@ async def _fill_credential_field_impl_serial(
         )
         return finish({"ok": False, "error": policy_error or _missing_credential_origin_error(credential_id, None)})
 
+    # Before the browser starts, so that a new one gets the login's address, and before the code is generated.
+    restart = await find_restart(credential_id) if find_restart is not None else None
     # A fill aimed at a run's own browser must not provision the chat's; that browser is checked by the fill.
     if effective_browser_session_id(ember_ctx) == ember_ctx.browser_session_id:
         session_error = await ensure_browser_session(ember_ctx)
@@ -1503,7 +1912,17 @@ async def _fill_credential_field_impl_serial(
     # and the reads the submit needs to re-check its origin and target may sit before the click.
     mint_started = time.monotonic()
     if isinstance(resolve_error, MissingAuthenticator):
-        return finish(_missing_authenticator_fill_error(ember_ctx, credential_id, credential_name))
+        # The card types a code only into the main frame of the chat's own browser.
+        in_chat_page = frame is None and effective_browser_session_id(ember_ctx) == ember_ctx.browser_session_id
+        return finish(
+            _missing_authenticator_fill_error(
+                ember_ctx,
+                credential_id,
+                credential_name,
+                selector=selector if in_chat_page else None,
+                submit_selector=submit_selector,
+            )
+        )
     if resolve_error or value is None:
         error_result: dict[str, Any] = {
             "ok": False,
@@ -1544,10 +1963,12 @@ async def _fill_credential_field_impl_serial(
                 value,
                 mode="direct",
                 timeout=_CREDENTIAL_FILL_TIMEOUT_MS,
-                _direct_fill_release_guard=_credential_fill_release_guard(origin_grant),
+                _direct_fill_release_guard=_credential_fill_release_guard(origin_grant, restart),
             )
             readback = await _read_filled_field_value(page, selector)
             fill_outcome = _scout_readback_outcome(readback, value)
+    except _LoginRestartFirst as first:
+        return first.restart
     except _CredentialFillOriginMismatchError as mismatch:
         observed = canonicalize_origin(mismatch.target_url)
         if observed is None:

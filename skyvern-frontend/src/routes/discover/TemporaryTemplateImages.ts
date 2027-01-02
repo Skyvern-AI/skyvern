@@ -4,8 +4,16 @@ import purchasingImage from "@/assets/purchasing.png";
 import entityLookupImage from "@/assets/entity-lookup.png";
 import invoiceImage from "@/assets/invoice-downloading.png";
 
+// Our own sample websites, as the agent finds or leaves them with its example.
+import sampleFormImage from "@/assets/template-form.png";
+import sampleInvoicesImage from "@/assets/template-invoices.png";
+import samplePricesImage from "@/assets/template-prices.png";
+
+// The agent's answer with its example, in front of the sample website.
+import licensesAnswerImage from "@/assets/template-licenses.png";
+import checkoutAnswerImage from "@/assets/template-checkout.png";
+
 // New WPID-named images
-import invoiceDownloadingTemplateImage from "@/assets/wpid_462707285715519276.png";
 import ss4TemplateImage from "@/assets/wpid_459004674259025010.png";
 import delawareEntityTemplateImage from "@/assets/wpid_459013964273286908.png";
 import becbParamTemplateImage from "@/assets/wpid_459004536820071490.png";
@@ -24,7 +32,11 @@ export const TEMPORARY_TEMPLATE_IMAGES: Record<string, string> = {
   wpid_357290367168425660: entityLookupImage,
   wpid_369161749055928862: invoiceImage,
   wpid_369441201410076446: invoiceImage,
-  wpid_462707285715519276: invoiceDownloadingTemplateImage,
+  wpid_462707285715519276: sampleInvoicesImage,
+  wpid_611439749735000802: sampleFormImage,
+  wpid_611440019722553702: samplePricesImage,
+  wpid_614279825643241762: licensesAnswerImage,
+  wpid_614279916586476752: checkoutAnswerImage,
   wpid_459004674259025010: ss4TemplateImage,
   wpid_459013964273286908: delawareEntityTemplateImage,
   wpid_459004536820071490: becbParamTemplateImage,

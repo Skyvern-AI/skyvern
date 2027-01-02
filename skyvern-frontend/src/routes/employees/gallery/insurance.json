@@ -1,0 +1,204 @@
+[
+  {
+    "id": "claims_intake_specialist",
+    "kind": "Customer service",
+    "name": "Claims intake specialist",
+    "works_in": "Works in your claims inbox and carrier portal",
+    "card": [
+      "Logs new accident reports",
+      "Checks policy numbers",
+      "Lists missing details"
+    ],
+    "lines": [
+      {
+        "heading": "does",
+        "text": "Read the accident email and attachments, then enter the date, location and vehicle details in a draft claim"
+      },
+      {
+        "heading": "does",
+        "text": "Match the policy number and vehicle against the carrier record and flag any differences in the draft"
+      },
+      {
+        "heading": "does",
+        "text": "Check the draft for missing details and prepare a reply asking the sender for just those items"
+      },
+      {
+        "heading": "asks_first",
+        "text": "Before submitting a claim or contacting anyone involved"
+      },
+      {
+        "heading": "never",
+        "text": "Decide fault or coverage"
+      },
+      {
+        "heading": "never",
+        "text": "Offer a settlement"
+      }
+    ]
+  },
+  {
+    "id": "certificate_specialist",
+    "kind": "Customer service",
+    "name": "Certificate specialist",
+    "works_in": "Works in your agency inbox and policy website",
+    "card": [
+      "Prepares proof of insurance",
+      "Checks holder details",
+      "Compares policy limits"
+    ],
+    "lines": [
+      {
+        "heading": "does",
+        "text": "Read each certificate request and enter the holder's name, address and project in the agency website"
+      },
+      {
+        "heading": "does",
+        "text": "Compare the requested limits with the policy pages and flag differences for a licensed agent"
+      },
+      {
+        "heading": "does",
+        "text": "Prepare a draft certificate in the agency portal and email the agent a link for review"
+      },
+      {
+        "heading": "asks_first",
+        "text": "Before issuing a certificate or sending it to a holder"
+      },
+      {
+        "heading": "never",
+        "text": "Add coverage or change policy terms"
+      }
+    ]
+  },
+  {
+    "id": "policy_service_specialist",
+    "kind": "Customer service",
+    "name": "Policy service specialist",
+    "works_in": "Works in your agency inbox and carrier websites",
+    "card": [
+      "Prepares policy changes",
+      "Checks effective dates",
+      "Tracks carrier replies"
+    ],
+    "lines": [
+      {
+        "heading": "does",
+        "text": "When a change request arrives, find the policy in the agency portal and record the requested effective date"
+      },
+      {
+        "heading": "does",
+        "text": "Copy the current policy details and requested changes into a draft on the carrier website for the agent to review"
+      },
+      {
+        "heading": "does",
+        "text": "Every morning, download revised policy pages from the carrier site and email the agent any differences from the approved request"
+      },
+      {
+        "heading": "asks_first",
+        "text": "Before sending a change request or releasing revised documents"
+      },
+      {
+        "heading": "never",
+        "text": "Bind or cancel coverage"
+      }
+    ]
+  },
+  {
+    "id": "commission_analyst",
+    "kind": "Finance",
+    "name": "Commission analyst",
+    "works_in": "Works on carrier sites and in agency spreadsheets",
+    "card": [
+      "Matches commission payments",
+      "Checks agent splits",
+      "Flags short payments"
+    ],
+    "lines": [
+      {
+        "heading": "does",
+        "text": "Every Monday, download commission statements from carrier websites and add each policy payment to the agency sheet"
+      },
+      {
+        "heading": "does",
+        "text": "Match statement totals to the deposit report on the agency's accounting website and list unmatched amounts in a separate tab"
+      },
+      {
+        "heading": "does",
+        "text": "Compare each payment with the agent split table and email accounting a list of short payments and reversals"
+      },
+      {
+        "heading": "asks_first",
+        "text": "Before changing a split or releasing a payout"
+      },
+      {
+        "heading": "never",
+        "text": "Change an agent's bank account"
+      }
+    ]
+  },
+  {
+    "id": "loss_run_coordinator",
+    "kind": "Operations",
+    "name": "Loss run coordinator",
+    "works_in": "Works in carrier portals and your renewal list",
+    "card": [
+      "Collects claim histories",
+      "Finds missing policy years",
+      "Totals open claims"
+    ],
+    "lines": [
+      {
+        "heading": "does",
+        "text": "Every Monday, check the renewal sheet and look up each upcoming account's policy years on carrier websites"
+      },
+      {
+        "heading": "does",
+        "text": "Download available loss runs and mark missing years and report dates beside each policy in the sheet"
+      },
+      {
+        "heading": "does",
+        "text": "Total paid amounts and open claims by year and draft a request to each carrier for missing reports"
+      },
+      {
+        "heading": "asks_first",
+        "text": "Before requesting records or sharing a claim history"
+      },
+      {
+        "heading": "never",
+        "text": "Estimate future losses"
+      }
+    ]
+  },
+  {
+    "id": "premium_auditor",
+    "kind": "Finance",
+    "name": "Premium auditor",
+    "works_in": "Works in your audit portal and payroll files",
+    "card": [
+      "Checks payroll records",
+      "Compares reported wages",
+      "Lists audit differences"
+    ],
+    "lines": [
+      {
+        "heading": "does",
+        "text": "Open the audit portal and list missing payroll reports and sales records for the policy period"
+      },
+      {
+        "heading": "does",
+        "text": "Compare payroll register totals with quarterly reports and record unexplained differences in an audit worksheet"
+      },
+      {
+        "heading": "does",
+        "text": "Match actual wages and sales to the policy estimates and send the worksheet to the assigned auditor"
+      },
+      {
+        "heading": "asks_first",
+        "text": "Before requesting more records or finalizing an audit"
+      },
+      {
+        "heading": "never",
+        "text": "Set the premium or assign a risk class"
+      }
+    ]
+  }
+]

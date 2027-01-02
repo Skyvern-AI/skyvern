@@ -28,7 +28,6 @@ import structlog
 from agents import FunctionTool
 from agents.tool_context import ToolContext
 from jinja2 import StrictUndefined
-from jinja2.sandbox import SandboxedEnvironment
 from opentelemetry import trace as otel_trace
 from opentelemetry.sdk.trace import TracerProvider
 from opentelemetry.sdk.trace.export import SimpleSpanProcessor
@@ -86,9 +85,10 @@ from skyvern.forge.sdk.workflow.models.workflow import WorkflowDefinition, Workf
 from skyvern.forge.sdk.workflow.service import WorkflowService
 from skyvern.schemas.proxy_pinning import render_proxy_observability_value
 from skyvern.services import workflow_run_group_service as group_service
+from skyvern.utils.templating import WorkflowSandboxedEnvironment
 from skyvern.webeye.browser_engine import SKYCDP_ENGINE_NAME, BrowserEngineMetadata, BrowserEngineSelection
 from skyvern.webeye.utils import page as page_module
-from skyvern.webeye.utils.challenge_signature import SolverExtensionCheck
+from skyvern.webeye.utils.challenge_signature import SolverExtensionCheck, SolverTimeLimit
 from skyvern.webeye.utils.page import ScreenshotMode
 from tests.unit._fingerprint_expectations import FINGERPRINT_TEST_SECRET_KEY
 from tests.unit.chromium_probe import chromium_available, full_chromium_available
@@ -203,14 +203,18 @@ def workflow_context_manager_factory() -> Callable[..., WorkflowContextManager]:
         runtime_otp_values: set[str] | None = None,
         attempt_number: int = 1,
         redacted_values: frozenset[str] = frozenset(),
+        username_secret_ids: frozenset[str] = frozenset(),
     ) -> WorkflowContextManager:
         manager = WorkflowContextManager()
         manager.workflow_run_contexts[workflow_run_id] = SimpleNamespace(
             mask_secrets=mask_secrets,
             secrets=dict(secrets or {}),
             runtime_otp_values=set(runtime_otp_values or set()),
+            typed_code_placeholders={},
             attempt_number=attempt_number,
             redacted_values=redacted_values,
+            username_secret_ids=username_secret_ids,
+            started_run_secrets=[],
         )
         return manager
 
@@ -279,6 +283,12 @@ def setup_forge_stub_app():
 def _isolate_proxy_observability_renderer(monkeypatch: pytest.MonkeyPatch) -> None:
     """Cloud app bootstrap registers its renderer globally; unit tests start with the OSS renderer."""
     monkeypatch.setattr(log_redaction, "_proxy_observability_renderer", render_proxy_observability_value)
+
+
+@pytest.fixture(autouse=True)
+def gcs_buckets(monkeypatch: pytest.MonkeyPatch) -> None:
+    for kind in ("ARTIFACTS", "SCREENSHOTS", "BROWSER_SESSIONS", "UPLOADS"):
+        monkeypatch.setattr(settings, f"GCS_BUCKET_{kind}", f"test-{kind.lower()}")
 
 
 def cancel_leftover_tasks(loop: asyncio.AbstractEventLoop) -> None:
@@ -386,11 +396,18 @@ def reset_cli_runtime_entry() -> Iterator[None]:
     Both outlive the test, and the pair trips the CLI-only guard that refuses an API key
     against the default production URL in any later test that builds a cloud client. The env
     load also records SKYVERN_ENV_INTENT unconditionally, which config reads for env precedence.
+    `skyvern browser` also copies the key and the address into the shared settings.
+    `skyvern quickstart --non-interactive` sets SKYVERN_NON_INTERACTIVE.
     """
     entered = cli_bootstrap._CLI_RUNTIME_PREPARED
     command_running = cli_bootstrap._CLI_COMMAND_RUNNING
-    loaded = {name: os.environ.get(name) for name in ("SKYVERN_API_KEY", "SKYVERN_BASE_URL", "SKYVERN_ENV_INTENT")}
+    names = ("SKYVERN_API_KEY", "SKYVERN_BASE_URL", "SKYVERN_ENV_INTENT", "SKYVERN_NON_INTERACTIVE")
+    loaded = {name: os.environ.get(name) for name in names}
+    sign_in = settings.SKYVERN_API_KEY, settings.SKYVERN_BASE_URL
+    configured = settings.model_fields_set & {"SKYVERN_API_KEY", "SKYVERN_BASE_URL"}
     yield
+    settings.SKYVERN_API_KEY, settings.SKYVERN_BASE_URL = sign_in
+    settings.model_fields_set.difference_update({"SKYVERN_API_KEY", "SKYVERN_BASE_URL"} - configured)
     cli_bootstrap._CLI_RUNTIME_PREPARED = entered
     cli_bootstrap._CLI_COMMAND_RUNNING = command_running
     for name, value in loaded.items():
@@ -432,7 +449,7 @@ def use_templating_strictness(monkeypatch: pytest.MonkeyPatch, strictness: str) 
     monkeypatch.setattr(settings, "WORKFLOW_TEMPLATING_STRICTNESS", strictness)
     if strictness != "strict":
         return
-    env = SandboxedEnvironment(undefined=StrictUndefined)
+    env = WorkflowSandboxedEnvironment(undefined=StrictUndefined)
     env.filters["json"] = block_module._json_type_filter
     globals_free_env = env.overlay()
     globals_free_env.globals = {}
@@ -712,6 +729,7 @@ def make_claimed_download_mock(
     failure: str | None = None,
     failure_error: BaseException | None = None,
     context: object | None = None,
+    guid: str | None = None,
 ) -> Download:
     """A Playwright ``Download`` double for the value a ``page.expect_download`` claim resolves to.
     ``spec`` is the real class so the attach guard's ``isinstance`` check sees what it does live."""
@@ -726,6 +744,8 @@ def make_claimed_download_mock(
         download.failure.return_value = failure
     download.suggested_filename = suggested_filename
     download.page = SimpleNamespace(context=context)
+    if guid is not None:
+        download._impl_obj = SimpleNamespace(_artifact=SimpleNamespace(absolute_path=f"/driver-downloads/{guid}"))
     return download
 
 
@@ -1148,7 +1168,9 @@ class ScopeRecordingAgentFunction(AgentFunction):
             self.events.append("confirm")
         return default_result if self._confirm is None else self._confirm
 
-    async def solver_extension_check(self, page: object) -> SolverExtensionCheck | None:
+    async def solver_extension_check(
+        self, page: object, *, time_limit: SolverTimeLimit | None = None
+    ) -> SolverExtensionCheck | None:
         if self._record_arms:
             self.events.append("solve")
         return SolverExtensionCheck(found=True, solved=True) if self._auto_solve else None

@@ -9,10 +9,12 @@ from opentelemetry import trace as otel_trace
 from pydantic import ValidationError
 
 from skyvern.constants import EXTRACT_ACTION_SCROLL_AMOUNT, SCROLL_AMOUNT_MULTIPLIER
-from skyvern.errors.errors import GetTOTPVerificationCodeError, MissingTOTPSourceError
+from skyvern.errors.errors import GetTOTPVerificationCodeError, MailboxNeedsReconnectError, MissingTOTPSourceError
 from skyvern.exceptions import (
     FailedToGetTOTPVerificationCode,
     InvalidUrl,
+    MailboxNeedsReconnect,
+    MailboxProvider,
     NoTOTPVerificationCodeFound,
     UnsupportedActionType,
 )
@@ -487,6 +489,8 @@ async def parse_cua_actions(
     step: Step,
     response: OpenAIResponse,
     allowed_credential_parameter_keys: Sequence[str] | None = None,
+    *,
+    page_url: str | None = None,
 ) -> list[Action]:
     computer_calls = [item for item in response.output if item.type == "computer_call"]
     reasonings = [item for item in response.output if item.type == "reasoning"]
@@ -637,7 +641,7 @@ async def parse_cua_actions(
         reasoning = reasonings[0].summary[0].text if reasonings and reasonings[0].summary else None
         assistant_message = assistant_messages[0].content[0].text if assistant_messages else None
         actions = await generate_cua_fallback_actions(
-            task, step, assistant_message, reasoning, allowed_credential_parameter_keys
+            task, step, assistant_message, reasoning, allowed_credential_parameter_keys, page_url=page_url
         )
     return actions
 
@@ -649,6 +653,8 @@ async def parse_anthropic_actions(
     browser_window_dimension: Resolution,
     screenshot_resize_target_dimension: Resolution,
     allowed_credential_parameter_keys: Sequence[str] | None = None,
+    *,
+    page_url: str | None = None,
 ) -> list[Action]:
     tool_calls = [block for block in assistant_content if block["type"] == "tool_use" and block["name"] == "computer"]
     reasonings = [block for block in assistant_content if block["type"] == "thinking"]
@@ -995,7 +1001,7 @@ async def parse_anthropic_actions(
         assistant_messages = [block for block in assistant_content if block["type"] == "text"]
         assistant_message = assistant_messages[0]["text"] if assistant_messages else None
         actions = await generate_cua_fallback_actions(
-            task, step, assistant_message, reasoning, allowed_credential_parameter_keys
+            task, step, assistant_message, reasoning, allowed_credential_parameter_keys, page_url=page_url
         )
     return actions
 
@@ -1015,12 +1021,29 @@ def validate_and_get_coordinates(
     return scale_coordinates((coordinate[0], coordinate[1]), current_dimension, target_dimension)
 
 
+def mailbox_reconnect_action(task: Task, step: Step, provider: MailboxProvider) -> TerminateAction:
+    error = MailboxNeedsReconnectError(provider)
+    return TerminateAction(
+        organization_id=task.organization_id,
+        workflow_run_id=task.workflow_run_id,
+        task_id=task.task_id,
+        step_id=step.step_id,
+        step_order=step.order,
+        action_order=0,
+        reasoning=error.reasoning,
+        intention=error.reasoning,
+        errors=[error.to_user_defined_error()],
+    )
+
+
 async def generate_cua_fallback_actions(
     task: Task,
     step: Step,
     assistant_message: str | None,
     reasoning: str | None,
     allowed_credential_parameter_keys: Sequence[str] | None = None,
+    *,
+    page_url: str | None = None,
 ) -> list[Action]:
     fallback_action_prompt = prompt_engine.load_prompt(
         "cua-fallback-action",
@@ -1103,6 +1126,8 @@ async def generate_cua_fallback_actions(
                     intention=reasoning,
                     is_magic_link=True,
                 )
+            except MailboxNeedsReconnect as exc:
+                return [mailbox_reconnect_action(task, step, exc.provider)]
             except NoTOTPVerificationCodeFound as e:
                 reasoning_suffix = (
                     f"No magic link found.{describe_webhook_contract_failure(e.webhook_diagnostics)}"
@@ -1149,7 +1174,13 @@ async def generate_cua_fallback_actions(
                 task,
                 expected_otp_type=OTPType.TOTP,
                 allowed_credential_parameter_keys=allowed_credential_parameter_keys,
+                page_url=page_url,
+                otp_caller="cua",
+                # The model of this engine reads the code itself, so nobody is asked to type one.
+                ask_person=False,
             )
+        except MailboxNeedsReconnect as exc:
+            return [mailbox_reconnect_action(task, step, exc.provider)]
         except NoTOTPVerificationCodeFound as e:
             otp_value = None
             reasoning_suffix = (

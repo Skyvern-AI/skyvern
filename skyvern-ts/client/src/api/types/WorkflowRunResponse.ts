@@ -43,6 +43,14 @@ export interface WorkflowRunResponse {
     errors?: Record<string, unknown>[];
     /** Total number of steps executed in this run */
     step_count?: number;
+    /** One-based number of the current workflow run attempt */
+    attempt?: number;
+    /** Whether another attempt is scheduled for this workflow run */
+    retry_pending?: boolean;
+    /** Timestamp when the next workflow run attempt is scheduled */
+    next_attempt_at?: string;
+    /** Attempts recorded for this workflow run */
+    attempts?: Skyvern.WorkflowRunAttempt[];
     /** What a queued run is waiting on before it can start, when known. */
     queued_reason?: string;
     /** Whether the workflow run was executed with agent or code */
@@ -51,6 +59,10 @@ export interface WorkflowRunResponse {
     ai_fallback?: boolean;
     /** ID of the cached script used for this workflow run, if any. */
     script_id?: string;
+    /** Which layer of the seed-precedence chain seeded this run's browser (provenance). */
+    browser_seed_source?: Skyvern.BrowserSeedSource;
+    /** The timezone the run's browser reported against the one its workflow version requested. Null when the version requests no browser settings or the browser has not been measured yet. */
+    browser_settings_receipt?: Skyvern.BrowserSettingsReceipt;
     /** The original request parameters used to start this workflow run */
     run_request?: Skyvern.WorkflowRunRequestOutput;
 }

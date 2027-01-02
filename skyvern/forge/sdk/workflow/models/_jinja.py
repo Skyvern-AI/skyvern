@@ -9,7 +9,6 @@ from typing import Any, Callable, NoReturn, cast
 
 import structlog
 from jinja2 import ChainableUndefined, StrictUndefined, Undefined
-from jinja2.sandbox import SandboxedEnvironment
 
 from skyvern.config import settings
 from skyvern.forge.sdk.workflow.exceptions import (
@@ -17,6 +16,7 @@ from skyvern.forge.sdk.workflow.exceptions import (
     RenderFailureKind,
     TemplateRenderCause,
 )
+from skyvern.utils.templating import WorkflowSandboxedEnvironment
 
 LOG = structlog.get_logger()
 
@@ -152,7 +152,7 @@ def _json_finalize_required_binding(value: Any) -> Any:
 # A payload a block sends to an external system cannot distinguish "the producer omitted this" from
 # "the user wanted an empty value" once an undefined reference renders as "". Rendering one under this
 # environment raises instead, and stays strict regardless of WORKFLOW_TEMPLATING_STRICTNESS.
-jinja_json_finalize_required_binding_env = SandboxedEnvironment(
+jinja_json_finalize_required_binding_env = WorkflowSandboxedEnvironment(
     undefined=RequiredBindingUndefined, finalize=_json_finalize_required_binding
 )
 jinja_json_finalize_required_binding_env.filters["json"] = _json_type_filter
@@ -172,7 +172,7 @@ jinja_json_finalize_required_binding_env.policies["json.dumps_kwargs"] = {
 }
 
 if settings.WORKFLOW_TEMPLATING_STRICTNESS == "strict":
-    jinja_json_finalize_strict_env = SandboxedEnvironment(undefined=StrictUndefined, finalize=_json_finalize)
+    jinja_json_finalize_strict_env = WorkflowSandboxedEnvironment(undefined=StrictUndefined, finalize=_json_finalize)
 else:
-    jinja_json_finalize_strict_env = SandboxedEnvironment(finalize=_json_finalize)
+    jinja_json_finalize_strict_env = WorkflowSandboxedEnvironment(finalize=_json_finalize)
 jinja_json_finalize_strict_env.filters["json"] = _json_type_filter

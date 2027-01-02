@@ -4,12 +4,14 @@ import { Link } from "react-router-dom";
 import { cn } from "@/util/utils";
 import {
   TEMPLATE_CATEGORIES,
+  firstSentence,
   splitTemplateTitle,
   type TemplateCategory,
 } from "./templateCatalog";
 
 type Props = {
   title: string;
+  description?: string | null;
   image?: string;
   category: TemplateCategory | null;
   popular?: boolean;
@@ -20,6 +22,7 @@ type Props = {
 
 function WorkflowTemplateCard({
   title,
+  description,
   image,
   category,
   popular = false,
@@ -84,8 +87,15 @@ function WorkflowTemplateCard({
         >
           {name}
         </span>
-        <span className="truncate text-[12.5px] leading-[17px] text-muted-foreground">
-          {publisher ?? "Skyvern template"}
+        <span
+          className={cn(
+            "text-[12.5px] leading-[17px] text-muted-foreground",
+            description ? "line-clamp-3 md:line-clamp-2" : "truncate",
+          )}
+        >
+          {description
+            ? firstSentence(description)
+            : (publisher ?? "Skyvern template")}
         </span>
         <span className="mt-auto flex items-center gap-1.5 pt-2 text-[13px] font-medium">
           Use template

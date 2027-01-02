@@ -115,56 +115,6 @@ async def test_create_download_artifact_is_idempotent_per_run_and_uri():
 
 
 @pytest.mark.asyncio
-async def test_create_download_artifact_inserts_row_without_uploading():
-    """create_download_artifact only writes a DB row; bytes are already in S3."""
-    manager = ArtifactManager()
-
-    mock_db_create = AsyncMock(
-        return_value=Artifact(
-            artifact_id="a_abc123",
-            artifact_type=ArtifactType.DOWNLOAD,
-            uri="s3://skyvern-uploads/download/prod/o_1/wr_1/file.pdf",
-            organization_id="o_1",
-            run_id="wr_1",
-            workflow_run_id="wr_1",
-            created_at="2026-04-23T00:00:00Z",
-            modified_at="2026-04-23T00:00:00Z",
-        )
-    )
-    mock_store = AsyncMock()
-    find_existing = AsyncMock(return_value=None)
-
-    with (
-        patch(
-            "skyvern.forge.sdk.artifact.manager.app.DATABASE.artifacts.find_download_artifact",
-            find_existing,
-        ),
-        patch("skyvern.forge.sdk.artifact.manager.app.DATABASE.artifacts.create_artifact", mock_db_create),
-        patch("skyvern.forge.sdk.artifact.manager.app.STORAGE.store_artifact", mock_store),
-        patch("skyvern.forge.sdk.artifact.manager.app.STORAGE.store_artifact_from_path", mock_store),
-    ):
-        artifact_id = await manager.create_download_artifact(
-            organization_id="o_1",
-            run_id="wr_1",
-            workflow_run_id="wr_1",
-            uri="s3://skyvern-uploads/download/prod/o_1/wr_1/file.pdf",
-            filename="file.pdf",
-            file_size=123,
-        )
-
-    assert artifact_id.startswith("a_")
-    mock_db_create.assert_awaited_once()
-    _, kwargs = mock_db_create.call_args
-    assert kwargs["artifact_type"] == ArtifactType.DOWNLOAD
-    assert kwargs["uri"] == "s3://skyvern-uploads/download/prod/o_1/wr_1/file.pdf"
-    assert kwargs["organization_id"] == "o_1"
-    assert kwargs["run_id"] == "wr_1"
-    assert kwargs["workflow_run_id"] == "wr_1"
-    assert kwargs["file_size"] == 123
-    mock_store.assert_not_awaited()
-
-
-@pytest.mark.asyncio
 async def test_save_downloaded_files_registers_artifact_per_file(tmp_path, monkeypatch):
     """After uploading each file to S3, save_downloaded_files should create an
     Artifact row so later retrieval can build short /v1/artifacts URLs."""

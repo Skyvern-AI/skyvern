@@ -5,7 +5,7 @@ from typing import Annotated, Any, Literal, Self
 from fastapi import status
 from pydantic import BaseModel, ConfigDict, Field, SecretStr, field_validator, model_validator
 
-from skyvern.exceptions import SkyvernHTTPException
+from skyvern.exceptions import MailboxProvider, SkyvernHTTPException
 from skyvern.forge.sdk.credential_site_policy import MAX_EXTRA_SITE_URLS, MAX_SITE_URL_LENGTH, LoginSite
 from skyvern.forge.sdk.schemas.organizations import OnePasswordTokenSource
 from skyvern.schemas.proxy_location import ProxyLocationInput
@@ -303,6 +303,11 @@ class CreateCredentialRequest(BaseModel):
         description="Keep the same IP across sign-ins that reuse this credential's saved profile.",
     )
     tested_url: str | None = Field(default=None, description="Login page URL used during the credential test")
+    folder_id: str | None = Field(
+        default=None,
+        description="Optional existing credential folder to file a new credential in. Create-only and PASSWORD "
+        "only; other credential types and updates return 400.",
+    )
 
     @field_validator("proxy_location", mode="before")
     @classmethod
@@ -804,6 +809,12 @@ class TestLoginResponse(BaseModel):
     )
 
 
+class AccountToReconnect(BaseModel):
+    provider: MailboxProvider
+    connection_id: str
+    email_address: str
+
+
 class TestCredentialStatusResponse(BaseModel):
     """Response model for credential test status polling."""
 
@@ -815,6 +826,7 @@ class TestCredentialStatusResponse(BaseModel):
         examples=["completed"],
     )
     failure_reason: str | None = Field(default=None, description="Reason for failure, if any")
+    account_to_reconnect: AccountToReconnect | None = Field(default=None, repr=False)
     browser_profile_id: str | None = Field(
         default=None,
         description="Browser profile ID created from successful test.",

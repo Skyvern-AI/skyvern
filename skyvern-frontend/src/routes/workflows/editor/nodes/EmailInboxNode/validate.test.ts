@@ -3,7 +3,7 @@ import { emailInboxNodeDefaultData, type EmailInboxNode } from "./types";
 import { validateEmailInboxNode } from "./validate";
 
 describe("Email Inbox validation", () => {
-  test("keeps native validation and blocks Nango settings that cannot run", () => {
+  test("requires a native account but lets a saved old one through", () => {
     const node: EmailInboxNode = {
       id: "email",
       type: "emailInbox",
@@ -22,20 +22,9 @@ describe("Email Inbox validation", () => {
       connectionId: "nc_synthetic",
     };
     expect(validateEmailInboxNode(node)).toEqual([]);
-    node.data = { ...node.data, downloadAttachments: true };
-    expect(validateEmailInboxNode(node)).toEqual([]);
-    node.data = {
-      ...node.data,
-      connectionId: "",
-      credentialId: "native_test",
-      folder: "{{ folder }}",
-    };
-    expect(validateEmailInboxNode(node)).toEqual(
-      expect.arrayContaining([
-        expect.stringContaining("connection is required"),
-        expect.stringContaining("must be literal"),
-      ]),
-    );
-    expect(validateEmailInboxNode(node).join(" ")).not.toMatch(/nango/i);
+    node.data = { ...node.data, credentialSource: "native" };
+    expect(validateEmailInboxNode(node)).toEqual([
+      "Read mail: Email account is required.",
+    ]);
   });
 });

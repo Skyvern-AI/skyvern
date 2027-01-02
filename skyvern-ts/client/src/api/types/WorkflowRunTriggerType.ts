@@ -4,10 +4,16 @@
  * How a workflow run was initiated.
  *
  * - manual: User clicked "Run" in the UI
- * - mcp: First-party MCP client request
+ * - mcp: First-party MCP client or Skyvern CLI request
  * - api: Direct API call to the run endpoint
  * - scheduled: Triggered by a cron schedule
  * - webhook: Triggered by an external system via the webhook endpoint
+ * - event: Triggered by an external event source
+ * - job_recipe_extract: Launched by a job recipe extract request
+ * - job_recipe_apply: Launched by a job recipe apply request
+ * - seo_recipe_submit: Launched by an SEO recipe directory submission
+ * - integration_action: One integration action run on its own, with no saved workflow of the caller's
+ * - employee: An AI employee works on something new, such as a person's message
  */
 export const WorkflowRunTriggerType = {
     Manual: "manual",
@@ -15,5 +21,11 @@ export const WorkflowRunTriggerType = {
     Api: "api",
     Scheduled: "scheduled",
     Webhook: "webhook",
+    Event: "event",
+    JobRecipeExtract: "job_recipe_extract",
+    JobRecipeApply: "job_recipe_apply",
+    SeoRecipeSubmit: "seo_recipe_submit",
+    IntegrationAction: "integration_action",
+    Employee: "employee",
 } as const;
 export type WorkflowRunTriggerType = (typeof WorkflowRunTriggerType)[keyof typeof WorkflowRunTriggerType];

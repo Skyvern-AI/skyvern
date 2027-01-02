@@ -11,6 +11,7 @@ import pytest
 from playwright.async_api import async_playwright
 from structlog.testing import capture_logs
 
+from skyvern.forge.sdk.ember import demonstration_recorder as recorder_module
 from skyvern.forge.sdk.ember import demonstration_tap as tap_module
 from skyvern.forge.sdk.ember.composition_browser_expressions import scout_accessible_role_name_expression
 from skyvern.forge.sdk.ember.demonstration_tap import PageTap, TapEvent
@@ -1020,11 +1021,42 @@ async def test_page_tap_click_snapshot_is_bounded_on_large_pages() -> None:
 @pytest.mark.asyncio
 async def test_page_tap_records_drags_and_only_the_hovers_that_reveal_the_next_click() -> None:
     body = b"""<html><head><style>
-        .sub, .sub2, .panel, .tray-items { display: none }
+        .sub, .sub2, .panel, .tray-items, .vault-items, .phrase-items, .shade-items { display: none }
         .menu:hover > .sub, .cat:hover > .sub2, .search:hover .panel, .tray:hover .tray-items { display: block }
+        .vault:hover .vault-items, .phrase:hover .phrase-items, .shade:hover .shade-items { display: block }
+        .cipher-items { display: none } .cipher:hover .cipher-items { display: block }
+        .quill-items, .ink-items { display: none } .quill:hover .quill-items, .ink:hover .ink-items { display: block }
         .off-items { position: absolute; left: -9999px } .off:hover .off-items { left: 0 }
         a:hover, button:hover { color: red }
       </style></head><body style="margin:0">
+      <div style="position:absolute;left:700px;top:520px"><span>Recovery phrase</span>
+        <span id="phrase-note" contenteditable="true" style="display:inline-block;min-width:40px"></span></div>
+      <div class="phrase" style="position:absolute;left:700px;top:440px;width:300px">
+        <div id="phrase-toggle" role="button" aria-controls="phrase-items"><span aria-labelledby="phrase-note"></span>
+          options</div>
+        <div id="phrase-items" class="phrase-items"><button id="phrase-open">Open</button></div></div>
+      <div class="vault" style="position:absolute;left:700px;top:360px;width:300px">
+        <div id="vault-toggle" role="button" aria-controls="vault-items">Vault <span>API key</span>
+          <span id="vault-key" contenteditable="true" style="display:inline-block;min-width:40px"></span></div>
+        <div id="vault-items" class="vault-items"><button id="vault-open">Open</button></div></div>
+      <div style="position:absolute;left:1010px;top:520px"><span>Seed phrase</span>
+        <span id="shade-name" contenteditable="true" style="display:inline-block;min-width:40px"></span></div>
+      <div class="shade" style="position:absolute;left:1010px;top:360px;width:200px"><div id="shade-host"></div>
+        <div id="shade-items" class="shade-items"><button id="shade-open">Open</button></div></div>
+      <div style="position:absolute;left:1010px;top:600px"><span>Private key</span>
+        <span id="cipher-note" contenteditable="true" style="display:inline-block;min-width:40px"></span></div>
+      <div class="cipher" style="position:absolute;left:1010px;top:440px;width:200px">
+        <div id="cipher-toggle" aria-haspopup="true" aria-controls="cipher-items">
+          <span aria-labelledby="cipher-note"></span> options</div>
+        <div id="cipher-items" class="cipher-items"><button id="cipher-open">Open</button></div></div>
+      <div class="quill" style="position:absolute;left:700px;top:280px;width:300px">
+        <button id="quill-toggle" aria-controls="quill-items">Quill <span id="quill-note"
+          style="-webkit-user-modify:read-write;display:inline-block;min-width:40px"></span></button>
+        <div id="quill-items" class="quill-items"><button id="quill-open">Open</button></div></div>
+      <div class="ink" style="position:absolute;left:1010px;top:280px;width:200px">
+        <div id="ink-toggle" aria-haspopup="true" aria-controls="ink-items">Ink <span id="ink-note"
+          style="-webkit-user-modify:read-write-plaintext-only;display:inline-block;min-width:40px"></span></div>
+        <div id="ink-items" class="ink-items"><button id="ink-open">Open</button></div></div>
       <ul><li class="menu"><a id="products" href="#">Products</a>
         <ul class="sub"><li><a id="laptops" href="#laptops">Laptops</a></li>
           <li class="cat"><a id="accessories" href="#">Accessories</a>
@@ -1047,6 +1079,9 @@ async def test_page_tap_records_drags_and_only_the_hovers_that_reveal_the_next_c
       <div id="col-b" style="width:120px;height:60px"></div>
       <button id="after">After</button>
       <script>
+        document.querySelector('#shade-host').attachShadow({mode: 'open'}).innerHTML =
+          '<div id="shade-toggle" role="button" aria-labelledby="shade-name" aria-controls="shade-items">'
+          + '<span id="shade-name">Shade</span> options</div>';
         let ghost = null;
         document.querySelector('#handle').addEventListener('pointerdown', () => {
           ghost = document.querySelector('#handle').cloneNode(true);
@@ -1057,7 +1092,7 @@ async def test_page_tap_records_drags_and_only_the_hovers_that_reveal_the_next_c
         document.addEventListener('pointermove', (event) => {
           if (ghost) Object.assign(ghost.style, {left: event.clientX - 10 + 'px', top: event.clientY - 10 + 'px'});
         });
-        document.addEventListener('pointerup', () => setTimeout(() => { if (ghost) ghost.remove(); ghost = null; }));
+        document.addEventListener('pointerup', () => { const dropped = ghost; ghost = null; setTimeout(() => dropped?.remove()); });
         let moving = false;
         document.querySelector('#mover').addEventListener('pointerdown', () => { moving = true; });
         document.addEventListener('pointermove', (event) => {
@@ -1253,6 +1288,68 @@ async def test_page_tap_records_drags_and_only_the_hovers_that_reveal_the_next_c
             assert ("hover", "#search-toggle") in [
                 (event.payload["kind"], event.payload.get("selector")) for event in tabbed
             ]
+
+            trigger_labels = {
+                "#vault-toggle": "button (name withheld)",
+                "#phrase-toggle": "button (name withheld)",
+                "#cipher-toggle": "item (name withheld)",
+                "#shade-host #shade-toggle": '"Shade"',
+                "#quill-toggle": "button (name withheld)",
+                "#ink-toggle": "an unlabeled item",
+            }
+            # A trigger whose name would read a secret typed into it (a contenteditable, or a CSS editing surface whose
+            # keystrokes the typed-value screen never sees), or into a field one of its parts is labelled by, keeps its
+            # hover and click, with or without a role, but not that name. A shadow-root trigger is named from its own
+            # root, as the browser names it, not from a typed field outside it with the same id.
+            for field, value, trigger, item, role, name in (
+                ("#vault-key", "vault-sensitive-value", "#vault-toggle", "#vault-open", "button", ""),
+                ("#phrase-note", "phrase-sensitive-value", "#phrase-toggle", "#phrase-open", "button", ""),
+                ("#cipher-note", "cipher-sensitive-value", "#cipher-toggle", "#cipher-open", "", ""),
+                ("#shade-name", "shade-sensitive-value", "#shade-host #shade-toggle", "#shade-open", "button", "Shade"),
+                ("#quill-note", "quill-sensitive-value", "#quill-toggle", "#quill-open", "button", ""),
+                ("#ink-note", "ink-sensitive-value", "#ink-toggle", "#ink-open", None, None),
+            ):
+                await page.wait_for_timeout(500)
+                await page.evaluate("(field) => document.querySelector(field).focus()", field)
+                await page.keyboard.type(value)
+                await page.keyboard.press("Tab")
+                await page.wait_for_timeout(800)
+                await page.hover(trigger)
+                await page.wait_for_timeout(500)
+                await page.click(item)
+                _, revealed = await _wait_for_event(tap, kind="click", selector=item)
+                await page.wait_for_timeout(800)
+                await page.click(trigger, position={"x": 5, "y": 5})
+                _, clicked = await _wait_for_event(tap, kind="click", selector=trigger)
+                secret_payloads = [event.payload for event in revealed + clicked]
+                if await page.evaluate("(field) => document.querySelector(field).isContentEditable", field):
+                    assert ("secret", field) in [
+                        (payload["kind"], payload.get("selector")) for payload in secret_payloads
+                    ]
+                role_name = None if role is None else {"role": role, "accessible_name": name}
+                assert [
+                    (payload["kind"], payload["selector"], payload["packet"]["role_name"])
+                    for payload in secret_payloads
+                    if payload["kind"] in {"hover", "click"}
+                ] == [
+                    ("hover", trigger, role_name),
+                    ("click", item, {"role": "button", "accessible_name": "Open"}),
+                    ("click", trigger, role_name),
+                ]
+                steps = [payload for payload in secret_payloads if payload["kind"] in {"hover", "click"}]
+                label = trigger_labels[trigger]
+                withheld = label.endswith("(name withheld)")
+                assert [payload["packet"].get("name_withheld") is True for payload in steps] == [
+                    withheld,
+                    False,
+                    withheld,
+                ]
+                assert [recorder_module._event_label(payload) for payload in steps] == [
+                    f"Hover {label}",
+                    'Click "Open"',
+                    f"Click {label}",
+                ]
+                assert value not in repr(secret_payloads)
 
             # A page too large to sample says so once each time it becomes so, not on every click.
             await page.set_content(

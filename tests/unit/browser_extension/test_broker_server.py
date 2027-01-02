@@ -5,10 +5,11 @@ import json
 import os
 import socket
 from collections.abc import Awaitable, Callable
-from contextlib import suppress
+from contextlib import AsyncExitStack, suppress
 from dataclasses import replace
 from pathlib import Path
 from types import SimpleNamespace
+from typing import Any
 from unittest.mock import AsyncMock, MagicMock
 
 import pytest
@@ -136,7 +137,7 @@ class FakeExtensionWebSocket:
     async def close(self, *, code: int, message: bytes) -> None:
         self.closed = True
 
-    async def send_hello(self) -> None:
+    async def send_hello(self, *, version: str = "test") -> None:
         await self.relay._handle_text_frame(
             self,  # type: ignore[arg-type]
             json.dumps(
@@ -146,7 +147,7 @@ class FakeExtensionWebSocket:
                     "event": "extension.hello",
                     "params": {
                         "protocolVersion": 2,
-                        "extensionVersion": "test",
+                        "extensionVersion": version,
                         "scopeEventOrigins": True,
                         "scopedTabs": list(self.extension.scoped_tabs),
                     },
@@ -240,7 +241,7 @@ class FakeRelay:
         self.sent_events.append((event, dict(params)))
         return self.connected
 
-    async def hello(self) -> None:
+    async def hello(self, *, version: str | None = "test") -> None:
         self.connected = True
         self.extension_protocol_version = self.extension.protocol_version
         self.extension_build_hash = self.extension.build_hash
@@ -249,7 +250,7 @@ class FakeRelay:
             "extension.hello",
             {
                 "protocolVersion": self.extension_protocol_version,
-                "extensionVersion": "test",
+                **({"extensionVersion": version} if version is not None else {}),
                 "buildHash": self.extension_build_hash,
                 "scopeEventOrigins": True,
                 "scopedTabs": list(self._scoped_tabs),
@@ -770,6 +771,7 @@ async def test_known_client_with_bad_proof_remains_auth_failed() -> None:
 
 @pytest.mark.asyncio
 async def test_operator_client_can_status_pair_and_stop_while_mcp_is_active() -> None:
+    """An agent must not take operator control or mistake a failed detach for a handback."""
     server = BrowserExtensionBrokerServer(19777, base_dir=_test_broker_base_dir(), pairing_opener=lambda _url: True)
     relay = FakeRelay("extension-secret", 19777, server._handle_extension_event, server._handle_disconnect)
     server._relay = relay
@@ -779,6 +781,66 @@ async def test_operator_client_can_status_pair_and_stop_while_mcp_is_active() ->
     operator_server_task = await _connect_over_socketpair(server, operator)
     try:
         assert (await operator.broker_status())["clientCount"] == 1
+        with pytest.raises(BrowserExtensionBrokerError, match="OP_NOT_ALLOWED"):
+            await mcp.handback_tab(17)
+        for args, code in (({"tabId": 17, "extra": True}, "INVALID_REQUEST"), ({"tabId": True}, "INVALID_FRAME")):
+            with pytest.raises(BrowserExtensionBrokerError, match=code):
+                await operator._control_request("lease.handback", args, 1.0)
+        relay.connected = False
+        with pytest.raises(BrowserExtensionBrokerError, match="EXTENSION_NOT_CONNECTED"):
+            await operator.handback_tab(17)
+        await relay.hello(version="0.2.10")
+        relay.extension_protocol_version = 1
+        with pytest.raises(BrowserExtensionBrokerError, match="EXTENSION_UPGRADE_REQUIRED.*before using this agent"):
+            await operator.handback_tab(17)
+        relay.extension_protocol_version = relay.extension.protocol_version
+        server._extension_reset_quarantined = True
+        with pytest.raises(BrowserExtensionBrokerError, match="EXTENSION_RESET_IN_PROGRESS"):
+            await operator.handback_tab(17)
+        server._extension_reset_quarantined = False
+        await relay.hello(version="0.2.10")
+        assert await operator.handback_tab(17) is False
+        assert relay.requests == []
+
+        relay.scoped_tabs = [{"tabId": 17}, {"tabId": 23}, {"tabId": 29}]
+        await mcp.request("debugger.attach", {"tabId": 17})
+        for version in (None, "0.2.9", "invalid"):
+            await relay.hello(version=version)
+            with pytest.raises(
+                BrowserExtensionBrokerError, match="EXTENSION_UPGRADE_REQUIRED.*before handing a tab back"
+            ):
+                await operator.handback_tab(17)
+            assert relay.requests == [("debugger.attach", {"tabId": 17})]
+        await relay.hello(version="0.2.10")
+        await mcp.request("debugger.attach", {"tabId": 23})
+        server._leases[23].draining = True
+        with pytest.raises(BrowserExtensionBrokerError, match="LEASE_HELD"):
+            await operator.handback_tab(23)
+        assert ("debugger.detach", {"tabId": 23}) not in relay.requests
+
+        original_request = relay.request
+
+        async def refuse_detach(op: str, args: dict, timeout: float | None, **kwargs: Any) -> dict:
+            if op == "debugger.detach" and args["tabId"] == 17:
+                raise ExtensionRequestError(error_code, "Detach failed")
+            return await original_request(op, args, timeout, **kwargs)
+
+        relay.request = refuse_detach  # type: ignore[method-assign]
+        for error_code in ("TAB_NOT_SCOPED", "TAB_NOT_FOUND", "DEBUGGER_DETACHED"):
+            if error_code == "DEBUGGER_DETACHED":
+                with pytest.raises(ExtensionRequestError, match=error_code):
+                    await operator.handback_tab(17)
+            else:
+                assert await operator.handback_tab(17) is False
+        relay.request = original_request  # type: ignore[method-assign]
+        assert (await mcp.request("tabs.activate", {"tabId": 17}))["op"] == "tabs.activate"
+        await mcp.request("debugger.attach", {"tabId": 29})
+        for tab_id, method in ((17, "Page.close"), (29, "Target.closeTarget")):
+            params = {"targetId": "target-29"} if method == "Target.closeTarget" else {}
+            await mcp.request("debugger.send", {"tabId": tab_id, "method": method, "params": params})
+            with pytest.raises(BrowserExtensionBrokerError, match="LEASE_HELD"):
+                await operator.handback_tab(tab_id)
+            assert ("debugger.detach", {"tabId": tab_id}) not in relay.requests
         assert (await operator.begin_pairing())["active"] is True
         assert (await operator.stop_broker())["stopping"] is True
         assert server._shutdown_event.is_set()
@@ -862,22 +924,148 @@ async def test_only_operator_connection_can_cancel_another_principals_pairing() 
 
 
 @pytest.mark.asyncio
-async def test_operator_status_does_not_expose_active_mcp_tabs() -> None:
+@pytest.mark.parametrize("scenario", ["connected", "disconnect", "busy", "close_during_wait", "draining", "successor"])
+async def test_operator_handback_keeps_created_tab_open_and_other_leases_private(
+    scenario: str, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Handback must not promise a closing tab or mistake a new lease for the one it released."""
     server = BrowserExtensionBrokerServer(19777, base_dir=_test_broker_base_dir())
     relay = FakeRelay("extension-secret", 19777, server._handle_extension_event, server._handle_disconnect)
     server._relay = relay
-    mcp = BrokerClient(19777, _ignore_event, base_dir=_test_broker_base_dir(), auto_spawn=False)
+    original_request = relay.request
+    started = asyncio.Event()
+    finish = asyncio.Event()
+    removed = asyncio.Event()
+
+    async def record_removal(event: str, params: dict) -> None:
+        if event == "scope.tabRemoved" and params.get("tabId") == 17:
+            removed.set()
+
+    async def gated_request(op: str, args: dict, timeout: float | None, **kwargs: Any) -> dict:
+        if args.get("tabId") == 17 and (
+            (scenario == "disconnect" and op == "debugger.detach")
+            or (scenario in {"busy", "close_during_wait"} and op == "tabs.activate")
+        ):
+            started.set()
+            await finish.wait()
+        result = await original_request(op, args, timeout, **kwargs)
+        if scenario == "close_during_wait" and op == "tabs.remove":
+            raise ExtensionRequestError("COMMAND_TIMEOUT", "Close timed out")
+        if op == "tabs.create":
+            relay.scoped_tabs = [*relay.scoped_tabs, {"tabId": 17}]
+            return {"tabId": 17}
+        return result
+
+    relay.request = gated_request  # type: ignore[method-assign]
+    mcp = BrokerClient(19777, record_removal, base_dir=_test_broker_base_dir(), auto_spawn=False)
     operator = BrokerClient(19777, _ignore_event, base_dir=_test_broker_base_dir(), auto_spawn=False, operator=True)
     mcp_server_task = await _connect_over_socketpair(server, mcp)
-    relay.scoped_tabs = [{"tabId": 17}, {"tabId": 23}]
-    await relay.hello()
-    await mcp.request("debugger.attach", {"tabId": 17})
-    await mcp.request("debugger.attach", {"tabId": 23})
     operator_server_task = await _connect_over_socketpair(server, operator)
+    successor = BrokerClient(19777, _ignore_event, base_dir=_test_broker_base_dir(), auto_spawn=False)
+    successor_task = None
     try:
+        relay.scoped_tabs = [{"tabId": 23}]
+        await relay.hello(version="0.2.10")
+        await mcp.request("debugger.attach", {"tabId": 23})
+        assert await mcp.request("tabs.create", {"url": "about:blank"}) == {"tabId": 17}
+        assert server._leases[17].origin == "created"
         assert (await mcp.broker_status())["tabIds"] == [17, 23]
         assert (await operator.broker_status())["tabIds"] == []
+
+        active = None
+        if scenario in {"busy", "close_during_wait"}:
+            active = asyncio.create_task(mcp.request("tabs.activate", {"tabId": 17}))
+            await asyncio.wait_for(started.wait(), 1.0)
+        elif scenario == "successor":
+            persist = server._persist_leases
+
+            async def pause_free() -> None:
+                if 17 not in server._leases:
+                    started.set()
+                    await finish.wait()
+                await persist()
+
+            monkeypatch.setattr(server, "_persist_leases", pause_free)
+            successor_task = await _connect_over_socketpair(server, successor)
+        if scenario == "draining":
+            free_lease = server._free_lease
+
+            async def pause_before_free(tab_id: int) -> None:
+                if tab_id == 17:
+                    started.set()
+                    await finish.wait()
+                await free_lease(tab_id)
+
+            monkeypatch.setattr(server, "_free_lease", pause_before_free)
+            async with AsyncExitStack() as locks:
+                async with server._journal_lock:
+                    handback = asyncio.create_task(operator.handback_tab(17))
+                    await _eventually(lambda: server._leases[17].draining)
+                    await locks.enter_async_context(server._create_lock)
+                    with pytest.raises(BrowserExtensionBrokerError, match="LEASE_HELD"):
+                        await asyncio.wait_for(mcp.request("tabs.remove", {"tabId": 17}), 1.0)
+                await asyncio.wait_for(started.wait(), 1.0)
+                with pytest.raises(BrowserExtensionBrokerError, match="LEASE_HELD"):
+                    await asyncio.wait_for(mcp.request("tabs.remove", {"tabId": 17}), 1.0)
+                finish.set()
+                await _eventually(lambda: 17 not in server._leases)
+                relay.scoped_tabs = [*relay.scoped_tabs, {"tabId": 17}]
+            assert (await mcp.broker_status())["tabIds"] == [23]
+        else:
+            handback = asyncio.create_task(operator.handback_tab(17))
+        if active is not None:
+            await _eventually(lambda: 17 in server._tab_idle_events or handback.done())
+            assert ("debugger.detach", {"tabId": 17}) not in relay.requests
+            if scenario == "close_during_wait":
+                with pytest.raises(ExtensionRequestError, match="COMMAND_TIMEOUT"):
+                    await mcp.request("tabs.remove", {"tabId": 17})
+                with pytest.raises(BrowserExtensionBrokerError, match="LEASE_HELD"):
+                    await asyncio.wait_for(operator.handback_tab(17), 1.0)
+            finish.set()
+            await active
+            if scenario == "close_during_wait":
+                with pytest.raises(BrowserExtensionBrokerError, match="LEASE_HELD"):
+                    await handback
+                with pytest.raises(BrowserExtensionBrokerError, match="LEASE_HELD"):
+                    await operator.handback_tab(17)
+                assert (await mcp.broker_status())["tabIds"] == [17, 23]
+                assert ("debugger.detach", {"tabId": 17}) not in relay.requests
+                return
+        elif scenario == "disconnect":
+            await asyncio.wait_for(started.wait(), 1.0)
+            with pytest.raises(BrowserExtensionBrokerError, match="LEASE_HELD"):
+                await mcp.request("tabs.remove", {"tabId": 17})
+            assert ("tabs.remove", {"tabId": 17}) not in relay.requests
+            await mcp.stop()
+            await asyncio.wait_for(mcp_server_task, 1.0)
+            await _eventually(lambda: 17 in server._tab_idle_events or 17 not in server._leases)
+            assert ("tabs.remove", {"tabId": 17}) not in relay.requests
+            finish.set()
+        elif scenario == "successor":
+            await asyncio.wait_for(started.wait(), 1.0)
+            relay.scoped_tabs = [*relay.scoped_tabs, {"tabId": 17}]
+            await successor.request("tabs.activate", {"tabId": 17})
+            finish.set()
+
+        assert await asyncio.wait_for(handback, 2.0) is True
+        if scenario == "successor":
+            assert (await successor.broker_status())["tabIds"] == [17]
+            await successor.stop()
+        else:
+            assert 17 not in server._leases
+        assert ("debugger.detach", {"tabId": 17}) in relay.requests
+        if scenario != "disconnect":
+            assert server._leases[23].client_id == mcp._client_id
+            assert not server._leases[23].draining
+            await asyncio.wait_for(removed.wait(), 1.0)
+            await mcp.stop()
+        await _eventually(lambda: not server._leases)
+        assert ("tabs.remove", {"tabId": 17}) not in relay.requests
     finally:
+        finish.set()
+        if successor_task is not None:
+            await successor.stop()
+            await asyncio.wait_for(successor_task, 1.0)
         await operator.stop()
         await mcp.stop()
         await asyncio.wait_for(operator_server_task, 1.0)
@@ -1101,8 +1289,9 @@ async def test_other_clients_pending_request_survives_release_and_does_not_block
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("release_path", ["abrupt_eof", "clean_stop", "cancelled_flow"])
+@pytest.mark.parametrize("release_path", ["abrupt_eof", "clean_stop", "cancelled_flow", "scope_removal"])
 async def test_client_release_frees_leases_without_extension_reset(release_path: str) -> None:
+    """Disconnect during a scope-removal journal write must not close the tab the user just reclaimed."""
     server = BrowserExtensionBrokerServer(19777, base_dir=_test_broker_base_dir())
     relay = ControlledResetRelay("extension-secret", 19777, server._handle_extension_event, server._handle_disconnect)
     server._relay = relay
@@ -1117,7 +1306,15 @@ async def test_client_release_frees_leases_without_extension_reset(release_path:
     reset_count = len(relay.reset_frames)
     sweep_count = relay.extension.reset_sweep_count
     try:
-        if release_path == "clean_stop":
+        if release_path == "scope_removal":
+            async with server._journal_lock:
+                removal = asyncio.create_task(relay.emit_event("scope.tabRemoved", {"tabId": 71, "reason": "unshared"}))
+                await _eventually(lambda: server._leases[71].draining)
+                await first.stop()
+                await asyncio.wait_for(first_server_task, 1.0)
+                await _eventually(lambda: 71 not in server._leases)
+            await removal
+        elif release_path == "clean_stop":
             await first.stop()
         elif release_path == "abrupt_eof":
             assert first._writer is not None
@@ -1127,15 +1324,13 @@ async def test_client_release_frees_leases_without_extension_reset(release_path:
         await asyncio.wait_for(first_server_task, 1.0)
 
         second_server_task = await asyncio.wait_for(_connect_over_socketpair(server, second), 1.0)
-        await _eventually(lambda: len(relay.requests) == 3)
+        await _eventually(lambda: not server._leases)
 
         assert second.broker_connected
-        assert server._leases == {}
-        assert relay.requests == [
-            ("tabs.remove", {"tabId": 71}),
-            ("debugger.detach", {"tabId": 72}),
-            ("debugger.detach", {"tabId": 73}),
-        ]
+        expected = [("debugger.detach", {"tabId": 72}), ("debugger.detach", {"tabId": 73})]
+        if release_path != "scope_removal":
+            expected.insert(0, ("tabs.remove", {"tabId": 71}))
+        assert sorted(relay.requests, key=lambda entry: entry[1]["tabId"]) == expected
         assert len(relay.reset_frames) == reset_count
         assert relay.extension.reset_sweep_count == sweep_count
     finally:
@@ -1716,7 +1911,11 @@ async def test_reset_send_deadline_surfaces_structured_timeout(
 
 
 @pytest.mark.asyncio
-async def test_owner_release_allows_reenrollment_while_timed_out_request_awaits_terminal() -> None:
+@pytest.mark.parametrize("pending_op", ["tabs.activate", "debugger.detach"])
+async def test_owner_release_allows_reenrollment_while_timed_out_request_awaits_terminal(
+    pending_op: str, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A timeout must not let disconnect cleanup close a tab before a late handback response."""
     server = BrowserExtensionBrokerServer(19777, base_dir=_test_broker_base_dir(), time_source=_frozen_broker_clock)
     relay = ExtensionRelayServer(
         "extension-secret",
@@ -1731,7 +1930,7 @@ async def test_owner_release_allows_reenrollment_while_timed_out_request_awaits_
     relay._websocket = websocket  # type: ignore[assignment]
     relay.extension_protocol_version = 2
     server._relay = relay
-    await websocket.send_hello()
+    await websocket.send_hello(version="0.2.11")
     await _eventually(lambda: not server._extension_reset_quarantined)
     relay.scoped_tabs = [{"tabId": 7}]
     first = BrokerClient(19777, _ignore_event, base_dir=_test_broker_base_dir(), auto_spawn=False)
@@ -1739,8 +1938,48 @@ async def test_owner_release_allows_reenrollment_while_timed_out_request_awaits_
     first_server_task = await _connect_over_socketpair(server, first)
     sweep_count = extension.reset_sweep_count
 
-    with pytest.raises(ExtensionRequestError, match="timed out"):
-        await first.request("tabs.activate", {"tabId": 7}, timeout=0.1)
+    if pending_op == "debugger.detach":
+        monkeypatch.setattr(broker_server_module, "MAX_REQUESTS_PER_TAB", 1)
+        assert first._client_id is not None
+        lease = await server._grant_lease(7, first._client_id, origin="created")
+        operator = BrokerClient(19777, _ignore_event, base_dir=_test_broker_base_dir(), auto_spawn=False, operator=True)
+        operator_task = await _connect_over_socketpair(server, operator)
+        try:
+            handback = asyncio.create_task(operator.handback_tab(7))
+            await _eventually(lambda: relay.pending_request_count == 1)
+            detach = websocket.frames[-1]
+            assert (detach["op"], detach["args"]) == ("debugger.detach", {"tabId": 7})
+            await websocket._send_to_relay(
+                {
+                    "v": 2,
+                    "type": "response",
+                    "id": detach["id"],
+                    "ok": False,
+                    "error": {"code": "CDP_ERROR", "message": "Detach failed"},
+                }
+            )
+            with pytest.raises(ExtensionRequestError, match="CDP_ERROR"):
+                await handback
+            activation = asyncio.create_task(first.request("tabs.activate", {"tabId": 7}, timeout=1.0))
+            await _eventually(lambda: relay.pending_request_count == 1 or activation.done())
+            assert not activation.done(), activation.exception()
+            activate = websocket.frames[-1]
+            assert (activate["op"], activate["args"]) == ("tabs.activate", {"tabId": 7})
+            await websocket._send_to_relay({"v": 2, "type": "response", "id": activate["id"], "ok": True, "result": {}})
+            assert await asyncio.wait_for(activation, 1.0) == {}
+            assert server._leases[7] is lease
+            websocket.frames.clear()
+
+            monkeypatch.setattr(broker_server_module, "HANDBACK_TIMEOUT_SECONDS", 0.1)
+            with pytest.raises((BrowserExtensionBrokerError, ExtensionRequestError), match="timed out"):
+                await operator.handback_tab(7)
+            await _eventually(lambda: not server._forwarded_tasks)
+        finally:
+            await operator.stop()
+            await asyncio.wait_for(operator_task, 1.0)
+    else:
+        with pytest.raises(ExtensionRequestError, match="timed out"):
+            await first.request("tabs.activate", {"tabId": 7}, timeout=0.1)
     assert relay.pending_request_count == 1
     await first.stop()
     await asyncio.wait_for(first_server_task, 1.0)
@@ -1751,19 +1990,19 @@ async def test_owner_release_allows_reenrollment_while_timed_out_request_awaits_
     # The released tab stays fenced while the departed owner's request awaits terminal:
     # no cleanup frame has been sent and a successor cannot claim it yet.
     request_frames = [frame for frame in websocket.frames if frame.get("type") == "request"]
-    assert [frame["op"] for frame in request_frames] == ["tabs.activate"]
+    assert [frame["op"] for frame in request_frames] == [pending_op]
     with pytest.raises(BrowserExtensionBrokerError) as claim_error:
         await second.request("debugger.send", {"tabId": 7, "method": "Runtime.evaluate"}, timeout=1.0)
     assert claim_error.value.code == "LEASE_HELD"
     assert extension.reset_sweep_count == sweep_count
 
-    # The extension answers the stale request; only then does the drain send cleanup.
-    await websocket._send_to_relay(
-        {"v": 2, "type": "response", "id": request_frames[0]["id"], "ok": True, "result": {}}
-    )
-    await _eventually(lambda: len([frame for frame in websocket.frames if frame.get("type") == "request"]) == 2)
-    request_frames = [frame for frame in websocket.frames if frame.get("type") == "request"]
-    assert [frame["op"] for frame in request_frames] == ["tabs.activate", "debugger.detach"]
+    if pending_op == "tabs.activate":
+        await websocket._send_to_relay(
+            {"v": 2, "type": "response", "id": request_frames[0]["id"], "ok": True, "result": {}}
+        )
+        await _eventually(lambda: len([frame for frame in websocket.frames if frame.get("type") == "request"]) == 2)
+        request_frames = [frame for frame in websocket.frames if frame.get("type") == "request"]
+        assert [frame["op"] for frame in request_frames] == ["tabs.activate", "debugger.detach"]
     await websocket._send_to_relay(
         {
             "v": 2,
@@ -1773,10 +2012,11 @@ async def test_owner_release_allows_reenrollment_while_timed_out_request_awaits_
         }
     )
     await websocket._send_to_relay(
-        {"v": 2, "type": "response", "id": request_frames[1]["id"], "ok": True, "result": {}}
+        {"v": 2, "type": "response", "id": request_frames[-1]["id"], "ok": True, "result": {}}
     )
     await _eventually(lambda: relay.pending_request_count == 0)
     await _eventually(lambda: 7 not in server._leases)
+    assert 7 not in server._tab_request_counts
 
     relay.scoped_tabs = [{"tabId": 7}]
     await websocket._send_to_relay(
@@ -1789,12 +2029,10 @@ async def test_owner_release_allows_reenrollment_while_timed_out_request_awaits_
     )
     # With the drain complete the successor can claim the freed tab.
     claim_task = asyncio.create_task(second.request("tabs.activate", {"tabId": 7}, timeout=1.0))
-    await _eventually(lambda: len([frame for frame in websocket.frames if frame.get("type") == "request"]) == 3)
-    request_frames = [frame for frame in websocket.frames if frame.get("type") == "request"]
-    assert request_frames[2]["op"] == "tabs.activate"
-    await websocket._send_to_relay(
-        {"v": 2, "type": "response", "id": request_frames[2]["id"], "ok": True, "result": {}}
-    )
+    await _eventually(lambda: len([f for f in websocket.frames if f.get("type") == "request"]) > len(request_frames))
+    sent = [frame for frame in websocket.frames if frame.get("type") == "request"]
+    assert [frame["op"] for frame in sent[len(request_frames) :]] == ["tabs.activate"]
+    await websocket._send_to_relay({"v": 2, "type": "response", "id": sent[-1]["id"], "ok": True, "result": {}})
     assert await asyncio.wait_for(claim_task, 1.0) == {}
 
     await second.stop()
@@ -2439,12 +2677,14 @@ async def test_legacy_scope_additions_stay_globally_fenced_while_create_is_pendi
 
 
 @pytest.mark.asyncio
-async def test_popup_from_draining_opener_stays_fenced_until_closed() -> None:
+async def test_client_release_closes_created_tab_and_detaches_live_and_late_popups() -> None:
+    """Client release used to close a tab the user opened from a controlled tab."""
     server = BrowserExtensionBrokerServer(19777, base_dir=_test_broker_base_dir())
     relay = FakeRelay("extension-secret", 19777, server._handle_extension_event, server._handle_disconnect)
     original_request = relay.request
-    remove_started = asyncio.Event()
     finish_remove = asyncio.Event()
+    detach_started = asyncio.Event()
+    finish_detach = asyncio.Event()
 
     async def controlled_cleanup(
         op: str,
@@ -2455,14 +2695,10 @@ async def test_popup_from_draining_opener_stays_fenced_until_closed() -> None:
         on_registered: Callable[[], None] | None = None,
         on_terminal: Callable[[], None] | None = None,
     ) -> dict:
-        if op == "tabs.remove" and args.get("tabId") == 8:
-            relay.requests.append((op, dict(args)))
-            remove_started.set()
-            await finish_remove.wait()
-            relay.scoped_tabs = [tab for tab in relay.scoped_tabs if tab.get("tabId") != 8]
-            await server._handle_extension_event("scope.tabRemoved", {"tabId": 8, "reason": "closed"})
-            return {}
-        return await original_request(
+        if op == "debugger.detach" and args.get("tabId") == 8:
+            detach_started.set()
+            await finish_detach.wait()
+        result = await original_request(
             op,
             args,
             timeout,
@@ -2470,6 +2706,14 @@ async def test_popup_from_draining_opener_stays_fenced_until_closed() -> None:
             on_registered=on_registered,
             on_terminal=on_terminal,
         )
+        if op == "tabs.create":
+            relay.scoped_tabs = [*relay.scoped_tabs, {"tabId": 7}]
+            return {"tabId": 7}
+        if op == "tabs.remove" and args.get("tabId") == 7:
+            await finish_remove.wait()
+            relay.scoped_tabs = [tab for tab in relay.scoped_tabs if tab.get("tabId") != 7]
+            await server._handle_extension_event("scope.tabRemoved", {"tabId": 7, "reason": "closed"})
+        return result
 
     relay.request = controlled_cleanup  # type: ignore[method-assign]
     server._relay = relay
@@ -2479,33 +2723,44 @@ async def test_popup_from_draining_opener_stays_fenced_until_closed() -> None:
     second_server_task = await _connect_over_socketpair(server, second)
     first_client_id = first._client_id
     assert first_client_id is not None
-    relay.scoped_tabs = [
-        {"tabId": 7, "url": "https://opener.example.test", "title": "Opener"},
-        {"tabId": 8, "url": "https://popup.example.test", "title": "Popup"},
-    ]
-    opener = await server._grant_lease(7, first_client_id, origin="created")
-    opener.draining = True
     try:
+        assert await first.request("tabs.create", {"url": "about:blank"}) == {"tabId": 7}
+        assert server._leases[7].to_json()["origin"] == "created"
+        relay.scoped_tabs = [*relay.scoped_tabs, {"tabId": 9}]
+        await server._handle_extension_event("tabs.created", {"tabId": 9, "openerTabId": 7, "url": "about:blank"})
+        assert server._leases[9].client_id == first_client_id
+        assert server._leases[9].to_json()["origin"] == "opened"
+        assert not server._leases[9].draining
+
+        await first.stop()
+        await _eventually(lambda: ("tabs.remove", {"tabId": 7}) in relay.requests)
+        assert server._leases[7].draining
+        relay.scoped_tabs = [*relay.scoped_tabs, {"tabId": 8}]
         await server._handle_extension_event(
             "tabs.created",
-            {"tabId": 8, "openerTabId": 7, "url": "https://popup.example.test"},
+            {"tabId": 8, "openerTabId": 7, "url": "about:blank"},
         )
-        await asyncio.wait_for(remove_started.wait(), 1.0)
+        await _eventually(lambda: detach_started.is_set() or ("tabs.remove", {"tabId": 8}) in relay.requests)
+        assert ("tabs.remove", {"tabId": 8}) not in relay.requests
 
         popup = server._leases[8]
         assert popup.client_id == first_client_id
-        assert popup.origin == "created"
+        assert popup.to_json()["origin"] == "opened"
         assert popup.draining
         with pytest.raises(BrowserExtensionBrokerError) as claim_error:
             await second.request("tabs.activate", {"tabId": 8})
         assert claim_error.value.code == "LEASE_HELD"
 
         finish_remove.set()
-        await _eventually(lambda: 8 not in server._leases)
-        assert ("tabs.remove", {"tabId": 8}) in relay.requests
+        finish_detach.set()
+        await _eventually(lambda: not server._leases)
+        assert ("tabs.remove", {"tabId": 7}) in relay.requests
+        for tab_id in (8, 9):
+            assert ("debugger.detach", {"tabId": tab_id}) in relay.requests
+            assert ("tabs.remove", {"tabId": tab_id}) not in relay.requests
     finally:
         finish_remove.set()
-        await server._free_lease(7)
+        finish_detach.set()
         await second.stop()
         await first.stop()
         await asyncio.wait_for(second_server_task, 1.0)

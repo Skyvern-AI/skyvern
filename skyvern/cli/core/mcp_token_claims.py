@@ -4,10 +4,10 @@ from fastapi import HTTPException
 
 
 class MCPOrgRoleRequiredError(HTTPException):
-    """Raised when an organization session has no supported MCP sign-in role."""
+    """Raised when a session may not sign in to MCP, so no caller goes on to hand out another key."""
 
-    def __init__(self) -> None:
-        super().__init__(status_code=403, detail="MCP sign-in requires an organization Admin or Member role.")
+    def __init__(self, detail: str = "MCP sign-in requires an organization Admin or Member role.") -> None:
+        super().__init__(status_code=403, detail=detail)
 
 
 def get_token_org_id(payload: dict[str, object]) -> str | None:

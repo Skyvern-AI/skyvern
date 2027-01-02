@@ -24,12 +24,41 @@ class CodeBlockYaml(UniversalBaseModel):
     ignore_workflow_system_prompt: typing.Optional[bool] = None
     next_loop_on_failure: typing.Optional[bool] = None
     code: str
+    error_code_mapping: typing.Optional[typing.Dict[str, typing.Optional[str]]] = pydantic.Field(default=None)
+    """
+    Maps each error code to the condition it reports. Raising ErrorCode("<code>", "<reason>") with a listed code ends the block terminated, and the run too unless the block continues on failure, with the code as the failure reason; an unlisted code or any other exception the code raises ends it failed. None of these starts AI fallback. With AI fallback on, a browser action that fails uncaught in a block with a prompt does: AI takes over the page and tries to finish that goal, except in test runs from the editor or Ember
+    """
+
     parameter_keys: typing.Optional[typing.List[str]] = None
-    prompt: typing.Optional[str] = None
+    prompt: typing.Optional[str] = pydantic.Field(default=None)
+    """
+    Give every code block a `prompt`: its plain-language goal and any point where it must stop, shown as the block's Goal in the editor. With AI fallback on, when a browser action in the code fails uncaught, an AI agent takes over on the live page and follows it; without it, AI fallback cannot start and the block fails. Test runs from the editor or Ember never start AI fallback
+    """
+
     steps: typing.Optional[typing.List[CodeBlockStepYaml]] = None
     data_schema: typing.Optional[CodeBlockYamlDataSchema] = pydantic.Field(default=None)
     """
     JSON schema of the object this block's return produces; keys match the return keys; null when the block returns nothing
+    """
+
+    user_owned_goal: typing.Optional[bool] = pydantic.Field(default=None)
+    """
+    True when a person wrote this block's Goal, so Ember regenerations keep their text. Set by the editor or the workflow API; a value Ember submits is ignored in favour of the stored one
+    """
+
+    goal_needs_regeneration: typing.Optional[bool] = pydantic.Field(default=None)
+    """
+    True when a person edited the Goal and the code has not been rebuilt from it yet. Set by the editor or the workflow API; a value Ember submits is ignored in favour of the stored one
+    """
+
+    code_edited_by_hand: typing.Optional[bool] = pydantic.Field(default=None)
+    """
+    True when a person edited this block's code in the editor's code field since the Goal was last confirmed, so the Goal may no longer describe the code. Set by the editor; a value Ember submits is ignored in favour of the stored one
+    """
+
+    waits_for_page: typing.Optional[bool] = pydantic.Field(default=None)
+    """
+    True when this block's code waits until the page has loaded before it reads the page or acts on it: up to 5 seconds after the page last changed, at most 30 seconds in one call. Set by Ember on code that it writes; a value Ember submits is ignored
     """
 
     totp_verification_url: typing.Optional[str] = pydantic.Field(default=None)

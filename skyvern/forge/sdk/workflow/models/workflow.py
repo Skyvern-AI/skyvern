@@ -18,6 +18,7 @@ from pydantic import (
 from pydantic.json_schema import SkipJsonSchema
 from typing_extensions import Self, deprecated
 
+from skyvern.forge.failure_classifier import customer_failure_category
 from skyvern.forge.sdk.db.enums import (
     BrowserSeedSource,
     WorkflowBuildSource,
@@ -25,7 +26,6 @@ from skyvern.forge.sdk.db.enums import (
     WorkflowRunTriggerType,
 )
 from skyvern.forge.sdk.schemas.files import FileInfo
-from skyvern.forge.sdk.schemas.har_evidence import without_final_har_user_match
 from skyvern.forge.sdk.schemas.task_v2 import TaskV2
 from skyvern.forge.sdk.workflow.exceptions import (
     InvalidFinallyBlockLabel,
@@ -255,7 +255,7 @@ def viewer_saved_workflow(requested_by: str | None, edited_for: str | None, edit
 
 
 class CodeBlockWarning(BaseModel):
-    """A non-blocking notice about one code block, returned by a draft check or a save."""
+    """A non-blocking notice about one block or field, returned by a draft check or a save."""
 
     block_label: str | None = None
     path: str
@@ -428,6 +428,14 @@ class Workflow(BaseModel):
         return None
 
 
+def add_save_notices(workflow: Workflow, warnings: list[CodeBlockWarning]) -> Workflow:
+    """A copy carrying these notices after the ones it already has."""
+    if not warnings:
+        return workflow
+    notices = [*(workflow.code_block_warnings or []), *(warning.model_dump() for warning in warnings)]
+    return workflow.model_copy(update={"code_block_warnings": notices})
+
+
 class WorkflowRun(BaseModel):
     workflow_run_id: str
     workflow_id: str
@@ -469,6 +477,9 @@ class WorkflowRun(BaseModel):
     totp_verification_url: str | None = None
     totp_identifier: str | None = None
     otp_request_id: str | None = Field(default=None, exclude=True)
+    waiting_for_verification_code: bool = Field(default=False, exclude=True)
+    verification_code_identifier: str | None = Field(default=None, exclude=True)
+    verification_code_polling_started_at: datetime | None = Field(default=None, exclude=True)
     failure_reason: str | None = None
     failure_category: list[dict[str, Any]] | None = None
     retried_from_workflow_run_id: str | None = None
@@ -540,11 +551,11 @@ class WorkflowRun(BaseModel):
             started_at=self.started_at,
         )
 
-    # Every JSON payload of a run (list and detail routes, webhooks) omits the final match's bookkeeping; in-process
-    # readers keep the raw carrier, which the errors[] projection reads.
+    # Every JSON payload of a run (list and detail routes, webhooks) omits bookkeeping and retracted guesses; in-process
+    # readers keep the raw list, which the errors[] projection reads.
     @field_serializer("failure_category", when_used="json")
     def _public_failure_category(self, categories: list[dict[str, Any]] | None) -> list[dict[str, Any]] | None:
-        return without_final_har_user_match(categories)
+        return customer_failure_category(categories)
 
     queued_at: datetime | None = None
     started_at: datetime | None = None
@@ -724,6 +735,10 @@ class WorkflowRunResponseBase(BaseModel):
     webhook_failure_reason: str | None = None
     totp_verification_url: str | None = None
     totp_identifier: str | None = None
+    # Only for the app's run page, and only while the run waits, so webhooks and other answers stay as they are.
+    waiting_for_verification_code: bool = Field(default=False, exclude_if=lambda waiting: not waiting)
+    verification_code_identifier: str | None = Field(default=None, exclude_if=lambda value: value is None)
+    verification_code_polling_started_at: datetime | None = Field(default=None, exclude_if=lambda value: value is None)
     extra_http_headers: dict[str, str] | None = None
     cdp_connect_headers: dict[str, str] | None = None
     queued_at: datetime | None = None
@@ -800,3 +815,5 @@ class WorkflowRunStartedBy(BaseModel):
 class WorkflowRunWithWorkflowResponse(WorkflowRunResponseBase):
     workflow: Workflow
     started_by: WorkflowRunStartedBy | None = Field(default=None, exclude_if=lambda value: value is None)
+    # An agent above this run has an input marked redacted or secret, or it is not known whether one has.
+    marked_input_above: bool = True

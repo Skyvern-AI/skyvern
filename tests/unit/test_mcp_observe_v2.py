@@ -41,7 +41,7 @@ def _tool_payload(tool: Any) -> dict[str, Any]:
         "name": tool.name,
         "description": tool.description,
         "inputSchema": tool.parameters,
-        "annotations": tool.annotations.model_dump(mode="json") if tool.annotations else None,
+        "annotations": tool.annotations.model_dump(mode="json", by_alias=True) if tool.annotations else None,
     }
 
 

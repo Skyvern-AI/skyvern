@@ -28,6 +28,7 @@ from skyvern.core.script_generations.skyvern_page_ai import SkyvernPageAi
 from skyvern.errors.errors import UserDefinedError, filter_to_user_defined_codes
 from skyvern.exceptions import (
     BROWSER_CONNECTION_LOST_ERROR_CODE,
+    BlockedHost,
     BrowserSessionSwitchNotAllowed,
     IllegitCompleteScriptTermination,
     MissingBrowserState,
@@ -41,6 +42,7 @@ from skyvern.forge.sdk.api.files import (
     get_path_for_workflow_download_directory,
     list_files_in_directory,
     resolve_run_download_id,
+    wait_for_pending_renames,
 )
 from skyvern.forge.sdk.api.llm.api_handler_factory import get_org_aware_secondary_llm_api_handler
 from skyvern.forge.sdk.artifact.models import ArtifactType
@@ -53,9 +55,11 @@ from skyvern.forge.sdk.schemas.totp_codes import OTPType
 from skyvern.forge.sdk.services.credentials import generate_totp_code
 from skyvern.schemas.steps import AgentStepOutput
 from skyvern.services.otp_service import MAGIC_LINK_ANCHOR_GRACE, poll_otp_value
+from skyvern.services.otp_site_check import read_page_url
 from skyvern.utils.contained_effects import contained_effect
 from skyvern.utils.secret_redaction import redact_secrets_from_text
 from skyvern.utils.url_validators import validate_fetch_url
+from skyvern.webeye import certificate_retry
 from skyvern.webeye.actions.action_types import ActionType
 from skyvern.webeye.actions.actions import (
     Action,
@@ -79,9 +83,17 @@ from skyvern.webeye.actions.responses import ActionFailure, ActionResult, Action
 from skyvern.webeye.browser_artifacts import DownloadBinding
 from skyvern.webeye.browser_engine import BrowserEngineSelection
 from skyvern.webeye.browser_state import BrowserState, get_browser_connection_loss, raise_if_browser_connection_lost
-from skyvern.webeye.navigation import default_navigation_settle, navigate_with_retry, redact_url_secrets
+from skyvern.webeye.native_downloads import new_downloads
+from skyvern.webeye.navigation import (
+    default_navigation_settle,
+    explain_refused_redirect,
+    navigate_with_retry,
+    redact_url_secrets,
+    revalidate_redirect_chain,
+)
 from skyvern.webeye.redacted_screen_mask import cover_opened_redacted_values
 from skyvern.webeye.scraper.scraped_page import ScrapedPage
+from skyvern.webeye.typed_logins import record_typed_login
 from skyvern.webeye.utils.challenge_solve_record import calling_solve_client
 from skyvern.webeye.utils.page import SkyvernFrame
 
@@ -89,6 +101,7 @@ LOG = structlog.get_logger()
 
 action_wrap = SkyvernPage.action_wrap
 
+_TAB_TO_FRONT_TIMEOUT_SECONDS = 2
 _SCRIPT_SCRAPED_PAGES: weakref.WeakKeyDictionary[object, ScrapedPage] = weakref.WeakKeyDictionary()
 
 
@@ -98,6 +111,24 @@ def _get_scraped_page(page: object) -> ScrapedPage:
 
 def _set_scraped_page(page: object, scraped_page: ScrapedPage) -> None:
     _SCRIPT_SCRAPED_PAGES[page] = scraped_page
+
+
+async def _work_in_named_tab(browser_state: BrowserState, context: skyvern_context.SkyvernContext) -> None:
+    """Keep an inline action in the tab at the address that its request names, else in the working page."""
+    page = await browser_state.get_working_page(prune_excess_pages=False)
+    if page is None:
+        return
+    tabs = await browser_state.list_valid_pages(max_pages=0)
+    if page.url != context.inline_action_url:
+        page = next((tab for tab in reversed(tabs) if tab.url == context.inline_action_url), page)
+    context.inline_action_page = page
+    if len(tabs) > 1 and not context.inline_action_keeps_front:
+        # Chrome draws only the tab in front: a screenshot of any other one waits until it times out.
+        try:
+            async with asyncio.timeout(_TAB_TO_FRONT_TIMEOUT_SECONDS):
+                await page.bring_to_front()
+        except Exception:
+            LOG.debug("Failed to bring the named tab to front", exc_info=True)
 
 
 def _redact_termination_payload(
@@ -249,6 +280,9 @@ class ScriptSkyvernPage(SkyvernPage):
     ) -> ScrapedPage:
         # initialize browser state
         browser_state = await cls._get_or_create_browser_state(browser_session_id=browser_session_id, url=url)
+        context = skyvern_context.current()
+        if context is not None and context.inline_action_url:
+            await _work_in_named_tab(browser_state, context)
         return await browser_state.scrape_website(
             url="",
             cleanup_element_tree=app.AGENT_FUNCTION.cleanup_element_tree_factory(
@@ -443,6 +477,7 @@ class ScriptSkyvernPage(SkyvernPage):
                             browser_session_id=context.browser_session_id,
                             attempt_started_at=attempt_started_at,
                         )
+                        await wait_for_pending_renames(download_dir)
                         files_after = (
                             list_files_in_directory(download_dir, attempt_started_at=attempt_started_at)
                             if local_files_before is not None
@@ -453,8 +488,8 @@ class ScriptSkyvernPage(SkyvernPage):
                         )
                         files_after += session_files_after or []
 
-                        new_file_paths = set(files_after) - set(
-                            (local_files_before or []) + (session_files_before or [])
+                        new_file_paths = new_downloads(
+                            files_after, (local_files_before or []) + (session_files_before or [])
                         )
                         if new_file_paths:
                             download_triggered = True
@@ -999,6 +1034,8 @@ class ScriptSkyvernPage(SkyvernPage):
                     totp_verification_url=totp_url,
                     totp_identifier=totp_identifier,
                     expected_otp_type=OTPType.TOTP,
+                    page_url=read_page_url(self.page),
+                    otp_caller="cached_script",
                 )
                 if totp_value:
                     # use the totp verification code
@@ -1141,6 +1178,9 @@ class ScriptSkyvernPage(SkyvernPage):
         if not totp_code:
             totp_code = await self.get_actual_value(raw_value, totp_identifier, totp_url)
 
+        if digit_index == 0 and totp_code:
+            record_typed_login(self._working_frame or self.page, totp_code)
+
         # Return the specific digit
         if digit_index < len(totp_code):
             return ResolvedSensitiveValue(totp_code[digit_index])
@@ -1181,7 +1221,13 @@ class ScriptSkyvernPage(SkyvernPage):
                 )
                 break
             try:
-                await self.page.goto(url, timeout=timeout, **kwargs)
+                response = await explain_refused_redirect(
+                    certificate_retry.goto(self.page, url, place="script", timeout=timeout, **kwargs),
+                    validate_fetch_url,
+                    self.page,
+                )
+                if settings.ENABLE_URL_VALIDATION:
+                    await revalidate_redirect_chain(response, validate_fetch_url, self.page.goto)
                 await _get_scraped_page(self)._browser_state.record_navigation_result(None, url=url)
                 if is_script_mode:
                     LOG.debug("Page loaded")
@@ -1189,7 +1235,9 @@ class ScriptSkyvernPage(SkyvernPage):
             except Exception as e:
                 last_error = e
                 if (
-                    attempt >= max_retries - 1
+                    isinstance(e, BlockedHost)
+                    or certificate_retry.refused_alike(self.page)
+                    or attempt >= max_retries - 1
                     or get_browser_connection_loss(_get_scraped_page(self)._browser_state) is not None
                 ):
                     break
@@ -1266,7 +1314,7 @@ class ScriptSkyvernPage(SkyvernPage):
             settle=default_navigation_settle,
             log_url=redact_url_secrets(polled.value),
             stop_retrying=lambda: get_browser_connection_loss(_get_scraped_page(self)._browser_state) is not None,
-            browser_context=getattr(self.page, "context", None),
+            page=self.page,
         )
 
     @action_wrap(ActionType.SOLVE_CAPTCHA)

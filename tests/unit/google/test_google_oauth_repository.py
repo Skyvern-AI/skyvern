@@ -1,4 +1,5 @@
 import datetime
+from collections.abc import Callable
 from types import SimpleNamespace
 from unittest.mock import AsyncMock
 from urllib.parse import parse_qs, urlparse
@@ -1268,6 +1269,7 @@ async def test_new_connection_asks_for_its_profile_and_records_the_verified_acco
 
     stored = await _stored_connection(engine, credential.id)
     assert requested == asked
+    assert stored.credential_name == credential.credential_name == "Sender"
     assert credential.gmail_send_ready is gmail_send_ready
     assert (GMAIL_READONLY_SCOPE in credential.scopes_granted) == (scope_profile == "gmail_read_send")
     assert (stored.email_address, stored.google_subject) == ("sender@example.test", "subject-1")
@@ -1870,16 +1872,27 @@ async def test_set_account_reconnect_without_an_id_token_leaves_the_connection_u
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("address", "expected"),
+    [
+        ("sender@example.test", "Sender"),
+        ("claims.team@example.test", "Claims Team"),
+        ("_billing..ops-_desk+2@example.test", "Billing Ops Desk+2"),
+        ("---_@example.test", "---_"),
+    ],
+)
 async def test_new_sheets_connection_records_its_account_so_it_can_be_reconnected(
-    gmail_send_oauth: SimpleNamespace, engine: AsyncEngine
+    gmail_send_oauth: SimpleNamespace, engine: AsyncEngine, address: str, expected: str
 ) -> None:
+    gmail_send_oauth.claims["email"] = address
     sheets_scopes = list(google_oauth_service.GOOGLE_SHEETS_SCOPES)
     state, requested = await _start_consent(scope_profile="google_sheets")
     credential = await _finish_consent(gmail_send_oauth, state, [*sheets_scopes, "openid", "email"])
 
     stored = await _stored_connection(engine, credential.id)
     assert requested == [*sheets_scopes, "openid", "email"]
-    assert (stored.email_address, stored.google_subject) == ("sender@example.test", "subject-1")
+    assert (stored.email_address, stored.google_subject) == (address, "subject-1")
+    assert stored.credential_name == credential.credential_name == expected
 
 
 @pytest.mark.asyncio
@@ -1938,6 +1951,39 @@ async def test_gmail_send_authorization_asks_for_a_reconnect_only_when_reconnect
 
     assert (authorization.status.value, authorization.access_token) == (expected, None)
     assert (await _stored_connection(engine)).state == state_after
+
+
+@pytest.mark.asyncio
+async def test_disconnect_revokes_at_google_only_with_the_last_connection_to_the_account(
+    monkeypatch: pytest.MonkeyPatch,
+    repo: GoogleOAuthRepository,
+    engine: AsyncEngine,
+    gmail_send_oauth: SimpleNamespace,
+    mock_sheets_transport: Callable[[Callable[[httpx.Request], httpx.Response]], None],
+) -> None:
+    """Disconnecting one connection ended Google's access for every other connection to the same account."""
+    connections = GoogleOAuthCredentialModel.__table__
+    for credential_id in ("goac_drive", "goac_gmail"):
+        await _seed_active_credential(repo, credential_id, f"nonce-{credential_id}", client_id="123-web")
+    async with engine.begin() as conn:
+        await conn.execute(update(connections).values(google_subject="subject-1"))
+        await conn.execute(
+            update(connections).where(connections.c.id == "goac_gmail").values(organization_id="o_other")
+        )
+    revoked_at_google: list[str] = []
+
+    def google(request: httpx.Request) -> httpx.Response:
+        revoked_at_google.extend(parse_qs(request.content.decode())["token"])
+        return httpx.Response(200)
+
+    mock_sheets_transport(google)
+    monkeypatch.setattr(google_oauth_service.encryptor.decrypt, "side_effect", lambda ciphertext, _method: ciphertext)
+
+    assert await google_oauth_service.revoke_credential("o_test", "goac_drive")
+    assert revoked_at_google == []
+
+    assert await google_oauth_service.revoke_credential("o_other", "goac_gmail")
+    assert revoked_at_google == ["cipher-goac_gmail"]
 
 
 @pytest.mark.asyncio

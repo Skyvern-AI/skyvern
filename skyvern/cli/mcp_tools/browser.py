@@ -20,6 +20,7 @@ import structlog
 from playwright.async_api import FilePayload
 from playwright.async_api import TimeoutError as PlaywrightTimeoutError
 from pydantic import Field
+from pydantic_core import to_jsonable_python
 
 from skyvern.cli.core.action_log import enqueue_action_event
 from skyvern.cli.core.browser_ops import (
@@ -81,6 +82,7 @@ from skyvern.cli.core.js_dispatch import (
     unwrap_caller_js_error,
     without_navigation_recovery,
 )
+from skyvern.cli.core.localhost import is_localhost_url
 from skyvern.cli.core.page_change import is_page_change_error
 from skyvern.cli.core.perception_telemetry import PerceptionSnapshotCategory, track_perception_snapshot
 from skyvern.cli.core.session_manager import ObserveV2State, get_observe_v2_state, is_stateless_http_mode
@@ -100,7 +102,7 @@ from skyvern.schemas.run_blocks import CredentialType
 from skyvern.utils.typed_value_policy import typed_text_looks_secret
 from skyvern.utils.url_validators import redacted_url_origin, strip_query_params, validate_fetch_url
 from skyvern.webeye.actions.handler_utils import strategy_aware_input
-from skyvern.webeye.actions.key_names import normalize_key_chord
+from skyvern.webeye.actions.key_names import key_writes_character, normalize_key_chord, split_key_chord
 from skyvern.webeye.browser_health import BrowserOperation, frame_kind_of
 from skyvern.webeye.navigation import reported_nav_error_code
 from skyvern.webeye.utils.page import SkyvernFrame
@@ -132,7 +134,6 @@ from ._element_state import (
     make_direct_action_error,
     resolve_action_timeout_ms,
 )
-from ._localhost import is_localhost_url
 from ._read_retry import retry_read_on_page_change
 from ._session import (
     BrowserNotAvailableError,
@@ -148,6 +149,7 @@ from ._session import (
     page_ref_key,
     replace_session_ref_map,
     session_ref_generation,
+    start_next_run_in,
 )
 from .response import EXTRACTION_DEFAULT_VERBOSITY, truncate_response_bytes
 
@@ -243,7 +245,7 @@ def _replayable_select_value(value: str | None) -> bool:
 
 
 def _replayable_press_key(key: str) -> bool:
-    return len(key.rsplit("+", 1)[-1]) > 1
+    return len(split_key_chord(key)[-1]) > 1 and not key_writes_character(key)
 
 
 def _record_trajectory_entry(
@@ -1753,6 +1755,8 @@ async def skyvern_screenshot(
         mime="image/png",
         session_id=ctx.session_id,
     )
+    path = artifact.path if artifact else None
+    artifacts = [artifact] if artifact else None
 
     viewport = (
         {"viewport": {"width": result.viewport_css_px[0], "height": result.viewport_css_px[1]}}
@@ -1765,7 +1769,7 @@ async def skyvern_screenshot(
             "skyvern_screenshot",
             browser_context=ctx,
             data={
-                "path": artifact.path,
+                "path": path,
                 "inline": True,
                 "data": data_b64,
                 "mime": "image/png",
@@ -1773,7 +1777,7 @@ async def skyvern_screenshot(
                 "sdk_equivalent": "await page.screenshot()",
                 **viewport,
             },
-            artifacts=[artifact],
+            artifacts=artifacts,
             timing_ms=timer.timing_ms,
             warnings=["Inline mode increases token usage"],
         )
@@ -1781,9 +1785,12 @@ async def skyvern_screenshot(
     return action_result(
         "skyvern_screenshot",
         browser_context=ctx,
-        data={"path": artifact.path, "sdk_equivalent": "await page.screenshot(path='screenshot.png')", **viewport},
-        artifacts=[artifact],
+        data={"path": path, "sdk_equivalent": "await page.screenshot(path='screenshot.png')", **viewport},
+        artifacts=artifacts,
         timing_ms=timer.timing_ms,
+        warnings=None
+        if artifact
+        else ["Skyvern stores no screenshots for this organization. Set inline=true to get the image."],
     )
 
 
@@ -2800,6 +2807,8 @@ async def skyvern_evaluate(
                 timeout_ms=DEFAULT_ACTION_TIMEOUT_MS,
                 deadline=deadline,
             )
+            # FastMCP refuses a whole result that holds NaN or Infinity, so they become null, as in JSON.stringify.
+            result = to_jsonable_python(result, inf_nan_mode="null")
             timer.mark("sdk")
         except Exception as e:
             if cancellation_pending():
@@ -3278,7 +3287,7 @@ async def skyvern_act(
                 browser_context=ctx,
                 timing_ms=timer.timing_ms,
                 error=make_error(
-                    ErrorCode.SDK_ERROR,
+                    ErrorCode.ACTION_FAILED,
                     exception_message(e),
                     "Simplify the prompt or break the task into steps",
                     details=_exception_details(e),
@@ -3366,6 +3375,7 @@ async def skyvern_run_task(
 
     with Timer() as timer:
         try:
+            await start_next_run_in(page)
             response = await page.agent.run_task(
                 prompt=prompt,
                 url=url,
@@ -3447,7 +3457,7 @@ async def skyvern_login(
     totp_url: Annotated[str | None, Field(description="URL to fetch TOTP codes")] = None,
     timeout_seconds: Annotated[int, Field(description="Timeout in seconds (default 180)", ge=10, le=600)] = 180,
 ) -> dict[str, Any]:
-    """Log into a website using stored credentials. AI handles the full login flow including 2FA. Passwords never exposed.
+    """Log into a website using stored credentials, so nobody has to paste a password into the chat. AI handles the full login flow including 2FA.
     Create credentials via CLI: skyvern credentials add."""
     # Validate credential_type
     try:
@@ -3502,6 +3512,7 @@ async def skyvern_login(
 
     with Timer() as timer:
         try:
+            await start_next_run_in(page)
             # Dispatch per credential type to satisfy mypy's overloaded signatures
             if cred_type == CredentialType.skyvern:
                 assert credential_id is not None

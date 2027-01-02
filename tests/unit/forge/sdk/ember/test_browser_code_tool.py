@@ -33,6 +33,7 @@ from skyvern.forge.sdk.ember.browser_code_contract import (
     BrowserCodeSession,
     BrowserCodeSessionUnavailableError,
 )
+from skyvern.forge.sdk.ember.config import ALL_BLOCK_FAMILIES
 from skyvern.forge.sdk.ember.context import EmberContext
 from skyvern.forge.sdk.ember.enforcement import pending_screenshot_message
 from skyvern.forge.sdk.ember.runtime import (
@@ -91,6 +92,7 @@ async def test_the_code_tool_mode_decides_whether_it_joins_or_replaces_the_direc
                 supports_question_tool=True,
                 browser_code_available=mode != EmberBrowserCodeMode.OFF,
                 run_tools_available=True,
+                authoring_capability=ALL_BLOCK_FAMILIES,
             ),
             alias_map=aliases,
             overlays=overlays,
@@ -2146,8 +2148,11 @@ async def test_a_cancel_in_the_cell_frame_or_session_close_reports_the_finished_
 ) -> None:
     first_url = "https://fixture.test/first"
     first_ends_on = _ended_on(first_url)
+    challenge = {"status": "absent", "landed_on": "https://fixture.test/denied", "http_status": "403"}
+    solve = BrowserCodeOperation(operation="solve_captcha", selector=None, succeeded=True, challenge=challenge)
     first_cell = replace(
         _ended_cell(ok=False, url=first_url, session_alive=cancelled_in == "frame-capture"),
+        operations=(solve,),
         actions=(BrowserCodeOperation(operation="click", selector="#pay", succeeded=True),),
     )
     if cancelled_in == "frame-capture":
@@ -2174,7 +2179,7 @@ async def test_a_cancel_in_the_cell_frame_or_session_close_reports_the_finished_
 
     completed = result["previous_call_completed"]
     assert (completed["ok"], completed["error_code"], completed["current_url"]) == (False, "user_code_error", first_url)
-    assert completed["operations"] == []
+    assert completed["operations"] == [{"operation": "solve_captcha", "status": "ok", "challenge": challenge}]
     assert "previous_call_interrupted" not in result
 
 

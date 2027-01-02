@@ -27,6 +27,11 @@ from skyvern.utils.secret_redaction import redact_secrets_from_text
 
 LOG = structlog.get_logger()
 
+AGENT_FEEDBACK_SWITCHED_OFF = (
+    "Feedback reports are off for your organization, because we would save what you write. This report was not "
+    "stored. For help, write to support@skyvern.com."
+)
+
 
 async def _enforce_target_folder_access(
     target_type: RunFeedbackTargetType, target_id: str, organization_id: str, action: str
@@ -95,6 +100,9 @@ async def submit_run_feedback(
     current_org: Organization = Depends(org_auth_service.get_current_org),
 ) -> RunFeedback | None:
     organization_id = current_org.organization_id
+    keeps_reason = app.AGENT_FUNCTION.may_record_runs(organization_id)
+    if not keeps_reason:
+        request.reason = None
     # Submitting writes feedback and notifies people, so a folder viewer cannot do it.
     await _enforce_target_folder_access(request.target_type, request.target_id, organization_id, "workflow_run.update")
     context_id = await _resolve_target_context(request.target_type, request.target_id, organization_id)
@@ -118,6 +126,7 @@ async def submit_run_feedback(
             needs_support=request.needs_support,
             submitted_by=request.submitted_by,
         )
+        feedback.keeps_reason = keeps_reason
 
     # A re-save of the same state (a retried request, a double click) is not a new signal for sinks.
     if _is_unchanged(previous, request):
@@ -145,9 +154,12 @@ async def get_run_feedback(
     current_org: Organization = Depends(org_auth_service.get_current_org),
 ) -> RunFeedback | None:
     await _enforce_target_folder_access(target_type, target_id, current_org.organization_id, "workflow_run.read")
-    return await app.DATABASE.run_feedback.get_run_feedback(
+    feedback = await app.DATABASE.run_feedback.get_run_feedback(
         organization_id=current_org.organization_id, target_type=target_type, target_id=target_id
     )
+    if feedback is not None:
+        feedback.keeps_reason = app.AGENT_FUNCTION.may_record_runs(current_org.organization_id)
+    return feedback
 
 
 _PRIVATE_KEY_BLOCK = re.compile(r"-----BEGIN ([A-Z ]*PRIVATE KEY(?: BLOCK)?)-----.*?(?:-----END \1-----|\Z)", re.S)
@@ -290,6 +302,8 @@ async def submit_agent_feedback(
     current_org: Organization = Depends(org_auth_service.get_current_org),
 ) -> AgentFeedbackResponse:
     organization_id = current_org.organization_id
+    if not app.AGENT_FUNCTION.may_record_runs(organization_id):
+        raise HTTPException(status_code=status.HTTP_403_FORBIDDEN, detail=AGENT_FEEDBACK_SWITCHED_OFF)
     count = await app.DATABASE.agent_feedback.count_agent_feedback_since(
         organization_id, naive_utc_now() - timedelta(minutes=60)
     )

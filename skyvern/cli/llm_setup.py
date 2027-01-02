@@ -146,11 +146,16 @@ def setup_llm_providers(env_path: Path | str | None = None) -> None:
             enabled_providers.append("anthropic")
             model_options.extend(
                 [
-                    "ANTHROPIC_CLAUDE5_OPUS",
                     "ANTHROPIC_CLAUDE5.5_OPUS",
                     "ANTHROPIC_CLAUDE5.5_SONNET",
+                    "ANTHROPIC_CLAUDE5_5_HAIKU",
+                    "ANTHROPIC_CLAUDE5_6_OPUS",
+                    "ANTHROPIC_CLAUDE5_6_SONNET",
+                    "ANTHROPIC_CLAUDE5_2_FABLE",
+                    "ANTHROPIC_CLAUDE5_OPUS",
                     "ANTHROPIC_CLAUDE5.1_FABLE",
                     "ANTHROPIC_CLAUDE5_FABLE",
+                    "ANTHROPIC_CLAUDE4.8_OPUS",
                     "ANTHROPIC_CLAUDE4.7_OPUS",
                     "ANTHROPIC_CLAUDE4.6_OPUS",
                     "ANTHROPIC_CLAUDE4.6_SONNET",
@@ -197,6 +202,9 @@ def setup_llm_providers(env_path: Path | str | None = None) -> None:
                 [
                     "GEMINI_3.1_PRO",
                     "GEMINI_3.6_FLASH",
+                    "GEMINI_4_HYDROGEN",
+                    "GEMINI_4_NEON",
+                    "GEMINI_4_CARBON",
                     "GEMINI_3.5_FLASH",
                     "GEMINI_3.0_FLASH",
                     "GEMINI_3.5_FLASH_LITE",

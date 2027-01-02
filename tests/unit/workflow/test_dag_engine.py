@@ -69,6 +69,7 @@ class DummyContext:
     reject_platform_smtp_template_references = WorkflowRunContext.reject_platform_smtp_template_references
     agent_unmasked_platform_secret_ids = staticmethod(set)
     login_identifier_secret_ids: frozenset[str] = frozenset()
+    username_secret_ids: frozenset[str] = frozenset()
 
     def __init__(self, workflow_run_id: str) -> None:
         self.blocks_metadata: dict[str, dict] = {}
@@ -93,6 +94,8 @@ class DummyContext:
 
     def mask_secrets_in_data(self, data: object, mask: str = "*****") -> object:
         return data
+
+    mask_secrets_in_output = mask_secrets_in_data
 
     async def register_output_parameter_value_post_execution(self, parameter: OutputParameter, value: object) -> None:  # noqa: ARG002
         return None
@@ -586,7 +589,6 @@ async def _run_listed_blocks(
     workflow_run = MagicMock(workflow_run_id="wr_test", code_gen=None)
     organization = MagicMock(organization_id="org_test")
 
-    monkeypatch.setattr(service, "should_run_script", AsyncMock(return_value=False))
     monkeypatch.setattr(service, "mark_workflow_run_as_running", AsyncMock())
     mark_failed = AsyncMock(return_value=workflow_run)
     monkeypatch.setattr(service, "mark_workflow_run_as_failed", mark_failed)
@@ -613,6 +615,7 @@ async def _run_listed_blocks(
         workflow=workflow,
         workflow_run=workflow_run,
         organization=organization,
+        is_script_run=False,
         block_labels=block_labels,
     )
     return executed, mark_failed

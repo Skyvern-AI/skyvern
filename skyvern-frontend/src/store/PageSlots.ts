@@ -1,6 +1,8 @@
 import type { CredentialGetter } from "@/api/AxiosClient";
 import type { RowActionItem } from "@/components/RowActions";
+import type { WorkflowRunStatusApiResponseWithWorkflow } from "@/api/types";
 import type { CreatedTrigger } from "@/routes/workflows/ember/narrativeState";
+import type { NextStep } from "@/routes/workflows/ember/nextStep";
 import type { WorkflowReliability } from "@/routes/workflows/types/reliabilityTypes";
 import { createContext, useContext, type ReactNode } from "react";
 import type { WorkflowApiResponse } from "@/routes/workflows/types/workflowTypes";
@@ -41,9 +43,23 @@ export type TriggerCreatedCardSlotProps = Readonly<{
   trigger: CreatedTrigger;
   onOpen?: () => void;
 }>;
+// One way to start the agent in Ember's next-step card.
+export type NextStepWayProps = Readonly<{
+  workflowPermanentId: string;
+  // The button of the way that the person named, for example "Fetch it every month"; null for a way they did not name.
+  mainLabel: string | null;
+  step: NextStep;
+  // The test run that worked, with the saved agent as it is now.
+  run: WorkflowRunStatusApiResponseWithWorkflow;
+  // The person pressed the way's first button.
+  onChosen: () => void;
+}>;
 export type WorkflowRunMilestoneCardProps = Readonly<{
   workflowRunId: string;
+  hasLoginInput?: boolean;
   rerun?: Readonly<{ to: string; state?: unknown }>;
+  // Draw nothing, but stay mounted: what the card does on mount must not depend on the open tab.
+  hidden?: boolean;
 }>;
 
 export type EmberSkillPickerArgs = Readonly<{
@@ -83,50 +99,13 @@ export type CredentialConsistentIpSlotProps = Readonly<{
   onRotate: () => void;
 }>;
 
-type BrokerCredentialSelectorBase = Readonly<{
+export type PowerBICredentialSelectorProps = Readonly<{
+  nodeId?: string;
+  // "nango" is a retired kind of account: a step saved with one asks for a new account.
   credentialSource: "native" | "nango";
   connectionId: string;
   disabled: boolean;
-  onChange: (source: "native" | "nango", id: string) => void;
-}>;
-
-export type BrokerCredentialSelectorProps = BrokerCredentialSelectorBase &
-  (
-    | Readonly<{ provider: "powerbi"; nodeId?: string }>
-    | Readonly<{
-        provider: "gmail";
-        nodeId: string;
-        credentialId: string;
-        onAccountReadinessChange?: (state: {
-          connectionId: string;
-          ready: boolean;
-        }) => void;
-        // send filters the native accounts to those that can send; reply also omits connected accounts.
-        purpose?: "read" | "send" | "reply" | "organize";
-        // false hides "Use template expression" where a real account is required.
-        allowTemplates?: boolean;
-      }>
-  );
-
-// The Integrations page's Connected Gmail flow, for a surface that starts a new Gmail connection.
-export type ConnectedGmailFlow = Readonly<{
-  // "default": no visible native Gmail credential, so a new Gmail connection starts Connected Gmail.
-  // "unknown": the page could not determine whether a native credential exists.
-  status: "loading" | "default" | "unavailable" | "unknown";
-  canConnect: boolean;
-  busy: boolean;
-  // A message to show for a failed attempt; a cancelled sign-in has none.
-  failure: string | null;
-  failureLink?: string;
-  // Active connections: the user's name for one, or the Connected Gmail name, beside its masked account.
-  connections: ReadonlyArray<
-    Readonly<{
-      connection_id: string;
-      name: string;
-      email_address?: string | null;
-    }>
-  >;
-  start: () => void;
+  onChange: (id: string) => void;
 }>;
 
 export type PermissionCapability = Readonly<{
@@ -186,6 +165,7 @@ export type StartRunOnMachine = (
 ) => Promise<string>;
 
 export type PageSlots = {
+  useOrganizationName?: () => string | null;
   credentialConsistentIp?: React.ComponentType<CredentialConsistentIpSlotProps>;
   powerBIDatasetPicker?: React.ComponentType<
     Readonly<{
@@ -196,7 +176,7 @@ export type PageSlots = {
       onChange: (value: string) => void;
     }>
   >;
-  brokerCredentialSelector?: React.ComponentType<BrokerCredentialSelectorProps>;
+  powerBICredentialSelector?: React.ComponentType<PowerBICredentialSelectorProps>;
   powerBIDaxAssist?: React.ComponentType<
     Readonly<{
       credentialSource: "native" | "nango" | undefined;
@@ -208,12 +188,6 @@ export type PageSlots = {
       // False when the editor refused the change, so the assist keeps its suggestion.
       onUse: (query: string) => boolean;
     }>
-  >;
-  connectedGmailFlow?: React.ComponentType<
-    Readonly<{ children: (flow: ConnectedGmailFlow) => React.ReactNode }>
-  >;
-  connectedGoogleDriveFlow?: React.ComponentType<
-    Readonly<{ children: (flow: ConnectedGmailFlow) => React.ReactNode }>
   >;
   workflowFindingsScope?: React.ComponentType<
     Readonly<{
@@ -228,12 +202,25 @@ export type PageSlots = {
       surface: "list" | "editor";
       placement?: "header";
       reliability?: WorkflowReliability;
+      // A header holds the panel's open state, because its "…" menu opens the panel too.
+      open?: boolean;
+      onOpenChange?: (open: boolean) => void;
+      // Takes the focus when the panel closes and the trigger is gone with the last open issue.
+      returnFocus?: () => void;
     }>
   > & {
     // A hook: true while the trigger's panel shows the agent's reliability, so the Agent page leaves out its
     // own Reliability block. Without it the block always shows.
     useShowsReliability?: (workflowPermanentId?: string) => boolean;
   };
+  // The Issue log's entry in an agent's "…" menu. It shows while the trigger does not: no issue is open.
+  workflowFindingsMenuItem?: React.ComponentType<
+    Readonly<{
+      workflowPermanentId: string;
+      onSelect: () => void;
+      className?: string;
+    }>
+  >;
   workflowCuratorSettings?: React.ComponentType<
     Readonly<{ workflowPermanentId: string; readOnly: boolean }>
   >;
@@ -242,6 +229,12 @@ export type PageSlots = {
   workflowStart?: React.ComponentType<
     Readonly<{ workflowPermanentId: string }>
   >;
+  // Agent settings' "When it ends" group: the agents that start when this one ends.
+  workflowFollowers?: React.ComponentType<
+    Readonly<{ workflowPermanentId: string }>
+  >;
+  // A hook: how many agents start when this one ends, for the group's summary.
+  useWorkflowFollowerCount?: (workflowPermanentId: string) => number;
   // The Doc's "Starts when" section: an agent's triggers and schedules.
   workflowDocStartsWhen?: React.ComponentType<WorkflowDocStartsWhenProps>;
   workflowInputFields?: React.ComponentType<
@@ -256,13 +249,30 @@ export type PageSlots = {
   useAgentRowExtraActions?: (
     workflowPermanentId: string,
   ) => ReadonlyArray<RowActionItem>;
-  // A hook (called on every render of the block library): whether the agent has a Gmail trigger, on or off.
-  useWorkflowHasGmailTrigger?: (workflowPermanentId: string) => boolean;
+  // A hook (called on every render of the block library): the apps whose new emails start the agent, by catalog ID.
+  // An app counts also while its trigger is off.
+  useWorkflowEmailApps?: (workflowPermanentId: string) => ReadonlySet<string>;
   emberSkillSavedCard?: React.ComponentType<EmberSkillSavedCardProps>;
   // A hook (called on every render of the Ember composer) for the "/" skill picker.
   useEmberSkillPicker?: (args: EmberSkillPickerArgs) => EmberSkillPicker;
   // The Ember trigger card with the trigger's live state and a Turn on switch.
   triggerCreatedCard?: React.ComponentType<TriggerCreatedCardSlotProps>;
+  // Ember waits for a fresh trigger count before showing the card for the
+  // first time. An open card can use cached data while the list refreshes.
+  useNextStepTriggers?: (workflowPermanentId: string) =>
+    | Readonly<{
+        count: number;
+        hasEmailTrigger: boolean;
+        canAddEmail: boolean;
+        fresh: boolean;
+      }>
+    | undefined;
+  nextStepEmailWay?: React.ComponentType<NextStepWayProps>;
+  // Says in the next-step card why a start was refused. Its children are the button that tries it again; at a plan's
+  // limit the next plan stands in their place.
+  nextStepRefusal?: React.ComponentType<
+    Readonly<{ error: unknown; children?: React.ReactNode }>
+  >;
   workflowRunsFilterControls?: React.ComponentType;
   workflowRunMilestoneCard?: React.ComponentType<WorkflowRunMilestoneCardProps>;
   firstRunWaitCard?: React.ComponentType<FirstRunWaitCardProps>;

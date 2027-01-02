@@ -3,15 +3,19 @@ import { useWorkflowRunWithWorkflowQuery } from "../hooks/useWorkflowRunWithWork
 import { useCallback, useEffect, useRef, useState } from "react";
 import { statusIsNotFinalized } from "@/routes/tasks/types";
 import { useCredentialGetter } from "@/hooks/useCredentialGetter";
+import { useFeatureFlag } from "@/hooks/useFeatureFlag";
+import { DESKTOP_MACHINES_FLAG } from "@/util/featureFlags";
 import { useLogging } from "@/hooks/useLogging";
 import { useFirstParam } from "@/hooks/useFirstParam";
-import { getWebSocketProtocols } from "@/util/env";
+import { getWebSocketProtocols, hasWebSocketCredential } from "@/util/env";
 import { useQueryClient } from "@tanstack/react-query";
+import { hasComputerUseBlock } from "@/routes/workflows/runValidation";
 import { useCdpInput } from "@/routes/streaming/useCdpInput";
 import { generateClientId } from "@/routes/streaming/webSocketParams";
 import { InteractiveStreamView } from "@/routes/streaming/InteractiveStreamView";
 import { BrowserSessionConsole } from "@/routes/browserSessions/BrowserSessionConsole";
 import {
+  STREAM_ERROR_DIAGNOSTIC,
   StreamStatusPanel,
   type StreamDiagnostic,
 } from "@/routes/streaming/StreamDiagnostics";
@@ -32,7 +36,9 @@ import type {
 } from "@/routes/streaming/streamState";
 import {
   WORKFLOW_RUN_STREAM_SUBJECT,
+  connectedDiagnostic,
   diagnosticForStatus,
+  startingDiagnostic,
   isWorkflowRunFinalStatus,
 } from "./WorkflowRunStream.utils";
 
@@ -47,17 +53,11 @@ type StreamMessage = {
   url?: string;
 };
 
-const STARTING_DIAGNOSTIC: StreamDiagnostic = {
-  title: "Waking up the browser stream",
-  detail: "Opening the stream and waiting for the first frame...",
-  pending: true,
-};
-
 function diagnosticForClose(event: CloseEvent): StreamDiagnostic {
   if (event.code === STREAM_ABNORMAL_CLOSE_CODE) {
     return {
       title: "The connection slipped away",
-      detail: "The browser stream WebSocket dropped without closing cleanly.",
+      detail: "The live view's WebSocket dropped without closing cleanly.",
       hint: "Check that the API server is running and reachable from the UI.",
     };
   }
@@ -102,13 +102,33 @@ function WorkflowRunStream({
   const { data: workflowRun } = useWorkflowRunWithWorkflowQuery(
     workflowRunIdProp ? { workflowRunId: workflowRunIdProp } : undefined,
   );
+  const desktopMachinesEnabled = useFeatureFlag(DESKTOP_MACHINES_FLAG) === true;
+  const computer =
+    desktopMachinesEnabled &&
+    hasComputerUseBlock(
+      workflowRun?.workflow?.workflow_definition?.blocks ?? [],
+    );
+  // Held in a ref so the run loading after the socket opened doesn't reconnect it.
+  const computerRef = useRef(computer);
+  computerRef.current = computer;
   const [clientId] = useState(generateClientId);
   const [streamImgSrc, setStreamImgSrc] = useState<string>("");
   const [streamFormat, setStreamFormat] = useState<string>("png");
   const [viewportWidth, setViewportWidth] = useState(1280);
   const [viewportHeight, setViewportHeight] = useState(720);
-  const [diagnostic, setDiagnostic] =
-    useState<StreamDiagnostic>(STARTING_DIAGNOSTIC);
+  const [diagnostic, setDiagnostic] = useState<StreamDiagnostic>(() =>
+    startingDiagnostic(computer),
+  );
+  // The run can load after the first messages show, and only its blocks say that it uses a computer.
+  useEffect(() => {
+    setDiagnostic((shown) => {
+      const make = [startingDiagnostic, connectedDiagnostic].find((of) => {
+        const other = of(!computer);
+        return shown.title === other.title && shown.detail === other.detail;
+      });
+      return make ? make(computer) : shown;
+    });
+  }, [computer]);
   const [isStopped, setIsStopped] = useState(false);
   const showStream =
     alwaysShowStream || (workflowRun && statusIsNotFinalized(workflowRun));
@@ -151,6 +171,7 @@ function WorkflowRunStream({
     userIsControlling,
     setUserIsControlling,
     inputReady,
+    inputOutage,
     containerRef,
     handlers,
     consoleAvailable,
@@ -160,6 +181,7 @@ function WorkflowRunStream({
     clientId,
     inputWsUrl,
     interactive: controllable,
+    pictureShown: streamImgSrc.length > 0,
     viewportWidth,
     viewportHeight,
     onToggleConsole: showConsole ? handleToggleConsole : undefined,
@@ -183,7 +205,7 @@ function WorkflowRunStream({
     if (!showStream) {
       return;
     }
-    setDiagnostic(STARTING_DIAGNOSTIC);
+    setDiagnostic(startingDiagnostic(computerRef.current));
     setIsStopped(false);
     hasFrameRef.current = false;
     reconnectAttemptsRef.current = 0;
@@ -203,8 +225,18 @@ function WorkflowRunStream({
     };
 
     async function run() {
-      const protocols = await getWebSocketProtocols(credentialGetter);
+      const protocols = await getWebSocketProtocols(credentialGetter).catch(
+        (error) => {
+          console.error("Failed to get stream credentials", error);
+          return [];
+        },
+      );
       if (cancelled) {
+        return;
+      }
+      // A missing token can be temporary. Connecting without it ends the stream for good.
+      if (!hasWebSocketCredential(protocols)) {
+        retryOrGiveUp(STREAM_ERROR_DIAGNOSTIC);
         return;
       }
 
@@ -221,11 +253,7 @@ function WorkflowRunStream({
         if (!isCurrentSocket()) {
           return;
         }
-        setDiagnostic({
-          title: "Hooked up to the stream",
-          detail: "Just waiting for the backend to hand us a browser.",
-          pending: true,
-        });
+        setDiagnostic(connectedDiagnostic(computerRef.current));
       });
 
       socket.addEventListener("message", (event) => {
@@ -267,7 +295,7 @@ function WorkflowRunStream({
                     status: message.status,
                     subject: WORKFLOW_RUN_STREAM_SUBJECT,
                   })
-                : diagnosticForStatus(message.status);
+                : diagnosticForStatus(message.status, computerRef.current);
             streamEndedDiagnosticRef.current = streamEnded
               ? endedDiagnostic
               : null;
@@ -318,10 +346,12 @@ function WorkflowRunStream({
           // The backend only sends non-JSON text to reject credentials, and
           // retrying that would just burn the reconnect budget in silence.
           streamFinishedRef.current = true;
+          hasFrameRef.current = false;
+          setStreamImgSrc("");
           setIsStopped(true);
           setDiagnostic({
             title: "The stream said something funny",
-            detail: "The browser sent a message the UI couldn't parse.",
+            detail: "The stream sent a message the UI couldn't parse.",
           });
         }
       });
@@ -330,10 +360,7 @@ function WorkflowRunStream({
         if (!isCurrentSocket()) {
           return;
         }
-        setDiagnostic({
-          title: "The stream hit a snag",
-          detail: "The connection ran into a network or server error.",
-        });
+        setDiagnostic(STREAM_ERROR_DIAGNOSTIC);
       });
 
       socket.addEventListener("close", (event) => {
@@ -344,8 +371,12 @@ function WorkflowRunStream({
 
         // Prefer the reason the server gave over "the socket closed": after a clean
         // close those are the same event, and only the former says anything useful.
-        const closeDiagnostic =
-          streamEndedDiagnosticRef.current ?? diagnosticForClose(event);
+        retryOrGiveUp(
+          streamEndedDiagnosticRef.current ?? diagnosticForClose(event),
+        );
+      });
+
+      function retryOrGiveUp(closeDiagnostic: StreamDiagnostic) {
         if (!cancelled && !hasFrameRef.current && !streamFinishedRef.current) {
           setDiagnostic(closeDiagnostic);
         }
@@ -394,7 +425,7 @@ function WorkflowRunStream({
             reconnect_attempts: reconnectAttemptsRef.current,
           });
         }
-      });
+      }
     }
     void run();
 
@@ -468,6 +499,7 @@ function WorkflowRunStream({
         userIsControlling={userIsControlling}
         setUserIsControlling={setUserIsControlling}
         inputReady={inputReady}
+        inputOutage={showControlButtons ? inputOutage : null}
         containerRef={containerRef}
         showControlButtons={showControlButtons}
         handlers={handlers}

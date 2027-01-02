@@ -2,6 +2,7 @@ import json
 import re
 from datetime import datetime
 from enum import StrEnum
+from typing import Literal
 
 import structlog
 from pydantic import BaseModel, ConfigDict, Field, field_validator, model_validator
@@ -22,6 +23,10 @@ _SENDER_ALLOWLIST_ENTRY_PATTERN = re.compile(
 class ForwardingMatchMode(StrEnum):
     DEDICATED = "dedicated"
     ORIGINAL_RECIPIENT = "original_recipient"
+    # The Google Groups X-Original-Sender header, else From, never a registered forwarding address.
+    ORIGINAL_SENDER = "original_sender"
+    # An identifier an LLM reads from the email by the address's identifier_instruction, else the address.
+    EXTRACTED = "extracted"
 
 
 class ForwardingAddressStatus(StrEnum):
@@ -29,6 +34,29 @@ class ForwardingAddressStatus(StrEnum):
     ACTIVE = "active"
     DISABLED = "disabled"
     REVOKED = "revoked"
+
+
+class ManagedAddressSetup(BaseModel):
+    """Whether a saved login receives its codes at a live Skyvern address. Never carries the address."""
+
+    status: Literal["ready", "setup_required", "unavailable"]
+    reason: (
+        Literal[
+            "address_detached",
+            "other_code_method",
+            "not_offered",
+            "plan",
+            "role_denied",
+            "login_not_accessible",
+            "login_read_only",
+            "address_disabled",
+            "address_revoked",
+            "address_limit",
+            "check_failed",
+        ]
+        | None
+    ) = None
+    code_method: Literal["authenticator", "email", "text", "none", "unknown"] = "unknown"
 
 
 class InboundEmailCategory(StrEnum):
@@ -72,6 +100,37 @@ class EmailConfigWithSecret(EmailConfig):
     receiver_url: str
 
 
+_FULL_ADDRESS_PATTERN = re.compile(r"[^@\s]+@[^@\s]+")
+# The allowlist names the relay group so mail sent straight to the address is dropped; it filters, not authenticates.
+ORIGINAL_SENDER_ALLOWLIST_REQUIRED = (
+    "match_mode=original_sender or extracted requires a sender_allowlist of full addresses naming the relay group"
+)
+
+
+IDENTIFIER_INSTRUCTION_MAX_LENGTH = 500
+EXTRACTED_INSTRUCTION_REQUIRED = "match_mode=extracted requires an identifier_instruction"
+IDENTIFIER_INSTRUCTION_MODE_ONLY = "identifier_instruction can only be used with match_mode=extracted"
+
+
+def validate_match_mode_settings(
+    match_mode: str, sender_allowlist: list[str] | None, identifier_instruction: str | None
+) -> None:
+    if match_mode in (ForwardingMatchMode.ORIGINAL_SENDER, ForwardingMatchMode.EXTRACTED) and not (
+        original_sender_allowlist_valid(sender_allowlist)
+    ):
+        raise ValueError(ORIGINAL_SENDER_ALLOWLIST_REQUIRED)
+    if match_mode == ForwardingMatchMode.EXTRACTED and not (identifier_instruction or "").strip():
+        raise ValueError(EXTRACTED_INSTRUCTION_REQUIRED)
+    if match_mode != ForwardingMatchMode.EXTRACTED and identifier_instruction is not None:
+        raise ValueError(IDENTIFIER_INSTRUCTION_MODE_ONLY)
+
+
+def original_sender_allowlist_valid(sender_allowlist: list[str] | None) -> bool:
+    return bool(sender_allowlist) and all(
+        _FULL_ADDRESS_PATTERN.fullmatch(entry.strip()) for entry in sender_allowlist or []
+    )
+
+
 class ForwardingAddressCreate(BaseModel):
     email_config_id: str
     email_address: str
@@ -88,6 +147,7 @@ class ForwardingAddressCreate(BaseModel):
             "and the registered-address lookup."
         ),
     )
+    identifier_instruction: str | None = Field(default=None, max_length=IDENTIFIER_INSTRUCTION_MAX_LENGTH)
 
     @field_validator("email_address")
     @classmethod
@@ -113,10 +173,16 @@ class ForwardingAddressCreate(BaseModel):
             normalized.append(normalized_entry)
         return list(dict.fromkeys(normalized))
 
+    @field_validator("identifier_instruction")
+    @classmethod
+    def strip_identifier_instruction(cls, value: str | None) -> str | None:
+        return value.strip() or None if value is not None else None
+
     @model_validator(mode="after")
     def validate_credential_match_mode(self) -> "ForwardingAddressCreate":
-        if self.credential_id is not None and self.match_mode == ForwardingMatchMode.ORIGINAL_RECIPIENT:
-            raise ValueError("credential_id cannot be used with match_mode=original_recipient")
+        if self.credential_id is not None and self.match_mode != ForwardingMatchMode.DEDICATED:
+            raise ValueError(f"credential_id cannot be used with match_mode={self.match_mode}")
+        validate_match_mode_settings(self.match_mode, self.sender_allowlist, self.identifier_instruction)
         return self
 
 
@@ -140,6 +206,7 @@ class ForwardingAddress(BaseModel):
     match_mode: ForwardingMatchMode
     credential_id: str | None
     sender_allowlist: list[str] | None
+    identifier_instruction: str | None = None
     status: ForwardingAddressStatus
     last_received_at: datetime | None
     has_pending_confirmation: bool = False
@@ -161,6 +228,7 @@ class InboundEmail(BaseModel):
     external_message_id: str | None
     from_address: str
     original_recipient: str | None
+    original_sender: str | None = None
     subject: str
     body_text: str
     links: list[dict[str, str]]
@@ -168,6 +236,13 @@ class InboundEmail(BaseModel):
     verdicts: dict[str, str] | None
     totp_code_id: str | None
     created_at: datetime
+
+
+class ForwardedMailSender(BaseModel):
+    sender: str
+    original_recipient: str | None
+    forwarding_address: str
+    origin_check: str | None
 
 
 UNDECRYPTABLE_INBOUND_EMAIL_SUBJECT = "(This email could not be decrypted)"

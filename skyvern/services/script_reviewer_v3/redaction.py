@@ -3,19 +3,22 @@ import json
 from urllib.parse import quote, quote_plus
 
 from skyvern.utils.secret_scrub import MIN_PERSISTED_REDACTION_LENGTH, REDACTED_SECRET_PLACEHOLDER
+from skyvern.utils.strings import page_tree_forms
 
 
 def redact_sensitive_value(text: str, value: str | None) -> str:
     if not value:
         return text
 
-    variants = {
-        value,
-        html.escape(value, quote=False),
-        html.escape(value, quote=True),
-        quote(value, safe=""),
-        quote_plus(value, safe=""),
-    }
+    variants = page_tree_forms(
+        {
+            value,
+            html.escape(value, quote=False),
+            html.escape(value, quote=True),
+            quote(value, safe=""),
+            quote_plus(value, safe=""),
+        }
+    )
     variants.update(json.dumps(item, ensure_ascii=False)[1:-1] for item in tuple(variants))
     for variant in sorted(variants, key=len, reverse=True):
         text = text.replace(variant, REDACTED_SECRET_PLACEHOLDER)

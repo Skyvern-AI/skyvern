@@ -27,13 +27,14 @@ _NO_ENV = ("", "https://api.skyvern.com")
 def _patch_detection(monkeypatch: pytest.MonkeyPatch, *, claude_code: bool = False, cursor: bool = False) -> None:
     monkeypatch.setattr("skyvern.cli.setup_commands._is_claude_code_installed", lambda: claude_code)
     monkeypatch.setattr("skyvern.cli.setup_commands._is_cursor_installed", lambda: cursor)
+    monkeypatch.setattr("skyvern.cli.setup_commands._is_devin_installed", lambda: False)
     monkeypatch.setattr("skyvern.cli.setup_commands._is_windsurf_installed", lambda: False)
     monkeypatch.setattr("skyvern.cli.setup_commands._is_claude_desktop_installed", lambda: False)
     monkeypatch.setattr("skyvern.cli.setup_commands._is_opencode_installed", lambda: False)
 
 
 def _patch_env(monkeypatch: pytest.MonkeyPatch, env: tuple[str, str] = _FAKE_ENV) -> None:
-    monkeypatch.setattr("skyvern.cli.setup_commands._get_env_credentials", lambda: env)
+    monkeypatch.setattr("skyvern.cli.setup_commands._get_env_credentials", lambda **_: env)
     monkeypatch.setattr("skyvern.cli.setup_commands.capture_setup_event", lambda *a, **kw: None)
 
 
@@ -46,6 +47,7 @@ def test_detect_handles_exception_gracefully(monkeypatch: pytest.MonkeyPatch) ->
         "skyvern.cli.setup_commands._is_claude_code_installed", lambda: (_ for _ in ()).throw(RuntimeError)
     )
     monkeypatch.setattr("skyvern.cli.setup_commands._is_cursor_installed", lambda: True)
+    monkeypatch.setattr("skyvern.cli.setup_commands._is_devin_installed", lambda: False)
     monkeypatch.setattr("skyvern.cli.setup_commands._is_windsurf_installed", lambda: False)
     monkeypatch.setattr("skyvern.cli.setup_commands._is_claude_desktop_installed", lambda: False)
     monkeypatch.setattr("skyvern.cli.setup_commands._is_opencode_installed", lambda: False)
@@ -136,6 +138,7 @@ def test_claude_code_local_auto_uses_project_config_and_installs_skills(
     monkeypatch.chdir(project_dir)
     monkeypatch.setenv("SKYVERN_API_KEY", "local-key")
     monkeypatch.setenv("SKYVERN_BASE_URL", "http://localhost:8000")
+    monkeypatch.setattr("skyvern.cli.setup_commands.questions_off", lambda: False)
     monkeypatch.setattr("skyvern.cli.setup_commands.get_skill_dirs", lambda: [bundled_skill])
 
     result = CliRunner().invoke(setup_app, ["claude-code", "--local", "--yes"])

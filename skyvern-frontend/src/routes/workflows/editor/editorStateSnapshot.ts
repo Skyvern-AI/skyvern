@@ -21,7 +21,6 @@ export type EditorStateSnapshot = {
   nodes: AppNode[];
   edges: Edge[];
   parameters: ParametersState;
-  parameterBaseline?: WorkflowApiResponse["workflow_definition"]["parameters"];
   title: string;
   titleHasBeenGenerated: boolean;
   description: string | null;
@@ -62,9 +61,6 @@ export function captureEditorState(
     }),
     ...cloneSnapshot(inputs.nodes, inputs.edges),
     parameters: structuredClone(inputs.parameters),
-    ...(inputs.parameterBaseline
-      ? { parameterBaseline: structuredClone(inputs.parameterBaseline) }
-      : {}),
   };
 }
 

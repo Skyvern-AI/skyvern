@@ -7,7 +7,7 @@ export interface TotpCode {
     totp_identifier: string;
     /** The task_id the totp code is for. It can be the task_id of the task that the TOTP code is for. */
     task_id?: string;
-    /** The workflow ID the TOTP code is for. It can be the workflow ID of the workflow that the TOTP code is for. */
+    /** The ID of the agent that the TOTP code is for (`wpid_...`), or of one of its saved versions (`w_...`). Without `workflow_run_id` or `task_id`, the code reaches the waiting runs of that agent, and the runs that they started. The response repeats the ID that you sent. The list of codes shows the ID of a saved version. */
     workflow_id?: string;
     /** The workflow run id that the TOTP code is for. It can be the workflow run id of the workflow run that the TOTP code is for. */
     workflow_run_id?: string;

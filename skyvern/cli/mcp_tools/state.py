@@ -25,15 +25,24 @@ _MCP_STATE_NAMESPACE_DIR = ".mcp-state"
 
 
 def _state_organization_id() -> str | None:
-    organization_id = app.AGENT_FUNCTION.get_mcp_request_organization_id()
-    if organization_id is not None:
-        return organization_id
     try:
         # fastmcp is a server extra, and `skyvern browser` commands import this module without it.
         from fastmcp.server.dependencies import get_http_request  # noqa: PLC0415
 
         request = get_http_request()
     except (ImportError, RuntimeError):
+        request = None
+    # The HTTP API-key middleware records whose state files the caller may use; a scoped key gets its own.
+    owner_id = getattr(getattr(request, "state", None), "state_owner_id", None)
+    if isinstance(owner_id, str) and owner_id:
+        return owner_id
+    try:
+        organization_id = app.AGENT_FUNCTION.get_mcp_request_organization_id()
+    except RuntimeError:  # A stdio server runs without the app.
+        organization_id = None
+    if organization_id is not None:
+        return organization_id
+    if request is None:
         return None
     # A standalone HTTP server's API-key middleware records the caller's organization on the request.
     organization_id = getattr(request.state, "organization_id", None)
@@ -185,7 +194,7 @@ async def skyvern_state_load(
     session_id: Annotated[str | None, Field(description="Browser session ID (pbs_...).")] = None,
     cdp_url: Annotated[str | None, Field(description="CDP WebSocket URL.")] = None,
 ) -> dict[str, Any]:
-    """Restore browser auth state from a JSON file. Navigate to the target site BEFORE loading so cookie domain filtering works."""
+    """Restore browser auth state from a JSON file. Navigate to the site it was saved from BEFORE loading: cookies for other domains and storage from another origin (scheme, host, port) are skipped."""
     try:
         page, ctx = await get_page(session_id=session_id, cdp_url=cdp_url)
     except BrowserNotAvailableError as exc:
@@ -220,6 +229,7 @@ async def skyvern_state_load(
                     "session_storage_count": result.session_storage_count,
                     "source_url": result.source_url,
                     "skipped_cookies": result.skipped_cookies,
+                    "skipped_storage_items": result.skipped_storage_items,
                 },
                 timing_ms=timer.timing_ms,
             )

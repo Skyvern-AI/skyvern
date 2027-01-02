@@ -2,6 +2,7 @@ import base64
 import hashlib
 import os
 import uuid
+from collections.abc import AsyncGenerator
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from types import SimpleNamespace
@@ -11,6 +12,7 @@ from urllib.parse import parse_qs, urlparse
 
 import azure.core.exceptions as azure_exceptions
 import pytest
+from azure.core import MatchConditions
 from structlog.testing import capture_logs
 
 import skyvern.forge.sdk.artifact.storage.azure as azure_module
@@ -21,7 +23,7 @@ from skyvern.forge.sdk.api.azure import StandardBlobTier
 from skyvern.forge.sdk.api.real_azure import RealAsyncAzureStorageClient
 from skyvern.forge.sdk.artifact.models import Artifact, ArtifactType
 from skyvern.forge.sdk.artifact.storage.azure import AzureStorage
-from skyvern.forge.sdk.artifact.storage.base import SENSITIVE_SHARE_URL_EXPIRY_HOURS
+from skyvern.forge.sdk.artifact.storage.base import SENSITIVE_SHARE_URL_EXPIRY_HOURS, DownloadParts
 from skyvern.forge.sdk.artifact.storage.recording_test_helpers import fake_prepared_recording
 from skyvern.forge.sdk.artifact.utils import browser_cell_download_artifact_id
 from skyvern.forge.sdk.workflow.context_manager import WorkflowContextManager
@@ -466,12 +468,13 @@ class TestAzureShareLinkSensitiveCap:
 async def test_download_sas_urls_sign_an_octet_stream_attachment() -> None:
     client = RealAsyncAzureStorageClient(account_name="acct", account_key=base64.b64encode(b"k" * 32).decode())
 
-    forced = await client.create_sas_urls(["azure://c/dir/page.html"], attachment_filenames=[None])
+    forced = await client.create_sas_urls(["azure://c/dir/page #1.html"], attachment_filenames=[None])
     inline = await client.create_sas_urls(["azure://c/dir/shot.png"])
 
     assert forced is not None and inline is not None
+    assert urlparse(forced[0]).path == "/c/dir/page%20%231.html"
     query = parse_qs(urlparse(forced[0]).query)
-    assert query["rscd"] == ["attachment; filename=\"page.html\"; filename*=UTF-8''page.html"]
+    assert query["rscd"] == ["attachment; filename=\"page #1.html\"; filename*=UTF-8''page%20%231.html"]
     assert query["rsct"] == ["application/octet-stream"]
     assert "rscd" not in parse_qs(urlparse(inline[0]).query)
 
@@ -662,6 +665,7 @@ class _BlobsThatRefuseOverwrite:
 
     def __init__(self) -> None:
         self.blobs: dict[str, tuple[bytes, dict[str, str]]] = {}
+        self.staged: dict[tuple[str, str], bytes] = {}
 
     def get_container_client(self, _container: str) -> SimpleNamespace:
         async def exists() -> bool:
@@ -678,7 +682,20 @@ class _BlobsThatRefuseOverwrite:
                 data, metadata = self.blobs[name]
                 return SimpleNamespace(size=len(data), metadata=metadata)
 
-            return SimpleNamespace(get_blob_properties=get_blob_properties)
+            async def stage_block(block_id: str, data: bytes, **_: Any) -> None:
+                self.staged[(name, block_id)] = data
+
+            async def commit_block_list(
+                blocks: list[Any], *, metadata: dict[str, str], match_condition: MatchConditions, **_: Any
+            ) -> None:
+                assert match_condition == MatchConditions.IfMissing
+                if name in self.blobs:
+                    raise azure_exceptions.ResourceExistsError("The specified blob already exists.")
+                self.blobs[name] = (b"".join(self.staged[(name, block.id)] for block in blocks), metadata)
+
+            return SimpleNamespace(
+                get_blob_properties=get_blob_properties, stage_block=stage_block, commit_block_list=commit_block_list
+            )
 
         return SimpleNamespace(exists=exists, upload_blob=upload_blob, get_blob_client=get_blob_client)
 
@@ -702,7 +719,7 @@ async def test_a_cell_download_is_stored_once_registered_and_never_overwritten(m
     download_id = uuid.uuid4()
     observed_at = datetime.now(UTC)
 
-    async def store(data: bytes, filename: str = "invoice.pdf") -> str:
+    async def store(data: bytes | DownloadParts, filename: str = "invoice.pdf") -> str:
         return await storage.store_observed_session_download(
             organization_id=TEST_ORGANIZATION_ID,
             browser_session_id=TEST_BROWSER_SESSION_ID,
@@ -732,6 +749,28 @@ async def test_a_cell_download_is_stored_once_registered_and_never_overwritten(m
         with pytest.raises(ValueError, match="requires a filename"):
             await store(b"x", bad_name)
     assert len(registered) == 2
+
+    def in_parts(*chunks: bytes, broken: bool = False) -> DownloadParts:
+        async def parts() -> AsyncGenerator[bytes, None]:
+            for chunk in chunks:
+                yield chunk
+            if broken:
+                raise ConnectionError("the source went away")
+
+        data = b"".join(chunks)
+        return DownloadParts(len(data), hashlib.sha256(data).hexdigest(), parts())
+
+    with pytest.raises(ConnectionError):
+        await store(in_parts(b"lar", b"ge", broken=True), "large.pdf")
+    large_path = blob_path.replace("invoice.pdf", "large.pdf")
+    assert large_path not in blobs.blobs and len(registered) == 2
+    large_id = await store(in_parts(b"lar", b"ge"), "large.pdf")
+    assert await store(in_parts(b"lar", b"ge"), "large.pdf") == large_id
+    assert blobs.blobs[large_path] == (b"large", {"sha256_checksum": hashlib.sha256(b"large").hexdigest()})
+    assert registered[-1]["file_size"] == len(b"large")
+    with pytest.raises(ValueError, match="differs"):
+        await store(in_parts(b"oth", b"er"), "large.pdf")
+    assert blobs.blobs[large_path][0] == b"large" and len(registered) == 4
 
 
 @pytest.mark.asyncio

@@ -352,6 +352,7 @@ const liveBase = {
   running: false,
   runInDebugSession: false,
   hasRunId: false,
+  runningBrowserSelected: false,
 };
 
 describe("resolveLiveSurface", () => {

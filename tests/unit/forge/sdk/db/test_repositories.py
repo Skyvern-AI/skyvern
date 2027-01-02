@@ -225,6 +225,19 @@ async def test_validate_org_auth_token_matches_by_decrypting_each_row(sqlite_eng
     legacy_ciphertext = "Y2DD0pw4mlwHHSyFjNP6GA=="
     async with session_factory() as session:
         session.add(OrganizationModel(organization_id="o_keys", organization_name="Keys Org"))
+        session.add(
+            OrganizationAuthTokenModel(
+                organization_id="o_keys",
+                token_type=OrganizationAuthTokenType.api,
+                token="revoked-plaintext-key",
+                encrypted_token="",
+                encrypted_method="",
+            )
+        )
+        await session.commit()
+    repo = OrganizationsRepository(session_factory=session_factory, debug_enabled=False)
+    assert await repo.invalidate_org_auth_tokens("o_keys", OrganizationAuthTokenType.api) == 1
+    async with session_factory() as session:
         legacy_key = OrganizationAuthTokenModel(
             organization_id="o_keys",
             token_type=OrganizationAuthTokenType.api,
@@ -233,18 +246,7 @@ async def test_validate_org_auth_token_matches_by_decrypting_each_row(sqlite_eng
             encrypted_method=EncryptMethod.AES.value,
         )
         session.add(legacy_key)
-        session.add(
-            OrganizationAuthTokenModel(
-                organization_id="o_keys",
-                token_type=OrganizationAuthTokenType.api,
-                token="revoked-plaintext-key",
-                encrypted_token="",
-                encrypted_method="",
-                valid=False,
-            )
-        )
         await session.commit()
-    repo = OrganizationsRepository(session_factory=session_factory, debug_enabled=False)
     gcm_key = await repo.create_org_auth_token(
         "o_keys", OrganizationAuthTokenType.api, "key-on-gcm", encrypted_method=EncryptMethod.AES_GCM
     )
@@ -942,6 +944,10 @@ def _run_secret_is_a_redacted_input() -> bool:
     return bool(run_data_scrub.app.WORKFLOW_CONTEXT_MANAGER.redacted_values_for_run(_SCRUB_RUN_ID))
 
 
+def _run_secret_is_a_readable_username() -> bool:
+    return bool(run_data_scrub.app.WORKFLOW_CONTEXT_MANAGER.readable_usernames_for_run(_SCRUB_RUN_ID))
+
+
 async def _scrub_task_row(db: AgentDB, org: str) -> tuple[list[object], list[object]]:
     task = await db.tasks.create_task(
         url="https://example.test/",
@@ -1163,8 +1169,8 @@ async def _scrub_block_row(db: AgentDB, org: str) -> tuple[list[object], list[ob
     )
     assert updated.loop_values == [{"email": REDACTED_SECRET_PLACEHOLDER}]
     scrubbed = [block.current_value, updated.failure_reason, updated.loop_values, updated.prompt]
-    if _run_secret_is_a_redacted_input():
-        # A redacted input's value stays in block output: it is the workflow's result and is read back as data.
+    if _run_secret_is_a_redacted_input() or _run_secret_is_a_readable_username():
+        # Both stay in block output: it is the workflow's result and is read back as data.
         return scrubbed, [updated.output]
     assert updated.output == {"rows": [{"email": REDACTED_SECRET_PLACEHOLDER, "count": 2}]}
     return [*scrubbed, updated.output], []
@@ -1294,8 +1300,16 @@ _RUN_TEXT_WRITES: dict[str, Callable[[AgentDB, str], Awaitable[tuple[list[object
 @pytest.mark.parametrize("write", list(_RUN_TEXT_WRITES))
 @pytest.mark.parametrize(
     "known_as",
-    [{"secrets": {"password": _RUN_SECRET}}, {"redacted_values": frozenset({_RUN_SECRET})}],
-    ids=["secret", "redacted_input"],
+    [
+        {"secrets": {"password": _RUN_SECRET}},
+        {"redacted_values": frozenset({_RUN_SECRET})},
+        {"secrets": {"username": _RUN_SECRET}, "username_secret_ids": frozenset({"username"})},
+        {
+            "secrets": {"username": _RUN_SECRET, "password": _RUN_SECRET},
+            "username_secret_ids": frozenset({"username"}),
+        },
+    ],
+    ids=["secret", "redacted_input", "username", "username_that_is_also_a_password"],
 )
 async def test_run_text_writes_store_the_runs_secrets_scrubbed(
     agent_db: AgentDB,

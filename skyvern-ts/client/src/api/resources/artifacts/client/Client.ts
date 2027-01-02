@@ -3,6 +3,7 @@
 import type { BaseClientOptions, BaseRequestOptions } from "../../../../BaseClient.js";
 import { mergeHeaders, mergeOnlyDefinedHeaders } from "../../../../core/headers.js";
 import * as core from "../../../../core/index.js";
+import { fromJson } from "../../../../core/json.js";
 import * as environments from "../../../../environments.js";
 import * as errors from "../../../../errors/index.js";
 import * as Skyvern from "../../../index.js";
@@ -11,6 +12,18 @@ export declare namespace Artifacts {
     export interface Options extends BaseClientOptions {}
 
     export interface RequestOptions extends BaseRequestOptions {}
+}
+
+function decodeArtifactContent(content: ArrayBuffer | undefined): unknown {
+    if (content == null || content.byteLength === 0) {
+        return undefined;
+    }
+    try {
+        return fromJson(new TextDecoder().decode(content));
+    } catch {
+        // Screenshots, recordings and text are not JSON.
+        return new Uint8Array(content);
+    }
 }
 
 export class Artifacts {
@@ -22,6 +35,8 @@ export class Artifacts {
 
     /**
      * Download the raw content of an artifact (supports bundled artifacts).
+     *
+     * Returns the decoded value when the content is valid JSON, otherwise the raw content as a `Uint8Array`.
      *
      * @param {string} artifactId
      * @param {Artifacts.RequestOptions} requestOptions - Request-specific configuration.
@@ -50,7 +65,7 @@ export class Artifacts {
             mergeOnlyDefinedHeaders({ "x-api-key": requestOptions?.apiKey ?? this._options?.apiKey }),
             requestOptions?.headers,
         );
-        const _response = await core.fetcher({
+        const _response = await core.fetcher<ArrayBuffer | undefined>({
             url: core.url.join(
                 (await core.Supplier.get(this._options.baseUrl)) ??
                     (await core.Supplier.get(this._options.environment)) ??
@@ -62,10 +77,11 @@ export class Artifacts {
             queryParameters: requestOptions?.queryParams,
             timeoutMs: (requestOptions?.timeoutInSeconds ?? this._options?.timeoutInSeconds ?? 60) * 1000,
             maxRetries: requestOptions?.maxRetries ?? this._options?.maxRetries,
+            responseType: "arrayBuffer",
             abortSignal: requestOptions?.abortSignal,
         });
         if (_response.ok) {
-            return { data: _response.body, rawResponse: _response.rawResponse };
+            return { data: decodeArtifactContent(_response.body), rawResponse: _response.rawResponse };
         }
 
         if (_response.error.reason === "status-code") {

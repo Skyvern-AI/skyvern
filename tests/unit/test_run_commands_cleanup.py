@@ -36,25 +36,6 @@ def _reset_cleanup_state() -> None:
     run_commands._mcp_shutdown_exit_code = None
 
 
-@pytest.mark.asyncio
-async def test_cleanup_mcp_resources_closes_auth_db_on_skyvern_close_error(monkeypatch: pytest.MonkeyPatch) -> None:
-    close_all_sessions = AsyncMock()
-    close_auth_db = AsyncMock()
-
-    async def _failing_close_skyvern() -> None:
-        raise RuntimeError("close failed")
-
-    monkeypatch.setattr("skyvern.cli.core.session_manager.close_all_sessions", close_all_sessions)
-    monkeypatch.setattr("skyvern.cli.core.client.close_skyvern", _failing_close_skyvern)
-    monkeypatch.setattr("skyvern.cli.core.mcp_http_auth.close_auth_db", close_auth_db)
-
-    with pytest.raises(RuntimeError, match="close failed"):
-        await run_commands._cleanup_mcp_resources()
-
-    close_all_sessions.assert_awaited_once()
-    close_auth_db.assert_awaited_once()
-
-
 @pytest.mark.parametrize("deleted", [True, False], ids=["deleted", "deferred"])
 def test_cleanup_mcp_resources_sync_routes_owned_profile_through_shared_cleanup(
     monkeypatch: pytest.MonkeyPatch,

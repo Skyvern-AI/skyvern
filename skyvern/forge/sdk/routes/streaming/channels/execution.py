@@ -15,7 +15,7 @@ from __future__ import annotations
 import asyncio
 import base64
 import typing as t
-from contextlib import asynccontextmanager
+from contextlib import asynccontextmanager, suppress
 from urllib.parse import urlparse
 
 import structlog
@@ -23,8 +23,14 @@ from playwright.async_api import Browser, BrowserContext, Page, Playwright
 
 from skyvern.config import settings
 from skyvern.forge.sdk.routes.streaming.channels.cdp import CdpChannel
+from skyvern.forge.sdk.routes.streaming.page_moves import (
+    finish_history_move,
+    open_address,
+    settle_landings,
+    start_history_move,
+)
 from skyvern.forge.sdk.routes.streaming.payload_limits import MAX_SCREENSHOT_BYTES
-from skyvern.utils.url_validators import validate_fetch_url
+from skyvern.utils.url_validators import prepend_scheme_and_validate_url
 from skyvern.webeye.main_world_eval import evaluate_in_main_world
 
 if t.TYPE_CHECKING:
@@ -95,56 +101,41 @@ class ExecutionChannel(CdpChannel):
         if not self.page:
             raise RuntimeError(f"{self.class_name} navigate: not connected to a page.")
 
-        normalized = await asyncio.to_thread(validate_fetch_url, self._normalize_url(url))
-
-        await self.page.goto(
-            normalized,
-            wait_until="domcontentloaded",
-            timeout=settings.BROWSER_ACTION_TIMEOUT_MS,
-        )
+        normalized = prepend_scheme_and_validate_url(self._normalize_url(url))
+        await open_address(self.page, normalized, wait_until="commit")
+        await self.page.wait_for_load_state("domcontentloaded", timeout=settings.BROWSER_ACTION_TIMEOUT_MS)
 
         LOG.info(f"{self.class_name} navigated", target_url=normalized, **self.identity)
 
     async def reload(self, hard: bool = False) -> None:
         LOG.info(f"{self.class_name} reloading", hard=hard, **self.identity)
-
-        if not self.page:
-            raise RuntimeError(f"{self.class_name} reload: not connected to a page.")
-
-        if hard:
-            cdp_session = await self.page.context.new_cdp_session(self.page)
-            try:
-                await cdp_session.send("Network.clearBrowserCache")
-            finally:
-                await cdp_session.detach()
-
-        await self.page.reload(
-            wait_until="domcontentloaded",
-            timeout=settings.BROWSER_ACTION_TIMEOUT_MS,
-        )
+        await self._move_in_history(0, clear_cache=hard)
 
     async def go_back(self) -> None:
         LOG.info(f"{self.class_name} going back", **self.identity)
-
-        if not self.page:
-            raise RuntimeError(f"{self.class_name} go_back: not connected to a page.")
-
-        # Playwright returns None when there is no history to go back to; that is fine.
-        await self.page.go_back(
-            wait_until="domcontentloaded",
-            timeout=settings.BROWSER_ACTION_TIMEOUT_MS,
-        )
+        await self._move_in_history(-1)
 
     async def go_forward(self) -> None:
         LOG.info(f"{self.class_name} going forward", **self.identity)
+        await self._move_in_history(1)
 
+    async def _move_in_history(self, offset: int, clear_cache: bool = False) -> None:
         if not self.page:
-            raise RuntimeError(f"{self.class_name} go_forward: not connected to a page.")
+            raise RuntimeError(f"{self.class_name} move in history: not connected to a page.")
 
-        await self.page.go_forward(
-            wait_until="domcontentloaded",
-            timeout=settings.BROWSER_ACTION_TIMEOUT_MS,
-        )
+        cdp_session = await self.page.context.new_cdp_session(self.page)
+        try:
+            if clear_cache:
+                await cdp_session.send("Network.clearBrowserCache")
+            watch = await start_history_move(cdp_session, self.page, offset)
+            # None means that the history has no entry there; that is fine.
+            if watch is not None and not await finish_history_move(watch):
+                raise RuntimeError(f"{self.class_name} move in history: the browser got no page.")
+        finally:
+            # The browser answers this only after a step that is under way has landed.
+            with suppress(Exception):
+                await asyncio.wait_for(cdp_session.detach(), settings.BROWSER_ACTION_TIMEOUT_MS / 1000)
+            await settle_landings(self.page)
 
     async def take_screenshot(self) -> str:
         LOG.info(f"{self.class_name} taking screenshot", **self.identity)
@@ -218,8 +209,8 @@ class ExecutionChannel(CdpChannel):
 
     @staticmethod
     def _normalize_url(url: str) -> str:
-        """Settle the scheme only. This says nothing about the destination — callers must pass the
-        result through ``validate_fetch_url`` before navigating."""
+        """Settle the scheme only. This says nothing about the destination — callers must navigate
+        with ``open_address``, which checks it."""
         candidate = url.strip()
         if not candidate:
             raise ValueError("URL must not be empty")

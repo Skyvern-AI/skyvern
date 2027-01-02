@@ -31,6 +31,7 @@ from skyvern.forge.sdk.forge_log import setup_logger
 from skyvern.forge.sdk.workflow.models.block import CodeBlock
 from skyvern.forge.taskv3 import engine as taskv3_engine
 from skyvern.services import organization_log_scope
+from skyvern.webeye import internal_address_rules
 from tests.unit.chromium_probe import chromium_available
 
 _monkeypatch_setattr = pytest.MonkeyPatch.setattr
@@ -125,8 +126,10 @@ def _bundled_public_suffix_list() -> Iterator[None]:
 
 @pytest.fixture(autouse=True)
 def _url_validation_enabled(monkeypatch: pytest.MonkeyPatch) -> None:
-    """URL validation is off by default; tests assert the validated behavior unless they opt out."""
+    """URL validation is off by default; tests assert the validated behavior unless they opt out. Only the browser's own
+    rules stay off: a faked browser never loads them, and a real one opens pages of this machine."""
     monkeypatch.setattr(settings, "ENABLE_URL_VALIDATION", True)
+    monkeypatch.setattr(internal_address_rules, "settings", SimpleNamespace(ENABLE_URL_VALIDATION=False))
 
 
 async def _discard_action_log_batch(*args: object) -> None:

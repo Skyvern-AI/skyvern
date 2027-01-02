@@ -52,6 +52,14 @@ class DestinationBlockedError(ValueError):
     """A destination is malformed or violates browser egress policy."""
 
 
+class InternalDestinationError(DestinationBlockedError):
+    pass
+
+
+class InternalDestinationReason(str):
+    """A block reason that came from an InternalDestinationError."""
+
+
 class DestinationResolutionError(ValueError):
     """A destination cannot be resolved to a usable public peer."""
 
@@ -218,14 +226,14 @@ def resolve_public_destination(url: str, *, allow_local_hosts: bool = True) -> R
         literal_ip = _parse_whatwg_ipv4(host)
     if literal_ip is not None:
         if not allowed_locally and not _ip_is_public(literal_ip):
-            raise DestinationBlockedError(f"blocked egress to internal address {raw_host}")
+            raise InternalDestinationError(f"blocked egress to internal address {raw_host}")
         return ResolvedDestination(host, port, (str(literal_ip),))
 
     normalized_host = to_ascii_host(host).lower()
     if not allowed_locally and (
         normalized_host in BLOCKED_HOST_NAMES or normalized_host.endswith(BLOCKED_HOST_SUFFIXES)
     ):
-        raise DestinationBlockedError(f"blocked egress to internal hostname {raw_host}")
+        raise InternalDestinationError(f"blocked egress to internal hostname {raw_host}")
 
     try:
         resolved_addresses = resolve_host(normalized_host)
@@ -239,7 +247,7 @@ def resolve_public_destination(url: str, *, allow_local_hosts: bool = True) -> R
         except ValueError:
             continue
         if not allowed_locally and not _ip_is_public(resolved_ip):
-            raise DestinationBlockedError(f"blocked egress to internal hostname {host} (resolved {address})")
+            raise InternalDestinationError(f"blocked egress to internal hostname {host} (resolved {address})")
         numeric_address = str(resolved_ip)
         if numeric_address not in addresses:
             addresses.append(numeric_address)
@@ -290,6 +298,8 @@ def classify_url(url: str) -> str | None:
     """Return a block reason for an internal or unverifiable destination, or None if allowed."""
     try:
         resolve_public_destination(url)
+    except InternalDestinationError as exc:
+        return InternalDestinationReason(exc)
     except DestinationBlockedError as exc:
         return str(exc)
     except DestinationResolutionError:

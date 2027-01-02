@@ -6,7 +6,7 @@ import type { BranchContext } from "@/store/WorkflowPanelStore";
 import { replaceJinjaReference } from "./jinjaReferences";
 import type { AppNode, WorkflowBlockNode } from "./nodes";
 import {
-  MAX_STEPS_DEFAULT,
+  leaveV2Engine,
   type NavigationNodeData,
 } from "./nodes/NavigationNode/types";
 import type { NodeBaseData } from "./nodes/types";
@@ -41,8 +41,6 @@ type BranchConditionLike = {
 type ConditionalDataLike = NodeBaseData & {
   activeBranchId: string | null;
   branches: Array<BranchConditionLike>;
-  mergeLabel?: string | null;
-  inferredMergeLabel?: string | null;
 };
 
 const SKIP_KEYS_FOR_REFERENCE_REWRITE = new Set([
@@ -187,7 +185,6 @@ function getBranchContextForNode(
     conditionalNodeId: data.conditionalNodeId,
     conditionalLabel: data.conditionalLabel ?? data.conditionalNodeId,
     branchId: data.conditionalBranchId,
-    mergeLabel: data.conditionalMergeLabel ?? null,
   };
 }
 
@@ -359,10 +356,7 @@ export function duplicateBlockBelow({
         engineData.engine === RunEngine.SkyvernV2
       ) {
         const navigation = clonedData as NavigationNodeData;
-        navigation.navigationGoal =
-          navigation.prompt || navigation.navigationGoal;
-        navigation.prompt = "";
-        navigation.maxSteps = MAX_STEPS_DEFAULT;
+        Object.assign(navigation, leaveV2Engine(navigation));
       }
       engineData.engine = null;
       engineData.enginePinned = false;
@@ -388,15 +382,6 @@ export function duplicateBlockBelow({
       }
     }
 
-    if (
-      clonedData.conditionalMergeLabel &&
-      labelMap.has(clonedData.conditionalMergeLabel)
-    ) {
-      clonedData.conditionalMergeLabel = labelMap.get(
-        clonedData.conditionalMergeLabel,
-      )!;
-    }
-
     if (isConditionalData(clonedData)) {
       const oldActiveBranchId = clonedData.activeBranchId;
       clonedData.branches = clonedData.branches.map((branch) => ({
@@ -410,17 +395,19 @@ export function duplicateBlockBelow({
         ? (branchIdMap.get(branchKey(node.id, oldActiveBranchId)) ??
           oldActiveBranchId)
         : oldActiveBranchId;
-      if (clonedData.mergeLabel && labelMap.has(clonedData.mergeLabel)) {
-        clonedData.mergeLabel = labelMap.get(clonedData.mergeLabel)!;
-      }
-      if (
-        clonedData.inferredMergeLabel &&
-        labelMap.has(clonedData.inferredMergeLabel)
-      ) {
-        clonedData.inferredMergeLabel = labelMap.get(
-          clonedData.inferredMergeLabel,
-        )!;
-      }
+    }
+
+    if (clonedData.loadedLinks) {
+      const idOf = (id: string, owner: string = node.id) =>
+        branchIdMap.get(branchKey(owner, id)) ?? idMap.get(id) ?? id;
+      const around = node.data.conditionalNodeId ?? undefined;
+      clonedData.loadedLinks = clonedData.loadedLinks.map((link) => ({
+        ...link,
+        from: idOf(link.from),
+        drawn: link.drawn && idOf(link.drawn, around),
+        stored: link.stored && idOf(link.stored),
+        ...(link.runs && { runs: idOf(link.runs) }),
+      }));
     }
 
     cloned.data = clonedData;

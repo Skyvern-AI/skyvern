@@ -39,6 +39,7 @@ from skyvern.forge.sdk.workflow.models.block import BlockType
 from skyvern.forge.sdk.workflow.models.workflow import WorkflowRunStatus
 from skyvern.forge.sdk.workflow.service import WorkflowService
 from skyvern.schemas.run_enums import RunEngine, RunType
+from skyvern.schemas.workflows import WorkflowStatus
 from tests.unit.force_stub_app import make_workflow_run_attempts_fake
 from tests.unit.helpers import make_step
 
@@ -327,6 +328,7 @@ async def test_finally_block_re_finalization_records_only_the_minutes_it_added(
         workflow_id="wf_finally",
         workflow_permanent_id="wpid_finally",
         organization_id="org_finally",
+        status=WorkflowStatus.published,
         title="Finally workflow",
         persist_browser_session=False,
         reuse_browser_session=False,

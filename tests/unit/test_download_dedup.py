@@ -100,11 +100,12 @@ def test_mixed_unique_and_duplicate_files(tmp_path: Path) -> None:
     assert len(os.listdir(dir_)) == 2
 
 
-def test_original_filename_kept_over_suffixed_duplicate(tmp_path: Path) -> None:
-    """Sorted order keeps the original name over the _1 suffixed copy."""
+@pytest.mark.parametrize("copy_name", ["Alignment-Feb-2026_1.xlsx", "Alignment-Feb-2026 (1).xlsx"])
+def test_original_filename_kept_over_suffixed_duplicate(tmp_path: Path, copy_name: str) -> None:
+    """Of two equal files the original name stays, whichever way its copy was numbered."""
     dir_ = str(tmp_path)
     a = _write_file(dir_, "Alignment-Feb-2026.xlsx", b"same content")
-    b = _write_file(dir_, "Alignment-Feb-2026_1.xlsx", b"same content")
+    b = _write_file(dir_, copy_name, b"same content")
 
     result = _deduplicate_new_files({a, b})
 
@@ -202,7 +203,7 @@ def test_equal_complete_pdfs_are_reported_once_and_both_stay_on_disk(tmp_path: P
 
     result = _deduplicate_new_files({a, b})
 
-    assert result == [b]
+    assert result == [a]
     assert sorted(os.listdir(dir_)) == ["invoice (1).pdf", "invoice.pdf"]
 
 
@@ -223,7 +224,7 @@ def test_every_equal_pdf_capture_stays_on_disk_whatever_its_size_or_completeness
 
     result = _deduplicate_new_files({a, b})
 
-    assert result == [b]
+    assert result == [a]
     assert sorted(os.listdir(dir_)) == ["report (1).pdf", "report.pdf"]
 
 
@@ -234,5 +235,5 @@ def test_a_duplicate_whose_first_bytes_cannot_be_read_stays_on_disk(
     a, b = _write_file(dir_, "report.bin", b"same bytes"), _write_file(dir_, "report (1).bin", b"same bytes")
     monkeypatch.setattr(unique_pdfs, "open", MagicMock(side_effect=PermissionError("unreadable")), raising=False)
 
-    assert _deduplicate_new_files({a, b}) == [b]
+    assert _deduplicate_new_files({a, b}) == [a]
     assert sorted(os.listdir(dir_)) == ["report (1).bin", "report.bin"]

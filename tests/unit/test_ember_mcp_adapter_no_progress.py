@@ -25,6 +25,7 @@ def _agent_ctx() -> EmberContext:
         workflow_yaml="",
         browser_session_id="pbs_1",
         stream=MagicMock(),
+        api_key="sk-test",
         user_message="scout",
     )
 

@@ -15,6 +15,7 @@ import { GOOGLE_GMAIL_MODIFY_SCOPE } from "@/util/googleScopes";
 import {
   googleCredentialGmailCapabilities,
   hasGoogleOAuthCredentialScopes,
+  isColleaguesGoogleAccount,
   type GmailCapability,
 } from "@/hooks/useGoogleOAuthCredentials";
 import { cn } from "@/util/utils";
@@ -36,12 +37,13 @@ const PILL =
   "inline-flex items-center gap-1.5 whitespace-nowrap rounded-md border px-2 py-0.5 text-xs";
 const PILL_GRANTED =
   "border-green-500/20 bg-green-500/10 text-green-700 dark:text-green-400";
+const PILL_WARNING =
+  "border-amber-500/30 bg-amber-500/10 text-amber-700 dark:text-amber-500";
 const PILL_BUTTON =
   "transition-colors focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-ring disabled:cursor-not-allowed disabled:opacity-50";
 
 type PillsProps = {
   credential: GoogleOAuthCredential;
-  needsReconnect?: boolean;
   pendingAction?: GmailCapability | "reconnect" | null;
   disabled?: boolean;
   // Disabled because the user lacks the permission, which the pills then explain.
@@ -53,7 +55,6 @@ type PillsProps = {
 
 function GmailCapabilityPills({
   credential,
-  needsReconnect = false,
   pendingAction = null,
   disabled = false,
   adminOnly = false,
@@ -62,6 +63,7 @@ function GmailCapabilityPills({
   onReconnect,
 }: PillsProps) {
   const name = credential.credential_name;
+  const own = !isColleaguesGoogleAccount(credential);
   const isBusy = disabled || adminOnly || pendingAction !== null;
   const reconnectPill = (label: string, ariaLabel: string, key?: string) => (
     <AdminOnlyTooltip
@@ -74,11 +76,7 @@ function GmailCapabilityPills({
         aria-label={ariaLabel}
         disabled={isBusy}
         onClick={onReconnect}
-        className={cn(
-          PILL,
-          PILL_BUTTON,
-          "border-amber-500/30 bg-amber-500/10 text-amber-700 hover:bg-amber-500/20 dark:text-amber-500",
-        )}
+        className={cn(PILL, PILL_BUTTON, PILL_WARNING, "hover:bg-amber-500/20")}
       >
         {pendingAction === "reconnect" ? (
           <ReloadIcon className="size-3 animate-spin" />
@@ -89,10 +87,6 @@ function GmailCapabilityPills({
       </button>
     </AdminOnlyTooltip>
   );
-
-  if (needsReconnect) {
-    return reconnectPill("Reconnect", `Reconnect ${name}`);
-  }
 
   const enabled = googleCredentialGmailCapabilities(credential);
   return (
@@ -106,6 +100,7 @@ function GmailCapabilityPills({
             </span>
           );
         }
+        if (!own) return null;
         // The server refuses to add sending to a connection with no recorded account.
         if (id === "send" && !credential.email_address) {
           return onReconnect ? (
@@ -166,6 +161,7 @@ function GmailOrganizeControl({
   const granted = hasGoogleOAuthCredentialScopes(credential, [
     GOOGLE_GMAIL_MODIFY_SCOPE,
   ]);
+  if (!granted && isColleaguesGoogleAccount(credential)) return null;
   if (!granted && !credential.gmail_organize_upgrade_ready) {
     return (
       <span className="text-xs text-muted-foreground">

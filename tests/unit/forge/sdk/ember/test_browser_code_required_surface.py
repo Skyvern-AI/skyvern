@@ -18,6 +18,7 @@ from skyvern.forge.sdk.ember.browser_ablation import (
     dispatch_allowlist_enforced,
     resolve_ember_tool_surface,
 )
+from skyvern.forge.sdk.ember.config import ALL_BLOCK_FAMILIES
 from skyvern.forge.sdk.ember.mcp_adapter import SkyvernOverlayMCPServer
 from skyvern.forge.sdk.ember.tools import (
     NATIVE_TOOLS,
@@ -67,7 +68,10 @@ def _surface(*, browser_code_available: bool) -> EmberToolSurface:
     return resolve_ember_tool_surface(
         mode=None,
         native_tools=ember_native_tools(
-            supports_question_tool=True, browser_code_available=browser_code_available, run_tools_available=True
+            supports_question_tool=True,
+            browser_code_available=browser_code_available,
+            run_tools_available=True,
+            authoring_capability=ALL_BLOCK_FAMILIES,
         ),
         alias_map=get_skyvern_mcp_alias_map(),
         overlays=_build_skyvern_mcp_overlays(),

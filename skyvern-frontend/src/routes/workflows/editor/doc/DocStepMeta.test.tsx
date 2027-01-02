@@ -84,7 +84,9 @@ describe("Doc step summary line", () => {
       } as WorkflowBlockNode,
       true,
     );
-    expect(screen.getByText("Web Search")).toBeTruthy();
+    expect(
+      screen.getByRole("button", { name: /^Tools: Web Search\./ }),
+    ).toBeTruthy();
     expect(getDocMissingSettings(node)).toEqual(["Tools"]);
     expect(
       getDocMissingSettings({

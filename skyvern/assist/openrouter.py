@@ -1,5 +1,7 @@
-"""The assist loop on OpenRouter's OpenAI-compatible chat completions API, so any vision model with tool calling can
-drive the screen. The computer is one function tool whose `action` names a member of the assist computer toolset."""
+"""The assist loop on an OpenAI-compatible API (a provider of CHAT_PROVIDERS, or Skyvern's hosted one for models other
+than Claude), so any vision model with tool calling can drive the screen. The computer is one function tool whose
+`action` names a member of the assist computer toolset. The conversation is kept as chat completions messages, and
+converted for providers that need the Responses API."""
 
 from __future__ import annotations
 
@@ -11,14 +13,15 @@ import httpx
 from anthropic.tools import ToolError
 from anthropic.tools.computer import BetaToolsetCallContext
 
+from skyvern.assist.providers import ChatProvider
 from skyvern.assist.skyvern_account import START_RUN_TOOL, openai_functions
+from skyvern.assist.ui_tree import DROPPED_TREE, UI_ACTION_TOOLS, is_tree_text
 
-OPENROUTER_URL = "https://openrouter.ai/api/v1/chat/completions"
 DEFAULT_OPENROUTER_MODEL = "anthropic/claude-sonnet-4.5"
-MAX_TOKENS = 4096
 REQUEST_SECONDS = 180
 # Older screenshots are dropped from the conversation: each costs tokens and latency on every later request.
 KEPT_SCREENSHOTS = 3
+KEPT_TREES = 2
 
 COORDINATE = {"type": "array", "items": {"type": "integer"}, "minItems": 2, "maxItems": 2}
 MEMBER_FIELDS: dict[str, tuple[str, ...]] = {
@@ -99,13 +102,25 @@ def to_openai_content(blocks: Any) -> list[dict[str, Any]]:
 
 
 def drop_old_screenshots(messages: list[dict[str, Any]]) -> None:
-    seen = 0
+    """Keep the newest screenshots and UI trees: each older one costs tokens and latency on every later request."""
+    seen = trees = 0
     for message in reversed(messages):
         content = message.get("content")
+        if isinstance(content, str) and message.get("role") == "tool" and is_tree_text(content):
+            trees += 1
+            if trees > KEPT_TREES:
+                message["content"] = DROPPED_TREE
+            continue
         if not isinstance(content, list):
             continue
         for index in range(len(content) - 1, -1, -1):
-            if content[index].get("type") != "image_url":
+            part = content[index]
+            if part.get("type") == "text" and is_tree_text(str(part.get("text") or "")):
+                trees += 1
+                if trees > KEPT_TREES:
+                    content[index] = {"type": "text", "text": DROPPED_TREE}
+                continue
+            if part.get("type") != "image_url":
                 continue
             seen += 1
             if seen > KEPT_SCREENSHOTS:
@@ -118,8 +133,10 @@ def tool_text(parts: list[dict[str, Any]]) -> str:
 
 async def run_openrouter_loop(
     *,
-    api_key: str,
     model: str,
+    url: str,
+    auth: dict[str, str],
+    chat: ChatProvider,
     system: str,
     request: str,
     first: Any,
@@ -135,37 +152,45 @@ async def run_openrouter_loop(
     dry_run: bool = False,
     http: httpx.AsyncClient | None = None,
     extra_tools: list[Any] | None = None,
+    tree_after: Callable[[], Awaitable[list[dict[str, Any]]]] | None = None,
 ) -> tuple[str, str]:
     """Run one request to the end. Returns (status, message) with status done, stopped or error."""
     messages: list[dict[str, Any]] = [
         {"role": "system", "content": system},
         {"role": "user", "content": [{"type": "text", "text": request}, *to_openai_content(first)]},
     ]
+    label = chat.label
     owned = http is None
     client = http or httpx.AsyncClient(timeout=REQUEST_SECONDS)
-    headers = {"Authorization": f"Bearer {api_key}", "X-Title": "Skyvern assist"}
+    headers = {**auth, **({"X-Title": "Skyvern assist"} if label == "OpenRouter" else {})}
     tools = {tool.name: tool for tool in extra_tools or []}
     functions = [COMPUTER_FUNCTION, CONFIRM_FUNCTION, *openai_functions(list(tools.values()))]
+    include = ["reasoning.encrypted_content"]
     try:
-        for _ in range(max_steps):
+        for step in range(max_steps):
             timing.start_turn()
-            body = {
-                "model": model,
-                "max_tokens": MAX_TOKENS,
-                "messages": messages,
-                "tools": functions,
-            }
+            body: dict[str, Any] = (
+                responses_body(model, chat.max_tokens, messages, functions, include)
+                if chat.responses_api
+                else {"model": model, "max_tokens": chat.max_tokens, "messages": messages, "tools": functions}
+            )
             try:
-                response = await client.post(OPENROUTER_URL, json=body, headers=headers, timeout=REQUEST_SECONDS)
+                response = await client.post(url, json=body, headers=headers, timeout=REQUEST_SECONDS)
             except httpx.HTTPError as error:
-                return "error", f"The OpenRouter request failed: {error}"
+                return "error", f"The {label} request failed: {error}"
+            if response.status_code == 400 and include and "encrypted content" in response.text.lower():
+                # OpenAI's models without reasoning refuse the include.
+                include = []
+                continue
             if response.status_code != 200:
-                return "error", f"OpenRouter answered {response.status_code}: {response.text[:500]}"
+                return "error", f"{label} answered {response.status_code}: {response.text[:500]}"
             data = response.json()
             timing.model_done(Usage(data.get("usage")))
             if data.get("error"):
-                return "error", f"OpenRouter returned an error: {json.dumps(data['error'])[:500]}"
-            reply = data["choices"][0]["message"]
+                return "error", f"{label} returned an error: {json.dumps(data['error'])[:500]}"
+            if chat.responses_api and data.get("status") == "incomplete":
+                return "error", f"{label} stopped early: {(data.get('incomplete_details') or {}).get('reason')}."
+            reply = responses_reply(data) if chat.responses_api else data["choices"][0]["message"]
             said = reply.get("content") or ""
             if isinstance(said, list):
                 said = tool_text(said)
@@ -177,19 +202,37 @@ async def run_openrouter_loop(
                     function = call.get("function") or {}
                     out(f"   would call {function.get('name')} {function.get('arguments')}")
                 return "done", f"{len(calls)} tool calls, nothing sent."
-            messages.append({"role": "assistant", "content": said or None, **({"tool_calls": calls} if calls else {})})
+            message = {"role": "assistant", "content": said or None, **({"tool_calls": calls} if calls else {})}
+            if chat.responses_api:
+                message["output"] = reply["output"]
+            if chat.replay_reasoning and reply.get("reasoning_content"):
+                message["reasoning_content"] = reply["reasoning_content"]
+            messages.append(message)
+            if not calls and not chat.responses_api and data["choices"][0].get("finish_reason") == "length":
+                return "error", f"{label} stopped early: the reply was too long."
             if not calls:
-                return "done", said.strip() or "Done."
+                # On the last step there is no turn left to act on it, and the run did finish.
+                if step + 1 >= max_steps or (correction := take_corrections()) is None:
+                    return "done", said.strip() or "Done."
+                # Said while the model wrote its closing answer.
+                messages.append({"role": "user", "content": [{"type": "text", "text": correction}]})
+                timing.end_turn()
+                continue
             screen: list[dict[str, Any]] = []
-            needs_frame = False
+            needs_frame = needs_tree = False
             desk.after_confirm = False
             for call in calls:
                 result, frame, sent_input = await run_call(call, desk, confirm, timing.mark, tools)
                 messages.append({"role": "tool", "tool_call_id": call.get("id"), "content": result})
+                name = (call.get("function") or {}).get("name")
                 if frame:
-                    screen, needs_frame = frame, False
+                    screen, needs_frame, needs_tree = frame, False, False
                 elif sent_input:
-                    needs_frame = True
+                    needs_frame, needs_tree = True, False
+                elif name in UI_ACTION_TOOLS and not result.startswith("Error:"):
+                    screen, needs_tree, needs_frame = [], True, False
+                elif name == "ui_snapshot":
+                    needs_tree = False
                 if is_stopped():
                     break
             if is_stopped():
@@ -197,6 +240,9 @@ async def run_openrouter_loop(
             await wait_running()
             if is_stopped():
                 return "stopped", f"Stopped: {is_stopped()}."
+            correction = take_corrections()
+            if correction and not screen and not needs_tree:
+                needs_frame = True
             if needs_frame:
                 _, screen, _ = await run_call(
                     {"function": {"name": "computer", "arguments": '{"action": "screenshot"}'}},
@@ -204,7 +250,9 @@ async def run_openrouter_loop(
                     confirm,
                     timing.mark,
                 )
-            if correction := take_corrections():
+            if needs_tree and tree_after is not None:
+                screen = [*screen, *await tree_after()]
+            if correction:
                 messages.append({"role": "user", "content": [{"type": "text", "text": correction}]})
             if screen:
                 messages.append({"role": "user", "content": [{"type": "text", "text": "The screen now:"}, *screen]})
@@ -216,17 +264,71 @@ async def run_openrouter_loop(
             await client.aclose()
 
 
+def responses_body(
+    model: str,
+    max_tokens: int,
+    messages: list[dict[str, Any]],
+    functions: list[dict[str, Any]],
+    include: list[str],
+) -> dict[str, Any]:
+    """The conversation as a stateless Responses API request."""
+    items: list[dict[str, Any]] = []
+    for message in messages:
+        role, content = message["role"], message.get("content")
+        if role == "tool":
+            items.append({"type": "function_call_output", "call_id": message["tool_call_id"], "output": content})
+            continue
+        if role == "assistant":
+            items += message["output"]
+            continue
+        if isinstance(content, list):
+            content = [
+                {"type": "input_image", "image_url": part["image_url"]["url"]}
+                if part["type"] == "image_url"
+                else {"type": "input_text", "text": part["text"]}
+                for part in content
+            ]
+        items.append({"role": role, "content": content})
+    return {
+        "model": model,
+        "max_output_tokens": max_tokens,
+        "input": items,
+        # Strict schemas refuse optional arguments, which most of these tools have.
+        "tools": [{"type": "function", "strict": False, **function["function"]} for function in functions],
+        "store": False,
+        "include": include,
+    }
+
+
+def responses_reply(data: dict[str, Any]) -> dict[str, Any]:
+    """A Responses API answer as a chat completions message, with the output items the next request sends back."""
+    text: list[str] = []
+    calls: list[dict[str, Any]] = []
+    output: list[dict[str, Any]] = []
+    for item in data.get("output") or []:
+        # Nothing is stored, so reasoning can only go back encrypted. A call's id would tie it to reasoning left out.
+        if item.get("type") != "reasoning" or item.get("encrypted_content"):
+            unsent = "id" if item.get("type") == "function_call" else ""
+            output.append({key: value for key, value in item.items() if value is not None and key != unsent})
+        if item.get("type") == "message":
+            text += [part.get("text") or part.get("refusal") or "" for part in item.get("content") or []]
+        elif item.get("type") == "function_call":
+            function = {"name": item["name"], "arguments": item["arguments"]}
+            calls.append({"id": item["call_id"], "type": "function", "function": function})
+    return {"content": "\n".join(text), "tool_calls": calls, "output": output}
+
+
 class Usage:
-    """OpenRouter's usage counts under the Anthropic names Timing reads."""
+    """OpenAI-style usage counts (chat completions or Responses) under the Anthropic names Timing reads."""
 
     def __init__(self, usage: Any) -> None:
         usage = usage if isinstance(usage, dict) else {}
-        details = usage.get("prompt_tokens_details") or {}
+        details = usage.get("prompt_tokens_details") or usage.get("input_tokens_details") or {}
         cached = details.get("cached_tokens") if isinstance(details, dict) else None
-        prompt = usage.get("prompt_tokens")
+        prompt = usage.get("prompt_tokens", usage.get("input_tokens"))
         self.cache_read_input_tokens = cached if isinstance(cached, int) else None
         self.input_tokens = prompt - (cached or 0) if isinstance(prompt, int) else None
-        self.output_tokens = usage.get("completion_tokens")
+        self.output_tokens = usage.get("completion_tokens", usage.get("output_tokens"))
 
 
 async def run_call(

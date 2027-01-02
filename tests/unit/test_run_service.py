@@ -255,6 +255,7 @@ async def test_task_run_response_builds_when_the_task_has_no_navigation_goal(
         status=TaskStatus.completed,
         created_at=now,
         modified_at=now,
+        browser_session_id="pbs_1",
     )
     monkeypatch.setattr(
         run_service.app,
@@ -274,6 +275,7 @@ async def test_task_run_response_builds_when_the_task_has_no_navigation_goal(
     assert run_response.run_request is not None
     assert run_response.run_request.otp_request_id == "otpr_response"
     assert run_response.run_request.prompt == expected_prompt
+    assert run_response.browser_session_id == "pbs_1"
 
 
 WORKFLOW_ID = "wpid_1"

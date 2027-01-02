@@ -12,7 +12,6 @@ const branch: BranchContext = {
   branchId: "branch-a",
   conditionalLabel: "conditional",
   conditionalNodeId: "conditional-node",
-  mergeLabel: null,
 };
 
 function edge(overrides: Partial<Edge>): Edge {
@@ -90,7 +89,6 @@ describe("findBranchContextForInsertion", () => {
             data: {
               conditionalBranchId: "branch-a",
               conditionalLabel: "conditional",
-              conditionalMergeLabel: null,
               conditionalNodeId: "conditional-node",
               label: "block_1",
             },
@@ -114,7 +112,6 @@ describe("findBranchContextForInsertion", () => {
             data: {
               conditionalBranchId: "branch-a",
               conditionalLabel: "conditional",
-              conditionalMergeLabel: null,
               conditionalNodeId: "conditional-node",
               label: "block_8",
             },
@@ -145,7 +142,6 @@ describe("findBranchContextForInsertion", () => {
               activeBranchId: "branch-a",
               branches: [{ id: "branch-a" }, { id: "branch-b" }],
               label: "conditional",
-              mergeLabel: null,
             },
           },
           {
@@ -155,7 +151,6 @@ describe("findBranchContextForInsertion", () => {
             data: {
               conditionalBranchId: "branch-a",
               conditionalLabel: "conditional",
-              conditionalMergeLabel: null,
               conditionalNodeId: "conditional-node",
               label: "block_loop",
             },
@@ -182,7 +177,6 @@ describe("findBranchContextForInsertion", () => {
               activeBranchId: "branch-a",
               branches: [{ id: "branch-a" }],
               label: "conditional",
-              mergeLabel: null,
             },
           },
           {
@@ -192,7 +186,6 @@ describe("findBranchContextForInsertion", () => {
             data: {
               conditionalBranchId: "branch-a",
               conditionalLabel: "conditional",
-              conditionalMergeLabel: null,
               conditionalNodeId: "conditional-node",
               label: "block_loop",
             },
@@ -215,7 +208,6 @@ describe("findBranchContextForInsertion", () => {
               activeBranchId: "branch-a",
               branches: [{ id: "branch-a" }, { id: "branch-b" }],
               label: "conditional",
-              mergeLabel: null,
             },
           },
           {
@@ -241,7 +233,6 @@ describe("findBranchContextForInsertion", () => {
               activeBranchId: "branch-a",
               branches: [{ id: "branch-a" }, { id: "branch-b" }],
               label: "conditional",
-              mergeLabel: null,
             },
           },
         ],
@@ -261,7 +252,6 @@ describe("findBranchContextForInsertion", () => {
               activeBranchId: "branch-a",
               branches: [{ id: "branch-a" }, { id: "branch-b" }],
               label: "conditional",
-              mergeLabel: null,
             },
           },
         ],
@@ -288,7 +278,6 @@ describe("findBranchContextForInsertion", () => {
               activeBranchId: "outer-branch-a",
               branches: [{ id: "outer-branch-a" }, { id: "outer-branch-b" }],
               label: "outer",
-              mergeLabel: null,
             },
           },
           {
@@ -300,12 +289,10 @@ describe("findBranchContextForInsertion", () => {
               conditionalNodeId: "outer-conditional",
               conditionalBranchId: "outer-branch-a",
               conditionalLabel: "outer",
-              conditionalMergeLabel: null,
               // The inner conditional's own branch state.
               activeBranchId: "inner-branch-a",
               branches: [{ id: "inner-branch-a" }, { id: "inner-branch-b" }],
               label: "inner",
-              mergeLabel: null,
             },
           },
           {
@@ -322,7 +309,6 @@ describe("findBranchContextForInsertion", () => {
       branchId: "inner-branch-a",
       conditionalLabel: "inner",
       conditionalNodeId: "inner-conditional",
-      mergeLabel: null,
     });
   });
 });

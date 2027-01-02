@@ -352,6 +352,11 @@ def _scrubbed_url(ctx: AgentContext, url: str, secret_markers: set[str]) -> str:
     return "" if any(marker in lowered for marker in secret_markers) else scrubbed
 
 
+def reported_source_url(ctx: AgentContext, url: str, page_url: str) -> str | None:
+    markers = _secret_url_markers(ctx)
+    return _reported_request_url(_scrubbed_url(ctx, url, markers), _scrubbed_url(ctx, page_url, markers))
+
+
 def _with_scrubbed_urls(ctx: AgentContext, entry: RequestFailure, secret_markers: set[str]) -> RequestFailure:
     scrubbed = entry.copy()
     scrubbed["url"] = _scrubbed_url(ctx, entry["url"], secret_markers)
@@ -1598,6 +1603,10 @@ async def _handle_browser_session_loss(
             call_path=call_path,
         )
         return "failed"
+    if lost_session_id == ctx.running_browser_pin:
+        # The user's own browser: it is theirs to close, and nothing replaces it while it is selected.
+        LOG.info("Browser session loss on the selected running browser; not closing or replacing it", tool=tool_name)
+        return "failed"
 
     # Promotion of retained browser-code source holds this same context lock through persistence.
     # Recovery must not retire the browser or advance its generation while that promotion is in flight.
@@ -1816,6 +1825,9 @@ async def _prepare_browser_session_for_dispatch(
         prior_session_id = ctx.browser_session_id
         if not prior_session_id:
             return await ensure_browser_session(ctx), None, None
+        if prior_session_id == ctx.running_browser_pin:
+            # Another chat's recorded replacement for this browser must not rebind it away from the user's selection.
+            return None, None, None
 
         async with _browser_session_continuity_lock(ctx.organization_id, prior_session_id):
             recorded = await _get_continuity_outcome(ctx.organization_id, prior_session_id)
@@ -2059,24 +2071,34 @@ class SkyvernOverlayMCPServer(MCPServer):
     def requires_browser(self, tool_name: str) -> bool:
         return self._overlays.get(tool_name, SchemaOverlay()).requires_browser
 
+    @contextmanager
+    def _caller_identity(self) -> Iterator[None]:
+        ctx = self._context_provider()
+        if not ctx.api_key:
+            raise RuntimeError("Ember agent context missing api_key")
+        override_token = set_api_key_override(ctx.api_key)
+        try:
+            with request_session_scope(ctx.organization_id):
+                yield
+        finally:
+            reset_api_key_override(override_token)
+
     async def connect(self) -> None:
-        with _reporting_lifecycle_failure("connect"):
-            ctx = self._context_provider()
-            if not ctx.api_key:
-                raise RuntimeError("Ember agent context missing api_key")
+        with _reporting_lifecycle_failure("connect"), self._caller_identity():
             stack = AsyncExitStack()
             await stack.__aenter__()
             client = Client(self._transport)
-            # The in-process transport's server task copies context vars once, at client entry, so a
-            # per-call override never reaches tool bodies; without this they authenticate as the server key.
-            override_token = set_api_key_override(ctx.api_key)
-            try:
-                with request_session_scope(ctx.organization_id):
-                    await stack.enter_async_context(client)
-            finally:
-                reset_api_key_override(override_token)
+            await stack.enter_async_context(client)
             self._client = client
             self._exit_stack = stack
+
+    async def _dispatch(self, mcp_name: str, mcp_args: dict[str, Any]) -> FastMCPCallToolResult:
+        if not self._client:
+            raise RuntimeError("Not connected — call connect() first")
+        # The in-process transport runs a request with the context vars of the code that sends it, so without
+        # this the tool body authenticates as the server key.
+        with self._caller_identity():
+            return await self._client.call_tool(mcp_name, mcp_args, raise_on_error=False)
 
     async def cleanup(self) -> None:
         if self._exit_stack:
@@ -2121,7 +2143,7 @@ class SkyvernOverlayMCPServer(MCPServer):
 
             overlay = self._overlays.get(ember_name, SchemaOverlay())
 
-            schema = _apply_schema_overlay(tool.inputSchema, overlay)
+            schema = _apply_schema_overlay(tool.input_schema, overlay)
             schema = _requested_output_path_choices(schema, requested_output_path_choices)
             description = overlay.description or tool.description or ""
             if overlay.description_suffix:
@@ -2343,6 +2365,8 @@ class SkyvernOverlayMCPServer(MCPServer):
                     hook_result = _project_browser_call_outcome(outcome, display_tool_name=tool_name)
                 else:
                     hook_result = scrub_model_facing_tool_result(ember_ctx, hook_result, tool_name=mcp_name)
+                    if overlay.requires_browser:
+                        hook_result.update(binding.provenance())
                 await _stamp_page_state(hook_result)
                 record_tool_step_result_for_ctx(ember_ctx, tool_name, arguments, hook_result)
                 return _ember_to_call_tool_result(hook_result, tool_name)
@@ -2641,8 +2665,7 @@ class SkyvernOverlayMCPServer(MCPServer):
                                 dispatch_started = True
                                 try:
                                     raw_result = await asyncio.wait_for(
-                                        self._client.call_tool(mcp_name, mcp_args, raise_on_error=False),
-                                        timeout=overlay.timeout,
+                                        self._dispatch(mcp_name, mcp_args), timeout=overlay.timeout
                                     )
                                 except BaseException:
                                     phases.unwind()
@@ -2679,10 +2702,7 @@ class SkyvernOverlayMCPServer(MCPServer):
             else:
                 phases.enter("dispatch")
                 dispatch_started = True
-                raw_result = await asyncio.wait_for(
-                    self._client.call_tool(mcp_name, mcp_args, raise_on_error=False),
-                    timeout=overlay.timeout,
-                )
+                raw_result = await asyncio.wait_for(self._dispatch(mcp_name, mcp_args), timeout=overlay.timeout)
                 projected_result, timing_raw_mcp, failed, _ = await _project_result(raw_result)
                 _log_mcp_timing(
                     ember_ctx,
@@ -3025,7 +3045,7 @@ class SkyvernOverlayMCPServer(MCPServer):
                 phases.enter("dispatch")
                 dispatch_started = True
                 try:
-                    raw = await self._client.call_tool(mcp_tool_name, merged_args, raise_on_error=False)
+                    raw = await self._dispatch(mcp_tool_name, merged_args)
                     if uses_shared_browser_outcome:
                         browser_outcome = _normalize_browser_call_outcome(
                             raw_tool_name=mcp_tool_name,

@@ -327,9 +327,8 @@ describe("WorkflowPage analytics link", () => {
   });
 
   it("preserves period/from/to while an empty page rolls back", () => {
-    // The mocked useWorkflowRunsQuery always returns an empty page, so the
-    // rollback effect cascades all the way to page=1 — this still proves the
-    // fix, since period/from/to must survive every intermediate replacement.
+    // The mocked useWorkflowRunsQuery always returns an empty page and no
+    // earlier page had rows, so this deep link goes straight to page=1.
     const { container } = renderWorkflowPage({
       initialEntries: [
         "/workflows/wpid_abc123?period=custom&from=2026-06-01&to=2026-06-03&page=3",

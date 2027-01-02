@@ -33,6 +33,8 @@ export type CodeBlockFailure = {
   message: string | null;
   exceptionClass: string | null;
   sourceLine: string | null;
+  // The proxy gave the browser no connection to the website.
+  tunnelFailed: boolean;
 };
 
 export type RunCodeBlockFailure = CodeBlockFailure & {
@@ -41,7 +43,7 @@ export type RunCodeBlockFailure = CodeBlockFailure & {
 
 type CodeBlockFailureTemplate = Omit<
   CodeBlockFailure,
-  "code" | "line" | "message" | "exceptionClass" | "sourceLine"
+  "code" | "line" | "message" | "exceptionClass" | "sourceLine" | "tunnelFailed"
 >;
 
 const INFRASTRUCTURE: CodeBlockFailureTemplate = {
@@ -50,6 +52,14 @@ const INFRASTRUCTURE: CodeBlockFailureTemplate = {
   guidance:
     "This is a Skyvern-side fault, not a problem with the block's code. Retry the run, and reach out if it keeps happening.",
   recovery: "retry",
+};
+
+const PAGE_OPERATION_LIMIT: CodeBlockFailureTemplate = {
+  kind: "limit",
+  title: "The block used too many browser operations",
+  guidance:
+    "This block issued more browser operations in a single run than the per-run limit allows. Fix with Ember can split the work across several runs or narrow what each run processes.",
+  recovery: "fix",
 };
 
 // Keyed by CodeBlockRunErrorCode (codeblock/codeblock_runner.py), which the API
@@ -76,6 +86,7 @@ const FAILURE_TEMPLATES: Record<string, CodeBlockFailureTemplate> = {
       "Only the page operations Skyvern proxies into the sandbox are available. Fix with Ember can switch the step to a supported page method or a browser block.",
     recovery: "fix",
   },
+  page_operation_limit_exceeded: PAGE_OPERATION_LIMIT,
   unsupported_skyvern_helper: {
     kind: "user-code",
     title: "The code called an unsupported Skyvern helper",
@@ -122,7 +133,7 @@ const FAILURE_TEMPLATES: Record<string, CodeBlockFailureTemplate> = {
     kind: "limit",
     title: "The block ran out of memory",
     guidance:
-      "The block's data did not fit in the sandbox's memory. Fix with Ember can process it in smaller batches or return fewer fields.",
+      "The block's data did not fit in the sandbox's memory. Fix with Ember can give data that is filled into the block's code to the block as an input, process it in smaller batches, or return fewer fields.",
     recovery: "fix",
   },
   parameter_reassembly_memory_limit_exceeded: {
@@ -154,6 +165,12 @@ const FAILURE_TEMPLATES: Record<string, CodeBlockFailureTemplate> = {
     guidance:
       "The code never ran, so this is a Skyvern-side fault, not a problem with the block's code. Retry the run, and reach out if it keeps happening.",
   },
+  code_block_browser_capture_failed: {
+    ...INFRASTRUCTURE,
+    title: "The block's browser could not capture downloads",
+    guidance:
+      "The browser's download capture failed before the code ran, so this is a Skyvern-side fault, not a problem with the block's code. Retry the run, and reach out if it keeps happening.",
+  },
   code_block_browser_access_refused: {
     kind: "infrastructure",
     title: "The run was not allowed to use the browser",
@@ -174,9 +191,9 @@ const FAILURE_TEMPLATES: Record<string, CodeBlockFailureTemplate> = {
   },
   parameter_limit_exceeded: {
     kind: "limit",
-    title: "The block's inputs are too large to transfer",
+    title: "The block's code or inputs are too large",
     guidance:
-      "The block's inputs exceeded the maximum size that can be transferred to the sandbox. Fix with Ember can have an earlier block pass in less data.",
+      "Too much data is filled into the block's code, or its inputs are too large. Fix with Ember can give the data to the block as an input, or have an earlier block pass in less data.",
     recovery: "fix",
   },
   unspecified: {
@@ -329,23 +346,25 @@ export function failingCodeLineFromActions(
   return failingAction ? actionCodeLine(failingAction) : null;
 }
 
-// unsupported_page_operation is one error code for five different guards, so the code alone
+// unsupported_page_operation is one error code for six different guards, so the code alone
 // cannot pick a remedy. codeblock/workflow.py puts the runner-authored class name on the failure
 // output for exactly this; the names come from SAFE_DENIED_OPERATION_EXCEPTION_CLASSES, which
 // allowlists them as carrying no page or parameter data.
 const DENIAL_TEMPLATES: Record<string, CodeBlockFailureTemplate> = {
-  "codeblock.page_operation_broker.PageOperationLimitExceeded": {
-    kind: "limit",
-    title: "The block used too many browser operations",
-    guidance:
-      "This block issued more browser operations in a single run than the per-run limit allows. Fix with Ember can split the work across several runs or narrow what each run processes.",
-    recovery: "fix",
-  },
+  "codeblock.page_operation_broker.PageOperationLimitExceeded":
+    PAGE_OPERATION_LIMIT,
   "codeblock.page_operation_broker.HandleLimitExceeded": {
     kind: "limit",
     title: "The block held too many browser objects",
     guidance:
       "This block used more live browser objects in a single run than the per-run limit allows. Every query_selector or element_handle result, .all() on a filtered, get_by_* or frame-rooted locator, and each locator passed as an argument holds one object until it is released or the run ends. Fix with Ember can move the block to locator chains that hold none, release each object as it goes, or split the work across several runs.",
+    recovery: "fix",
+  },
+  "codeblock.page_operation_broker.ArgumentLimitExceeded": {
+    kind: "limit",
+    title: "The block sent too much data to the page at once",
+    guidance:
+      "One browser operation in this block carried more data than a single call may send. Large data fits best as one text string, such as base64 or hex, rather than a list of values, and very large data has to go in smaller pieces. Fix with Ember can make that change.",
     recovery: "fix",
   },
   "codeblock.page_operation_broker.BlockedEgressError": {
@@ -395,9 +414,12 @@ function templateFor(
   // second slot preserves older secure-runner rows, where the runner enum is
   // first and an accepted workflow code is appended without that discriminator.
   const [runnerCode, appendedDeclaredCode] = errorCodes;
+  // The runner appends the browser's own net::ERR_ code in the same slot.
   const declaredCode =
     typedDeclaredCode ??
-    (runnerCode && runnerCode in FAILURE_TEMPLATES
+    (runnerCode &&
+    runnerCode in FAILURE_TEMPLATES &&
+    !appendedDeclaredCode?.startsWith("net::ERR_")
       ? appendedDeclaredCode
       : undefined);
   if (declaredCode) {
@@ -590,6 +612,7 @@ export function describeCodeBlockFailure(
       facts.exceptionClass ??
       (template.kind === "user-code" ? exceptionName(reason) : null),
     sourceLine: facts.sourceLine,
+    tunnelFailed: errorCodes.includes("net::ERR_TUNNEL_CONNECTION_FAILED"),
   };
 }
 

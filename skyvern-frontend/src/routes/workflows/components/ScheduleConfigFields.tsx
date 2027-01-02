@@ -76,6 +76,8 @@ type Props = {
   // The stored anchor when editing, kept by the server if the first-run field is left empty.
   intervalAnchor?: string | null;
   size?: "default" | "compact";
+  // Only what one can pick: no sentence, no raw cron, no list of the next runs.
+  pickersOnly?: boolean;
   disabled?: boolean;
 };
 
@@ -102,6 +104,7 @@ function ScheduleConfigFields({
   onIntervalChange,
   intervalAnchor = null,
   size = "default",
+  pickersOnly = false,
   disabled = false,
 }: Readonly<Props>) {
   const compact = size === "compact";
@@ -427,7 +430,9 @@ function ScheduleConfigFields({
               }
               disabled={disabled}
             >
-              <SelectTrigger className={cn("w-20", controlClass)}>
+              <SelectTrigger
+                className={cn("w-20 max-md:w-auto max-md:flex-1", controlClass)}
+              >
                 <SelectValue />
               </SelectTrigger>
               <SelectContent>
@@ -446,7 +451,9 @@ function ScheduleConfigFields({
               }
               disabled={disabled}
             >
-              <SelectTrigger className={cn("w-20", controlClass)}>
+              <SelectTrigger
+                className={cn("w-20 max-md:w-auto max-md:flex-1", controlClass)}
+              >
                 <SelectValue />
               </SelectTrigger>
               <SelectContent>
@@ -467,7 +474,9 @@ function ScheduleConfigFields({
               }
               disabled={disabled}
             >
-              <SelectTrigger className={cn("w-20", controlClass)}>
+              <SelectTrigger
+                className={cn("w-20 max-md:w-auto max-md:flex-1", controlClass)}
+              >
                 <SelectValue />
               </SelectTrigger>
               <SelectContent>
@@ -529,7 +538,7 @@ function ScheduleConfigFields({
         </Popover>
       </div>
 
-      {humanReadable && (
+      {humanReadable && (!pickersOnly || isCustom) && (
         <p
           className={cn(
             "text-muted-foreground",
@@ -540,7 +549,7 @@ function ScheduleConfigFields({
         </p>
       )}
 
-      {cronMode && (
+      {cronMode && !pickersOnly && (
         <Collapsible open={advancedOpen} onOpenChange={setAdvancedOpen}>
           <CollapsibleTrigger asChild>
             <button
@@ -578,7 +587,7 @@ function ScheduleConfigFields({
         </Collapsible>
       )}
 
-      {nextRuns.length > 0 && (
+      {nextRuns.length > 0 && !pickersOnly && (
         <div className="space-y-2">
           <Label className={labelClass}>Next Scheduled Runs</Label>
           <div className="space-y-1 rounded-md border border-border bg-slate-elevation3 p-3">

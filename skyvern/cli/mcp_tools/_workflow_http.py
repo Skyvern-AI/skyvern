@@ -106,6 +106,7 @@ async def list_workflow_runs_raw(
     search_key: str | None,
     error_code: str | None,
     include_child_runs: bool = False,
+    tags: list[str] | None = None,
 ) -> list[dict[str, Any]]:
     """GET /v1/workflows/{id}/runs — returns raw workflow run dicts for one workflow."""
     skyvern = get_skyvern()
@@ -121,6 +122,8 @@ async def list_workflow_runs_raw(
         params["search_key"] = search_key
     if error_code is not None:
         params["error_code"] = error_code
+    if tags:
+        params["tags"] = tags
     response = await skyvern._client_wrapper.httpx_client.request(
         f"{PUBLIC_WORKFLOW_ROUTE}/{workflow_id}/runs",
         method="GET",

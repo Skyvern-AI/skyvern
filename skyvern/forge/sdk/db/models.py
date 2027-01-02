@@ -12,6 +12,7 @@ from sqlalchemy import (
     ForeignKeyConstraint,
     Index,
     Integer,
+    LargeBinary,
     Numeric,
     String,
     Text,
@@ -39,6 +40,7 @@ from skyvern.forge.sdk.db.id import (
     generate_bitwarden_credit_card_data_parameter_id,
     generate_bitwarden_login_credential_parameter_id,
     generate_bitwarden_sensitive_information_parameter_id,
+    generate_browser_embed_id,
     generate_browser_profile_id,
     generate_browser_recording_id,
     generate_credential_folder_id,
@@ -49,6 +51,9 @@ from skyvern.forge.sdk.db.id import (
     generate_ember_chat_id,
     generate_ember_chat_message_id,
     generate_ember_completion_criteria_set_id,
+    generate_employee_case_id,
+    generate_employee_entry_id,
+    generate_employee_id,
     generate_folder_id,
     generate_forwarding_address_id,
     generate_gmail_send_dispatch_id,
@@ -886,6 +891,7 @@ class WorkflowScheduleModel(Base):
     created_by = Column(String, nullable=True)
     requested_by = Column(String, nullable=True)
     desktop_machine_id = Column(String, nullable=True)
+    pause_on_credits_exhausted = Column(Boolean, nullable=False, default=False, server_default=sqlalchemy.false())
 
     created_at = Column(DateTime, default=datetime.datetime.utcnow, nullable=False)
     modified_at = Column(
@@ -1782,6 +1788,7 @@ class OrganizationForwardingAddressModel(Base):
     match_mode = Column(String, nullable=False, default="dedicated")
     credential_id = Column(String, ForeignKey("credentials.credential_id", ondelete="SET NULL"), nullable=True)
     sender_allowlist = Column(JSON().with_variant(ARRAY(Text()), "postgresql"), nullable=True)
+    identifier_instruction = Column(Text, nullable=True)
     status = Column(String, nullable=False, default="pending")
     last_received_at = Column(DateTime, nullable=True)
     created_at = Column(DateTime, default=datetime.datetime.utcnow, nullable=False)
@@ -1816,6 +1823,7 @@ class OrganizationInboundEmailModel(Base):
     external_message_id = Column(Text, nullable=True)
     from_address = Column(Text, nullable=False)
     original_recipient = Column(Text, nullable=True)
+    original_sender = Column(Text, nullable=True)
     subject = Column(Text, nullable=False)
     body_text = Column(Text, nullable=False)
     links = Column(JSON, nullable=False, default=list)
@@ -2114,6 +2122,7 @@ class PersistentBrowserSessionModel(Base):
     created_for_workflow_run_id = Column(String, nullable=True)
     # The workflow a Copilot chat provisioned this browser for; folder access follows it. Not a reuse binding.
     created_for_workflow_permanent_id = Column(String, nullable=True)
+    browser_embed_id = Column(String, nullable=True)
     generate_browser_profile = Column(Boolean, default=False, nullable=False, server_default=sqlalchemy.false())
     browser_profile_loaded = Column(Boolean, default=True, nullable=False, server_default=sqlalchemy.true())
     profile_read_only = Column(Boolean, default=False, nullable=False, server_default=sqlalchemy.false())
@@ -2978,6 +2987,22 @@ class AgentFeedbackModel(Base):
     created_at = Column(DateTime, default=datetime.datetime.utcnow, nullable=False)
 
 
+class BrowserEmbedModel(Base):
+    __tablename__ = "browser_embeds"
+
+    browser_embed_id = Column(String, primary_key=True, default=generate_browser_embed_id)
+    organization_id = Column(String, nullable=False, index=True)
+    parent_origin = Column(String, nullable=False)
+    allowed_browsing_hosts = Column(JSON, nullable=False, default=list)
+    allow_file_uploads = Column(Boolean, nullable=False)
+    max_open_browsers = Column(Integer, nullable=False)
+    browser_minutes = Column(Integer, nullable=False)
+    created_by = Column(String, nullable=True)
+    created_at = Column(DateTime, nullable=False, default=datetime.datetime.utcnow)
+    turned_off_by = Column(String, nullable=True)
+    turned_off_at = Column(DateTime, nullable=True)
+
+
 class OrganizationEmbedSettingsModel(Base):
     __tablename__ = "organization_embed_settings"
 
@@ -3002,3 +3027,131 @@ class EmbedTokenRedemptionModel(Base):
     organization_id = Column(String, nullable=False)
     expires_at = Column(DateTime, nullable=False, index=True)
     created_at = Column(DateTime, default=datetime.datetime.utcnow, nullable=False)
+
+
+class EmployeeModel(SoftDeleteMixin, Base):
+    __tablename__ = "employees"
+    __table_args__ = (
+        UniqueConstraint("workflow_permanent_id", name="uq_employees_workflow_permanent_id"),
+        Index("ix_employees_org_created_at", "organization_id", "created_at"),
+    )
+
+    employee_id = Column(String, primary_key=True, default=generate_employee_id)
+    organization_id = Column(String, ForeignKey("organizations.organization_id"), nullable=False)
+    name = Column(String, nullable=False)
+    title = Column(String, nullable=False)
+    # One of the ready-made pictures. Empty when the customer brought their own.
+    picture_key = Column(String, nullable=True)
+    picture = deferred(Column(LargeBinary, nullable=True))
+    # Part of the picture's public address: nobody can guess it, and it changes with the picture.
+    picture_sha256 = Column(String, nullable=True)
+    role_id = Column(String, nullable=True)
+    status = Column(String, nullable=False, default="training", server_default="training")
+    created_by = Column(String, nullable=False)
+    # The version in force: its number, its lines, and who saved it when. An older one that a run has used is in the
+    # versions of the agent.
+    responsibilities = Column(JSON, nullable=False)
+    workflow_permanent_id = Column(String, nullable=True)
+    # Every run starts exactly this version, so a version that was saved another way never runs.
+    workflow_version = Column(Integer, nullable=True)
+    model = Column(String, nullable=True)
+    monthly_budget_credits = Column(Integer, nullable=False, default=100000, server_default="100000")
+    reminder_minutes = Column(Integer, nullable=False, default=15, server_default="15")
+    cancel_minutes = Column(Integer, nullable=False, default=1440, server_default="1440")
+    time_zone = Column(String, nullable=False)
+    signature_says_ai = Column(Boolean, nullable=False, default=True, server_default=sqlalchemy.true())
+    started_at = Column(DateTime, nullable=True)
+
+    created_at = Column(DateTime, default=datetime.datetime.utcnow, nullable=False)
+    modified_at = Column(
+        DateTime,
+        default=datetime.datetime.utcnow,
+        onupdate=datetime.datetime.utcnow,
+        nullable=False,
+    )
+
+
+class EmployeeCaseModel(Base):
+    __tablename__ = "employee_cases"
+    __table_args__ = (
+        UniqueConstraint("employee_id", "external_key", name="uq_employee_cases_employee_external_key"),
+        Index("ix_employee_cases_org_employee_modified_at", "organization_id", "employee_id", "modified_at"),
+        Index(
+            "ix_employee_cases_waiting_wake_at",
+            "wake_at",
+            postgresql_where=text("state = 'waiting' AND wake_at IS NOT NULL"),
+            sqlite_where=text("state = 'waiting' AND wake_at IS NOT NULL"),
+        ),
+    )
+
+    case_id = Column(String, primary_key=True, default=generate_employee_case_id)
+    organization_id = Column(String, ForeignKey("organizations.organization_id"), nullable=False)
+    employee_id = Column(String, ForeignKey("employees.employee_id"), nullable=False)
+    kind = Column(String, nullable=False)
+    external_key = Column(String, nullable=False)
+    title = Column(UnicodeText, nullable=True)
+    state = Column(String, nullable=False, default="open", server_default="open")
+    waiting_for = Column(String, nullable=True)
+    wake_at = Column(DateTime, nullable=True)
+    approved_sender = Column(String, nullable=True)
+    notes = Column(UnicodeText, nullable=True)
+
+    created_at = Column(DateTime, default=datetime.datetime.utcnow, nullable=False)
+    modified_at = Column(
+        DateTime,
+        default=datetime.datetime.utcnow,
+        onupdate=datetime.datetime.utcnow,
+        nullable=False,
+    )
+
+
+class EmployeeRunHistoryModel(Base):
+    """Everything that is said and done in a case. A question is an entry, and its answer is another one."""
+
+    __tablename__ = "employee_run_history"
+    __table_args__ = (
+        Index(
+            "ux_employee_run_history_employee_dedupe_key",
+            "employee_id",
+            "dedupe_key",
+            unique=True,
+            postgresql_where=text("dedupe_key IS NOT NULL"),
+            sqlite_where=text("dedupe_key IS NOT NULL"),
+        ),
+        Index("ix_employee_run_history_case_created_at", "case_id", "created_at"),
+        Index("ix_employee_run_history_org_employee_created_at", "organization_id", "employee_id", "created_at"),
+        Index(
+            "ix_employee_run_history_open",
+            "organization_id",
+            "employee_id",
+            postgresql_where=text("status = 'open'"),
+            sqlite_where=text("status = 'open'"),
+        ),
+    )
+
+    entry_id = Column(String, primary_key=True, default=generate_employee_entry_id)
+    organization_id = Column(String, ForeignKey("organizations.organization_id"), nullable=False)
+    employee_id = Column(String, ForeignKey("employees.employee_id"), nullable=False)
+    case_id = Column(String, ForeignKey("employee_cases.case_id"), nullable=False)
+    kind = Column(String, nullable=False)
+    written_by = Column(String, nullable=False)
+    text = Column(UnicodeText, nullable=True)
+    data = Column(JSON(none_as_null=True), nullable=True)
+    status = Column(String, nullable=True)
+    # Only for a question: the exact call that waits for a yes, when Skyvern reminds the person of the question, and
+    # when it cancels the question.
+    asked_step = Column(JSON(none_as_null=True), nullable=True)
+    remind_at = Column(DateTime, nullable=True)
+    expires_at = Column(DateTime, nullable=True)
+    # No foreign key, as in uploaded_files.run_id.
+    workflow_run_id = Column(String, nullable=True)
+    dedupe_key = Column(String, nullable=True)
+    read_by_run_id = Column(String, nullable=True)
+
+    created_at = Column(DateTime, default=datetime.datetime.utcnow, nullable=False)
+    modified_at = Column(
+        DateTime,
+        default=datetime.datetime.utcnow,
+        onupdate=datetime.datetime.utcnow,
+        nullable=False,
+    )

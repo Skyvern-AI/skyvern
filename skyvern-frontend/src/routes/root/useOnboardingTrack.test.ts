@@ -31,6 +31,7 @@ it("accepts a well-formed track", () => {
 it("accepts the activation-rewards layout with its credit totals", () => {
   const parsed = parseOnboardingTrack({
     ...validTrack(),
+    total_count: REWARD_TRACK_KEYS.length,
     items: REWARD_TRACK_KEYS.map((key, index) => ({
       key,
       completed_at: index === 0 ? "2026-09-01T00:00:00Z" : null,

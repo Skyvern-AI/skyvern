@@ -15,8 +15,16 @@ import {
 import { docOutlineEntries } from "./docOutlineEntries";
 import { block, code, conditional, forLoop, settings } from "./docTestBlocks";
 
-function project(blocks: WorkflowBlock[], finallyLabel: string | null = null) {
-  const { nodes, edges } = getElements(blocks, settings(finallyLabel), true);
+function project(
+  blocks: WorkflowBlock[],
+  finallyLabel: string | null = null,
+  editable = true,
+) {
+  const { nodes, edges } = getElements(
+    blocks,
+    settings(finallyLabel),
+    editable,
+  );
   const tree = buildDocTree(nodes, edges, finallyLabel);
   const labelOf = new Map(
     nodes.filter(isWorkflowBlockNode).map((n) => [n.id, n.data.label]),
@@ -251,7 +259,7 @@ describe("buildDocTree", () => {
     ]);
   });
 
-  test("adds an Otherwise when the definition has none, without touching the graph", () => {
+  test("adds an Otherwise on a read-only page when the definition has none, without touching the graph", () => {
     const blocks = [
       conditional("check", "after", [
         { id: "yes", next: "act", when: "found" },
@@ -259,7 +267,7 @@ describe("buildDocTree", () => {
       code("act", "after"),
       code("after", null),
     ];
-    const { nodes, edges, tree, labelOf } = project(blocks);
+    const { nodes, edges, tree, labelOf } = project(blocks, null, false);
     const before = JSON.stringify({ nodes, edges });
     buildDocTree(nodes, edges);
     expect(JSON.stringify({ nodes, edges })).toBe(before);

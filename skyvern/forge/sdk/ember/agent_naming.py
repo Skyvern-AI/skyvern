@@ -150,6 +150,7 @@ def schedule_agent_naming(ctx: EmberContext, policy: RequestPolicy, product_acti
         # Deliberately not cancelled at turn end: the persisted title is still worth landing after
         # the stream closes, and a reload shows it.
         task = asyncio.create_task(name_agent(ctx, policy))
+        ctx.agent_naming_task = task
         _NAMING_TASKS.add(task)
         task.add_done_callback(_NAMING_TASKS.discard)
     except Exception:

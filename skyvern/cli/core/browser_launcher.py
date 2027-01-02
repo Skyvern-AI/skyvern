@@ -3,13 +3,16 @@
 from __future__ import annotations
 
 import asyncio
+import contextlib
+import json
 import platform
 import shutil
 import subprocess
+import tempfile
 import uuid
 from dataclasses import dataclass
 from pathlib import Path
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, Any
 
 import httpx
 import psutil
@@ -162,6 +165,8 @@ def clone_local_chrome_profile(chrome_profile_name: str, dest_user_data_dir: Pat
     source_profile = source_user_data_dir / chrome_profile_name
     if not source_profile.resolve().is_relative_to(source_user_data_dir.resolve()):
         raise ValueError(f"Profile name '{chrome_profile_name}' resolves outside the Chrome data directory.")
+    if len(Path(chrome_profile_name).parts) != 1:
+        raise ValueError(f"'{chrome_profile_name}' is a path, not the name of a Chrome profile, such as 'Profile 1'.")
 
     if not source_profile.is_dir():
         available = [d.name for d in source_user_data_dir.iterdir() if d.is_dir() and not d.name.startswith(".")]
@@ -219,6 +224,34 @@ def _selective_copy(
         shutil.copy2(local_state, dest_user_data_dir / "Local State")
 
 
+def _read_chrome_json(path: Path) -> dict[str, Any]:
+    return json.loads(path.read_bytes()) if path.exists() else {}
+
+
+def _set_download_dir(user_data_dir: Path, profile_name: str | None, download_dir: Path) -> None:
+    """Chrome has no command-line switch for its download folder, only this setting of the profile that it opens."""
+    with contextlib.suppress(OSError):  # one of the two doesn't exist
+        if user_data_dir.samefile(get_local_chrome_profile_dir()):
+            # Google Chrome 136 and later opens no debugging port here: the start fails, but the setting would stay.
+            return
+    try:
+        last_used = _read_chrome_json(user_data_dir / "Local State").get("profile", {}).get("last_used")
+        preferences_path = user_data_dir / (profile_name or last_used or "Default") / "Preferences"
+        preferences = _read_chrome_json(preferences_path)
+        # Without directory_upgrade, Chrome would once replace a folder that it finds unsafe, such as the desktop.
+        preferences.setdefault("download", {}).update(default_directory=str(download_dir), directory_upgrade=True)
+    except (OSError, ValueError, TypeError, AttributeError):
+        # A file that can't be used stays with Chrome. It puts a broken one aside, and the next start sets the folder.
+        return
+
+    # Chrome, too, creates both folders for their owner only.
+    for folder in (user_data_dir, preferences_path.parent):
+        folder.mkdir(mode=0o700, parents=True, exist_ok=True)
+    with tempfile.NamedTemporaryFile("w", encoding="utf-8", dir=preferences_path.parent, delete=False) as file:
+        json.dump(preferences, file)
+    Path(file.name).replace(preferences_path)
+
+
 async def launch_chrome_with_cdp(
     port: int,
     profile_dir: str | None = None,
@@ -270,8 +303,9 @@ async def launch_chrome_with_cdp(
         args.append("--headless=new")
 
     if download_dir:
-        # Ensure download directory exists
-        Path(download_dir).mkdir(parents=True, exist_ok=True)
+        resolved_download_dir = Path(download_dir).resolve()
+        resolved_download_dir.mkdir(parents=True, exist_ok=True)
+        _set_download_dir(Path(resolved_profile_dir), profile_name, resolved_download_dir)
 
     # Launch Chrome process
     process = subprocess.Popen(

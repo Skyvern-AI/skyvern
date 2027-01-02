@@ -6,13 +6,16 @@ import { useCredentialGetter } from "@/hooks/useCredentialGetter";
 import { toast } from "@/components/ui/use-toast";
 import type {
   CreateScheduleRequest,
+  WorkflowSchedule,
   WorkflowScheduleResponse,
 } from "@/routes/workflows/types/scheduleTypes";
 
-function useCreateScheduleMutation() {
+function useCreateScheduleMutation(options?: Readonly<{ quiet?: boolean }>) {
   const workflowPermanentId = useWorkflowPermanentId();
   const credentialGetter = useCredentialGetter();
   const queryClient = useQueryClient();
+  const queryKey = ["workflowSchedules", workflowPermanentId];
+  const refresh = () => queryClient.invalidateQueries({ queryKey });
 
   return useMutation({
     mutationFn: async (request: CreateScheduleRequest) => {
@@ -26,16 +29,27 @@ function useCreateScheduleMutation() {
       );
       return response.data;
     },
-    onSuccess: () => {
-      queryClient.invalidateQueries({
-        queryKey: ["workflowSchedules", workflowPermanentId],
-      });
+    // A lost response can leave a schedule on the server even after an error.
+    onSettled: options?.quiet ? refresh : undefined,
+    onSuccess: ({ schedule }) => {
+      if (options?.quiet) {
+        queryClient.setQueryData<WorkflowSchedule[]>(queryKey, (schedules) => {
+          if (!schedules) return;
+          const others = schedules.filter(
+            (old) => old.workflow_schedule_id !== schedule.workflow_schedule_id,
+          );
+          return [schedule, ...others];
+        });
+        return;
+      }
+      void refresh();
       toast({
         title: "Schedule created",
         variant: "success",
       });
     },
     onError: (error: AxiosError) => {
+      if (options?.quiet) return;
       const detail = (error.response?.data as { detail?: string })?.detail;
       toast({
         title: "Failed to create schedule",

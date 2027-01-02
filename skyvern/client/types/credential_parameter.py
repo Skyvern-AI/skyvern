@@ -15,6 +15,8 @@ class CredentialParameter(UniversalBaseModel):
     credential_id: str
     credential_ids: typing.Optional[typing.List[str]] = None
     selection_strategy: typing.Optional[str] = None
+    fallback_credential_ids: typing.Optional[typing.List[str]] = None
+    fallback_trigger: typing.Optional[str] = None
     created_at: dt.datetime
     modified_at: dt.datetime
     deleted_at: typing.Optional[dt.datetime] = None

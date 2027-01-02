@@ -26,6 +26,9 @@ SAFE_REDIRECT_STATUS_CODES = {301, 302, 303, 307, 308}
 BLOCKED_HOST_ALLOWLIST_HINT = "The host is blocked by SSRF protection. Self-hosted deployments can add the host to ALLOWED_HOSTS or set ENABLE_URL_VALIDATION=false."
 MAX_SAFE_REDIRECTS = 10
 
+# The longest name that DNS allows.
+_HOST_NAME_MAX_LENGTH = 253
+
 # getaddrinfo codes that mean the resolver answered "this name has no address", as opposed to
 # EAI_AGAIN/EAI_FAIL, which mean the resolver could not answer at all. EAI_NODATA is absent on
 # some platforms and folded into EAI_NONAME on others.
@@ -137,6 +140,61 @@ def redacted_url_origin(url: str) -> str:
         return "<redacted>"
 
 
+# JSON can write a slash as "\/".
+_WEB_ADDRESS = r"[a-z][a-z0-9+.-]{0,20}:(?:\\*/){2}"
+# "data:," also stands in sentences ("Missing metadata:, retry"), so there a word has to start and something has to
+# follow without a space. JSON can write the line break before that word as "\n".
+_DATA_ADDRESS = (
+    r"(?:data:(?:text|image|application|audio|video|font)/|"
+    r"""(?:(?<![\w-])|(?<=\\[nrt]))data:(?:,(?=[^\s"'])|;(?:base64,|[\w-]+=)))"""
+)
+# A page without a host. Plain "about:blank" holds nothing, so it stays.
+_HOSTLESS_ADDRESS = r"""(?:about:(?:blank|srcdoc)[?#]|blob:null/)(?=[^\s"'])"""
+# A masked value can stand for the beginning of an address, with its host.
+_MASKED_ADDRESS = r"(?:\[redacted(?:_secret)?\]|\*{5})(?=[.:@]?(?:[\w/?#%&=+~$-]|\\+/))"
+_ADDRESS = rf"(?:{_WEB_ADDRESS}|{_DATA_ADDRESS}|{_HOSTLESS_ADDRESS}|{_MASKED_ADDRESS})"
+
+
+def _address_in_quotes(quote: str, closing: str) -> str:
+    # An address that the code put together can hold quoted words of its own, so not every quote ends it.
+    inner = rf"(?<=[\s{{\[(,:=]){quote}(?!{closing})[^{quote}\n]*{quote}?"
+    return rf"(?P<before>{quote} ?)(?P<address>{_ADDRESS}(?:\\.|[^{quote}\n]|{inner}|{quote}(?!{closing}))*)"
+
+
+_ADDRESSES_IN_A_MESSAGE = tuple(
+    re.compile(pattern, re.IGNORECASE | re.MULTILINE)
+    for pattern in (
+        # The driver and our own refusals repeat an address as the code wrote it: only their next words end it.
+        r"""(?P<before>navigat(?:ing|ion) to ")(?P<address>(?s:(?:(?!navigat(?:ing|ion) to ").)*?))"""
+        r"""(?="(?:, waiting until "| until ["']| is interrupted by another navigation))""",
+        r"(?P<before>net::ERR_\w+ at )(?P<address>(?s:.*?)(?=\s*Call log:)|.*)",
+        rf"(?P<before>navigation to )(?P<address>{_ADDRESS}(?s:.*?))(?= failed: )",
+        r"(?P<before>navigation destination: |\d redirects: |waiting for re(?:quest|sponse) |"
+        r"  - location: |parse URL from )(?P<address>\S*/.*?)(?=={9}|$)",
+        r"""(?P<before>(?:relative URL |non-web \w+: |http\(s\) URL, not |URL has no host \()(?P<quote>["']))"""
+        r"(?P<address>(?:\\.|(?!(?P=quote)).)*)",
+        # Any other address, in quotes or without.
+        _address_in_quotes('"', r"(?:[\s,.;:!?)\]}>]|/>|Call log:|$)"),
+        _address_in_quotes("'", r"""(?:[,.;:!?)\]}]*(?:[\s"]|$)|/?>)"""),
+        rf"""(?P<before>)(?P<address>{_DATA_ADDRESS}.*|"""
+        rf"""(?:{_WEB_ADDRESS}[^\s"<>/?#@\\]*[/?#@\\]|{_HOSTLESS_ADDRESS}|{_MASKED_ADDRESS})"""
+        r"""(?:[^\s"<>{]|\{[^{}\n]*\}?|(?<=[\[(,:=])"[^"\n]*"?)*"""
+        r"""(?:(?:(?!://)[^"<>\n])*&[\w.$%\[\]-]+=[^\s"<>]*)?)""",
+    )
+)
+
+
+def only_hosts(text: str) -> str:
+    """Cut each address in a failure message down to its scheme, host, and port."""
+
+    def cut(found: re.Match[str]) -> str:
+        return found["before"] + redacted_url_origin(re.sub(r"\\+/?", "/", found["address"]))
+
+    for addresses in _ADDRESSES_IN_A_MESSAGE:
+        text = addresses.sub(cut, text)
+    return text
+
+
 def collapse_duplicate_www_prefix(url: str) -> str:
     try:
         parts = urlsplit(url)
@@ -173,11 +231,11 @@ def _prepend_scheme(url: str, *, field_name: str = "url") -> str:
     if not parsed_url.scheme:
         url = f"https://{url}"
 
-    return collapse_duplicate_www_prefix(url)
+    return url
 
 
 def prepend_scheme_and_validate_url(url: str, *, field_name: str = "url") -> str:
-    url = _prepend_scheme(url, field_name=field_name)
+    url = collapse_duplicate_www_prefix(_prepend_scheme(url, field_name=field_name))
     if not url:
         return url
 
@@ -224,6 +282,18 @@ def is_allowed_local_browser_host(host: str) -> bool:
         return ipaddress.ip_address(normalized).is_loopback
     except ValueError:
         return normalized in _LOCAL_BROWSER_HOSTNAMES
+
+
+def is_local_name_or_ip(host: str) -> bool:
+    """Whether no public DNS entry can be behind ``host``: one of this machine's own names, or an IP address."""
+    normalized = _normalize_host(host)
+    if normalized in _LOCAL_BROWSER_HOSTNAMES:
+        return True
+    try:
+        ipaddress.ip_address(normalized)
+    except ValueError:
+        return False
+    return True
 
 
 def is_tls_or_local_browser_address(address: str) -> bool:
@@ -356,6 +426,9 @@ def resolve_fetch_host_ips(host: str, *, ignore_kill_switch: bool = False) -> tu
         if not allowed and is_blocked_ip(normalized_ip):
             raise BlockedHost(host=host)
         return (str(normalized_ip),)
+
+    if len(normalized) > _HOST_NAME_MAX_LENGTH:
+        raise UnresolvableHost(host=host)
 
     try:
         infos = socket.getaddrinfo(normalized, None, type=socket.SOCK_STREAM)
@@ -521,7 +594,7 @@ WebhookUrl = Annotated[str, AfterValidator(_validate_webhook_field_url)]
 
 def validate_fetch_url_with_resolved_ips(url: str) -> tuple[str, tuple[str, ...]]:
     try:
-        url = _prepend_scheme(url=url)
+        url = collapse_duplicate_www_prefix(_prepend_scheme(url=url))
         v = AnyHttpUrl(url=url)
     except InvalidUrl as e:
         _raise_if_best_effort_fetch_host_is_blocked(url)

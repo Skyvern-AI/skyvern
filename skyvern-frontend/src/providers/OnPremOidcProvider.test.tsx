@@ -42,6 +42,7 @@ vi.mock("@/util/env", () => ({
 
 import { OnPremOidcProvider } from "./OnPremOidcProvider";
 import type { CredentialGetter } from "@/api/AxiosClient";
+import { useBlockOutputStore } from "@/store/BlockOutputStore";
 import { useHasCapability, usePageSlots } from "@/store/PageSlots";
 import { OidcAuthContext } from "@/store/OnPremOidcContext";
 
@@ -292,7 +293,12 @@ describe("OnPremOidcProvider", () => {
     expect(await screen.findByTestId("permissions")).toBeTruthy();
   });
 
-  it("returns to sign-in at expiry when no refresh token exists", async () => {
+  it("returns to sign-in at expiry when no refresh token exists", async ({
+    onTestFinished,
+  }) => {
+    const outputKey = "skyvern.block-output.workflow.step";
+    onTestFinished(() => localStorage.removeItem(outputKey));
+    localStorage.setItem(outputKey, '{"count":1}');
     vi.mocked(fetch).mockResolvedValue(jsonResponse(enabledConfig));
     const user = {
       ...signedInUser(),
@@ -306,9 +312,12 @@ describe("OnPremOidcProvider", () => {
     expect(await screen.findByRole("button", { name: "Sign in" })).toBeTruthy();
     expect(manager.signinSilent).not.toHaveBeenCalled();
     expect(manager.removeUser).toHaveBeenCalled();
+    expect(localStorage.getItem(outputKey)).toBe('{"count":1}');
   });
 
-  it("clears local state and redirects to the discovered end-session endpoint", async () => {
+  it("clears local state and redirects to the discovered end-session endpoint", async ({
+    onTestFinished,
+  }) => {
     vi.mocked(fetch).mockResolvedValue(jsonResponse(enabledConfig));
     const manager = createManager(signedInUser());
     manager.metadataService.getEndSessionEndpoint = vi
@@ -317,6 +326,18 @@ describe("OnPremOidcProvider", () => {
     mocks.getClient.mockResolvedValue({
       get: vi.fn().mockResolvedValue({ data: capabilitiesResponse }),
     });
+
+    onTestFinished(() => {
+      localStorage.removeItem("skyvern.block-output.workflow.step");
+      localStorage.removeItem("skyvern.block-output.use.workflow.step");
+      localStorage.removeItem("theme");
+      useBlockOutputStore.setState({ outputs: {}, useOverrides: {} });
+    });
+    localStorage.setItem("skyvern.block-output.workflow.step", '{"count":1}');
+    const store = useBlockOutputStore.getState();
+    store.setUseOverride({ wpid: "workflow", blockLabel: "step", value: true });
+    store.setOutputs({ step: { count: 2 } });
+    localStorage.setItem("theme", "dark");
 
     render(
       <OnPremOidcProvider>
@@ -334,6 +355,14 @@ describe("OnPremOidcProvider", () => {
         id_token_hint: "id-token-canary",
       }),
     );
+    expect(
+      Object.keys(localStorage).filter((key) =>
+        key.startsWith("skyvern.block-output."),
+      ),
+    ).toEqual([]);
+    expect(localStorage.getItem("theme")).toBe("dark");
+    expect(useBlockOutputStore.getState().outputs).toEqual({});
+    expect(useBlockOutputStore.getState().useOverrides).toEqual({});
   });
 
   it.each([401, 403])(

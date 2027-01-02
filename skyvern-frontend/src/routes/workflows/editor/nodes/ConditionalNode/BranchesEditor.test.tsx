@@ -106,7 +106,6 @@ function makeData(
       },
     ],
     activeBranchId: "branch_a",
-    mergeLabel: null,
     ...overrides,
   };
 }

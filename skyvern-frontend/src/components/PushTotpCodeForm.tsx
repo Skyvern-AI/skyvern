@@ -2,6 +2,10 @@ import { type FormEventHandler, useEffect, useMemo, useState } from "react";
 import { useMutation } from "@tanstack/react-query";
 import { getClient } from "@/api/AxiosClient";
 import { OtpType, type OtpType as OtpTypeValue } from "@/api/types";
+import {
+  usePushTotpDraft,
+  type PushTotpDraft,
+} from "@/components/usePushTotpDraft";
 import { Button } from "@/components/ui/button";
 import { Input } from "@/components/ui/input";
 import { Label } from "@/components/ui/label";
@@ -15,6 +19,7 @@ import {
 import { useToast } from "@/components/ui/use-toast";
 import { AutoResizingTextarea } from "@/components/AutoResizingTextarea/AutoResizingTextarea";
 import { useCredentialGetter } from "@/hooks/useCredentialGetter";
+import { isMaskedValue } from "@/routes/workflows/workflowRun/secretMarkers";
 import { containsHttpUrl } from "@/util/httpUrl";
 import { cn } from "@/util/utils";
 import {
@@ -30,6 +35,8 @@ type Props = {
   defaultTaskId?: string | null;
   fixedOtpType?: OtpTypeValue;
   showAdvancedFields?: boolean;
+  /** Typed values held by the parent, so they outlive this mount. */
+  draft?: PushTotpDraft;
   onOtpTypeChange?: (otpType: OtpTypeValue) => void;
   onSuccess?: () => void;
 };
@@ -45,18 +52,32 @@ function PushTotpCodeForm({
   defaultTaskId,
   fixedOtpType,
   showAdvancedFields = false,
+  draft,
   onOtpTypeChange,
   onSuccess,
 }: Props) {
-  const [identifier, setIdentifier] = useState(defaultIdentifier?.trim() ?? "");
-  const [content, setContent] = useState("");
-  const [workflowRunId, setWorkflowRunId] = useState(
-    defaultWorkflowRunId?.trim() ?? "",
-  );
-  const [workflowId, setWorkflowId] = useState(defaultWorkflowId?.trim() ?? "");
-  const [taskId, setTaskId] = useState(defaultTaskId?.trim() ?? "");
-  const [otpType, setOtpType] = useState<OtpTypeValue>(OtpType.Totp);
-  const [advancedOpen, setAdvancedOpen] = useState(false);
+  const ownDraft = usePushTotpDraft({
+    identifier: defaultIdentifier,
+    workflowRunId: defaultWorkflowRunId,
+    workflowId: defaultWorkflowId,
+    taskId: defaultTaskId,
+  });
+  const {
+    identifier,
+    setIdentifier,
+    content,
+    setContent,
+    workflowRunId,
+    setWorkflowRunId,
+    workflowId,
+    setWorkflowId,
+    taskId,
+    setTaskId,
+    otpType,
+    setOtpType,
+    advancedOpen,
+    setAdvancedOpen,
+  } = draft ?? ownDraft;
   const [contentError, setContentError] = useState<string | null>(null);
   const effectiveOtpType = fixedOtpType ?? otpType;
   const isMagicLink = effectiveOtpType === OtpType.MagicLink;
@@ -73,7 +94,7 @@ function PushTotpCodeForm({
     ) {
       setIdentifier(defaultIdentifier.trim());
     }
-  }, [defaultIdentifier, identifier]);
+  }, [defaultIdentifier, identifier, setIdentifier]);
 
   useEffect(() => {
     if (
@@ -83,7 +104,7 @@ function PushTotpCodeForm({
     ) {
       setWorkflowRunId(defaultWorkflowRunId.trim());
     }
-  }, [defaultWorkflowRunId, workflowRunId]);
+  }, [defaultWorkflowRunId, workflowRunId, setWorkflowRunId]);
 
   useEffect(() => {
     if (
@@ -93,7 +114,7 @@ function PushTotpCodeForm({
     ) {
       setWorkflowId(defaultWorkflowId.trim());
     }
-  }, [defaultWorkflowId, workflowId]);
+  }, [defaultWorkflowId, workflowId, setWorkflowId]);
 
   useEffect(() => {
     if (
@@ -103,7 +124,7 @@ function PushTotpCodeForm({
     ) {
       setTaskId(defaultTaskId.trim());
     }
-  }, [defaultTaskId, taskId]);
+  }, [defaultTaskId, taskId, setTaskId]);
 
   const trimmedIdentifier = useMemo(() => identifier.trim(), [identifier]);
   const trimmedContent = useMemo(() => content.trim(), [content]);
@@ -169,7 +190,7 @@ function PushTotpCodeForm({
       className={cn("space-y-4", className)}
       autoComplete="off"
     >
-      <div className="space-y-1">
+      <div className="space-y-1" hidden={isMaskedValue(defaultIdentifier)}>
         <Label htmlFor="totp-identifier-input">Identifier</Label>
         <Input
           id="totp-identifier-input"
@@ -193,6 +214,7 @@ function PushTotpCodeForm({
               ? "Paste the full email body or magic link"
               : "Paste the full email/SMS body or the 6-digit code"
           }
+          autoFocus={Boolean(defaultIdentifier)}
           value={content}
           onChange={(event) => {
             setContent(event.target.value);

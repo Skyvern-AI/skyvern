@@ -50,6 +50,14 @@ const triggerTypeDropdownItems: Array<TriggerTypeDropdownItem> = [
     label: "SEO recipe submit",
     value: TriggerType.SeoRecipeSubmit,
   },
+  {
+    label: "Integration action",
+    value: TriggerType.IntegrationAction,
+  },
+  {
+    label: "Employee",
+    value: TriggerType.Employee,
+  },
 ];
 
 type Props = {

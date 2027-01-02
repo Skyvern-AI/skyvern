@@ -76,6 +76,7 @@ LOG = structlog.get_logger()
 REQUEST_ARTIFACT_CHECK_SECONDS = 2
 
 MAX_TOKENS = 16000
+COMPACTION_BETA = "compact-2026-09-04"
 MAX_WAIT_SECONDS = 30
 MAX_TYPED_CHARACTERS = 500
 MAX_SCROLL_AMOUNT = 30
@@ -97,21 +98,34 @@ The last mouse or keyboard action of each turn comes back with a screenshot take
 you go on; take another screenshot only when you need to see the screen again later.
 
 End the run by calling finish when the task is complete, or fail when you cannot complete it."""
+# Takes the place of the provider's own prompt for a summary.
+SUMMARY_INSTRUCTIONS = """Your turns so far will be replaced by what you write now. Write down what you need to finish the
+task: what you entered, changed or saved, and where; each value you read for the task, exactly as the screen showed it;
+and what is left to do. Say that something is done only if you saw it on the screen. Do not call a tool, and answer with
+this text only."""
+TASK_AFTER_SUMMARY = (
+    "The earlier part of this run is summarized above, and it goes on from here. Its task, word for word:"
+)
 # The machine's OS, by the name its client reports, so the model uses that OS's shortcuts (Cmd on a Mac).
 OPERATING_SYSTEMS = {"darwin": "macOS", "windows": "Windows", "linux": "Linux"}
-# What the model reads when a surface refuses a call, by the surface's reason code.
+# What the model reads when a surface refuses a call, by the surface's reason code. The braces take the refusal's facts.
 REFUSALS = {
     "input_blocked": "The screen changed since your last screenshot, or a person has control of it, so nothing was "
     "sent. Take a new screenshot.",
     "no_frame": "There is no current screenshot, so nothing was sent. Take a screenshot.",
     "input_expired": "The action took too long to reach the machine, so nothing was sent. Take a new screenshot.",
     "not_ready": "The machine was not ready, so nothing was sent. Wait, then take a new screenshot.",
-    "invalid_action": "The machine refused this action as invalid, so nothing was sent.",
+    "invalid_action": "This machine cannot press one of those keys, or cannot type one of those characters into this "
+    "window, so nothing was sent. Take a new screenshot.",
     "invalid_frame": "The machine sent a screenshot that could not be read. Take a new screenshot.",
     "frame_too_large": "The machine's screenshot was too large to send. Take a new screenshot.",
     "held_keys_unsupported": "This machine cannot hold keys during a click, so nothing was sent.",
     "held_key_not_modifier": "This machine cannot hold one of those keys during a click, since only its modifier "
     "keys can be held, so nothing was sent.",
+    "password_unfocused": "The password field didn't have the keyboard, so nothing was typed into it or after it. "
+    "Take a new screenshot.",
+    "password_incomplete": "{arrived} of {typed} characters arrived in the password field, so nothing was typed after "
+    "it. The field now holds {arrived} characters from this text. Take a new screenshot.",
 }
 SECRET_REFUSAL = "This surface cannot mask a secret value, so it was not typed."
 # Members that send no input to the screen. Every other member does, so the last of a turn's is answered with a frame;
@@ -177,6 +191,8 @@ class AgentRecords(Protocol):
 
     async def reply(self, request: dict[str, Any], message: BetaMessage) -> None: ...
 
+    def summarized(self, before: RequestSize, after: RequestSize) -> None: ...
+
     async def close_turn(self, calls: list[ToolCall]) -> None: ...
 
     async def open_turn(self) -> Ending | None: ...
@@ -217,9 +233,8 @@ def request_size(request: dict[str, Any]) -> RequestSize:
     return RequestSize(len(openapi_dumps(request)), image_count(request))
 
 
-def over_route_limit(request: dict[str, Any], limits: RouteLimits) -> Ending | None:
+def over_route_limit(size: RequestSize, limits: RouteLimits) -> Ending | None:
     """The run's ending when the next model request would exceed what the route accepts, so it is not sent."""
-    size = request_size(request)
     if size.bytes > limits.request_bytes:
         reason = f"The next model request would be {size.bytes} bytes, over {limits.route}'s limit of "
         reason += f"{limits.request_bytes} bytes per request, so it was not sent."
@@ -229,6 +244,25 @@ def over_route_limit(request: dict[str, Any], limits: RouteLimits) -> Ending | N
     else:
         return None
     return Ending("failed", reason, request=size)
+
+
+async def summarize(
+    client: AsyncAnthropic | AsyncAnthropicBedrock, request: dict[str, Any], records: AgentRecords, llm_key: str
+) -> BetaMessage | None:
+    """The provider's summary of this request's messages, or None if the request failed or brought none."""
+    model = request["model"]
+    request = {**request, "compaction": {"type": "summarize", "instructions": SUMMARY_INSTRUCTIONS}}
+    try:
+        summary: BetaMessage = await client.beta.messages.create(**request, betas=[COMPACTION_BETA])
+    except (APIStatusError, APIConnectionError) as error:
+        LOG.warning("Computer use agent got no summary", model=model, exc_info=True)
+        emit_llm_retry_chain_exhausted(llm_key=llm_key, error=error, model=model, prompt_name="computer-use-agent")
+        return None
+    await records.reply(request, summary)
+    if any(block.type == "compaction" and block.content for block in summary.content):
+        return summary
+    LOG.warning("Computer use agent got no summary", model=model, stop_reason=summary.stop_reason)
+    return None
 
 
 def provider_failure(error: APIStatusError | APIConnectionError) -> Ending:
@@ -293,7 +327,7 @@ def recorded(member: Callable[..., Awaitable[Any]]) -> Callable[..., Awaitable[A
             if refused.stops_run:
                 self.stop = refused
             words = REFUSALS.get(refused.code, f"The machine refused this action ({refused.code}).")
-            raise ToolError(words) from None
+            raise ToolError(words.format(**refused.facts)) from None
 
     return call
 
@@ -535,7 +569,7 @@ async def run_agent_loop(
         "tools": [tool.to_dict() for tool in tools],
         **({"output_config": output_config} if effort else {}),
     }
-    if ending := over_route_limit({**request, "messages": conversation}, desk.limits):
+    if ending := over_route_limit(request_size({**request, "messages": conversation}), desk.limits):
         return ending
     runner = client.beta.messages.tool_runner(
         model=model,
@@ -552,7 +586,8 @@ async def run_agent_loop(
     try:
         async for message in runner:
             turns += 1
-            await records.reply({**request, "messages": conversation}, message)
+            sent = {**request, "messages": conversation}
+            await records.reply(sent, message)
             desk.begin_turn(last_input_call(message))
             response = None
             if message.stop_reason == "tool_use":
@@ -567,8 +602,25 @@ async def run_agent_loop(
                 return ending
             if response is None or turns >= max_steps:
                 continue
-            if ending := over_route_limit({**request, "messages": conversation}, desk.limits):
-                return ending
+            size = request_size({**request, "messages": conversation})
+            if over_limit := over_route_limit(size, desk.limits):
+                # A summary of exactly what was sent keeps the thinking in the turn since then valid.
+                summary = await summarize(client, sent, records, llm_key or model)
+                if ending := await should_stop():
+                    return ending
+                if summary is None:
+                    return over_limit
+                # The task was in the messages that are now summed up. The runner sends this same dict.
+                conversation[-1]["content"].append({"type": "text", "text": f"{TASK_AFTER_SUMMARY}\n\n{task_text}"})
+                conversation = [summary.to_param(), *conversation[-2:]]
+                # Not append_messages, which would make the runner run this turn's calls again.
+                runner.set_messages_params(
+                    lambda params: {**params, "betas": [COMPACTION_BETA], "messages": conversation[:1]}
+                )
+                shorter = request_size({**request, "messages": conversation})
+                records.summarized(size, shorter)
+                if over_route_limit(shorter, desk.limits):
+                    return over_limit
             if ending := await records.open_turn():
                 return ending
     except (APIStatusError, APIConnectionError) as error:
@@ -636,10 +688,15 @@ def agent_model(llm_key: str, client: AsyncAnthropic | AsyncAnthropicBedrock) ->
     )
 
 
-def redact_for_run(task: Task, text: str) -> str:
+def redact_for_run(task: Task, text: str, *, match_after_escapes: bool = False) -> str:
     run_id, manager = task.workflow_run_id, app.WORKFLOW_CONTEXT_MANAGER
     secrets = manager.get_secret_values_for_run(run_id, respect_artifact_redaction_flag=False)
-    return redact_secrets_from_text(text, secrets, placeholder_ids=manager.registered_placeholder_ids_for_run(run_id))
+    return redact_secrets_from_text(
+        text,
+        secrets,
+        placeholder_ids=manager.registered_placeholder_ids_for_run(run_id),
+        match_after_escapes=match_after_escapes,
+    )
 
 
 def task_text(task: Task) -> str:
@@ -655,7 +712,7 @@ def task_text(task: Task) -> str:
     if task.terminate_criterion:
         parts.append(f"The task cannot be completed when: {task.terminate_criterion}")
     # Placeholders replace whole values only, so a secret inside a longer value or in the goal is redacted here.
-    return redact_for_run(task, "\n\n".join(part for part in parts if part))
+    return redact_for_run(task, "\n\n".join(part for part in parts if part), match_after_escapes=True)
 
 
 def with_operating_system(text: str, os_name: str | None) -> str:
@@ -707,6 +764,7 @@ class StepRecords:
         self.request_artifact_id: str | None = None
         self.stored_messages = 0
         self.pending_request: tuple[str, int] | None = None
+        self.summaries = 0
 
     def redact(self, text: str) -> str:
         return redact_for_run(self.task, text)
@@ -748,13 +806,27 @@ class StepRecords:
                 artifact_type=ArtifactType.LLM_REQUEST,
                 data=self.redact(json.dumps(without_image_data(stored), default=str)).encode(),
             )
-            self.pending_request = (artifact_id, len(messages))
+            self.pending_request = (artifact_id, len(messages)) if artifact_id else None
         with contained_effect("computer use agent model reply", task_id=self.task.task_id):
             await app.ARTIFACT_MANAGER.create_artifact(
                 step=self.step,
                 artifact_type=ArtifactType.LLM_RESPONSE,
                 data=self.redact(message.model_dump_json()).encode(),
             )
+
+    def summarized(self, before: RequestSize, after: RequestSize) -> None:
+        self.summaries += 1
+        LOG.info(
+            "Computer use agent summarized its earlier turns",
+            task_id=self.task.task_id,
+            summaries=self.summaries,
+            bytes_before=before.bytes,
+            images_before=before.images,
+            bytes_after=after.bytes,
+            images_after=after.images,
+        )
+        # The next request starts with the summary, so its artifact links to none before it.
+        self.request_artifact_id, self.stored_messages, self.pending_request = None, 0, None
 
     async def confirm_pending_request(self) -> None:
         if self.pending_request is None:
@@ -947,7 +1019,13 @@ async def execute_computer_use_agent(
     # The model's free text can quote a secret an app echoed on screen, and it goes on to the log, output and webhook.
     answer = redact_for_run(task, ending.answer) if ending.answer else None
     reason = redact_for_run(task, ending.reason) if ending.reason else None
-    LOG.info("Computer use agent ended", task_id=task.task_id, status=ending.status, reason=reason)
+    LOG.info(
+        "Computer use agent ended",
+        task_id=task.task_id,
+        status=ending.status,
+        failure_reason=reason,
+        summaries=records.summaries,
+    )
     step = await records.end(ending)
     status = TASK_STATUSES[ending.status]
     try:

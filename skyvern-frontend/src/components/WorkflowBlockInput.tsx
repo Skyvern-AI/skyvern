@@ -8,8 +8,8 @@ import { Popover, PopoverContent, PopoverTrigger } from "./ui/popover";
 import { WorkflowBlockParameterSelect } from "@/routes/workflows/editor/nodes/WorkflowBlockParameterSelect";
 import { useParameterAutocomplete } from "@/hooks/useParameterAutocomplete";
 import {
+  useWorkflowFieldsReadOnly,
   useWorkflowScopeId,
-  useWorkflowScopeReadOnly,
 } from "@/routes/workflows/editor/WorkflowScopeContext";
 import { ParameterAutocompleteDropdown } from "./ParameterAutocompleteDropdown";
 import { ParameterGhostText } from "./ParameterGhostText";
@@ -29,7 +29,7 @@ function WorkflowBlockInput(props: Props) {
     props;
   const workflowId = useWorkflowScopeId();
   const field = props.name ?? props.id ?? props["aria-label"];
-  const scopeReadOnly = useWorkflowScopeReadOnly();
+  const scopeReadOnly = useWorkflowFieldsReadOnly();
   const deferKey =
     field && !scopeReadOnly && !props.readOnly
       ? JSON.stringify([workflowId, nodeId, field])

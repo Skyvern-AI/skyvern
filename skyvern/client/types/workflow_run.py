@@ -5,7 +5,11 @@ import typing
 
 import pydantic
 from ..core.pydantic_utilities import IS_PYDANTIC_V2, UniversalBaseModel
+from .browser_seed_source import BrowserSeedSource
+from .browser_settings import BrowserSettings
+from .browser_settings_receipt import BrowserSettingsReceipt
 from .script_run_response import ScriptRunResponse
+from .workflow_run_attempt import WorkflowRunAttempt
 from .workflow_run_proxy_location import WorkflowRunProxyLocation
 from .workflow_run_status import WorkflowRunStatus
 from .workflow_run_trigger_type import WorkflowRunTriggerType
@@ -18,8 +22,32 @@ class WorkflowRun(UniversalBaseModel):
     organization_id: str
     browser_session_id: typing.Optional[str] = None
     browser_profile_id: typing.Optional[str] = None
+    browser_seed_source: typing.Optional[BrowserSeedSource] = None
+    browser_sink_profile_id: typing.Optional[str] = None
+    start_fresh_browser: typing.Optional[bool] = None
+    reuse_browser_session: typing.Optional[bool] = None
     debug_session_id: typing.Optional[str] = None
     status: WorkflowRunStatus
+    attempt: typing.Optional[int] = pydantic.Field(default=None)
+    """
+    One-based number of the current workflow run attempt
+    """
+
+    retry_pending: typing.Optional[bool] = pydantic.Field(default=None)
+    """
+    Whether another attempt is scheduled for this workflow run
+    """
+
+    next_attempt_at: typing.Optional[dt.datetime] = pydantic.Field(default=None)
+    """
+    Timestamp when the next workflow run attempt is scheduled
+    """
+
+    attempts: typing.Optional[typing.List[WorkflowRunAttempt]] = pydantic.Field(default=None)
+    """
+    Attempts recorded for this workflow run
+    """
+
     extra_http_headers: typing.Optional[typing.Dict[str, typing.Optional[str]]] = None
     cdp_connect_headers: typing.Optional[typing.Dict[str, typing.Optional[str]]] = None
     proxy_location: typing.Optional[WorkflowRunProxyLocation] = None
@@ -29,16 +57,26 @@ class WorkflowRun(UniversalBaseModel):
     totp_identifier: typing.Optional[str] = None
     failure_reason: typing.Optional[str] = None
     failure_category: typing.Optional[typing.List[typing.Dict[str, typing.Optional[typing.Any]]]] = None
+    retried_from_workflow_run_id: typing.Optional[str] = None
+    fallback_attempt: typing.Optional[int] = None
     parent_workflow_run_id: typing.Optional[str] = None
     workflow_title: typing.Optional[str] = None
     max_screenshot_scrolls: typing.Optional[int] = None
     max_elapsed_time_minutes: typing.Optional[int] = None
     browser_address: typing.Optional[str] = None
     run_with: typing.Optional[str] = None
+    browser_type: typing.Optional[str] = None
+    browser_settings: typing.Optional[BrowserSettings] = pydantic.Field(default=None)
+    """
+    Browser settings copied from the workflow version when the run was created
+    """
+
+    browser_settings_receipt: typing.Optional[BrowserSettingsReceipt] = None
     script_run: typing.Optional[ScriptRunResponse] = None
     job_id: typing.Optional[str] = None
     depends_on_workflow_run_id: typing.Optional[str] = None
     sequential_key: typing.Optional[str] = None
+    sequential_credential_id: typing.Optional[str] = None
     ai_fallback: typing.Optional[bool] = None
     code_gen: typing.Optional[bool] = None
     trigger_type: typing.Optional[WorkflowRunTriggerType] = None
@@ -47,6 +85,11 @@ class WorkflowRun(UniversalBaseModel):
     copilot_session_id: typing.Optional[str] = pydantic.Field(default=None)
     """
     Deprecated: same value as `ember_session_id`.
+    """
+
+    created_by: typing.Optional[str] = pydantic.Field(default=None)
+    """
+    ID of the user who started the run, or `copilot`. `copilot` means Ember.
     """
 
     ember_session_id: typing.Optional[str] = pydantic.Field(default=None)

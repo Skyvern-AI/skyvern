@@ -3,6 +3,7 @@
 import asyncio
 import importlib
 import importlib.metadata
+import os
 import re
 import shutil
 import subprocess
@@ -18,10 +19,12 @@ from rich.progress import Progress, SpinnerColumn, TextColumn
 from rich.prompt import Confirm, Prompt
 from rich.text import Text
 
+from skyvern._cli_bootstrap import environment_at_start
+from skyvern.cli.commands._tty import is_interactive, questions_off
 from skyvern.cli.console import console
 from skyvern.utils.env_paths import EnvScope, parse_env_scope, resolve_frontend_env_path
 
-quickstart_app = typer.Typer(help="Quickstart command to set up and run Skyvern with one command.")
+quickstart_app = typer.Typer(help="Set up and start Skyvern on your own computer.")
 
 _SKYVERN_COMPOSE_SERVICES = {"postgres", "skyvern", "skyvern-ui"}
 
@@ -117,7 +120,7 @@ def _has_local_quickstart_extra() -> bool:
 
 
 def _is_interactive_input() -> bool:
-    return sys.stdin.isatty()
+    return is_interactive()
 
 
 def _default_quickstart_path(*, has_local_extra: bool, has_server_extra: bool) -> QuickstartPath:
@@ -832,26 +835,10 @@ def quickstart(
     install_type_value = install_type if isinstance(install_type, str) else None
     env_scope_value = env_scope if isinstance(env_scope, str) else None
     if non_interactive:
+        # The steps below look only at the variable, and the commands that they start get it too.
+        environment_at_start()["SKYVERN_NON_INTERACTIVE"] = os.environ["SKYVERN_NON_INTERACTIVE"] = "1"
         install_type_value = install_type_value or QuickstartPath.SERVER.value
         yes = True
-        skip_llm_setup = True
-        skip_mcp = True
-        browser_type = browser_type or "chromium-headless"
-        analytics_id = analytics_id or "anonymous"
-        if start_services_now is None:
-            start_services_now = False
-        if not database_string:
-            no_postgres = True
-            console.print(
-                Panel(
-                    "[bold yellow]Non-interactive quickstart will not prompt to start PostgreSQL.[/bold yellow]\n\n"
-                    "No [cyan]--database-string[/cyan] was provided, so Skyvern will use any existing "
-                    "[cyan]DATABASE_STRING[/cyan] from your environment or .env file.\n\n"
-                    "For unattended agent tests, pass "
-                    "[cyan]--database-string postgresql+psycopg://user:pass@host:5432/dbname[/cyan].",
-                    border_style="yellow",
-                )
-            )
 
     has_server_extra = _has_server_quickstart_extra()
     # The server extra is a superset of the local embedded runtime dependencies.
@@ -863,7 +850,7 @@ def quickstart(
         server_only=server_only,
     )
     if docker_compose:
-        if non_interactive:
+        if questions_off():
             console.print(
                 Panel(
                     "[bold red]Non-interactive Docker Compose quickstart is not supported yet.[/bold red]\n"
@@ -949,7 +936,7 @@ def quickstart(
         return
 
     # If Docker Compose file exists, offer the choice
-    if not non_interactive and docker_compose_available and check_docker() and not server_flags_requested:
+    if _is_interactive_input() and docker_compose_available and check_docker() and not server_flags_requested:
         console.print("\n[bold blue]Setup Method[/bold blue]")
         console.print("Docker Compose file detected. Choose your setup method:\n")
         console.print("  [cyan]1.[/cyan] [green]Docker Compose (Recommended)[/green] - Full containerized setup")
@@ -970,6 +957,26 @@ def quickstart(
             raise typer.Exit(0)
         if not _install_server_extra_for_quickstart(assume_yes=yes) or not _has_server_quickstart_extra():
             raise typer.Exit(1)
+
+    if questions_off():
+        skip_llm_setup = True
+        skip_mcp = True
+        browser_type = browser_type or "chromium-headless"
+        analytics_id = analytics_id or "anonymous"
+        if start_services_now is None:
+            start_services_now = False
+        if not database_string:
+            no_postgres = True
+            console.print(
+                Panel(
+                    "[bold yellow]Non-interactive quickstart will not prompt to start PostgreSQL.[/bold yellow]\n\n"
+                    "No [cyan]--database-string[/cyan] was provided, so Skyvern will use any existing "
+                    "[cyan]DATABASE_STRING[/cyan] from your environment or .env file.\n\n"
+                    "For unattended agent tests, pass "
+                    "[cyan]--database-string postgresql+psycopg://user:pass@host:5432/dbname[/cyan].",
+                    border_style="yellow",
+                )
+            )
 
     _run_server_quickstart(
         **_server_quickstart_options(

@@ -128,6 +128,7 @@ class TestAgentsModelResolver:
                         "api_key": "azure-key",
                         "api_version": "2025-04-01-preview",
                         "model_info": {"model_name": "azure/gpt-5.6-terra"},
+                        "extra_headers": {"X-Primary-Only": "1"},
                     },
                 ),
                 LLMRouterModelConfig(model_name="OPENAI_TERRA", litellm_params={"model": "gpt-5.6-terra"}),
@@ -160,12 +161,21 @@ class TestAgentsModelResolver:
             messages=[{"role": "user", "content": "hi"}],
             api_key=model.api_key,
             base_url=model.base_url,
+            extra_headers=run_config.model_settings.extra_headers,
             **run_config.model_settings.extra_args,
         )
 
         assert served == "served"
         assert [
-            (hop["model"], hop["api_key"], hop["base_url"], hop["api_version"], hop.get("model_info")) for hop in hops
+            (
+                hop["model"],
+                hop["api_key"],
+                hop["base_url"],
+                hop["api_version"],
+                hop.get("model_info"),
+                hop.get("extra_headers"),
+            )
+            for hop in hops
         ] == [
             (
                 "azure/gpt-5.6-terra",
@@ -173,8 +183,9 @@ class TestAgentsModelResolver:
                 "https://azure.example.test",
                 "2025-04-01-preview",
                 {"model_name": "azure/gpt-5.6-terra"},
+                {"X-Primary-Only": "1"},
             ),
-            ("gpt-5.6-terra", None, None, None, {}),
+            ("gpt-5.6-terra", None, None, None, {}, {}),
         ]
 
     @pytest.mark.parametrize("model_name", ["openai/responses/gpt-6-sol", "azure/responses/gpt-6-sol"])

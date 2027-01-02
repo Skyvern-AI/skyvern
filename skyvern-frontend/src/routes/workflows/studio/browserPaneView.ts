@@ -3,18 +3,30 @@ import type { BrowserPaneViewIntent } from "@/store/useStudioBrowserStore";
 
 import type { RunVisuals } from "./useRunVisuals";
 
-export type BrowserPaneView = "live" | "recording" | "screenshots";
+export type BrowserPaneView = Exclude<BrowserPaneViewIntent, "auto">;
 
-export type LiveSurface = "debug" | "run" | "starting";
+export type LiveSurface = "debug" | "run" | "selected" | "starting";
 
-export const BROWSER_STARTING = {
+const BROWSER_STARTING = {
   title: "Starting the browser",
   detail: "Getting your run's browser ready…",
   pending: true,
 };
 
+const COMPUTER_STARTING = {
+  title: "Connecting to the computer",
+  detail: "The run starts in a moment…",
+  pending: true,
+};
+
+export function runStarting(computer: boolean) {
+  return computer ? COMPUTER_STARTING : BROWSER_STARTING;
+}
+
 type ResolveBrowserPaneViewArgs = {
   intent: BrowserPaneViewIntent;
+  resultAvailable?: boolean;
+  codeAvailable?: boolean;
   // A browser recording is in progress — the user is driving the live debug
   // browser, so the pane must surface it over any replay.
   recording: boolean;
@@ -51,14 +63,19 @@ type ResolveLiveSurfaceArgs = {
   running: boolean;
   runInDebugSession: boolean;
   hasRunId: boolean;
+  // The chat switched to a running browser that is still open.
+  runningBrowserSelected: boolean;
 };
 
 // A queued run is waiting for its turn, not starting a browser, and a run that
 // already names a browser is past that step.
-export function runStartupPlaceholder(run: {
-  status: Status;
-  browser_session_id?: string | null;
-}): { title: string; detail: string; pending: boolean } {
+export function runStartupPlaceholder(
+  run: {
+    status: Status;
+    browser_session_id?: string | null;
+  },
+  computer = false,
+): { title: string; detail: string; pending: boolean } {
   if (run.status === Status.Queued) {
     return {
       title: "Run queued",
@@ -66,14 +83,14 @@ export function runStartupPlaceholder(run: {
       pending: true,
     };
   }
-  if (run.browser_session_id) {
+  if (run.browser_session_id && !computer) {
     return {
       title: "Browser ready",
       detail: "The run starts in a moment…",
       pending: false,
     };
   }
-  return BROWSER_STARTING;
+  return runStarting(computer);
 }
 
 // A pill is offered only once there is something behind it, running or not:
@@ -92,8 +109,9 @@ export function resolveReplayAvailability(
 }
 
 /**
- * What the Live view shows: the shared debug-session singleton, or the
- * inspected run's own per-run stream (running outside the debug session).
+ * What the Live view shows: the shared debug-session singleton, the inspected
+ * run's own per-run stream (running outside the debug session), or the running
+ * browser the chat switched to in place of the debug browser.
  */
 export function resolveLiveSurface({
   recording,
@@ -101,10 +119,12 @@ export function resolveLiveSurface({
   running,
   runInDebugSession,
   hasRunId,
-}: ResolveLiveSurfaceArgs): "debug" | "run" {
+  runningBrowserSelected,
+}: ResolveLiveSurfaceArgs): "debug" | "run" | "selected" {
   if (recording) return "debug";
   if (emberBrowserSurface) return emberBrowserSurface;
-  return running && !runInDebugSession && hasRunId ? "run" : "debug";
+  if (running && !runInDebugSession && hasRunId) return "run";
+  return runningBrowserSelected ? "selected" : "debug";
 }
 
 /**
@@ -117,6 +137,8 @@ export function resolveLiveSurface({
  */
 export function resolveBrowserPaneView({
   intent,
+  resultAvailable,
+  codeAvailable,
   recording,
   scrubbing,
   inspectingRun,
@@ -150,6 +172,10 @@ export function resolveBrowserPaneView({
   if (intent === "screenshots" && screenshotsAvailable) {
     return "screenshots";
   }
+  if (resultAvailable) {
+    if (intent === "code" && codeAvailable) return "code";
+    if (intent === "result" || scrubbing) return "result";
+  }
   if (scrubbing && screenshotsAvailable) {
     return "screenshots";
   }
@@ -166,6 +192,9 @@ export function resolveBrowserPaneView({
   }
   if (running) {
     return "live";
+  }
+  if (resultAvailable) {
+    return "result";
   }
   if (hasRecording && !failed) {
     return "recording";

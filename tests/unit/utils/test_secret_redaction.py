@@ -151,6 +151,13 @@ def test_redact_secrets_from_text_anchors_short_secret_variants() -> None:
         "password wordpress "
         f"{REDACTED_SECRET_PLACEHOLDER} {REDACTED_SECRET_PLACEHOLDER}. ={REDACTED_SECRET_PLACEHOLDER}&"
     )
+    # An escape ends in a letter or a digit that touches the secret.
+    escaped = json.dumps("log\n{0},2\t{0}\f“{0}”\nwordpress") + " ?file=%2F{0}.pdf&user=team%5F{0}&page=%41word"
+    text = escaped.format("word")
+    assert redact_secrets_from_text(text, {"word"}) == text
+    assert redact_secrets_from_text(text, {"word"}, match_after_escapes=True) == (
+        escaped.format(REDACTED_SECRET_PLACEHOLDER)
+    )
 
 
 def test_redact_secrets_from_text_can_match_embedded_short_secret_variants() -> None:
@@ -409,7 +416,7 @@ def _har_entry(
             [],
         ),
         (
-            _har_entry(headers=(("X-Original-Auth", 'Digest username="digest-user-77", realm="example"'),)),
+            _har_entry(headers=(("X-Original-Credential", 'Digest username="digest-user-77", realm="example"'),)),
             ["digest-user-77"],
             [],
         ),
@@ -580,6 +587,19 @@ def _har_entry(
             [],
         ),
         (
+            _har_entry(
+                post={
+                    "mimeType": "application/x-www-form-urlencoded",
+                    "params": [
+                        {"name": '{"password": "cut-1', "value": "cut-2"},
+                        {"name": "cut-3", "value": 'cut-4"}'},
+                    ],
+                }
+            ),
+            ["cut-1", "cut-2", "cut-3", "cut-4"],
+            [],
+        ),
+        (
             _har_entry(redirect="https://example.test/app#/cb/access_token=opaque-route-tok&state=s1"),
             ["opaque-route-tok"],
             ["#/cb/access_token=", "state=s1"],
@@ -661,11 +681,20 @@ def _har_entry(
                     ("X-Access-Token", "hdr-opaque-2"),
                     ("Api-Key", "hdr-opaque-3"),
                     ("X-Auth-Token", "hdr-opaque-4"),
+                    ("upstream-subscription-key-2", "hdr-opaque-5"),
+                    ("X-CSRF-Token", "hdr-opaque-6"),
+                    ("X-Upstream-Session-Id", "hdr-opaque-7"),
+                    ("upstream-pwd", "hdr-opaque-8"),
+                    ("upstream-passwd", "hdr-opaque-9"),
+                    ("upstream-mfa-code", "hdr-opaque-10"),
+                    ("upstream-code-verifier", "hdr-opaque-11"),
                     ("X-Requested-With", "XMLHttpRequest"),
+                    ("X-Request-Id", "kept-request-id"),
+                    ("X-Token-Type", "kept-token-type"),
                 ),
             ),
-            ["hdr-opaque-1", "hdr-opaque-2", "hdr-opaque-3", "hdr-opaque-4"],
-            ["XMLHttpRequest"],
+            ["hdr-opaque-"],
+            ["XMLHttpRequest", "kept-request-id", "kept-token-type"],
         ),
         (
             _har_entry(f"https://example.test/a/{_HEX40}/b/{_HEX40_OTHER}/c/{_HEX40}"),
@@ -703,17 +732,22 @@ def _har_entry(
                                 "login.password",
                                 "passwordConfirm",
                                 "password2",
+                                "ctl00$Main$txtPassword",
+                                "P101_PASSWORD",
+                                "session_password",
+                                "credentials.passcode",
+                                "user_pw",
                             ]
                         )
                     ]
                     + [
                         {"name": name, "value": f"kept-{name}"}
-                        for name in ("password_hint", "token_type", "next_token", "passenger")
+                        for name in ("password_hint", "showPassword", "token_type", "next_token", "passenger")
                     ],
                 }
             ),
-            [f"twin-{index}-secret" for index in range(9)],
-            ["kept-password_hint", "kept-token_type", "kept-next_token", "kept-passenger"],
+            [f"twin-{index}-secret" for index in range(14)],
+            ["kept-password_hint", "kept-showPassword", "kept-token_type", "kept-next_token", "kept-passenger"],
         ),
         (
             _har_entry(post={"mimeType": "application/json", "encoding": "base64", "text": '{"password":"leak-me"}'}),
@@ -746,9 +780,14 @@ def _har_entry(
         ),
         (
             _har_entry(
-                post={"mimeType": "application/x-www-form-urlencoded", "params": [{"name": _jwt("blank"), "value": ""}]}
+                # The signature of this token happens to spell `pwd`.
+                f"https://example.test/open?{_jwt('blank-jpt')}",
+                post={
+                    "mimeType": "application/x-www-form-urlencoded",
+                    "params": [{"name": _jwt("blank-jpt"), "value": ""}],
+                },
             ),
-            [_jwt("blank")],
+            [_jwt("blank-jpt")],
             [],
         ),
         (
@@ -862,6 +901,7 @@ def _har_entry(
         "prefixed-jwt-in-query",
         "path-segment-keeps-extension",
         "json-body-under-form-mime-type",
+        "json-body-cut-by-form-parsing",
         "fragment-route-without-question-mark",
         "base64-json-body",
         "unparseable-json-nested-under-sensitive-key",
@@ -910,7 +950,8 @@ def test_redact_har_bytes_scrubs_credentials_by_name_and_shape(
         json.loads(json.loads(once)["log"]["entries"][0]["request"]["postData"]["text"])
 
 
-def test_redact_har_bytes_scrubs_sensitive_names_in_a_truncated_har() -> None:
+@pytest.mark.parametrize("closes", [True, False])
+def test_redact_har_bytes_scrubs_sensitive_names_in_a_truncated_har(closes: bool) -> None:
     har = {
         "log": {
             "entries": [
@@ -938,11 +979,12 @@ def test_redact_har_bytes_scrubs_sensitive_names_in_a_truncated_har() -> None:
                         "content": {"text": "welcome vault-secret-123 password=firstword suffixword ref=7482913"}
                     },
                 },
-                {"request": {"url": "https://example.test/next"}},
+                {"request": {"url": "https://example.test/next/vault-secret-123"}},
             ]
         }
     }
-    truncated = json.dumps(har).encode()[:-40]
+    # The first breaks off in the last secret. The second has lost its beginning, so nothing can close it.
+    truncated = json.dumps(har).encode()[:-8] if closes else json.dumps(har).encode()[1:]
     with pytest.raises(json.JSONDecodeError):
         json.loads(truncated)
 
@@ -968,6 +1010,8 @@ def test_redact_har_bytes_scrubs_sensitive_names_in_a_truncated_har() -> None:
     ):
         assert leaked not in result
     assert REDACTED_SECRET_PLACEHOLDER.encode() in result
+    if closes:
+        assert len(json.loads(result)["log"]["entries"]) == 1
     assert b"text/html" in result
     assert b"username=alice" in result
     assert b"page=2" in result
@@ -1205,6 +1249,7 @@ def test_multi_box_artifact_retention_masks_representations_only_with_state(monk
                 WORKFLOW_CONTEXT_MANAGER=SimpleNamespace(
                     artifact_redaction_enabled=Mock(return_value=True),
                     get_secret_values_for_run=Mock(return_value={"other-secret"} if state == "none" else set()),
+                    saved_credential_values_for_run=Mock(return_value=set()),
                 )
             ),
         )
@@ -1239,6 +1284,7 @@ def test_artifact_otp_floor_is_independent_of_credential_masking(monkeypatch, en
     manager = SimpleNamespace(
         artifact_redaction_enabled=Mock(return_value=enabled),
         get_secret_values_for_run=Mock(return_value={"password-secret"}),
+        saved_credential_values_for_run=Mock(return_value=set()),
     )
     monkeypatch.setattr(run_data_scrub, "app", SimpleNamespace(WORKFLOW_CONTEXT_MANAGER=manager))
     with skyvern_context.scoped(context):
@@ -1266,6 +1312,7 @@ def test_json_artifact_masks_decoded_code_spellings(monkeypatch, spelling: str, 
         SimpleNamespace(
             WORKFLOW_CONTEXT_MANAGER=SimpleNamespace(
                 artifact_redaction_enabled=Mock(return_value=False),
+                redacted_values_for_run_browsers=Mock(return_value=set()),
                 runtime_secret_values_for_artifacts=Mock(return_value=set()),
             )
         ),
@@ -1305,7 +1352,7 @@ def test_har_base64_content_keeps_representation_masking(monkeypatch, spelling: 
                 run_data_scrub.app.WORKFLOW_CONTEXT_MANAGER, "artifact_redaction_enabled", lambda _: False
             )
             monkeypatch.setattr(
-                run_data_scrub.app.WORKFLOW_CONTEXT_MANAGER, "runtime_secret_values_for_artifacts", lambda: set()
+                run_data_scrub.app.WORKFLOW_CONTEXT_MANAGER, "runtime_secret_values_for_artifacts", lambda _: set()
             )
             data = run_data_scrub.scrub_run_bytes_sync(ArtifactType.HAR, data)
         else:

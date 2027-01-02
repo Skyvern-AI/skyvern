@@ -31,7 +31,8 @@ function WorkflowsPageLayout() {
       className={cn({
         "container mx-auto": !match,
         // Room for the tables' row checkboxes, which hang in the left gutter; embedded pages need it too.
-        "pl-12": agentsListMatch || agentRunsMatch,
+        // Phones get no gutter: the boxes are hover-revealed and the width is better spent on the table.
+        "md:pl-12": agentsListMatch || agentRunsMatch,
       })}
     >
       <Outlet />

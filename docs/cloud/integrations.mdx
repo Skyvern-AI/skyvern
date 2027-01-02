@@ -1,6 +1,6 @@
 ---
 title: Integrations
-description: Connect Google Sheets, Google Drive, Gmail, Outlook, Asana, password vaults and MCP clients to Skyvern, and run your agents from Zapier, Make, n8n or Workato.
+description: Connect Google Sheets, Google Drive, Gmail, Outlook, Asana, password vaults, AI clients and your own MCP servers to Skyvern, and run your agents from Zapier, Make, n8n or Workato.
 keywords:
   - integrations
   - Google Sheets
@@ -20,9 +20,9 @@ keywords:
   - Workato
 ---
 
-Open **Integrations** in the sidebar to connect outside services to your agents. Integrations you connect through Google or Microsoft sign-in move to the top, under **Connected**, once they have an account. Every other integration, including a password vault you have configured, stays under **Available**. An integration with no working account appears in **Needs attention**, above **Connected**, and the **Connected** count includes only working accounts. Each section is one list. A row shows the integration's logo, name, category and, where it has one, a status badge. Rows under **Available** carry their button; rows under **Connected** open to the accounts on them. Search by an app's name or description, or by the name of one of its actions or triggers, or filter with the category chips, such as **Workspace**, **Communication** or **Credentials**.
+Open **Integrations** in the sidebar to connect outside services to your agents. Integrations you sign in to, such as Google or Microsoft accounts and Asana, move to the top, under **Connected**, once they have an account. Every other integration, including a password vault you have configured, stays under **Available**. An integration with no working account appears in **Needs attention**, above **Connected**, and the **Connected** count includes only working accounts. Each section is one list. A row shows the integration's logo, name, category and, where it has one, a status badge. Rows under **Available** carry their button; rows under **Connected** open to the accounts on them. Search by an app's name or description, or by the name of one of its actions or triggers, or filter with the category chips, such as **Workspace**, **Communication** or **Credentials**.
 
-<img src="/images/cloud/cloud-integrations-page.png" alt="Integrations page with the search box, category filters, connected Google Sheets and Gmail cards, and the Available grid" />
+<img src="/images/cloud/cloud-integrations-page.png" alt="Integrations page with the search box, category filters, Google Sheets and DeepWiki under Connected, and the Available list" />
 
 Every integration with a **Connect**, **Configure** or **Set up →** button is self-serve: you connect it yourself, with no sales call. The sidebar's **Integrations** group also has shortcuts to **API keys**, **MCP**, **1Password**, **Gmail** and **All Integrations**.
 
@@ -35,20 +35,18 @@ Every integration with a **Connect**, **Configure** or **Set up →** button is 
 | Power BI | Workspace | Run read-only DAX queries against Power BI datasets. New connections are unavailable. | **Request →** |
 | Gmail | Communication | Read emails, including verification codes, send emails, and label, archive, move or mark emails read from your agents | **Connect** |
 | Outlook | Communication | Find verification codes, read and send email, add categories, archive, move or mark email read | **Connect** |
-| Twilio | Communication | Deliver SMS 2FA codes from your Twilio numbers to runs | **Request access** |
-| Skyvern SMS Number | Communication | Get a dedicated phone number for SMS 2FA codes | **Configure**, or **Request access** where your organization doesn't have it |
 | [Email forwarding](/credentials#forward-email-to-skyvern) | Communication | Receive verification emails without connecting a mailbox, on plans that include it | **Manage forwarding** |
 | 1Password | Credentials | Use logins from your 1Password vaults | **Configure** |
 | Bitwarden | Credentials | Use logins from your Bitwarden vault | **Configure** |
 | Azure Key Vault | Credentials | Read secrets from Azure Key Vault | **Configure** |
 | Custom Credential Service | Credentials | Fetch credentials from your own HTTP API | **Configure** |
-| MCP | Agent Orchestrators | Connect Claude, Cursor, Codex and other AI clients | **Set up →** |
+| MCP | Agent Orchestrators | Connect Claude, ChatGPT, Codex and other AI clients | **Set up →** |
 | n8n, Zapier, Make, Workato | Agent Orchestrators | Run Skyvern agents from those platforms | **Learn more** |
 
-Don't see what you need? Click **Request →** on the **Request another integration** row. The **Request an integration** dialog completes app names as you type: press Tab to accept the suggestion, or type any name, then click **Submit request**. Apps Skyvern has not built yet, such as Google Docs and Notion, are suggestions in this dialog rather than rows on the page.
+Don't see what you need? To use an app from Claude, ChatGPT or another AI client, [add its MCP server](#add-your-own-mcp-server). To use it in your agents, click **Request →** on the **Request another integration** row. The **Request an integration** dialog completes app names as you type: press Tab to accept the suggestion, or type any name, then click **Submit request**. Apps Skyvern has not built yet, such as Google Docs and Notion, are suggestions in this dialog rather than rows on the page.
 
 <Note>
-Every Admin and Member can connect a Google or Microsoft account or configure a password vault, unless your organization enables [role-based access control](/cloud/account#roles). With it on, these follow what the person's role has been granted, and by default only the **Admin** role has them. Without the grant, the Google Sheets, Google Drive, Google Calendar, Gmail and Outlook rows show **Admin required** in place of **Connect**, and the **Credentials** rows show it in place of **Configure** or **Edit**. The button is disabled; hovering it shows **Organization admin access is required for this action.** A Member can still pick an account they can see in an agent's blocks.
+Every Admin and Member can connect a Google or Microsoft account, add an MCP server or configure a password vault, unless your organization enables [role-based access control](/cloud/account#roles). With it on, these follow what the person's role has been granted. By default, only an **Admin** can connect those accounts or configure a vault, and an **Admin**, **Developer** or **Builder** can add an MCP server. Without the grant, the Google Sheets, Google Drive, Google Calendar, Gmail and Outlook rows show **Admin required** in place of **Connect**, and the **Credentials** rows show it in place of **Configure** or **Edit**. The button is disabled; hovering it shows **Organization admin access is required for this action.** The **Add an MCP server** button isn't on the page. A Member can still pick an account they can see in an agent's blocks.
 </Note>
 
 ## Google and Microsoft accounts
@@ -57,27 +55,37 @@ Google Sheets, Google Drive, Gmail, Google Calendar and Outlook connect through 
 
 <Steps>
   <Step title="Click Connect">
-    Click **Connect** on the row.
-  </Step>
-  <Step title="Name the connection">
-    Enter a name, such as "Finance Gmail", or leave **Name** blank. You pick the account by this name in your agent's blocks. A blank name becomes the integration's name, as in "Gmail", or "Gmail 2" for a second account you add with **Add another Gmail account**. Where a picker lists the account's address, it shows only the address for a name like that. For Gmail, choose what agents may do: **Read inbox** (on by default) and **Send email**. Click **Continue to Google** (or **Continue to Microsoft** for Outlook).
+    Click **Connect** on the row. For Gmail, first choose what agents may do: **Read inbox** (on by default) and **Send email**. For Outlook, first enter a name, or leave **Name** blank to use the integration's name, such as "Outlook".
   </Step>
   <Step title="Approve access">
-    Sign in and approve every permission on the consent screen. Skyvern sends you back to Integrations, where the account appears under **Connected**.
+    Sign in and approve every permission on the consent screen. Skyvern sends you back to Integrations, where the account appears under **Connected**. If Microsoft shows an approval page, ask your Microsoft 365 administrator to approve Skyvern, then connect again.
+  </Step>
+  <Step title="Check the name and who can use it">
+    After you connect a Google account, a card shows its name and who can use it. The name comes from the address: `claims.team@yourcompany.com` becomes "Claims Team", and the next account with that name becomes "Claims Team 2". Change either one if you like. Click **Done**, or close the card to keep what it shows.
   </Step>
 </Steps>
 
-A Google account you connect belongs to you: it appears in your account list and in your agents' account pickers, and other members don't see it. An account whose row reads **Shared with organization** is the exception: every member sees it and can pick it, and the row names who connected it, as in **Shared with organization · connected by you**. A newly connected account is never shared; an admin shares one with **Share with organization**, described in [Manage a connected account](#manage-a-connected-account). A run started with an API key, or by a schedule made with one, can use only accounts shared with the organization, even when the key is tied to a member. On a personal account, a block that names the account fails, and its error says how to fix it. Email-based 2FA reads only accounts the run can use, so on a personal account it finds no code and times out.
+You can also connect a Google account from a block. In the block's account picker, choose **Connect a Google account**. Google opens in its own window, and the block then uses the new account.
+
+A Microsoft account connects from a block the same way: Microsoft opens in its own window, and the block then uses the new account. The picker leaves out Microsoft accounts connected for another Microsoft product, so an Outlook step doesn't offer a Power BI account.
+
+A Google or Microsoft account you connect is shared with your organization: every member sees it and can pick it, and every run in the organization can use it. Lists show such a Google account with **Everyone in** and your organization's name. The row of an Outlook account names who connected it, as in **Shared with organization · connected by you**. To keep an account for your own runs, see [Manage a connected account](#manage-a-connected-account): pick **Only you** for a Google account, on the card or later on the account's row, or choose **Make personal** for an Outlook account. Other members don't see a personal account in their lists.
+
+A Google account that shows **Only you** is personal, and so is a Microsoft account whose row doesn't read **Shared with organization**. That includes Google accounts connected in December 2026, before sharing became the default, and Outlook accounts that could already send or organize mail when sharing came to Outlook; the person who connected one can share it. An Outlook account you first connect with permission to send or organize mail, from an agent's step or an Ember card, also starts personal until you share it. With [role-based access control](/cloud/account#roles) on, a new account is shared only if your role may share accounts. In a personal workspace every run can use every connected account, so there is nothing to share, and a Google account there shows **Only you**.
+
+A run started with an API key, or by a schedule made with one, can use only accounts shared with the organization, even when the key is tied to a member. On a personal account, a block that names the account fails, and its error says how to fix it. For a Google account, the error also names the account and the person who connected it, and **Choose account** on the run's page opens the block at its account. Email-based 2FA reads only accounts the run can use, so on a personal account it finds no code and times out.
 
 <a id="who-a-run-acts-for" style={{ scrollMarginTop: "var(--scroll-mt)" }}></a>
 
-Any other run uses a personal Google account only for the person it acts for, and only if that person, signed in to the app, saved the version of the agent the run uses. A save made with an API key, a restored version or a copied agent doesn't count. The run acts for:
+Any other run uses a personal Google or Outlook account only for the person it acts for, and only if that person, signed in to the app, saved the version of the agent the run uses. A save made with an API key, a restored version or a copied agent doesn't count. The run acts for:
 
 - whoever started it in the app;
 - for a schedule, whoever last created or changed the schedule;
 - for an [event trigger](/cloud/studio#triggers), whoever created the trigger or last changed its mapping or rotated its secret.
 
-If the agent was saved by someone else, open it and save it yourself. An Ember test run uses a personal account only when you approve it on the **Couldn't test** card.
+If the agent was saved by someone else, open it and save it yourself. An Ember test run uses a personal Google account only when you approve it on the **Couldn't test** card.
+
+An AI client that runs a single action, without an agent, follows a different rule. See [MCP](#mcp).
 
 Accounts of the earlier **Connected Gmail** and **Connected Google Drive** types no longer work, and the Integrations page no longer lists them. New accounts of these types can't be added: **Connect** on the Gmail and Google Drive rows always uses the steps above. To replace one, click **Connect** on the Gmail or Google Drive row and follow the steps above. Then open each agent that used the old account, pick the new account in its blocks, and save the agent. A Gmail block that still names an old account reads **Saved Gmail account is unavailable. Pick another account.** For each Gmail trigger that reads the old account, note its settings, delete it, and add it again with the new account and those settings. You can't change the account of an existing trigger. The new trigger checks only mail that arrives after it is turned on.
 
@@ -93,7 +101,7 @@ What each connection asks for, and where you use it:
 | Google Drive | Full Drive access | **Cloud Storage** and **File Download** blocks with **Save files to** set to **Google Drive**; **File Download** for Drive links; the [Google Drive actions](/reference/blocks#google-drive) in the block library's **Apps** group, which list a folder, find a file or folder, create a folder or file, move a file and download Drive files into the run |
 | Google Calendar | Read and write calendar events, read the account's calendar list | The [Google Calendar](#google-calendar) actions in the block library's **Apps** group |
 | Gmail | **Read inbox**: read-only mail. **Send email**: send mail as the account. **Organize email**: label, archive, move and mark mail read. | The [Gmail block](/reference/blocks#gmail), the **Email Inbox** block, the [Gmail trigger](/cloud/studio#triggers) and email-based 2FA on [credentials](/credentials) (read); **Send Email** block with **Send from** set to the account (send); the Gmail **Label email**, **Archive email**, **Move email** and **Mark email read** actions in the block library's **Apps** group (organize) |
-| Outlook | Read mail (`Mail.Read`). **Enable sending** adds `Mail.Send`. **Enable email organization** adds `Mail.ReadWrite`. | [Outlook actions](/reference/blocks#outlook), **Email Inbox** and email-based 2FA on [credentials](/credentials) |
+| Outlook | Read mail (`Mail.Read`). **Enable sending** adds `Mail.Send`. **Enable email organization** adds `Mail.ReadWrite`. | [Outlook actions](/reference/blocks#outlook), **Email Inbox**, the [Outlook trigger](/cloud/studio#outlook-trigger) and email-based 2FA on [credentials](/credentials) |
 
 Block settings are in the [blocks reference](/reference/blocks).
 
@@ -101,91 +109,35 @@ Block settings are in the [blocks reference](/reference/blocks).
 
 To let agents label, archive, move or mark email read, click **Enable email organization** on the Gmail account's row and approve the extra permission. The row then shows **Organize email**. An account that needs reconnecting, or has no Google account on record, reads **Connect a new Gmail account, then enable email organization.** instead.
 
-The organize actions use a personal account only in runs that [act for the person who connected it](#who-a-run-acts-for). They also take only literal text: no parameter references in the account, folder, sender or subject, and no message ID. A label you label or move email to must already exist in Gmail. Field details are in the [blocks reference](/reference/blocks#gmail).
+The organize actions use a personal account only in runs that [act for the person who connected it](#who-a-run-acts-for). They also take only literal text, with no parameter references; the [blocks reference](/reference/blocks#gmail) lists the fields. A label you label or move email to must already exist in Gmail.
 
 ### Email spam filter
 
-The email spam filter archives spam in a Gmail inbox. You see the spam before anything is archived, and nothing is deleted. Open **Spam Filter** in the side menu of the app.
-
-**Turn it on**
-
-<Steps>
-  <Step>
-    Click **Connect Gmail** and approve the permissions on Google's screen. If a Gmail account is already connected, pick it under **Gmail account** and click **Show me the spam**. Only an admin of your organization can connect Gmail.
-  </Step>
-  <Step>
-    Skyvern reads your last 50 emails. This takes about 20 seconds. The page then shows your inbox with the spam in orange.
-  </Step>
-  <Step>
-    To change what counts as spam, edit **Your instructions** and click **Check again**.
-  </Step>
-  <Step>
-    Click **Start archiving**. Skyvern archives the spam on the page and all new spam from now on.
-  </Step>
-</Steps>
-
-**What it does in Gmail**
-
-- It creates two labels: **Skyvern Spam** and **Skyvern checked**.
-- It archives each spam email under **Skyvern Spam**. The email leaves your inbox and stays in your mailbox.
-- It puts **Skyvern checked** on every email that it has looked at.
-- It never deletes an email, and never moves one to Trash or to Gmail's Spam folder.
-
-**What Skyvern reads and keeps**
-
-Skyvern reads the sender, subject and text of new emails in your inbox. Skyvern's language model providers may process this content only to check which emails match your instructions. Skyvern does not use Gmail data to develop, improve or train AI models.
-
-Archived emails stay in Gmail. The running filter uses Gmail labels to record which emails it checked and which it archived.
-
-**Google permissions**
-
-When you click **Connect Gmail**, Skyvern asks for three permissions.
-
-- `gmail.modify` allows reading, organizing and sending email. The filter reads messages, creates and applies labels, archives spam and returns messages to your inbox.
-- `openid` lets Skyvern verify which Google account you connect.
-- `email` lets Skyvern get the account's verified email address for the account picker.
-
-**Correct it**
-
-- An email that is not spam: under **Archived emails**, click **Not spam** on the email. The email returns to your inbox, and emails from that sender stay in your inbox from then on. **Undo** reverses this.
-- Spam that the filter missed: click **Mark missed spam**, then click **Spam** on the email. Skyvern archives it.
-- Other rules: edit **Your instructions**. The filter uses the new text for new email.
-
-**Pause it**
-
-Click **Pause**. The page shows "The spam filter is paused", and new spam stays in your inbox. Click **Start again** to turn the filter back on.
-
-The filter also stops checking new email when you [disconnect the Gmail account](#manage-a-connected-account).
-
-**If the filter stops**
-
-The page says **Skyvern has no access to your Gmail** when Google no longer lets Skyvern read the mailbox. Click **Reconnect Gmail**.
-
-How Skyvern handles your email: see the Gmail paragraph of the [Privacy policy](https://www.skyvern.com/privacy).
+The guide to the email spam filter is on [Recipes](/cloud/recipes#email-spam-filter).
 
 ### Outlook
 
-An Outlook account starts with read access. On the account row, click **Enable email organization** to let agents add categories, archive, move or mark email read. Click **Enable sending** to let agents send mail. Approve each permission with Microsoft. The account keeps its other permissions and its existing workflows.
+An Outlook account starts with read access. On the account row, click **Enable email organization** to let agents add categories, archive, move or mark email read. Click **Enable sending** to let agents send mail. To send more than 2 MB of attachments, the account needs both. Approve each permission with Microsoft. The account keeps its other permissions and its existing workflows.
 
-A run can organize mail only in an account connected by the person the run [acts for](#who-a-run-acts-for). API-key runs and Ember test runs cannot organize Outlook mail.
+On an account shared with your organization, turning on either permission gives it to every run in the organization, including runs started with an API key. The page asks you to confirm first. If your role can't share accounts, choose **Make personal** before you turn it on.
 
-An Outlook block sends only from an account connected by the person the run [acts for](#who-a-run-acts-for), so its **Send email** picker lists only accounts you connected. A run that can't send stops before sending, with one of these messages:
+Any run in the organization can read, send and organize mail with a shared account that has the permission. With a personal account, only a run that [acts for](#who-a-run-acts-for) the person who connected it can. An Ember test run, or a run it starts, never sends or organizes Outlook mail. A run that can't send stops before sending, with one of these messages:
 
 | Run | Message |
 |---|---|
-| Started with an API key | Outlook email cannot be sent from this type of run, including API-key runs. Nothing was sent. |
-| The agent or schedule was last saved by someone else | Open and save the workflow or schedule before sending Outlook email. Nothing was sent. |
-| An Ember test run | Outlook email cannot be sent from this test run. Nothing was sent. |
+| Can't use a personal account, such as a run started with an API key | The message says that **this Microsoft account is personal** and how to fix it, and ends with **Nothing was sent.** |
+| An Ember test run | Ember test runs can't use this Outlook account, including runs started with Test end-to-end; save the workflow and run it to use this account. Nothing was sent. |
 
 ### Manage a connected account
 
 Open an integration's row under **Connected** to see its accounts. The badge on the row counts them, as in **Connected · 1 account**. When an account needs you, the badge shows a warning instead, such as **Needs reconnect** or **Needs attention**. From the opened row you can:
 
 - **Add another account**: click **Add another Gmail account** (or the matching name) to connect a second inbox or Google account.
-- **Rename** or **Disconnect**: open the **...** menu on the account row. The name you set is what agent blocks show in their account picker. An account you left unnamed, or named after its integration, shows its address there instead. Renaming still needs a name.
-- **Share with organization** (a Google account): the **...** menu shows it only to an organization admin, and only on a personal account that admin connected. After you confirm, every run in the organization can use the account: runs other members start, runs started with an API key or by a schedule made with one, and runs of an agent any member saved last. Those runs may read, send and organize the account's mail and change its Drive and Sheets files. Sharing doesn't reveal the account's sign-in or change who connected it. An admin can't share an account a member connected. To share a team mailbox, an admin connects it and shares it.
-- **Make personal** (a Google account shared with the organization): the **...** menu shows it only to the member who connected the account. **Make this account personal?** warns that runs you didn't start, including runs started with an API key, can no longer use the account. The change applies from the run's next step. Only an admin who connected the account can share it again, so a member who makes their account personal can't undo it.
-- **Turn on reading or sending** (Gmail): the account row shows **Read inbox** and **Send email**. Click the one that isn't on yet and approve the extra permission. **Send email** stays disabled for an account with no address on record; hovering it shows **Reconnect this account before enabling sending.** Reconnect the account first.
+- **Rename** or **Disconnect**: open the **...** menu on the account row. Every list, and every block's account picker, shows this name with the account's address under it. Renaming still needs a name.
+- **Choose who can use a Google account**: the account's row shows **Everyone in** your organization, or **Only you**. If you connected the account, click it to switch. With role-based access control on, your role also needs the right to share. The switch applies at once. With **Everyone in** your organization, every run in the organization can use the account: runs other members start, runs started with an API key or by a schedule made with one, and runs of an agent any member saved last. Those runs may read, send and organize the account's mail and change its Drive and Sheets files. Sharing doesn't reveal the account's sign-in or change who connected it. An admin can't share an account that someone else connected. With **Only you**, runs you didn't start, including runs started with an API key, can no longer use the account from their next step.
+- **Share with organization** (a personal Microsoft account): the **...** menu shows it only to the person who connected the account. With role-based access control on, their role also needs the right to share. After you confirm, every run in the organization can use the account: runs other members start, runs started with an API key or by a schedule made with one, and runs of an agent any member saved last. They may use every permission the account was granted, including sending email as the mailbox if you turned sending on. A Power BI account is never shared. Sharing doesn't reveal the account's sign-in or change who connected it. An admin can't share an account that someone else connected.
+- **Make personal** (a Microsoft account shared with the organization): the **...** menu shows it only to the member who connected the account. **Make this account personal?** warns that runs you didn't start, including runs started with an API key, can no longer use the account. The change applies from the run's next step. You can share the account again with **Share with organization**.
+- **Turn on reading or sending** (Gmail): the account row shows **Read inbox** and **Send email**. Click the one that isn't on yet and approve the extra permission. An account with no address on record shows **Reconnect to enable sending** in place of **Send email**. Click it to reconnect the account, as described under **Reconnect** below, then click **Send email**.
 - To organize mail in [Gmail](#gmail) or [Outlook](#outlook), click **Enable email organization**.
 - **Turn on sending** (Outlook): click **Enable sending**. See [Outlook](#outlook).
 - **Reconnect** (Google and Microsoft accounts connected with the steps above): if the row shows **Needs reconnect**, the authorization expired or, for a Google account, you didn't approve every permission. Click **Reconnect** and sign in with the same account. Skyvern updates the same connection, so agents that use the account work again without edits. Sign in with a different account, or leave a permission unapproved, and the previous connection is left unchanged. For a Google account, Skyvern also asks for any permission the connection is missing. A Google connection with no account on record asks **Set Google account?** first, and records the account you then sign in with as the one agents use. A Microsoft connection with no account on record can't be reconnected. Connect the account again and pick it in your agents' blocks. Earlier **Connected Gmail** and **Connected Google Drive** accounts are no longer listed and can't be reconnected. Replace them as described in [Google and Microsoft accounts](#google-and-microsoft-accounts).
@@ -210,7 +162,7 @@ Disconnecting cannot be undone. Agents that use the account fail on their next r
 
 ### Google Calendar
 
-A Google Calendar account offers four agent steps. Each takes a **Calendar**: pick one of the account's calendars from the list, or type `primary` for the account's own calendar or a calendar ID.
+A Google Calendar account offers four agent steps. Each takes a **Calendar**: pick one of the account's calendars from the list, or type `primary` for the account's own calendar or a calendar ID. The list for **Create event** and **Add guests** has only the calendars the account can edit.
 
 - **Find events**: events whose title, description, location or guests contain your **Search text**, between **Ends after** (now if empty) and **Starts before**, soonest first.
 - **Get event**: one event and its guests, by its ID or its Google Calendar link.
@@ -221,7 +173,7 @@ A Google Calendar account offers four agent steps. Each takes a **Calendar**: pi
 
 The Asana row appears for organizations Skyvern has turned it on for, and for any organization that still has an Asana account connected. Other organizations see no Asana row.
 
-Click **Connect** on the Asana row, name the connection, and approve Skyvern in Asana's consent window. Asana may ask you to pick the workspaces Skyvern can reach. If your Asana admin blocks third-party apps, Asana says so and nothing is connected; ask the admin to allow Skyvern.
+Click **Connect** on the Asana row to open the Asana app page, then click **Connect** there, name the connection, and approve Skyvern in Asana's consent window. An organization that keeps the row only because it still has an Asana account connected sees **Connect** disabled on that page, with **Asana is not available to your organization.** under it. Asana may ask you to pick the workspaces Skyvern can reach. If your Asana admin blocks third-party apps, Asana says so and nothing is connected; ask the admin to allow Skyvern.
 
 A connected Asana account acts as the person who connected it. Until it is shared, only runs that [act for](#who-a-run-acts-for) that person can use it: a block in any other run stops and says to ask the account's owner, or an admin, to share it with the organization. The person who connected it, or an admin, can click **Share with organization** on the account in the Asana app page, **Make personal** to take it back, and **Disconnect** to remove it. Nobody else sees those buttons. For agents a team relies on, connect a dedicated Asana user (for example "Skyvern bot") and share that account, so runs keep working when people change roles. A run started with an API key, or by a schedule made with one, can use only Asana accounts shared with the organization, and connecting an Asana account needs someone signed in to the app.
 
@@ -238,6 +190,8 @@ Asana's actions are in the block library's **Apps** group:
 
 The Workspace, Project and Section fields list the connected account's choices. Every field that takes an Asana task or project also accepts a link copied from Asana; pick a section from the list or enter its ID. Custom fields are set by name, as text, a number or a single-choice option; a choice is matched by its name first, then by its option ID. Asana actions run only as blocks: the agent step can't use them.
 
+A new task can also start an agent: add an **Asana: New task** [trigger](/cloud/studio#asana-trigger) to it.
+
 ## Start a run when a row is added to a Google Sheet
 
 A short Apps Script in your sheet sends each new row to an agent's webhook trigger, and the row's values become the run's inputs. The run acts for the trigger's owner, so it can write back to Google Sheets with the owner's own connected account if they [saved the agent last](#who-a-run-acts-for).
@@ -247,7 +201,7 @@ A short Apps Script in your sheet sends each new row to an agent's webhook trigg
     Each column needs a header in row 1 that no other column uses. Give the agent one input per column it needs. Input keys take only letters, digits and underscores, so key a column headed `First name` as `first_name`; the next step links each input to its column. A **float** or **integer** input needs plain digits and a value, so format those columns without thousands separators or currency signs, and fill them in every row.
   </Step>
   <Step title="Add a webhook trigger">
-    Open the agent in Studio. In the Editor's **Doc** view, under **Starts when**, click **+ Trigger**, then **Webhook URL**. Under **Fill &lt;agent&gt;'s inputs**, map each input to `/` followed by its column's header, such as `/First name` for a column headed `First name`. In a header, write `/` as `~1` and `~` as `~0`: `Date/Time` becomes `/Date~1Time`. Click **Create trigger**. **Trigger created** shows the **Endpoint** and **Signing secret** once: keep it open for the next step.
+    Open the agent in Studio. In the Editor's **Doc** view, under **Starts when**, click **+ Trigger**, then **Your own code (signed requests)**. Under **Fill &lt;agent&gt;'s inputs**, map each input to `/` followed by its column's header, such as `/First name` for a column headed `First name`. In a header, write `/` as `~1` and `~` as `~0`: `Date/Time` becomes `/Date~1Time`. Click **Create trigger**. **Trigger created** shows the **Endpoint** and **Signing secret** once: keep it open for the next step.
   </Step>
   <Step title="Store the URL and secret in the sheet's script">
     In the sheet, open **Extensions** → **Apps Script**. In **Project Settings** → **Script properties**, add `SKYVERN_TRIGGER_URL` with the endpoint and `SKYVERN_TRIGGER_SECRET` with the signing secret. Every editor of the sheet can read these. The secret starts this one agent and nothing else, which is why the guide uses it and not an API key.
@@ -387,7 +341,7 @@ The four **Credentials** rows let agents log in with secrets you already keep el
 | 1Password | **Service Account Token** (starts with `ops_`). The dialog walks you through creating one. |
 | Bitwarden | **Email** and **Master Password** of the Bitwarden account. |
 | Azure Key Vault | **Tenant ID**, **Client ID** and **Client Secret** of an app registration that can read the vault. |
-| Custom Credential Service | **API Base URL** and **API Token** of your service. Click **Test Connection** before you save. |
+| Custom Credential Service | **API Base URL**, which must start with `https://`, and **API Token** of your service. Click **Test Connection** before you save. |
 
 For 1Password, Skyvern checks the token against 1Password before it saves it. A token that 1Password rejects, or that takes more than ten seconds to check, is not saved: the reason appears under **Service Account Token** and the token you had keeps working.
 
@@ -411,11 +365,59 @@ How agents pick a vault item at run time, and how to reference items in an agent
 
 ## MCP
 
-Click **Set up →** on the **MCP** row, or **Integrations → MCP** in the sidebar, to open **Connect Skyvern with MCP** at `/integrations/mcp`. Pick your client: **Claude Code**, **Cursor**, **Codex CLI**, **ChatGPT**, **Claude Desktop**, **Windsurf**, **Hermes** or **OpenClaw**. The page shows the recommended setup for that client, with commands you can copy. Browser sign-in (OAuth) methods need no API key. API key methods come pre-filled with your key, unless your organization enables [role-based access control](/cloud/account#roles) and withholds **API keys: View** from your role. You then read **An organization admin manages API keys. Use an OAuth method for this client, or ask an admin for a key.**
+Click **Set up →** on the **MCP** row, or **Integrations → MCP** in the sidebar, to open **Connect Skyvern with MCP** at `/integrations/mcp`. Pick your client, such as **Claude Code**, **ChatGPT** or **Codex CLI**. The page shows the recommended setup for that client, with commands you can copy. Browser sign-in (OAuth) methods need no API key. API key methods come pre-filled with your key, unless your organization enables [role-based access control](/cloud/account#roles) and withholds **API keys: View** from your role. You then read **An organization admin manages API keys. Use an OAuth method for this client, or ask an admin for a key.**
 
 <img src="/images/cloud/cloud-integrations-mcp.png" alt="Connect Skyvern with MCP with Claude Code selected and the Browser sign-in steps" />
 
+Your AI client can also use the accounts connected on this page directly, without a browser or an agent. Ask it to find a file, read a sheet or add a calendar event, and it uses the [`skyvern_integration`](/developers/getting-started/mcp#use-your-connected-apps) tool. Which accounts it can use depends on how the client connects:
+
+| How the client connects | Accounts it can use |
+|---|---|
+| Browser sign-in, for an organization | The accounts you connected, personal ones included, and the accounts shared with the organization. A client you connected before this was possible uses only the shared accounts until you sign in again. |
+| An API key, or a key from `skyvern login` | Only the accounts shared with the organization. If an older `skyvern login` key is refused, run `skyvern login` again, then `skyvern setup`. |
+
+In a personal workspace, both can use every Google and Microsoft account connected there. With [role-based access control](/cloud/account#roles) on, your role must let you create and run agents, view their runs, and view connected accounts.
+
 Per-client details, tool scopes and troubleshooting are on [MCP and coding agents](/developers/getting-started/mcp).
+
+## Add your own MCP server
+
+An MCP server gives AI clients the tools of one app, such as your issue tracker or your company's database. Add it to Skyvern once, and your AI clients [connected to Skyvern](/developers/getting-started/mcp) can use its tools. A client needs Skyvern's full tool list, which is the default, or the `operate` or `build` [scope](/developers/getting-started/mcp#limit-the-tool-list-with-scopes).
+
+<Steps>
+  <Step title="Open the form">
+    Open **Integrations** in the sidebar and click **Add an MCP server**.
+  </Step>
+  <Step title="Enter the address">
+    You find it in the app's docs. It starts with `https://`. DeepWiki, for example, answers questions about public GitHub repositories at `https://mcp.deepwiki.com/mcp`.
+  </Step>
+  <Step title="Choose who can use it">
+    In an organization, pick **Only me** or **Everyone in my organization**. AI clients connected with an API key can use only shared servers.
+  </Step>
+  <Step title="Click Add server">
+    If the server has a sign-in page, it opens now. If the server needs a key, paste it into **Key** and click **Add server** again.
+  </Step>
+</Steps>
+
+<img src="/images/cloud/cloud-integrations-add-mcp-server.png" alt="The form Add an MCP server with DeepWiki's address and Only me chosen" />
+
+The server's page opens and shows its tools. Now ask your AI client for what you need, such as "Which topics does DeepWiki have for the GitHub repository modelcontextprotocol/python-sdk?"
+
+<img src="/images/cloud/cloud-integrations-mcp-server.png" alt="DeepWiki's page in Skyvern with its three tools and the buttons Share with organization, Rename and Remove" />
+
+To share, rename or remove a server later, click **Manage** on its row under **Connected**. Only the person who added it, or an Admin, can do that.
+
+If something doesn't work:
+
+| What you see | What to do |
+|---|---|
+| The address **didn't answer like an MCP server** | Check it in the app's docs. It often ends in `/mcp`. |
+| The server **didn't accept this key** | Check the key. If the app's docs name a header other than `Authorization`, change **Header**. |
+| **Needs reconnect** on the server's row | The person who added the server clicks **Manage**, then signs in again or replaces the key. |
+| Your AI client doesn't find the server | Sign in to Skyvern again in the client, or share the server. If the client has the `browser` or `lean` scope, as the [Grok Build plugin](/developers/getting-started/mcp#grok-build) does, connect it with the full tool list. |
+| No **Add an MCP server** button | Your [role](/cloud/account#roles) doesn't include it. Ask an Admin. |
+
+Skyvern can't use a server that runs only on your own computer or in a private network, lists more than 1,000 tools or sends more than 1 MB at a time.
 
 ## Automation platforms
 
@@ -455,6 +457,6 @@ Watch progress in the Skyvern app while you test. Every run started from a platf
     Find and rotate the key the platforms need
   </Card>
   <Card title="MCP and coding agents" icon="robot" href="/developers/getting-started/mcp">
-    Drive Skyvern from Claude, Cursor or Codex
+    Drive Skyvern from Claude, ChatGPT or Codex
   </Card>
 </CardGroup>

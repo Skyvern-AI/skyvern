@@ -2,6 +2,7 @@ import type {
   WorkflowApiResponse,
   WorkflowSettings,
 } from "../types/workflowTypes";
+import { unshownDefinition } from "./workflowVersionFromSaveData";
 
 export function apiWorkflowToSettings(
   workflow: WorkflowApiResponse,
@@ -41,5 +42,8 @@ export function apiWorkflowToSettings(
       workflow.workflow_definition?.workflow_system_prompt ?? null,
     errorCodeMapping: workflow.workflow_definition?.error_code_mapping ?? null,
     retryPolicy: workflow.workflow_definition?.retry_policy ?? null,
+    unshown:
+      workflow.workflow_definition &&
+      unshownDefinition(workflow.workflow_definition),
   };
 }

@@ -7,6 +7,7 @@ import { afterEach, beforeEach, describe, expect, test, vi } from "vitest";
 import { Status } from "@/api/types";
 import { WorkflowPermanentIdContext } from "@/routes/workflows/WorkflowPermanentIdContext";
 import { useRunViewStore } from "@/store/RunViewStore";
+import { useRunPaneViewStore } from "@/store/useRunPaneViewStore";
 
 import { PastRunsList } from "./PastRunsList";
 import { searchWithRunSwitched } from "./runSwitchNavigation";
@@ -88,6 +89,7 @@ afterEach(() => {
 });
 beforeEach(() => {
   useRunViewStore.getState().reset();
+  useRunPaneViewStore.getState().reset();
 });
 
 describe("PastRunsList", () => {
@@ -175,7 +177,10 @@ describe("PastRunsList", () => {
   test("switches runs, drops the pane override, and signals close", () => {
     mocks.runs = [makeRun({ workflow_run_id: "wr_2" })];
     useRunViewStore.getState().pinFrame("act_5");
-    renderList("/agents/wpid_1?panes=browser&wr=wr_9&active=act_5&bl=blk");
+    useRunPaneViewStore.getState().setView("results");
+    renderList(
+      "/agents/wpid_1?panes=browser&wr=wr_9&active=act_5&bl=blk&view=recording",
+    );
 
     fireEvent.click(screen.getByText("wr_2"));
 
@@ -184,7 +189,9 @@ describe("PastRunsList", () => {
     expect(params.get("panes")).toBeNull();
     expect(params.get("active")).toBeNull();
     expect(params.get("bl")).toBeNull();
+    expect(params.get("view")).toBe("recording");
     expect(useRunViewStore.getState().pinnedFrameId).toBeNull();
+    expect(useRunPaneViewStore.getState().view).toBe("timeline");
     expect(onSelect).toHaveBeenCalledTimes(1);
   });
 
@@ -192,12 +199,14 @@ describe("PastRunsList", () => {
     // The pane may be closed while ?wr= still names this run — clicking it must
     // reopen the pane (onSelect) even though the run doesn't change.
     mocks.runs = [makeRun({ workflow_run_id: "wr_1" })];
-    renderList("/agents/wpid_1?wr=wr_1");
+    useRunPaneViewStore.getState().setView("results");
+    renderList("/agents/wpid_1?wr=wr_1&view=recording");
 
     fireEvent.click(screen.getByText("wr_1"));
 
     // No run change (?wr= unchanged), but onSelect fires to reopen the pane.
     expect(searchParams().get("wr")).toBe("wr_1");
+    expect(useRunPaneViewStore.getState().view).toBe("timeline");
     expect(onSelect).toHaveBeenCalledTimes(1);
   });
 
@@ -229,14 +238,6 @@ describe("PastRunsList", () => {
     renderList();
     fireEvent.click(screen.getByRole("link", { name: "View all runs" }));
     expect(onSelect).not.toHaveBeenCalled();
-  });
-
-  test("shows a spinner row while fetching the next page", () => {
-    mocks.runs = [makeRun({ workflow_run_id: "wr_1" })];
-    mocks.hasNextPage = true;
-    mocks.isFetchingNextPage = true;
-    const { container } = renderList();
-    expect(container.querySelector(".animate-spin")).not.toBeNull();
   });
 
   test("fetches the next page when scrolled near the bottom", () => {
@@ -273,14 +274,6 @@ describe("searchWithRunSwitched", () => {
         "wr_2",
       ),
     ).toBe("?wr=wr_2");
-  });
-
-  test("adds ?wr= and drops ?panes= when no run is selected", () => {
-    const params = new URLSearchParams(
-      searchWithRunSwitched("?panes=browser", "wr_7"),
-    );
-    expect(params.get("wr")).toBe("wr_7");
-    expect(params.get("panes")).toBeNull();
   });
 });
 

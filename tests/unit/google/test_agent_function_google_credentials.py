@@ -117,8 +117,10 @@ async def test_get_google_sheets_credentials_marks_expired_on_dead_refresh_token
         AsyncMock(return_value=secrets),
     )
 
+    expired = google_oauth_service.ExpiredRefreshTokenError("Google rejected the refresh token")
+
     async def raise_expired(*_args, **_kwargs):
-        raise google_oauth_service.ExpiredRefreshTokenError("Google rejected the refresh token")
+        raise expired
 
     monkeypatch.setattr(google_oauth_service, "access_token_from_secrets", raise_expired)
     mark_mock = AsyncMock()
@@ -129,7 +131,7 @@ async def test_get_google_sheets_credentials_marks_expired_on_dead_refresh_token
         credential_id="goac_1",
     )
     assert result is None
-    mark_mock.assert_awaited_once_with("org_1", "goac_1", expected_version=credential_version)
+    mark_mock.assert_awaited_once_with("org_1", "goac_1", expected_version=credential_version, error=expired)
 
 
 @pytest.mark.asyncio
@@ -143,8 +145,10 @@ async def test_get_google_workspace_credentials_marks_expired_on_dead_refresh_to
         AsyncMock(return_value=secrets),
     )
 
+    expired = google_oauth_service.ExpiredRefreshTokenError("Google rejected the refresh token")
+
     async def raise_expired(*_args, **_kwargs):
-        raise google_oauth_service.ExpiredRefreshTokenError("Google rejected the refresh token")
+        raise expired
 
     monkeypatch.setattr(google_oauth_service, "credentials_from_secrets", raise_expired)
     mark_mock = AsyncMock()
@@ -155,7 +159,7 @@ async def test_get_google_workspace_credentials_marks_expired_on_dead_refresh_to
         credential_id="goac_1",
     )
     assert result is None
-    mark_mock.assert_awaited_once_with("org_1", "goac_1", expected_version=None)
+    mark_mock.assert_awaited_once_with("org_1", "goac_1", expected_version=None, error=expired)
 
 
 @pytest.mark.asyncio

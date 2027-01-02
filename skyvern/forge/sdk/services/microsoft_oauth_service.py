@@ -9,7 +9,6 @@ import secrets
 import unicodedata
 from dataclasses import dataclass, field
 from urllib.parse import urlencode, urlparse
-from uuid import UUID
 
 import httpx
 import structlog
@@ -25,12 +24,15 @@ from skyvern.forge.sdk.db.repositories.microsoft_oauth import (  # noqa: F401
     ActiveCredentialCiphertext,
     IncompatibleScopeProfileError,
     InvalidConsentNonceError,
+    MicrosoftAccountOwnerRequired,
     PendingConsentContext,
     PowerBIReconnectAccessDenied,
     ReconnectIdentityUnavailableError,
+    SharedAccountScopeDenied,
 )
 from skyvern.forge.sdk.encrypt import encryptor
 from skyvern.forge.sdk.encrypt.base import DEFAULT_ENCRYPT_METHOD, EncryptMethod
+from skyvern.forge.sdk.schemas.google_credential_authorization import GoogleCredentialAuthorizationContext
 from skyvern.forge.sdk.schemas.microsoft_oauth import MicrosoftOAuthCredentialBase
 from skyvern.forge.sdk.services import oauth_consent, oauth_redirect_uri
 from skyvern.forge.sdk.workflow import secret_encryption
@@ -40,6 +42,7 @@ LOG = structlog.get_logger()
 
 MICROSOFT_AUTHORIZE_ENDPOINT_TEMPLATE = "https://login.microsoftonline.com/{tenant}/oauth2/v2.0/authorize"
 MICROSOFT_TOKEN_ENDPOINT_TEMPLATE = "https://login.microsoftonline.com/{tenant}/oauth2/v2.0/token"
+_RECONNECT_ERRORS = ("invalid_grant", "interaction_required", "consent_required")
 
 MICROSOFT_OAUTH_SCOPE_PROFILE_OUTLOOK_MAIL = "outlook_mail"
 OUTLOOK_MAIL_SCOPES = ("Mail.Read", "offline_access", "openid", "profile", "User.Read")
@@ -49,6 +52,7 @@ MICROSOFT_OAUTH_SCOPE_PROFILE_OUTLOOK_MAIL_SEND_ORGANIZE = "outlook_mail_send_or
 MICROSOFT_OAUTH_SCOPE_PROFILE_POWERBI_DATASET_READ = "powerbi_dataset_read"
 POWERBI_DATASET_READ_SCOPE = "https://analysis.windows.net/powerbi/api/Dataset.Read.All"
 POWERBI_DATASET_READ_SCOPES = (POWERBI_DATASET_READ_SCOPE, "offline_access", "openid", "profile")
+MICROSOFT_OAUTH_SCOPE_PROFILE_ONEDRIVE_FILES = "onedrive_files"
 MICROSOFT_OAUTH_SCOPE_PROFILES: dict[str, tuple[str, ...]] = {
     MICROSOFT_OAUTH_SCOPE_PROFILE_OUTLOOK_MAIL: OUTLOOK_MAIL_SCOPES,
     # Unlike gmail_send it keeps Mail.Read, because the callback refuses any Outlook connection without it.
@@ -56,6 +60,23 @@ MICROSOFT_OAUTH_SCOPE_PROFILES: dict[str, tuple[str, ...]] = {
     MICROSOFT_OAUTH_SCOPE_PROFILE_OUTLOOK_MAIL_ORGANIZE: (*OUTLOOK_MAIL_SCOPES, "Mail.ReadWrite"),
     MICROSOFT_OAUTH_SCOPE_PROFILE_OUTLOOK_MAIL_SEND_ORGANIZE: (*OUTLOOK_MAIL_SCOPES, "Mail.Send", "Mail.ReadWrite"),
     MICROSOFT_OAUTH_SCOPE_PROFILE_POWERBI_DATASET_READ: POWERBI_DATASET_READ_SCOPES,
+    MICROSOFT_OAUTH_SCOPE_PROFILE_ONEDRIVE_FILES: (
+        "Files.ReadWrite.All",
+        "offline_access",
+        "openid",
+        "profile",
+        "User.Read",
+    ),
+}
+# The scope that tells one product's connections from another's. In order: the first profile whose scope a connection
+# has names the connection, so a product's plain profile comes before its wider ones.
+SCOPE_PROFILE_IDENTIFYING_SCOPES: dict[str, str] = {
+    MICROSOFT_OAUTH_SCOPE_PROFILE_POWERBI_DATASET_READ: "Dataset.Read.All",
+    MICROSOFT_OAUTH_SCOPE_PROFILE_ONEDRIVE_FILES: "Files.ReadWrite.All",
+    MICROSOFT_OAUTH_SCOPE_PROFILE_OUTLOOK_MAIL: "Mail.Read",
+    MICROSOFT_OAUTH_SCOPE_PROFILE_OUTLOOK_MAIL_SEND: "Mail.Read",
+    MICROSOFT_OAUTH_SCOPE_PROFILE_OUTLOOK_MAIL_ORGANIZE: "Mail.Read",
+    MICROSOFT_OAUTH_SCOPE_PROFILE_OUTLOOK_MAIL_SEND_ORGANIZE: "Mail.Read",
 }
 
 CONSENT_TTL_SECONDS = 600
@@ -261,9 +282,22 @@ def _matches_scope_profile(
 
 
 def scope_profile_from_scopes(scopes: list[str] | tuple[str, ...] | None) -> str:
-    if has_required_scopes(scopes, ["Dataset.Read.All"]):
-        return MICROSOFT_OAUTH_SCOPE_PROFILE_POWERBI_DATASET_READ
-    return MICROSOFT_OAUTH_SCOPE_PROFILE_OUTLOOK_MAIL
+    return next(
+        (
+            profile
+            for profile, identifying_scope in SCOPE_PROFILE_IDENTIFYING_SCOPES.items()
+            if has_required_scopes(scopes, [identifying_scope])
+        ),
+        MICROSOFT_OAUTH_SCOPE_PROFILE_OUTLOOK_MAIL,
+    )
+
+
+def base_scopes_by_identifying_scope() -> dict[str, list[str]]:
+    """The scopes a plain reconnect asks for, by the scope that identifies the connection's product."""
+    base: dict[str, list[str]] = {}
+    for profile, identifying_scope in SCOPE_PROFILE_IDENTIFYING_SCOPES.items():
+        base.setdefault(identifying_scope, scopes_for_profile(profile))
+    return base
 
 
 def email_from_id_token(id_token: str) -> str | None:
@@ -306,36 +340,6 @@ def identity_from_id_token(id_token: str | None) -> tuple[str | None, str | None
         tenant_id if isinstance(tenant_id, str) and tenant_id else None,
         object_id if isinstance(object_id, str) and object_id else None,
     )
-
-
-def validate_token_endpoint_identity(
-    id_token: str | None, client_id: str, *, nonce: str | None = None
-) -> tuple[str, str] | None:
-    """Validate claims only for an ID token received directly from the authenticated token endpoint."""
-    claims = _claims_from_id_token(id_token)
-    if not claims or not client_id or claims.get("aud") != client_id:
-        return None
-    tenant_id, object_id = identity_from_id_token(id_token)
-    if not tenant_id or not object_id:
-        return None
-    try:
-        tenant_uuid, object_uuid = UUID(tenant_id), UUID(object_id)
-    except ValueError:
-        return None
-    if not tenant_uuid.int or not object_uuid.int:
-        return None
-    tenant_id, object_id = str(tenant_uuid), str(object_uuid)
-    expiry = claims.get("exp")
-    if (
-        claims.get("iss")
-        not in {f"https://login.microsoftonline.com/{tenant_id}/v2.0", f"https://sts.windows.net/{tenant_id}/"}
-        or isinstance(expiry, bool)
-        or not isinstance(expiry, int)
-        or expiry <= datetime.datetime.now(datetime.UTC).timestamp()
-        or (nonce is not None and claims.get("nonce") != nonce)
-    ):
-        return None
-    return tenant_id, object_id
 
 
 def _validate_redirect_uri(redirect_uri: str) -> None:
@@ -433,7 +437,6 @@ async def start_authorization(
     app_origin: str | None = None,
     credential_id: str | None = None,
     initiator_id: str | None = None,
-    reconnect_state: bool = False,
     oidc_nonce: str | None = None,
 ) -> MicrosoftAuthorizationStart:
     _require_encryption()
@@ -442,12 +445,11 @@ async def start_authorization(
         _validate_app_origin(app_origin)
 
     state = oauth_consent.generate_consent_state()
-    if reconnect_state:
-        state = f"{oauth_consent.RECONNECT_STATE_PREFIX}{state}"
     nonce = oauth_consent.consent_nonce(state, initiator_id)
     code_verifier = secrets.token_urlsafe(64)
     now = datetime.datetime.now(datetime.UTC).replace(tzinfo=None)
     consent_expires_at = now + datetime.timedelta(seconds=CONSENT_TTL_SECONDS)
+    access = await app.AGENT_FUNCTION.microsoft_credential_access(organization_id, "manage")
     if credential_id is not None:
         requested_scopes = scopes_for_profile(scope_profile) if scope_profile is not None else None
         reauthorized = await app.DATABASE.microsoft_oauth.begin_reauthorization(
@@ -458,11 +460,12 @@ async def start_authorization(
             consent_expires_at=consent_expires_at,
             consent_code_verifier=code_verifier,
             now=now,
-            outlook_scopes=scopes_for_profile(MICROSOFT_OAUTH_SCOPE_PROFILE_OUTLOOK_MAIL),
-            powerbi_scopes=list(POWERBI_DATASET_READ_SCOPES),
+            base_scopes=base_scopes_by_identifying_scope(),
             requested_scopes=requested_scopes,
             consent_app_origin=app_origin,
             requesting_user_id=initiator_id,
+            access=access,
+            can_share=access is None or await app.AGENT_FUNCTION.can_share_microsoft_credentials(organization_id),
         )
         if reauthorized is None:
             raise CredentialNotReauthorizableError(
@@ -484,6 +487,7 @@ async def start_authorization(
             consent_expires_at=consent_expires_at,
             consent_app_origin=app_origin,
             consent_code_verifier=code_verifier,
+            access=access,
         )
 
     authorize_url, _ = build_authorize_url(
@@ -505,6 +509,8 @@ async def promote_pending_credential(
     scopes_granted: str | list[str] | tuple[str, ...] | None,
     tenant_id: str | None = None,
     object_id: str | None = None,
+    *,
+    share: bool = False,
 ) -> MicrosoftOAuthCredentialBase:
     _require_encryption()
     encrypted_token = await _encrypt_refresh_token(refresh_token, organization_id)
@@ -519,6 +525,7 @@ async def promote_pending_credential(
         tenant_id=tenant_id,
         object_id=object_id,
         now=now,
+        share=share,
     )
     try:
         await app.CACHE.set(
@@ -564,7 +571,7 @@ async def _post_token_form(data: dict[str, str]) -> dict:
             error = payload.get("error")
         except ValueError:
             payload = {}
-        if response.status_code in (400, 401) and error == "invalid_grant":
+        if response.status_code in (400, 401) and error in _RECONNECT_ERRORS:
             raise MicrosoftOAuthError(
                 "Microsoft authorization expired or was revoked. Reconnect the Microsoft account.",
                 status_code=response.status_code,
@@ -755,7 +762,7 @@ async def refresh_and_rotate(
     try:
         token_data = await refresh_access_token(credential_secrets.refresh_token, credential_secrets.scopes)
     except MicrosoftOAuthError as exc:
-        if exc.error_code == "invalid_grant":
+        if exc.error_code in _RECONNECT_ERRORS:
             await _mark_credential_expired(organization_id, credential_id, credential_secrets.encrypted_refresh_token)
         raise
     access_token = token_data.get("access_token")
@@ -851,16 +858,55 @@ async def get_visible_credentials_for_org(
     user_id: str | None = None,
 ) -> list[MicrosoftOAuthCredentialBase]:
     """Active and needs-reconnect credentials, for listing in the UI."""
-    return await app.DATABASE.microsoft_oauth.list_visible_for_org(organization_id=organization_id, user_id=user_id)
+    return await app.DATABASE.microsoft_oauth.list_visible_for_org(
+        organization_id=organization_id,
+        user_id=user_id,
+        access=await app.AGENT_FUNCTION.microsoft_credential_access(organization_id, "list"),
+    )
 
 
 async def get_credentials_for_org(
     organization_id: str,
     user_id: str | None = None,
+    *,
+    authorization_context: GoogleCredentialAuthorizationContext | None = None,
 ) -> list[MicrosoftOAuthCredentialBase]:
-    if user_id is None:
-        return await app.DATABASE.microsoft_oauth.list_active_for_org(organization_id=organization_id)
-    return await app.DATABASE.microsoft_oauth.list_active_for_org(organization_id=organization_id, user_id=user_id)
+    return await app.DATABASE.microsoft_oauth.list_active_for_org(
+        organization_id=organization_id,
+        user_id=user_id,
+        access=await app.AGENT_FUNCTION.microsoft_credential_access(
+            organization_id, "list", authorization_context=authorization_context
+        ),
+    )
+
+
+async def describe_credential_failure(
+    organization_id: str,
+    credential_id: str,
+    *,
+    visible_reason: str = "Reconnect the Outlook account: no valid access token",
+) -> str:
+    """Explain why ``credential_id`` produced no access token, in terms the workflow author can act on."""
+    credential_id = credential_id.strip()
+    try:
+        access = await app.AGENT_FUNCTION.microsoft_credential_access(organization_id, "use")
+        hidden = access is not None and await app.DATABASE.microsoft_oauth.is_hidden(
+            organization_id, credential_id, access=access
+        )
+    except Exception:
+        LOG.warning("Failed to look up a Microsoft connection while describing a credential failure", exc_info=True)
+        return visible_reason
+    return personal_account_refusal(credential_id) if hidden else visible_reason
+
+
+def personal_account_refusal(credential_id: str) -> str:
+    return (
+        f"credential_id '{credential_id}' can't be used by this run: this Microsoft account is personal, so only runs "
+        "started by the person who connected it, on a version of the workflow they saved, can use it. If you "
+        "connected it, open and save the workflow, then run it again. Runs started with an API key, or by a "
+        "schedule made with one, need an account shared with the organization: the person who connected "
+        "it chooses Share with organization on the Integrations page."
+    )
 
 
 async def update_email_address(
@@ -888,6 +934,7 @@ async def rename_credential(
         organization_id=organization_id,
         credential_id=credential_id,
         user_id=requesting_user_id,
+        access=await app.AGENT_FUNCTION.microsoft_credential_access(organization_id, "manage"),
     ):
         return None
     now = datetime.datetime.now(datetime.UTC).replace(tzinfo=None)
@@ -899,6 +946,18 @@ async def rename_credential(
     )
 
 
+async def forget_access_token(organization_id: str, credential_id: str) -> None:
+    try:
+        cache_key = microsoft_access_token_cache_key(organization_id, credential_id)
+        await app.CACHE.set(cache_key, "", ex=datetime.timedelta(seconds=30))
+    except Exception:
+        LOG.warning(
+            "Failed to invalidate Microsoft access-token cache on revoke",
+            credential_id=credential_id,
+            exc_info=True,
+        )
+
+
 async def revoke_credential(
     organization_id: str,
     credential_id: str,
@@ -908,6 +967,7 @@ async def revoke_credential(
         organization_id=organization_id,
         credential_id=credential_id,
         user_id=requesting_user_id,
+        access=await app.AGENT_FUNCTION.microsoft_credential_access(organization_id, "manage"),
     ):
         return False
     payload = await app.DATABASE.microsoft_oauth.load_ciphertext_for_revoke(
@@ -925,15 +985,7 @@ async def revoke_credential(
     )
 
     if revoked_id is not None:
-        try:
-            cache_key = microsoft_access_token_cache_key(organization_id, credential_id)
-            await app.CACHE.set(cache_key, "", ex=datetime.timedelta(seconds=30))
-        except Exception:
-            LOG.warning(
-                "Failed to invalidate Microsoft access-token cache on revoke",
-                credential_id=credential_id,
-                exc_info=True,
-            )
+        await forget_access_token(organization_id, credential_id)
         LOG.info(
             "Revoked Microsoft OAuth credential",
             credential_id=credential_id,

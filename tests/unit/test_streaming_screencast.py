@@ -102,7 +102,7 @@ async def test_wait_for_browser_state_returns_when_working_page_is_available(
     resolve_mock = AsyncMock(return_value=browser_state)
     sleep_mock = AsyncMock()
     monkeypatch.setattr(screencast, "_resolve_browser_state", resolve_mock)
-    monkeypatch.setattr(screencast, "asyncio", SimpleNamespace(sleep=sleep_mock))
+    monkeypatch.setattr(screencast, "asyncio", ScopedAsyncio(sleep=sleep_mock))
 
     result = await screencast.wait_for_browser_state("wr_123", "workflow_run", timeout=1, poll_interval=0.1)
 
@@ -175,7 +175,7 @@ async def test_waiting_out_a_session_holds_one_connection_and_gives_it_back(
 ) -> None:
     """Each resolve mints its own connection, so re-resolving per poll would leave one adopted
     browser per tick behind."""
-    browser_state = SimpleNamespace(get_working_page=AsyncMock(return_value=None))
+    browser_state = SimpleNamespace(get_working_page=AsyncMock(return_value=None), is_connected=lambda: True)
     release = AsyncMock()
     fake_app = _make_app(
         persistent_sessions_manager=SimpleNamespace(
@@ -250,6 +250,9 @@ class _FakeCdpSession:
         return [method for method, _ in self.sent]
 
 
+_CONNECTED = SimpleNamespace(is_connected=lambda: True)
+
+
 class _FakePage:
     def __init__(self, session: _FakeCdpSession) -> None:
         self.context = SimpleNamespace(new_cdp_session=AsyncMock(return_value=session))
@@ -298,7 +301,7 @@ async def test_forwarded_frame_is_acked_and_records_forward_latency(monkeypatch:
         return False
 
     loop_task = asyncio.create_task(
-        screencast.start_screencast_loop(websocket, object(), "pbs_1", "browser_session", _never_finalized)
+        screencast.start_screencast_loop(websocket, _CONNECTED, "pbs_1", "browser_session", _never_finalized)
     )
     for _ in range(100):
         if "Page.screencastFrame" in session.handlers:
@@ -334,7 +337,7 @@ async def test_client_disconnect_is_raised_so_the_caller_does_not_write_a_final_
 
     with pytest.raises(WebSocketDisconnect):
         await asyncio.wait_for(
-            screencast.start_screencast_loop(websocket, object(), "pbs_1", "browser_session", _never_finalized),
+            screencast.start_screencast_loop(websocket, _CONNECTED, "pbs_1", "browser_session", _never_finalized),
             timeout=5,
         )
     assert session.detached
@@ -367,7 +370,7 @@ async def test_evicted_frame_records_queue_dwell(monkeypatch: pytest.MonkeyPatch
         return False
 
     loop_task = asyncio.create_task(
-        screencast.start_screencast_loop(websocket, object(), "pbs_1", "browser_session", _never_finalized)
+        screencast.start_screencast_loop(websocket, _CONNECTED, "pbs_1", "browser_session", _never_finalized)
     )
     for _ in range(100):
         if "Page.screencastFrame" in session.handlers:
@@ -439,7 +442,7 @@ async def test_a_page_that_cannot_be_attached_does_not_kill_the_running_stream(
         return False
 
     loop_task = asyncio.create_task(
-        screencast.start_screencast_loop(websocket, object(), "pbs_1", "browser_session", _never_finalized)
+        screencast.start_screencast_loop(websocket, _CONNECTED, "pbs_1", "browser_session", _never_finalized)
     )
     assert await _wait_for(lambda: bool(next_page.context.new_cdp_session.await_count))
 
@@ -492,7 +495,7 @@ async def test_a_frame_that_lands_mid_swap_is_still_acked(monkeypatch: pytest.Mo
 
     await asyncio.wait_for(
         screencast.start_screencast_loop(
-            _connected_websocket(_send_json), object(), "pbs_1", "browser_session", _never_finalized
+            _connected_websocket(_send_json), _CONNECTED, "pbs_1", "browser_session", _never_finalized
         ),
         timeout=5,
     )
@@ -561,10 +564,15 @@ async def _drive_page_monitor(
         await asyncio.Event().wait()
         return False
 
+    async def _never_lost(*_args: object) -> None:
+        await asyncio.Event().wait()
+
+    # Its steady polls would outnumber the page monitor's on the virtual clock.
+    monkeypatch.setattr(screencast, "wait_for_lost_connection", _never_lost)
     task = asyncio.create_task(
         screencast.start_screencast_loop(
             _connected_websocket(AsyncMock()),
-            object(),
+            _CONNECTED,
             entity_id,
             entity_type,
             _never_finalized,
@@ -576,12 +584,10 @@ async def _drive_page_monitor(
 
 
 async def _stop(task: asyncio.Task) -> None:
-    # Cancelling start_screencast_loop mid-wait leaves its child tasks running, so drain them too.
     task.cancel()
-    for pending in asyncio.all_tasks() - {asyncio.current_task()}:
-        pending.cancel()
-        with contextlib.suppress(BaseException):
-            await pending
+    with contextlib.suppress(asyncio.CancelledError):
+        await task
+    assert asyncio.all_tasks() == {asyncio.current_task()}, "a task of the viewer's stream outlived it"
 
 
 def _messages(calls: list, message: str) -> list:

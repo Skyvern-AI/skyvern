@@ -851,6 +851,7 @@ describe("EmberChat demonstration", () => {
       expect(sansApiPost).toHaveBeenCalledWith("/ember/demonstration/control", {
         demonstration_id: "demonstration-1",
         action: "fill_credential",
+        restart_browser: "ask",
         credential_id: "credential-1",
         selector: "#password",
         field: "password",

@@ -46,6 +46,7 @@ from skyvern.forge.sdk.ember.agent import (
     _build_narrative_payload,
 )
 from skyvern.forge.sdk.ember.browser_target import DEBUG_BROWSER_TOOL_NAMES
+from skyvern.forge.sdk.ember.config import ALL_BLOCK_FAMILIES
 from skyvern.forge.sdk.ember.context import (
     USER_FACING_REASON_SCHEMA,
     EmberContext,
@@ -1568,7 +1569,12 @@ async def test_actor_reason_native_dispatch_preserves_ordinary_validation() -> N
 
 
 def test_every_native_tool_but_reply_requires_a_nullable_reason() -> None:
-    tools = ember_native_tools(supports_question_tool=False, browser_code_available=False, run_tools_available=False)
+    tools = ember_native_tools(
+        supports_question_tool=False,
+        browser_code_available=False,
+        run_tools_available=False,
+        authoring_capability=ALL_BLOCK_FAMILIES,
+    )
     by_name = {tool.name: tool.params_json_schema for tool in tools}
     reply_schema = by_name.pop("reply")
     assert "user_facing_reason" not in reply_schema["properties"]

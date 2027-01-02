@@ -353,8 +353,8 @@ async def test_route_cancel_branch_persists_user_and_cancelled_messages(
     contents = [c.kwargs.get("content") for c in insert_calls]
     assert senders.count("user") == 0
     assert senders.count("ai") == 1
-    assert workflow_params.start_ember_turn.await_args.kwargs["user_message"] == (
-        "[Message unavailable because safety screening did not complete]"
+    assert (
+        workflow_params.start_ember_turn.await_args.kwargs["user_message"] == ember_route.UNSCREENED_MESSAGE_PLACEHOLDER
     )
 
     assert f"{CANCEL_STOP_AT_USER_REQUEST} {CANONICAL_ROLLED_BACK}" in contents
@@ -489,8 +489,8 @@ async def test_route_cancel_wip_persists_proposal_and_response_frame(
 
     insert_calls = workflow_params.create_ember_chat_message.await_args_list
     contents = [c.kwargs.get("content") for c in insert_calls]
-    assert workflow_params.start_ember_turn.await_args.kwargs["user_message"] == (
-        "[Message unavailable because safety screening did not complete]"
+    assert (
+        workflow_params.start_ember_turn.await_args.kwargs["user_message"] == ember_route.UNSCREENED_MESSAGE_PLACEHOLDER
     )
     expected_notice = cancel_notice(
         base=user_response,

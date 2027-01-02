@@ -12,26 +12,12 @@ import { useWorkflowHistoryAccessStore } from "@/store/WorkflowHistoryAccessStor
 import {
   useWorkflowHasChangesStore,
   useWorkflowSave,
-  type WorkflowSaveData,
 } from "@/store/WorkflowHasChangesStore";
 import { usePostHog } from "posthog-js/react";
 import { LogoMinimized } from "@/components/LogoMinimized";
-import { Button } from "@/components/ui/button";
-import {
-  Dialog,
-  DialogContent,
-  DialogDescription,
-  DialogFooter,
-  DialogHeader,
-  DialogTitle,
-} from "@/components/ui/dialog";
 import { useOnChange } from "@/hooks/useOnChange";
-import {
-  flushBufferedEditorEdits,
-  subscribeToBufferedEdits,
-} from "@/hooks/useDeferredLockedEdit";
+import { flushBufferedEditorEdits } from "@/hooks/useDeferredLockedEdit";
 import { cn } from "@/util/utils";
-import { useShouldNotifyWhenClosingTab } from "@/hooks/useShouldNotifyWhenClosingTab";
 import { BlockActionContext } from "@/store/BlockActionContext";
 import { useDebugStore } from "@/store/useDebugStore";
 
@@ -40,18 +26,14 @@ import {
   selectEditorMutationLocked,
   commitYamlDraft,
   refuseMutationDuringYamlCommit,
-  selectSaveLockReason,
   filterWorkflowChanges,
   isWorkflowMutation,
   isLockedByOther,
-  subscribeToYamlDraftChanges,
   useWorkflowYamlEditorStore,
 } from "@/store/WorkflowYamlEditorStore";
 import { useWorkflowParametersStore } from "@/store/WorkflowParametersStore";
 import { useWorkflowSettingsStore } from "@/store/WorkflowSettingsStore";
 import { useWorkflowTitleStore } from "@/store/WorkflowTitleStore";
-import { useWorkflowSnapshotStore } from "@/store/WorkflowSnapshotStore";
-import { ReloadIcon } from "@radix-ui/react-icons";
 import {
   DndContext,
   DragOverlay,
@@ -86,28 +68,11 @@ import {
   useState,
 } from "react";
 import { useDebouncedCallback } from "use-debounce";
-import { useBlocker, useParams } from "react-router-dom";
+import { useParams } from "react-router-dom";
 import {
   debuggableWorkflowBlockTypes,
   WorkflowApiResponse,
-  WorkflowEditorParameterTypes,
-  WorkflowParameterTypes,
 } from "../types/workflowTypes";
-import {
-  BitwardenCreditCardDataParameterYAML,
-  BitwardenLoginCredentialParameterYAML,
-  BitwardenSensitiveInformationParameterYAML,
-  ContextParameterYAML,
-  CredentialParameterYAML,
-  OnePasswordCredentialParameterYAML,
-  AzureVaultCredentialParameterYAML,
-  WorkflowParameterYAML,
-} from "../types/workflowYamlTypes";
-import {
-  BITWARDEN_CLIENT_ID_AWS_SECRET_KEY,
-  BITWARDEN_CLIENT_SECRET_AWS_SECRET_KEY,
-  BITWARDEN_MASTER_PASSWORD_AWS_SECRET_KEY,
-} from "./constants";
 import { edgeTypes } from "./edges";
 import {
   AppNode,
@@ -133,9 +98,8 @@ import {
   relayoutDriftCorrection,
   START_ANCHOR_MIN_ZOOM,
 } from "./paneFit";
-import { useBlockerExit } from "./useBlockerExit";
+import { UnsavedChangesGuard } from "./UnsavedChangesGuard";
 import { changesIncludeWorkflowEdit } from "./workflowEditChanges";
-import { useEmberActionStore } from "@/store/useEmberActionStore";
 import { WorkflowScopeContext } from "./WorkflowScopeContext";
 import { FitViewControl } from "./controls/FitViewControl";
 import { FlowJumpControls } from "./controls/FlowJumpControls";
@@ -147,33 +111,19 @@ import { ZoomOutControl } from "./controls/ZoomOutControl";
 import { blockTypeFromNode } from "./nodes/blockTypeFromNode";
 import { OPEN_WORKFLOW_SETTINGS_EVENT } from "./nodes/StartNode/types";
 import { useLocateBlockStore } from "./runValidation/useLocateBlockStore";
-import {
-  ParametersState,
-  parameterIsSkyvernCredential,
-  parameterIsOnePasswordCredential,
-  parameterIsBitwardenCredential,
-  parameterIsAzureVaultCredential,
-} from "./types";
-import { skyvernCredentialToParameterYAML } from "./utils";
 import "./reactFlowOverrideStyles.css";
 import {
   blockDeleteTarget,
-  convertEchoParameters,
   createNode,
   descendants,
   generateNodeLabel,
   getOrderedChildrenBlocks,
   getWorkflowBlocks,
-  getWorkflowSettings,
-  keepUneditedBlockFields,
   layout,
   removeJinjaReferenceFromNodes,
   removeKeyFromNodesParameterKeys,
-  upgradeWorkflowDefinitionToVersionTwo,
   getWorkflowErrors,
 } from "./workflowEditorUtils";
-import { summarizeWorkflowChanges } from "./workflowChangesSummary";
-import { WorkflowChangesList } from "./WorkflowChangesList";
 import {
   createDimensionConvergenceState,
   processDimensionChanges,
@@ -261,13 +211,6 @@ function useIgnoringNodePositions(nodes: AppNode[]): AppNode[] {
 const INITIAL_LOAD_SETTLE_MS = 500;
 const PRESENTATION_LAYOUT_SETTLE_MS = 50;
 
-// Max gap between a user gesture and the draft change it caused for that change
-// to count as a user edit (vs. post-load materialization like login autofill).
-// Biased large so a real edit is never misread as materialization; the cost is
-// that an autofill landing within this window of a gesture can still read as a
-// phantom (the broad autofill-on-mount case is tracked as a follow-up).
-const USER_EDIT_GESTURE_WINDOW_MS = 250;
-
 // The Ember lock refuses edits, not presentation, so layout may still move nodes under it.
 const selectEmberOnlyLock = (
   state: ReturnType<typeof useWorkflowYamlEditorStore.getState>,
@@ -279,175 +222,6 @@ function isEmberOnlyLock(): boolean {
 
 function canLayoutUnderLock(): boolean {
   return !isLockedByOther() || isEmberOnlyLock();
-}
-
-function convertToParametersYAML(
-  parameters: ParametersState,
-): Array<
-  | WorkflowParameterYAML
-  | BitwardenLoginCredentialParameterYAML
-  | ContextParameterYAML
-  | BitwardenSensitiveInformationParameterYAML
-  | BitwardenCreditCardDataParameterYAML
-  | OnePasswordCredentialParameterYAML
-  | AzureVaultCredentialParameterYAML
-  | CredentialParameterYAML
-> {
-  return parameters
-    .map(
-      (
-        parameter: ParametersState[number],
-      ):
-        | WorkflowParameterYAML
-        | BitwardenLoginCredentialParameterYAML
-        | ContextParameterYAML
-        | BitwardenSensitiveInformationParameterYAML
-        | BitwardenCreditCardDataParameterYAML
-        | OnePasswordCredentialParameterYAML
-        | AzureVaultCredentialParameterYAML
-        | CredentialParameterYAML
-        | undefined => {
-        if (parameter.parameterType === WorkflowEditorParameterTypes.Workflow) {
-          // Convert boolean default values to strings for backend
-          let defaultValue = parameter.defaultValue;
-          if (
-            parameter.dataType === "boolean" &&
-            typeof parameter.defaultValue === "boolean"
-          ) {
-            defaultValue = String(parameter.defaultValue);
-          }
-          if (
-            (parameter.dataType === "integer" ||
-              parameter.dataType === "float") &&
-            (typeof parameter.defaultValue === "number" ||
-              typeof parameter.defaultValue === "string")
-          ) {
-            defaultValue =
-              parameter.defaultValue === null
-                ? parameter.defaultValue
-                : String(parameter.defaultValue);
-          }
-
-          return {
-            parameter_type: WorkflowParameterTypes.Workflow,
-            key: parameter.key,
-            description: parameter.description || null,
-            workflow_parameter_type: parameter.dataType,
-            ...(parameter.defaultValue === null
-              ? {}
-              : { default_value: defaultValue }),
-            ...(parameter.sensitivity
-              ? { sensitivity: parameter.sensitivity }
-              : {}),
-          };
-        } else if (
-          parameter.parameterType === WorkflowEditorParameterTypes.Context
-        ) {
-          return {
-            parameter_type: WorkflowParameterTypes.Context,
-            key: parameter.key,
-            description: parameter.description || null,
-            source_parameter_key: parameter.sourceParameterKey,
-          };
-        } else if (
-          parameter.parameterType === WorkflowEditorParameterTypes.Secret
-        ) {
-          return {
-            parameter_type:
-              WorkflowParameterTypes.Bitwarden_Sensitive_Information,
-            key: parameter.key,
-            bitwarden_identity_key: parameter.identityKey,
-            bitwarden_identity_fields: parameter.identityFields,
-            description: parameter.description || null,
-            bitwarden_collection_id: parameter.collectionId,
-            bitwarden_client_id_aws_secret_key:
-              BITWARDEN_CLIENT_ID_AWS_SECRET_KEY,
-            bitwarden_client_secret_aws_secret_key:
-              BITWARDEN_CLIENT_SECRET_AWS_SECRET_KEY,
-            bitwarden_master_password_aws_secret_key:
-              BITWARDEN_MASTER_PASSWORD_AWS_SECRET_KEY,
-          };
-        } else if (
-          parameter.parameterType ===
-          WorkflowEditorParameterTypes.CreditCardData
-        ) {
-          return {
-            parameter_type: WorkflowParameterTypes.Bitwarden_Credit_Card_Data,
-            key: parameter.key,
-            description: parameter.description || null,
-            bitwarden_item_id: parameter.itemId,
-            bitwarden_collection_id: parameter.collectionId,
-            bitwarden_client_id_aws_secret_key:
-              BITWARDEN_CLIENT_ID_AWS_SECRET_KEY,
-            bitwarden_client_secret_aws_secret_key:
-              BITWARDEN_CLIENT_SECRET_AWS_SECRET_KEY,
-            bitwarden_master_password_aws_secret_key:
-              BITWARDEN_MASTER_PASSWORD_AWS_SECRET_KEY,
-          };
-        } else {
-          if (parameterIsBitwardenCredential(parameter)) {
-            return {
-              parameter_type: WorkflowParameterTypes.Bitwarden_Login_Credential,
-              key: parameter.key,
-              description: parameter.description || null,
-              bitwarden_collection_id: parameter.collectionId,
-              bitwarden_item_id: parameter.itemId,
-              url_parameter_key: parameter.urlParameterKey,
-              bitwarden_client_id_aws_secret_key:
-                BITWARDEN_CLIENT_ID_AWS_SECRET_KEY,
-              bitwarden_client_secret_aws_secret_key:
-                BITWARDEN_CLIENT_SECRET_AWS_SECRET_KEY,
-              bitwarden_master_password_aws_secret_key:
-                BITWARDEN_MASTER_PASSWORD_AWS_SECRET_KEY,
-            };
-          } else if (parameterIsSkyvernCredential(parameter)) {
-            return skyvernCredentialToParameterYAML(parameter);
-          } else if (parameterIsOnePasswordCredential(parameter)) {
-            return {
-              parameter_type: WorkflowParameterTypes.OnePassword,
-              key: parameter.key,
-              description: parameter.description || null,
-              vault_id: parameter.vaultId,
-              item_id: parameter.itemId,
-              totp_field_name: parameter.totpFieldName || null,
-            };
-          } else if (parameterIsAzureVaultCredential(parameter)) {
-            return {
-              parameter_type: WorkflowParameterTypes.Azure_Vault_Credential,
-              key: parameter.key,
-              description: parameter.description || null,
-              vault_name: parameter.vaultName,
-              username_key: parameter.usernameKey,
-              password_key: parameter.passwordKey,
-              totp_secret_key: parameter.totpSecretKey,
-            };
-          }
-        }
-        return undefined;
-      },
-    )
-    .filter(
-      (
-        param:
-          | WorkflowParameterYAML
-          | BitwardenLoginCredentialParameterYAML
-          | ContextParameterYAML
-          | BitwardenSensitiveInformationParameterYAML
-          | BitwardenCreditCardDataParameterYAML
-          | OnePasswordCredentialParameterYAML
-          | AzureVaultCredentialParameterYAML
-          | CredentialParameterYAML
-          | undefined,
-      ): param is
-        | WorkflowParameterYAML
-        | BitwardenLoginCredentialParameterYAML
-        | ContextParameterYAML
-        | BitwardenSensitiveInformationParameterYAML
-        | BitwardenCreditCardDataParameterYAML
-        | OnePasswordCredentialParameterYAML
-        | AzureVaultCredentialParameterYAML
-        | CredentialParameterYAML => param !== undefined,
-    );
 }
 
 type Props = {
@@ -467,7 +241,6 @@ type Props = {
   onEdgesChange: (changes: Array<EdgeChange>) => void;
   initialTitle: string;
   workflow: WorkflowApiResponse;
-  parameterBaseline?: WorkflowApiResponse["workflow_definition"]["parameters"];
   onDebuggableBlockCountChange?: (count: number) => void;
   onMouseDownCapture?: () => void;
   zIndex?: number;
@@ -529,7 +302,6 @@ function FlowRenderer({
   onEdgesChange,
   initialTitle,
   workflow,
-  parameterBaseline = workflow.workflow_definition.parameters,
   onDebuggableBlockCountChange,
   onMouseDownCapture,
   zIndex,
@@ -552,15 +324,16 @@ function FlowRenderer({
     (state) => state.workflowPermanentId,
   );
   const yamlActive = useWorkflowYamlEditorStore((state) => state.active);
+  const graphEditable = nodes.some(
+    (node) => node.type === "start" && !node.parentId && node.data.editable,
+  );
   const showDoc =
     embedded &&
     !readOnly &&
     docEnabled &&
     presentation === "doc" &&
     presentationWorkflowId === workflow.workflow_permanent_id &&
-    nodes.some(
-      (node) => node.type === "start" && !node.parentId && node.data.editable,
-    ) &&
+    graphEditable &&
     !yamlActive;
   useDocImageUploadScope(
     workflow.workflow_permanent_id,
@@ -602,8 +375,7 @@ function FlowRenderer({
     selectEditorMutationLocked,
   );
   const emberOnlyLock = useWorkflowYamlEditorStore(selectEmberOnlyLock);
-  const { title, description, initializeTitle, initializeDescription } =
-    useWorkflowTitleStore();
+  const { initializeTitle, initializeDescription } = useWorkflowTitleStore();
   const parameters = useWorkflowParametersStore((state) => state.parameters);
   const nodesInitialized = useNodesInitialized();
   const [shouldConstrainPan, setShouldConstrainPan] = useState(false);
@@ -882,78 +654,7 @@ function FlowRenderer({
   ]);
 
   const workflowChangesStore = useWorkflowHasChangesStore();
-  const setGetSaveDataRef = useRef(workflowChangesStore.setGetSaveData);
-  setGetSaveDataRef.current = workflowChangesStore.setGetSaveData;
   const saveWorkflow = useWorkflowSave({ status: "published" });
-  const saveLockReason = useWorkflowYamlEditorStore(selectSaveLockReason);
-  const leaveSaveReason =
-    workflowChangesStore.saveBlockedReason || saveLockReason;
-  useShouldNotifyWhenClosingTab(!readOnly && workflowChangesStore.hasChanges);
-  const pendingGoalChanges = useEmberActionStore(
-    (state) => state.pendingGoalChanges,
-  );
-  const blocker = useBlocker(({ currentLocation, nextLocation }) => {
-    if (readOnly || nextLocation.pathname === currentLocation.pathname) {
-      return false;
-    }
-    // A Goal change can be saved without being applied (API writes, or a proposal accepted for
-    // another block), so Run has to ask even when nothing is unsaved.
-    return (
-      workflowChangesStore.hasChanges ||
-      (pendingGoalChanges.length > 0 &&
-        nextLocation.pathname ===
-          `/agents/${workflow.workflow_permanent_id}/run`)
-    );
-  });
-  const blockerExit = useBlockerExit(blocker);
-  const unsavedResolutionCapturedRef = useRef(false);
-
-  useEffect(() => {
-    if (blocker.state === "blocked") {
-      unsavedResolutionCapturedRef.current = false;
-    }
-  }, [blocker.state]);
-
-  const emailProviderBlocks =
-    useFeatureFlag(WORKFLOW_INTEGRATION_UPDATES_ENABLED_FLAG) === true;
-  const captureUnsavedResolution = (
-    choice: "stay" | "discard" | "save" | "apply_goal",
-  ) => {
-    if (unsavedResolutionCapturedRef.current) {
-      return;
-    }
-    unsavedResolutionCapturedRef.current = true;
-    postHog.capture("builder.unsaved_changes.resolved", {
-      org_id: workflow.organization_id,
-      workflow_permanent_id: workflow.workflow_permanent_id,
-      choice,
-    });
-  };
-  const applyPendingGoalChanges = useEmberActionStore(
-    (state) => state.applyPendingGoalChanges,
-  );
-
-  // Studio-only: list what changed inside the leave/run unsaved-changes modal.
-  // Memoized on the blocked state so it runs once when the modal opens (the
-  // canvas is behind the modal and can't be edited). Legacy /edit keeps the
-  // modal unchanged (embedded gate).
-  const isNavBlocked = blocker.state === "blocked";
-  const unsavedChangeSummary = useMemo(() => {
-    if (!embedded || !isNavBlocked) {
-      return [];
-    }
-    try {
-      const saveData = useWorkflowHasChangesStore.getState().getSaveData();
-      const snapshot = useWorkflowSnapshotStore.getState().snapshot;
-      return saveData
-        ? summarizeWorkflowChanges(saveData, snapshot, emailProviderBlocks)
-        : [];
-    } catch (error) {
-      console.error("Failed to summarize workflow changes", error);
-      return [];
-    }
-  }, [embedded, isNavBlocked, emailProviderBlocks]);
-
   const pendingLayoutRef = useRef(false);
   const layoutGuardTimerRef = useRef<number | null>(null);
   useEffect(() => {
@@ -1286,150 +987,6 @@ function FlowRenderer({
 
     onDebuggableBlockCountChange?.(debuggable.length);
   }, [nodes, edges, onDebuggableBlockCountChange]);
-
-  const constructSaveData = useCallback((): WorkflowSaveData => {
-    const blocks = keepUneditedBlockFields(
-      getWorkflowBlocks(nodes, edges),
-      workflow,
-    );
-    const { blocks: upgradedBlocks, version: workflowDefinitionVersion } =
-      upgradeWorkflowDefinitionToVersionTwo(
-        blocks,
-        workflow.workflow_definition.version,
-      );
-    const settings = getWorkflowSettings(nodes);
-    const parametersInYAMLConvertibleJSON = convertToParametersYAML(parameters);
-    const echoParameters = convertEchoParameters(parameterBaseline);
-
-    return {
-      parameters: [...echoParameters, ...parametersInYAMLConvertibleJSON],
-      blocks: upgradedBlocks,
-      workflowDefinitionVersion,
-      title,
-      description,
-      settings,
-      workflow,
-    };
-  }, [
-    nodes,
-    edges,
-    parameters,
-    parameterBaseline,
-    title,
-    description,
-    workflow,
-  ]);
-
-  // Studio unsaved-changes baseline: freeze a clean snapshot at the
-  // first user interaction after a load/save, so post-load canvas
-  // materialization (e.g. a login-block credential autofill, which flips
-  // hasChanges without a user gesture) is absorbed into the baseline instead of
-  // reading as a user edit. Clear it when the workflow returns to clean, and
-  // keep the dot's contentDirty flag in sync with the draft. Studio-only.
-  const hasChangesFlag = workflowChangesStore.hasChanges;
-  useEffect(() => {
-    if (!embedded || readOnly || hasChangesFlag) {
-      return;
-    }
-    useWorkflowSnapshotStore.getState().clearSnapshot();
-  }, [embedded, readOnly, hasChangesFlag]);
-
-  // Timestamp of the last discrete user gesture. The dirtiness effect below uses
-  // it to tell a user edit (change lands within a gesture window) from post-load
-  // materialization (a change with no preceding gesture), so autofill after an
-  // early interaction is absorbed into the baseline rather than shown as an edit.
-  const lastUserGestureAtRef = useRef(0);
-  // A held pointer means a drag may be in progress: the graph re-serializes per
-  // frame but its content can't change until the drop, so the dirtiness effect
-  // skips the per-frame diff while this is set (it settles at pointerup).
-  const pointerDownRef = useRef(false);
-  useEffect(() => {
-    if (!embedded || readOnly) {
-      return;
-    }
-    const captureBaseline = () => {
-      if (useWorkflowSnapshotStore.getState().snapshot === null) {
-        useWorkflowSnapshotStore.getState().captureSnapshot();
-      }
-    };
-    const markGesture = () => {
-      lastUserGestureAtRef.current = Date.now();
-    };
-    const onPointerDown = () => {
-      pointerDownRef.current = true;
-      markGesture();
-      captureBaseline();
-    };
-    const onPointerUp = () => {
-      pointerDownRef.current = false;
-      markGesture();
-    };
-    const onKeyDown = (event: KeyboardEvent) => {
-      if (showDoc && event.key === "Escape") return;
-      markGesture();
-      captureBaseline();
-    };
-    document.addEventListener("pointerdown", onPointerDown, true);
-    document.addEventListener("pointerup", onPointerUp, true);
-    document.addEventListener("pointercancel", onPointerUp, true);
-    document.addEventListener("keydown", onKeyDown, true);
-    const unsubscribeBufferedEdits = subscribeToBufferedEdits(markGesture);
-    return () => {
-      document.removeEventListener("pointerdown", onPointerDown, true);
-      document.removeEventListener("pointerup", onPointerUp, true);
-      document.removeEventListener("pointercancel", onPointerUp, true);
-      document.removeEventListener("keydown", onKeyDown, true);
-      unsubscribeBufferedEdits();
-    };
-  }, [embedded, readOnly, showDoc]);
-
-  // Must run before the dirtiness effect below, which reads getSaveData: on a
-  // remount (e.g. leaving Version history) it would otherwise diff the old draft.
-  useEffect(() => {
-    if (readOnly) {
-      // Comparison canvases mount FlowRenderer twice and must not stomp the
-      // editor's getSaveData callback that header-level save/navigation-save
-      // actions read from.
-      return;
-    }
-    setGetSaveDataRef.current(constructSaveData);
-  }, [constructSaveData, readOnly]);
-
-  // Debounced for user edits: constructSaveData changes per-frame during a node
-  // drag, and recomputing dirtiness serializes the whole graph — coalesce to
-  // once the draft settles (the dot updating a moment late is imperceptible).
-  const scheduleUserDirtyRefresh = useDebouncedCallback(() => {
-    useWorkflowSnapshotStore.getState().noteDraftChange(true);
-  }, 200);
-  useEffect(() => {
-    if (!embedded || readOnly) {
-      return;
-    }
-    const userDriven =
-      Date.now() - lastUserGestureAtRef.current <= USER_EDIT_GESTURE_WINDOW_MS;
-    if (userDriven) {
-      scheduleUserDirtyRefresh();
-    } else if (!pointerDownRef.current) {
-      // Post-load materialization (e.g. login autofill) is a one-off — resolve
-      // it promptly so the baseline absorbs it before the dot or the summary can
-      // flash a phantom edit. Skipped while a pointer is held so a long node
-      // drag doesn't re-serialize the whole graph every frame; a drag settles at
-      // pointerup, where the drop's constructSaveData change re-runs this.
-      useWorkflowSnapshotStore.getState().noteDraftChange(false);
-    }
-  }, [embedded, readOnly, constructSaveData, scheduleUserDirtyRefresh]);
-  // A Code-editor edit changes only the YAML draft, so constructSaveData is
-  // unchanged and the effect above never fires for it. The editor's keystrokes
-  // also don't reach the canvas gesture window that effect classifies on, and
-  // the draft only ever changes via user typing — so refresh as a user edit
-  // directly. Routing through that classification would read the edit as
-  // materialization and absorb it into the baseline, leaving the dot dark.
-  useEffect(() => {
-    if (!embedded || readOnly) {
-      return;
-    }
-    return subscribeToYamlDraftChanges(scheduleUserDirtyRefresh);
-  }, [embedded, readOnly, scheduleUserDirtyRefresh]);
 
   const hasBlockNode = nodes.some(isWorkflowBlockNode);
   const hasComputerUseNode = nodes.some(isComputerUseNode);
@@ -2203,6 +1760,10 @@ function FlowRenderer({
       }
       const getNodes = () =>
         !canFocus() ? [] : (reactFlowInstance.getNodes() as Array<AppNode>);
+      const getBlockElement = (id: string) =>
+        editorElementRef.current?.querySelector<HTMLElement>(
+          `.react-flow__node[data-id="${CSS.escape(id)}"]`,
+        );
       return focusBlockTarget(nodeId, {
         getNodes,
         getInternalNode: (id) => reactFlowInstance.getInternalNode(id),
@@ -2210,6 +1771,20 @@ function FlowRenderer({
           editorElementRef.current?.getBoundingClientRect().width ?? 0,
         getPaneHeight: () =>
           editorElementRef.current?.getBoundingClientRect().height ?? 0,
+        getAccountFieldBounds: (id) => {
+          const node = getBlockElement(id);
+          const field = node?.querySelector("[data-account-field]");
+          if (!node || !field) return null;
+          const rect = node.getBoundingClientRect();
+          const height = node.offsetHeight;
+          const bounds = field.getBoundingClientRect();
+          if (!height || !rect.height || !bounds.height) return null;
+          const scale = rect.height / height;
+          return {
+            top: (bounds.top - rect.top) / scale,
+            bottom: (bounds.bottom - rect.top) / scale,
+          };
+        },
         // Read at landing time, not at click time: the header may be mid
         // collapse/expand transition, and it slides fully off the pane.
         // Queried from the document because Workspace renders the header as a
@@ -2296,7 +1871,14 @@ function FlowRenderer({
             isRelayoutPending: () =>
               collapseRelayoutBeforeDebounceRef.current ||
               isLayoutingRef.current ||
-              debouncedLayoutForDimensions.isPending(),
+              debouncedLayoutForDimensions.isPending() ||
+              // The account field gets its height when its list is there.
+              (framing === "full-width" &&
+                Boolean(
+                  getBlockElement(settleNodeId)?.querySelector(
+                    '[data-account-field="loading"]',
+                  ),
+                )),
           }),
       }).then((revealed) => revealed && canFocus());
     },
@@ -2355,7 +1937,8 @@ function FlowRenderer({
       clearLocate();
       return;
     }
-    void focusBlockForSearch(nodeId, undefined, "centered").then((revealed) => {
+    const framing = locateRequest.openSettings ? "full-width" : "centered";
+    void focusBlockForSearch(nodeId, undefined, framing).then((revealed) => {
       // focusBlockForSearch folds in the supersession guard, so a newer Locate
       // resolves this to false: skip the glow and leave the newer request
       // untouched. Clearing here — not in a cleanup that the clear itself would
@@ -2700,8 +2283,9 @@ function FlowRenderer({
     () => ({
       workflowId: workflow.workflow_permanent_id ?? null,
       readOnly,
+      locked: !graphEditable,
     }),
-    [workflow.workflow_permanent_id, readOnly],
+    [workflow.workflow_permanent_id, readOnly, graphEditable],
   );
 
   return (
@@ -2723,87 +2307,17 @@ function FlowRenderer({
             </div>
           </div>
         )}
-        <Dialog
-          open={blocker.state === "blocked"}
-          onOpenChange={(open) => {
-            if (!open) {
-              captureUnsavedResolution("stay");
-              blockerExit.reset();
-            }
-          }}
-        >
-          <DialogContent>
-            <DialogHeader>
-              <DialogTitle>
-                {pendingGoalChanges.length === 0
-                  ? "Unsaved Changes"
-                  : pendingGoalChanges.length === 1
-                    ? "New Goal not applied"
-                    : "New Goals not applied"}
-              </DialogTitle>
-              <DialogDescription>
-                {pendingGoalChanges.length > 0
-                  ? `${pendingGoalChanges
-                      .map((change) => `“${change.label}”`)
-                      .join(", ")} ${
-                      pendingGoalChanges.length === 1
-                        ? "has a new Goal it doesn't follow yet. Apply it"
-                        : "have new Goals they don't follow yet. Apply them"
-                    } first, or continue with the last saved version.`
-                  : leaveSaveReason ||
-                    "Your workflow has unsaved changes. Do you want to save them before leaving?"}
-              </DialogDescription>
-            </DialogHeader>
-            <WorkflowChangesList changes={unsavedChangeSummary} />
-            <DialogFooter>
-              <Button
-                variant="secondary"
-                onClick={() => {
-                  captureUnsavedResolution("discard");
-                  useWorkflowTitleStore
-                    .getState()
-                    .clearEmberMetadata(workflow.workflow_permanent_id);
-                  blockerExit.proceed();
-                }}
-              >
-                Continue without saving
-              </Button>
-              {pendingGoalChanges.length > 0 ? (
-                <Button
-                  onClick={() => {
-                    captureUnsavedResolution("apply_goal");
-                    blockerExit.reset();
-                    applyPendingGoalChanges();
-                  }}
-                >
-                  {pendingGoalChanges.length === 1
-                    ? "Apply new Goal"
-                    : "Apply new Goals"}
-                </Button>
-              ) : (
-                <Button
-                  onClick={() => {
-                    handleSave().then((ok) => {
-                      if (ok) {
-                        captureUnsavedResolution("save");
-                        blockerExit.proceed();
-                      }
-                    });
-                  }}
-                  disabled={
-                    workflowChangesStore.saveIsPending ||
-                    Boolean(leaveSaveReason)
-                  }
-                >
-                  {workflowChangesStore.saveIsPending && (
-                    <ReloadIcon className="mr-2 h-4 w-4 animate-spin" />
-                  )}
-                  Save changes
-                </Button>
-              )}
-            </DialogFooter>
-          </DialogContent>
-        </Dialog>
+        {/* A read-only canvas shows another version, not the draft. */}
+        {!readOnly && (
+          <UnsavedChangesGuard
+            nodes={nodes}
+            edges={edges}
+            workflow={workflow}
+            embedded={embedded}
+            showDoc={showDoc}
+            onSave={handleSave}
+          />
+        )}
         <BlockActionContext.Provider
           value={{
             // Read-only canvases (WorkflowComparisonPanel) must not expose

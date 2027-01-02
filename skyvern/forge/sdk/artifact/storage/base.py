@@ -1,9 +1,11 @@
+import asyncio
 import os
 from abc import ABC, abstractmethod
 from collections import Counter
-from collections.abc import AsyncIterator, Awaitable, Callable, Mapping
+from collections.abc import AsyncGenerator, AsyncIterator, Awaitable, Callable, Mapping
 from dataclasses import dataclass
 from datetime import UTC, datetime
+from pathlib import Path
 from typing import TYPE_CHECKING, BinaryIO, Protocol, cast
 from urllib.parse import unquote, urlsplit
 
@@ -13,7 +15,11 @@ from skyvern.constants import BROWSER_CELL_DOWNLOAD_CDP_PATH, BROWSER_DOWNLOADIN
 from skyvern.forge import app
 from skyvern.forge.sdk.artifact.models import Artifact, ArtifactType, LogEntityType
 from skyvern.forge.sdk.artifact.signing import SENSITIVE_ARTIFACT_TYPES, SENSITIVE_ARTIFACT_URL_EXPIRY_SECONDS
-from skyvern.forge.sdk.artifact.utils import is_browser_cell_download_artifact, is_browser_cell_download_uri
+from skyvern.forge.sdk.artifact.utils import (
+    is_browser_cell_download_artifact,
+    is_browser_cell_download_uri,
+    local_disk_errors,
+)
 from skyvern.forge.sdk.core import skyvern_context
 from skyvern.forge.sdk.models import Step
 from skyvern.forge.sdk.schemas.ai_suggestions import AISuggestion
@@ -465,6 +471,7 @@ FILE_EXTENTSION_MAP: dict[ArtifactType, str] = {
     ArtifactType.STEP_ARCHIVE: "zip",
     ArtifactType.TASK_ARCHIVE: "zip",
     ArtifactType.SEARCH_RESPONSE: "json",
+    ArtifactType.BLOCK_INPUTS: "json",
 }
 
 
@@ -473,6 +480,23 @@ class StoredObjectVersion:
     size: int
     # Pins a later ranged read to the version this size was taken from.
     etag: str | None
+
+
+@dataclass(frozen=True)
+class DownloadParts:
+    """A download too large for memory. parts must raise, not end, when the bytes do not match size and checksum."""
+
+    size: int
+    checksum: str
+    parts: AsyncGenerator[bytes]
+
+
+class BrowserSessionArtifactLookup(Protocol):
+    """Returns one session's rows of one type, oldest first, or raises when they could not be read."""
+
+    async def __call__(
+        self, *, browser_session_id: str, organization_id: str, artifact_type: ArtifactType
+    ) -> list[Artifact]: ...
 
 
 class StoredObjectStream(Protocol):
@@ -522,6 +546,8 @@ class BrowserProfileSnapshot:
 class BaseStorage(ABC):
     # False when a URL from presign_managed_file keeps working for as long as the file exists.
     presigned_urls_expire = True
+    # True when, with the keyring set, a browser session without artifact rows has no files, so storage is not listed.
+    artifact_rows_are_complete = False
 
     @abstractmethod
     def build_uri(self, *, organization_id: str, artifact_id: str, step: Step, artifact_type: ArtifactType) -> str:
@@ -591,10 +617,19 @@ class BaseStorage(ABC):
     async def retrieve_artifact(self, artifact: Artifact) -> bytes | None:
         pass
 
+    async def retrieve_artifact_to_path(self, artifact: Artifact, path: Path) -> bool:
+        """Write the stored bytes to ``path``; False when they cannot be read. Backends that can stream override this."""
+        data = await self.retrieve_artifact(artifact)
+        if data is None:
+            return False
+        with local_disk_errors(Path(artifact.uri).name):
+            await asyncio.to_thread(path.write_bytes, data)
+        return True
+
     async def check_archived_uris(self, uris: list[str]) -> dict[str, bool]:
         """Check whether each URI points to an archived (non-retrievable) S3 object.
 
-        Returns a mapping of URI -> True if the object is in GLACIER or DEEP_ARCHIVE.
+        Returns a mapping of URI -> True if the object is in GLACIER or DEEP_ARCHIVE without an unexpired restored copy.
         Default implementation returns False for all URIs (local/Azure storage is never archived).
         """
         return {uri: False for uri in uris}
@@ -627,6 +662,10 @@ class BaseStorage(ABC):
     async def save_streaming_file(self, organization_id: str, file_name: str) -> bool | None:
         """None/True means the frame was uploaded; False means a gate intentionally skipped it,
         so callers must not record a skipped frame as published."""
+
+    async def blank_streaming_file(self, organization_id: str, file_name: str) -> None:
+        """Write an empty file over the last live picture of a run that stores no recordings."""
+        return None
 
     @abstractmethod
     async def get_streaming_file(self, organization_id: str, file_name: str) -> bytes | None:
@@ -723,13 +762,21 @@ class BaseStorage(ABC):
 
     @abstractmethod
     async def get_shared_downloaded_files_in_browser_session(
-        self, organization_id: str, browser_session_id: str
+        self,
+        organization_id: str,
+        browser_session_id: str,
+        *,
+        artifact_lookup: BrowserSessionArtifactLookup | None = None,
     ) -> list[FileInfo]:
-        pass
+        """The lookup uses rows the caller already read. Without it, storage reads the rows itself."""
 
     @abstractmethod
     async def get_shared_recordings_in_browser_session(
-        self, organization_id: str, browser_session_id: str
+        self,
+        organization_id: str,
+        browser_session_id: str,
+        *,
+        artifact_lookup: BrowserSessionArtifactLookup | None = None,
     ) -> list[FileInfo]:
         pass
 
@@ -794,8 +841,8 @@ class BaseStorage(ABC):
         date: str | None = None,
         recording_finalized_at: datetime | None = None,
         producer_run_id: str | None = None,
-    ) -> str:
-        pass
+    ) -> str | None:
+        """The stored file's URI, or None when the organization stores no files of this kind."""
 
     @abstractmethod
     async def delete_browser_session_file(

@@ -62,7 +62,7 @@ def _make_parameter(
 
 
 def _make_field(field_id: str, title: str | None, value: str, field_type: ItemFieldType) -> SimpleNamespace:
-    return SimpleNamespace(id=field_id, title=title, value=value, field_type=field_type)
+    return SimpleNamespace(id=field_id, title=title, value=value, field_type=field_type, section_id=None)
 
 
 def _make_organization() -> MagicMock:
@@ -185,23 +185,28 @@ async def test_onepassword_error_includes_resolved_vault_and_item_ids(
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize(
-    "field_type, totp_field_name",
+    "field_type, totp_field_name, category, shown_username",
     [
         # Regression: 1Password's own TOTP field type is still auto-detected with no override set.
-        (ItemFieldType.TOTP, None),
+        (ItemFieldType.TOTP, None, "Login", "op.user"),
         # SKY-14541: a plain field (e.g. a custom field named "digits") isn't tagged as 1Password's
         # native TOTP type, so an external automation that writes the OTP seed there needs
         # totp_field_name to tell Skyvern which field carries it. Matching is case-insensitive.
-        (ItemFieldType.CONCEALED, "DIGITS"),
+        # Only a login's username is ordinary data in an output, not a database's.
+        (ItemFieldType.CONCEALED, "DIGITS", "Database", "*****"),
     ],
 )
 async def test_onepassword_totp_field_is_detected(
-    mocked_app_database, patched_settings_token, field_type, totp_field_name
+    mocked_app_database, patched_settings_token, field_type, totp_field_name, category, shown_username
 ):
     ctx = _make_context()
     forge_app.AGENT_FUNCTION.parse_enterprise_totp_secret = AsyncMock(return_value=None)
     fake_item = SimpleNamespace(
-        fields=[_make_field("digits", "Digits", _TEST_TOTP_SECRET, field_type)],
+        fields=[
+            _make_field("username", "Username", "op.user", ItemFieldType.TEXT),
+            _make_field("digits", "Digits", _TEST_TOTP_SECRET, field_type),
+        ],
+        category=SimpleNamespace(value=category),
         notes=None,
     )
     fake_client = MagicMock()
@@ -217,6 +222,7 @@ async def test_onepassword_totp_field_is_detected(
 
     totp_secret_id = ctx.values["op_cred"]["totp"]
     assert ctx.secrets[ctx.totp_secret_value_key(totp_secret_id)] == _TEST_TOTP_SECRET
+    assert ctx.mask_secrets_in_output(f"op.user {_TEST_TOTP_SECRET}") == f"{shown_username} *****"
 
 
 @pytest.mark.asyncio
@@ -257,6 +263,7 @@ async def test_onepassword_card_fields_under_other_ids_are_card_secrets(mocked_a
             _make_field("number", "Number", "4111111111111111", ItemFieldType.CREDITCARDNUMBER),
             _make_field("securitycode", "Security code", "587", ItemFieldType.CONCEALED),
             _make_field("cardholder", "Cardholder name", "Test Holder", ItemFieldType.TEXT),
+            _make_field("username", "Number", "4222222222222222", ItemFieldType.CREDITCARDNUMBER),
         ],
         notes=None,
     )
@@ -270,7 +277,8 @@ async def test_onepassword_card_fields_under_other_ids_are_card_secrets(mocked_a
         await ctx.register_onepassword_credential_parameter_value(_make_parameter(), _make_organization())
 
     values = ctx.values["op_cred"]
-    assert ctx.card_secret_ids == {values["number"], values["securitycode"]}
+    assert ctx.card_secret_ids == {values["number"], values["securitycode"], values["username"]}
+    assert ctx.mask_secrets_in_output("4222222222222222") == "*****"
 
 
 @pytest.mark.asyncio
@@ -648,10 +656,7 @@ def tracked_onepassword_tokens(mocked_route_app_database):
     existing_token = SimpleNamespace(token="existing-token", valid=True)
     active_tokens = [existing_token]
 
-    async def invalidate_tokens(**_kwargs):
-        active_tokens.clear()
-
-    async def create_token(**_kwargs):
+    async def replace_token(**_kwargs):
         token = SimpleNamespace(
             id="new-token",
             organization_id="o_test",
@@ -660,12 +665,11 @@ def tracked_onepassword_tokens(mocked_route_app_database):
             created_at=now,
             modified_at=now,
         )
-        active_tokens.append(token)
+        active_tokens[:] = [token]
         return token
 
-    mocked_route_app_database.organizations.invalidate_org_auth_tokens = AsyncMock(side_effect=invalidate_tokens)
-    mocked_route_app_database.organizations.create_org_auth_token = AsyncMock(side_effect=create_token)
-    return mocked_route_app_database, active_tokens, existing_token
+    mocked_route_app_database.organizations.replace_org_auth_token = replace_token
+    return active_tokens, existing_token
 
 
 @pytest.mark.asyncio
@@ -673,7 +677,7 @@ async def test_update_onepassword_token_rejects_invalid_token_before_replacing_e
     tracked_onepassword_tokens,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    database, active_tokens, existing_token = tracked_onepassword_tokens
+    active_tokens, existing_token = tracked_onepassword_tokens
     capture = AsyncMock()
     monkeypatch.setattr(
         forge_app,
@@ -694,8 +698,6 @@ async def test_update_onepassword_token_rejects_invalid_token_before_replacing_e
     assert exc_info.value.status_code == 400
     assert "invalid or expired" in exc_info.value.detail
     assert active_tokens == [existing_token]
-    database.organizations.invalidate_org_auth_tokens.assert_not_awaited()
-    database.organizations.create_org_auth_token.assert_not_awaited()
     capture.assert_called_once_with(
         organization_id="o_test",
         event="onepassword.token_saved",
@@ -709,7 +711,7 @@ async def test_update_onepassword_token_keeps_existing_token_when_validation_tim
     tracked_onepassword_tokens,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    database, active_tokens, existing_token = tracked_onepassword_tokens
+    active_tokens, existing_token = tracked_onepassword_tokens
     capture = AsyncMock()
     monkeypatch.setattr(
         forge_app,
@@ -732,8 +734,6 @@ async def test_update_onepassword_token_keeps_existing_token_when_validation_tim
     authenticate.assert_awaited_once()
     client.vaults.list.assert_awaited_once()
     assert active_tokens == [existing_token]
-    database.organizations.invalidate_org_auth_tokens.assert_not_awaited()
-    database.organizations.create_org_auth_token.assert_not_awaited()
     capture.assert_called_once_with(
         organization_id="o_test",
         event="onepassword.token_saved",

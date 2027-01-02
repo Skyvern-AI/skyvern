@@ -45,7 +45,8 @@ function isTerminalStreamStatus(status: string) {
 /**
  * The backend's `_send_status` frame carries a status and nothing else, and it only
  * sends one when it is about to stop streaming. Frames always carry pixels, so a bare
- * status is the stream signing off rather than a mid-stream update.
+ * status is the stream signing off rather than a mid-stream update. The one exception is
+ * `unreachable`: after it, the server goes on trying to reach the browser.
  */
 function isStreamStatusOnlyMessage(message: StreamStatusMessage): boolean {
   return (
@@ -92,14 +93,14 @@ function diagnosticForStreamEnded({
 }): StreamDiagnostic {
   return {
     title: "This live view has stopped updating",
-    detail: `The browser stream ended while the ${subject} is still ${status}, so the last frame you saw is no longer current.`,
+    detail: `The live view ended while the ${subject} is still ${status}, so the last frame you saw is no longer current.`,
   };
 }
 
 function diagnosticForReconnectExhausted(subject: string): StreamDiagnostic {
   return {
     title: "Stream connection dropped",
-    detail: "The browser stream disconnected and could not reconnect.",
+    detail: "The live view disconnected and could not reconnect.",
     hint: `Refresh the page to pick the ${subject} back up.`,
   };
 }

@@ -30,12 +30,15 @@ def _context_with_secret(
 
 def test_redact_prompt_text_removes_real_secret_and_keeps_placeholder(monkeypatch) -> None:
     redacted = api_handler_factory._redact_prompt_text(
-        "password real-password id placeholder_ab12_password",
-        {"real-password"},
+        "password real-password id placeholder_ab12_password" + json.dumps("\npin-7"),
+        {"real-password", "pin-7"},
         {"placeholder_ab12_password"},
     )
 
-    assert redacted == f"password {REDACTED_SECRET_PLACEHOLDER} id placeholder_ab12_password"
+    assert redacted == (
+        f"password {REDACTED_SECRET_PLACEHOLDER} id placeholder_ab12_password"
+        + json.dumps(f"\n{REDACTED_SECRET_PLACEHOLDER}")
+    )
 
 
 def test_prompt_exempts_the_runs_own_token_but_not_a_lookalike(monkeypatch) -> None:

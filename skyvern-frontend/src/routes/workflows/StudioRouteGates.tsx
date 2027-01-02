@@ -45,7 +45,11 @@ export function TriggersRoute() {
     if (!inDoc || !workflowPermanentId) return;
     // The Studio opens this agent in the Doc, whose Starts when section takes the request and opens its add menu.
     openNewAgentInDoc(workflowPermanentId);
-    useTriggerFocusStore.setState({ triggerId: null, request: Date.now() });
+    useTriggerFocusStore.setState({
+      triggerId: null,
+      workflowPermanentId,
+      request: Date.now(),
+    });
   }, [inDoc, workflowPermanentId]);
   // Until flags load the Doc's gate reads as off and this would land on the retired pane. This flag comes from
   // the same request as the Doc editor's and settles to false if it fails, so the wait always ends.

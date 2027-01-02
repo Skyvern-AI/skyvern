@@ -4,9 +4,11 @@ import hashlib
 import json
 import re
 from collections import Counter
+from contextlib import asynccontextmanager
+from contextvars import ContextVar
 from dataclasses import dataclass, field
 from datetime import datetime, timedelta
-from typing import TYPE_CHECKING, Any, Iterator, Sequence
+from typing import TYPE_CHECKING, Any, AsyncIterator, Iterator, Sequence
 from urllib.parse import urljoin, urlsplit
 
 import structlog
@@ -17,12 +19,15 @@ if TYPE_CHECKING:
     from skyvern.forge.agent_functions import TOTPVerificationResponse
     from skyvern.forge.sdk.schemas.tasks import Task
     from skyvern.forge.sdk.workflow.context_manager import WorkflowRunContext
+    from skyvern.forge.sdk.workflow.models.workflow import WorkflowRun
 
 from skyvern.config import settings
 from skyvern.exceptions import (
     BlockedHost,
     FailedToGetTOTPVerificationCode,
     InvalidUrl,
+    MailboxNeedsReconnect,
+    MailboxProvider,
     NoTOTPVerificationCodeFound,
     SkyvernHTTPException,
     UnresolvableHost,
@@ -34,6 +39,7 @@ from skyvern.forge.sdk.core import skyvern_context
 from skyvern.forge.sdk.core.aiohttp_helper import DEFAULT_REQUEST_TIMEOUT
 from skyvern.forge.sdk.core.security import generate_skyvern_webhook_signature
 from skyvern.forge.sdk.db.datetime_utils import to_naive_utc
+from skyvern.forge.sdk.db.enums import WorkflowRunStatus, WorkflowRunTriggerType
 from skyvern.forge.sdk.schemas.organizations import OrganizationAuthToken
 from skyvern.forge.sdk.schemas.totp_codes import OTPType, RawTOTPCode, TOTPCode
 from skyvern.forge.sdk.services.credentials import (
@@ -43,8 +49,15 @@ from skyvern.forge.sdk.services.credentials import (
     parse_totp_config,
     wait_for_fresh_totp_window,
 )
-from skyvern.services.otp_email import EmailOTPVerificationContext, GmailOTPSource, OutlookOTPSource
+from skyvern.services.otp_email import (
+    EmailOTPVerificationContext,
+    GmailOTPSource,
+    OutlookOTPSource,
+    find_lost_mailbox,
+)
+from skyvern.services.otp_site_check import OTPCaller, record_code_site
 from skyvern.utils.contained_effects import contained_effect
+from skyvern.utils.phone_validation import normalize_identifier
 from skyvern.utils.url_validators import (
     BLOCKED_HOST_ALLOWLIST_HINT,
     SAFE_REDIRECT_STATUS_CODES,
@@ -55,6 +68,10 @@ from skyvern.utils.url_validators import (
 LOG = structlog.get_logger()
 
 _RAW_OTP_REPARSE_LIMIT = 3
+# The LLM sometimes answers "no code" for a message that holds one, so a wait reads a stored message up to this often.
+_STORED_OTP_MAX_READINGS = 3
+# A slow reading takes up to 20 s, and the next tick comes 10 s after it. A later reread could delay the last read.
+_REREAD_MARGIN = timedelta(seconds=30)
 
 # How far before its call a magic_link() poll may look. A link's email is often sent while the
 # triggering click is still settling, so a strict call-time anchor filters out the very link the
@@ -65,6 +82,8 @@ MAGIC_LINK_ANCHOR_GRACE = timedelta(seconds=60)
 @dataclass
 class RawOTPVerificationContext:
     misses: set[tuple[str, OTPType]] = field(default_factory=set)
+    # How often a stored message was read without the expected value. A miss is not read again in this wait.
+    readings: Counter[tuple[str, OTPType]] = field(default_factory=Counter)
     # Types that were present but rejected for not matching expected_otp_type; lets a caller
     # that times out say which kind of OTP did arrive instead of only that none matched.
     observed_otp_types: set[OTPType] = field(default_factory=set)
@@ -79,8 +98,15 @@ class RawOTPVerificationContext:
     other_run_row_ids: set[str] = field(default_factory=set)
     expired_row_ids: set[str] = field(default_factory=set)
     rejected_row_ids: set[str] = field(default_factory=set)
+    other_credential_row_ids: set[str] = field(default_factory=set)
     # A strict request reads only codes bound to this run's request, so "nothing stored" would overstate.
     strict_request: bool = False
+    # Saved versions that stored codes name: does this run, or a run above it, execute their agent? That never changes.
+    named_versions: dict[str, bool] = field(default_factory=dict)
+    # The stored row whose value the last read returned. It holds the message, so it stays out of the repr.
+    delivered_row: TOTPCode | RawTOTPCode | None = field(default=None, repr=False)
+    # A person was asked for the code, and the countdown that they saw ran out.
+    person_wait_over: bool = False
 
 
 _OTP_NOUN_BY_TYPE = {
@@ -178,13 +204,13 @@ def otp_sources_checked(
                     inbox_facts.append(f"{label} inbox list not refreshed")
                     connected_everywhere_empty = False
                 elif not source.needs_reconnect_count:
-                    absent_inbox_facts.append(f"no {label} inbox connected")
+                    absent_inbox_facts.append(f"no {label} inbox available to this run")
             else:
                 connected_everywhere_empty = False
                 connected = set(source.credential_ids)
                 inboxes = len(connected)
                 # Counted here rather than pruned on refresh: the message sets also drive dedupe,
-                # and forgetting a key would re-parse a message the caller already paid for.
+                # and forgetting a key would parse the same message again.
                 messages = sum(1 for credential_id, _ in source.seen_message_keys if credential_id in connected)
                 unreadable = sum(1 for credential_id, _ in source.unreadable_message_keys if credential_id in connected)
                 capped = source.messages_evicted
@@ -202,6 +228,17 @@ def otp_sources_checked(
                     read_fact = f"{unreadable} message{'s' if unreadable != 1 else ''} could not be read"
                 else:
                     read_fact = "no messages read"
+                spam_refused = sum(
+                    count
+                    for credential_id, count in source.spam_refused_by_credential.items()
+                    if credential_id in connected
+                )
+                if spam_refused:
+                    # Inside the inbox clause, so "no messages read" never stands alone while code mail lies in Spam.
+                    read_fact += (
+                        f", {spam_refused} Spam message{'s' if spam_refused != 1 else ''} left unread "
+                        "(sender not verified for this site)"
+                    )
                 plural = "es" if inboxes != 1 else ""
                 # Coverage shares the clause with the read fact, which on its own would hide an inbox
                 # that failed or was still in flight whenever a sibling inbox answered.
@@ -220,7 +257,7 @@ def otp_sources_checked(
     if not lead_facts and connected_everywhere_empty and store_empty:
         labels = [label for label, _ in sources]
         named = f"{', '.join(labels[:-1])} or {labels[-1]}"
-        return f"No {named} inbox is connected and no {noun} has been stored."
+        return f"No {noun} has been stored and no {named} inbox is available to this run."
     if not lead_facts and not raw_context.store_queried and all(fact.endswith("not checked") for fact in inbox_facts):
         return "No delivery source was checked before the wait ended."
     if not raw_context.store_queried:
@@ -242,6 +279,7 @@ def otp_sources_checked(
                 len(raw_context.rejected_row_ids),
                 "was already tried" if len(raw_context.rejected_row_ids) == 1 else "were already tried",
             ),
+            (len(raw_context.other_credential_row_ids), "belonged to another credential"),
         )
         if count
     ]
@@ -354,6 +392,13 @@ _DOMAIN_EXTRACT = tldextract.TLDExtract(suffix_list_urls=(), include_psl_private
 # Six digits minimum keeps a footer year glued to the company name ("2026Example") out of the candidates.
 _GLUED_DIGIT_RUN_PATTERN = re.compile(r"(?<![A-Za-z0-9])([0-9]{6,8})(?=[A-Z][a-z])")
 _ALL_DIGITS_PATTERN = re.compile(r"[0-9]+")
+# A word of the text can be stuck to a code: "PIN482913", "482913This", "482913Expires10". One letter, two capitals, or
+# two letters between digits belong to the code: "B482913", "AB1234", "482913Ab56".
+_WORD_BEFORE = r"(?:(?<=[A-Za-z][a-z])|(?<=[A-Z]{3}))(?<![0-9][A-Za-z]{2})"
+_WORD_AFTER = r"(?=[A-Za-z][a-z]|[A-Z]{3})(?![A-Za-z]{2}[0-9])"
+_DIGITS_AT_WORD_PATTERN = re.compile(
+    rf"{_WORD_BEFORE}[0-9]{{4,8}}(?:{_WORD_AFTER}|(?![A-Za-z0-9]))|(?<![A-Za-z0-9])[0-9]{{4,8}}{_WORD_AFTER}"
+)
 TOTP_WEBHOOK_EXPECTED_RESPONSE_SHAPE = '{"verification_code":"123456"}'
 # Recovers the verification_code value when the surrounding JSON is malformed
 # (e.g. unescaped quotes inside a relayed email). Assumes verification_code is
@@ -381,10 +426,6 @@ class TOTPWebhookRedirectRefused(Exception):
     """Carries a fixed, URL-free message, so it is safe to surface in a failure reason."""
 
 
-class InsufficientCreditsForOTPParse(Exception):
-    """Control-flow signal indicating that paid OTP extraction was not attempted."""
-
-
 class OTPValue(BaseModel):
     value: str = Field(..., description="The value of the OTP code.")
     type: OTPType | None = Field(None, description="The type of the OTP code.")
@@ -405,7 +446,22 @@ class OTPResultParsedByLLM(BaseModel):
     reasoning: str = Field(..., description="The reasoning of the OTP code.")
     otp_type: OTPType | None = Field(None, description="The type of the OTP code.")
     otp_value_found: bool = Field(..., description="Whether the OTP value is found.")
-    otp_value: str | None = Field(None, description="The OTP value.")
+    otp_number: int | None = Field(None, description="The number that stands in front of the OTP value in the prompt.")
+    otp_value: str | None = Field(None, description="The OTP value, when it has no number.")
+
+
+_DECLINED_PATTERN = re.compile(
+    r"\bI(?:\s+(?:can(?:no|.?)t|won.?t|will not|am unable|decline)|.m unable)\b"
+    r"(?!\s+(?:to\s+)?(?:find|locate|see|determine)\b)",
+    re.IGNORECASE,
+)
+
+
+def _otp_miss_reason(otp_result: OTPResultParsedByLLM) -> str:
+    """Name why a reading gave no value. The LLM's reasoning can quote the message, so the log gets only this name."""
+    if otp_result.otp_value_found:
+        return "position wrong"
+    return "declined" if _DECLINED_PATTERN.search(otp_result.reasoning) else "no code"
 
 
 def _clean_url(url: str) -> str:
@@ -414,6 +470,60 @@ def _clean_url(url: str) -> str:
     href carries, so a query separator is the real & rather than the encoded source bytes. A full
     html.unescape would corrupt a plain-text link whose query parameter is a legacy entity (&copy=1)."""
     return _AMPERSAND_ENTITY_PATTERN.sub("&", url).rstrip(".,;:!?")
+
+
+def _number_otp_candidates(content: str) -> tuple[str, dict[int, str]]:
+    """Number the links and the possible codes, because an LLM that has to repeat a sign-in code often declines."""
+    candidates: dict[int, str] = {}
+
+    def number(candidate: str) -> str:
+        candidates[len(candidates) + 1] = candidate
+        return f"<<{len(candidates)}>>{candidate}"
+
+    def number_code(match: re.Match[str]) -> str:
+        token = match.group()
+        code = _CODE_SEPARATOR_PATTERN.sub("", token)
+        if len(code) < 4 or not (code.isupper() or any(char.isdigit() for char in code)):
+            return token
+        digit_runs = _DIGITS_AT_WORD_PATTERN.findall(token)
+        if not digit_runs:
+            return number(token)
+        # HTML-to-text output can glue a code to a word ("Code482913This"); only the LLM can tell that from a code.
+        return f"{number(token)} (digits only: {', '.join(map(number, digit_runs))})"
+
+    # A marker that the message holds itself must not pass for one of ours.
+    content = re.sub("<(?=<)", "< ", content)
+    parts = re.split(rf"({_URL_IN_TEXT_PATTERN.pattern})", content, flags=re.IGNORECASE)
+    numbered = [
+        number(part) if index % 2 else _CODE_CANDIDATE_PATTERN.sub(number_code, part)
+        for index, part in enumerate(parts)
+    ]
+    return "".join(numbered), candidates
+
+
+def _clean_otp(value: str) -> str:
+    return _clean_url(value) if "://" in value else _CODE_SEPARATOR_PATTERN.sub("", value)
+
+
+def _located_otp_value(content: str, candidates: dict[int, str], otp_result: OTPResultParsedByLLM) -> str | None:
+    """Take the OTP out of ``content``; None when the LLM found none or named a string that cannot be one."""
+    if not otp_result.otp_value_found:
+        return None
+    if otp_result.otp_number is not None:
+        located = candidates.get(otp_result.otp_number)
+    else:
+        located = otp_result.otp_value
+    if not located:
+        return None
+    if otp_result.otp_type not in (None, OTPType.MAGIC_LINK if "://" in located else OTPType.TOTP):
+        return None
+    value = _clean_otp(located)
+    if otp_result.otp_number is None:
+        # The LLM wrote this value itself, so it must be a whole string of the message. A code in a link does not count.
+        strings = [*candidates.values(), *_CODE_CANDIDATE_PATTERN.findall(_URL_IN_TEXT_PATTERN.sub(" ", content))]
+        if value not in map(_clean_otp, strings):
+            return None
+    return value
 
 
 def _verbatim_otp_value(content: str, otp_type: OTPType | None, llm_value: str | None) -> str | None:
@@ -496,6 +606,9 @@ def _registrable_url_domain(url: str, *, host_fallback: bool = True) -> str | No
     return extracted.top_domain_under_public_suffix or (hostname.casefold() if host_fallback else None)
 
 
+registrable_url_domain = _registrable_url_domain
+
+
 def _forwarded_magic_link_matches_task_site(otp_value: OTPValue, source: str | None, task_url: str | None) -> bool:
     if source != "email_forwarding" or otp_value.get_otp_type() != OTPType.MAGIC_LINK:
         return True
@@ -519,30 +632,22 @@ async def parse_otp_login(
     content: str,
     organization_id: str,
     enforced_otp_type: OTPType | None = None,
+    reading: int = 1,
 ) -> OTPValue | None:
-    # Gate the paid extraction before spending on the LLM: an org that is out of
-    # credits should not incur the secondary-LLM cost only to be charged for it.
-    if not await app.AGENT_FUNCTION.has_sufficient_credit_for_otp_parse(organization_id):
-        LOG.info("Skipping OTP parse; organization has insufficient credits", organization_id=organization_id)
-        raise InsufficientCreditsForOTPParse
     # A bare magic-link URL is the entire message: store it verbatim and skip the LLM entirely, so a
-    # high-entropy token is never re-transcribed (the rn->m corruption that breaks its signature). Still
-    # a billable parse — charge as usual so the customer's per-parse bill is unchanged by the fast path.
+    # high-entropy token is never re-transcribed (the rn->m corruption that breaks its signature).
     stripped_content = content.strip()
     if enforced_otp_type in (None, OTPType.MAGIC_LINK) and _BARE_URL_PATTERN.match(stripped_content):
-        await app.AGENT_FUNCTION.charge_for_otp_parse(organization_id)
         return OTPValue(value=_clean_url(stripped_content), type=OTPType.MAGIC_LINK)
+    prompt_content, candidates = _number_otp_candidates(content) if enforced_otp_type else (content, {})
     prompt = prompt_engine.load_prompt(
         "parse-otp-login",
-        content=content,
+        content=prompt_content,
         enforced_otp_type=enforced_otp_type.value if enforced_otp_type else None,
     )
     resp = await get_org_aware_secondary_llm_api_handler(default=app.SECONDARY_LLM_API_HANDLER)(
         prompt=prompt, prompt_name="parse-otp-login", organization_id=organization_id
     )
-    # The LLM call succeeded, so the extraction work is billable regardless of
-    # whether a code is ultimately found. Charging is best-effort and never raises.
-    await app.AGENT_FUNCTION.charge_for_otp_parse(organization_id)
     try:
         otp_result = OTPResultParsedByLLM.model_validate(resp)
     except ValidationError as e:
@@ -555,18 +660,22 @@ async def parse_otp_login(
             exception_type=type(e).__name__,
         )
         return None
+    if enforced_otp_type:
+        value = _located_otp_value(content, candidates, otp_result)
+    elif otp_result.otp_value_found:
+        value = _verbatim_otp_value(content, otp_result.otp_type, otp_result.otp_value)
+    else:
+        value = None
     LOG.info(
         "OTP Login Parser Response",
         enforced_otp_type=enforced_otp_type,
         otp_type=otp_result.otp_type,
         otp_value_found=otp_result.otp_value_found,
-        otp_length=len(otp_result.otp_value) if otp_result.otp_value else 0,
+        otp_length=len(value) if value else 0,
+        miss_reason=None if value else _otp_miss_reason(otp_result),
+        reading=reading,
     )
-    if otp_result.otp_value_found and otp_result.otp_value:
-        verbatim_value = _verbatim_otp_value(content, otp_result.otp_type, otp_result.otp_value)
-        if verbatim_value:
-            return OTPValue(value=verbatim_value, type=otp_result.otp_type)
-    return None
+    return OTPValue(value=value, type=otp_result.otp_type) if value else None
 
 
 def _is_mfa_like_parameter_key(key: object) -> bool:
@@ -1156,11 +1265,15 @@ async def resolve_otp_value(
     rejected_code_hash: str | None = None,
     multi_field_expected_digits: int | None = None,
     *,
+    person_max_wait_seconds: float | None = None,
+    ask_person: bool = True,
     min_remaining_seconds: int = 0,
     surface_magic_link: MagicLinkSurfacing | None = None,
     email_context: EmailOTPVerificationContext | None = None,
     raw_context: RawOTPVerificationContext | None = None,
     webhook_context: WebhookOTPVerificationContext | None = None,
+    page_url: str | None = None,
+    otp_caller: OTPCaller = "other",
 ) -> OTPValue | None:
     """Resolve the OTP value to use for a verification step.
 
@@ -1173,7 +1286,8 @@ async def resolve_otp_value(
     those propagate so callers can build the right terminate action. Returns
     None when no source is configured. ``min_remaining_seconds`` > 0 makes a
     credential-generated code wait for a TOTP step with at least that long left;
-    polled and payload codes never wait.
+    polled and payload codes never wait. ``page_url`` and ``otp_caller`` are only recorded, never
+    used to choose a code.
     """
     otp_value = extract_totp_from_navigation_inputs(task.navigation_payload)
     otp_value = _exclude_rejected_otp(otp_value, rejected_code_hash, multi_field_expected_digits, task_id=task.task_id)
@@ -1221,12 +1335,16 @@ async def resolve_otp_value(
             expected_otp_type=expected_otp_type,
             task_url=task.url,
             max_wait_seconds=max_wait_seconds,
+            person_max_wait_seconds=person_max_wait_seconds,
+            ask_person=ask_person,
             poll_started_at=poll_started_at,
             multi_field_expected_digits=multi_field_expected_digits,
             surface_magic_link=surface_magic_link,
             email_context=email_context,
             raw_context=raw_context,
             webhook_context=webhook_context,
+            page_url=page_url,
+            otp_caller=otp_caller,
         )
 
     _warn_if_scope_suppresses_legacy_credential(task, expected_otp_type, allowed_credential_parameter_keys)
@@ -1271,9 +1389,133 @@ async def read_code_wait_inbox_facts(organization_id: str, workflow_run_id: str)
     return stored if isinstance(stored, str) and stored else None
 
 
+def _other_inbox_connected(context: EmailOTPVerificationContext) -> bool:
+    """Whether another inbox may deliver the code; one whose state is unknown counts."""
+    return any(
+        source.credential_ids != []
+        or source.credential_list_refresh_failed
+        or source.permission_missing
+        or source.rerun_required
+        for source in context.per_source.values()
+    )
+
+
+async def _mailbox_needing_reconnect(
+    organization_id: str, totp_identifier: str, context: EmailOTPVerificationContext
+) -> MailboxProvider | None:
+    """The provider of this address's inbox if we can't read it any more and its codes never came another way."""
+    connections = [
+        source.mailboxes
+        for source in context.per_source.values()
+        if source.mailboxes is not None and not source.credential_list_refresh_failed
+    ]
+    lost = find_lost_mailbox(totp_identifier, connections)
+    if lost is None or await app.DATABASE.otp.has_other_otp_delivery(organization_id, totp_identifier):
+        return None
+    return lost[0]
+
+
 _ASK_PERSON_AFTER = timedelta(seconds=60)
+# How long the app leaves a wait to an inbox or a phone number that may bring the code. It's one call of Task V3,
+# so the agent can ask the site to send the code again before a person is asked.
+_OTHER_SOURCES_FIRST = timedelta(minutes=2)
+# The app counts down this long from the start that a run gives it.
+APP_COUNTDOWN = timedelta(minutes=15)
+TYPED_IN_APP_SOURCE = "manual_ui"
+# A code that came another way within this time is expected to come that way again.
+_OTHER_DELIVERY_WINDOW = timedelta(days=30)
+_code_notice_run_id: ContextVar[str | None] = ContextVar("code_notice_run_id", default=None)
 
 
+@asynccontextmanager
+async def _code_notice_ends_with_the_wait() -> AsyncIterator[None]:
+    token = _code_notice_run_id.set(None)
+    try:
+        yield
+    finally:
+        workflow_run_id = _code_notice_run_id.get()
+        _code_notice_run_id.reset(token)
+        if workflow_run_id:
+            with contained_effect("take the code notice back", workflow_run_id=workflow_run_id):
+                await app.DATABASE.workflow_runs.update_workflow_run(
+                    workflow_run_id, waiting_for_verification_code=False
+                )
+
+
+async def _read_run(workflow_run_id: str) -> "WorkflowRun | None":
+    with contained_effect("read the run that needs a code", workflow_run_id=workflow_run_id):
+        return await app.DATABASE.workflow_runs.get_workflow_run(workflow_run_id)
+    return None
+
+
+async def _person_started_run(workflow_run_id: str) -> bool:
+    """Whether a person in the app, or Ember for them, started the run, so somebody is there to type a code."""
+    workflow_run = await _read_run(workflow_run_id)
+    return workflow_run is not None and (
+        workflow_run.trigger_type == WorkflowRunTriggerType.manual or workflow_run.copilot_session_id is not None
+    )
+
+
+async def app_asks_person(
+    workflow_run_id: str | None,
+    totp_identifier: str | None,
+    totp_verification_url: str | None,
+    otp_request_id: str | None,
+) -> bool:
+    """Whether the app asks a person for this run's code. A webhook brings its own, and a strict request takes no
+    typed one."""
+    return bool(
+        workflow_run_id
+        and totp_identifier
+        and not totp_verification_url
+        and otp_request_id is None
+        and await _person_started_run(workflow_run_id)
+    )
+
+
+async def end_code_wait_after(workflow_run: "WorkflowRun", seconds: float) -> None:
+    """End the run's wait for a typed code early. The app's countdown and the wait both take their end from the row."""
+    started_at = datetime.utcnow() + timedelta(seconds=seconds) - APP_COUNTDOWN
+    shown = workflow_run.verification_code_polling_started_at
+    if shown is not None and shown - started_at > timedelta(seconds=1):
+        await app.DATABASE.workflow_runs.update_workflow_run(
+            workflow_run.workflow_run_id, verification_code_polling_started_at=started_at
+        )
+
+
+def _register_typed_code(otp_value: OTPValue, workflow_run_id: str | None) -> OTPValue:
+    """The run types this code itself: a model gets a placeholder for it, and so cannot drop a space from it."""
+    joined = skyvern_context.strip_multi_field_totp_code_separators(otp_value.value)
+    if joined.isdigit():
+        otp_value = otp_value.model_copy(update={"value": joined})
+    run_context = app.WORKFLOW_CONTEXT_MANAGER.workflow_run_contexts.get(workflow_run_id) if workflow_run_id else None
+    if run_context is not None:
+        # A page with a box for each character takes the code without its separators.
+        for code in {otp_value.value, joined} - {""}:
+            run_context.register_typed_code(code)
+    return otp_value
+
+
+async def _code_may_come_by_itself(
+    organization_id: str, totp_identifier: str, email_context: EmailOTPVerificationContext, *, or_overwritten: bool
+) -> bool:
+    # The codes counted below came through the inbox that is lost.
+    if email_context.lost_mailbox_reported:
+        return False
+    if any(source.credential_ids for source in email_context.per_source.values()):
+        return True
+    if await app.DATABASE.sms.get_active_phone_number_by_number(totp_identifier, organization_id=organization_id):
+        return True
+    return await app.DATABASE.otp.has_untyped_otp_code_since(
+        organization_id,
+        totp_identifier,
+        datetime.utcnow() - _OTHER_DELIVERY_WINDOW,
+        # Its codes keep their address for one day only, so a login that runs once a week has none left to count.
+        or_overwritten=or_overwritten and not app.AGENT_FUNCTION.may_record_runs(organization_id),
+    )
+
+
+@_code_notice_ends_with_the_wait()
 async def poll_otp_value(
     organization_id: str,
     task_id: str | None = None,
@@ -1294,8 +1536,12 @@ async def poll_otp_value(
     rejected_code_hash: str | None = None,
     multi_field_expected_digits: int | None = None,
     *,
+    person_max_wait_seconds: float | None = None,
+    ask_person: bool = True,
     surface_magic_link: MagicLinkSurfacing | None = None,
     leave_wrong_kind_webhook_value_unclaimed: bool = False,
+    page_url: str | None = None,
+    otp_caller: OTPCaller = "other",
 ) -> OTPValue | None:
     """Poll until an OTP of ``expected_otp_type`` arrives or the wall-clock budget expires.
 
@@ -1305,7 +1551,12 @@ async def poll_otp_value(
     email lower bound does not advance past a message that landed between slices. A caller that
     cancels this early (``asyncio.wait_for``) can pass its own contexts and then read
     ``observed_otp_types`` off them to report which kind of OTP did arrive.
+
+    While a run that a person started waits for a code, the app can ask that person for it and count down to
+    the end of the wait. From then on ``person_max_wait_seconds`` holds instead of ``max_wait_seconds``. An engine
+    whose model reads the code itself passes ``ask_person=False``.
     """
+    run_context: WorkflowRunContext | None = None
     if totp_identifier:
         run_context = (
             app.WORKFLOW_CONTEXT_MANAGER.workflow_run_contexts.get(workflow_run_id) if workflow_run_id else None
@@ -1317,7 +1568,23 @@ async def poll_otp_value(
             requested_by=run_context.requested_by if run_context else None,
         )
 
-    timeout = timedelta(minutes=settings.VERIFICATION_CODE_POLLING_TIMEOUT_MINS)
+    app_asks = ask_person and await app_asks_person(
+        workflow_run_id, totp_identifier, totp_verification_url, otp_request_id
+    )
+    person_run_id = workflow_run_id if app_asks and expected_otp_type != OTPType.MAGIC_LINK else None
+    # The app shows a secret input's placeholder in place of its value, and sends the code back with it.
+    placeholder = (
+        run_context.secret_input_placeholder(totp_identifier)
+        if person_run_id and totp_identifier and run_context is not None
+        else None
+    )
+    longest_wait = timedelta(minutes=settings.VERIFICATION_CODE_POLLING_TIMEOUT_MINS)
+    if person_run_id:
+        context = skyvern_context.current()
+        if context is not None and context.max_elapsed_deadline is not None:
+            run_seconds_left = max(0.0, context.max_elapsed_deadline - asyncio.get_running_loop().time())
+            longest_wait = min(longest_wait, timedelta(seconds=run_seconds_left))
+    timeout = longest_wait
     if max_wait_seconds is not None:
         timeout = min(timeout, timedelta(seconds=max_wait_seconds))
     start_datetime = datetime.utcnow()
@@ -1344,15 +1611,28 @@ async def poll_otp_value(
     # The last tick lands up to 10 s before the deadline, so a window of any length is read once more at the deadline.
     read_at_deadline = timeout.total_seconds() <= 0
     told_person = False
+    show_notice_at: datetime | None = None
+    notice_is_out = False
     last_read_at: datetime | None = None
     while True:
         await asyncio.sleep(sleep_seconds)
+        waiting_run = await _read_run(person_run_id) if person_run_id else None
+        if waiting_run is not None:
+            if waiting_run.status in (WorkflowRunStatus.canceled, WorkflowRunStatus.timed_out):
+                raise NoTOTPVerificationCodeFound(
+                    task_id=task_id, workflow_run_id=workflow_run_id, workflow_id=workflow_id or workflow_permanent_id
+                )
+            if notice_is_out and waiting_run.verification_code_polling_started_at is not None:
+                timeout_datetime = min(
+                    timeout_datetime, waiting_run.verification_code_polling_started_at + APP_COUNTDOWN
+                )
         now = datetime.utcnow()
         sleep_seconds = min(10.0, max(0.0, (timeout_datetime - now).total_seconds()))
         # A code that arrives on its own comes within a minute; ask a person only once a read made past that mark
         # came back empty, so a code that just landed isn't asked for.
         if (
             workflow_run_id
+            and not person_run_id
             and not told_person
             and last_read_at is not None
             and last_read_at - start_datetime >= _ASK_PERSON_AFTER
@@ -1366,6 +1646,9 @@ async def poll_otp_value(
                 )
         last_read_at = now
         if now >= timeout_datetime and read_at_deadline:
+            raw_otp_context.person_wait_over = notice_is_out
+            if person_run_id and totp_identifier and run_context is not None:
+                run_context.ask_person_at_once_for.add(totp_identifier)
             if totp_identifier and workflow_run_id and otp_request_id is None and raw_otp_context.store_queried:
                 await _record_other_run_codes(
                     organization_id,
@@ -1400,6 +1683,12 @@ async def poll_otp_value(
                     workflow_id=workflow_id or workflow_permanent_id,
                     reason=last_error_reason,
                 )
+            if totp_identifier and not totp_verification_url:
+                lost_provider = await _mailbox_needing_reconnect(organization_id, totp_identifier, email_otp_context)
+                if lost_provider:
+                    raise MailboxNeedsReconnect(
+                        lost_provider, other_inbox_connected=_other_inbox_connected(email_otp_context)
+                    )
             # An endpoint that answered every poll without ever speaking the documented
             # shape is a customer-side contract break. Without this the timeout reads as
             # "your endpoint had no code", which is indistinguishable from never having
@@ -1505,21 +1794,26 @@ async def poll_otp_value(
                 # Preserve the historical DB behavior: callers that omit
                 # created_after may still read codes inserted before this poll began.
                 source = "stored_code"
-                otp_value = await _get_otp_value_from_db(
-                    organization_id,
-                    totp_identifier,
-                    task_id=task_id,
-                    workflow_id=workflow_id,
-                    workflow_run_id=workflow_run_id,
-                    otp_request_id=otp_request_id,
-                    created_after=db_created_after,
-                    expected_otp_type=expected_otp_type,
-                    raw_context=raw_otp_context,
-                    task_url=task_url,
-                    rejected_code_hash=rejected_code_hash,
-                    multi_field_expected_digits=multi_field_expected_digits,
-                    surface_magic_link=surface_magic_link,
-                )
+                for stored_for in filter(None, (totp_identifier, placeholder)):
+                    otp_value = await _get_otp_value_from_db(
+                        organization_id,
+                        stored_for,
+                        task_id=task_id,
+                        workflow_id=workflow_id,
+                        workflow_run_id=workflow_run_id,
+                        otp_request_id=otp_request_id,
+                        created_after=db_created_after,
+                        expected_otp_type=expected_otp_type,
+                        raw_context=raw_otp_context,
+                        task_url=task_url,
+                        rejected_code_hash=rejected_code_hash,
+                        multi_field_expected_digits=multi_field_expected_digits,
+                        surface_magic_link=surface_magic_link,
+                        may_reread=read_at_deadline or timeout_datetime - now > _REREAD_MARGIN,
+                        hide_typed_code=app_asks,
+                    )
+                    if otp_value is not None:
+                        break
         except FailedToGetTOTPVerificationCode as e:
             consecutive_failures += 1
             last_error_reason = _schema_only_otp_error_reason(e.reason)
@@ -1549,7 +1843,68 @@ async def poll_otp_value(
                 otp_type=otp_value.get_otp_type().value,
                 otp_length=len(otp_value.value),
             )
+            if otp_value.get_otp_type() == OTPType.TOTP:
+                delivered_row = raw_otp_context.delivered_row if source == "stored_code" else None
+                record_code_site(
+                    delivered_row,
+                    code=otp_value.value,
+                    poll_source=source,
+                    otp_caller=otp_caller,
+                    start_url=task_url,
+                    page_url=page_url,
+                    organization_id=organization_id,
+                    task_id=task_id,
+                    workflow_run_id=workflow_run_id,
+                )
+                typed = delivered_row is not None and delivered_row.source == TYPED_IN_APP_SOURCE
+                if totp_identifier and run_context is not None:
+                    if typed:
+                        run_context.ask_person_at_once_for.add(totp_identifier)
+                    else:
+                        run_context.ask_person_at_once_for.discard(totp_identifier)
+                if typed and person_run_id:
+                    return _register_typed_code(otp_value, workflow_run_id)
             return otp_value
+        if (
+            totp_identifier
+            and not totp_verification_url
+            and not email_otp_context.lost_mailbox_reported
+            and not _other_inbox_connected(email_otp_context)
+        ):
+            lost_provider = await _mailbox_needing_reconnect(organization_id, totp_identifier, email_otp_context)
+            if lost_provider:
+                raise MailboxNeedsReconnect(lost_provider, other_inbox_connected=False)
+        if person_run_id and totp_identifier and not notice_is_out and not read_at_deadline:
+            with contained_effect("show the code notice", workflow_run_id=person_run_id):
+                ends_at = timeout_datetime
+                if person_max_wait_seconds is not None:
+                    ends_at = start_datetime + min(longest_wait, timedelta(seconds=person_max_wait_seconds))
+                if show_notice_at is None:
+                    at_once = run_context is not None and totp_identifier in run_context.ask_person_at_once_for
+                    others_first = not at_once and await _code_may_come_by_itself(
+                        organization_id,
+                        totp_identifier,
+                        email_otp_context,
+                        # An overwritten code may be another login's, so it must not use up a whole wait.
+                        or_overwritten=ends_at - start_datetime > _OTHER_SOURCES_FIRST,
+                    )
+                    show_notice_at = start_datetime + _OTHER_SOURCES_FIRST if others_first else now
+                if show_notice_at <= now < ends_at:
+                    _code_notice_run_id.set(person_run_id)
+                    await app.DATABASE.workflow_runs.update_workflow_run(
+                        person_run_id,
+                        waiting_for_verification_code=True,
+                        verification_code_identifier=placeholder or totp_identifier,
+                        # Set back so that the countdown ends when this wait does.
+                        verification_code_polling_started_at=ends_at - APP_COUNTDOWN,
+                    )
+                    timeout_datetime = ends_at
+                    notice_is_out = True
+                    # The email about the wait links to the page that shows the field.
+                    with contained_effect("tell a person the run needs a code", workflow_run_id=person_run_id):
+                        await app.AGENT_FUNCTION.on_run_waiting_for_person(
+                            organization_id=organization_id, workflow_run_id=person_run_id, need="verification_code"
+                        )
 
 
 # The other-run lookup runs after the poll deadline, so it gets a short budget of its own.
@@ -1706,8 +2061,6 @@ async def _get_otp_value_from_url(
     if isinstance(content, str) and len(content) > 10:
         try:
             otp_value = await parse_otp_login(content, organization_id, enforced_otp_type=expected_otp_type)
-        except InsufficientCreditsForOTPParse:
-            return None
         except Exception as e:
             otp_value = None
             LOG.warning(
@@ -1801,6 +2154,8 @@ async def _get_otp_value_from_db(
     multi_field_expected_digits: int | None = None,
     *,
     surface_magic_link: MagicLinkSurfacing | None = None,
+    may_reread: bool = True,
+    hide_typed_code: bool = False,
 ) -> OTPValue | None:
     context = raw_context or RawOTPVerificationContext()
     if otp_request_id is not None:
@@ -1843,6 +2198,7 @@ async def _get_otp_value_from_db(
                 workflow_run_id=workflow_run_id,
             )
             return None
+        context.delivered_row = claimed
         return claimed_value
 
     # Email/SMS deliveries can arrive through /v1/credentials/totp without run
@@ -1877,12 +2233,46 @@ async def _get_otp_value_from_db(
         *((row, True) for row in raw_rows),
     ]
     candidates.sort(key=lambda candidate: candidate[0].created_at, reverse=True)
+    # A lookup for a forwarding address also finds group mail, which is filed under the group. Where folders or roles
+    # limit credentials, one on the group keeps that mail, because this run was checked for the asked address only.
+    groups = {normalize_identifier(row.totp_identifier) for row, _ in candidates if "@" in row.totp_identifier}
+    kept_groups: set[str] = set()
+    for group in groups - {normalize_identifier(totp_identifier)}:
+        try:
+            await app.AGENT_FUNCTION.enforce_task_totp_credential_use(None, organization_id, group)
+        except PermissionError:
+            kept_groups.add(group)
+    kept_row_ids = {
+        row.totp_code_id for row, _ in candidates if normalize_identifier(row.totp_identifier) in kept_groups
+    }
+    candidates = [row for row in candidates if row[0].totp_code_id not in kept_row_ids]
+    # A wait outlasts the lookup window, so a kept row still counts later; one that only a failed check kept does not.
+    context.other_credential_row_ids |= kept_row_ids
+    context.other_credential_row_ids -= {row.totp_code_id for row, _ in candidates}
+    # Each save of an agent makes a new version, so a code and a waiting run of one agent may name different ones.
+    versions = {row.workflow_id for row, _ in candidates if row.workflow_id} - {workflow_id}
+    if workflow_run_id and (unknown_versions := versions - context.named_versions.keys()):
+        own_versions = await app.DATABASE.otp.get_workflow_ids_of_run_agents(
+            organization_id=organization_id, workflow_run_id=workflow_run_id, workflow_ids=unknown_versions
+        )
+        context.named_versions.update({version: version in own_versions for version in unknown_versions})
+    other_agents_versions = {version for version in versions if not context.named_versions.get(version)}
+    # A message without a result is read again after all others, one per tick and the newest first, so it delays no
+    # first reading. An older message whose code is stored, or is found at its first reading, still wins over it.
+    walk = [(row, is_raw, False) for row, is_raw in candidates]
+    if may_reread:
+        walk += [
+            (row, is_raw, True)
+            for row, is_raw in candidates
+            if (row.totp_code_id, expected_otp_type) in context.readings
+        ]
     attempts = 0
     surfacing = surface_magic_link
-    for row, is_raw in candidates:
+    for row, is_raw, is_reread in walk:
         if (
             (row.workflow_run_id and workflow_run_id and row.workflow_run_id != workflow_run_id)
-            or (row.workflow_id and workflow_id and row.workflow_id != workflow_id)
+            # A task without a run has no agent to compare, so a code that names this task reaches it anyway.
+            or (row.workflow_id in other_agents_versions and (workflow_run_id or not row.task_id))
             or (row.task_id and row.task_id != task_id)
         ):
             context.other_run_row_ids.add(row.totp_code_id)
@@ -1906,8 +2296,16 @@ async def _get_otp_value_from_db(
             if expected_otp_type is None or stored_otp_value.get_otp_type() == expected_otp_type:
                 if not _forwarded_magic_link_matches_task_site(stored_otp_value, parsed_row.source, task_url):
                     continue
+                context.delivered_row = parsed_row
                 return stored_otp_value
             context.observed_otp_types.add(stored_otp_value.get_otp_type())
+            # The text of a code that a person typed is the code itself: a reparse would only show it to a model.
+            only_typed_code = (
+                hide_typed_code
+                and parsed_row.source == TYPED_IN_APP_SOURCE
+                and stored_otp_value.get_otp_type() == OTPType.TOTP
+                and (parsed_row.content or "").strip() == parsed_row.code
+            )
             if surfacing is not None and parsed_row.code in surfacing.spent_values:
                 # Every link older than one the caller already opened or passed over is stale: a resend replaced it.
                 surfacing = None
@@ -1922,23 +2320,25 @@ async def _get_otp_value_from_db(
                 # A bare link has no code in it to find, so the reparse below could only miss.
                 if not parsed_row.content or looks_like_magic_link(parsed_row.content):
                     return link_to_surface
-            if not parsed_row.content:
+            if not parsed_row.content or only_typed_code:
                 continue
         if expected_otp_type is None:
             continue
         cache_key = (row.totp_code_id, expected_otp_type)
-        if cache_key in context.misses:
+        if cache_key in context.misses or is_reread != (cache_key in context.readings):
             continue
-        if attempts >= _RAW_OTP_REPARSE_LIMIT:
+        if attempts >= (1 if is_reread else _RAW_OTP_REPARSE_LIMIT):
             # Defer unchecked newer content to the next tick instead of
             # returning a potentially invalidated older value.
             return None
         attempts += 1
         try:
-            otp_value = await parse_otp_login(row.content, organization_id, enforced_otp_type=expected_otp_type)
-        except InsufficientCreditsForOTPParse:
-            # Unlike a transient failure, a later tick cannot parse this row either, so its link is the best answer.
-            return link_to_surface
+            otp_value = await parse_otp_login(
+                row.content,
+                organization_id,
+                enforced_otp_type=expected_otp_type,
+                reading=context.readings[cache_key] + 1,
+            )
         except Exception as e:
             LOG.warning(
                 "Raw OTP reparse failed" if is_raw else "Parsed OTP content reparse failed",
@@ -1951,7 +2351,9 @@ async def _get_otp_value_from_db(
             # next polling tick retries the newest content.
             return None
         if otp_value is None or otp_value.get_otp_type() != expected_otp_type:
-            context.misses.add(cache_key)
+            context.readings[cache_key] += 1
+            if context.readings[cache_key] >= _STORED_OTP_MAX_READINGS:
+                context.misses.add(cache_key)
             if otp_value is not None:
                 context.observed_otp_types.add(otp_value.get_otp_type())
             if link_to_surface is not None:
@@ -1990,5 +2392,6 @@ async def _get_otp_value_from_db(
                 otp_type=expected_otp_type,
                 content_length=len(row.content),
             )
+        context.delivered_row = row
         return otp_value
     return None

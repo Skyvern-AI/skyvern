@@ -9,7 +9,9 @@ from skyvern.exceptions import BROWSER_CONNECTION_LOST_ERROR_CODE, WorkflowNotFo
 from skyvern.forge import app
 from skyvern.forge.failure_classifier import (
     CLASSIFIER_LABEL_REASON_CODES,
+    CODE_BLOCK_RECORD_REASON_CODES,
     classify_from_failure_reason,
+    has_reason_code,
 )
 from skyvern.forge.sdk.core import skyvern_context
 from skyvern.forge.sdk.core.skyvern_context import SkyvernContext
@@ -20,6 +22,7 @@ from skyvern.forge.sdk.schemas.workflow_runs import WorkflowRunBlock
 from skyvern.forge.sdk.workflow.exceptions import has_render_failure_record
 from skyvern.forge.sdk.workflow.models.block import WorkflowTriggerBlock
 from skyvern.forge.sdk.workflow.models.parameter import CredentialParameter
+from skyvern.forge.sdk.workflow.models.tags import EVENT_INPUTS_RUN_TAG_KEY, EVERY_INPUT, event_inputs_of_run
 from skyvern.forge.sdk.workflow.models.validators import is_reserved_tag_key
 from skyvern.forge.sdk.workflow.models.workflow import WorkflowRun, WorkflowRunStatus
 from skyvern.schemas.emails import EmailTransport
@@ -71,12 +74,12 @@ async def _retry_enabled_for_organization(organization_id: str, workflow_run: Wo
 
 
 def _failure_category_names(workflow_run: WorkflowRun) -> set[str]:
-    # The model classifier's entry is a label only (ADR 0028): dropped before the empty check, so the fallback reads the
-    # list it read before that entry existed, including the reclassification of a list that was empty.
+    # A model classifier's entry and a code block's record are labels only (ADR 0028): dropped before the empty check, so
+    # the fallback reads the list it read before they existed, including the reclassification of a list that was empty.
     categories: list[dict[str, Any]] | None = [
         entry
         for entry in without_final_har_user_match(workflow_run.failure_category) or []
-        if not (isinstance(entry, dict) and entry.get("reason_code") in CLASSIFIER_LABEL_REASON_CODES)
+        if not has_reason_code(entry, CLASSIFIER_LABEL_REASON_CODES | CODE_BLOCK_RECORD_REASON_CODES)
     ]
     if not categories:
         categories = classify_from_failure_reason(workflow_run.failure_reason)
@@ -157,11 +160,11 @@ async def _ended_by_a_block_no_credential_can_fix(
     return False
 
 
-async def _reload_user_run_metadata(workflow_run: WorkflowRun, organization_id: str) -> dict[str, str] | None:
-    """Reload the failed run's user-writable tags so the retry keeps them (matches the manual
-    retry path in agent_protocol). Reserved keys are dropped — they are re-derived per run."""
+async def _reload_run_tags(workflow_run: WorkflowRun, organization_id: str) -> dict[str, str]:
+    """The failed run's tags (matches the manual retry path in agent_protocol). If they can't be read, every input
+    counts as filled by an event."""
     try:
-        grouped = await app.DATABASE.tags.get_active_grouped_tags_for_run(
+        return await app.DATABASE.tags.get_active_grouped_tags_for_run(
             workflow_run_id=workflow_run.workflow_run_id,
             organization_id=organization_id,
         )
@@ -171,10 +174,7 @@ async def _reload_user_run_metadata(workflow_run: WorkflowRun, organization_id: 
             workflow_run_id=workflow_run.workflow_run_id,
             exc_info=True,
         )
-        return None
-    if not grouped:
-        return None
-    return {key: value for key, value in grouped.items() if not is_reserved_tag_key(key)} or None
+        return {EVENT_INPUTS_RUN_TAG_KEY: EVERY_INPUT}
 
 
 async def maybe_start_credential_fallback_retry(workflow_run: WorkflowRun, organization_id: str) -> str | None:
@@ -345,11 +345,12 @@ async def _maybe_start_credential_fallback_retry(workflow_run: WorkflowRun, orga
 
     from skyvern.services.workflow_service import run_workflow, workflow_request_body_from_existing_run
 
-    run_metadata = await _reload_user_run_metadata(workflow_run, organization_id)
+    run_tags = await _reload_run_tags(workflow_run, organization_id)
     workflow_request = workflow_request_body_from_existing_run(
         workflow_run=workflow_run,
         parameters=retry_parameters,
-        run_metadata=run_metadata,
+        # Reserved keys are dropped — they are re-derived per run.
+        run_metadata={key: value for key, value in run_tags.items() if not is_reserved_tag_key(key)} or None,
     )
     # Shed every handle to the failed run's browser so the fallback credential gets a clean session
     # instead of reconnecting to the old account's cookies/authenticated state.
@@ -375,6 +376,7 @@ async def _maybe_start_credential_fallback_retry(workflow_run: WorkflowRun, orga
                 retried_from_workflow_run_id=workflow_run.workflow_run_id,
                 fallback_attempt=next_attempt,
                 ignore_inherited_workflow_system_prompt=workflow_run.ignore_inherited_workflow_system_prompt,
+                event_inputs=event_inputs_of_run(run_tags, workflow_run.trigger_type),
             )
     except IntegrityError as exc:
         error_text = str(exc.orig) if exc.orig is not None else str(exc)

@@ -133,12 +133,14 @@ from skyvern.forge.sdk.db.utils import (
     convert_to_workflow_run,
     convert_to_workflow_run_output_parameter,
     convert_to_workflow_run_parameter,
+    load_workflow_definition,
     prefer_capped_columns,
     serialize_proxy_location,
 )
 from skyvern.forge.sdk.log_artifacts import save_workflow_run_logs, workflow_log_attempt
 from skyvern.forge.sdk.schemas.persistent_browser_sessions import FORCED_WORKFLOW_SESSION_RUNNABLE_TYPE, is_final_status
 from skyvern.forge.sdk.schemas.tasks import Task
+from skyvern.forge.sdk.schemas.totp_codes import VerificationCodeRequest
 from skyvern.forge.sdk.services.audit_events import record_run_cancel_audit
 from skyvern.forge.sdk.services.request_principal import (
     UNATTRIBUTED_TASK_ACTOR,
@@ -155,7 +157,6 @@ from skyvern.forge.sdk.workflow.models.parameter import WorkflowParameter, Workf
 from skyvern.forge.sdk.workflow.models.workflow import (
     MIXED_RUN_DEFINITION_DIGEST,
     Workflow,
-    WorkflowDefinition,
     WorkflowRun,
     WorkflowRunOutputParameter,
     WorkflowRunParameter,
@@ -887,6 +888,9 @@ class WorkflowRunsRepository(BaseRepository):
                     run.failure_reason = scrub_run_text(failure_reason, workflow_run_id)
                 if failure_category is not None:
                     run.failure_category = scrub_failure_category(failure_category, workflow_run_id)
+                # First writer wins, as in the other terminal writes; the locked row was just re-read.
+                if run.failure_attribution is None:
+                    run.failure_attribution = derive_failure_attribution(failure_category)
                 changed = True
             elif repair_timeout and run.finished_at is None:
                 run.finished_at = now
@@ -2576,6 +2580,15 @@ class WorkflowRunsRepository(BaseRepository):
             ),
             else_=None,
         )
+        # Runs from before we recorded start and end times have neither timestamp.
+        # A missing start time alone does not mean the run never started.
+        never_started_reason = case(
+            (
+                and_(WorkflowRunModel.started_at.is_(None), WorkflowRunModel.finished_at.is_not(None)),
+                WorkflowRunModel.failure_reason,
+            ),
+            else_=None,
+        ).label("failure_reason")
         query = (
             select(
                 TaskRunModel.task_run_id.label("task_run_id"),
@@ -2592,6 +2605,7 @@ class WorkflowRunsRepository(BaseRepository):
                 WorkflowRunModel.trigger_type.label("trigger_type"),
                 created_by_expr.label("created_by"),
                 ember_requested_by.label("requested_by"),
+                never_started_reason,
                 workflow_deleted_expr,
             )
             .select_from(TaskRunModel)
@@ -2705,6 +2719,7 @@ class WorkflowRunsRepository(BaseRepository):
                 WorkflowRunModel.trigger_type.label("trigger_type"),
                 workflow_run_created_by.label("created_by"),
                 ember_requested_by.label("requested_by"),
+                never_started_reason,
                 self._workflow_deleted_expr(
                     WorkflowRunModel.workflow_permanent_id,
                     WorkflowRunModel.organization_id,
@@ -3293,7 +3308,11 @@ class WorkflowRunsRepository(BaseRepository):
                     workflow_definition = None
                     if workflow is not None:
                         try:
-                            workflow_definition = WorkflowDefinition.model_validate(workflow.workflow_definition)
+                            workflow_definition = load_workflow_definition(
+                                workflow.workflow_definition,
+                                workflow_id=workflow.workflow_id,
+                                created_at=workflow.created_at,
+                            )
                         except ValidationError:
                             pass
                     await clear_credential_selections_for_retry(
@@ -3363,6 +3382,53 @@ class WorkflowRunsRepository(BaseRepository):
                     query = query.where(folder_access_filter)
             workflow_runs = (await session.scalars(query)).all()
             return [convert_to_workflow_run(workflow_run) for workflow_run in workflow_runs]
+
+    @read_retry()
+    @db_operation("get_verification_code_requests", log_errors=False)
+    async def get_verification_code_requests(
+        self, organization_id: str, started_after: datetime, user_id: str | None = None
+    ) -> list[VerificationCodeRequest]:
+        await _hidden_workflow_ids(organization_id)  # before checking out a connection
+        async with self.Session() as session:
+            query = (
+                select(
+                    WorkflowRunModel.workflow_run_id,
+                    WorkflowModel.title,
+                    WorkflowRunModel.verification_code_polling_started_at,
+                )
+                .join(WorkflowModel, WorkflowModel.workflow_id == WorkflowRunModel.workflow_id)
+                .where(
+                    WorkflowRunModel.organization_id == organization_id,
+                    WorkflowRunModel.status == WorkflowRunStatus.running.value,
+                    WorkflowRunModel.waiting_for_verification_code.is_(True),
+                    WorkflowRunModel.verification_code_polling_started_at > started_after,
+                )
+            )
+            no_member = [synthetic_user_id(organization_id), UNATTRIBUTED_TASK_ACTOR, EMBER_RUN_CREATOR]
+            if user_id is not None and user_id not in no_member:
+                # Ember's runs name the member who asked it in requested_by. A run whose starter is not known,
+                # or is a key ("<kind>:<id>"), is everybody's.
+                starter = case(
+                    (WorkflowRunModel.ember_session_id.is_not(None), WorkflowRunModel.requested_by),
+                    else_=WorkflowRunModel.created_by,
+                )
+                query = query.where(
+                    or_(
+                        starter == user_id,
+                        starter.is_(None),
+                        starter.contains(":", autoescape=True),
+                        starter.in_(no_member),
+                    )
+                )
+            folder_access_filter = await _folder_access_filter(organization_id, WorkflowRunModel.workflow_permanent_id)
+            if folder_access_filter is not None:
+                query = query.where(folder_access_filter)
+            return [
+                VerificationCodeRequest(
+                    workflow_run_id=run_id, workflow_title=title, verification_code_polling_started_at=started_at
+                )
+                for run_id, title, started_at in (await session.execute(query)).all()
+            ]
 
     @db_operation("get_latest_group_child_run_id")
     async def get_latest_group_child_run_id(
@@ -3456,7 +3522,9 @@ class WorkflowRunsRepository(BaseRepository):
             return convert_to_workflow_run(workflow_run)
 
     @db_operation("get_blocking_sequential_workflow_run")
-    async def get_blocking_sequential_workflow_run(self, workflow_run_id: str) -> WorkflowRun | None:
+    async def get_blocking_sequential_workflow_run(
+        self, workflow_run_id: str, *, sequential_key: str | None = None
+    ) -> WorkflowRun | None:
         # Sequential-execution gate: returns the earliest-queued run that shares this run's
         # sequential identity and is still in flight (queued/running/paused) and was queued
         # before it, or None when this run is clear to start. A direct scan over all
@@ -3465,11 +3533,13 @@ class WorkflowRunsRepository(BaseRepository):
         # Ordering uses queued_at, not created_at: it is stamped at enqueue (before Temporal
         # submission) so it reflects submit order. The no-double-start guarantee rests on the
         # strict total order over (queued_at, workflow_run_id) below, not on any lock.
+        # ``sequential_key`` asks the same question as if the run held that key.
         async with self.Session() as session:
             run = (await session.scalars(select(WorkflowRunModel).filter_by(workflow_run_id=workflow_run_id))).first()
             if run is None:
                 return None
 
+            run_sequential_key = sequential_key or run.sequential_key
             self_forced = False
             if run.browser_session_id and not run.debug_session_id:
                 try:
@@ -3527,11 +3597,11 @@ class WorkflowRunsRepository(BaseRepository):
                             ),
                         )
                     )
-                elif run.sequential_key:
+                elif run_sequential_key:
                     lanes.append(
                         and_(
                             WorkflowRunModel.workflow_permanent_id == run.workflow_permanent_id,
-                            WorkflowRunModel.sequential_key == run.sequential_key,
+                            WorkflowRunModel.sequential_key == run_sequential_key,
                             or_(
                                 WorkflowRunModel.browser_session_id.is_(None),
                                 WorkflowRunModel.sequential_credential_id.isnot(None),
@@ -3543,10 +3613,10 @@ class WorkflowRunsRepository(BaseRepository):
                 lane_queries = [query.filter_by(browser_session_id=run.browser_session_id)]
             elif run.browser_address:
                 lane_queries = [query.filter_by(browser_address=run.browser_address)]
-            elif run.sequential_key:
+            elif run_sequential_key:
                 keyed = query.filter_by(
                     workflow_permanent_id=run.workflow_permanent_id,
-                    sequential_key=run.sequential_key,
+                    sequential_key=run_sequential_key,
                 )
                 # A non-forced run splits the existing lane into index-eligible candidates.
                 lane_queries = [keyed] if self_forced else list(_noncredential_lane_variants(keyed))
@@ -4498,6 +4568,83 @@ class WorkflowRunsRepository(BaseRepository):
             workflow_runs = (await session.scalars(query)).all()
             return [convert_to_workflow_run(run) for run in workflow_runs]
 
+    @db_operation("get_small_workflow_run_output_parameters")
+    async def get_small_workflow_run_output_parameters(
+        self, workflow_run_id: str, max_text_length: int
+    ) -> list[WorkflowRunOutputParameter] | None:
+        async with self.Session() as session:
+            model = WorkflowRunOutputParameterModel
+            length: ColumnElement[int] = func.length(cast(model.value, Text))
+            if session.bind.dialect.name == "postgresql":
+                length = case((func.pg_column_size(model.value) > max_text_length, max_text_length + 1), else_=length)
+            total = (
+                select(func.coalesce(func.sum(length), 0).label("size"))
+                .where(model.workflow_run_id == workflow_run_id)
+                .subquery()
+            )
+            query = (
+                select(total.c.size, model)
+                .select_from(total)
+                .outerjoin(model, and_(model.workflow_run_id == workflow_run_id, total.c.size <= max_text_length))
+                .order_by(model.created_at)
+            )
+            rows = (await session.execute(query)).all()
+            if rows[0][0] > max_text_length:
+                return None
+            return [
+                convert_to_workflow_run_output_parameter(parameter, self.debug_enabled)
+                for _, parameter in rows
+                if parameter is not None
+            ]
+
+    @db_operation("stream_workflow_run_output_texts", expected_errors=(OSError,))
+    async def stream_workflow_run_output_texts(
+        self, workflow_run_id: str, receive: Callable[[str, datetime, str | None], Awaitable[None]]
+    ) -> None:
+        async with self.Session() as session:
+            model = WorkflowRunOutputParameterModel
+            try:
+                # Sort stored JSON so PostgreSQL can carry TOAST pointers until the text cast.
+                ordered_outputs = (
+                    select(model.output_parameter_id, model.created_at, model.value)
+                    .where(model.workflow_run_id == workflow_run_id)
+                    .order_by(model.created_at)
+                    .subquery()
+                )
+                rows = await session.stream(
+                    select(
+                        ordered_outputs.c.output_parameter_id,
+                        ordered_outputs.c.created_at,
+                        cast(ordered_outputs.c.value, Text),
+                    )
+                    .order_by(ordered_outputs.c.created_at)
+                    .execution_options(yield_per=1)
+                )
+                async for output_parameter_id, created_at, text in rows:
+                    await receive(output_parameter_id, created_at, text)
+                    del text
+            finally:
+                if session.bind.dialect.name == "postgresql":
+                    # A pooled Postgres connection keeps a receive buffer as large as its largest row.
+                    await session.invalidate()
+
+    @db_operation("get_workflow_run_outputs_holding")
+    async def get_workflow_run_outputs_holding(
+        self, workflow_run_id: str, text: str, known_versions: Collection[str]
+    ) -> dict[str, Any]:
+        """The outputs written since ``known_versions``, by version: the value if its JSON holds ``text``, else None.
+        The database looks for the text, so a large value without it is never loaded here."""
+        async with self.Session() as session:
+            model = WorkflowRunOutputParameterModel
+            version: ColumnElement[str] = model.output_parameter_id
+            wanted: ColumnElement[bool] = model.workflow_run_id == workflow_run_id
+            if session.bind.dialect.name == "postgresql":
+                # Each write gives a row a new xmin. SQLite has no such mark, so there every output is read each time.
+                version = version + ":" + cast(literal_column("xmin"), Text)
+                wanted = and_(wanted, version.not_in(known_versions))
+            value = case((cast(model.value, Text).contains(text, autoescape=True), model.value))
+            return dict((await session.execute(select(version, value).where(wanted))).tuples().all())
+
     @db_operation("get_workflow_run_output_parameters")
     async def get_workflow_run_output_parameters(
         self, workflow_run_id: str, prefer_capped: bool = False
@@ -4727,6 +4874,39 @@ class WorkflowRunsRepository(BaseRepository):
                     )
                 )
             return results
+
+    @db_operation("has_marked_input_above")
+    async def has_marked_input_above(self, workflow_run_id: str, organization_id: str) -> bool:
+        """Whether an agent above this run has an input marked redacted or secret. A marked input that was removed
+        after its agent ran counts, and so does a run above that is not found."""
+        columns = (
+            WorkflowRunModel.workflow_run_id,
+            WorkflowRunModel.workflow_id,
+            WorkflowRunModel.parent_workflow_run_id,
+            WorkflowRunModel.created_at,
+        )
+        runs = (
+            select(*columns)
+            .where(
+                WorkflowRunModel.workflow_run_id == workflow_run_id,
+                WorkflowRunModel.organization_id == organization_id,
+            )
+            .cte("run_and_runs_above", recursive=True)
+        )
+        runs = runs.union(
+            select(*columns)
+            .join(runs, WorkflowRunModel.workflow_run_id == runs.c.parent_workflow_run_id)
+            .where(WorkflowRunModel.organization_id == organization_id)
+        )
+        marked = exists().where(
+            WorkflowParameterModel.workflow_id == runs.c.workflow_id,
+            WorkflowParameterModel.sensitivity != WorkflowParameterSensitivity.PERMISSIVE.value,
+            or_(WorkflowParameterModel.deleted_at.is_(None), WorkflowParameterModel.deleted_at > runs.c.created_at),
+            runs.c.workflow_run_id != workflow_run_id,
+        )
+        first_run_found = exists().where(runs.c.parent_workflow_run_id.is_(None))
+        async with self.Session() as session:
+            return bool(await session.scalar(select(or_(marked, ~first_run_found))))
 
     @db_operation("get_artifacts_for_attempt")
     async def get_artifacts_for_attempt(

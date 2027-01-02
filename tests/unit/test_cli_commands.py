@@ -14,7 +14,7 @@ from contextlib import suppress
 from datetime import datetime, timezone
 from pathlib import Path
 from types import SimpleNamespace
-from unittest.mock import AsyncMock, MagicMock
+from unittest.mock import ANY, AsyncMock, MagicMock
 
 import aiohttp
 import httpx
@@ -249,10 +249,10 @@ class TestBrowserCommands:
     def test_serve_tunnel_requires_non_empty_api_key(
         self, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture
     ) -> None:
-        from skyvern.cli import run_commands
         from skyvern.cli.commands import browser as browser_cmd
-        from skyvern.cli.core import browser_launcher, unified_server
+        from skyvern.cli.core import browser_launcher, ports, unified_server
 
+        monkeypatch.setattr(browser_cmd, "questions_off", lambda: False)
         monkeypatch.delenv("SKYVERN_BROWSER_SERVE_API_KEY", raising=False)
         monkeypatch.delenv("SKYVERN_API_KEY", raising=False)
         tunnel_starts: list[dict[str, object]] = []
@@ -382,6 +382,36 @@ class TestBrowserCommands:
         assert "x-api-key" in success_output
         assert "cdp_connect_headers" in success_output
 
+        async def answers(api_key: str | None, requests: list[tuple[str, dict[str, str]]]) -> tuple[str, list[int]]:
+            listening_server = unified_server.UnifiedServer(
+                unified_server.UnifiedServerConfig(port=0, chrome_cdp_port=10222, api_key=api_key)
+            )
+            await listening_server.start()
+            try:
+                assert listening_server._runner is not None
+                host, port = listening_server._runner.addresses[0][:2]
+                async with httpx.AsyncClient(base_url=f"http://127.0.0.1:{port}") as client:
+                    return host, [(await client.get(path, headers=headers)).status_code for path, headers in requests]
+            finally:
+                await listening_server.stop()
+
+        to_this_machine = [
+            ("/health", {"Host": "localhost:9222"}),
+            ("/health", {"Host": "host.docker.internal:9222"}),
+            ("/health", {"Host": "192.168.1.20:9222"}),
+            ("/health", {"Host": "localhost:9222", "Origin": "http://localhost:9222"}),
+            ("/health", {"Host": "localhost:9222", "Origin": "devtools://devtools"}),
+        ]
+        to_another_address = [
+            ("/health", {"Host": "page.test:9222"}),
+            ("/health", {"Host": "page.test:9222", "Origin": "http://page.test:9222"}),
+            ("/health", {"Host": "localhost:9222", "Origin": "http://localhost:3000"}),
+            ("/devtools/browser/test", {"Host": "localhost:9222", "Origin": "http://page.test"}),
+        ]
+        assert asyncio.run(answers(None, to_this_machine + to_another_address)) == ("127.0.0.1", [200] * 5 + [403] * 4)
+        with_key = [("/health", headers | {"x-api-key": "test-key"}) for _, headers in to_another_address]
+        assert asyncio.run(answers("test-key", with_key)) == ("0.0.0.0", [200] * 4)
+
         browser_info = SimpleNamespace(
             cdp_ws_url="ws://127.0.0.1:10222/devtools/browser/test-browser",
             profile_dir="/tmp/test-profile",
@@ -394,7 +424,7 @@ class TestBrowserCommands:
             server_configs.append(config)
             return server
 
-        monkeypatch.setattr(run_commands, "get_pids_on_port", lambda _port: [])
+        monkeypatch.setattr(ports, "get_pids_on_port", lambda _port: [])
         monkeypatch.setattr(browser_launcher, "generate_browser_id", lambda: "test-browser")
         monkeypatch.setattr(browser_launcher, "get_default_chrome_path", lambda: "/tmp/chrome")
         monkeypatch.setattr(browser_launcher, "get_default_profile_dir", lambda: "/tmp/test-profile")
@@ -766,7 +796,8 @@ class TestWorkflowCommands:
         workflow_cmd.workflow_run(
             workflow_id="wpid_123",
             params=f"@{params_file}",
-            session="pbs_456",
+            session=None,
+            browser_profile_id="bp_789",
             webhook="https://example.com/webhook",
             proxy="RESIDENTIAL",
             wait=True,
@@ -778,7 +809,8 @@ class TestWorkflowCommands:
         assert tool.await_args.kwargs == {
             "workflow_id": "wpid_123",
             "parameters": '{"company": "Acme"}',
-            "browser_session_id": "pbs_456",
+            "browser_session_id": None,
+            "browser_profile_id": "bp_789",
             "webhook_url": "https://example.com/webhook",
             "proxy_location": "RESIDENTIAL",
             "wait": True,
@@ -1107,7 +1139,7 @@ class TestCredentialClientBaseUrlGuard:
 
         cli_module._get_client("test-api-key")
 
-        client_constructor.assert_called_once_with(base_url=base_url, api_key="test-api-key")
+        client_constructor.assert_called_once_with(base_url=base_url, api_key="test-api-key", httpx_client=ANY)
 
     def test_allows_untouched_default_without_a_credential(
         self, module_name: str, monkeypatch: pytest.MonkeyPatch
@@ -1124,7 +1156,9 @@ class TestCredentialClientBaseUrlGuard:
 
         cli_module._get_client()
 
-        client_constructor.assert_called_once_with(base_url="https://api.skyvern.com", api_key="PLACEHOLDER")
+        client_constructor.assert_called_once_with(
+            base_url="https://api.skyvern.com", api_key="PLACEHOLDER", httpx_client=ANY
+        )
 
 
 class TestSharedFactoryBaseUrlGuard:
@@ -1209,7 +1243,7 @@ class TestBrowserGroupBaseUrlGuard:
 
         monkeypatch.delenv("SKYVERN_BASE_URL", raising=False)
         monkeypatch.setattr(_cli_bootstrap, "_CLI_RUNTIME_PREPARED", False)
-        monkeypatch.setattr("skyvern.utils.env_paths.load_backend_env_files", lambda intent: tmp_path / ".env")
+        monkeypatch.setattr("skyvern.utils.env_paths.load_backend_env_files", lambda **_: tmp_path / ".env")
         monkeypatch.setattr(_cli_bootstrap, "configure_cli_runtime_logging", lambda: None)
         monkeypatch.setattr("skyvern.cli.core.session_manager.is_stateless_http_mode", lambda: False)
         monkeypatch.setattr(client_module, "settings", config.Settings(_env_file=None))
@@ -1257,7 +1291,7 @@ class TestCliUserAgent:
         monkeypatch.delenv("SKYVERN_API_KEY", raising=False)
         monkeypatch.setattr(_cli_bootstrap, "_CLI_RUNTIME_PREPARED", False)
         monkeypatch.setattr(_cli_bootstrap, "_CLI_COMMAND_RUNNING", False)
-        monkeypatch.setattr("skyvern.utils.env_paths.load_backend_env_files", lambda intent: tmp_path / ".env")
+        monkeypatch.setattr("skyvern.utils.env_paths.load_backend_env_files", lambda **_: tmp_path / ".env")
         monkeypatch.setattr(_cli_bootstrap, "configure_cli_runtime_logging", lambda: None)
         monkeypatch.setattr("skyvern.cli.core.session_manager.is_stateless_http_mode", lambda: False)
         monkeypatch.setattr(
@@ -1284,7 +1318,7 @@ class TestCliRuntimeFlag:
         from skyvern import _cli_bootstrap
 
         monkeypatch.setattr(_cli_bootstrap, "_CLI_RUNTIME_PREPARED", False)
-        monkeypatch.setattr("skyvern.utils.env_paths.load_backend_env_files", lambda intent: tmp_path / ".env")
+        monkeypatch.setattr("skyvern.utils.env_paths.load_backend_env_files", lambda **_: tmp_path / ".env")
         monkeypatch.setattr(_cli_bootstrap, "configure_cli_runtime_logging", lambda: None)
 
         assert not _cli_bootstrap.is_cli_runtime()

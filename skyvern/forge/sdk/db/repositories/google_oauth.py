@@ -1,13 +1,14 @@
 from __future__ import annotations
 
 import datetime
+import re
 from collections.abc import Callable
 from dataclasses import dataclass
 from typing import Literal
 
-import structlog
-from sqlalchemy import and_, false, func, or_, select, true, update
+from sqlalchemy import and_, case, false, func, or_, select, true, update
 from sqlalchemy.exc import IntegrityError
+from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy.sql.elements import ColumnElement
 from sqlalchemy.sql.selectable import Select
 
@@ -16,10 +17,8 @@ from skyvern.forge.sdk.db.base_repository import BaseRepository
 from skyvern.forge.sdk.db.datetime_utils import naive_utc_now
 from skyvern.forge.sdk.db.models import GmailSendDispatchModel, GoogleOAuthCredentialModel
 from skyvern.forge.sdk.encrypt.base import EncryptMethod
-from skyvern.forge.sdk.schemas.google_oauth import GoogleOAuthCredentialBase
+from skyvern.forge.sdk.schemas.google_oauth import DEFAULT_CREDENTIAL_NAME, GoogleOAuthCredentialBase
 from skyvern.schemas.emails import GmailSendErrorCode
-
-LOG = structlog.get_logger()
 
 # Credential lifecycle states. Kept as plain strings so DB rows survive code rewrites;
 # the CHECK constraint in the migration pins the valid set. The repository owns these
@@ -101,6 +100,14 @@ class RevocableCiphertext:
     exists: bool
     encrypted_refresh_token: str | None = None
     encrypted_method: EncryptMethod | None = None
+    google_subject: str | None = None
+    email_address: str | None = None
+    client_id: str | None = None
+
+
+def _google_project_number(client_id: str | None) -> str | None:
+    match = re.match(r"\d+", client_id or "")
+    return match.group() if match else None
 
 
 @dataclass(frozen=True)
@@ -458,6 +465,9 @@ class GoogleOAuthRepository(BaseRepository):
         async with self.Session() as session:
             return list((await session.scalars(select(GoogleOAuthCredentialModel.id).where(*filters))).all())
 
+    async def _record_shared(self, session: AsyncSession, organization_id: str, credential_id: str) -> None:
+        """Open-source builds have no personal accounts, so there is no sharing to record."""
+
     @db_operation("promote_pending_to_active")
     async def promote_pending_to_active(
         self,
@@ -473,6 +483,8 @@ class GoogleOAuthRepository(BaseRepository):
         *,
         credential_id: str | None = None,
         access: GoogleCredentialAccess | None = None,
+        default_name: str | None = None,
+        share: bool = False,
     ) -> GoogleOAuthCredentialBase:
         if access is not None and initiating_user_id != access.user_id:
             raise InvalidConsentNonceError("Unknown or already consumed OAuth consent nonce")
@@ -525,6 +537,25 @@ class GoogleOAuthRepository(BaseRepository):
                 )
                 .returning(GoogleOAuthCredentialModel)
             )
+            if default_name is not None:
+                names = await session.scalars(
+                    select(GoogleOAuthCredentialModel.credential_name).where(
+                        GoogleOAuthCredentialModel.organization_id == organization_id,
+                        GoogleOAuthCredentialModel.state.in_([STATE_ACTIVE, STATE_ERROR]),
+                    )
+                )
+                taken = {name.strip().casefold() for name in names}
+                candidate = default_name
+                suffix = 2
+                while candidate.strip().casefold() in taken:
+                    candidate = f"{default_name} {suffix}"
+                    suffix += 1
+                stmt = stmt.values(
+                    credential_name=case(
+                        (GoogleOAuthCredentialModel.credential_name == DEFAULT_CREDENTIAL_NAME, candidate),
+                        else_=GoogleOAuthCredentialModel.credential_name,
+                    )
+                )
             promoted = (await session.execute(stmt)).scalar_one_or_none()
             if promoted is None:
                 fallback = (
@@ -545,12 +576,10 @@ class GoogleOAuthRepository(BaseRepository):
                     raise InvalidConsentNonceError("Unknown or already consumed OAuth consent nonce")
                 raise InvalidConsentNonceError("OAuth consent nonce expired")
             result = GoogleOAuthCredentialBase.model_validate(promoted, from_attributes=True)
+            if share:
+                await self._record_shared(session, organization_id, result.id)
+                result.is_shared = True
             await session.commit()
-            LOG.info(
-                "Promoted pending Google OAuth credential",
-                credential_id=result.id,
-                organization_id=organization_id,
-            )
             return result
 
     @db_operation("list_active_for_org")
@@ -667,6 +696,9 @@ class GoogleOAuthRepository(BaseRepository):
             stmt = select(
                 GoogleOAuthCredentialModel.encrypted_refresh_token,
                 GoogleOAuthCredentialModel.encrypted_method,
+                GoogleOAuthCredentialModel.google_subject,
+                GoogleOAuthCredentialModel.email_address,
+                GoogleOAuthCredentialModel.client_id,
             ).where(
                 GoogleOAuthCredentialModel.id == credential_id,
                 GoogleOAuthCredentialModel.organization_id == organization_id,
@@ -676,14 +708,54 @@ class GoogleOAuthRepository(BaseRepository):
             row = (await session.execute(stmt)).one_or_none()
             if row is None:
                 return RevocableCiphertext(exists=False)
-            ciphertext, method = row
+            ciphertext, method, google_subject, email_address, client_id = row
             if not ciphertext or not method:
                 return RevocableCiphertext(exists=True)
             return RevocableCiphertext(
                 exists=True,
                 encrypted_refresh_token=ciphertext,
                 encrypted_method=EncryptMethod(method),
+                google_subject=google_subject,
+                email_address=email_address,
+                client_id=client_id,
             )
+
+    @db_operation("has_other_active_connection")
+    async def has_other_active_connection(
+        self,
+        credential_id: str,
+        *,
+        google_subject: str | None,
+        email_address: str | None,
+        client_id: str | None,
+    ) -> bool:
+        """Whether another active connection uses the same Google account and Google Cloud project. Takes no caller
+        access on purpose: Google revokes such connections together, in every organization."""
+        same_account: list[ColumnElement[bool]] = []
+        if google_subject:
+            same_account.append(GoogleOAuthCredentialModel.google_subject == google_subject)
+        if email_address:
+            same_address = (
+                func.lower(func.trim(GoogleOAuthCredentialModel.email_address)) == email_address.strip().lower()
+            )
+            same_account.append(
+                and_(GoogleOAuthCredentialModel.google_subject.is_(None), same_address)
+                if google_subject
+                else same_address
+            )
+        if not same_account:
+            return False
+        async with self.Session() as session:
+            client_ids = await session.scalars(
+                select(GoogleOAuthCredentialModel.client_id).where(
+                    GoogleOAuthCredentialModel.id != credential_id,
+                    GoogleOAuthCredentialModel.state == STATE_ACTIVE,
+                    or_(*same_account),
+                )
+            )
+            project = _google_project_number(client_id)
+            # A client id that names no project may belong to any.
+            return any(project is None or _google_project_number(other) in {None, project} for other in client_ids)
 
     @db_operation("rename_active")
     async def rename_active(

@@ -17,7 +17,9 @@ export interface NavigationBlock {
     url?: string;
     title?: string;
     engine?: Skyvern.RunEngine;
+    engine_pinned?: boolean;
     complete_criterion?: string;
+    complete_criterion_is_untrusted?: boolean;
     terminate_criterion?: string;
     navigation_goal: string;
     data_extraction_goal?: string;

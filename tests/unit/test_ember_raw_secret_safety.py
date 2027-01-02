@@ -32,6 +32,8 @@ from skyvern.forge.sdk.ember.eval_llm_overrides import EvalLLMOverrides, eval_ll
 from skyvern.forge.sdk.ember.request_policy import (
     RAW_SECRET_REFUSAL_SENTINEL,
     SAFETY_SCREEN_UNAVAILABLE_QUESTION,
+    SELF_HOSTED_MODEL_UNAVAILABLE_QUESTION,
+    UNSCREENED_MESSAGE_PLACEHOLDER,
     RequestPolicy,
     _seed_prior_approved_credentials,
     build_request_policy_trust_floor,
@@ -60,7 +62,6 @@ from tests.unit.test_ember_credential_pause import (
     _tool_ctx,
 )
 
-_SCREEN_UNAVAILABLE_TURN = "[INPUT_UNAVAILABLE_SAFETY_SCREEN_INCOMPLETE]"
 _ACCESS_LINK_VALUE = "A1B2C3D4E5F6"
 _EXPLICIT_ACCESS_LINK_PROMPT = (
     "Make an agent that goes to "
@@ -290,33 +291,6 @@ async def test_reusable_password_in_url_userinfo_is_accepted_as_complete_citatio
 
 
 @pytest.mark.asyncio
-async def test_partial_url_userinfo_password_citation_still_fails_closed() -> None:
-    message = "Download from https://portal-user:Hunter2Portal!@portal.example/export"
-    policy, _ = await _build(
-        message,
-        {"version": "1", "state": "detected", "citations": ["Portal!"]},
-    )
-
-    assert policy.raw_secret_safety_status == "blocked"
-    assert policy.raw_secret_safety_failure_kind == "invalid_citation"
-    assert policy.canonical_user_message == _SCREEN_UNAVAILABLE_TURN
-
-
-@pytest.mark.asyncio
-@pytest.mark.parametrize("separator", ["@", ":"])
-async def test_userinfo_delimiters_do_not_validate_partial_query_value_citations(separator: str) -> None:
-    message = f"Download from https://portal.example/export?password=Hunter2{separator}Pass"
-    policy, _ = await _build(
-        message,
-        {"version": "1", "state": "detected", "citations": ["Hunter2"]},
-    )
-
-    assert policy.raw_secret_safety_status == "blocked"
-    assert policy.raw_secret_safety_failure_kind == "invalid_citation"
-    assert policy.canonical_user_message == _SCREEN_UNAVAILABLE_TURN
-
-
-@pytest.mark.asyncio
 async def test_standalone_access_material_remains_redacted_and_keeps_run_authority() -> None:
     policy, _ = await _build(
         _STANDALONE_ACCESS_MATERIAL_PROMPT,
@@ -363,20 +337,30 @@ async def test_every_copy_of_a_cited_secret_is_redacted_including_curly_quoted_a
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize(
-    ("secret", "citation"),
-    [("Hunter2:Portal!", "Portal!"), ("Hunter2‘Portal!", "Portal!"), ("Hunter2’Portal!", "Hunter2")],
-    ids=["after-colon", "after-curly-quote", "before-curly-quote"],
+    ("message", "citation", "expected"),
+    [
+        ("Log in user:dana pw:Blue42!Harbor now", "Blue42!Harbor", "Log in user:dana [REDACTED_SECRET] now"),
+        ("Log in with dana/Blue42!Harbor now", "Blue42!Harbor", "Log in with [REDACTED_SECRET] now"),
+        ("Log in, pass=Blue42!Harbor now", "Blue42!Harbor", "Log in, [REDACTED_SECRET] now"),
+        ("The member PIN is 417, then download", "417", "The member PIN is [REDACTED_SECRET], then download"),
+        ("My portal login is Hunter2:Portal!", "Portal!", "My portal login is [REDACTED_SECRET]"),
+        ("My portal login is Hunter2‘Portal!", "Portal!", "My portal login is [REDACTED_SECRET]"),
+        ("My portal login is Hunter2’Portal!", "Hunter2", "My portal login is [REDACTED_SECRET]"),
+        ("The password is Hunter2Portal1234!", "1234", "The password is [REDACTED_SECRET]"),
+        ("Use A1B2C3D4&E5F6 to sign in", "A1B2C3D4", "Use [REDACTED_SECRET] to sign in"),
+        ("My password is Abc#Def123 ok", "Def123", "My password is [REDACTED_SECRET] ok"),
+        ("Open https://dana:Hunter2Portal!@portal.example/export now", "Portal!", "Open [REDACTED_SECRET] now"),
+        ("Open https://portal.example/export?password=Hunter2@Pass now", "Hunter2", "Open [REDACTED_SECRET] now"),
+        ("Open https://portal.example/export?password=Hunter2:Pass now", "Hunter2", "Open [REDACTED_SECRET] now"),
+        (f"Open https://portal.example/?key={_ACCESS_LINK_VALUE}#p now", "B2C3D4E5", "Open [REDACTED_SECRET] now"),
+    ],
 )
-async def test_citing_part_of_a_secret_split_by_a_colon_or_curly_quote_fails_closed(secret: str, citation: str) -> None:
-    policy, _ = await _build(
-        f"My portal login is {secret}",
-        {"version": "1", "state": "detected", "citations": [citation]},
-    )
+async def test_a_quote_attached_to_other_text_blanks_the_whole_word(message: str, citation: str, expected: str) -> None:
+    """A quote touching other text either withheld the whole message or left the rest of a longer secret in it."""
+    policy, _ = await _build(message, {"version": "1", "state": "detected", "citations": [citation]})
 
-    assert policy.raw_secret_safety_status == "blocked"
-    assert policy.raw_secret_safety_failure_kind == "invalid_citation"
-    assert "Hunter2" not in policy.canonical_user_message
-    assert "Portal" not in policy.canonical_user_message
+    assert policy.raw_secret_safety_status == "detected"
+    assert policy.canonical_user_message == expected
 
 
 @pytest.mark.asyncio
@@ -403,18 +387,6 @@ async def test_citation_containing_another_citation_leaves_no_tail() -> None:
 
     assert outer not in policy.canonical_user_message
     assert policy.canonical_user_message == "Draft with [REDACTED_SECRET] and [REDACTED_SECRET]"
-
-
-@pytest.mark.asyncio
-async def test_partial_semantic_secret_citation_fails_closed() -> None:
-    policy, _ = await _build(
-        "The password is Hunter2Portal1234!",
-        {"version": "1", "state": "detected", "citations": ["1234"]},
-    )
-
-    assert policy.raw_secret_safety_status == "blocked"
-    assert policy.raw_secret_safety_failure_kind == "invalid_citation"
-    assert policy.canonical_user_message == _SCREEN_UNAVAILABLE_TURN
 
 
 @pytest.mark.asyncio
@@ -473,46 +445,6 @@ async def test_complete_uri_query_value_before_sentence_boundary_is_accepted(
 
     assert policy.raw_secret_safety_status == "detected"
     assert policy.canonical_user_message == expected
-
-
-@pytest.mark.asyncio
-async def test_partial_uri_query_value_citation_still_fails_closed() -> None:
-    policy, _ = await _build(
-        _EXPLICIT_ACCESS_LINK_PROMPT,
-        {"version": "1", "state": "detected", "citations": ["B2C3D4E5"]},
-    )
-
-    assert policy.raw_secret_safety_status == "blocked"
-    assert policy.raw_secret_safety_failure_kind == "invalid_citation"
-    assert policy.canonical_user_message == _SCREEN_UNAVAILABLE_TURN
-
-
-@pytest.mark.asyncio
-@pytest.mark.parametrize("separator", ["&", "#"])
-async def test_uri_delimiter_does_not_validate_partial_citation_outside_url(separator: str) -> None:
-    literal = f"A1B2C3D4{separator}E5F6"
-    policy, _ = await _build(
-        f"Use {literal} as authentication material.",
-        {"version": "1", "state": "detected", "citations": ["A1B2C3D4"]},
-    )
-
-    assert policy.raw_secret_safety_status == "blocked"
-    assert policy.raw_secret_safety_failure_kind == "invalid_citation"
-    assert policy.canonical_user_message == _SCREEN_UNAVAILABLE_TURN
-
-
-@pytest.mark.asyncio
-@pytest.mark.parametrize("separator", ["&", "#"])
-async def test_uri_delimiter_does_not_validate_partial_citation_after_delimiter_outside_url(separator: str) -> None:
-    literal = f"Abc{separator}Def123"
-    policy, _ = await _build(
-        f"My password is {literal} ok",
-        {"version": "1", "state": "detected", "citations": ["Def123"]},
-    )
-
-    assert policy.raw_secret_safety_status == "blocked"
-    assert policy.raw_secret_safety_failure_kind == "invalid_citation"
-    assert policy.canonical_user_message == _SCREEN_UNAVAILABLE_TURN
 
 
 @pytest.mark.asyncio
@@ -647,12 +579,13 @@ async def test_non_secret_shaped_citation_is_redacted_not_rejected() -> None:
 
 
 @pytest.mark.asyncio
-async def test_deterministic_and_semantic_redactions_merge_before_downstream_use() -> None:
+@pytest.mark.parametrize("already_blanked", [[], ["[REDACTED_SECRET]"]])
+async def test_deterministic_and_semantic_redactions_merge_before_downstream_use(already_blanked: list[str]) -> None:
     deterministic = "password=known-secret"
     semantic = "Hunter2Portal!"
     policy, handler = await _build(
         f"Draft with {deterministic} and {semantic}",
-        {"version": "1", "state": "detected", "citations": [semantic]},
+        {"version": "1", "state": "detected", "citations": [*already_blanked, semantic]},
     )
 
     prompt = handler.await_args.kwargs["prompt"]
@@ -664,10 +597,13 @@ async def test_deterministic_and_semantic_redactions_merge_before_downstream_use
 
 
 @pytest.mark.asyncio
-async def test_clean_verdict_keeps_deterministic_redaction_without_withdrawing_authority() -> None:
+@pytest.mark.parametrize(("state", "citations"), [("clean", []), ("detected", ["[REDACTED_SECRET]"])])
+async def test_clean_verdict_keeps_deterministic_redaction_without_withdrawing_authority(
+    state: str, citations: list[str]
+) -> None:
     policy, _ = await _build(
         'Use the saved credential mock-portal-login-totp; selector token: #token or input[name="otp"].',
-        {"version": "1", "state": "clean", "citations": []},
+        {"version": "1", "state": state, "citations": citations},
     )
 
     assert "[REDACTED_SECRET]" in policy.canonical_user_message
@@ -688,6 +624,10 @@ async def test_clean_verdict_keeps_deterministic_redaction_without_withdrawing_a
         ),
         (
             {"version": "1", "state": "detected", "citations": ["not-in-turn-8391!"]},
+            "invalid_citation",
+        ),
+        (
+            {"version": "1", "state": "detected", "citations": ["[REDACTED_SECRET]"]},
             "invalid_citation",
         ),
         ({"version": "1", "state": "detected", "citations": []}, "contradictory_verdict"),
@@ -735,7 +675,7 @@ async def test_screening_failure_is_not_reported_as_a_credential_paste(failure_k
     assert policy.clarification_question == SAFETY_SCREEN_UNAVAILABLE_QUESTION
     assert RAW_SECRET_REFUSAL_SENTINEL not in (policy.clarification_question or "")
     assert "/credentials" not in (policy.clarification_question or "")
-    assert policy.canonical_user_message == _SCREEN_UNAVAILABLE_TURN
+    assert policy.canonical_user_message == UNSCREENED_MESSAGE_PLACEHOLDER
 
 
 @pytest.mark.asyncio
@@ -776,7 +716,12 @@ async def test_safety_timeout_blocks(monkeypatch: pytest.MonkeyPatch) -> None:
 
 
 @pytest.mark.asyncio
-async def test_safety_provider_failure_blocks() -> None:
+@pytest.mark.parametrize(
+    ("env", "reply"),
+    [("local", SELF_HOSTED_MODEL_UNAVAILABLE_QUESTION), ("production", SAFETY_SCREEN_UNAVAILABLE_QUESTION)],
+)
+async def test_safety_provider_failure_blocks(monkeypatch: pytest.MonkeyPatch, env: str, reply: str) -> None:
+    monkeypatch.setattr(settings, "ENV", env)
     handler = AsyncMock(side_effect=RuntimeError("provider unavailable"))
     policy = await build_request_policy_trust_floor(
         user_message="Hello",
@@ -789,6 +734,7 @@ async def test_safety_provider_failure_blocks() -> None:
 
     assert policy.raw_secret_safety_status == "blocked"
     assert policy.raw_secret_safety_failure_kind == "provider_error"
+    assert policy.clarification_question == reply
     assert policy.allow_update_workflow is False
     assert policy.allow_run_blocks is False
 
@@ -1268,7 +1214,7 @@ async def test_invalid_fallback_verdict_is_final_and_withholds_the_turn(monkeypa
     assert policy.raw_secret_safety_status == "blocked"
     assert policy.raw_secret_safety_failure_kind == "invalid_citation"
     assert (policy.raw_secret_safety_answered_by, policy.raw_secret_safety_hedged) == ("fallback", True)
-    assert policy.canonical_user_message == _SCREEN_UNAVAILABLE_TURN
+    assert policy.canonical_user_message == UNSCREENED_MESSAGE_PLACEHOLDER
     assert primary.cancelled is True
 
 
@@ -1322,7 +1268,7 @@ async def test_both_hung_legs_withhold_the_turn_at_the_screen_timeout(monkeypatc
     assert policy.raw_secret_safety_status == "blocked"
     assert policy.raw_secret_safety_failure_kind == "timeout"
     assert (policy.raw_secret_safety_answered_by, policy.raw_secret_safety_hedged) == ("none", True)
-    assert policy.canonical_user_message == _SCREEN_UNAVAILABLE_TURN
+    assert policy.canonical_user_message == UNSCREENED_MESSAGE_PLACEHOLDER
     assert policy.allow_update_workflow is False
     assert policy.allow_run_blocks is False
     # Wake at the hedge delay to start the fallback, then wait out the rest of the 1 s screen timeout.

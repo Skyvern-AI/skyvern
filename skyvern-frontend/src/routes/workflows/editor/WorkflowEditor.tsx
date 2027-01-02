@@ -62,8 +62,7 @@ function WorkflowEditor() {
       ? fetchedWorkflow
       : undefined) ?? deletedWorkflowSnapshot;
 
-  const { data: globalWorkflows, isLoading: isGlobalWorkflowsLoading } =
-    useGlobalWorkflowsQuery();
+  const { data: globalWorkflows } = useGlobalWorkflowsQuery();
 
   const blockOutputStore = useBlockOutputStore();
 
@@ -84,7 +83,7 @@ function WorkflowEditor() {
     isLoading ||
     workflowIntegrationUpdatesEnabled === undefined ||
     (workflowIntegrationUpdatesEnabled === true && catalogLoading) ||
-    isGlobalWorkflowsLoading ||
+    !globalWorkflows ||
     awaitingRunFallback ||
     (fetchedWorkflow &&
       fetchedWorkflow.workflow_permanent_id !== workflowPermanentId)

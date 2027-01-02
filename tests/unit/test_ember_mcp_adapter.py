@@ -14,6 +14,7 @@ from typing import Any
 from unittest.mock import AsyncMock, MagicMock
 from urllib.parse import quote, urlparse
 
+import pyarrow.parquet as pq
 import pytest
 import yaml
 from agents import FunctionTool
@@ -29,9 +30,10 @@ from structlog.testing import capture_logs
 
 from skyvern.cli.core import client as client_module
 from skyvern.cli.core.client import get_active_api_key
+from skyvern.cli.core.ember_sessions import registered_ember_session
 from skyvern.cli.core.guards import VALID_WAIT_UNTIL
 from skyvern.cli.core.result import ErrorCode, make_error
-from skyvern.cli.core.session_manager import RequestFailureLog, get_current_session
+from skyvern.cli.core.session_manager import RequestFailureLog
 from skyvern.cli.mcp_tools import mcp
 from skyvern.cli.mcp_tools._element_state import action_deadline_error, element_state_error
 from skyvern.cli.mcp_tools.blocks import (
@@ -122,7 +124,8 @@ from skyvern.forge.sdk.ember.tools.workflow_update import _invalidate_test_evide
 from skyvern.forge.sdk.ember.turn_origin import TurnOrigin
 from skyvern.forge.sdk.services.request_principal import AuthKind, RequestPrincipal
 from skyvern.forge.sdk.workflow.models.workflow import WorkflowRunStatus
-from skyvern.schemas.workflows import AGENT_STEP_BLOCK_SUMMARY
+from skyvern.schemas.workflows import AGENT_STEP_BLOCK_SUMMARY, ExtractionBlockYAML
+from skyvern.utils.parquet_export import export_parquet_records
 from skyvern.utils.secret_scrub import clear_session_scrub_values
 from skyvern.webeye.browser_state import PageCrashRecord
 from skyvern.webeye.persistent_sessions_manager import (
@@ -3810,6 +3813,22 @@ async def test_for_loop_schema_and_knowledge_state_reference_precedence_without_
     assert submitted == both_inputs
 
 
+@pytest.mark.asyncio
+async def test_the_offered_extraction_export_example_exports_its_own_records() -> None:
+    """Catches an example whose export schema the exporter refuses, or whose columns its data_schema never fills."""
+    async with _real_server_tools(ALL_BLOCK_FAMILIES, "get_block_schema") as (_, call):
+        data = (await call("get_block_schema", {"block_type": "extraction"}))["data"]
+
+    block = ExtractionBlockYAML.model_validate(data["example_with_export"])
+    assert block.export_enabled and isinstance(block.data_schema, dict) and block.export_data_schema is not None
+    samples = {"string": "Tea, loose", "number": 3.5, "boolean": True}
+    record = {name: samples[field["type"]] for name, field in block.data_schema["items"]["properties"].items()}
+    rows = pq.read_table(io.BytesIO(export_parquet_records([record], block.export_data_schema))).to_pylist()
+
+    assert rows == [{"name": "Tea, loose", "price": 3.5}]
+    assert set(rows[0]) < set(record)
+
+
 def _enums_in(schema: object) -> list[list[str]]:
     if isinstance(schema, dict):
         own = [schema["enum"]] if "enum" in schema else []
@@ -4403,7 +4422,8 @@ class TestPageRequestFailures:
             _attach_mocked_browser_session(monkeypatch, page)
 
             def _tool_body() -> None:
-                ensure_hooks_on_all_pages(get_current_session(), [page])
+                state = registered_ember_session("pbs_failures", organization_id=ctx.organization_id)
+                ensure_hooks_on_all_pages(state, [page])
 
             server = _make_server(
                 ctx,
@@ -4453,6 +4473,42 @@ class TestPageRequestFailures:
         ] * 4
         assert BODY_SENTINEL not in json.dumps(after_failure)
         assert "page_request_failures" not in next_call
+
+    @skip_no_browser
+    @pytest.mark.asyncio
+    async def test_console_messages_reads_errors_the_page_logged_before_the_call(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """Without the pre-hook Ember reads its call's own empty buffer and tells the user the page has no errors."""
+        ctx = make_ember_ctx(browser_session_id="pbs_failures", api_key="test-api-key")
+        register_secret_scrub_value(ctx, "registered-value")
+        overlay = _build_skyvern_mcp_overlays()["console_messages"]
+        server = _make_server(ctx, {"ok": True, "data": {"messages": [], "count": 0}}, overlay)
+        server._overlays = {"console_messages": overlay}
+        async with socket_closing_fixture_page() as (page, origin, _):
+            await page.goto(f"{origin}/")
+            _attach_mocked_browser_session(monkeypatch, page)
+            await page.evaluate(
+                """() => {
+                    document.querySelector('#view').onclick = () => {
+                        console.error('x'.repeat(490) + 'registered-value');
+                        console.error('{"password":"hunter22"} at //shop.test/a?email=a@b.test&token=t0ken');
+                        console.error('left http://shop.test/a?bare-code for /app#/reset/hash-code');
+                        null.total;
+                    };
+                }"""
+            )
+            async with page.expect_event("pageerror"):
+                await page.click("#view")
+            shown = (await server.call_tool("console_messages", {"level": "error"})).content[0].text
+
+        data = json.loads(shown)["data"]
+        assert [error["text"] for error in data["uncaught_errors"]] == [
+            "TypeError: Cannot read properties of null (reading 'total')"
+        ]
+        assert [message.get("source") for message in data["messages"]] == ["/broken.png", None, None, None]
+        leaks = ("registered", "hunter22", "a@b.test", "t0ken", "bare-code", "hash-code")
+        assert not [leak for leak in leaks if leak in shown]
 
     @pytest.mark.usefixtures("_stub_browser_session")
     @pytest.mark.asyncio

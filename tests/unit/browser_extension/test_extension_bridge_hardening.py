@@ -655,7 +655,7 @@ scope.scopedGroupIds.set(40, 700);
 let popupInitialPersistStarted = false;
 const originalSessionSet = chrome.storage.session.set;
 chrome.storage.session.set = async (values) => {{
-  if (!popupInitialPersistStarted && values.createdTabIds?.includes(41)) {{
+  if (!popupInitialPersistStarted && values.scopedTabIds && !values.scopedTabIds.includes(41)) {{
     popupInitialPersistStarted = true;
     listeners.updated.forEach((listener) =>
       listener(41, {{ url: "https://popup.example" }}),
@@ -677,7 +677,7 @@ if (
   popupAdmissionOutcome !== null ||
   popupCreatedEvents.length !== 1 ||
   !scope.scopedTabIds.has(41) ||
-  !scope.createdTabIds.has(41) ||
+  scope.createdTabIds.has(41) ||
   !tabs.has(41)
 ) {{
   throw new Error(`popup admission failed: ${{JSON.stringify({{
@@ -689,23 +689,22 @@ if (
     open: tabs.has(41),
   }})}}`);
 }}
-scope.scopedTabIds.delete(40);
-scope.scopedGroupIds.delete(40);
-scope.scopedTabIds.delete(41);
-scope.scopedGroupIds.delete(41);
-scope.createdTabIds.delete(41);
-await scope.persistScope();
+assert.equal(tabs.get(41).groupId, 700);
+await scope.prepareForReset();
+await scope.reset();
+scope.finishReset();
+assert(tabs.has(41) && !scope.isScoped(41) && !scope.createdTabIds.has(41));
+assert.equal(tabs.get(41).groupId, -1);
 tabs.delete(40);
 tabs.delete(41);
 
-// A persistence failure during popup admission must close and unown the popup.
 tabs.set(42, {{ id: 42, windowId: 1, groupId: 700, url: "https://popup-failure-opener.example" }});
-tabs.set(43, {{ id: 43, openerTabId: 42, windowId: 1, groupId: -1, url: "https://popup-failure.example" }});
+tabs.set(43, {{ id: 43, openerTabId: 42, windowId: 1, groupId: 700, url: "https://popup-failure.example" }});
 scope.scopedTabIds.add(42);
 scope.scopedGroupIds.set(42, 700);
 let forcedPopupPersistenceFailure = false;
 chrome.storage.session.set = async (values) => {{
-  if (!forcedPopupPersistenceFailure && values.createdTabIds?.includes(43)) {{
+  if (!forcedPopupPersistenceFailure && values.scopedTabIds && !values.scopedTabIds.includes(43)) {{
     forcedPopupPersistenceFailure = true;
     listeners.updated.forEach((listener) =>
       listener(43, {{ url: "https://popup-failure.example" }}),
@@ -726,7 +725,9 @@ if (
   failedPopupOutcome?.message !== "forced popup persistence failure" ||
   scope.scopedTabIds.has(43) ||
   scope.createdTabIds.has(43) ||
-  tabs.has(43)
+  !tabs.has(43) ||
+  tabs.get(43).groupId !== -1 ||
+  scope.pendingAdoptions.has(43)
 ) {{
   throw new Error(`failed popup was not cleaned up: ${{JSON.stringify({{
     forced: forcedPopupPersistenceFailure,
@@ -739,6 +740,7 @@ if (
 scope.scopedTabIds.delete(42);
 scope.scopedGroupIds.delete(42);
 tabs.delete(42);
+tabs.delete(43);
 
 
 // A commanded navigation may receive any non-restricted URL without cancelling itself.
@@ -1022,7 +1024,7 @@ await waitUntil(() => typeof createTab === "function");
 tabs.set(61, {{ id: 61, windowId: 2, groupId: -1, url: "", pendingUrl: "https://measured.example", status: "loading" }});
 createTab({{ ...tabs.get(61) }});
 await waitUntil(() => scope.activeCreation?.tabId === 61);
-assert(!scope.isScoped(61));
+assert(!scope.isScoped(61) && scope.createdTabIds.has(61) && scope.isQuarantined(61));
 assert(!(await scope.list()).tabs.some((tab) => tab.tabId === 61));
 await assert.rejects(scope.assertScoped(61), {{ code: "TAB_NOT_SCOPED" }});
 emit(61, {{ status: "loading", url: "https://measured.example/" }});
@@ -1129,7 +1131,7 @@ for (const [id, kind] of [[67, "share"], [68, "group"], [69, "popup"]]) {{
   let delayed = false;
   if (kind === "popup") {{
     chrome.storage.session.set = async (values) => {{
-      if (values.createdTabIds?.includes(id) && !delayed) {{
+      if (!delayed && values.scopedTabIds && !values.scopedTabIds.includes(id)) {{
         delayed = true;
         await new Promise((resolve) => {{ releaseAdmission = resolve; }});
       }}
@@ -1161,6 +1163,7 @@ for (const [id, kind] of [[67, "share"], [68, "group"], [69, "popup"]]) {{
   await admission;
   assert(scope.isScoped(id));
   assert.equal(await settleWithin(creation), null);
+  assert(scope.createdTabIds.has(71) && !scope.createdTabIds.has(id));
   chrome.tabs.get = originalGet;
   chrome.storage.session.set = originalSet;
   await scope.remove({{ tabId: 71 }});
@@ -1537,6 +1540,9 @@ for (const tabId of [11, 12, 21]) {{
   scope.scopedTabIds.add(tabId);
   scope.scopedGroupIds.set(tabId, 700);
 }}
+// Only the current router can handle a detach. The creation scenario installed its own listeners.
+listeners.debuggerEvent.length = 0;
+listeners.debuggerDetach.length = 0;
 const routerEvents = [];
 const router = new DebuggerRouter({{
   tabScope: scope,
@@ -1570,7 +1576,7 @@ const closeFrames = [];
 const closeCommands = [];
 const closeWindowFocusCalls = [];
 const closeBridge = new BridgeConnection({{
-  onRequest: (op, args) => scope.remove(args),
+  onRequest: (op, args) => op === "tabs.list" ? scope.list() : scope.remove(args),
   onAuthenticated: async () => undefined,
   onReset: async () => ({{ executed: true, ok: true, failedTabCount: 0 }}),
   onStateChange: () => undefined,
@@ -1732,7 +1738,7 @@ for (const cancellation of ["reset", "removed", "lease", "attachment"]) {{
   emitCloseDialog(80);
   assert(!router.closeWatchers.has(80));
   assert(!commands.includes("Page.handleJavaScriptDialog"));
-  assert(await settleWithin(cancelledClose));
+  assert.equal(await settleWithin(cancelledClose) === null, cancellation === "removed", cancellation);
   finishNative();
   await waitUntil(() => !scope.isQuarantined(80));
   await waitUntil(() => !scope.tabOperations.has(80));
@@ -1740,6 +1746,224 @@ for (const cancellation of ["reset", "removed", "lease", "attachment"]) {{
   await router.detachIfAttachedLocked(80);
   for (const id of [80, 81, 82]) tabs.delete(id);
 }}
+
+const requestClose = (id) => closeBridge.handleRequest(
+  {{ id, op: "tabs.remove", args: {{ tabId: 80 }} }}, 1, closeSocket,
+);
+const removed = () => listeners.removed.forEach((fn) => fn(80));
+const detached = () => listeners.debuggerDetach.forEach((fn) => fn({{ tabId: 80 }}, "target_closed"));
+const removals = () => closeFrames.filter(f => f.event === "scope.tabRemoved");
+const responseFor = id => closeFrames.find(f => f.id === id);
+const originalRouterSendEvent = router.sendEvent;
+router.sendEvent = scope.sendEvent;
+for (const order of ["early", "during_write", "during_write_late_detach", "late"]) {{
+  for (const leaveGroup of [false, true]) {{
+    const label = order + (leaveGroup ? "_ungrouped" : "");
+    prepareCloseTab();
+    closeFrames.length = 0;
+    const commands = [];
+    let queued;
+    chrome.debugger.sendCommand = async (source, method) => {{ commands.push(method); return {{}}; }};
+    chrome.tabs.remove = async (id) => {{
+      if (leaveGroup) {{
+        if (order === "early") queued = router.send({{ tabId: id, method: "Runtime.evaluate" }}).catch(e => e);
+        emit(id, {{ groupId: -1 }});
+        if (order === "early") await delay(0);
+      }}
+      tabs.delete(id);
+      if (order === "early") removed();
+    }};
+    if (order.startsWith("during_write")) {{
+      chrome.storage.session.set = async (values) => {{
+        chrome.storage.session.set = originalSessionSet;
+        if (order === "during_write") detached();
+        removed();
+        return originalSessionSet(values);
+      }};
+    }}
+    await requestClose(label);
+    if (order === "late") removed();
+    if (order !== "during_write") detached();
+    await delay(0);
+    await scope.operationsIdle;
+    const reason = leaveGroup && order === "early" ? "unshared" : "closed";
+    assert.deepEqual(removals().map(f => f.params), [{{ tabId: 80, reason }}], label);
+    const responses = closeFrames.filter(f => f.type === "response");
+    assert.equal(responses.length, 1, label);
+    assert.equal(responses[0].ok, true, label);
+    assert(closeFrames.indexOf(removals()[0]) < closeFrames.indexOf(responses[0]), label);
+    if (queued) {{
+      assert.equal((await queued).code, "TAB_NOT_SCOPED", "queued read during close");
+      assert(!commands.includes("Runtime.evaluate"));
+    }}
+    for (const records of [scope.scopedTabIds, scope.scopedGroupIds, scope.createdTabIds, scope.quarantinedTabIds,
+                            scope.activeCloses, scope.pendingReleases, scope.tabOperationLeases,
+                            router.attachedTabs, router.attachStates]) assert(!records.has(80), label);
+    assert.equal(closeFrames.filter(f => f.event === "debugger.detached").length, 1, label);
+  }}
+}}
+
+for (const order of ["stalled_write", "failed_lookup", "queued_list", "reset_handback"]) {{
+  prepareCloseTab();
+  closeFrames.length = 0;
+  const query = chrome.tabs.query;
+  let finishWrite, finishNative, removal;
+  chrome.storage.session.set = async (values) => {{
+    if (!values.scopedTabIds?.includes(80)) {{
+      chrome.storage.session.set = originalSessionSet;
+      if (order === "stalled_write") return new Promise(() => {{}});
+      if (order !== "failed_lookup") await new Promise(resolve => {{ finishWrite = resolve; }});
+    }}
+    return originalSessionSet(values);
+  }};
+  chrome.tabs.remove = async id => {{
+    if (order === "queued_list") await new Promise(resolve => {{ finishNative = resolve; }});
+    else emit(id, {{ groupId: -1 }});
+    tabs.delete(id);
+    if (order === "stalled_write") {{
+      removal = assert.rejects(scope.handleTabRemoved(id), {{ code: "COMMAND_TIMEOUT" }});
+    }} else if (order === "failed_lookup") {{
+      chrome.tabs.query = async () => {{ throw new Error("lookup failed"); }};
+      removed();
+    }}
+  }};
+  if (order === "reset_handback") {{
+    const handback = assert.rejects(scope.unshareTab(80), {{ code: "COMMAND_TIMEOUT" }});
+    await waitUntil(() => finishWrite);
+    await scope.prepareForReset();
+    scope.finishReset();
+    await handback;
+    assert.equal(removals().length, 1, order);
+  }} else {{
+    if (order === "stalled_write") scope.operationTimeoutMs = 2_100;
+    const closing = requestClose(order);
+    if (order === "queued_list") {{
+      await waitUntil(() => finishNative);
+      const list = closeBridge.handleRequest({{ id: "list", op: "tabs.list", args: {{}} }}, 1, closeSocket);
+      await delay(0);
+      finishNative();
+      await waitUntil(() => finishWrite);
+      detached();
+      removed();
+      await settleWithin(list);
+      assert.equal(responseFor("list").error.code, "TAB_NOT_FOUND", order);
+    }}
+    await settleWithin(closing, order === "stalled_write" ? 2_500 : 250);
+    const response = responseFor(order);
+    if (order === "stalled_write") {{
+      assert.equal(response.error?.code, "TAB_NOT_SCOPED", order);
+      await removal;
+      scope.operationTimeoutMs = 7_500;
+    }} else {{
+      assert.equal(response.ok, true, order);
+      assert(closeFrames.indexOf(removals()[0]) < closeFrames.indexOf(response), order);
+    }}
+  }}
+  finishWrite?.();
+  chrome.tabs.query = query;
+  await delay(0);
+  await scope.operationsIdle;
+  assert.deepEqual(removals().map(f => f.params), [
+    {{ tabId: 80, reason: order === "reset_handback" ? "unshared" : "closed" }},
+  ], order);
+  for (const id of [80, 81, 82]) tabs.delete(id);
+}}
+
+for (const order of [
+  "before_chrome", "before_chrome_gone", "another_group", "refused", "ungrouped_refused", "ungrouped_never",
+]) {{
+  prepareCloseTab();
+  closeFrames.length = 0;
+  const closes = [], commands = [];
+  let refuse;
+  chrome.debugger.sendCommand = async (source, method) => {{
+    commands.push(method);
+    if (order.startsWith("before_chrome") && method === "Page.enable") {{
+      emit(80, {{ groupId: -1 }});
+      if (order === "before_chrome_gone") {{
+        tabs.delete(80);
+        removed();
+      }}
+    }}
+    return {{}};
+  }};
+  chrome.tabs.remove = async (id) => {{
+    closes.push(id);
+    if (order.startsWith("ungrouped")) return new Promise((_, reject) => {{ refuse = reject; }});
+    if (order === "another_group") {{
+      chrome.tabGroups.get = async (groupId) => ({{ id: groupId, title: "Other" }});
+      emit(id, {{ groupId: 701 }});
+    }}
+    throw new Error("close refused");
+  }};
+  const first = requestClose(order);
+  if (order.startsWith("ungrouped")) {{
+    await waitUntil(() => refuse);
+    emit(80, {{ groupId: -1 }});
+    await delay(0);
+    assert.deepEqual(removals().map(f => f.params), [{{ tabId: 80, reason: "unshared" }}], order);
+    assert(!responseFor(order), order);
+    if (order === "ungrouped_refused") {{
+      await settleWithin(requestClose("second"));
+      assert.equal(responseFor("second").error.code, "TAB_NOT_SCOPED");
+      refuse(new Error("close refused"));
+      await delay(0);
+      listeners.debuggerEvent.forEach(fn => fn({{ tabId: 80 }}, "Network.requestWillBeSent", {{}}));
+      assert(!closeFrames.some(f => f.event === "debugger.event"));
+    }} else {{
+      await settleWithin(closeBridge.handleRequest({{ id: "list", op: "tabs.list", args: {{}} }}, 1, closeSocket));
+      assert(!responseFor("list").result.tabs.some(tab => tab.tabId === 80));
+      assert(!responseFor(order));
+      emitCloseDialog(80);
+      await delay(0);
+      assert(!commands.includes("Page.handleJavaScriptDialog"));
+    }}
+  }}
+  await settleWithin(first, order === "ungrouped_never" ? 2_500 : 250);
+  await scope.operationsIdle;
+  chrome.tabGroups.get = originalGroupGet;
+  const response = responseFor(order);
+  assert.equal(response.ok, false, order);
+  assert.equal(tabs.has(80), order !== "before_chrome_gone", order);
+  assert.deepEqual(closes, order.startsWith("before_chrome") ? [] : [80], order);
+  if (order === "refused") {{
+    assert.deepEqual(response.error, {{ code: "TAB_NOT_FOUND", message: "The requested tab was not found." }});
+    assert.equal(closeFrames.length, 1);
+    assert(scope.isScoped(80) && scope.createdTabIds.has(80));
+    await scope.unshareTab(80);
+  }} else {{
+    assert.equal(response.error.code, "TAB_NOT_SCOPED", order);
+    assert(!scope.isScoped(80), order);
+    if (order === "ungrouped_refused") {{
+      assert.equal(response.error.message, "The tab left Skyvern Controlled.");
+      await scope.shareTab(80);
+      assert(scope.isScoped(80));
+      await scope.unshareTab(80);
+    }}
+  }}
+  for (const id of [80, 81, 82]) tabs.delete(id);
+  if (order === "ungrouped_never") {{
+    removed();
+    await delay(0);
+  }}
+}}
+
+prepareCloseTab();
+closeFrames.length = 0;
+const wasConnected = router.isTransportConnected;
+router.isTransportConnected = () => true;
+tabs.delete(80);
+chrome.storage.session.set = async (values) => {{
+  chrome.storage.session.set = originalSessionSet;
+  removed();
+  return originalSessionSet(values);
+}};
+detached();
+await scope.operationsIdle;
+assert.deepEqual(removals().map(f => f.params), [{{ tabId: 80, reason: "detached" }}], "removal during recovery");
+assert(!router.attachedTabs.has(80) && !router.attachStates.has(80));
+router.isTransportConnected = wasConnected;
+router.sendEvent = originalRouterSendEvent;
 
 prepareCloseTab();
 chrome.tabs.remove = () => new Promise(() => undefined);
@@ -2242,92 +2466,128 @@ if (router.attachStates.has(77)) {{
   throw new Error("reset retained a failed attach state");
 }}
 
-// The command, timeout recovery, and response all stay inside the genuine
-// per-tab queue. A queued same-tab operation cannot delay recovery past the
-// bridge's outer response deadline.
-scope.scopedTabIds.add(21);
-router.attachedTabs.add(21);
-router.attachStates.set(21, {{ status: "attached" }});
-debuggerAttached.add(21);
-const order = [];
-chrome.debugger.sendCommand = () => {{
-  order.push("command-start");
-  return new Promise(() => undefined);
+// Timeout recovery must stay inside the per-tab queue, ahead of a queued same-tab operation and the bridge response.
+// This runs on virtual time because the lease, command and recovery timers race in real time, so a runner pause can
+// expire the lease before the command starts or during recovery.
+const realClock = {{ setTimeout, clearTimeout, now: Date.now }};
+const virtualTimers = new Set();
+let virtualNow = Date.now();
+let virtualTimerQueued = false;
+const fireNextVirtualTimer = () => {{
+  virtualTimerQueued = false;
+  let next = null;
+  for (const timer of virtualTimers) if (next === null || timer.at < next.at) next = timer;
+  if (next === null) return;
+  virtualTimers.delete(next);
+  virtualNow = Math.max(virtualNow, next.at);
+  queueVirtualTimer();
+  next.callback();
 }};
-let resolveRecoveryDetach;
-chrome.debugger.detach = ({{ tabId }}) => {{
-  order.push("detach-start");
-  return new Promise((resolve) => {{
-    resolveRecoveryDetach = () => {{
-      debuggerAttached.delete(tabId);
-      order.push("detach-late-done");
-      resolve();
-    }};
+const queueVirtualTimer = () => {{
+  if (virtualTimerQueued) return;
+  virtualTimerQueued = true;
+  setImmediate(fireNextVirtualTimer);
+}};
+globalThis.setTimeout = (callback, ms = 0) => {{
+  const timer = {{ at: virtualNow + Math.max(0, Number(ms) || 0), callback }};
+  virtualTimers.add(timer);
+  queueVirtualTimer();
+  return timer;
+}};
+globalThis.clearTimeout = (timer) => {{
+  if (!virtualTimers.delete(timer)) realClock.clearTimeout(timer);
+}};
+Date.now = () => virtualNow;
+try {{
+  scope.scopedTabIds.add(21);
+  router.attachedTabs.add(21);
+  router.attachStates.set(21, {{ status: "attached" }});
+  debuggerAttached.add(21);
+  const order = [];
+  chrome.debugger.sendCommand = () => {{
+    order.push("command-start");
+    return new Promise(() => undefined);
+  }};
+  let resolveRecoveryDetach;
+  chrome.debugger.detach = ({{ tabId }}) => {{
+    order.push("detach-start");
+    return new Promise((resolve) => {{
+      resolveRecoveryDetach = () => {{
+        debuggerAttached.delete(tabId);
+        order.push("detach-late-done");
+        resolve();
+      }};
+    }});
+  }};
+  const frames = [];
+  const bridge = new BridgeConnection({{
+    onRequest: (op, args) => op === "debugger.send" ? router.send(args) : Promise.resolve({{}}),
+    onAuthenticated: async () => undefined,
+    onReset: async () => ({{ executed: true, ok: true, failedTabCount: 0 }}),
+    onStateChange: () => undefined,
+    requestTimeoutMs: 40,
   }});
-}};
-const frames = [];
-const bridge = new BridgeConnection({{
-  onRequest: (op, args) => op === "debugger.send" ? router.send(args) : Promise.resolve({{}}),
-  onAuthenticated: async () => undefined,
-  onReset: async () => ({{ executed: true, ok: true, failedTabCount: 0 }}),
-  onStateChange: () => undefined,
-  requestTimeoutMs: 40,
-}});
-bridge.authenticated = true;
-const socket = {{ readyState: WebSocket.OPEN, send: (raw) => {{ order.push("response"); frames.push(JSON.parse(raw)); }} }};
-bridge.socket = socket;
-bridge.connectionGeneration = 3;
-let releasePriorOperation;
-const priorOperation = scope.runTabOperation(21, () => {{
-  order.push("prior-start");
-  return new Promise((resolve) => {{ releasePriorOperation = resolve; }});
-}});
-await waitUntil(() => order.includes("prior-start"));
-bridge.enqueueIncomingMessage(
-  JSON.stringify({{
-    v: 2,
-    type: "request",
-    id: "ordered-timeout",
-    op: "debugger.send",
-    args: {{ tabId: 21, method: "Page.navigate", params: {{ url: "https://example.test" }} }},
-  }}),
-  3,
-  socket,
-);
-await delay(2);
-releasePriorOperation();
-await priorOperation;
-await waitUntil(() => order.includes("command-start"));
-const queuedOperation = scope.runTabOperation(21, () => {{
-  order.push("queued-start");
-  return new Promise(() => undefined);
-}}).catch(() => undefined);
-await waitUntil(() => frames.length === 1);
-const frame = frames[0];
-if (frame.ok !== false || frame.error?.code !== ERROR_CODES.COMMAND_TIMEOUT) {{
-  throw new Error(`unexpected bridge timeout frame: ${{JSON.stringify(frame)}}`);
+  bridge.authenticated = true;
+  const socket = {{ readyState: WebSocket.OPEN, send: (raw) => {{ order.push("response"); frames.push(JSON.parse(raw)); }} }};
+  bridge.socket = socket;
+  bridge.connectionGeneration = 3;
+  let releasePriorOperation;
+  const priorOperation = scope.runTabOperation(21, () => {{
+    order.push("prior-start");
+    return new Promise((resolve) => {{ releasePriorOperation = resolve; }});
+  }});
+  await waitUntil(() => order.includes("prior-start"));
+  bridge.enqueueIncomingMessage(
+    JSON.stringify({{
+      v: 2,
+      type: "request",
+      id: "ordered-timeout",
+      op: "debugger.send",
+      args: {{ tabId: 21, method: "Page.navigate", params: {{ url: "https://example.test" }} }},
+    }}),
+    3,
+    socket,
+  );
+  await delay(2);
+  releasePriorOperation();
+  await priorOperation;
+  await waitUntil(() => order.includes("command-start"));
+  const queuedOperation = scope.runTabOperation(21, () => {{
+    order.push("queued-start");
+    return new Promise(() => undefined);
+  }}).catch(() => undefined);
+  await waitUntil(() => frames.length === 1);
+  const frame = frames[0];
+  if (frame.ok !== false || frame.error?.code !== ERROR_CODES.COMMAND_TIMEOUT) {{
+    throw new Error(`unexpected bridge timeout frame: ${{JSON.stringify(frame)}}`);
+  }}
+  await waitUntil(() => order.includes("queued-start"));
+  if (
+    router.attachStates.get(21)?.status !== "quarantined" ||
+    router.attachedTabs.has(21) ||
+    !(order.indexOf("detach-start") < order.indexOf("queued-start") &&
+      order.indexOf("detach-start") < order.indexOf("response"))
+  ) {{
+    throw new Error(`recovery escaped the tab queue or outer deadline: ${{JSON.stringify(order)}}`);
+  }}
+  const quarantineDetachEvents = routerEvents.filter(
+    (entry) => entry.event === "debugger.detached" && entry.params.tabId === 21,
+  );
+  if (
+    quarantineDetachEvents.length !== 1 ||
+    quarantineDetachEvents[0].params.reason !== "quarantined"
+  ) {{
+    throw new Error(`quarantine notification was wrong: ${{JSON.stringify(quarantineDetachEvents)}}`);
+  }}
+  resolveRecoveryDetach();
+  await settleWithin(queuedOperation);
+  await waitUntil(() => !router.attachedTabs.has(21) && !router.attachStates.has(21));
+}} finally {{
+  virtualTimers.clear();
+  globalThis.setTimeout = realClock.setTimeout;
+  globalThis.clearTimeout = realClock.clearTimeout;
+  Date.now = realClock.now;
 }}
-await waitUntil(() => order.includes("queued-start"));
-if (
-  router.attachStates.get(21)?.status !== "quarantined" ||
-  router.attachedTabs.has(21) ||
-  !(order.indexOf("detach-start") < order.indexOf("queued-start") &&
-    order.indexOf("detach-start") < order.indexOf("response"))
-) {{
-  throw new Error(`recovery escaped the tab queue or outer deadline: ${{JSON.stringify(order)}}`);
-}}
-const quarantineDetachEvents = routerEvents.filter(
-  (entry) => entry.event === "debugger.detached" && entry.params.tabId === 21,
-);
-if (
-  quarantineDetachEvents.length !== 1 ||
-  quarantineDetachEvents[0].params.reason !== "quarantined"
-) {{
-  throw new Error(`quarantine notification was wrong: ${{JSON.stringify(quarantineDetachEvents)}}`);
-}}
-resolveRecoveryDetach();
-await settleWithin(queuedOperation);
-await waitUntil(() => !router.attachedTabs.has(21) && !router.attachStates.has(21));
 """
 
     result = subprocess.run(
@@ -2349,6 +2609,25 @@ await waitUntil(() => !router.attachedTabs.has(21) && !router.attachStates.has(2
         "adopt_unmatched_attach",
         "adopt_move_rejected",
         "adopt_group_failure",
+        "adopt_persist_inherited_group",
+        "adopt_persist_other_group",
+        "adopt_duplicate",
+        "adopt_duplicate_handback",
+        "adopt_duplicate_group_failure",
+        "adopt_duplicate_label_failure",
+        "adopt_cancelled",
+        "adopt_cancelled_reshare",
+        "adopt_cancelled_reshare_inside_helper",
+        "adopt_cancelled_reshare_group_update",
+        "adopt_grandchild_opener_cancelled",
+        "adopt_grandchild_child_cancelled",
+        "adopt_restricted",
+        "adopt_detach",
+        "adopt_detach_late_debugger",
+        "adopt_detach_queued_navigation",
+        "adopt_detach_queued_restricted",
+        "adopt_detach_queued_ungroup",
+        "adopt_restart",
         "adopt_identification_retry",
         "adopt_identification_retry_reset",
         "adopt_renamed_opener_group",
@@ -2392,6 +2671,7 @@ const updates = [];
 const commands = [];
 const moves = [];
 const activations = [];
+const attached = new Set();
 let moveHook = null;
 const listener = {{ addListener() {{}} }};
 globalThis.chrome = {{
@@ -2406,7 +2686,7 @@ globalThis.chrome = {{
       Object.assign(tabs.get(id), {{ windowId: options.windowId, groupId: -1, active: false }});
       delete tabs.get(id).openerTabId;
       if (moveHook) await moveHook();
-      if (caseName !== "adopt_late_attach") {{
+      if (!["adopt_late_attach", "adopt_restricted", "adopt_cancelled", "adopt_duplicate_handback"].includes(caseName)) {{
         state.attached.forEach((fn) => fn(id, {{ newWindowId: options.windowId }}));
       }}
       return {{ ...tabs.get(id) }};
@@ -2437,7 +2717,8 @@ globalThis.chrome = {{
   }} }},
   debugger: {{
     onEvent: listener, onDetach: listener,
-    async attach() {{}}, async detach() {{}},
+    async attach({{ tabId }}) {{ attached.add(tabId); }},
+    async detach({{ tabId }}) {{ attached.delete(tabId); }},
     async sendCommand(target, method) {{ commands.push({{ target, method }}); return {{}}; }},
   }},
 }};
@@ -2456,6 +2737,23 @@ const waitUntil = async (predicate) => {{
     await new Promise((resolve) => setTimeout(resolve, 1));
   }}
   assert.fail("event did not settle");
+}};
+const assertReleased = (owner = scope) => {{
+  assert(tabs.has(2), "the opener's child must stay open");
+  assert.equal(tabs.get(2).groupId, -1);
+  assert(!owner.isScoped(2) && !owner.createdTabIds.has(2));
+  if (caseName !== "adopt_duplicate_handback") assert(!owner.pendingAdoptions.has(2));
+  assert(!attached.has(2));
+  assert(!removed.includes(2));
+}};
+const detachChild = async (router, afterDetach) => {{
+  await router.detach({{ tabId: 2 }});
+  if (afterDetach) await afterDetach();
+  assertReleased();
+  assert(events.some((entry) => entry.event === "scope.tabRemoved" &&
+    entry.params.tabId === 2 && entry.params.reason === "detached"));
+  await assert.rejects(scope.remove({{ tabId: 2 }}), {{ code: "TAB_NOT_SCOPED" }});
+  assert(tabs.has(2));
 }};
 if (caseName.startsWith("startup_attached")) {{
   state.types.set(2, "normal");
@@ -2557,6 +2855,8 @@ if (caseName.startsWith("startup_attached")) {{
     await router.attach({{ tabId: 2 }});
     await router.send({{ tabId: 2, method: "Runtime.evaluate", params: {{ expression: "1" }} }});
     assert(commands.some((command) => command.target.tabId === 2 && command.method === "Runtime.evaluate"));
+    assert(attached.has(2) && !scope.createdTabIds.has(2));
+    await detachChild(router);
   }} else if (caseName.startsWith("adopt_")) {{
     tabs.set(1, {{ id: 1, windowId: 1, groupId: 701,
       active: caseName === "adopt_late_attach",
@@ -2568,6 +2868,60 @@ if (caseName.startsWith("startup_attached")) {{
       {{ id: 700, windowId: 1, title: "Skyvern Controlled" }},
       {{ id: 701, windowId: 1, title: "Skyvern Controlled" }},
     ];
+    const router = new DebuggerRouter({{ tabScope: scope, sendEvent() {{}}, onAttachedChange() {{}} }});
+    scope.setDebuggerRouter(router);
+    if (caseName === "adopt_restricted") tab.url = "chrome://settings/";
+    const persistFailure = caseName.startsWith("adopt_persist_");
+    if (persistFailure) {{
+      tab.windowId = 1;
+      tab.groupId = 701;
+      const persist = chrome.storage.session.set;
+      chrome.storage.session.set = async (values) => {{
+        if (values.scopedTabIds.includes(2)) {{
+          if (caseName === "adopt_persist_other_group") tab.groupId = 702;
+          throw new Error("scope write failed");
+        }}
+        await persist(values);
+      }};
+    }}
+    const duplicate = caseName.startsWith("adopt_duplicate");
+    let finishOpener;
+    const priorOpener = duplicate && scope.runTabOperation(1, () =>
+      new Promise((resolve) => {{ finishOpener = resolve; }}));
+    const grandchild = caseName.startsWith("adopt_grandchild_");
+    let finishValidation;
+    if (grandchild) {{
+      const get = chrome.tabs.get;
+      chrome.tabs.get = async (id) => {{
+        if (id === 1 && tab.groupId === 701 && !finishValidation) {{
+          await new Promise((resolve) => {{ finishValidation = resolve; }});
+        }}
+        return get(id);
+      }};
+    }}
+    let cancelled = false;
+    let reshare;
+    if (caseName.startsWith("adopt_cancelled")) {{
+      const insideHelper = caseName === "adopt_cancelled_reshare_inside_helper";
+      const duringUpdate = caseName === "adopt_cancelled_reshare_group_update";
+      const [api, method, target] = duringUpdate
+        ? [chrome.tabGroups, "update", 701] : [chrome.tabs, "get", insideHelper ? 2 : 1];
+      const original = api[method];
+      api[method] = async (id, ...args) => {{
+        if (id === target && scope.scopedGroupIds.get(2) === 701 && !cancelled) {{
+          cancelled = true;
+          router.attachedTabs.add(2);
+          attached.add(2);
+          tab.url = "https://popup.example.test/next";
+          updates.forEach((fn) => fn(2, {{ url: tab.url }}));
+          if (caseName.startsWith("adopt_cancelled_reshare")) {{
+            reshare = Promise.all([scope.unshareTab(2), scope.shareTab(2)]);
+            if (insideHelper || duringUpdate) await reshare;
+          }}
+        }}
+        return original(id, ...args);
+      }};
+    }}
     if (caseName === "adopt_unmatched_attach") {{
       moveHook = async () => {{
         state.attached.forEach((fn) => fn(2, {{ newWindowId: 3 }}));
@@ -2586,7 +2940,8 @@ if (caseName.startsWith("startup_attached")) {{
       const persist = scope.persistScope.bind(scope);
       scope.persistScope = async (...args) => {{
         await persist(...args);
-        if (scope.createdTabIds.has(2) && retryCount++ === 0) {{
+        if (retryCount++ === 0) {{
+          assert(!stored.scopedTabIds.includes(2));
           assert.equal(tab.windowId, 1);
           scope.activeCreation = {{ tabId: null,
             identified: new Promise((resolve) => {{ identify = resolve; }}) }};
@@ -2596,24 +2951,101 @@ if (caseName.startsWith("startup_attached")) {{
     const admission = scope.handleTabCreated({{ ...tab }});
     if (identificationRetry) {{
       await waitUntil(() => identify && scope.activeOperationCount === 0);
-      assert(scope.createdTabIds.has(2));
-      assert(stored.createdTabIds.includes(2));
+      assert(!scope.createdTabIds.has(2));
+      assert(!stored.createdTabIds.includes(2));
       if (caseName === "adopt_identification_retry_reset") {{
         await scope.prepareForReset();
         await scope.reset();
         scope.finishReset();
-        assert.deepEqual(removed, [2]);
-        assert(!tabs.has(2), "reset must close the adopted child during the retry wait");
-        assert(!scope.createdTabIds.has(2));
+        assertReleased();
         assert(!stored.createdTabIds.includes(2));
       }}
       scope.activeCreation = null;
       identify();
     }}
-    if (caseName === "adopt_identification_retry_reset") {{
-      await admission;
+    if (persistFailure) {{
+      await assert.rejects(admission, {{ message: "scope write failed" }});
+      assert(!scope.isScoped(2) && !stored.scopedTabIds.includes(2));
+      assert.equal(tabs.get(2).groupId, caseName === "adopt_persist_other_group" ? 702 : -1);
+      assert(!events.some((entry) => entry.event === "tabs.created"));
+    }} else if (duplicate) {{
+      await waitUntil(() => finishOpener && scope.tabOperationLeases.get(1)?.size === 2);
+      tab.groupId = 701;
+      await scope.handleTabUpdated(2, {{ groupId: 701 }});
+      assert(events.some((entry) => entry.event === "scope.tabAdded" && entry.params.tabId === 2));
+      await router.attach({{ tabId: 2 }});
+      assert(attached.has(2));
+      if (caseName === "adopt_duplicate_handback") {{
+        await detachChild(router, async () => {{
+          assert(!scope.isScoped(2) && !attached.has(2));
+          finishOpener();
+          await priorOpener;
+          await admission;
+        }});
+        assert(!events.some((entry) => entry.event === "tabs.created"));
+        await scope.shareTab(2);
+        state.attached.forEach((fn) => fn(2, {{ newWindowId: 1 }}));
+        await new Promise((resolve) => setImmediate(resolve));
+        assert((await scope.list()).tabs.some((item) => item.tabId === 2));
+        assert(!scope.pendingAdoptions.has(2));
+      }} else {{
+        if (caseName === "adopt_duplicate_group_failure") {{
+          chrome.tabs.group = async () => {{ throw new Error("group failed"); }};
+        }} else if (caseName === "adopt_duplicate_label_failure") {{
+          chrome.tabGroups.update = async () => {{ throw new Error("label failed"); }};
+        }}
+        finishOpener();
+        await priorOpener;
+        if (caseName === "adopt_duplicate") {{
+          await admission;
+          assert.deepEqual(events.find((entry) => entry.event === "tabs.created").params,
+            {{ tabId: 2, openerTabId: 1, url: tab.url }});
+        }} else {{
+          await assert.rejects(admission, {{ code: "INTERNAL" }});
+          assert(!events.some((entry) => entry.event === "tabs.created"));
+        }}
+        assert(scope.isScoped(2) && attached.has(2));
+        assert.equal(tabs.get(2).groupId, 701);
+        assert.equal(stored.scopedTabGroupIds[2], 701);
+        assert(!events.some((entry) => entry.event === "scope.tabRemoved" && entry.params.tabId === 2));
+        await detachChild(router);
+      }}
+    }} else if (grandchild) {{
+      await waitUntil(() => finishValidation);
+      const [childLease] = scope.tabOperationLeases.get(2);
+      tabs.set(3, {{ id: 3, openerTabId: 2, windowId: 1, groupId: -1, url: "https://child.example.test" }});
+      const nextAdmission = scope.handleTabCreated({{ ...tabs.get(3) }});
+      await waitUntil(() => scope.tabOperationLeases.get(2)?.size === 2);
+      if (caseName === "adopt_grandchild_opener_cancelled") {{
+        tabs.get(1).url += "/next";
+        updates.forEach((fn) => fn(1, {{ url: tabs.get(1).url }}));
+        await assert.rejects(admission, {{ code: "COMMAND_TIMEOUT" }});
+        const queuedList = scope.list();
+        await waitUntil(() => scope.tabOperationLeases.get(2)?.size === 3);
+        finishValidation();
+        assert.deepEqual((await queuedList).tabs.map((item) => item.tabId), [1]);
+      }} else {{
+        const persist = chrome.storage.session.set;
+        chrome.storage.session.set = async (values) => {{
+          await persist(values);
+          if (!values.scopedTabIds.includes(2)) throw new Error("rollback write failed");
+        }};
+        const timeout = new Error("child operation timed out");
+        childLease.cancel(timeout);
+        finishValidation();
+        await assert.rejects(admission, (error) => error === timeout);
+      }}
+      await nextAdmission;
+      await scope.operationsIdle;
+      assertReleased();
+      assert(tabs.has(3) && tabs.get(3).groupId === -1 && !scope.isScoped(3));
       assert.equal(scope.pendingAdoptions.size, 0);
-      assert(!scope.isScoped(2));
+      assert(!events.some((entry) => entry.event === "tabs.created"));
+      assert.deepEqual((await scope.list()).tabs.map((item) => item.tabId), [1]);
+    }} else if (["adopt_identification_retry_reset", "adopt_restricted"].includes(caseName)) {{
+      await admission;
+      assertReleased();
+      assert.equal(tab.windowId, 1);
       assert(!events.some((entry) => entry.event === "tabs.created"));
     }} else if (caseName === "adopt_renamed_opener_group") {{
       await admission;
@@ -2622,17 +3054,26 @@ if (caseName.startsWith("startup_attached")) {{
       assert.equal(tab.groupId, -1);
       assert(!scope.isScoped(2));
       assert.equal(scope.pendingAdoptions.size, 0);
-    }} else if (["adopt_unmatched_attach", "adopt_group_failure"].includes(caseName)) {{
-      await assert.rejects(admission);
-      assert.deepEqual(removed, [2]);
-      assert(!scope.isScoped(2));
+    }} else if (caseName.startsWith("adopt_cancelled_reshare")) {{
+      await assert.rejects(admission, {{ code: "COMMAND_TIMEOUT" }});
+      await reshare;
+      await new Promise((resolve) => setImmediate(resolve));
+      assert(cancelled && scope.isScoped(2) && tab.groupId === 701);
+      assert.equal(stored.scopedTabGroupIds[2], 701);
+      assert((await scope.list()).tabs.some((item) => item.tabId === 2));
+      assert(events.some((entry) => entry.event === "scope.tabAdded" && entry.params.origin === "shared"));
       assert(!events.some((entry) => entry.event === "tabs.created"));
-      await scope.handleTabRemoved(2);
-      assert.equal(scope.pendingAdoptions.size, 0);
+    }} else if (["adopt_unmatched_attach", "adopt_group_failure", "adopt_cancelled"].includes(caseName)) {{
+      await assert.rejects(admission);
+      if (caseName === "adopt_cancelled") assert(cancelled);
+      assertReleased();
+      assert.equal(tab.windowId, 1);
+      assert(!stored.scopedTabIds?.includes(2));
+      assert(!events.some((entry) => entry.event === "tabs.created"));
     }} else {{
       await admission;
       assert(scope.isScoped(2));
-      assert(scope.createdTabIds.has(2));
+      assert(!scope.createdTabIds.has(2) && !stored.createdTabIds.includes(2));
       assert.equal(events.find((entry) => entry.event === "tabs.created").params.openerTabId, 1);
       if (caseName === "adopt_move_rejected") {{
         assert.equal(tab.windowId, 2);
@@ -2653,6 +3094,73 @@ if (caseName.startsWith("startup_attached")) {{
         const active = caseName === "adopt_late_attach";
         assert.deepEqual(activations, active ? [{{ id: 2, active: true }}] : []);
         assert.equal(tab.active, active);
+        if (caseName === "adopt_detach") {{
+          assert(!attached.has(2));
+          await detachChild(router);
+        }} else if (caseName === "adopt_detach_late_debugger") {{
+          const navigate = () => {{
+            tab.url += "/next";
+            updates.forEach((fn) => fn(2, {{ url: tab.url }}));
+          }};
+          let finishAttach;
+          chrome.debugger.attach = async ({{ tabId }}) => {{
+            await new Promise((resolve) => {{ finishAttach = resolve; }});
+            attached.add(tabId);
+          }};
+          const attaching = router.attach({{ tabId: 2 }});
+          await waitUntil(() => finishAttach);
+          navigate();
+          await assert.rejects(attaching, {{ code: "COMMAND_TIMEOUT" }});
+          let finish;
+          const prior = scope.runTabOperation(2, () => new Promise((resolve) => {{ finish = resolve; }}));
+          await waitUntil(() => finish);
+          const blocked = scope.tabOperations.get(2);
+          finishAttach();
+          await waitUntil(() => scope.tabOperations.get(2) !== blocked);
+          assert(attached.has(2));
+          navigate();
+          finish();
+          await assert.rejects(prior, {{ code: "COMMAND_TIMEOUT" }});
+          await detachChild(router);
+        }} else if (caseName.startsWith("adopt_detach_queued_")) {{
+          await router.attach({{ tabId: 2 }});
+          assert(attached.has(2));
+          let finish;
+          const prior = scope.runTabOperation(2, () => new Promise((resolve) => {{ finish = resolve; }}));
+          await waitUntil(() => finish);
+          const release = detachChild(router);
+          const [change, code] = {{
+            adopt_detach_queued_navigation: [{{ url: tab.url + "/next" }}, "COMMAND_TIMEOUT"],
+            adopt_detach_queued_restricted: [{{ url: "chrome://settings/" }}, "RESTRICTED_URL"],
+            adopt_detach_queued_ungroup: [{{ groupId: -1 }}, "TAB_NOT_SCOPED"],
+          }}[caseName];
+          Object.assign(tab, change);
+          updates.forEach((fn) => fn(2, change));
+          finish();
+          await assert.rejects(prior, {{ code }});
+          await release;
+          await scope.operationsIdle;
+          assertReleased();
+        }} else if (caseName === "adopt_identification_retry") {{
+          await scope.remove({{ tabId: 2 }});
+          assert(!tabs.has(2) && !scope.isScoped(2));
+        }} else if (caseName === "adopt_restart" || caseName === "adopt_late_attach") {{
+          state.types.set(2, "normal");
+          const {{ tabId }} = await scope.create({{}});
+          let owner = scope;
+          if (caseName === "adopt_restart") {{
+            updates.length = 0;
+            owner = new TabScope({{ sendEvent() {{}} }});
+            await owner.initialize();
+          }}
+          assert(owner.isScoped(2) && !owner.createdTabIds.has(2));
+          assert(owner.createdTabIds.has(tabId) && tabs.has(tabId));
+          await owner.prepareForReset();
+          await owner.reset();
+          owner.finishReset();
+          assertReleased(owner);
+          assert(!tabs.has(tabId));
+        }}
       }}
     }}
   }} else if (caseName === "create_popup") {{

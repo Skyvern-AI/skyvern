@@ -21,6 +21,9 @@ type RunViewState = {
   // True while the pinned frame is the one the run view landed on by itself,
   // not one the user or the URL chose.
   pinnedAutomatically: boolean;
+  // The closed files that someone opened in this run, by fileKey.
+  openedFiles: ReadonlyArray<string>;
+  openFile: (key: string) => void;
   pinFrame: (
     id: string,
     iteration?: number | null,
@@ -32,12 +35,20 @@ type RunViewState = {
   reset: () => void;
 };
 
+/** A step's file by its place in the step. The address of a file can change on every load. */
+export function fileKey(workflowRunBlockId: string, index: number): string {
+  return `${workflowRunBlockId}:${index}`;
+}
+
 export const useRunViewStore = create<RunViewState>((set) => ({
   pinnedFrameId: null,
   pinNonce: 0,
   activeIteration: null,
   selectedAgentStepCall: null,
   pinnedAutomatically: false,
+  openedFiles: [],
+  openFile: (key) =>
+    set((state) => ({ openedFiles: [...state.openedFiles, key] })),
   pinFrame: (id, iteration = null, agentStepCall = null) =>
     set((state) => ({
       pinnedFrameId: id,
@@ -68,5 +79,6 @@ export const useRunViewStore = create<RunViewState>((set) => ({
       activeIteration: null,
       selectedAgentStepCall: null,
       pinnedAutomatically: false,
+      openedFiles: [],
     }),
 }));

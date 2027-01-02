@@ -60,6 +60,7 @@ from skyvern.schemas.proxy_pinning import ProxyObservabilityField, RedactedProxy
 from skyvern.schemas.runs import GeoTarget
 from skyvern.utils import secret_scrub
 from skyvern.utils.secret_scrub import REDACTED_SECRET_PLACEHOLDER, clear_session_scrub_values
+from skyvern.utils.strings import escape_page_attribute, escape_page_text
 
 _FAKE_CREDENTIAL = "fake-pa55w0rd-7x9"
 _REDACTED = "****"
@@ -246,6 +247,7 @@ def test_passes_through_when_no_token(event: dict) -> None:
         ("current_url", "https://h.invalid/p#account=42", "https://h.invalid/p"),
         ("webhook_callback_url", "https://user:pw@h.invalid/hook", "https://h.invalid/hook"),
         ("href", "/form?ssn=123-45-6789&ssn=1&flag", "/form?[query:ssn]"),
+        ("url", "https://user:pw&a=1@h.invalid/p&sig=s1", "https://h.invalid/p?[query:sig]"),
         (
             "url",
             "https://h.invalid/p?" + "&".join(f"k{i}=v" for i in range(25)),
@@ -615,13 +617,13 @@ def test_registered_secrets_protect_output_and_log_artifacts_after_teardown(
     workflow_mask: bool,
 ) -> None:
     workflow_value = 'synthetic-workflow-credential<& /"\\\n'
-    runtime_value = "synthetic-runtime-credential"
+    runtime_value = "synthetic-runtime-credential's"
     monkeypatch.setattr(settings, "ENABLE_SECRET_ARTIFACT_REDACTION", global_mask)
     manager = workflow_context_manager_factory(
         workflow_run_id="wr_diagnostic",
         mask_secrets=workflow_mask,
         secrets={"long": workflow_value, "short": "q7", "pin": "587", "number": "483920", "empty": ""},
-        redacted_values=frozenset({"Jordan Avery", "5550100123"}),
+        redacted_values=frozenset({"Jordan Avery, 5550100123"}),
     )
     monkeypatch.setattr(app, "WORKFLOW_CONTEXT_MANAGER", manager)
     context = SkyvernContext(workflow_run_id="wr_diagnostic")
@@ -629,10 +631,15 @@ def test_registered_secrets_protect_output_and_log_artifacts_after_teardown(
     _register_credential(_FAKE_CREDENTIAL)
     model = _DiagnosticModel(detail=runtime_value, number=483920)
     opaque = _RenderedDiagnostic(runtime_value)
-    variants = secret_scrub.encoded_secret_variants(workflow_value)
+    variants = [
+        escape_page_text(workflow_value),
+        escape_page_attribute(workflow_value),
+        *secret_scrub.encoded_secret_variants(workflow_value),
+    ]
     response = {
         f"key:{workflow_value}": {"models": [model]},
         "forms": variants,
+        "literal": repr(f'"{runtime_value}"'),
         "numbers": [483920, 483920.0, Decimal("483920"), 587],
         "short": "q7",
         "safe": [42, 1.25, True, False, None],
@@ -673,7 +680,7 @@ def test_registered_secrets_protect_output_and_log_artifacts_after_teardown(
     emitted = registered_log_stream.getvalue()
     for output in (emitted, persisted):
         assert "synthetic-workflow-credential" not in output
-        assert runtime_value not in output
+        assert "synthetic-runtime-credential" not in output
         assert _FAKE_CREDENTIAL not in output
         assert "JORDAN" not in output and "010-0123" not in output
         assert "changed after capture" not in output
@@ -1344,8 +1351,9 @@ def test_masks_deeply_nested_credentials() -> None:
 
 
 def test_passes_through_non_sensitive_kwargs() -> None:
-    event = {"event": "ok", "count": 3, "task_id": "tsk_1", "status": "failed"}
-    out = redact_sensitive_event_fields(None, "info", event)  # type: ignore[arg-type]
+    flags = {name: json.dumps([{"model": name}]) for name in ("first", "second", "third", "fourth")}
+    event = {"event": "ok", "count": 3, "task_id": "tsk_1", "status": "failed", "feature_resolutions": flags}
+    out = redact_sensitive_event_fields(None, "info", dict(event))  # type: ignore[arg-type]
     assert out == event
 
 
@@ -1353,7 +1361,7 @@ def test_leaves_plain_string_values_untouched() -> None:
     # Plain string kwargs are handled by the bearer / registered-secret redactors,
     # not this one; it must not rewrite them (e.g. strip artifact-URL queries).
     event = {"event": "GET /v1/artifacts/a1/content?sig=xyz", "note": "Bearer abc123DEF"}
-    out = redact_sensitive_event_fields(None, "info", event)  # type: ignore[arg-type]
+    out = redact_sensitive_event_fields(None, "info", dict(event))  # type: ignore[arg-type]
     assert out == event
 
 
@@ -1798,6 +1806,10 @@ def test_codeblock_fail_closed_redaction_emits_blanked_records_with_identity(
             payload=_CODEBLOCK_PARAMETER_VALUE,
             file=_CODEBLOCK_PARAMETER_VALUE,
             workflow_run_block_id="wrb_575775527211416595",
+            runner_error_code=_generated_log_value("runner_error_code", "page_operation_limit_exceeded"),
+            runner_exception_class=_generated_log_value("runner_exception_class", "PageOperationLimitExceeded"),
+            runner_page_operation_count=_generated_log_value("runner_page_operation_count", 1700),
+            runner_billable_page_operation_count=16595,
             **{f"key_{_CODEBLOCK_PARAMETER_VALUE}": 1},
         )
         try:
@@ -1809,6 +1821,9 @@ def test_codeblock_fail_closed_redaction_emits_blanked_records_with_identity(
                 extra={
                     "payload": _CODEBLOCK_PARAMETER_VALUE,
                     "workflow_run_block_id": "wrb_575775527211416595",
+                    "runner_error_code": "plain_code",
+                    "runner_exception_class": "PlainClass",
+                    "runner_page_operation_count": _generated_log_value("copied", 16595),
                     f"key_{_CODEBLOCK_PARAMETER_VALUE}": 1,
                 },
             )
@@ -1830,6 +1845,18 @@ def test_codeblock_fail_closed_redaction_emits_blanked_records_with_identity(
         assert CODEBLOCK_LOG_REDACTED not in record["timestamp"]
         assert "exception" not in record
     assert native["msg"] == CODEBLOCK_LOG_REDACTED
+    assert (native["runner_error_code"], native["runner_exception_class"], native["runner_page_operation_count"]) == (
+        "page_operation_limit_exceeded",
+        "PageOperationLimitExceeded",
+        1700,
+    )
+    for unmarked in (
+        native["runner_billable_page_operation_count"],
+        stdlib["runner_error_code"],
+        stdlib["runner_exception_class"],
+        stdlib["runner_page_operation_count"],
+    ):
+        assert unmarked == CODEBLOCK_LOG_REDACTED
     for key, value in context_identity.items():
         assert native[key] == value
     assert stdlib["workflow_run_id"] == context_identity["workflow_run_id"]

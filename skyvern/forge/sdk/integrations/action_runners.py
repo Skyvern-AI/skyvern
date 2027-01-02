@@ -1,5 +1,5 @@
-"""Catalog actions that run as our own code, not a workflow block (``runs_via: runner:<name>``). Only the
-integration_action block calls a runner; no workflow definition can name one."""
+"""Catalog actions that run as our own code, not a workflow block (``runs_via: runner:<name>``). A caller names the
+catalog action; nothing outside this code can name a runner."""
 
 from __future__ import annotations
 
@@ -9,35 +9,25 @@ from typing import Any
 
 import structlog
 
-from skyvern.constants import EMBER_TEST_RUN_UNSUPPORTED_CODE
-from skyvern.forge import app
+from skyvern.forge.sdk.integrations.action_inputs import text_input
 from skyvern.forge.sdk.integrations.catalog import (
     DRIVE_CREATE_FILE_ACTION,
-    action_credential_backends,
     all_integration_entries,
     lookup_action,
     runner_action,
 )
 from skyvern.forge.sdk.integrations.connected_accounts import (
     AccountApi,
-    UseHop,
     org_connections_by_id,
     resolve_account_token,
 )
-from skyvern.forge.sdk.integrations.credential_resolution import CONNECT_ACCOUNT_DIRECTLY
 from skyvern.forge.sdk.integrations.google import calendar as google_calendar
-from skyvern.forge.sdk.integrations.google.client import RECONNECT_REQUIRED_CODE, is_rate_limit_reason
+from skyvern.forge.sdk.integrations.google.client import is_rate_limit_reason
 from skyvern.forge.sdk.integrations.google.drive_download import run_drive_download
-from skyvern.forge.sdk.integrations.http import ProviderAPIError
-from skyvern.forge.sdk.schemas.google_drive import (
-    GOOGLE_DRIVE_EMBER_TEST_RUN_REASON,
-    GOOGLE_DRIVE_LITERAL_SELECTION_REASON,
-    GOOGLE_DRIVE_OWNER_UNCONFIRMED_REASON,
-    GOOGLE_DRIVE_RESAVE_REASON,
-    GOOGLE_DRIVE_RUN_NOT_SUPPORTED_REASON,
-    GoogleDriveHopRefusal,
-)
-from skyvern.forge.sdk.services import google_drive_service, google_oauth_service
+from skyvern.forge.sdk.integrations.google.drive_read import read_drive_file
+from skyvern.forge.sdk.integrations.http import RECONNECT_REQUIRED_CODE, ProviderAPIError
+from skyvern.forge.sdk.integrations.microsoft import onedrive
+from skyvern.forge.sdk.services import google_drive_service, google_oauth_service, microsoft_oauth_service
 
 LOG = structlog.get_logger()
 
@@ -56,37 +46,9 @@ class ActionRunFailed(Exception):
 class ActionRunContext:
     workflow_run_id: str
     workflow_run_block_id: str
-    hop_token: str | None
-    broker_connection: bool
-    hop_refusal: str | None = None
 
 
 ActionRunner = Callable[[str, str, str, Mapping[str, Any], ActionRunContext], Awaitable[dict[str, Any]]]
-
-
-def _text(inputs: Mapping[str, Any], name: str) -> str:
-    value = inputs.get(name)
-    return value.strip() if isinstance(value, str) else ""
-
-
-def google_drive_hop_refusal(context: ActionRunContext) -> ActionRunFailed | None:
-    if context.broker_connection and not context.hop_token:
-        if context.hop_refusal == GoogleDriveHopRefusal.reconnect:
-            return ActionRunFailed(CONNECT_ACCOUNT_DIRECTLY, error_code="reconnect_required")
-        if context.hop_refusal == GoogleDriveHopRefusal.ember_test_run:
-            return ActionRunFailed(
-                GOOGLE_DRIVE_EMBER_TEST_RUN_REASON,
-                error_code=EMBER_TEST_RUN_UNSUPPORTED_CODE,
-            )
-        if context.hop_refusal == GoogleDriveHopRefusal.run_not_supported:
-            return ActionRunFailed(GOOGLE_DRIVE_RUN_NOT_SUPPORTED_REASON)
-        if context.hop_refusal == GoogleDriveHopRefusal.owner_unconfirmed:
-            return ActionRunFailed(GOOGLE_DRIVE_OWNER_UNCONFIRMED_REASON)
-        if context.hop_refusal == GoogleDriveHopRefusal.unsafe_selection_input_source:
-            return ActionRunFailed(GOOGLE_DRIVE_LITERAL_SELECTION_REASON)
-        if context.hop_refusal == GoogleDriveHopRefusal.resave_required:
-            return ActionRunFailed(GOOGLE_DRIVE_RESAVE_REASON, error_code="workflow_owner_resave_required")
-    return None
 
 
 async def run_google_drive_folder_action(
@@ -96,78 +58,59 @@ async def run_google_drive_folder_action(
     inputs: Mapping[str, Any],
     context: ActionRunContext | None = None,
 ) -> dict[str, Any]:
-    """List a folder, create a subfolder or move an item through one connected Google account of the organization."""
+    """List a folder, read a file, or create or move an item through one connected Google account."""
     if lookup_action("google_drive", action_id)[0] == "hidden":
         raise ActionRunFailed("Google Drive: this connected account is not available for this action yet.")
     # Minted for this organization's own connection, so both ends of a move go through one account of the
     # organization running the block.
-    context = context or ActionRunContext("", "", None, False)
-    if refusal := google_drive_hop_refusal(context):
-        raise refusal
-    found = runner_action("google_drive", action_id)
-    if context.broker_connection and (found is None or "nango" not in action_credential_backends(*found)):
-        raise ActionRunFailed("Google Drive: this connected account is not available for this action yet.")
-    access = (
-        UseHop()
-        if context.broker_connection
-        else await resolve_account_token(
-            organization_id,
-            connection_id,
-            list(google_oauth_service.GOOGLE_DRIVE_STEP_SCOPES),
-            api="google",
-        )
+    access_token = await resolve_account_token(
+        organization_id,
+        connection_id,
+        list(google_oauth_service.GOOGLE_DRIVE_STEP_SCOPES),
+        api="google",
     )
-    if not access:
+    if not access_token:
         raise ActionRunFailed(await google_oauth_service.describe_credential_failure(organization_id, connection_id))
-    access_token = access if isinstance(access, str) else ""
     try:
         if action_id == "list_folder":
-            if isinstance(access, UseHop):
-                output = await app.AGENT_FUNCTION.list_google_drive_folder_for_run(
-                    organization_id=organization_id,
-                    workflow_run_id=context.workflow_run_id,
-                    workflow_run_block_id=context.workflow_run_block_id,
-                    connection_id=connection_id,
-                    hop_token=context.hop_token,
-                    folder=_text(inputs, "google_drive_folder_id"),
-                    max_results=int(inputs.get("max_results") or 100),
-                )
-            else:
-                output = await google_drive_service.list_folder(
-                    access_token=access,
-                    folder=_text(inputs, "google_drive_folder_id"),
-                    max_results=int(inputs.get("max_results") or 100),
-                )
+            output = await google_drive_service.list_folder(
+                access_token=access_token,
+                folder=text_input(inputs, "google_drive_folder_id"),
+                max_results=int(inputs.get("max_results") or 100),
+            )
         elif action_id == "search":
             output = await google_drive_service.find_files(
                 access_token=access_token,
-                name=_text(inputs, "name_contains"),
-                folder=_text(inputs, "folder_id"),
-                kind=_text(inputs, "kind") or "Files",
+                name=text_input(inputs, "name_contains"),
+                folder=text_input(inputs, "folder_id"),
+                kind=text_input(inputs, "kind") or "Files",
                 max_results=int(inputs.get("max_results") or 10),
             )
+        elif action_id == "read_file":
+            output = await read_drive_file(access_token=access_token, inputs=inputs)
         elif action_id == "create_folder":
             output = await google_drive_service.create_folder(
                 access_token=access_token,
-                parent_folder=_text(inputs, "parent_folder_id"),
-                name=_text(inputs, "folder_name"),
+                parent_folder=text_input(inputs, "parent_folder_id"),
+                name=text_input(inputs, "folder_name"),
             )
         elif action_id == "create_file":
             content = inputs.get("content")
             output = await google_drive_service.create_file(
                 access_token=access_token,
-                parent_folder=_text(inputs, "folder_id"),
-                name=_text(inputs, "file_name"),
+                parent_folder=text_input(inputs, "folder_id"),
+                name=text_input(inputs, "file_name"),
                 file_type=(
-                    _text(inputs, "file_type") or DRIVE_CREATE_FILE_ACTION.inputs["properties"]["file_type"]["default"]
+                    text_input(inputs, "file_type")
+                    or DRIVE_CREATE_FILE_ACTION.inputs["properties"]["file_type"]["default"]
                 ),
                 content=content if isinstance(content, str) else "",
             )
         else:
             output = await google_drive_service.move_file(
                 access_token=access_token,
-                item=_text(inputs, "file_id"),
-                destination_folder=_text(inputs, "destination_folder_id"),
+                item=text_input(inputs, "file_id"),
+                destination_folder=text_input(inputs, "destination_folder_id"),
             )
     except ValueError as e:
         raise ActionRunFailed(f"Google Drive: {e}.", {"error": "invalid_input"}) from None
@@ -199,11 +142,15 @@ class ProductActions:
     calls: Mapping[str, google_calendar.ActionCall]
     options: Mapping[str, google_calendar.OptionsCall]
     error_messages: Mapping[str, str]
+    long_calls: frozenset[str] = frozenset()
 
 
 PRODUCTS: tuple[ProductActions, ...] = (
     ProductActions(
         "google_calendar", "google", google_calendar.CALLS, google_calendar.OPTIONS, google_calendar.ERROR_MESSAGES
+    ),
+    ProductActions(
+        "onedrive", "microsoft", onedrive.CALLS, onedrive.OPTIONS, onedrive.ERROR_MESSAGES, onedrive.LONG_CALLS
     ),
 )
 
@@ -238,13 +185,21 @@ def action_error(entry_name: str, error: ProviderAPIError, overrides: Mapping[st
     return f"{sentence} (reason: {code})" if code else sentence
 
 
-async def _product_token(organization_id: str, connection_id: str, api: AccountApi, scopes: list[str]) -> str:
-    token = await resolve_account_token(organization_id, connection_id, scopes, api=api)
+async def _product_token(
+    organization_id: str, connection_id: str, api: AccountApi, scopes: list[str], *, long_call: bool = False
+) -> str:
+    token = await resolve_account_token(organization_id, connection_id, scopes, api=api, long_call=long_call)
     if token:
         return token
     if api == "google":
         raise ActionRunFailed(await google_oauth_service.describe_credential_failure(organization_id, connection_id))
-    raise ActionRunFailed("Reconnect this Microsoft account with this app's access, or choose another account.")
+    raise ActionRunFailed(
+        await microsoft_oauth_service.describe_credential_failure(
+            organization_id,
+            connection_id,
+            visible_reason="Reconnect this Microsoft account with this app's access, or choose another account.",
+        )
+    )
 
 
 def product_runner(product: ProductActions) -> ActionRunner:
@@ -260,7 +215,9 @@ def product_runner(product: ProductActions) -> ActionRunner:
         if found is None or call is None:
             raise ActionRunFailed(f"{product.entry_id}: unknown action {action_id!r}.")
         entry, action = found
-        token = await _product_token(organization_id, connection_id, product.api, list(action.needs))
+        token = await _product_token(
+            organization_id, connection_id, product.api, list(action.needs), long_call=action_id in product.long_calls
+        )
         try:
             output = await call(token, inputs, organization_id, context.workflow_run_id if context else "")
         except ValueError as e:
@@ -275,7 +232,7 @@ def product_runner(product: ProductActions) -> ActionRunner:
                 reason=e.code,
             )
             raise ActionRunFailed(
-                f"{entry.name}: {action_error(entry.name, e, product.error_messages)}",
+                f"{entry.name}: {action_error(entry.name, e, product.error_messages)} {e.finished_before}".rstrip(),
                 {"error": e.code or "provider_error", "status_code": e.status},
                 error_code=RECONNECT_REQUIRED_CODE if e.code == RECONNECT_REQUIRED_CODE else None,
             ) from None

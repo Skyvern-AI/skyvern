@@ -77,6 +77,7 @@ vi.mock("./runview/RunPaneHeader", () => ({
   RunPaneViewToggles: () => null,
 }));
 vi.mock("./StudioBrowserStream", () => ({ StudioBrowserStream: () => null }));
+vi.mock("./StudioRunNotice", () => ({ StudioRunNotice: () => null }));
 vi.mock("./StudioStageLauncher", () => ({ StudioStageLauncher: () => null }));
 // Stand-ins for controls that ask to see a pane that may already be open: the
 // top bar's Past Runs pick and the Run pane's "watch live".
@@ -102,6 +103,12 @@ vi.mock("./StudioWorkflowPanels", () => ({ StudioWorkflowPanels: () => null }));
 vi.mock("./useBrowserPaneShowsComputer", () => ({
   usePublishBrowserPaneShowsComputer: () => undefined,
 }));
+vi.mock("./useBrowserPaneView", () => ({
+  useBrowserPaneView: () => ({
+    blockResult: null,
+    visuals: { blockResult: null },
+  }),
+}));
 
 vi.mock("./useRunVisuals", () => ({
   useRunVisuals: () => ({
@@ -115,6 +122,12 @@ const globalWorkflow = vi.hoisted(() => ({
 vi.mock("../hooks/useIsGlobalWorkflow", () => ({
   useIsGlobalWorkflow: () => globalWorkflow.value ?? false,
   useGlobalWorkflowStatus: () => globalWorkflow.value,
+}));
+vi.mock("../hooks/useRunReadyMadeAgent", () => ({
+  useRunReadyMadeAgent: () => ({ run: vi.fn(), copyAndRun: vi.fn() }),
+}));
+vi.mock("../ember/cards/TemplateInputsCard", () => ({
+  TemplateInputsCard: () => null,
 }));
 vi.mock("../workflowRun/WorkflowRunVerificationCodeForm", () => ({
   WorkflowRunVerificationCodeForm: ({
@@ -215,7 +228,7 @@ describe("StudioShell Triggers pane", () => {
           workflow_permanent_id: "wpid_synthetic",
           organization_id: "org_synthetic",
           deleted_at: deletedAt,
-          workflow_definition: { blocks: [] },
+          workflow_definition: { blocks: [], parameters: [] },
         },
         initialTitle: "Synthetic workflow",
       } as unknown as StudioWorkspaceProps;

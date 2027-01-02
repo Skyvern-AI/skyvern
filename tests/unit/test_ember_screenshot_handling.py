@@ -18,6 +18,7 @@ import skyvern.forge.sdk.ember.tools as tools_module
 import skyvern.forge.sdk.ember.tools.run_execution as run_execution_module
 from skyvern.cli.core.browser_ops import do_screenshot
 from skyvern.forge import app as forge_app
+from skyvern.forge.agent_functions import AgentFunction
 from skyvern.forge.sdk.ember import agent as agent_module
 from skyvern.forge.sdk.ember.context import EmberContext
 from skyvern.forge.sdk.ember.enforcement import _consume_pending_screenshots
@@ -234,6 +235,7 @@ class TestCapturePostInteractionScreenshot:
             "pending_screenshots": [],
             "discovery_mcp_server": self._server(result),
             "browser_session_id": "pbs_123",
+            "organization_id": "o_test",
         }
         base.update(overrides)
         return SimpleNamespace(**base)
@@ -710,6 +712,7 @@ class TestAttachFailedBlockScreenshots:
         class _AppStub:
             DATABASE = MagicMock(artifacts=artifacts)
             ARTIFACT_MANAGER = MagicMock(retrieve_artifact=AsyncMock(return_value=self.PNG_BYTES))
+            AGENT_FUNCTION = AgentFunction()
 
         monkeypatch.setattr(run_execution_module, "app", _AppStub())
 

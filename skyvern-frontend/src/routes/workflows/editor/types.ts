@@ -4,6 +4,7 @@ import {
   WorkflowParameterSensitivity,
   WorkflowParameterValueType,
 } from "../types/workflowTypes";
+import type { LoadedSettings } from "./loadedSettings";
 
 // Keys the Login block auto-generates when a user picks a credential directly
 // (`credentials`, `credentials_1`, …). Used as the provenance signal that tells
@@ -125,35 +126,37 @@ export function computeWrappedCredentialIds(
 }
 
 export type ParametersState = Array<
-  | {
-      key: string;
-      parameterType: "workflow";
-      dataType: WorkflowParameterValueType;
-      description?: string | null;
-      defaultValue: unknown;
-      sensitivity?: WorkflowParameterSensitivity;
-    }
-  | {
-      key: string;
-      parameterType: "context";
-      sourceParameterKey: string;
-      description?: string | null;
-    }
-  | {
-      key: string;
-      parameterType: "secret";
-      identityKey: string;
-      identityFields: Array<string>;
-      collectionId: string;
-      description?: string | null;
-      maybe?: boolean;
-    }
-  | {
-      key: string;
-      parameterType: "creditCardData";
-      itemId: string;
-      collectionId: string;
-      description?: string | null;
-    }
-  | CredentialParameterState
+  (
+    | {
+        key: string;
+        parameterType: "workflow";
+        dataType: WorkflowParameterValueType;
+        description?: string | null;
+        defaultValue: unknown;
+        sensitivity?: WorkflowParameterSensitivity;
+      }
+    | {
+        key: string;
+        parameterType: "context";
+        sourceParameterKey: string;
+        description?: string | null;
+      }
+    | {
+        key: string;
+        parameterType: "secret";
+        identityKey: string;
+        identityFields: Array<string>;
+        collectionId: string;
+        description?: string | null;
+        maybe?: boolean;
+      }
+    | {
+        key: string;
+        parameterType: "creditCardData";
+        itemId: string;
+        collectionId: string;
+        description?: string | null;
+      }
+    | CredentialParameterState
+  ) & { loadedSettings?: LoadedSettings }
 >;

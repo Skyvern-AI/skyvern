@@ -22,7 +22,7 @@ export type BlockCardRow = {
   expandedOnly?: boolean;
 };
 
-const STORAGE_LABEL: Record<FileUploadBlock["storage_type"], string> = {
+export const STORAGE_LABEL: Record<FileUploadBlock["storage_type"], string> = {
   s3: "S3",
   azure: "Azure",
   google_drive: "Google Drive",
@@ -38,7 +38,12 @@ function joinPresent(parts: Array<unknown>, separator: string): string | null {
   return present.length > 0 ? present.join(separator) : null;
 }
 
-const MASK = "••••";
+function sheetLocation(sheetName: unknown, range: unknown): string | null {
+  const cells = text(range);
+  return cells?.includes("!") ? cells : joinPresent([sheetName, cells], "!");
+}
+
+export const MASK = "••••";
 const TEMPLATE_TOKEN = /\uE000\d+\uE000/;
 
 function maskLiterals(value: string): string {
@@ -301,7 +306,7 @@ function promptForType(block: WorkflowBlock): BlockCardPrompt | null {
       };
     }
     case "google_sheets_read": {
-      const location = joinPresent([block.sheet_name, block.range], "!");
+      const location = sheetLocation(block.sheet_name, block.range);
       return {
         ...settingsOnly,
         url: address(block.spreadsheet_url),
@@ -310,7 +315,7 @@ function promptForType(block: WorkflowBlock): BlockCardPrompt | null {
     }
     case "google_sheets_write": {
       const verb = block.write_mode === "update" ? "Update" : "Append to";
-      const location = joinPresent([block.sheet_name, block.range], "!");
+      const location = sheetLocation(block.sheet_name, block.range);
       return {
         fields: fieldsOf(["Values", block.values]),
         url: address(block.spreadsheet_url),

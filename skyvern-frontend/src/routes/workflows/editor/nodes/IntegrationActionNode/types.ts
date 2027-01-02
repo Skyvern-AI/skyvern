@@ -8,6 +8,7 @@ export type JsonSchema = {
   description?: string;
   enum?: unknown[];
   format?: string;
+  maxLength?: number;
   // With format "connection_option": which choices to offer, and the input whose value they depend on.
   "x-option-kind"?: string;
   "x-option-parent"?: string;
@@ -30,15 +31,8 @@ export type IntegrationActionSpec = {
   outputs?: JsonSchema;
   needs?: string[];
   acts?: boolean;
-  credentialBackends?: CredentialBackend[];
   runsVia?: string;
 };
-
-export function isGenericActionAvailable(
-  action: IntegrationActionSpec,
-): boolean {
-  return action.inputs.properties?.credential_source?.const !== "nango";
-}
 
 const BUILT_IN_BLOCKS = {
   send_email: "sendEmail",
@@ -81,10 +75,9 @@ export type IntegrationCatalogEntryWithActions = IntegrationCatalogEntry & {
   description?: string;
   // "google", "microsoft", or a provider id the shared OAuth connection routes serve.
   oauthProvider?: string;
+  oauthScopeProfile?: string;
   requiredScopes?: string[];
   capabilityScopes?: string[];
-  credentialBackend?: string;
-  additionalCredentialBackends?: string[];
   actions?: IntegrationActionSpec[];
   triggers?: Array<{ id: string; name: string }>;
 };
@@ -160,6 +153,8 @@ export function fieldSchema(
   const branch = base.anyOf?.find((option) => schemaType(option) !== "null");
   if (!branch) return base;
   const inner = fieldSchema(branch, defs);
+  const kind = base["x-option-kind"] ?? inner["x-option-kind"];
+  const parent = base["x-option-parent"] ?? inner["x-option-parent"];
   return {
     ...inner,
     // A named type's own title ("EmailBodyFormat") is not the field's name, so only the field's title carries over.
@@ -167,6 +162,8 @@ export function fieldSchema(
     description: base.description ?? inner.description,
     default: base.default ?? inner.default,
     format: base.format ?? inner.format,
+    ...(kind !== undefined && { "x-option-kind": kind }),
+    ...(parent !== undefined && { "x-option-parent": parent }),
   };
 }
 
@@ -189,27 +186,40 @@ export function isTemplate(value: unknown): boolean {
   return typeof value === "string" && /\{\{|\{%/.test(value);
 }
 
-export type CredentialBackend = "native" | "nango";
+export const UNSET_OPTION = "__unset__";
 
-// An account's backend comes from looking it up among loaded accounts, never from its id (ADR 0033 rule 3).
-// An unknown account, or an action that declares no credentialBackends, is left to the server.
-export function actionAcceptsAccount(
-  action: IntegrationActionSpec | undefined,
-  backend: CredentialBackend | undefined,
-): boolean {
-  const backends = action?.credentialBackends;
-  return !backends || backend === undefined || backends.includes(backend);
+export function toText(value: unknown): string {
+  if (value === undefined || value === null) return "";
+  return typeof value === "string" ? value : JSON.stringify(value, null, 2);
+}
+
+// Keep templates because they resolve at run time.
+export function clearDependentPicks(
+  inputs: Record<string, unknown>,
+  properties: Record<string, JsonSchema> | undefined,
+  changed: string,
+) {
+  for (const [field, schema] of Object.entries(properties ?? {})) {
+    if (
+      schema["x-option-parent"] === changed &&
+      field in inputs &&
+      !isTemplate(toText(inputs[field]))
+    ) {
+      delete inputs[field];
+      clearDependentPicks(inputs, properties, field);
+    }
+  }
 }
 
 export type AccountFit = "yes" | "no" | "unknown";
 
 export function hasRichActionFields(integrationId: string, actionId: string) {
   return (
-    (integrationId === "gmail" && actionId === "read_inbox") ||
     (integrationId === "google_sheets" &&
       (actionId === "read_rows" || actionId === "write_rows")) ||
     ((integrationId === "gmail" || integrationId === "outlook") &&
       [
+        "read_inbox",
         "send_email",
         "label_email",
         "archive_email",

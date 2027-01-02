@@ -28,6 +28,7 @@ from skyvern.browser_extension.broker_protocol import (
     OPERATION_FRAME_LIMIT,
     PREAUTH_FRAME_LIMIT,
     encode_frame,
+    enlarge_send_buffer,
     is_valid_nonce,
     new_nonce,
     peer_uid_from_transport,
@@ -279,6 +280,11 @@ class BrokerClient:
             # M1 brokers predate lease origins and retain their exclusive-client behavior.
             await self.request("debugger.detach", {"tabId": tab_id}, timeout=2.0)
         self.scoped_tabs = [tab for tab in self.scoped_tabs if tab["tabId"] != tab_id]
+
+    async def handback_tab(self, tab_id: int) -> bool:
+        await self.start()
+        result = await self._control_request("lease.handback", {"tabId": tab_id}, 35.0)
+        return result.get("handedBack") is True
 
     async def broker_status(self) -> dict[str, Any]:
         await self.start()
@@ -1325,6 +1331,7 @@ async def _open_control_connection(
             or peer_uid_from_transport(transport_socket) != os.getuid()
         ):
             raise BrowserExtensionBrokerError("UNSAFE_PATH", "Broker control peer has the wrong owner")
+        enlarge_send_buffer(transport_socket)
         validate_run_directory(paths, expected_identity=identity)
         _validate_control_endpoint(paths)
     except BaseException:

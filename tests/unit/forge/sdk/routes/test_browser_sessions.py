@@ -11,7 +11,6 @@ from unittest.mock import AsyncMock, MagicMock, patch
 import pytest
 import pytest_asyncio
 from fastapi import HTTPException
-from fastapi.responses import ORJSONResponse
 from sqlalchemy import select, update
 from sqlalchemy.ext.asyncio import AsyncEngine
 from structlog.testing import capture_logs
@@ -40,6 +39,7 @@ from skyvern.schemas.runs import (
     WorkflowRunRequest,
     WorkflowRunResponse,
 )
+from skyvern.utils.json_response import CompactJSONResponse
 from skyvern.webeye.default_persistent_sessions_manager import DefaultPersistentSessionsManager
 from skyvern.webeye.persistent_sessions_manager import (
     BrowserSessionCreditAdmissionRefusal,
@@ -74,7 +74,7 @@ async def _extend(app_mock: MagicMock, additional_minutes: int) -> Any:
         )
 
 
-async def _close(app_mock: MagicMock) -> ORJSONResponse:
+async def _close(app_mock: MagicMock) -> CompactJSONResponse:
     with patch.object(browser_sessions_mod, "app", app_mock):
         return await browser_sessions_mod.close_browser_session(
             "pbs_1",
@@ -469,6 +469,11 @@ async def test_browser_session_read_responses_only_reveal_connect_token_to_autho
             browser_sessions_mod.BrowserSessionResponse,
             "from_browser_session",
             AsyncMock(return_value=response),
+        ),
+        patch.object(
+            browser_sessions_mod.BrowserSessionResponse,
+            "from_browser_sessions",
+            AsyncMock(return_value=[response]),
         ),
     ):
         if endpoint == "read":
@@ -926,19 +931,21 @@ async def test_browser_session_mutation_responses_only_reveal_connect_token_to_a
             )
 
     returned_address = (
-        json.loads(result.body)["browser_address"] if isinstance(result, ORJSONResponse) else result.browser_address
+        json.loads(result.body)["browser_address"]
+        if isinstance(result, CompactJSONResponse)
+        else result.browser_address
     )
     expected_address = address if connect_authorized else None
     assert returned_address == expected_address
     returned_vnc_support = (
         json.loads(result.body)["vnc_streaming_supported"]
-        if isinstance(result, ORJSONResponse)
+        if isinstance(result, CompactJSONResponse)
         else result.vnc_streaming_supported
     )
     assert returned_vnc_support is connect_authorized
     returned_redacted = (
         json.loads(result.body)["browser_address_redacted"]
-        if isinstance(result, ORJSONResponse)
+        if isinstance(result, CompactJSONResponse)
         else result.browser_address_redacted
     )
     assert returned_redacted is not connect_authorized
@@ -950,10 +957,10 @@ async def test_browser_session_mutation_responses_only_reveal_connect_token_to_a
 @pytest.mark.parametrize("endpoint", ["history", "active"])
 @pytest.mark.asyncio
 async def test_fan_out_listings_keep_each_sessions_storage_listings_sequential(endpoint: str) -> None:
-    """These endpoints already gather across sessions, so overlapping a session's two listings would
-    only raise the request's peak pool checkouts from N to 2N."""
+    """Overlapping the two listings per session would double the number of concurrent storage listings."""
     sessions = [MagicMock(browser_profile_id=None, persistent_browser_session_id=f"pbs_{index}") for index in range(2)]
     app_mock = MagicMock()
+    app_mock.AGENT_FUNCTION.browser_session_ids_with_live_view = AsyncMock(return_value=set())
     app_mock.AGENT_FUNCTION.enforce_browser_session_credential_use = AsyncMock()
     app_mock.AGENT_FUNCTION.redact_inaccessible_browser_session_artifacts = AsyncMock(return_value=False)
     app_mock.AGENT_FUNCTION.browser_session_ids_authorized_for_connect = AsyncMock(return_value=set())
@@ -969,6 +976,7 @@ async def test_fan_out_listings_keep_each_sessions_storage_listings_sequential(e
 
     with (
         patch.object(browser_sessions_mod, "app", app_mock),
+        patch("skyvern.webeye.schemas.app", app_mock),
         patch.object(browser_sessions_mod.BrowserSessionResponse, "from_browser_session", from_browser_session),
     ):
         if endpoint == "history":

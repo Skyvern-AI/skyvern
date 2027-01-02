@@ -26,10 +26,10 @@ import re
 import secrets
 import time
 from collections.abc import Awaitable, Callable
-from dataclasses import dataclass, replace
+from dataclasses import asdict, dataclass, replace
 from datetime import UTC, datetime, timedelta
 from http import HTTPStatus
-from typing import TYPE_CHECKING, Any, Literal, NamedTuple, Protocol
+from typing import TYPE_CHECKING, Any, Literal, NamedTuple, Protocol, get_args
 from urllib.parse import urlparse
 
 import structlog
@@ -56,7 +56,14 @@ from skyvern.forge.sdk.ember.request_policy import (
 )
 from skyvern.forge.sdk.ember.runtime import live_working_page
 from skyvern.forge.sdk.ember.steer import take_steer_input, waiting_steer_id
-from skyvern.forge.sdk.schemas.credentials import Credential
+from skyvern.forge.sdk.schemas.credentials import (
+    Credential,
+    CredentialType,
+    CredentialVaultType,
+    PasswordCredential,
+    TotpType,
+)
+from skyvern.forge.sdk.schemas.email_forwarding import ManagedAddressSetup
 from skyvern.forge.sdk.schemas.ember import (
     CredentialPauseResolvedOutcome,
     CredentialSiteAnswer,
@@ -89,10 +96,17 @@ CREDENTIAL_RESPONSE_POLL_SECONDS = 0.25
 # briefly slow to poll.
 CREDENTIAL_PAUSE_RECORD_TTL_GRACE_SECONDS = 300
 
+CREDENTIAL_EMAIL_SETUP_REASON: Literal["credential_email_setup"] = "credential_email_setup"
+
+READ_ONLY_VAULT_NAMES = {
+    CredentialVaultType.ONEPASSWORD: "1Password",
+    CredentialVaultType.BITWARDEN_CONNECTED: "the connected Bitwarden vault",
+}
 
 EMBER_CREDENTIAL_PAUSE_KEY_PREFIX = "copilot_credential_pause"
 EMBER_CREDENTIAL_PAUSE_LOCK_KEY_PREFIX = "copilot_credential_pause_lock"
 EMBER_CREDENTIAL_RESPONSE_KEY_PREFIX = "copilot_credential_response"
+EMBER_ONE_TIME_CODE_FAILURE_KEY_PREFIX = "copilot_one_time_code_failure"
 
 
 def credential_response_cache_key(organization_id: str, chat_id: str, turn_id: str) -> str:
@@ -101,6 +115,10 @@ def credential_response_cache_key(organization_id: str, chat_id: str, turn_id: s
 
 def credential_pause_active_key(organization_id: str, chat_id: str, turn_id: str) -> str:
     return f"{EMBER_CREDENTIAL_PAUSE_KEY_PREFIX}:{organization_id}:{chat_id}:{turn_id}"
+
+
+def _one_time_code_failure_key(organization_id: str, chat_id: str, turn_id: str) -> str:
+    return f"{EMBER_ONE_TIME_CODE_FAILURE_KEY_PREFIX}:{organization_id}:{chat_id}:{turn_id}"
 
 
 def _credential_pause_lock_key(organization_id: str, chat_id: str, turn_id: str) -> str:
@@ -191,6 +209,19 @@ class SiteAnswer:
         }
 
 
+@dataclass(frozen=True)
+class OneTimeCodeChallenge:
+    """The code field a fill probe saw once in the chat's browser, bound so a card's code reaches only that field."""
+
+    credential_id: str
+    browser_session_id: str
+    origin: str
+    document_id: str
+    selector: str
+    fingerprint: dict[str, str]
+    submit_selector: str | None = None
+
+
 @dataclass
 class _ActivePauseRecord:
     resume_token: str
@@ -205,6 +236,9 @@ class _ActivePauseRecord:
     generated_credential_id: str | None = None
     site_url: str | None = None
     site_question: SiteQuestion | None = None
+    one_time_code: OneTimeCodeChallenge | None = None
+    update_credential_id: str | None = None
+    update_reason: str | None = None
 
     def live_until(self) -> datetime | None:
         if self.status == "pending":
@@ -252,6 +286,9 @@ def _encode_record(record: _ActivePauseRecord) -> str:
                 if record.site_question is not None
                 else None
             ),
+            "one_time_code": asdict(record.one_time_code) if record.one_time_code is not None else None,
+            "update_credential_id": record.update_credential_id,
+            "update_reason": record.update_reason,
         }
     )
 
@@ -267,6 +304,9 @@ def _encode_active_pause(
     registration: EmberCredentialRegistration | None = None,
     site_url: str | None = None,
     site_question: SiteQuestion | None = None,
+    one_time_code: OneTimeCodeChallenge | None = None,
+    update_credential_id: str | None = None,
+    update_reason: str | None = None,
 ) -> str:
     return _encode_record(
         _ActivePauseRecord(
@@ -279,6 +319,9 @@ def _encode_active_pause(
             registration=registration,
             site_url=site_url,
             site_question=site_question,
+            one_time_code=one_time_code,
+            update_credential_id=update_credential_id,
+            update_reason=update_reason,
         )
     )
 
@@ -328,6 +371,32 @@ def _decode_site_question(data: Any) -> SiteQuestion | None:
     )
 
 
+def _decode_one_time_code(data: Any) -> OneTimeCodeChallenge | None:
+    if not isinstance(data, dict):
+        return None
+    fingerprint = data.get("fingerprint")
+    submit_selector = data.get("submit_selector")
+    keys = ("credential_id", "browser_session_id", "origin", "document_id", "selector")
+    texts = [text for key in keys if isinstance(text := data.get(key), str) and text]
+    if (
+        len(texts) != len(keys)
+        or not isinstance(fingerprint, dict)
+        or not all(isinstance(key, str) and isinstance(value, str) for key, value in fingerprint.items())
+        or not (submit_selector is None or isinstance(submit_selector, str))
+    ):
+        return None
+    credential_id, browser_session_id, origin, document_id, selector = texts
+    return OneTimeCodeChallenge(
+        credential_id=credential_id,
+        browser_session_id=browser_session_id,
+        origin=origin,
+        document_id=document_id,
+        selector=selector,
+        fingerprint=fingerprint,
+        submit_selector=submit_selector,
+    )
+
+
 def _decode_datetime(raw: Any) -> datetime | None:
     try:
         return datetime.fromisoformat(raw) if isinstance(raw, str) else None
@@ -363,6 +432,8 @@ def _decode_active_pause(raw: Any) -> _ActivePauseRecord | None:
     claim_id = data.get("claim_id")
     generated_credential_id = data.get("generated_credential_id")
     site_url = data.get("site_url")
+    update_credential_id = data.get("update_credential_id")
+    update_reason = data.get("update_reason")
     return _ActivePauseRecord(
         resume_token=token,
         status=record_status,
@@ -376,6 +447,9 @@ def _decode_active_pause(raw: Any) -> _ActivePauseRecord | None:
         generated_credential_id=generated_credential_id if isinstance(generated_credential_id, str) else None,
         site_url=site_url if isinstance(site_url, str) else None,
         site_question=_decode_site_question(data.get("site_question")),
+        one_time_code=_decode_one_time_code(data.get("one_time_code")),
+        update_credential_id=update_credential_id if isinstance(update_credential_id, str) else None,
+        update_reason=update_reason if isinstance(update_reason, str) else None,
     )
 
 
@@ -548,6 +622,11 @@ async def resolve_credential_pause(
     await _record_turn_resumed(organization_id, workflow_copilot_chat_id, turn_id)
     async with cache.get_lock(lock_key):
         record = _validate_pending_pause(_decode_active_pause(await cache.get(active_key)), resume_token)
+        if action == "connected" and record.update_credential_id not in (None, credential_id):
+            raise CredentialPauseRejection(
+                status_code=HTTPStatus.CONFLICT,
+                detail="This credential card is about a different login",
+            )
         site_answer = None
         if declined_site:
             question = _bound_site_question(record, credential_id)
@@ -606,6 +685,73 @@ async def credential_pause_site_url(
         resume_token,
     )
     return record.site_url
+
+
+async def email_setup_card_credential_id(
+    cache: BaseCache, *, organization_id: str, workflow_copilot_chat_id: str, turn_id: str, resume_token: str
+) -> str:
+    """The login a pending email-setup card names."""
+    record = _validate_pending_pause(
+        _decode_active_pause(
+            await cache.get(credential_pause_active_key(organization_id, workflow_copilot_chat_id, turn_id))
+        ),
+        resume_token,
+    )
+    if record.update_reason != CREDENTIAL_EMAIL_SETUP_REASON or record.update_credential_id is None:
+        raise CredentialPauseRejection(
+            status_code=HTTPStatus.CONFLICT,
+            detail="This credential card does not set up email codes",
+        )
+    return record.update_credential_id
+
+
+def _saved_code_method(
+    credential: Credential, has_seed: bool
+) -> Literal["authenticator", "email", "text", "none", "unknown"]:
+    if has_seed or credential.totp_type == TotpType.AUTHENTICATOR:
+        return "authenticator"
+    if credential.totp_type == TotpType.EMAIL:
+        return "email"
+    if credential.totp_type == TotpType.TEXT:
+        return "text"
+    return "none" if credential.totp_type == TotpType.NONE and not credential.totp_identifier else "unknown"
+
+
+async def read_managed_address_setup(
+    organization_id: str, credential_id: str
+) -> tuple[ManagedAddressSetup, Credential | None]:
+    """Read a saved login's Skyvern-address setup for the current requester, with the login when they may use it."""
+    credential: Credential | None = None
+    try:
+        app.AGENT_FUNCTION.forget_authorization_decisions()
+        rows = await load_credentials(organization_id, credential_ids=[credential_id])
+        row = next((item for item in rows if item.credential_id == credential_id), None)
+        if row is None or row.credential_type != CredentialType.PASSWORD:
+            return ManagedAddressSetup(status="unavailable", reason="login_not_accessible"), None
+        principal = get_request_principal()
+        await app.AGENT_FUNCTION.enforce_credential_use(
+            organization_id, credential_id, principal=principal, propagate_lookup_errors=True
+        )
+        credential = row
+        vault_type = credential.vault_type or CredentialVaultType.BITWARDEN
+        if vault_type in READ_ONLY_VAULT_NAMES:
+            # The live vault item can hold an authenticator secret that this row does not show.
+            return ManagedAddressSetup(status="unavailable", reason="login_read_only"), credential
+        has_seed = credential.has_totp_seed
+        if has_seed is None:
+            vault_service = app.CREDENTIAL_VAULT_SERVICES.get(vault_type)
+            if vault_service is None:
+                return ManagedAddressSetup(status="unavailable", reason="check_failed"), credential
+            item = await vault_service.get_credential_item(credential)
+            has_seed = isinstance(item.credential, PasswordCredential) and bool(item.credential.totp)
+        setup = await app.AGENT_FUNCTION.managed_address_setup(principal, credential, has_seed)
+        return setup.model_copy(update={"code_method": _saved_code_method(credential, has_seed)}), credential
+    except PermissionError:
+        return ManagedAddressSetup(status="unavailable", reason="login_not_accessible"), None
+    except Exception as exc:
+        # The error text can carry the address, so only its type is logged.
+        LOG.warning("ember_credential_email_setup_check_failed", credential_id=credential_id, error=type(exc).__name__)
+        return ManagedAddressSetup(status="unavailable", reason="check_failed"), credential
 
 
 def _site_question_for(
@@ -770,23 +916,42 @@ class SignedInProfile:
     cookie_count: int
 
 
+@dataclass(frozen=True)
+class OneTimeCodeSubmitted:
+    """What the route saw after it entered the user's code; never the code."""
+
+    origin: str
+    submit_dispatched: bool
+
+
+OneTimeCodeFailure = Literal["not_accepted", "not_submitted", "not_entered", "expired", "unknown"]
+
+
+CredentialResponseAction = Literal["connected", "skip", "signed_in", "code_submitted"]
+
+
 @dataclass
 class CredentialPauseResolution:
-    action: Literal["connected", "skip", "signed_in"]
+    action: CredentialResponseAction
     credential: Credential | None = None
     signed_in: SignedInProfile | None = None
     generated: bool = False
     site_answer: SiteAnswer | None = None
+    code_submitted: OneTimeCodeSubmitted | None = None
+    email_setup: ManagedAddressSetup | None = None
 
 
 def encode_credential_response(
-    action: Literal["connected", "skip", "signed_in"],
+    action: CredentialResponseAction,
     credential_id: str | None,
     resume_token: str,
     signed_in: SignedInProfile | None = None,
     site_answer: SiteAnswer | None = None,
+    code_submitted: OneTimeCodeSubmitted | None = None,
 ) -> str:
     payload: dict[str, Any] = {"action": action, "credential_id": credential_id, "resume_token": resume_token}
+    if code_submitted is not None:
+        payload["code_submitted"] = asdict(code_submitted)
     if site_answer is not None:
         payload["site_answer"] = {
             "action": site_answer.action,
@@ -837,12 +1002,22 @@ def _decode_site_answer(data: Any) -> SiteAnswer | None:
     )
 
 
+def _decode_code_submitted(data: Any) -> OneTimeCodeSubmitted | None:
+    if not isinstance(data, dict):
+        return None
+    origin, dispatched = data.get("origin"), data.get("submit_dispatched")
+    if not isinstance(origin, str) or not isinstance(dispatched, bool):
+        return None
+    return OneTimeCodeSubmitted(origin=origin, submit_dispatched=dispatched)
+
+
 class _CredentialResponse(NamedTuple):
     action: str
     credential_id: str | None
     resume_token: str | None
     signed_in: SignedInProfile | None
     site_answer: SiteAnswer | None
+    code_submitted: OneTimeCodeSubmitted | None
 
 
 def _decode_credential_response(raw: Any) -> _CredentialResponse | None:
@@ -850,7 +1025,7 @@ def _decode_credential_response(raw: Any) -> _CredentialResponse | None:
         data = json.loads(raw)
     except (TypeError, ValueError):
         return None
-    if not isinstance(data, dict) or data.get("action") not in ("connected", "skip", "signed_in"):
+    if not isinstance(data, dict) or data.get("action") not in ("connected", "skip", "signed_in", "code_submitted"):
         return None
     credential_id = data.get("credential_id")
     resume_token = data.get("resume_token")
@@ -860,6 +1035,7 @@ def _decode_credential_response(raw: Any) -> _CredentialResponse | None:
         resume_token=resume_token if isinstance(resume_token, str) else None,
         signed_in=_decode_signed_in(data.get("signed_in")),
         site_answer=_decode_site_answer(data.get("site_answer")),
+        code_submitted=_decode_code_submitted(data.get("code_submitted")),
     )
 
 
@@ -979,6 +1155,138 @@ async def finish_manual_sign_in(
             ex=ttl,
         )
         return True
+
+
+@dataclass(frozen=True)
+class OneTimeCodeClaim:
+    claim_id: str
+    challenge: OneTimeCodeChallenge
+    deadline: datetime
+
+
+async def one_time_code_challenge(
+    cache: BaseCache,
+    *,
+    organization_id: str,
+    workflow_copilot_chat_id: str,
+    turn_id: str,
+    resume_token: str,
+) -> OneTimeCodeChallenge:
+    """Read the code field a pending card offers without claiming it."""
+    active_key = credential_pause_active_key(organization_id, workflow_copilot_chat_id, turn_id)
+    record = _validate_pending_pause(_decode_active_pause(await cache.get(active_key)), resume_token)
+    if record.one_time_code is None:
+        raise _no_one_time_code_offer()
+    return record.one_time_code
+
+
+def _no_one_time_code_offer() -> CredentialPauseRejection:
+    return CredentialPauseRejection(
+        status_code=HTTPStatus.CONFLICT, detail="This credential card does not offer entering a one-time code"
+    )
+
+
+async def claim_one_time_code(
+    cache: BaseCache,
+    *,
+    organization_id: str,
+    workflow_copilot_chat_id: str,
+    turn_id: str,
+    resume_token: str,
+) -> OneTimeCodeClaim:
+    """Spend the card's one code entry and reserve the pause while the code is entered outside the lock."""
+    active_key = credential_pause_active_key(organization_id, workflow_copilot_chat_id, turn_id)
+    async with cache.get_lock(_credential_pause_lock_key(organization_id, workflow_copilot_chat_id, turn_id)):
+        record = _validate_pending_pause(_decode_active_pause(await cache.get(active_key)), resume_token)
+        challenge = record.one_time_code
+        if challenge is None:
+            raise _no_one_time_code_offer()
+        claim_id = secrets.token_hex(16)
+        deadline = datetime.now(UTC) + timedelta(seconds=MANUAL_SIGN_IN_CLAIM_SECONDS)
+        card = record.card.model_copy(update={"one_time_code_offer": False}) if record.card is not None else None
+        claimed = replace(
+            record, status="resolving", claim_id=claim_id, claim_deadline=deadline, one_time_code=None, card=card
+        )
+        ttl = _longest_credential_pause_record_ttl()
+        # Until the entry reports back, a turn stopped in the middle of it must assume the code was typed.
+        await cache.set(
+            _one_time_code_failure_key(organization_id, workflow_copilot_chat_id, turn_id), "unknown", ex=ttl
+        )
+        await cache.set(active_key, _encode_record(claimed), ex=ttl)
+        return OneTimeCodeClaim(claim_id=claim_id, challenge=challenge, deadline=deadline)
+
+
+async def one_time_code_claim_live(
+    cache: BaseCache, *, organization_id: str, workflow_copilot_chat_id: str, turn_id: str, claim: OneTimeCodeClaim
+) -> bool:
+    record = _decode_active_pause(
+        await cache.get(credential_pause_active_key(organization_id, workflow_copilot_chat_id, turn_id))
+    )
+    return (
+        record is not None
+        and record.status == "resolving"
+        and record.claim_id == claim.claim_id
+        and datetime.now(UTC) < claim.deadline
+    )
+
+
+async def finish_one_time_code(
+    cache: BaseCache,
+    *,
+    organization_id: str,
+    workflow_copilot_chat_id: str,
+    turn_id: str,
+    claim: OneTimeCodeClaim,
+    outcome: OneTimeCodeSubmitted | OneTimeCodeFailure,
+) -> bool:
+    """Resume the turn after a submitted code, else reopen the card for signing in; False: the claim was lost."""
+    active_key = credential_pause_active_key(organization_id, workflow_copilot_chat_id, turn_id)
+    if isinstance(outcome, OneTimeCodeSubmitted):
+        await _record_turn_resumed(organization_id, workflow_copilot_chat_id, turn_id)
+    async with cache.get_lock(_credential_pause_lock_key(organization_id, workflow_copilot_chat_id, turn_id)):
+        record = _decode_active_pause(await cache.get(active_key))
+        if record is None or record.status != "resolving" or record.claim_id != claim.claim_id:
+            return False
+        ttl = _longest_credential_pause_record_ttl()
+        if not isinstance(outcome, OneTimeCodeSubmitted):
+            # Kept apart from the record, which whatever closes the card later overwrites.
+            await cache.set(
+                _one_time_code_failure_key(organization_id, workflow_copilot_chat_id, turn_id), outcome, ex=ttl
+            )
+            reopened = replace(record, status="pending", claim_id=None, claim_deadline=None)
+            ended = datetime.now(UTC) >= record.expires_at
+            await cache.set(
+                active_key,
+                _encode_active_pause(record.resume_token, record.expires_at, consumed=True)
+                if ended
+                else _encode_record(reopened),
+                ex=ttl,
+            )
+            return True
+        # The waiter reads the response first, so it is written before the record stops reading as live.
+        await cache.set(
+            credential_response_cache_key(organization_id, workflow_copilot_chat_id, turn_id),
+            encode_credential_response("code_submitted", None, record.resume_token, code_submitted=outcome),
+            ex=ttl,
+        )
+        await cache.set(active_key, _encode_active_pause(record.resume_token, record.expires_at, consumed=True), ex=ttl)
+        return True
+
+
+async def one_time_code_failure(ctx: EmberContext) -> OneTimeCodeFailure | None:
+    """How this turn's code entry failed, "unknown" from the claim on; a submitted code is told by the resolution."""
+    cache = app.AGENT_FUNCTION.ember_credential_pause_cache(ctx.turn_id or "")
+    if cache is None:
+        return None
+    try:
+        raw = await cache.get(
+            _one_time_code_failure_key(ctx.organization_id, ctx.workflow_copilot_chat_id or "", ctx.turn_id or "")
+        )
+    except Exception:
+        # Read as no entry, a code that was typed would never reach the scrubber.
+        LOG.warning("Failed to read how a one-time code entry ended", exc_info=True)
+        return "unknown"
+    return next((failure for failure in get_args(OneTimeCodeFailure) if failure == raw), None)
 
 
 @dataclass(frozen=True)
@@ -1251,7 +1559,12 @@ CARD_CLOSED_BY_MESSAGE_TEXT = "The credential card closed because the user sent 
 
 
 async def _try_resolve_credential_response(
-    response_key: str, organization_id: str, resume_token: str, *, cache: BaseCache
+    response_key: str,
+    organization_id: str,
+    resume_token: str,
+    *,
+    cache: BaseCache,
+    keep_missing_login: bool = False,
 ) -> CredentialPauseResolution | None | Literal["pending"]:
     raw = await cache.get(response_key)
     if not raw:
@@ -1267,12 +1580,17 @@ async def _try_resolve_credential_response(
     if decoded.action == "signed_in":
         signed_in = decoded.signed_in
         return CredentialPauseResolution(action="signed_in", signed_in=signed_in) if signed_in else None
+    if decoded.action == "code_submitted":
+        submitted = decoded.code_submitted
+        return CredentialPauseResolution(action="code_submitted", code_submitted=submitted) if submitted else None
     if not decoded.credential_id:
         return None
     existing = await load_credentials(organization_id, credential_ids=[decoded.credential_id])
-    if not existing:
+    if not existing and not keep_missing_login:
         return None
-    return CredentialPauseResolution(action="connected", credential=existing[0], site_answer=decoded.site_answer)
+    return CredentialPauseResolution(
+        action="connected", credential=existing[0] if existing else None, site_answer=decoded.site_answer
+    )
 
 
 async def _wait_for_credential_response(
@@ -1284,11 +1602,14 @@ async def _wait_for_credential_response(
     *,
     cache: BaseCache,
     watch_steer: bool = True,
+    keep_missing_login: bool = False,
 ) -> CredentialPauseResolution | None | Literal["disconnected", "user_message"]:
     recovery_enabled = _credential_recovery_enabled(ctx)
     # Check once before the sleep loop so a card response posted in the brief
     # window before the first poll doesn't cost a full extra poll interval.
-    first = await _try_resolve_credential_response(response_key, ctx.organization_id, resume_token, cache=cache)
+    first = await _try_resolve_credential_response(
+        response_key, ctx.organization_id, resume_token, cache=cache, keep_missing_login=keep_missing_login
+    )
     if first != "pending":
         return first
 
@@ -1304,7 +1625,9 @@ async def _wait_for_credential_response(
         # Resolve before checking disconnect: an already-posted response must win
         # over a disconnect that happened after the POST (e.g. connect-then-refresh),
         # not get discarded as a timeout.
-        resolved = await _try_resolve_credential_response(response_key, ctx.organization_id, resume_token, cache=cache)
+        resolved = await _try_resolve_credential_response(
+            response_key, ctx.organization_id, resume_token, cache=cache, keep_missing_login=keep_missing_login
+        )
         if resolved != "pending":
             return resolved
         if watch_steer:
@@ -1381,6 +1704,7 @@ async def _run_credential_pause(
     registration: EmberCredentialRegistration | None = None,
     lead_credential_id: str | None = None,
     suggested_credential_id: str | None = None,
+    one_time_code: OneTimeCodeChallenge | None = None,
 ) -> CredentialPauseResolution | None:
     """Send the credential card and wait for the user's decision.
 
@@ -1390,9 +1714,13 @@ async def _run_credential_pause(
     Recovery-capable clients restore the same active card through chat history.
     """
     update_ask = update_credential_id is not None
+    email_setup_ask = update_ask and reason == CREDENTIAL_EMAIL_SETUP_REASON
     ctx.credential_registration_outcome = None
     if not credential_pause_transport_ready(ctx, ember_config):
         return None
+    if email_setup_ask:
+        # Setting up an address can outlast the tab, so this card opens and waits even while the page is reloading.
+        ctx.credential_recovery_armed = True
     policy = ctx.request_policy
     if isinstance(policy, RequestPolicy) and policy.raw_secret_redacted_draft:
         login_page_urls = raw_secret_card_urls(policy, login_page_urls)
@@ -1407,10 +1735,14 @@ async def _run_credential_pause(
 
     def settle(outcome: str, site_answer: SiteAnswer | None = None) -> None:
         LOG.info("ember_credential_pause_settled", outcome=outcome, update_ask=update_ask)
-        # An update card asks to fix a credential already chosen, so the turn keeps its pick card's state
-        # unless the user signed in themselves, which answers the turn's ask the way a pick card does.
+        # An update card asks to fix a credential already chosen, so the turn keeps its pick card's state unless the
+        # user signed in themselves or chose the login on an email-setup card, which answer the turn's ask too.
         # Outcome and anchor change together, so a card cancelled mid-wait leaves the earlier card's receipt intact.
-        if update_ask and outcome != "signed_in":
+        if (
+            update_ask
+            and outcome not in ("signed_in", "code_submitted")
+            and not (email_setup_ask and outcome == "connected")
+        ):
             return
         ctx.credential_pause_outcome = outcome
         ctx.credential_pause_anchor_tool_call_id = anchor_tool_call_id
@@ -1505,6 +1837,18 @@ async def _run_credential_pause(
     resume_token = _new_resume_token()
     expires_at = now + timedelta(seconds=timeout_seconds)
     manual_sign_in = None if registration else _manual_sign_in_offer(ctx, login_page_urls)
+    # Entering a code is offered beside signing in yourself, on the same browser, so the way through stays open.
+    one_time_code = (
+        one_time_code
+        if one_time_code is not None
+        and update_ask
+        and reason == "credential_missing_totp"
+        and manual_sign_in is not None
+        and one_time_code.browser_session_id == manual_sign_in.browser_session_id
+        and one_time_code.credential_id == update_credential_id
+        and same_release_scope(one_time_code.origin, login_page_urls[0])
+        else None
+    )
     if manual_sign_in is not None or registration is not None:
         # Signing in or saving a generated credential can outlast the tab, so the card must survive a reload.
         ctx.credential_recovery_armed = True
@@ -1533,6 +1877,8 @@ async def _run_credential_pause(
         else None,
         registration=registration,
         site_question=lead[0] if lead else None,
+        one_time_code_offer=one_time_code is not None,
+        one_time_code_origin=one_time_code.origin if one_time_code is not None else None,
         timestamp=now,
     )
     await cache.set(
@@ -1546,6 +1892,9 @@ async def _run_credential_pause(
             registration=registration,
             site_url=site_url,
             site_question=lead[1] if lead else None,
+            one_time_code=one_time_code,
+            update_credential_id=update_credential_id,
+            update_reason=reason if update_ask else None,
         ),
         ex=_longest_credential_pause_record_ttl()
         if manual_sign_in or registration
@@ -1568,7 +1917,9 @@ async def _run_credential_pause(
         # given up -- will never read. Rescue it if it raced in.
         lock_key = _credential_pause_lock_key(organization_id, chat_id, turn_id)
         async with cache.get_lock(lock_key):
-            raced_in = await _try_resolve_credential_response(response_key, organization_id, resume_token, cache=cache)
+            raced_in = await _try_resolve_credential_response(
+                response_key, organization_id, resume_token, cache=cache, keep_missing_login=email_setup_ask
+            )
             if isinstance(raced_in, CredentialPauseResolution):
                 return raced_in
             active_key = credential_pause_active_key(organization_id, chat_id, turn_id)
@@ -1649,6 +2000,7 @@ async def _run_credential_pause(
                     resume_token=resume_token,
                     cache=cache,
                     watch_steer=not message_waiting,
+                    keep_missing_login=email_setup_ask,
                 )
                 if waited is not None and waited != "user_message":
                     resolution = None if isinstance(waited, str) else waited
@@ -1726,7 +2078,37 @@ async def _run_credential_pause(
         await answered("signed_in", signed_in=resolution.signed_in)
         return resolution
 
+    if resolution.action == "code_submitted":
+        if resolution.code_submitted is None:
+            settle("timeout")
+            return None
+        ctx.credential_pause_used = True
+        settle("code_submitted")
+        await answered("code_submitted")
+        return resolution
+
     credential = resolution.credential
+    if (
+        email_setup_ask
+        and update_credential_id is not None
+        and (credential is None or credential.credential_id == update_credential_id)
+    ):
+        setup = ManagedAddressSetup(status="unavailable", reason="login_not_accessible")
+        if credential is not None:
+            # Access can be lost while the card is open, so the choice is recorded only from this read.
+            setup, credential = await read_managed_address_setup(organization_id, update_credential_id)
+        if credential is None or not isinstance(policy, RequestPolicy):
+            await answered("not_admitted")
+            return replace(resolution, credential=None, email_setup=setup)
+        policy.choose_credential(credential)
+        policy.current_turn_named_credential_ids = {credential.credential_id}
+        policy.credential_pause_connected_credential_ids.add(credential.credential_id)
+        ctx.credential_pause_connected_credential_id = credential.credential_id
+        # The run-derived ask must not raise a pick card for a turn whose login the user just chose.
+        ctx.credential_pause_used = True
+        settle("connected")
+        await answered("connected", credential)
+        return replace(resolution, credential=credential, email_setup=setup)
     if credential is None:
         settle("timeout")
         return None
@@ -1790,19 +2172,22 @@ async def request_credential_pause(
     stream: EventSourceStream,
     ember_config: EmberConfig,
     update_credential_id: str | None = None,
-    update_reason: Literal["credential_missing_totp", "credential_rejected_by_site"] = "credential_missing_totp",
+    update_reason: Literal[
+        "credential_missing_totp", "credential_rejected_by_site", "credential_email_setup"
+    ] = "credential_missing_totp",
     admit_connected: Callable[[Credential], Awaitable[bool]] | None = None,
     anchor_tool_call_id: str | None = None,
     registration: EmberCredentialRegistration | None = None,
     lead_credential_id: str | None = None,
     suggested_credential_id: str | None = None,
+    one_time_code: OneTimeCodeChallenge | None = None,
 ) -> CredentialPauseResolution | None:
     """Raise the card from the model's own ``request_credential`` call and wait, inline, for the
     answer, so tool calls the model issued alongside it can await ``credential_pause_settled``."""
     arm_credential_pause_gate(ctx)
     ctx.credential_ask_in_flight = True
     update_ask = update_credential_id is not None
-    if update_ask:
+    if update_ask and update_reason != CREDENTIAL_EMAIL_SETUP_REASON:
         ctx.credential_totp_update_asked = True
     try:
         return await _run_credential_pause(
@@ -1822,6 +2207,7 @@ async def request_credential_pause(
             registration=None if update_ask else registration,
             lead_credential_id=lead_credential_id,
             suggested_credential_id=None if update_ask or registration else suggested_credential_id,
+            one_time_code=one_time_code if update_ask else None,
         )
     finally:
         ctx.credential_ask_in_flight = False

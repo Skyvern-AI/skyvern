@@ -50,7 +50,9 @@ from skyvern.forge import app
 from skyvern.forge.sdk.agents.skills import (
     EVERYONE_SKILL_LABEL,
     LOAD_SKILL_TOOL_NAME,
+    READ_SKILL_RESOURCE_DESCRIPTION,
     READ_SKILL_RESOURCE_TOOL_NAME,
+    SKILL_LIST_HEADER,
     SKILL_TOOL_NAMES,
     SkillLoadResult,
     SkillReadResult,
@@ -65,6 +67,9 @@ from skyvern.forge.sdk.api.llm.prompt_cache_envelope import CacheableSystemInstr
 from skyvern.forge.sdk.artifact.models import ArtifactType
 from skyvern.forge.sdk.core import skyvern_context
 from skyvern.forge.sdk.core.http_request_authorization import CALL_REDIRECT_POLICY, with_call_redirect_policy
+from skyvern.forge.sdk.db import unstored_run_texts
+from skyvern.forge.sdk.employees.prompt import EmployeePrompt
+from skyvern.forge.sdk.employees.questions import ANSWER, AskFirst
 from skyvern.forge.sdk.executor.run_liveness import run_write_authority
 from skyvern.forge.sdk.integrations.account_fit import block_fit, block_needs, connection_fit
 from skyvern.forge.sdk.integrations.catalog import IntegrationAction, IntegrationEntry, action_released
@@ -75,6 +80,7 @@ from skyvern.forge.sdk.integrations.connected_accounts import (
     settable_connected_account_fields,
 )
 from skyvern.forge.sdk.models import Step, StepStatus
+from skyvern.forge.sdk.schemas.employees import EmployeeEntry, StoredQuestion
 from skyvern.forge.sdk.schemas.files import FileInfo
 from skyvern.forge.sdk.schemas.tasks import Task, TaskStatus
 from skyvern.forge.sdk.schemas.workflow_runs import AgentStepToolCall, WorkflowRunBlock
@@ -96,13 +102,14 @@ from skyvern.forge.sdk.workflow.models.agent_step_data_flow import (
     unchecked_refusal,
 )
 from skyvern.forge.sdk.workflow.models.agent_step_tools import (
+    BROWSER_TASK_DATA_SCHEMA_DESCRIPTION,
+    CATALOG_ACCOUNT_ARGUMENT,
     CATALOG_ACTION_TOOLS,
     DEDICATED_BLOCK_TOOLS,
     FAIL_DESCRIPTION,
     FAIL_ERROR_CODE_DESCRIPTION,
     FILES_DESCRIPTION,
     FINISH_DESCRIPTION,
-    READ_SKILL_RESOURCE_DESCRIPTION,
     RUN_BLOCK_TYPES,
     RUN_TOOL_DESCRIPTIONS,
     SAVED_BLOCK_ONLY_TOOLS,
@@ -146,6 +153,7 @@ from skyvern.schemas.workflows import (
     BlockStatus,
     BlockType,
     IntegrationActionBlockYAML,
+    TaskBlockYAML,
     WaitBlockYAML,
     require_wait_sec_range,
 )
@@ -154,6 +162,7 @@ from skyvern.utils.secret_redaction import redact_secrets_from_text
 from skyvern.webeye.actions.action_types import ActionType
 from skyvern.webeye.actions.actions import Action, GotoUrlAction, UploadFileAction, reasoning_is_turn_scoped
 from skyvern.webeye.actions.handler import single_target_click
+from skyvern.webeye.typed_logins import begin_block
 
 if TYPE_CHECKING:
     from skyvern.core.script_generations.script_skyvern_page import ScriptSkyvernPage
@@ -167,7 +176,7 @@ _MAX_TRAIL_BYTES = 512 * 1024
 _TRAIL_WRITE_SECONDS = 2
 _PAGE_TITLE_SECONDS = 2
 _MASK = "*****"
-_Fact = str | list[dict[str, str]]
+_Fact = str | list[dict[str, str]] | dict[str, str | int]
 # Characters that render as nothing and that json.dumps(ensure_ascii=False) leaves raw; written as the escape
 # ensure_ascii would give, so hidden page text stays visible to the model.
 _INVISIBLE_ESCAPES = {
@@ -199,7 +208,6 @@ _FAIL_SCHEMA: dict[str, Any] = {
     "required": ["reason"],
     "additionalProperties": False,
 }
-_SKILL_LIST_HEADER = "load_skill(name) returns a skill's instructions and file list."
 _HIDDEN_SKILL_ARGUMENTS = json.dumps({"name": EVERYONE_SKILL_LABEL})
 
 
@@ -225,8 +233,6 @@ class _RunState:
     credential_keys: list[str]
     ignore_workflow_system_prompt: bool
     connected_accounts: list[OrgConnection] = field(default_factory=list)
-    # The owner has a Nango Gmail account, which only a saved block can use (ADR 0033 point 8).
-    saved_block_gmail: bool = False
     # Catalog actions offered as tools, by tool name, each with the accounts that may run it.
     actions: dict[str, tuple[IntegrationEntry, IntegrationAction, list[OrgConnection]]] = field(default_factory=dict)
     workflow_system_prompt: str | None = None
@@ -275,6 +281,8 @@ class _RunState:
     private_files: bool = False
     approved_destinations: dict[str, AgentStepApprovedDestinations] | None = None
     opted_in: bool = False
+    # Which steps of an employee wait for a person's yes. None for every other agent.
+    ask_first: AskFirst | None = None
 
     @property
     def ending(self) -> Literal["finish", "fail"] | None:
@@ -400,6 +408,9 @@ def _in_turn(
     describe: Callable[[JsonValue], tuple[BlockType | None, JsonValue]] | None = None,
 ) -> Callable[[ToolContext[Any], str], Awaitable[str]]:
     async def ordered(ctx: ToolContext[Any], arguments: str) -> str:
+        line = None
+        if state.ask_first is not None:
+            arguments, line = state.ask_first.take(ctx.tool_name, arguments)
         call_id = ctx.tool_call_id
         async with state.turn:
             await state.turn.wait_for(lambda: call_id not in state.call_order or state.call_order[0] == call_id)
@@ -467,6 +478,16 @@ def _in_turn(
                     state.data_flow_refused += 1
                     status = BlockStatus.skipped
                     return refusal
+                if state.ask_first is not None and (stopped := state.ask_first.stops(ctx.tool_name, arguments, line)):
+                    LOG.info(
+                        "agent_step.ask_first.stopped",
+                        tool=ctx.tool_name,
+                        workflow_run_id=state.workflow_run_id,
+                        workflow_run_block_id=state.workflow_run_block_id,
+                        organization_id=state.organization_id,
+                    )
+                    status = BlockStatus.skipped
+                    return stopped
                 policy = CALL_REDIRECT_POLICY.set(
                     with_call_redirect_policy(_judged_hops(state, *hop_allowed) if hop_allowed else None)
                 )
@@ -582,7 +603,7 @@ def _stored_view(state: _RunState, data: JsonValue) -> JsonValue:
     system_prompt = data.get("system_prompt")
     if isinstance(system_prompt, str):
         data["system_prompt"] = system_prompt.replace(
-            skill_list, "\n".join([_SKILL_LIST_HEADER, *session.public_catalog_lines()])
+            skill_list, "\n".join([SKILL_LIST_HEADER, *session.public_catalog_lines()])
         )
     items = [
         item
@@ -637,6 +658,8 @@ def _record_call(
         key: _scrubbed(state, fact)
         if isinstance(fact, str)
         else [{k: _scrubbed(state, v) for k, v in row.items()} for row in fact]
+        if isinstance(fact, list)
+        else fact
         for key, fact in (facts or {}).items()
     }
     state.calls.append({**call, "arguments": arguments, **redacted})
@@ -749,6 +772,54 @@ def _ending_tool(
     )
 
 
+def _employees_finish(state: _RunState, ask_first: AskFirst) -> FunctionTool:
+    def record(state: _RunState, answer: dict[str, Any]) -> str:
+        return _record_answer(state, ask_first.stored(answer))
+
+    return _ending_tool("finish", FINISH_DESCRIPTION, ANSWER, state, record)
+
+
+async def _do_approved(
+    state: _RunState, tools: list[FunctionTool], approved: Sequence[StoredQuestion]
+) -> list[EmployeeEntry]:
+    """Do each step that a person has said yes to, at most once, whatever dies, and only while the yes still counts.
+    What came of it is an entry, and this run reads it."""
+    entries = []
+    for question in approved:
+        await _raise_if_run_ended(state)
+        used = await app.DATABASE.employees.use_yes(question, state.workflow_run_id)
+        if used is None:
+            continue
+        if not isinstance(used, EmployeeEntry):
+            done, result = await _call_approved(
+                state, tools, used.tool, json.dumps(used.arguments), f"approved_{question.question_id}"
+            )
+            used = await app.DATABASE.employees.add_step(
+                question, used, state.workflow_run_id, done=done, result=result
+            )
+        entries.append(used)
+    return entries
+
+
+async def _call_approved(
+    state: _RunState, tools: list[FunctionTool], name: str, arguments: str, call_id: str
+) -> tuple[bool, str]:
+    """Whether the step is done, and what the model would have read about its own call."""
+    tool = next((tool for tool in tools if tool.name == name), None)
+    if tool is None:
+        return False, f"There is no tool {name} anymore."
+    before = len(state.trail)
+    context = ToolContext(context=None, tool_name=name, tool_call_id=call_id, tool_arguments=arguments)
+    try:
+        result = await tool.on_invoke_tool(context, arguments)
+    except _RunEnded:
+        raise
+    except Exception as e:
+        return False, f"{type(e).__name__}: {_scrubbed(state, str(e))}"
+    calls = state.trail[before:]
+    return bool(calls) and calls[-1].status == BlockStatus.completed, result
+
+
 def _pseudo_fields(tool: BlockTool) -> set[str]:
     # A real YAML field of the same name wins: http_request has its own `files` dict, which must not become a name list.
     return {"credential", "files"} & set(tool.fields) - set(tool.yaml_class.model_fields)
@@ -758,6 +829,8 @@ def _arguments_schema(tool: BlockTool, state: _RunState) -> dict[str, Any]:
     schema = tool.yaml_class.model_json_schema()
     if tool.yaml_class is WaitBlockYAML:
         require_wait_sec_range(schema)
+    if tool.yaml_class is TaskBlockYAML:
+        schema["properties"]["data_schema"]["description"] = BROWSER_TASK_DATA_SCHEMA_DESCRIPTION
     pseudo = _pseudo_fields(tool)
     params: dict[str, Any] = {
         "type": "object",
@@ -954,7 +1027,9 @@ def _masked_text(report: dict[str, Any], run_context: WorkflowRunContext) -> str
     )
     # A lone surrogate can't be encoded as UTF-8 and would fail the model request, so it stays escaped.
     return redact_secrets_from_text(
-        text.encode("utf-8", "backslashreplace").decode(), run_context.agent_redactable_secret_values()
+        text.encode("utf-8", "backslashreplace").decode(),
+        run_context.agent_redactable_secret_values(),
+        match_after_escapes=True,
     ).translate(_INVISIBLE_ESCAPES)
 
 
@@ -1200,6 +1275,7 @@ async def _run_page(state: _RunState) -> AsyncIterator[ScriptSkyvernPage]:
         step.step_id,
         state.workflow_run_block_id,
     )
+    begin_block(context, task.task_id, BlockType.AGENT_STEP, None, scripted=True)
     try:
         if state.page is not None:
             page, state.page = state.page, None
@@ -1296,28 +1372,17 @@ def _tools(state: _RunState) -> list[FunctionTool]:
 _INTEGRATION_ACTION_TOOL = BlockTool(IntegrationActionBlockYAML, ("integration_id", "action_id", "inputs"))
 
 
-def _withheld_note(withheld: list[str], saved_block_gmail: bool = False) -> str:
+def _withheld_note(withheld: list[str]) -> str:
     """Tells the model which listed tools this run does not offer, and why."""
     catalog = {**CATALOG_ACTION_TOOLS, **SAVED_BLOCK_ONLY_TOOLS}
     withheld = [name for name in withheld if name not in catalog or action_released(catalog[name][1])]
     saved_only = [name for name in withheld if name in SAVED_BLOCK_ONLY_TOOLS]
-    nango_gmail = [
-        name
-        for name in withheld
-        if saved_block_gmail and name in CATALOG_ACTION_TOOLS and CATALOG_ACTION_TOOLS[name][0].id == "gmail"
-    ]
-    others = [name for name in withheld if name not in saved_only and name not in nango_gmail]
+    others = [name for name in withheld if name not in saved_only]
     note = "".join(
         f"\n\n{name} runs only as a saved {entry.name}: {action.name} block placed before or after this step, not "
         "from this step."
         for name in saved_only
         for entry, action in [SAVED_BLOCK_ONLY_TOOLS[name]]
-    )
-    note += "".join(
-        f"\n\n{name} is not available in this run: the run owner's connected Gmail is a Nango account, which only a "
-        f"saved {entry.name}: {action.name} block can use, and no other account has the permission it needs."
-        for name in nango_gmail
-        for entry, action in [CATALOG_ACTION_TOOLS[name]]
     )
     if others:
         note += (
@@ -1354,13 +1419,16 @@ def _action_schema(action: IntegrationAction, accounts: list[OrgConnection], sta
         "type": "object",
         "properties": {
             **properties,
-            "connection_id": {
+            CATALOG_ACCOUNT_ARGUMENT: {
                 "type": "string",
                 "enum": [account.id for account in accounts],
                 "description": f"The id of {_account_choices(accounts, state, action.needs)}",
             },
         },
-        "required": [*(name for name in action.inputs.get("required", []) if name in properties), "connection_id"],
+        "required": [
+            *(name for name in action.inputs.get("required", []) if name in properties),
+            CATALOG_ACCOUNT_ARGUMENT,
+        ],
         "additionalProperties": False,
     }
 
@@ -1375,8 +1443,8 @@ def _action_arguments_error(
 ) -> str | None:
     if not isinstance(written, dict):
         return "arguments must be a JSON object."
-    if written.get("connection_id") not in schema["properties"]["connection_id"]["enum"]:
-        return f"connection_id must be the id of {_account_choices(accounts, state, needs)}."
+    if written.get(CATALOG_ACCOUNT_ARGUMENT) not in schema["properties"][CATALOG_ACCOUNT_ARGUMENT]["enum"]:
+        return f"{CATALOG_ACCOUNT_ARGUMENT} must be the id of {_account_choices(accounts, state, needs)}."
     # An agent's text is never a template, so every value is held to the schema as written.
     errors = sorted(validator.iter_errors(written), key=lambda e: [str(p) for p in e.path])
     if not errors:
@@ -1406,11 +1474,11 @@ def _action_tool(
             report = {"status": "invalid_arguments", "output": None, "error": error, "argument_schema": schema}
             _record_call(state, written, tool=name, status="invalid_arguments")
             return _window(_masked_text(report, state.run_context))
-        inputs = {key: value for key, value in written.items() if key != "connection_id"}
+        inputs = {key: value for key, value in written.items() if key != CATALOG_ACCOUNT_ARGUMENT}
         call = {
             "integration_id": entry.id,
             "action_id": action.id,
-            "connection_id": written["connection_id"],
+            "connection_id": written[CATALOG_ACCOUNT_ARGUMENT],
             "inputs": inputs,
         }
         return await _run_child_block(name, BlockType.INTEGRATION_ACTION, _INTEGRATION_ACTION_TOOL, call, state)
@@ -1601,6 +1669,9 @@ async def _run_child_block(
                 action_facts, finish_reason = await _child_action_facts(state, child_block_id, files, report["status"])
                 facts.update(action_facts)
                 note = {"finish_reason": finish_reason} if finish_reason else {}
+                limit = (report["output"] or {}).get("limit_reached")
+                if limit and report["status"] == BlockStatus.completed:
+                    facts["limit_reached"] = limit
             # Ahead of output, so the window that cuts a long output keeps them.
             report = {"status": report["status"], **facts, **note, **report}
             if (
@@ -1643,7 +1714,8 @@ async def _execute_child(child: Block, written: dict[str, Any], state: _RunState
             browser_session_id=state.browser_session_id,
         )
     output = _without_failure_category(result.output_parameter_value)
-    report = {"status": result.status, "output": output, "error": result.failure_reason}
+    error = unstored_run_texts.whole_reason(result.failure_reason)
+    report = {"status": result.status, "output": output, "error": error}
     return report, result.workflow_run_block_id
 
 
@@ -1740,7 +1812,7 @@ _MAX_PARENT_RUN_HOPS = 2 * WorkflowTriggerBlock.MAX_TRIGGER_DEPTH
 
 
 async def _connected_accounts(organization_id: str | None, workflow_run_id: str) -> list[OrgConnection]:
-    """The active accounts the run's owner may use, Nango ones included although only a saved block can use those."""
+    """The active accounts the run's owner may use."""
     if organization_id is None:
         return []
     workflow_run = await app.DATABASE.workflow_runs.get_workflow_run(
@@ -1796,6 +1868,7 @@ async def run_agent_step(
     browser_session_id: str | None,
     block_row: WorkflowRunBlock,
     error_code_mapping: dict[str, str] | None = None,
+    employee: EmployeePrompt | None = None,
 ) -> BlockResult:
     run_context = block.get_workflow_run_context(workflow_run_id)
     state = _RunState(
@@ -1814,7 +1887,7 @@ async def run_agent_step(
         opted_in=block.allow_open_destinations_after_private_read,
     )
     with contained_effect("agent step data flow", workflow_run_block_id=workflow_run_block_id):
-        state.data_flow_shadow = await app.EXPERIMENTATION_PROVIDER.is_feature_enabled_cached(
+        state.data_flow_shadow = employee is None and await app.EXPERIMENTATION_PROVIDER.is_feature_enabled_cached(
             DATA_FLOW_FLAG, workflow_run_id, properties={"organization_id": organization_id}
         )
         if state.data_flow_shadow and lists_account_read(block.tools):
@@ -1938,6 +2011,10 @@ async def run_agent_step(
         )
         # Only a step that reads an account, by its own tools or through an output, is enforced.
         state.data_flow_enforcing = bool(state.account_read) and state.enforce_flag
+    if employee is not None:
+        # An employee's case is private from the start, so the rule holds in every run of theirs, without the flags.
+        state.data_flow_shadow = state.data_flow_enforcing = state.enforce_flag = True
+        state.private_read = PROMPT
     listed = [name for name in block.tools or () if name in CATALOG_TOOL_NAMES]
     withheld: list[str] = []
     # Saving refuses unknown names, but a stored step keeps a name the catalog later dropped without a legacy entry.
@@ -1947,11 +2024,8 @@ async def run_agent_step(
         _offers(state, name) and settable_connected_account_fields(tool.yaml_class, tool.fields)
         for name, (_, tool) in {**DEDICATED_BLOCK_TOOLS, **RUN_BLOCK_TYPES}.items()
     ):
-        accounts = await _connected_accounts(organization_id, workflow_run_id)
         # Every block tool's connected-account argument chooses from these.
-        state.connected_accounts = [account for account in accounts if account.agent_step_usable]
-        # The owner's Nango accounts are their connected Gmail (own_connected_gmail_connections).
-        state.saved_block_gmail = any(account.provider == "nango" for account in accounts)
+        state.connected_accounts = await _connected_accounts(organization_id, workflow_run_id)
         # A listed block type that reads an account with its other fields at their defaults cannot run without one.
         withheld = [
             name
@@ -1971,27 +2045,36 @@ async def run_agent_step(
     model, run_config = resolve_agent_model(llm_key)
     state.skills = await _skill_session(state)
     if state.skills:
-        state.skill_list = f"{_SKILL_LIST_HEADER}\n{render_skills_catalog(state.skills)}"
-    finish = _ending_tool("finish", FINISH_DESCRIPTION, block.data_schema, state, _record_answer)
+        state.skill_list = f"{SKILL_LIST_HEADER}\n{render_skills_catalog(state.skills)}"
+    finish = (
+        # Not the block's schema: a run that has waited holds an older version of the employee's agent.
+        _employees_finish(state, employee.ask_first)
+        if employee
+        else _ending_tool("finish", FINISH_DESCRIPTION, block.data_schema, state, _record_answer)
+    )
     fail = _ending_tool("fail", *_fail_tool(error_code_mapping), state, _record_failure)
     tools = [*_tools(state), *(_skill_tools(state, state.skills) if state.skills else []), finish, fail]
+    if employee:
+        for tool in tools:
+            tool.params_json_schema = employee.ask_first.with_field(tool.name, tool.params_json_schema)
     run_config = replace(
         run_config,
         tool_not_found_behavior="return_error_to_model",
         tool_error_formatter=_tool_not_found_formatter(state, _run_block_types(state), [tool.name for tool in tools]),
     )
+    now = employee.now if employee else f"Step started at (UTC): {datetime.now(UTC).isoformat(timespec='seconds')}"
     agent = Agent(
         name=block.label,
         # LiteLLM's chat-to-Responses bridge drops the served service tier, which leaves GPT calls unpriced;
         # Cacheable instructions take the model's direct Responses path, which keeps it.
         # web_search needs today's date, which follows the cached prefix and stays fixed for the run.
         instructions=CacheableSystemInstructions(
-            _INSTRUCTIONS,
-            f"\n\nStep started at (UTC): {datetime.now(UTC).isoformat(timespec='seconds')}"
+            employee.instructions if employee else _INSTRUCTIONS,
+            f"\n\n{now}"
             + (f"\n\n{block.workflow_system_prompt}" if block.workflow_system_prompt else "")
             + (f"\n\n{state.skill_list}" if state.skill_list else "")
-            + _withheld_note(withheld, state.saved_block_gmail),
-            cache_namespace=workflow_run_block_id,
+            + _withheld_note(withheld),
+            cache_namespace=employee.employee_id if employee else workflow_run_block_id,
         ),
         tools=tools,
         model=model,
@@ -2035,7 +2118,7 @@ async def run_agent_step(
                 "declared_error_code": error_code,
             }
         return {
-            "output": state.answer,
+            "output": skyvern_context.show_new_account_passwords(state.answer),
             "stop_reason": stop_reason,
             "tool_calls": state.calls,
             "usage": {
@@ -2121,6 +2204,11 @@ async def run_agent_step(
 
     try:
         with model_usage_observer(lambda event: costs.append(event.cost or 0.0)), model_attempt_telemetry_scope():
+            if employee:
+                steps = await _do_approved(state, tools, employee.approved)
+                # Not earlier: from here on, a step under "Ask first" needs a new yes.
+                state.ask_first = employee.ask_first
+                prompt = employee.case(steps)
             result = await Runner.run(
                 agent,
                 prompt,

@@ -1,6 +1,6 @@
 import type { BranchCondition } from "../../../types/workflowTypes";
 
-function getExcelStyleLetter(index: number): string {
+export function getExcelStyleLetter(index: number): string {
   let result = "";
   let num = index;
 
@@ -13,7 +13,7 @@ function getExcelStyleLetter(index: number): string {
 }
 
 export function getConditionLabel(
-  branch: BranchCondition,
+  branch: Pick<BranchCondition, "is_default">,
   index: number,
 ): string {
   const letter = getExcelStyleLetter(index);

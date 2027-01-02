@@ -5,9 +5,9 @@ record, and starlette ships only in the ``local``/``server`` extras, so importin
 it from here would break logging on a core ``pip install skyvern``.
 
 Public surface (imported by ``forge_log``, ``request_logging`` and the copilot
-tracing modules): ``REDACTED``, ``SENSITIVE_HEADERS``, ``SENSITIVE_FIELDS``,
+modules): ``REDACTED``, ``SENSITIVE_FIELDS``,
 ``is_sensitive_key``, ``strip_artifact_url_query``, ``redact_bearer_tokens_in_text``,
-``redact_sensitive_fields``, ``is_proxy_observability_key``,
+``redact_sensitive_fields``, ``llm_response_log_metadata``, ``is_proxy_observability_key``,
 ``register_proxy_observability_renderer`` and ``redact_proxy_observability_value``.
 ``ProxyObservabilityField`` and ``RedactedProxyLogValue`` are defined in
 ``skyvern.schemas.proxy_pinning``.
@@ -19,7 +19,7 @@ import json
 import re
 import typing
 from collections.abc import Mapping
-from urllib.parse import unquote_plus, urlsplit, urlunsplit
+from urllib.parse import quote, unquote_plus, urlsplit, urlunsplit
 
 from pydantic import BaseModel
 
@@ -32,8 +32,8 @@ from skyvern.utils.action_redaction import redact_action_payload_for_log
 
 REDACTED = "****"
 
-# Request headers dropped wholesale from request logs.  proxy-authorization and
-# set-cookie carry credentials too and are classified as such by other modules.
+# Headers that carry a credential: a log field with one of these names is masked.
+# The request log keeps only the headers in ``request_logging._LOGGED_HEADERS``.
 SENSITIVE_HEADERS = {
     "authorization",
     "proxy-authorization",
@@ -107,12 +107,13 @@ _proxy_observability_renderer: typing.Callable[[ProxyObservabilityField, object]
 # Matches a signed artifact-content URL (absolute or path-relative) anywhere in a
 # string and captures everything up to — but excluding — its query, so re.sub can
 # drop the capability params (expiry/kid/sig) while leaving surrounding text and
-# non-artifact URLs untouched. Query runs to the next whitespace/quote/angle bracket.
+# non-artifact URLs untouched. Query runs to the next whitespace/quote/angle bracket, and
+# leaves the backslashes of an escaped quote, so that JSON around the URL still parses.
 # Anchored on the literal path segment: an optional leading `scheme://host` group
 # re-scanned and backtracked the alphanumeric run at every start position, which is
 # quadratic in run length on strings that never match, and `re.sub` re-emitted that
 # prefix verbatim anyway.
-_ARTIFACT_CONTENT_URL_QUERY_RE = re.compile(r"(/v1/artifacts/[^/\s\"'<>]+/content/?)\?[^\s\"'<>]*")
+_ARTIFACT_CONTENT_URL_QUERY_RE = re.compile(r"(/v1/artifacts/[^/\s\"'<>]+/content/?)\?(?:[^\s\"'<>\\]|\\++(?![\"']))*+")
 
 # Bearer JWTs occasionally leak into log messages via WebSocket connection URLs that
 # pass `?token=Bearer%20<jwt>` as a query string. The token class spans base64url,
@@ -192,6 +193,11 @@ def strip_artifact_url_query(value: str) -> str:
 
 
 _MAX_LOGGED_QUERY_NAMES = 20
+# A second pass must read "[query:k1,k2]" as one part of the URL, so these stay encoded in a name.
+_ENCODED_IN_QUERY_NAME_RE = re.compile(r"[\s\"'<>#&=]")
+_STRIPPED_QUERY_RE = re.compile(r"\[query:[^\s\"'<>#&=]*\]")
+# A query can also begin with "&" and have no "?".
+_QUERY_WITHOUT_MARK_RE = re.compile(r"\A([^?#]*?)&(?=[^\s\"'<>?&=]*=)")
 
 
 def is_url_log_key(key: object) -> bool:
@@ -205,21 +211,25 @@ def is_url_log_key(key: object) -> bool:
 
 def strip_url_query(value: str) -> str:
     """Drop URL userinfo and fragment, and replace the query with its key names: ``?[query:k1,k2]``."""
-    if "?" not in value and "#" not in value and "@" not in value:
+    if "?" not in value and "#" not in value and "@" not in value and not _QUERY_WITHOUT_MARK_RE.match(value):
         return value
     try:
         parts = urlsplit(value)
+        without_userinfo = parts._replace(netloc=parts.netloc.rpartition("@")[2]).geturl()
+        parts = urlsplit(_QUERY_WITHOUT_MARK_RE.sub(r"\1?", without_userinfo))
     except ValueError:
         return REDACTED
     netloc = parts.netloc.rpartition("@")[2]
     query = ""
-    if parts.query:
+    if _STRIPPED_QUERY_RE.fullmatch(parts.query):
+        query = parts.query
+    elif parts.query:
         names: dict[str, None] = {}
         for item in parts.query.split("&"):
             name, has_value, _raw = item.partition("=")
             if not has_value:
                 continue
-            names[unquote_plus(name)] = None
+            names[_ENCODED_IN_QUERY_NAME_RE.sub(lambda match: quote(match[0]), unquote_plus(name))] = None
             if len(names) >= _MAX_LOGGED_QUERY_NAMES:
                 break
         query = f"[query:{','.join(names)}]" if names else "[query]"
@@ -227,13 +237,47 @@ def strip_url_query(value: str) -> str:
     return f"{stripped}?{query}" if query else stripped
 
 
-_URL_IN_TEXT_RE = re.compile(r"https?://[^\s\"'<>]+", re.IGNORECASE)
+# A quote ends a URL unless more of the same URL follows it.
+_URL_REST = r"[^\s\"'<>]*(?:[\"'](?!https?://)(?=[\w%+&=/.-])[^\s\"'<>]*)*+"
+_URL_IN_TEXT_RE = re.compile(rf"https?://{_URL_REST}", re.IGNORECASE)
 
 
 def strip_url_queries_in_text(value: str) -> str:
     if "?" not in value and "#" not in value and "@" not in value:
         return value
     return _URL_IN_TEXT_RE.sub(lambda match: strip_url_query(match.group(0)), value)
+
+
+# Masking runs first, so a URL can begin with a placeholder that covers everything up to or past its question mark.
+_QUERY_AFTER_MASK_RE = re.compile(r"(\[(?:REDACTED_SECRET|redacted)\])[?#]?(?=[^\s\"'<>?&=/#]{1,100}=)")
+_PRINTED_URL_OR_QUERY_RE = re.compile(rf"https?://{_URL_REST}|[?&]([^\s\"'<>?&=]*={_URL_REST})", re.IGNORECASE)
+# JSON may write a slash as "\/", with more backslashes when it stands in another JSON text.
+_ESCAPED_URL_RE = re.compile(rf"https?:(\\+)/\1/{_URL_REST}", re.IGNORECASE)
+
+
+def _strip_printed_url_or_query(match: re.Match[str]) -> str:
+    if match[1] is None:
+        return strip_url_query(match[0])
+    return match[0][0] + strip_url_query(f"?{match[1]}")[1:]
+
+
+def _strip_escaped_url(match: re.Match[str]) -> str:
+    return strip_url_query(match[0].replace(f"{match[1]}/", "/"))
+
+
+def strip_url_queries_in_printed_object(value: str) -> str:
+    value = _PRINTED_URL_OR_QUERY_RE.sub(_strip_printed_url_or_query, _QUERY_AFTER_MASK_RE.sub(r"\1?", value))
+    return _ESCAPED_URL_RE.sub(_strip_escaped_url, value)
+
+
+def llm_response_log_metadata(response: typing.Any) -> dict[str, str | int]:
+    """Return content-free metadata suitable for logging an LLM response."""
+    metadata: dict[str, str | int] = {"response_type": type(response).__name__}
+    if isinstance(response, dict):
+        metadata["response_keys_count"] = len(response)
+    elif isinstance(response, (list, str)):
+        metadata["response_length"] = len(response)
+    return metadata
 
 
 def redact_bearer_tokens_in_text(value: str) -> str:
@@ -267,7 +311,7 @@ def redact_sensitive_fields(
     _depth: int = 0,
     *,
     redact_metadata: bool = False,
-    _seen: set[int] | None = None,
+    _seen: dict[int, typing.Any] | None = None,
 ) -> typing.Any:
     """Redact sensitive fields, semantic proxy fields, bearer credentials, and artifact-URL capability queries.
 
@@ -281,28 +325,41 @@ def redact_sensitive_fields(
     """
     if isinstance(obj, str):
         sanitized_value = _redact_string(obj)
-        if _depth > 20:
-            return REDACTED if sanitized_value.lstrip()[:1] in {"{", "["} else sanitized_value
-        try:
-            parsed_value = json.loads(sanitized_value)
-        except (json.JSONDecodeError, TypeError):
+        if sanitized_value.lstrip()[:1] not in {"{", "["}:
             return sanitized_value
-        if isinstance(parsed_value, (dict, list)):
-            redacted_value = redact_sensitive_fields(
-                parsed_value, _depth + 1, redact_metadata=redact_metadata, _seen=_seen
-            )
-            return json.dumps(redacted_value) if redacted_value != parsed_value else sanitized_value
+        if _depth > 20:
+            return REDACTED
+        has_repeated_field = False
+
+        def keep_last(pairs: list[tuple[str, typing.Any]]) -> dict[str, typing.Any]:
+            nonlocal has_repeated_field
+            fields = dict(pairs)
+            has_repeated_field = has_repeated_field or len(fields) != len(pairs)
+            return fields
+
+        try:
+            parsed_value = json.loads(sanitized_value, object_pairs_hook=keep_last)
+        except json.JSONDecodeError:
+            return sanitized_value
+        except (ValueError, RecursionError):
+            # JSON with an integer past the interpreter's digit limit, or nested too deep to read.
+            return REDACTED
+        redacted_value = redact_sensitive_fields(parsed_value, _depth + 1, redact_metadata=redact_metadata, _seen=_seen)
+        # Only the last of repeated fields is parsed, so the text can hold more than was looked at.
+        if has_repeated_field or redacted_value != parsed_value:
+            return json.dumps(redacted_value)
         return sanitized_value
 
     # Bound total node count, not just depth: a shared or cyclic container fans out
     # exponentially under the depth cap on this synchronous per-record walk.
     if isinstance(obj, (BaseModel, Mapping, list, tuple, set, frozenset)):
         if _seen is None:
-            _seen = set()
+            _seen = {}
         marker = id(obj)
         if marker in _seen:
             return _CIRCULAR
-        _seen.add(marker)
+        # Holds obj itself, because the id of a freed temporary (parsed JSON, a model's dump) goes to the next one.
+        _seen[marker] = obj
 
     if _depth > 20:
         if isinstance(obj, (BaseModel, Mapping, list, tuple, set, frozenset)):

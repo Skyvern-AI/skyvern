@@ -735,7 +735,18 @@ async def test_cloud_custom_llm_create_blocks_private_dns_answer_before_write(
 @pytest.mark.asyncio
 @pytest.mark.parametrize(
     "routing_key",
-    ["base_url", " Base_URL ", "fallbacks", "context_window_fallback_dict", "model_list", "deployment_id", "azure"],
+    [
+        "base_url",
+        " Base_URL ",
+        "fallbacks",
+        "context_window_fallback_dict",
+        "model_list",
+        "deployment_id",
+        "azure",
+        "callbacks",
+        "success_callback",
+        "failure_callback",
+    ],
 )
 async def test_custom_llm_routing_extra_parameters_rejected_on_write_and_not_dispatched_from_storage(
     monkeypatch: pytest.MonkeyPatch,

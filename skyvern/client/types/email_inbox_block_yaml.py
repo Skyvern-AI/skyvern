@@ -27,6 +27,11 @@ class EmailInboxBlockYaml(UniversalBaseModel):
     credential_source: typing.Optional[typing.Literal["native", "nango"]] = None
     connection_id: typing.Optional[str] = None
     credential_id: typing.Optional[str] = None
+    message_id: typing.Optional[str] = pydantic.Field(default=None)
+    """
+    Read one email by ID. With a Gmail trigger, `{{ email.id }}` is the email that started the run.
+    """
+
     trigger_email: typing.Optional[bool] = pydantic.Field(default=None)
     """
     Change only the email that started this run. Use on organize steps when the workflow's Gmail trigger uses the same account, and leave sender, subject and newer_than_days empty.
@@ -39,6 +44,11 @@ class EmailInboxBlockYaml(UniversalBaseModel):
     newer_than_days: typing.Optional[int] = None
     max_results: typing.Optional[int] = None
     include_body: typing.Optional[bool] = None
+    download_attachments: typing.Optional[bool] = pydantic.Field(default=None)
+    """
+    Download non-inline attachments from matched emails for downstream blocks.
+    """
+
     organize_action: typing.Optional[EmailOrganizeAction] = None
     organize_label: typing.Optional[str] = None
     unread_only: typing.Optional[bool] = None

@@ -36,6 +36,7 @@ from skyvern.schemas.workflows import (
     BlockStatus,
     BlockType,
     BranchCriteriaYAML,
+    CodeBlockFailureKind,
     ForLoopBlockYAML,
     TaskBlockYAML,
     WhileLoopBlockYAML,
@@ -226,30 +227,46 @@ _NO_RESULTS_CATEGORY = [{"category": "no_results", "confidence_float": 1.0, "rea
 @pytest.mark.asyncio
 @pytest.mark.parametrize("loop_type", [ForLoopBlock, WhileLoopBlock])
 @pytest.mark.parametrize(
-    ("child_output", "carried"),
+    ("child_output", "carried", "child_status", "kind", "error_codes", "shown"),
     [
-        ({"declared_error_code": "no_results", "failure_category": _NO_RESULTS_CATEGORY}, _NO_RESULTS_CATEGORY),
-        ({"failure_category": _NO_RESULTS_CATEGORY}, None),
+        (
+            {"declared_error_code": "no_results", "failure_category": _NO_RESULTS_CATEGORY},
+            _NO_RESULTS_CATEGORY,
+            BlockStatus.terminated,
+            None,
+            [],
+            None,
+        ),
+        ({"failure_category": _NO_RESULTS_CATEGORY}, None, BlockStatus.terminated, None, [], None),
+        ({}, None, BlockStatus.failed, CodeBlockFailureKind.user_exception, [], "CODE_BLOCK_ERROR"),
+        ({}, None, BlockStatus.failed, CodeBlockFailureKind.runner_error, [], "INFRASTRUCTURE_ERROR"),
+        ({}, None, BlockStatus.failed, CodeBlockFailureKind.runner_error, ["browser_disconnected"], "BROWSER_ERROR"),
     ],
 )
-async def test_a_loop_stopped_by_a_child_carries_its_sign_in_form_and_declared_code(
-    loop_type: type[Block], child_output: dict[str, Any], carried: list[dict] | None
+async def test_a_loop_stopped_by_a_child_carries_its_sign_in_form_declared_code_and_failure_kind(
+    loop_type: type[Block],
+    child_output: dict[str, Any],
+    carried: list[dict] | None,
+    child_status: BlockStatus,
+    kind: CodeBlockFailureKind | None,
+    error_codes: list[str],
+    shown: str | None,
 ) -> None:
     inner = TaskBlock(label="inner_task", output_parameter=_make_output_param("inner_task"))
     failed_child = BlockResult(
         success=False,
         output_parameter=inner.output_parameter,
         output_parameter_value=child_output,
-        status=BlockStatus.terminated,
+        status=child_status,
+        failure_reason="name 'total' is not defined",
         sign_in_form_visible=True,
+        codeblock_failure_kind=kind,
+        error_codes=error_codes,
     )
-    executed = LoopBlockExecutedResult(outputs_with_loop_values=[[]], block_outputs=[failed_child], last_block=inner)
-    if loop_type is ForLoopBlock:
-        loop: Block = ForLoopBlock(label="my_for", output_parameter=_make_output_param("my_for"), loop_blocks=[inner])
-        run_loop_body = patch.object(ForLoopBlock, "execute_loop_helper", AsyncMock(return_value=executed))
-    else:
-        loop = _make_while_loop()
-        run_loop_body = patch.object(WhileLoopBlock, "_execute_while_loop_helper", AsyncMock(return_value=executed))
+    for_loop = ForLoopBlock(label="my_for", output_parameter=_make_output_param("my_for"), loop_blocks=[inner])
+    loops: list[Block] = [for_loop, _make_while_loop()]
+    if loop_type is WhileLoopBlock:
+        loops.reverse()
 
     async def build_block_result(
         self: Block, *, success: bool, failure_reason: str | None, status: BlockStatus, **kwargs: object
@@ -258,28 +275,36 @@ async def test_a_loop_stopped_by_a_child_carries_its_sign_in_form_and_declared_c
             success=success, failure_reason=failure_reason, output_parameter=self.output_parameter, status=status
         )
 
-    with (
-        run_loop_body,
-        patch.object(Block, "build_block_result", build_block_result),
-        patch.object(Block, "record_output_parameter_value", AsyncMock()),
-        patch.object(Block, "get_workflow_run_context", return_value=FakeWorkflowRunContext(values={})),
-        patch.object(ForLoopBlock, "get_loop_over_parameter_values", AsyncMock(return_value=[1])),
-        patch("skyvern.forge.sdk.workflow.models.block.app") as mock_app,
-    ):
-        mock_app.DATABASE.observer.update_workflow_run_block = AsyncMock()
-        result = await loop.execute(workflow_run_id="wr_test", workflow_run_block_id="wrb_loop")
+    result, last_block = failed_child, inner
+    # The second loop holds the first, so its last child is a loop's own result.
+    for loop in loops:
+        executed = LoopBlockExecutedResult(outputs_with_loop_values=[[]], block_outputs=[result], last_block=last_block)
+        with (
+            patch.object(ForLoopBlock, "execute_loop_helper", AsyncMock(return_value=executed)),
+            patch.object(WhileLoopBlock, "_execute_while_loop_helper", AsyncMock(return_value=executed)),
+            patch.object(Block, "build_block_result", build_block_result),
+            patch.object(Block, "record_output_parameter_value", AsyncMock()),
+            patch.object(Block, "get_workflow_run_context", return_value=FakeWorkflowRunContext(values={})),
+            patch.object(ForLoopBlock, "get_loop_over_parameter_values", AsyncMock(return_value=[1])),
+            patch("skyvern.forge.sdk.workflow.models.block.app") as mock_app,
+        ):
+            mock_app.DATABASE.observer.update_workflow_run_block = AsyncMock()
+            result = await loop.execute(workflow_run_id="wr_test", workflow_run_block_id="wrb_loop")
+        last_block = loop
 
-    assert result.success is False
-    assert result.status == BlockStatus.terminated
-    assert result.sign_in_form_visible is True
-    assert result.failure_category == carried
-    run_status, _, run_category = WorkflowService._resolve_block_terminal_outcome(block=loop, block_result=result)
-    assert run_status == WorkflowRunStatus.terminated
-    run_categories = [entry["category"] for entry in run_category or []]
-    if carried:
-        assert run_category == with_sign_in_form_visible(carried)
-    else:
-        assert "no_results" not in run_categories
+        assert result.success is False
+        assert result.status == child_status
+        assert result.sign_in_form_visible is True
+        assert result.failure_category == carried
+        run_status, _, run_category = WorkflowService._resolve_block_terminal_outcome(block=loop, block_result=result)
+        assert run_status == WorkflowRunStatus(child_status.value)
+        run_categories = [entry["category"] for entry in run_category or []]
+        if carried:
+            assert run_category == with_sign_in_form_visible(carried)
+        else:
+            assert "no_results" not in run_categories
+        if shown:
+            assert run_categories[0] == shown
 
 
 class TestExecuteTopOfLoopSemantics:

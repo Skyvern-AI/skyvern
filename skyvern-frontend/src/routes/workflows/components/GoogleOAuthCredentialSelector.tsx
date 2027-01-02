@@ -1,10 +1,20 @@
+import { useGoogleConnectInPlace } from "@/hooks/useGoogleConnectInPlace";
+import { usePickerConnection } from "@/components/google-account/usePickerConnection";
+import {
+  PickerIdentity,
+  accountTriggerClass,
+} from "@/components/google-account/AccountIdentity";
+import { stripBidiIsolates } from "@/util/bidiText";
+import { cn } from "@/util/utils";
 import { useEffect, useState } from "react";
 import { useRequiredFieldAria } from "@/routes/workflows/editor/nodes/RequiredField";
+import { useWorkflowScopeReadOnly } from "@/routes/workflows/editor/WorkflowScopeContext";
 import {
   CustomSelectItem,
   Select,
   SelectContent,
   SelectItem,
+  SelectSeparator,
   SelectItemText,
   SelectTrigger,
   SelectValue,
@@ -12,21 +22,22 @@ import {
 import { Skeleton } from "@/components/ui/skeleton";
 import { WorkflowBlockInputTextarea } from "@/components/WorkflowBlockInputTextarea";
 import { useHasCapability } from "@/store/PageSlots";
-import { useIntegrationAppNames } from "@/hooks/useIntegrationCatalogQuery";
 import {
   getDefaultGoogleOAuthCredentialId,
   hasGoogleOAuthCredentialScopes,
+  isColleaguesGoogleAccount,
   isGoogleOAuthCredentialActive,
   oauthAccountLabel,
   useGoogleOAuthCredentials,
 } from "@/hooks/useGoogleOAuthCredentials";
 import { useOAuthCredentialAutoFill } from "@/routes/workflows/editor/hooks/useOAuthCredentialAutoFill";
 import { PlusIcon } from "@radix-ui/react-icons";
-import { stripBidiIsolates } from "@/util/bidiText";
 import {
   GOOGLE_GMAIL_REQUIRED_SCOPES,
   GOOGLE_GMAIL_SEND_REQUIRED_SCOPES,
   GOOGLE_GMAIL_MODIFY_SCOPE,
+  GOOGLE_DRIVE_FILE_SCOPE,
+  GOOGLE_DRIVE_REQUIRED_SCOPES,
 } from "@/util/googleScopes";
 
 type Props = {
@@ -37,27 +48,15 @@ type Props = {
   optional?: boolean;
   disabled?: boolean;
   ariaLabel?: string;
-  showEmail?: boolean;
-  additionalAccounts?: {
-    options: Array<{
-      id: string;
-      label: string;
-      description?: string;
-      disabled?: boolean;
-    }>;
-    selectedId?: string;
-    onSelect: (id: string) => void;
-  };
+  // The step holds an account of a retired kind, so nothing is picked for the user.
+  savedAccountRetired?: boolean;
   // Offer only accounts the server reports as able to send mail, and never pick one for the user.
   gmailSendOnly?: boolean;
-  allowTemplates?: boolean;
 };
 
 const ADVANCED_OPTION = "__advanced__";
 const SETTINGS_OPTION = "__settings__";
 const NONE_OPTION = "__none__";
-const NATIVE_PREFIX = "__google_account__:";
-const ADDITIONAL_PREFIX = "__connected_account__:";
 
 function GoogleOAuthCredentialSelector({
   nodeId,
@@ -66,50 +65,47 @@ function GoogleOAuthCredentialSelector({
   requiredScopes,
   optional = false,
   gmailSendOnly = false,
-  allowTemplates = true,
-  disabled = false,
+  disabled: disabledByStep = false,
   ariaLabel,
-  showEmail = false,
-  additionalAccounts,
+  savedAccountRetired = false,
 }: Readonly<Props>) {
   const requiredAria = useRequiredFieldAria();
+  const readOnly = useWorkflowScopeReadOnly();
+  const disabled = disabledByStep || readOnly;
   const {
     credentials: allCredentials,
+    gmailOrganizeAvailable,
     isLoading,
     isFetching,
     isSuccess,
-  } = useGoogleOAuthCredentials({ includeEmail: showEmail });
-  const appNames = useIntegrationAppNames();
+  } = useGoogleOAuthCredentials({ includeEmail: true });
   const canAuthorize = useHasCapability("google_oauth.authorize");
   const [showAdvanced, setShowAdvanced] = useState(false);
   const [clearedReadAccessNode, setClearedReadAccessNode] = useState<
     string | null
   >(null);
   const requiresOrganize = requiredScopes.includes(GOOGLE_GMAIL_MODIFY_SCOPE);
+  // Then the server refuses a sign-in for it as well.
+  const organizeOff = requiresOrganize && gmailOrganizeAvailable === false;
   const credentials = allCredentials.filter(
     (credential) =>
+      !organizeOff &&
       isGoogleOAuthCredentialActive(credential) &&
       hasGoogleOAuthCredentialScopes(credential, requiredScopes) &&
-      (!requiresOrganize || credential.gmail_organize_available === true) &&
       (!gmailSendOnly || credential.gmail_send_ready === true),
   );
 
   // If the value looks like a Jinja template, default to advanced mode
   const isTemplateValue = value.includes("{{") || value.includes("{%");
-  const hasAdditionalSelection = additionalAccounts?.selectedId !== undefined;
-  const templatesAllowed = allowTemplates && !gmailSendOnly;
+  const templatesAllowed = !gmailSendOnly;
   const useAdvanced =
     templatesAllowed &&
-    !hasAdditionalSelection &&
+    !savedAccountRetired &&
     (showAdvanced || isTemplateValue);
 
   const hasCredentials = credentials.length > 0;
   // A failed lookup also leaves an empty list, so only a loaded list can show there is no account.
-  const noUsableAccount =
-    !value &&
-    isSuccess &&
-    !hasCredentials &&
-    !additionalAccounts?.options.length;
+  const noUsableAccount = !value && isSuccess && !hasCredentials;
   const isKnownCredential = credentials.some((c) => c.id === value);
   // The saved id may point at a connection that still exists but is expired
   // ("needs reconnect"). Re-auth-in-place keeps the same id, so the block keeps
@@ -130,13 +126,7 @@ function GoogleOAuthCredentialSelector({
   const savedAccount = allCredentials.find(
     (credential) => credential.id === value,
   );
-  const organizeUnavailable =
-    requiresOrganize &&
-    !hasAdditionalSelection &&
-    allCredentials.length > 0 &&
-    !allCredentials.some(
-      (credential) => credential.gmail_organize_available === true,
-    );
+  const organizeUnavailable = organizeOff && !savedAccountRetired;
   const savedAccountMissingOrganize =
     requiresOrganize &&
     !!savedAccount &&
@@ -147,12 +137,58 @@ function GoogleOAuthCredentialSelector({
     (savedAccountMissingOrganize ||
       (requiresOrganize &&
         !value &&
-        !hasAdditionalSelection &&
+        !savedAccountRetired &&
         !hasCredentials &&
         allCredentials.some(isGoogleOAuthCredentialActive)));
   const requiresReadAccess = GOOGLE_GMAIL_REQUIRED_SCOPES.some((scope) =>
     requiredScopes.includes(scope),
   );
+  const { begin, filled, picked, itemProps, waits, connecting } =
+    usePickerConnection({
+      nodeId,
+      value,
+      onChange,
+      isUsable: (id) =>
+        isFetching ||
+        !isSuccess ||
+        !allCredentials.some((credential) => credential.id === id)
+          ? undefined
+          : credentials.some((credential) => credential.id === id),
+      disabled: disabled || useAdvanced,
+    });
+  const { connect } = useGoogleConnectInPlace();
+  const [reconnectReadId, setReconnectReadId] = useState<string>();
+  const start = (credentialId?: string) => {
+    if (disabled || !canAuthorize) return;
+    const drive =
+      requiredScopes.includes(GOOGLE_DRIVE_FILE_SCOPE) ||
+      requiredScopes.includes(GOOGLE_DRIVE_REQUIRED_SCOPES[0]);
+    const send = requiredScopes.includes(GOOGLE_GMAIL_SEND_REQUIRED_SCOPES[0]);
+    const integrationId = drive
+      ? "google_drive"
+      : requiresOrganize || send || requiresReadAccess
+        ? "gmail"
+        : "google_sheets";
+    const scopeProfile = requiresOrganize
+      ? "gmail_organize"
+      : send
+        ? requiresReadAccess
+          ? "gmail_read_send"
+          : "gmail_send"
+        : integrationId;
+    const reconnected = allCredentials.find(
+      (credential) => credential.id === credentialId,
+    );
+    const hasAccess =
+      !!reconnected &&
+      hasGoogleOAuthCredentialScopes(reconnected, requiredScopes);
+    void connect({
+      integrationId,
+      scopeProfile: hasAccess ? undefined : scopeProfile,
+      credentialId,
+      onConnected: begin(),
+    });
+  };
   const savedAccountMissingRead =
     gmailSendOnly &&
     requiresReadAccess &&
@@ -169,7 +205,7 @@ function GoogleOAuthCredentialSelector({
     (gmailSendOnly &&
       requiresReadAccess &&
       !value &&
-      !hasAdditionalSelection &&
+      !savedAccountRetired &&
       clearedReadAccessNode === nodeId);
 
   useEffect(() => {
@@ -178,27 +214,30 @@ function GoogleOAuthCredentialSelector({
       isLoading ||
       isFetching ||
       !savedAccountMissingRead ||
-      hasAdditionalSelection
+      savedAccountRetired
     )
       return;
     setClearedReadAccessNode(nodeId);
+    setReconnectReadId(value);
     onChange("");
   }, [
     disabled,
     isLoading,
     isFetching,
     savedAccountMissingRead,
-    hasAdditionalSelection,
+    value,
+    savedAccountRetired,
     nodeId,
     onChange,
   ]);
   const firstValidId = getDefaultGoogleOAuthCredentialId(credentials);
   const needsAutoFill =
-    !disabled &&
+    !waits &&
     !optional &&
     !gmailSendOnly &&
     !showAdvanced &&
-    !hasAdditionalSelection &&
+    !savedAccountRetired &&
+    !connecting &&
     !value;
 
   useOAuthCredentialAutoFill({
@@ -209,37 +248,32 @@ function GoogleOAuthCredentialSelector({
     needsAutoFill,
     isLoading,
     isFetching,
-    onChange,
+    onChange: (id) => {
+      filled(id);
+      onChange(id);
+    },
   });
 
   const handlePickerValueChange = (selected: string) => {
     if (disabled) return;
+    if (selected === SETTINGS_OPTION) {
+      start();
+      return;
+    }
+    picked();
     if (selected === NONE_OPTION) {
       onChange("");
       return;
     }
     if (selected === ADVANCED_OPTION) {
       setShowAdvanced(true);
-      if (hasAdditionalSelection) onChange("");
-      return;
-    }
-
-    if (selected === SETTINGS_OPTION) {
-      window.open("/integrations", "_blank");
+      if (savedAccountRetired) onChange("");
       return;
     }
 
     setClearedReadAccessNode(null);
 
-    if (additionalAccounts && selected.startsWith(ADDITIONAL_PREFIX)) {
-      additionalAccounts.onSelect(selected.slice(ADDITIONAL_PREFIX.length));
-      return;
-    }
-    onChange(
-      additionalAccounts && selected.startsWith(NATIVE_PREFIX)
-        ? selected.slice(NATIVE_PREFIX.length)
-        : selected,
-    );
+    onChange(selected);
   };
 
   const handleUseAccountPicker = () => {
@@ -251,12 +285,38 @@ function GoogleOAuthCredentialSelector({
     }
   };
 
+  const selected = credentials.find((item) => item.id === value);
+  const lapsedAccount =
+    savedAccount ??
+    (showReadAccessWarning
+      ? allCredentials.find((item) => item.id === reconnectReadId)
+      : undefined);
+  // An account that this person cannot sign in to again is replaced by a new one.
+  const reconnectId =
+    !lapsedAccount ||
+    isColleaguesGoogleAccount(lapsedAccount) ||
+    lapsedAccount.account_recorded === false ||
+    (requiresOrganize &&
+      lapsedAccount.gmail_organize_upgrade_ready === false &&
+      !hasGoogleOAuthCredentialScopes(lapsedAccount, requiredScopes))
+      ? undefined
+      : lapsedAccount.id;
+  const reconnectButton = (
+    <button
+      type="button"
+      className="underline max-md:min-h-10"
+      disabled={!canAuthorize || disabled}
+      onClick={() => start(reconnectId)}
+    >
+      {reconnectId ? "Reconnect" : "Connect a Google account"}
+    </button>
+  );
   if (isLoading) {
-    return <Skeleton className="h-9 w-full" />;
+    return <Skeleton data-account-field="loading" className="h-9 w-full" />;
   }
 
   return (
-    <div className="space-y-2">
+    <div data-account-field className="space-y-2">
       {useAdvanced ? (
         <>
           <WorkflowBlockInputTextarea
@@ -274,7 +334,7 @@ function GoogleOAuthCredentialSelector({
             type="button"
             disabled={disabled}
             onClick={handleUseAccountPicker}
-            className="text-xs text-muted-foreground underline hover:text-tertiary-foreground"
+            className="text-xs text-muted-foreground underline hover:text-tertiary-foreground max-md:min-h-10 max-md:text-[13px]"
           >
             Use account picker
           </button>
@@ -287,60 +347,25 @@ function GoogleOAuthCredentialSelector({
             </p>
           ) : showOrganizeAccessHint ? (
             <p role="alert" className="text-xs text-muted-foreground">
-              Reconnect this Gmail account and allow email organization on{" "}
-              <a
-                href="/integrations"
-                target="_blank"
-                rel="noreferrer"
-                className="underline"
-              >
-                Integrations
-              </a>
-              , or pick another account.
+              {reconnectButton} and allow email organization, or pick another
+              account.
             </p>
           ) : showReadAccessWarning ? (
             <p
               role="alert"
               className="rounded-md border border-amber-300 bg-amber-100 px-2 py-1 text-[0.7rem] text-amber-700 dark:border-amber-600/40 dark:bg-amber-900/20 dark:text-amber-200"
             >
-              Saved Google account is missing read access, which replying needs.
-              Reconnect it with read access on the{" "}
-              <a
-                href="/integrations"
-                target="_blank"
-                rel="noreferrer"
-                className="underline"
-              >
-                Integrations
-              </a>{" "}
-              page, or pick another account.
+              Saved Google account is missing read access, which replying needs.{" "}
+              {reconnectButton} with read access, or pick another account.
             </p>
           ) : savedCredentialCannotSend ? (
             <p className="rounded-md border border-amber-300 bg-amber-100 px-2 py-1 text-[0.7rem] text-amber-700 dark:border-amber-600/40 dark:bg-amber-900/20 dark:text-amber-200">
-              Saved Google account cannot send email. Enable sending for it on
-              the{" "}
-              <a
-                href="/integrations"
-                target="_blank"
-                rel="noreferrer"
-                className="underline"
-              >
-                Integrations
-              </a>{" "}
-              page, or pick another account.
+              Saved Google account cannot send email. {reconnectButton} to
+              enable sending, or pick another account.
             </p>
           ) : savedCredentialNeedsReconnect ? (
             <p className="rounded-md border border-amber-300 bg-amber-100 px-2 py-1 text-[0.7rem] text-amber-700 dark:border-amber-600/40 dark:bg-amber-900/20 dark:text-amber-200">
-              Saved Google account needs to be reconnected. Reconnect it on the{" "}
-              <a
-                href="/integrations"
-                target="_blank"
-                rel="noreferrer"
-                className="underline"
-              >
-                Integrations
-              </a>{" "}
-              page to keep this block working.
+              Saved Google account needs to be reconnected. {reconnectButton}
             </p>
           ) : value && hasCredentials && !isKnownCredential ? (
             <p className="rounded-md border border-amber-300 bg-amber-100 px-2 py-1 text-[0.7rem] text-amber-700 dark:border-amber-600/40 dark:bg-amber-900/20 dark:text-amber-200">
@@ -349,87 +374,76 @@ function GoogleOAuthCredentialSelector({
           ) : null}
 
           <Select
-            value={
-              hasAdditionalSelection
-                ? `${ADDITIONAL_PREFIX}${additionalAccounts.selectedId}`
-                : additionalAccounts && value
-                  ? `${NATIVE_PREFIX}${value}`
-                  : value
-            }
+            value={value}
             onValueChange={handlePickerValueChange}
             disabled={disabled}
           >
             <SelectTrigger
               {...requiredAria}
-              className={
-                showEmail ? "nopan ph-no-capture text-xs" : "nopan text-xs"
+              className={cn(
+                "nopan ph-no-capture data-[placeholder]:text-muted-foreground max-md:min-h-10",
+                selected && accountTriggerClass,
+              )}
+              data-private
+              aria-label={
+                selected
+                  ? [ariaLabel, oauthAccountLabel(selected, [])]
+                      .filter(Boolean)
+                      .join(" ")
+                  : ariaLabel
               }
-              data-private={showEmail ? "" : undefined}
-              aria-label={ariaLabel}
             >
-              <SelectValue placeholder="Select a Google account" />
+              <SelectValue placeholder="Choose an account">
+                {selected ? (
+                  <PickerIdentity closed account={selected} google={selected} />
+                ) : undefined}
+              </SelectValue>
             </SelectTrigger>
             <SelectContent
-              className={showEmail ? "ph-no-capture" : undefined}
-              data-private={showEmail ? "" : undefined}
+              className="ph-no-capture w-[var(--radix-select-trigger-width)]"
+              data-private
             >
               {optional || gmailSendOnly ? (
-                <SelectItem value={NONE_OPTION}>No Google account</SelectItem>
+                <SelectItem className="max-md:min-h-10" value={NONE_OPTION}>
+                  No Google account
+                </SelectItem>
               ) : null}
 
               {credentials.map((cred) => (
                 <CustomSelectItem
+                  {...itemProps}
                   key={cred.id}
-                  value={
-                    additionalAccounts ? `${NATIVE_PREFIX}${cred.id}` : cred.id
-                  }
+                  textValue={stripBidiIsolates(cred.credential_name)}
+                  className="min-h-[52px] [&>span:last-child]:w-full [&>span:last-child]:min-w-0"
+                  value={cred.id}
                 >
-                  <div className="space-y-0.5">
-                    <p className="text-sm font-medium">
-                      <SelectItemText>
-                        {showEmail
-                          ? oauthAccountLabel(cred, appNames)
-                          : cred.credential_name || "Unnamed account"}
-                      </SelectItemText>
-                    </p>
-                    <p className="text-xs text-muted-foreground">{cred.id}</p>
-                  </div>
+                  <SelectItemText>
+                    <PickerIdentity account={cred} google={cred} />
+                  </SelectItemText>
                 </CustomSelectItem>
               ))}
 
-              {additionalAccounts?.options.map((account) => (
-                <CustomSelectItem
-                  key={account.id}
-                  value={`${ADDITIONAL_PREFIX}${account.id}`}
-                  disabled={account.disabled}
-                  textValue={stripBidiIsolates(account.label)}
-                >
-                  <div className="space-y-0.5">
-                    <p className="text-sm font-medium">
-                      <SelectItemText>{account.label}</SelectItemText>
-                    </p>
-                    {account.description ? (
-                      <p className="text-xs text-muted-foreground">
-                        {account.description}
-                      </p>
-                    ) : null}
-                  </div>
-                </CustomSelectItem>
-              ))}
-
-              <SelectItem value={SETTINGS_OPTION} disabled={!canAuthorize}>
+              <SelectSeparator />
+              <SelectItem
+                className="min-h-10 font-medium"
+                value={SETTINGS_OPTION}
+                disabled={!canAuthorize || organizeOff}
+              >
                 <div className="flex items-center gap-2">
                   <PlusIcon className="size-4" />
                   <span>
                     {canAuthorize
-                      ? "Connect new account"
-                      : "Connect new account (admin required)"}
+                      ? "Connect a Google account"
+                      : "Connect a Google account (admin required)"}
                   </span>
                 </div>
               </SelectItem>
 
               {templatesAllowed ? (
-                <SelectItem value={ADVANCED_OPTION}>
+                <SelectItem
+                  className="min-h-10 text-muted-foreground"
+                  value={ADVANCED_OPTION}
+                >
                   <div className="flex items-center gap-2">
                     <span className="font-mono text-xs">{"{{}}"}</span>
                     <span>Use template expression</span>
@@ -438,22 +452,20 @@ function GoogleOAuthCredentialSelector({
               ) : null}
             </SelectContent>
           </Select>
-          {noUsableAccount &&
-          !showOrganizeAccessHint &&
-          !organizeUnavailable ? (
+          {noUsableAccount && !showOrganizeAccessHint && !organizeOff ? (
             <p className="text-xs text-muted-foreground">
               {allCredentials.some(isGoogleOAuthCredentialActive)
                 ? "None of your Google accounts has the access this block needs."
                 : "No Google account connected yet."}{" "}
               {canAuthorize ? (
-                <a
-                  href="/integrations"
-                  target="_blank"
-                  rel="noreferrer"
-                  className="underline"
+                <button
+                  type="button"
+                  className="underline max-md:min-h-10"
+                  disabled={disabled}
+                  onClick={() => start()}
                 >
-                  Connect an account
-                </a>
+                  Connect a Google account
+                </button>
               ) : (
                 "An admin can connect one."
               )}

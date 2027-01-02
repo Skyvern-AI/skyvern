@@ -3,6 +3,9 @@
 from __future__ import annotations
 
 import asyncio
+import functools
+from contextlib import AbstractContextManager
+from dataclasses import replace
 from types import SimpleNamespace
 from typing import Any
 from unittest.mock import AsyncMock
@@ -13,14 +16,27 @@ from structlog.testing import capture_logs
 from skyvern.config import settings
 from skyvern.forge import app
 from skyvern.forge.agent_functions import AgentFunction
+from skyvern.forge.sdk.core import skyvern_context
+from skyvern.forge.sdk.core.skyvern_context import RunArm, SkyvernContext
 from skyvern.forge.taskv3 import captcha_tools, input_dispatch
+from skyvern.forge.taskv3.engine import _passive_page_read
+from skyvern.forge.taskv3.goal_check import ToolTrail
+from skyvern.forge.taskv3.loop import ActivityRecency, ToolResult, ToolSpec, make_finish_tool, run_agent_tool_loop
+from skyvern.forge.taskv3.run_arms import CAPTCHA_LIMITS_OFF_FLAG
+from skyvern.forge.taskv3.tools import RequestRecord, apply_request_record, reading_passively
 from skyvern.webeye.utils import captcha_solver as captcha_solver_module
 from skyvern.webeye.utils.captcha_solver import ChallengeOutcome, ChallengeStatus
-from skyvern.webeye.utils.challenge_signature import SolverExtensionCheck
+from skyvern.webeye.utils.challenge_signature import (
+    LandedPage,
+    SolverExtensionCheck,
+    TurnstileState,
+    turnstiles_sentence,
+)
 from tests.unit.conftest import (
     OcrRecordingAgentFunction,
     ScopeRecordingAgentFunction,
 )
+from tests.unit.test_taskv3_loop import _ScriptedCaller
 
 _SOLVED = ChallengeOutcome(ChallengeStatus.SOLVED, arm="dom_checkbox")
 _ABSENT = ChallengeOutcome(ChallengeStatus.ABSENT, page_state="clear")
@@ -48,6 +64,36 @@ def _provider(page: Any) -> Any:
     return _get_page
 
 
+def _limits_arm(arm: RunArm | None) -> AbstractContextManager[SkyvernContext]:
+    context = SkyvernContext(task_id="tsk_1")
+    if arm is not None:
+        context.run_arms = {CAPTCHA_LIMITS_OFF_FLAG: ("wr_1", arm)}
+    return skyvern_context.scoped(context)
+
+
+async def _play_solve_replies(tools: list[ToolSpec], replies: list[list[dict[str, Any]]]) -> list[dict[str, Any]]:
+    """Plays one model reply per list of solve_captcha arguments through the real loop and returns its log lines."""
+    calls = [[("solve_captcha", args) for args in reply] for reply in replies]
+    with capture_logs() as logs:
+        await run_agent_tool_loop(
+            llm_caller=_ScriptedCaller([*calls, [("finish", {"status": "terminated", "reason": "blocked"})]]),
+            system_prompt="sys",
+            user_prompt="goal",
+            tools=[*tools, make_finish_tool()],
+            max_turns=20,
+            max_tool_calls=40,
+        )
+    return logs
+
+
+def _past_limit_lines(logs: list[dict[str, Any]]) -> list[tuple[str, int, bool]]:
+    return [
+        (line["captcha_limit"], line["count"], line["refused"])
+        for line in logs
+        if line["event"] == "taskv3 captcha call past limit"
+    ]
+
+
 def test_build_captcha_tools_always_offered() -> None:
     tools, guidance = captcha_tools.build_captcha_tools(_task(), _provider(object()), organization_id="o_1")
     assert [t.name for t in tools] == ["solve_captcha"]
@@ -72,13 +118,58 @@ async def test_solve_captcha_page_unavailable_is_error(monkeypatch: pytest.Monke
     ladder.assert_not_awaited()
 
 
+@pytest.mark.parametrize(
+    ("outcome", "told"),
+    [
+        pytest.param(_SOLVED, ["captcha solved", "retry"], id="checkbox-click"),
+        pytest.param(
+            ChallengeOutcome(ChallengeStatus.SOLVED, arm="token"), ["unconfirmed"], id="token-written-not-rechecked"
+        ),
+        pytest.param(
+            ChallengeOutcome(
+                ChallengeStatus.SOLVED, arm="extension", turnstiles=(TurnstileState("cf-chl-widget-0", passed=True),)
+            ),
+            ["captcha solved", "retry"],
+            id="the-only-widget-has-passed",
+        ),
+        pytest.param(
+            ChallengeOutcome(
+                ChallengeStatus.SOLVED,
+                arm="extension",
+                extension_label="Cloudflare",
+                turnstiles=(
+                    TurnstileState("cf-chl-widget-0", passed=True),
+                    TurnstileState("cf-chl-widget-1", hidden=True),
+                ),
+            ),
+            ["Cloudflare widget has passed"],
+            id="another-widget-still-pending",
+        ),
+        pytest.param(
+            ChallengeOutcome(
+                ChallengeStatus.SOLVED,
+                arm="extension",
+                extension_label="Cloudflare",
+                other_captchas=("a reCAPTCHA",),
+            ),
+            ["Cloudflare widget has passed"],
+            id="another-captcha-named",
+        ),
+    ],
+)
 @pytest.mark.asyncio
-async def test_solve_captcha_solved_returns_ok(monkeypatch: pytest.MonkeyPatch) -> None:
-    monkeypatch.setattr(captcha_tools, "solve_challenge", AsyncMock(return_value=_SOLVED))
+async def test_solve_captcha_solved_returns_ok(
+    monkeypatch: pytest.MonkeyPatch, outcome: ChallengeOutcome, told: list[str]
+) -> None:
+    """Catches "captcha solved" for a token that was not rechecked, and "retry submit" beside an open captcha."""
+    monkeypatch.setattr(captcha_tools, "solve_challenge", AsyncMock(return_value=outcome))
     tools, _ = captcha_tools.build_captcha_tools(_task(), _provider(object()), organization_id="o_1")
     result = await tools[0].handler({})
-    assert result.status == "ok"
-    assert "solved" in result.content.lower()
+    assert (result.status, result.ok_class) == ("ok", "solved")
+    claims = ("captcha solved", "retry", "unconfirmed", "Cloudflare widget has passed")
+    assert [claim for claim in claims if claim in result.content] == told
+    assert turnstiles_sentence(outcome.turnstiles) in result.content
+    assert outcome.other_captchas_sentence() in result.content
     assert captcha_tools._RECAPTCHA_RESPONSE_LIFETIME not in result.content
 
 
@@ -256,24 +347,176 @@ def test_every_ok_construction_in_the_module_names_an_ok_class() -> None:
 
 
 @pytest.mark.asyncio
-async def test_solve_captcha_unsolved_is_error(monkeypatch: pytest.MonkeyPatch) -> None:
-    monkeypatch.setattr(captcha_tools, "solve_challenge", AsyncMock(return_value=_UNSOLVED))
+@pytest.mark.parametrize(
+    "mode",
+    [
+        "fresh",
+        "unavailable",
+        "empty",
+        "cancel",
+        "refresh",
+        "pending",
+        "error",
+        "final",
+        "moved",
+        "completed",
+        "failed",
+        "malformed",
+    ],
+)
+async def test_solve_captcha_unsolved_is_error(monkeypatch: pytest.MonkeyPatch, mode: str) -> None:
+    """A second unsolved result used to reach finish with only the previous page in view."""
+    page = 0
+    reads = []
+    trail = ToolTrail()
+    activity = ActivityRecency()
+    ctx = SkyvernContext(task_id="tsk_fixture")
+    ctx.register_secret_value("hidden-fixture-value", hide_from_model=True)
+
+    async def solve(*args: Any, **kwargs: Any) -> ChallengeOutcome:
+        nonlocal page
+        page += 1
+        if page == 2 and mode in ("refresh", "pending"):
+            ctx.refresh_working_page = True
+        return _UNSOLVED
+
+    async def reload_page() -> None:
+        nonlocal page
+        if mode == "pending":
+            raise RuntimeError("reload failed")
+        page = 3
+
+    async def should_cancel() -> bool:
+        return page == 2 and mode == "cancel"
+
+    async def observe(args: dict[str, Any]) -> ToolResult:
+        reads.append((page, reading_passively()))
+        if page == 2 and mode == "unavailable":
+            raise RuntimeError("private detail")
+        if page == 2 and mode == "empty":
+            return ToolResult.error("")
+        if page == 2 and mode == "error":
+            return ToolResult.error("tab unavailable hidden-fixture-value")
+        return ToolResult.ok(f"page {page} hidden-fixture-value", screenshots=[bytes([page])])
+
+    requests = []
+
+    class Caller(_ScriptedCaller):
+        async def call(self, **kwargs: Any) -> dict[str, Any]:
+            requests.append([m.copy() for m in self.message_history if m.get("role") == "tool"])
+            return await super().call(**kwargs)
+
+    async def probe() -> str:
+        return str(page) if mode == "moved" else "same"
+
+    monkeypatch.setattr(captcha_tools, "solve_challenge", solve)
     tools, _ = captcha_tools.build_captcha_tools(_task(), _provider(object()), organization_id="o_1")
-    result = await tools[0].handler({})
-    assert result.status == "error"
+    solve_batch = [("solve_captcha", {}), ("observe", {})]
+    status = {"completed": "completed", "failed": "failed", "malformed": None}.get(mode, "terminated")
+    finish = ("finish", {"status": status, "reason": "blocked"})
+    final = mode in ("final", "moved", "completed", "failed", "malformed")
+    caller = Caller(
+        [solve_batch, [("observe", {})], [("solve_captcha", {}), finish] if final else solve_batch, [finish]]
+    )
+    observe_tool = ToolSpec("observe", "observe", {}, observe, compactable=True, issues_handles=True)
+    if mode in ("unavailable", "empty"):
+        record = RequestRecord(_provider(object()))
+
+        def lines(tool: str, call: int | None, *, waiting: bool) -> tuple[list[str], list[int], bool, frozenset[Any]]:
+            if page == 2:
+                return ["POST hidden-fixture-value answered 422"], [422], False, frozenset()
+            return [], [], False, frozenset()
+
+        monkeypatch.setattr(record, "lines", lines)
+        apply_request_record([observe_tool], record)
+    skyvern_context.set(ctx)
+    try:
+        outcome = await run_agent_tool_loop(
+            llm_caller=caller,
+            system_prompt="sys",
+            user_prompt="goal",
+            tools=[
+                *tools,
+                observe_tool,
+                make_finish_tool(),
+            ],
+            max_turns=2 if final else 10,
+            max_tool_calls=10,
+            page_probe=probe,
+            passive_reader=functools.partial(_passive_page_read, observe_tool),
+            activity=activity,
+            tool_trail=trail,
+            should_cancel=should_cancel,
+            reload_page=reload_page,
+        )
+    finally:
+        skyvern_context.reset()
+    assert "hidden-fixture-value" not in str(requests)
+    assert _UNSOLVED.facts("solve_captcha") in requests[1][-3]["content"]
+    assert "skipped" in requests[1][-2]["content"]
+    assert "page 1" in requests[1][-1]["content"]
+    if mode == "cancel" or final:
+        assert caller.calls == 3 and len(reads) == 2
+        expected = {"cancel": "canceled", "final": "terminated", "failed": "failed"}
+        assert outcome.status == expected.get(mode, "budget_exhausted")
+        if mode in ("final", "failed"):
+            assert outcome.reason == "blocked"
+        return
+    assert outcome.status == ("budget_exhausted" if mode == "pending" else "terminated")
+    assert _UNSOLVED.facts("solve_captcha") in requests[3][-3]["content"]
+    assert "skipped" in requests[3][-2]["content"]
+    latest = requests[3][-1]["content"]
+    if mode in ("unavailable", "pending", "error", "empty"):
+        assert "private detail" not in latest
+        assert ("tab unavailable" if mode == "error" else "unknown") in latest
+        assert caller.screenshots_per_call[3] is None
+        if mode in ("unavailable", "empty"):
+            assert latest.count("answered 422") == 1
+        if mode == "pending":
+            assert len(reads) == 2
+    else:
+        assert f"page {page}" in latest and "page 1" not in str(requests[3])
+        assert trail.page_read is not None and trail.page_read.content == latest
+        assert activity.read_started_at is not None
+        assert caller.screenshots_per_call[-1] == [bytes([page])]
 
 
 @pytest.mark.asyncio
-async def test_solve_captcha_hang_is_bounded_to_error(monkeypatch: pytest.MonkeyPatch) -> None:
-    async def _never_returns(*_a: object, **_k: object) -> bool:
-        await asyncio.Event().wait()
-        raise AssertionError("should be cancelled")
+@pytest.mark.parametrize(
+    ("failure", "error_class"),
+    [
+        (None, "solve_timed_out"),
+        (RuntimeError("fixture"), "solve_raised"),
+        (ChallengeOutcome(ChallengeStatus.UNSUPPORTED, "arkose", page_state="challenged"), "challenge_unsupported"),
+        (_UNSOLVED, "challenge_unsolved"),
+        (ChallengeOutcome(ChallengeStatus.UNSOLVED, "captcha", page_state="challenged"), "challenge_not_attempted"),
+    ],
+    ids=["hang", "raise", "unsupported", "unsolved", "not_attempted"],
+)
+async def test_a_failed_solve_is_bounded_and_ends_the_rest_of_the_reply(
+    monkeypatch: pytest.MonkeyPatch, failure: ChallengeOutcome | Exception | None, error_class: str
+) -> None:
+    """Catches one model reply running several failing solves in a row, and a hung solve that never returns."""
+    solves = 0
 
-    monkeypatch.setattr(captcha_tools, "solve_challenge", AsyncMock(side_effect=_never_returns))
-    monkeypatch.setattr(captcha_tools, "_SOLVE_CAPTCHA_CEILING_SECONDS", 0.01)
+    async def solve(*_args: Any, **_kwargs: Any) -> ChallengeOutcome:
+        nonlocal solves
+        solves += 1
+        if failure is None:
+            await asyncio.Event().wait()
+            raise AssertionError("should be cancelled")
+        if isinstance(failure, Exception):
+            raise failure
+        return failure
+
+    monkeypatch.setattr(captcha_tools, "solve_challenge", solve)
+    monkeypatch.setattr(captcha_tools, "_SOLVE_CAPTCHA_CEILING_SECONDS", 0.01 if failure is None else 5)
     tools, _ = captcha_tools.build_captcha_tools(_task(), _provider(object()), organization_id="o_1")
-    result = await asyncio.wait_for(tools[0].handler({}), timeout=5)
-    assert result.status == "error"
+    logs = await asyncio.wait_for(_play_solve_replies(tools, [[{}, {}, {}]]), timeout=5)
+
+    assert solves == 1
+    [skipped] = [line for line in logs if line["event"] == "taskv3 batch calls skipped"]
+    assert (skipped["skipped"], skipped["after_error_class"]) == (2, error_class)
 
 
 @pytest.mark.asyncio
@@ -298,25 +541,41 @@ async def test_solve_captcha_threads_ids(monkeypatch: pytest.MonkeyPatch) -> Non
         "workflow_run_id": "wr_9",
         "browser_session_id": "bs_9",
         "probe_child_frames": True,
-        "report_no_target": False,
-        "describe_no_target": False,
+        "report_no_target": True,
     }
 
 
 @pytest.mark.asyncio
-async def test_solve_captcha_attempt_guard_stops_calling_ladder(monkeypatch: pytest.MonkeyPatch) -> None:
-    # A pathological loop must not run the solver forever: after the cap, the tool short-circuits with a
-    # steer-away result and never invokes the ladder again.
-    ladder = AsyncMock(return_value=_UNSOLVED)
-    monkeypatch.setattr(captcha_tools, "solve_challenge", ladder)
+@pytest.mark.parametrize("arm", [None, "control", "treatment"])
+async def test_solve_captcha_attempt_guard_stops_calling_ladder(
+    monkeypatch: pytest.MonkeyPatch, arm: RunArm | None
+) -> None:
+    """Catches the failure cap refusing a solve on the limits-off arm, or running one past the cap on the others."""
+    solves = 0
+
+    async def solve(*_args: Any, **_kwargs: Any) -> ChallengeOutcome:
+        nonlocal solves
+        solves += 1
+        return _UNSOLVED
+
+    monkeypatch.setattr(captcha_tools, "solve_challenge", solve)
+    monkeypatch.setattr(captcha_tools, "current_tool_call_seq", lambda: 7)
     tools, _ = captcha_tools.build_captcha_tools(_task(), _provider(object()), organization_id="o_1")
-    handler = tools[0].handler
-    for _ in range(captcha_tools._MAX_SOLVE_ATTEMPTS):
-        await handler({})
-    assert ladder.await_count == captcha_tools._MAX_SOLVE_ATTEMPTS
-    result = await handler({})
-    assert ladder.await_count == captcha_tools._MAX_SOLVE_ATTEMPTS  # not called again
-    assert result.status in {"ok", "error"}
+    cap = captcha_tools._MAX_SOLVE_ATTEMPTS
+    with _limits_arm(arm), capture_logs() as logs:
+        results = [await tools[0].handler({}) for _ in range(cap + 1)]
+
+    runs = arm == "treatment"
+    assert solves == cap + runs
+    assert all(result.error_class == "challenge_unsolved" for result in results[:cap])
+    if runs:
+        assert results[-1] == results[0]
+    else:
+        assert (results[-1].status, results[-1].ok_class) == ("ok", "attempts_exhausted")
+    before = [line["failed_solves_before"] for line in logs if line["event"] == "taskv3 captcha solve outcome"]
+    assert before == list(range(cap + runs))
+    assert _past_limit_lines(logs) == [("failed_solves", cap, not runs)]
+    assert {line["tool_call_seq"] for line in logs if line["event"] == "taskv3 captcha call past limit"} == {7}
 
 
 @pytest.mark.asyncio
@@ -411,44 +670,68 @@ class _MarkerOnlyPage:
 
     def __init__(self) -> None:
         self.url = "https://app.example/login"
+        self.main_frame = object()
         self.frames: list[Any] = []
+        self.markers = 1
 
     def locator(self, selector: str) -> _MarkerOnlyLocator:
-        return _MarkerOnlyLocator(1 if selector == captcha_solver_module._CAPTCHA_MARKER_SELECTOR else 0)
+        return _MarkerOnlyLocator(self.markers if selector == captcha_solver_module._CAPTCHA_MARKER_SELECTOR else 0)
 
     async def wait_for_timeout(self, _milliseconds: int) -> None:
         await asyncio.sleep(0)
+
+
+def _recaptcha_frame() -> SimpleNamespace:
+    element = SimpleNamespace(evaluate=AsyncMock(return_value=[304, 78]))
+    return SimpleNamespace(
+        url="https://www.google.com/recaptcha/api2/anchor?k=fixture&size=normal",
+        parent_frame=SimpleNamespace(parent_frame=None),
+        frame_element=AsyncMock(return_value=element),
+    )
+
+
+_CHECK_UNREAD = SolverExtensionCheck(found=False, solved=False, label="Cloudflare", unfinished=True)
+_CHECK_REMAINS = replace(_CHECK_UNREAD, found=True)
+_CHECK_GONE = replace(_CHECK_UNREAD, landed_on=LandedPage("https://app.example/denied", 403))
 
 
 class _SwitchableExtensionAgentFunction(ScopeRecordingAgentFunction):
     def __init__(self) -> None:
         super().__init__(record_arms=False)
         self.check: SolverExtensionCheck | None = None
+        self.second_look: SolverExtensionCheck | None = _CHECK_GONE
+        self.challenge_leaves = False
 
-    async def solver_extension_check(self, page: object) -> SolverExtensionCheck | None:
+    async def solver_extension_check(self, page: Any, **_kwargs: object) -> SolverExtensionCheck | None:
+        if self.check is not None and self.check.unfinished:
+            page.markers = 0 if self.challenge_leaves else 1
+            page.frames = [_recaptcha_frame()] if self.check.landed_on else []
         return self.check
+
+    async def page_after_challenge(self, page: Any) -> SolverExtensionCheck | None:
+        return self.second_look
 
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize(
-    ("no_target_arm", "target_on_screen", "no_target_reports"),
-    [(False, None, 0), (False, False, 0), (True, None, 0), (True, True, 0), (True, False, 2)],
-    ids=["control", "control_no_target", "treatment_unrecorded", "treatment_on_screen", "treatment_no_target"],
+    ("target_on_screen", "no_target_reports", "arm"),
+    [(None, 0, None), (True, 0, None), (False, 2, None), (False, 2, "treatment")],
+    ids=["unrecorded", "on_screen", "no_target", "no_target_limits_off"],
 )
 async def test_capped_solve_never_enters_lifecycle_scope(
-    monkeypatch: pytest.MonkeyPatch, no_target_arm: bool, target_on_screen: bool | None, no_target_reports: int
+    monkeypatch: pytest.MonkeyPatch, target_on_screen: bool | None, no_target_reports: int, arm: RunArm | None
 ) -> None:
-    # Each real solve opens the shared lifecycle scope once; once the failure cap trips, the tool
-    # fast-fails BEFORE the ladder, so the vendor lifecycle is never entered again.
+    # Each real solve opens the shared lifecycle scope once; once the failure cap trips, the tool fast-fails BEFORE
+    # the ladder, so the vendor lifecycle is never entered again, unless the run's arm switches the cap off.
     agent_function = _SwitchableExtensionAgentFunction()
     monkeypatch.setattr(app, "AGENT_FUNCTION", agent_function)
-    monkeypatch.setattr(settings, "TASK_V3_CAPTCHA_NO_TARGET", no_target_arm)
     monkeypatch.setattr(settings, "TASK_V3_GPT6_MIGRATION", True)
-    counts = captcha_tools.CaptchaToolCounts()
-    tools, _ = captcha_tools.build_captcha_tools(
-        _task(), _provider(_MarkerOnlyPage()), organization_id="o_1", counts=counts
-    )
-    handler = tools[0].handler
+    page = _MarkerOnlyPage()
+    tools, _ = captcha_tools.build_captcha_tools(_task(), _provider(page), organization_id="o_1")
+
+    async def handler(args: dict[str, Any]) -> ToolResult:
+        with _limits_arm(arm):
+            return await tools[0].handler(args)
 
     # The presence check found the marker but no solver applied: the text claims only that nothing a solver could
     # act on was found, and the no-op call spends no cap.
@@ -457,40 +740,102 @@ async def test_capped_solve_never_enters_lifecycle_scope(
         assert result.status == "error"
         assert "its probes found no captcha checkbox or widget to act on." in result.content
         assert "Not finished" not in result.content
-    # An extension check that did not finish is reported as unfinished, never as "found none", and spends no cap.
-    agent_function.check = SolverExtensionCheck(found=False, solved=False, unfinished=True)
-    for _ in range(captcha_tools._MAX_SOLVE_ATTEMPTS + 1):
+    # An extension check that did not finish is reported as unfinished, never as "found none". A full-page check that is
+    # still there, and a page that could not be read, are named even when no marker is left. None spends the cap.
+    unread = "a check for a checkbox or widget a solver acts on ran out of time or failed"
+    for check, second_look, marker_leaves, facts in (
+        (_CHECK_UNREAD, None, False, ("nothing was clicked", unread)),
+        (_CHECK_REMAINS, _CHECK_GONE, True, ("No checkbox was clicked", "it is still there", "still there: 1, ")),
+        (_CHECK_UNREAD, _CHECK_REMAINS, True, ("No checkbox was clicked", "still there: 2, ", unread)),
+        (_CHECK_UNREAD, _CHECK_UNREAD, True, ("nothing was clicked", "the page's document could not be read")),
+    ):
+        page.markers = 1
+        agent_function.check, agent_function.second_look = check, second_look
+        agent_function.challenge_leaves = marker_leaves
         result = await handler({})
-        assert "a check for a checkbox or widget a solver acts on ran out of time or failed" in result.content
+        assert result.status == "error"
+        assert [fact for fact in facts if fact not in result.content] == []
+        assert ("often passes on its own" in result.content) is not marker_leaves
         assert "found none" not in result.content
-    agent_function.check = SolverExtensionCheck(
-        found=True, solved=False, label="Cloudflare", target_on_screen=target_on_screen
+    # A Turnstile that passed without a click does not speak for a captcha frame that could not be measured.
+    unmeasured = SimpleNamespace(
+        url="https://client-api.arkoselabs.com/fc/gc/", parent_frame=page.main_frame, is_detached=lambda: False
     )
-    # On treatment a check with nothing on screen is no act, at most twice per task; then, and on control, it is a
-    # failed solve that spends the cap.
+    page.markers, page.frames = 1, [unmeasured]
+    agent_function.check = SolverExtensionCheck(
+        found=True,
+        solved=True,
+        label="Cloudflare",
+        passed_by_itself=True,
+        turnstiles=(TurnstileState("cf-chl-widget-0", passed=True),),
+    )
+    result = await handler({})
+    assert result.status == "error"
+    for fact in (
+        "has passed without a click",
+        "cf-chl-widget-0 passed",
+        "possibly a captcha frame that could not be measured",
+        "1 frame whose address names a captcha vendor",
+    ):
+        assert fact in result.content
+    page.frames = []
+    agent_function.second_look, agent_function.challenge_leaves = _CHECK_GONE, False
+    # A check with nothing on screen is no failed solve, at most twice per task; after that it spends the cap.
     no_target_content = None
     for call in range(no_target_reports + captcha_tools._MAX_SOLVE_ATTEMPTS):
+        agent_function.check = SolverExtensionCheck(
+            found=True, solved=False, label="Cloudflare", target_on_screen=target_on_screen
+        )
         with capture_logs() as logs:
             result = await handler({})
         assert result.status == "error"
         [line] = [e for e in logs if e["event"] == "taskv3 captcha solve outcome"]
-        if call < no_target_reports:
+        assert line["failed_solves_before"] == max(0, call - no_target_reports)
+        if no_target_reports:
+            # Past the allowance the call spends the cap but tells the agent exactly what a free no-target call did.
             assert line["solve_attempts"] == "extension:no_target"
             assert "often passes on its own" not in result.content
-            no_target_content = result.content
-        elif no_target_reports:
-            # Past the allowance the call spends the cap but tells the agent exactly what a free no-target call did.
-            assert line["solve_attempts"] == "extension:no_target_spent"
+            no_target_content = no_target_content or result.content
             assert result.content == no_target_content
         else:
             assert line["solve_attempts"] == "extension:not_solved"
-    assert counts.no_target == no_target_reports
-    assert agent_function.events == ["enter", "exit"] * (3 * captcha_tools._MAX_SOLVE_ATTEMPTS + 2 + no_target_reports)
+        if call == no_target_reports:
+            # A challenge that has left is no solve and no failed try, so the count of failures goes on from here. The
+            # page behind it can have a captcha of its own.
+            for landed_on, did, seen in (
+                (None, "clicked nothing", "HTTP status 403"),
+                (
+                    LandedPage("https://app.example/denied", None, after_click=True, unread=True),
+                    "clicked a checkbox",
+                    "could not check the new page",
+                ),
+                (
+                    LandedPage("https://app.example/denied", 403, after_click=True, same_page=True),
+                    "clicked a checkbox",
+                    "the page did not change: it is still https://app.example/denied, HTTP status 403",
+                ),
+            ):
+                page.markers = 1
+                agent_function.challenge_leaves = landed_on is not None
+                agent_function.check = replace(_CHECK_UNREAD, landed_on=landed_on)
+                result = await handler({})
+                assert (result.status, result.ok_class) == ("ok", "check_incomplete")
+                for fact in (did, "https://app.example/denied", seen):
+                    assert fact in result.content
+                assert "the challenge is gone" not in result.content
+                assert "often passes on its own" not in result.content
+            assert "'captcha' 304x78 px" in result.content
+            page.markers, page.frames = 1, []
+    assert agent_function.events == ["enter", "exit"] * (3 * captcha_tools._MAX_SOLVE_ATTEMPTS + 6 + no_target_reports)
 
     events_at_cap = list(agent_function.events)
     result = await handler({})
-    assert result.status == "ok"  # steer-away, not another solver run
-    assert agent_function.events == events_at_cap  # no further enter/exit
+    if arm == "treatment":
+        assert result.content == no_target_content
+        assert agent_function.events == [*events_at_cap, "enter", "exit"]
+    else:
+        assert result.status == "ok"  # steer-away, not another solver run
+        assert agent_function.events == events_at_cap  # no further enter/exit
 
 
 @pytest.mark.asyncio

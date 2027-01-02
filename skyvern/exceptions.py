@@ -3,6 +3,7 @@ import re
 from collections.abc import Sequence
 from dataclasses import dataclass
 from datetime import UTC, datetime
+from enum import StrEnum
 from http import HTTPStatus
 from importlib.util import find_spec
 from typing import TYPE_CHECKING, Literal, NoReturn
@@ -12,6 +13,7 @@ from skyvern.utils.strings import is_uuid
 
 if TYPE_CHECKING:
     from skyvern.errors.errors import UserDefinedError
+    from skyvern.webeye.utils.challenge_signature import TurnstileState
 
 # Representative modules that indicate the local extra is installed enough for
 # embedded/browser import graphs. Keep this list intentionally small, but include
@@ -152,6 +154,13 @@ class SkyvernHTTPException(SkyvernException):
         self.error_code = error_code
         self.headers = headers
         super().__init__(message)
+
+
+class WorkflowRunCreditsExhausted(SkyvernHTTPException):
+    """The billing check refused a run's start because the organization's credits are used up."""
+
+    def __init__(self, message: str) -> None:
+        super().__init__(message, status_code=HTTPStatus.PAYMENT_REQUIRED)
 
 
 class WorkflowPinnedByRunGroup(SkyvernHTTPException):
@@ -391,10 +400,19 @@ class CardNumberInputMismatch(SkyvernException):
         )
 
 
+SecretReadbackResult = Literal["stayed_empty", "changed_value", "not_confirmed"]
+
+_SECRET_READBACK_RESULT_TEXT: dict[SecretReadbackResult, str] = {
+    "stayed_empty": "the field stayed empty after the saved value was entered",
+    "changed_value": "the field changed the saved value",
+    "not_confirmed": "the field could not be read to confirm the saved value",
+}
+
+
 class SecretInputMismatch(SkyvernException):
-    def __init__(self) -> None:
+    def __init__(self, readback_result: SecretReadbackResult) -> None:
         # No secret material in the message: not the value, its length, or its character classes.
-        super().__init__("Secret input read-back mismatch after re-entry.")
+        super().__init__(f"Secret input read-back mismatch: {_SECRET_READBACK_RESULT_TEXT[readback_result]}.")
 
 
 class FreeTextInputMismatch(SkyvernException):
@@ -609,10 +627,19 @@ class CredentialUseRefused(PermissionError):
     """Credential-use rules refused this run's browser session or profile."""
 
 
+class BrowserDownloadCaptureFailed(SkyvernException):
+    pass
+
+
 CODE_BLOCK_BROWSER_NOT_ACQUIRED_ERROR_CODE = "code_block_browser_not_acquired"
 CODE_BLOCK_BROWSER_ACCESS_REFUSED_ERROR_CODE = "code_block_browser_access_refused"
+CODE_BLOCK_BROWSER_CAPTURE_FAILED_ERROR_CODE = "code_block_browser_capture_failed"
 CODE_BLOCK_BROWSER_STAGE_ERROR_CODES = frozenset(
-    {CODE_BLOCK_BROWSER_NOT_ACQUIRED_ERROR_CODE, CODE_BLOCK_BROWSER_ACCESS_REFUSED_ERROR_CODE}
+    {
+        CODE_BLOCK_BROWSER_NOT_ACQUIRED_ERROR_CODE,
+        CODE_BLOCK_BROWSER_ACCESS_REFUSED_ERROR_CODE,
+        CODE_BLOCK_BROWSER_CAPTURE_FAILED_ERROR_CODE,
+    }
 )
 
 
@@ -690,6 +717,9 @@ class CaptchaSolveError(SkyvernException):
     dedicated typed arm (logged as a handled failure) instead of the generic
     "Unhandled exception" arm. Cloud captcha-solve exceptions subclass this too.
     """
+
+    # The Cloudflare Turnstile widgets that the solver read before it gave up.
+    turnstiles: "tuple[TurnstileState, ...]" = ()
 
 
 class CaptchaNotSolvedInTime(CaptchaSolveError):
@@ -876,6 +906,18 @@ class InvalidCredentialId(SkyvernHTTPException):
                 " parameter's bitwarden_item_id field."
             )
         super().__init__(message, status_code=HTTPStatus.BAD_REQUEST)
+
+
+class InvalidWorkflowReferenceId(SkyvernHTTPException):
+    """The same message whether the id belongs to another organization, does not exist, or is malformed."""
+
+    def __init__(self, field_name: str, value: str, resource: str, block_label: str | None = None) -> None:
+        shown = value if len(value) <= 200 else "<value too long to show>"
+        location = f"Block {block_label}: " if block_label else ""
+        super().__init__(
+            f"{location}Invalid {field_name}: {shown}. Failed to resolve to a {resource} in this organization.",
+            status_code=HTTPStatus.BAD_REQUEST,
+        )
 
 
 class SequentialCredentialLimitExceeded(SkyvernHTTPException):
@@ -1287,6 +1329,19 @@ class DownloadFileMaxWaitingTime(SkyvernException):
         super().__init__(f"Long-time downloading files [{downloading_files}].")
 
 
+class SessionDownloadRefused(SkyvernException):
+    """The browser session refused a download over a limit that a second attempt at the same file passes too."""
+
+
+class SessionDownloadNotSaved(SkyvernException):
+    """The session refused a download over a limit that a second attempt may not pass or that is unknown, or the browser
+    ended the download early."""
+
+
+class SessionDownloadUnfinished(SkyvernException):
+    """A download was still arriving, or being saved, when the step's download wait ended."""
+
+
 class NoFileDownloadTriggered(SkyvernException):
     def __init__(self, element_id: str) -> None:
         super().__init__(f"Clicking on element doesn't trigger the file download. element_id={element_id}")
@@ -1444,6 +1499,15 @@ class CredentialItemNotFoundError(ValueError):
 
 class CredentialSourceNotConfiguredError(ValueError):
     """The organization or workflow lacks configuration a credential read needs."""
+
+
+class FailureWithShortReason(ValueError):
+    """`str()` is the whole reason, also with words that are only for customers' programs. `short` leaves those out, for
+    a reader with little room such as the agent of a later step."""
+
+    def __init__(self, short: str, for_programs: str) -> None:
+        super().__init__(f"{short}\n{for_programs}")
+        self.short = short
 
 
 class CredentialVaultShapeMismatchError(SkyvernHTTPException):
@@ -1963,6 +2027,35 @@ class FailedToGetTOTPVerificationCode(SkyvernException):
         super().__init__(f"Failed to get TOTP verification code. reason: {reason}")
 
 
+MailboxProvider = Literal["gmail", "outlook"]
+MAILBOX_NEEDS_RECONNECT_REASONS: dict[MailboxProvider, str] = {
+    "gmail": (
+        "This login gets its code from a Gmail account that Skyvern can't read any more. "
+        "Reconnect it in Integrations, then run the agent again."
+    ),
+    "outlook": (
+        "This login gets its code from an Outlook account that Skyvern can't read any more. "
+        "Reconnect it in Integrations, then run the agent again."
+    ),
+}
+
+
+def lost_mailbox_provider(reason: str | None) -> MailboxProvider | None:
+    if not reason:
+        return None
+    return next((provider for provider, text in MAILBOX_NEEDS_RECONNECT_REASONS.items() if text in reason), None)
+
+
+class MailboxNeedsReconnect(FailedToGetTOTPVerificationCode):
+    reason: str
+
+    def __init__(self, provider: MailboxProvider, *, other_inbox_connected: bool) -> None:
+        self.provider = provider
+        self.other_inbox_connected = other_inbox_connected
+        self.reason = MAILBOX_NEEDS_RECONNECT_REASONS[provider]
+        SkyvernException.__init__(self, self.reason)
+
+
 class SkyvernContextWindowExceededError(SkyvernException):
     def __init__(self, model: str | None = None, prompt_name: str | None = None) -> None:
         details = []
@@ -2189,6 +2282,39 @@ class BrowserSessionStartupTimeout(SkyvernHTTPException):
         )
 
 
+class EgressRouteRefusal(StrEnum):
+    not_found = "not_found"
+    not_approved = "not_approved"
+    revoked = "revoked"
+    incompatible = "incompatible"
+    unreachable = "unreachable"
+    conflict = "conflict"
+
+
+_EGRESS_ROUTE_REFUSAL_MESSAGES = {
+    EgressRouteRefusal.not_found: "Egress route not found.",
+    EgressRouteRefusal.not_approved: "This egress route has not been approved by an organization admin yet.",
+    EgressRouteRefusal.revoked: "This egress route has been revoked.",
+    EgressRouteRefusal.incompatible: "This egress route cannot be used with the requested browser session.",
+    EgressRouteRefusal.unreachable: "This egress route did not respond.",
+    EgressRouteRefusal.conflict: "egress_route_id cannot be combined with proxy_location or proxy_session_id.",
+}
+
+
+class EgressRouteUnavailable(SkyvernHTTPException):
+    """A selected egress route that cannot carry the session. The session is refused, never moved to other egress."""
+
+    def __init__(self, reason: EgressRouteRefusal) -> None:
+        self.reason = reason
+        super().__init__(
+            _EGRESS_ROUTE_REFUSAL_MESSAGES[reason],
+            status_code=(
+                HTTPStatus.NOT_FOUND if reason is EgressRouteRefusal.not_found else HTTPStatus.UNPROCESSABLE_ENTITY
+            ),
+            error_code=f"egress_route_{reason.value}",
+        )
+
+
 class TooManyStartingBrowserSessions(SkyvernHTTPException):
     def __init__(self, retry_after_seconds: int, *, starting_sessions: int, max_starting_sessions: int) -> None:
         self.retry_after_seconds = retry_after_seconds
@@ -2209,6 +2335,11 @@ class BrowserProfileNotFound(SkyvernHTTPException):
         if organization_id:
             message += f" for organization {organization_id}"
         super().__init__(message, status_code=HTTPStatus.NOT_FOUND)
+
+
+class CredentialFolderNotFound(SkyvernHTTPException):
+    def __init__(self, folder_id: str) -> None:
+        super().__init__(f"Credential folder {folder_id} not found", status_code=HTTPStatus.NOT_FOUND)
 
 
 class APIKeyNotFound(SkyvernHTTPException):
@@ -2362,6 +2493,16 @@ class CodeBlockRunnerSelectionError(SkyvernException):
     The block-execution call site catches this and fails the block closed instead of
     silently falling back to in-process execution.
     """
+
+
+class DownloadCopyError(SkyvernException):
+    """This process could not keep a stored download on its own disk. The stored file is not affected."""
+
+    def __init__(self, filename: str, error: OSError) -> None:
+        super().__init__(
+            f"The file {filename} was downloaded and stored, but the run could not write its own copy of it to disk: "
+            f"{error.strerror or type(error).__name__}."
+        )
 
 
 class DownloadSaveIncompleteError(SkyvernException):

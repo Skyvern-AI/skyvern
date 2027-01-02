@@ -25,13 +25,24 @@ export function browserIsLive({
   debugStream,
   runId,
   runStream,
+  runningBrowserSessionId,
+  runningBrowserStream,
 }: {
   liveSurface: LiveSurface;
   debugBrowserSessionId: string | null;
   debugStream: DebugBrowserStream | null;
   runId: string | undefined;
   runStream: RunBrowserStream | null;
+  runningBrowserSessionId: string | null;
+  runningBrowserStream: DebugBrowserStream | null;
 }): boolean {
+  if (liveSurface === "selected") {
+    return (
+      runningBrowserSessionId != null &&
+      runningBrowserStream?.browserSessionId === runningBrowserSessionId &&
+      runningBrowserStream.state === "live"
+    );
+  }
   if (liveSurface === "run") {
     return (
       runStream !== null &&

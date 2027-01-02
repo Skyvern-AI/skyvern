@@ -5,12 +5,18 @@ import hashlib
 import os
 import re
 import tempfile
+import threading
 import uuid
-from collections.abc import Awaitable, Callable
+from collections.abc import AsyncIterator, Awaitable, Callable, Iterator
+from contextlib import asynccontextmanager, contextmanager
 from pathlib import Path
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, NamedTuple, TypeVar
+
+import aiofiles
 
 from skyvern.constants import BROWSER_CELL_DOWNLOAD_ARTIFACT_ID_PREFIX, BROWSER_CELL_DOWNLOAD_URI_SEGMENT
+from skyvern.exceptions import DownloadCopyError
+from skyvern.utils.stoppable_file import StoppableFile
 
 if TYPE_CHECKING:
     from skyvern.forge.sdk.artifact.models import Artifact
@@ -21,6 +27,8 @@ _CELL_DOWNLOAD_URI = re.compile(
 )
 _CELL_DOWNLOAD_ID = re.compile(rf"{BROWSER_CELL_DOWNLOAD_ARTIFACT_ID_PREFIX}[0-9]+")
 CELL_DOWNLOAD_COPIES = ".cell-downloads"
+
+_T = TypeVar("_T")
 
 
 def is_browser_cell_download_uri(uri: str) -> bool:
@@ -50,38 +58,93 @@ def _get_cell_download_copy(run_dir: Path, artifact_id: str) -> Path | None:
     return next((path for path in folder.iterdir() if path.is_file() and not path.is_symlink()), None)
 
 
-async def load_verified_cell_download(
-    run_dir: Path, artifact: Artifact, retrieve: Callable[[Artifact], Awaitable[bytes | None]]
-) -> tuple[Path | None, bytes] | None:
-    """Read a scoped registered download. The path is present only for a verified local copy."""
+class CellDownloadFile(NamedTuple):
+    path: Path
+    is_copy: bool
+
+
+@contextmanager
+def local_disk_errors(filename: str) -> Iterator[None]:
+    try:
+        yield
+    except OSError as error:
+        raise DownloadCopyError(filename, error) from error
+
+
+async def write_download_copy(chunks: AsyncIterator[bytes], path: Path, filename: str) -> None:
+    """Write the chunks to ``path``. A failed write raises DownloadCopyError; a failed read raises its own error."""
+    with local_disk_errors(filename):
+        file = await aiofiles.open(path, "wb")
+    try:
+        async for chunk in chunks:
+            with local_disk_errors(filename):
+                await file.write(chunk)
+    finally:
+        # Closing writes out what is still buffered.
+        with local_disk_errors(filename):
+            await file.close()
+
+
+@asynccontextmanager
+async def verified_cell_download(
+    run_dir: Path, artifact: Artifact, retrieve_to_path: Callable[[Artifact, Path], Awaitable[bool]]
+) -> AsyncIterator[CellDownloadFile | None]:
+    """A scoped registered download on local disk, after its size and SHA-256 matched there.
+
+    A file that is not yet a published copy is deleted on exit unless publish_cell_download_copy moved it.
+    """
     size = artifact.file_size
     checksum = artifact.checksum
+    filename = Path(artifact.uri).name
+    stop = threading.Event()
     if size is None or size < 0 or not checksum:
-        return None
+        yield None
+        return
 
-    def matches(data: bytes) -> bool:
-        return len(data) == size and hashlib.sha256(data).hexdigest() == checksum
+    def matches(path: Path) -> bool:
+        with StoppableFile(path, stop) as file:
+            if os.fstat(file.fileno()).st_size != size:
+                return False
+            return hashlib.file_digest(file, "sha256").hexdigest() == checksum
 
-    def read_local() -> tuple[Path, bytes] | None:
+    def find_copy() -> Path | None:
         try:
             copy = _get_cell_download_copy(run_dir, artifact.artifact_id)
-            if copy is not None:
-                with copy.open("rb") as file:
-                    data = file.read(size + 1)
-                if matches(data):
-                    return copy, data
+            return copy if copy is not None and matches(copy) else None
         except OSError:
-            pass
-        return None
+            return None
 
-    if (local := await asyncio.to_thread(read_local)) is not None:
-        return local
-    data = await retrieve(artifact)
-    return (None, data) if data is not None and matches(data) else None
+    async def in_thread(check: Callable[[], _T]) -> _T:
+        try:
+            return await asyncio.to_thread(check)
+        except asyncio.CancelledError:
+            stop.set()
+            raise
+
+    if (copy := await in_thread(find_copy)) is not None:
+        yield CellDownloadFile(copy, is_copy=True)
+        return
+
+    copies = run_dir / CELL_DOWNLOAD_COPIES
+    if not copies.resolve().is_relative_to(run_dir.resolve()):
+        raise ValueError("cell download copy escaped its run directory")
+    with local_disk_errors(filename):
+        copies.mkdir(parents=True, exist_ok=True, mode=0o700)
+        descriptor, name = tempfile.mkstemp(dir=copies)
+        os.close(descriptor)
+    staged = Path(name)
+    try:
+        verified = await retrieve_to_path(artifact, staged)
+        if verified:
+            with local_disk_errors(filename):
+                verified = await in_thread(lambda: matches(staged))
+        yield CellDownloadFile(staged, is_copy=False) if verified else None
+    finally:
+        staged.unlink(missing_ok=True)
 
 
-def write_cell_download_copy(run_dir: Path, artifact_id: str, filename: str, data: bytes) -> Path:
-    """Publish a private consumer copy identified by the already registered artifact."""
+def publish_cell_download_copy(run_dir: Path, artifact_id: str, filename: str, source: Path) -> Path:
+    """Move a verified file to the private consumer copy identified by the already registered artifact."""
     if (
         not _CELL_DOWNLOAD_ID.fullmatch(artifact_id)
         or filename in {"", ".", ".."}
@@ -93,16 +156,10 @@ def write_cell_download_copy(run_dir: Path, artifact_id: str, filename: str, dat
     if not folder.resolve().is_relative_to(run_dir.resolve()):
         raise ValueError("cell download copy escaped its run directory")
     existing = _get_cell_download_copy(run_dir, artifact_id)
-    folder.mkdir(parents=True, exist_ok=True, mode=0o700)
     file = folder / filename
-    with tempfile.NamedTemporaryFile(dir=folder.parent, delete=False) as staging:
-        temporary = Path(staging.name)
-        try:
-            staging.write(data)
-            staging.close()
-            temporary.replace(file)
-        finally:
-            temporary.unlink(missing_ok=True)
+    with local_disk_errors(filename):
+        folder.mkdir(parents=True, exist_ok=True, mode=0o700)
+        source.replace(file)
     if existing is not None and existing != file:
         existing.unlink(missing_ok=True)
     return file

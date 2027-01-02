@@ -18,7 +18,7 @@ You describe a task in plain words. Ember turns it into an agent, tests it in a 
 
 <Steps>
   <Step title="Sign up and open Home">
-    Create an account at [app.skyvern.com](https://app.skyvern.com). A new account answers a few short questions first (you can click **Skip for now**), then lands on **Home**.
+    Create an account at [app.skyvern.com](https://app.skyvern.com). A new account answers a few short questions first (you can click **Skip for now**), then adds a card to start its [14-day free trial](/cloud/account#your-14-day-trial), or clicks **Choose a plan now**. Then it lands on **Home**.
 
     If you described a task in those questions, it is already in the prompt box.
   </Step>
@@ -75,7 +75,7 @@ You describe a task in plain words. Ember turns it into an agent, tests it in a 
   <Step title="Watch it and read the results">
     Studio switches to the run. The **Browser** pane shows the browser live, and the **Run** pane's **Overview** tab shows each block as it runs.
 
-    When the run ends, open the **Outputs** tab in the Run pane. You'll find the data the agent returned (**Extracted information** and **Run outputs**), any **Errors**, and links to **Downloaded files**.
+    When the run ends, open the **Outputs** tab in the Run pane. You'll find any **Errors**, the files the run saved under **Files**, and the data the agent returned: **Extracted information**, then one section for each block that returned data. Switch from **Table** to **JSON** to see all of it as JSON. A completed run also lists its **Downloaded files** on the **Overview** tab.
 
     <img src="/images/cloud/cloud-first-run-outputs.png" alt="A completed run with the Run pane on Outputs showing the extracted Hacker News posts" />
   </Step>
@@ -99,7 +99,7 @@ If a run fails, the Run pane shows what went wrong with a **Fix with Ember** but
 
 | Start from | How | What you get |
 |---|---|---|
-| A template | On Home, scroll to **Start from a template** and click a card | A copy of the template named "*template name* (copy)", open in Studio. Ember posts what it does and which inputs it needs. |
+| A template | On Home, scroll to **Start from a template** and click a card | Your own copy of the template, open in Studio. Ember shows what it does and its inputs, and **Run agent** starts it. |
 | Your own template | **Agents** → **All Agents** → **Create** → **From Template** | A copy of an agent your team saved with **Save as Template** |
 | Nothing | **Start with a blank canvas** under the Home prompt, or **New Agent** in the sidebar | An empty agent in Studio. Ask Ember or add blocks by hand. |
 | A file | **Import** on the **All Agents** page | An agent from a YAML, JSON or ZIP export, or generated from a PDF procedure |

@@ -229,21 +229,6 @@ def test_email_from_id_token_prefers_email_claim() -> None:
     )
 
     assert microsoft_oauth_service.email_from_id_token(token) == "mailbox@example.test"
-    tenant_id = "11111111-1111-4111-8111-111111111111"
-    object_id = "22222222-2222-4222-8222-222222222222"
-    claims: dict[str, object] = {
-        "tid": tenant_id,
-        "oid": object_id,
-        "aud": "client",
-        "iss": f"https://login.microsoftonline.com/{tenant_id}/v2.0",
-        "exp": 4102444800,
-        "nonce": "nonce",
-    }
-    validate = microsoft_oauth_service.validate_token_endpoint_identity
-    assert validate(_unsigned_id_token(claims), "client", nonce="nonce") == (tenant_id, object_id)
-    assert validate(_unsigned_id_token(claims), "client", nonce="wrong") is None
-    for invalid in ({"aud": "wrong"}, {"iss": "https://invalid.example"}, {"exp": 0}, {"oid": "invalid"}):
-        assert validate(_unsigned_id_token(claims | invalid), "client") is None
 
 
 @pytest.mark.asyncio
@@ -336,7 +321,7 @@ async def test_powerbi_authorization_binds_the_authenticated_owner(monkeypatch: 
         ),
         (
             microsoft_oauth_service.IncompatibleScopeProfileError(
-                "Microsoft Graph and Power BI permissions require separate connections. Connect a separate account."
+                "This Microsoft account was connected for a different app. Connect it again as a separate account."
             ),
             409,
         ),
@@ -524,27 +509,6 @@ async def test_powerbi_callback_promotes_only_the_restricted_owner_bound_grant(
     monkeypatch.setattr(
         microsoft_oauth_routes.app.AGENT_FUNCTION,
         "powerbi_native_connections_available",
-        AsyncMock(return_value=False),
-    )
-    monkeypatch.setattr(
-        microsoft_oauth_routes.app.AGENT_FUNCTION,
-        "powerbi_identity_reconnect_available",
-        AsyncMock(return_value=True),
-    )
-    monkeypatch.setattr(
-        microsoft_oauth_routes.app.AGENT_FUNCTION,
-        "finish_identity_reconnect",
-        AsyncMock(return_value=True),
-    )
-    reconnected = await microsoft_oauth_routes.microsoft_oauth_callback(
-        CreateMicrosoftOAuthCallbackRequest(code="code", state="reconnect.synthetic"),
-        SimpleNamespace(organization_id="org_1"),
-        "user-owner",
-    )
-    assert reconnected.credential.id == "cred_1"
-    monkeypatch.setattr(
-        microsoft_oauth_routes.app.AGENT_FUNCTION,
-        "powerbi_identity_reconnect_available",
         AsyncMock(return_value=False),
     )
     with pytest.raises(HTTPException) as denied:
@@ -1459,7 +1423,10 @@ async def test_invalid_grant_raises_reconnect_message_and_expires_the_credential
 
 
 @pytest.mark.asyncio
-async def test_callback_rejects_missing_mail_read_before_promoting(monkeypatch: pytest.MonkeyPatch) -> None:
+@pytest.mark.parametrize("scope", ["Mail.Read", "Files.ReadWrite.All"])
+async def test_callback_rejects_a_missing_product_scope_before_promoting(
+    monkeypatch: pytest.MonkeyPatch, scope: str
+) -> None:
     promote = AsyncMock()
     monkeypatch.setattr(
         microsoft_oauth_routes.microsoft_oauth_service,
@@ -1470,7 +1437,7 @@ async def test_callback_rejects_missing_mail_read_before_promoting(monkeypatch: 
                 consent_redirect_uri="https://app/cb",
                 consent_code_verifier="verifier",
                 consent_app_origin="https://app",
-                scopes_requested=["Mail.Read", "offline_access"],
+                scopes_requested=[scope, "offline_access"],
             )
         ),
     )
@@ -1490,9 +1457,58 @@ async def test_callback_rejects_missing_mail_read_before_promoting(monkeypatch: 
 
     assert exc_info.value.status_code == 400
     assert exc_info.value.detail == (
-        "Microsoft did not grant Mail.Read. Please re-connect and accept all requested permissions."
+        f"Microsoft did not grant {scope}. Please re-connect and accept all requested permissions."
     )
     promote.assert_not_awaited()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(("scope", "shared"), [("Files.ReadWrite.All", False), ("Mail.Read", True)])
+async def test_a_new_files_account_starts_personal(monkeypatch: pytest.MonkeyPatch, scope: str, shared: bool) -> None:
+    """Connecting OneDrive opens one person's files to every member's runs."""
+    now = datetime.datetime.now(datetime.UTC).replace(tzinfo=None)
+    credential = MicrosoftOAuthCredentialBase(
+        id="msoac_new",
+        organization_id="org_1",
+        credential_name="Default",
+        state="active",
+        scopes_requested=[scope, "offline_access"],
+        scopes_granted=[scope],
+        created_at=now,
+        modified_at=now,
+    )
+    context = PendingConsentContext(
+        credential_id=credential.id,
+        consent_redirect_uri="https://app/cb",
+        consent_code_verifier="verifier",
+        scopes_requested=credential.scopes_requested,
+    )
+    # Microsoft also returns the permissions this person once gave Skyvern for another product.
+    granted = "Files.ReadWrite.All Mail.Read Mail.Send offline_access"
+    tokens = {"refresh_token": "refresh", "access_token": "access", "scope": granted}
+    promoted: dict[str, object] = {}
+
+    async def promote(**kwargs: object) -> MicrosoftOAuthCredentialBase:
+        promoted.update(kwargs)
+        return credential
+
+    service = microsoft_oauth_routes.microsoft_oauth_service
+    monkeypatch.setattr(service, "load_pending_consent_context", AsyncMock(return_value=context))
+    monkeypatch.setattr(service, "exchange_code_for_tokens", AsyncMock(return_value=tokens))
+    monkeypatch.setattr(service, "promote_pending_credential", promote)
+    monkeypatch.setattr(microsoft_oauth_routes.outlook, "fetch_primary_account_email", AsyncMock(return_value=None))
+    monkeypatch.setattr(
+        microsoft_oauth_routes.app.AGENT_FUNCTION, "can_share_microsoft_credentials", AsyncMock(return_value=True)
+    )
+
+    await microsoft_oauth_routes.microsoft_oauth_callback(
+        CreateMicrosoftOAuthCallbackRequest(code="code", state="state"),
+        SimpleNamespace(organization_id="org_1"),
+        "user-1",
+    )
+
+    assert promoted["share"] is shared
+    assert promoted["scopes_granted"] == [scope, "offline_access"]
 
 
 @pytest.mark.asyncio
@@ -1532,12 +1548,17 @@ async def test_outlook_reconnect_same_account_promotes_existing_connection(
             return_value={
                 "refresh_token": "refresh-new",
                 "access_token": "access-new",
-                "scope": "Mail.Read User.Read offline_access",
+                "scope": "Mail.Read Mail.ReadWrite https://graph.microsoft.com/Mail.Send User.Read offline_access",
                 "id_token": _unsigned_id_token({"tid": "tenant-1", "oid": "object-1"}),
             }
         ),
     )
-    promote = AsyncMock(return_value=credential)
+    promoted: dict[str, object] = {}
+
+    async def promote(**kwargs: object) -> MicrosoftOAuthCredentialBase:
+        promoted.update(kwargs)
+        return credential
+
     monkeypatch.setattr(microsoft_oauth_routes.microsoft_oauth_service, "promote_pending_credential", promote)
     monkeypatch.setattr(microsoft_oauth_routes.outlook, "fetch_primary_account_email", AsyncMock(return_value=None))
     monkeypatch.setattr(microsoft_oauth_routes, "record_request_audit_event", AsyncMock())
@@ -1549,9 +1570,9 @@ async def test_outlook_reconnect_same_account_promotes_existing_connection(
     )
 
     assert response.credential.id == "msoac_existing"
-    promote.assert_awaited_once()
-    assert promote.await_args.kwargs["tenant_id"] == "tenant-1"
-    assert promote.await_args.kwargs["object_id"] == "object-1"
+    assert (promoted["tenant_id"], promoted["object_id"]) == ("tenant-1", "object-1")
+    # Permissions granted through another connection must not reach a shared read-only account by a plain reconnect.
+    assert promoted["scopes_granted"] == ["Mail.Read", "User.Read", "offline_access"]
 
 
 @pytest.mark.asyncio
@@ -1699,10 +1720,19 @@ async def test_microsoft_oauth_callback_prefers_graph_mail_then_falls_back_to_cl
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("status", [401, 408, 429, 503])
-async def test_microsoft_oauth_callback_preserves_email_on_transient_graph_failure(
+@pytest.mark.parametrize(
+    ("status", "stored_email", "expected_email", "written"),
+    [
+        *((status, "correct@example.test", "correct@example.test", []) for status in (401, 408, 429, 503)),
+        (403, None, "claim@example.test", ["claim@example.test"]),
+    ],
+)
+async def test_microsoft_oauth_callback_uses_the_claim_only_when_graph_refuses_for_good(
     monkeypatch: pytest.MonkeyPatch,
     status: int,
+    stored_email: str | None,
+    expected_email: str,
+    written: list[str],
 ) -> None:
     now = datetime.datetime.now(datetime.UTC).replace(tzinfo=None)
     credential = MicrosoftOAuthCredentialBase(
@@ -1712,7 +1742,7 @@ async def test_microsoft_oauth_callback_preserves_email_on_transient_graph_failu
         state="active",
         scopes_requested=["Mail.Read"],
         scopes_granted=["Mail.Read"],
-        email_address="correct@example.test",
+        email_address=stored_email,
         created_at=now,
         modified_at=now,
     )
@@ -1745,11 +1775,10 @@ async def test_microsoft_oauth_callback_preserves_email_on_transient_graph_failu
         "promote_pending_credential",
         AsyncMock(return_value=credential),
     )
-    email_from_id_token = MagicMock(return_value="upn@example.test")
     monkeypatch.setattr(
         microsoft_oauth_routes.microsoft_oauth_service,
         "email_from_id_token",
-        email_from_id_token,
+        lambda _id_token: "Claim@Example.Test",
     )
     monkeypatch.setattr(
         microsoft_oauth_routes.outlook,
@@ -1758,91 +1787,16 @@ async def test_microsoft_oauth_callback_preserves_email_on_transient_graph_failu
             side_effect=microsoft_oauth_routes.outlook.OutlookAPIError(
                 status=status,
                 code="upstream_unavailable",
-                message="temporary failure",
-            )
-        ),
-    )
-    update_email_address = AsyncMock(return_value=True)
-    monkeypatch.setattr(
-        microsoft_oauth_routes.microsoft_oauth_service,
-        "update_email_address",
-        update_email_address,
-    )
-
-    response = await microsoft_oauth_routes.microsoft_oauth_callback(
-        CreateMicrosoftOAuthCallbackRequest(code="code", state="state"),
-        SimpleNamespace(organization_id="org_1"),
-        "user_1",
-    )
-
-    assert response.credential.email_address == "correct@example.test"
-    email_from_id_token.assert_not_called()
-    update_email_address.assert_not_awaited()
-
-
-@pytest.mark.asyncio
-async def test_microsoft_oauth_callback_falls_back_to_claim_on_non_transient_graph_failure(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    now = datetime.datetime.now(datetime.UTC).replace(tzinfo=None)
-    credential = MicrosoftOAuthCredentialBase(
-        id="msoac_1",
-        organization_id="org_1",
-        credential_name="Default",
-        state="active",
-        scopes_requested=["Mail.Read"],
-        scopes_granted=["Mail.Read"],
-        email_address=None,
-        created_at=now,
-        modified_at=now,
-    )
-    monkeypatch.setattr(
-        microsoft_oauth_routes.microsoft_oauth_service,
-        "load_pending_consent_context",
-        AsyncMock(
-            return_value=PendingConsentContext(
-                credential_id=credential.id,
-                consent_redirect_uri="https://app/cb",
-                consent_code_verifier="verifier",
-                scopes_requested=["Mail.Read", "offline_access"],
-            )
-        ),
-    )
-    monkeypatch.setattr(
-        microsoft_oauth_routes.microsoft_oauth_service,
-        "exchange_code_for_tokens",
-        AsyncMock(
-            return_value={
-                "refresh_token": "refresh-token",
-                "access_token": "access-token",
-                "scope": "Mail.Read offline_access",
-                "id_token": "id-token",
-            }
-        ),
-    )
-    monkeypatch.setattr(
-        microsoft_oauth_routes.microsoft_oauth_service,
-        "promote_pending_credential",
-        AsyncMock(return_value=credential),
-    )
-    email_from_id_token = MagicMock(return_value="Claim@Example.Test")
-    monkeypatch.setattr(
-        microsoft_oauth_routes.microsoft_oauth_service,
-        "email_from_id_token",
-        email_from_id_token,
-    )
-    monkeypatch.setattr(
-        microsoft_oauth_routes.outlook,
-        "fetch_primary_account_email",
-        AsyncMock(
-            side_effect=microsoft_oauth_routes.outlook.OutlookAPIError(
-                status=403,
-                code="mailbox_not_enabled",
                 message="mailbox unavailable",
             )
         ),
     )
-    update_email_address = AsyncMock(return_value=True)
+    updates: list[object] = []
+
+    async def update_email_address(**kwargs: object) -> bool:
+        updates.append(kwargs["email_address"])
+        return True
+
     monkeypatch.setattr(
         microsoft_oauth_routes.microsoft_oauth_service,
         "update_email_address",
@@ -1855,14 +1809,8 @@ async def test_microsoft_oauth_callback_falls_back_to_claim_on_non_transient_gra
         "user_1",
     )
 
-    assert response.credential.email_address == "claim@example.test"
-    email_from_id_token.assert_called_once_with("id-token")
-    update_email_address.assert_awaited_once_with(
-        organization_id="org_1",
-        credential_id="msoac_1",
-        email_address="claim@example.test",
-        only_if_null=False,
-    )
+    assert response.credential.email_address == expected_email
+    assert updates == written
 
 
 @pytest.mark.asyncio
@@ -1887,31 +1835,6 @@ async def test_fetch_primary_account_email_raises_transport_failure(
     assert exc_info.value.status == 503
     assert exc_info.value.code == "upstream_unavailable"
     assert attempts == 3
-
-
-@pytest.mark.parametrize("status", [400, 429, 503])
-@pytest.mark.asyncio
-async def test_fetch_primary_account_email_raises_graph_errors(
-    monkeypatch: pytest.MonkeyPatch,
-    status: int,
-) -> None:
-    monkeypatch.setattr(
-        microsoft_oauth_routes.outlook,
-        "_get_json",
-        AsyncMock(
-            side_effect=microsoft_oauth_routes.outlook.OutlookAPIError(
-                status=status,
-                code="temporary",
-                message="temporary failure",
-            )
-        ),
-    )
-
-    with pytest.raises(microsoft_oauth_routes.outlook.OutlookAPIError):
-        await microsoft_oauth_routes.outlook.fetch_primary_account_email(
-            access_token="access-token",
-            client=AsyncMock(),
-        )
 
 
 @pytest.mark.asyncio
@@ -1939,7 +1862,6 @@ async def test_fetch_primary_account_email_does_not_fall_back_to_upn(
 @pytest.mark.asyncio
 async def test_microsoft_email_backfill_randomizes_candidates_and_uses_null_guard(
     monkeypatch: pytest.MonkeyPatch,
-    sqlite_engine_factory: SqliteEngineFactory,
 ) -> None:
     now = datetime.datetime.now(datetime.UTC).replace(tzinfo=None)
     credentials = [
@@ -2007,37 +1929,9 @@ async def test_microsoft_email_backfill_randomizes_candidates_and_uses_null_guar
     api.dependency_overrides[microsoft_oauth_routes.org_auth_service.get_current_user_id_or_none] = lambda: "user_1"
     no_grant = credentials[0].model_copy(update={"id": "msoac_no", "scopes_granted": ["User.Read"]})
     unknown = credentials[0].model_copy(update={"id": "msoac_unknown", "scopes_granted": []})
-    engine = sqlite_engine_factory()
-    repo = MicrosoftOAuthRepository(BaseAlchemyDB(engine).Session, debug_enabled=False)
-    async with engine.begin() as connection:
-        await connection.execute(
-            MicrosoftOAuthCredentialModel.__table__.insert(),
-            [
-                {
-                    "id": credential_id,
-                    "organization_id": org_id,
-                    "credential_name": "Default",
-                    "state": "active",
-                    "initiating_user_id": owner,
-                    "created_at": now,
-                    "modified_at": now,
-                }
-                for credential_id, org_id, owner in (
-                    (credentials[0].id, "org_1", "user_1"),
-                    (no_grant.id, "org_1", "user_2"),
-                    (unknown.id, "org_1", None),
-                    ("different-org", "org_2", "user_1"),
-                )
-            ],
-        )
-    monkeypatch.setattr(microsoft_oauth_routes.app, "DATABASE", SimpleNamespace(microsoft_oauth=repo))
     from skyvern.forge.agent_functions import AgentFunction
 
     monkeypatch.setattr(microsoft_oauth_routes.app, "AGENT_FUNCTION", AgentFunction())
-    assert await repo.outlook_send_visible_owners("org_1", "user_1") == {
-        credentials[0].id: True,
-        unknown.id: False,
-    }
     monkeypatch.setattr(
         microsoft_oauth_routes.microsoft_oauth_service,
         "get_visible_credentials_for_org",
@@ -2051,8 +1945,6 @@ async def test_microsoft_email_backfill_randomizes_candidates_and_uses_null_guar
         disabled = await client.get("/microsoft/oauth/credentials")
         assert disabled.status_code == 200
         assert "action_fit" not in disabled.json()
-        disabled_send = await client.get("/microsoft/oauth/credentials?outlook_send_only=true")
-        assert disabled_send.json() == disabled.json()
         monkeypatch.setattr(microsoft_oauth_routes.settings, "WORKFLOW_INTEGRATION_UPDATES_ENABLED", True)
         monkeypatch.setattr(run_settings, "WORKFLOW_INTEGRATION_UPDATES_ENABLED", True)
         enabled = await client.get("/microsoft/oauth/credentials")
@@ -2063,25 +1955,6 @@ async def test_microsoft_email_backfill_randomizes_candidates_and_uses_null_guar
         assert fits[credentials[0].id]["outlook.read_inbox"] == "yes"
         assert fits[no_grant.id]["outlook.read_inbox"] == "no"
         assert fits[unknown.id]["outlook.read_inbox"] == "unknown"
-        self_hosted_send = await client.get("/microsoft/oauth/credentials?outlook_send_only=true")
-        assert self_hosted_send.json() == enabled.json()
-        monkeypatch.setattr(
-            microsoft_oauth_routes.app.AGENT_FUNCTION,
-            "outlook_send_visible_owners",
-            repo.outlook_send_visible_owners,
-        )
-        send = await client.get("/microsoft/oauth/credentials?outlook_send_only=true")
-        assert send.status_code == 200
-        assert [(item["id"], item["state"]) for item in send.json()["credentials"]] == [
-            (credentials[0].id, "active"),
-            (unknown.id, "error"),
-        ]
-        monkeypatch.setattr(microsoft_oauth_routes.settings, "WORKFLOW_INTEGRATION_UPDATES_ENABLED", False)
-        overridden = await client.get("/microsoft/oauth/credentials?outlook_send_only=true")
-        assert [(item["id"], item["state"]) for item in overridden.json()["credentials"]] == [
-            (credentials[0].id, "active"),
-            (unknown.id, "error"),
-        ]
 
 
 @pytest.mark.asyncio

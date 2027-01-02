@@ -1,4 +1,5 @@
-import { useCallback, useMemo } from "react";
+import { useCallback, useEffect, useMemo, useState } from "react";
+import { create } from "zustand";
 import posthog from "posthog-js";
 import {
   useLocation,
@@ -7,6 +8,7 @@ import {
 } from "react-router-dom";
 
 import { EMBER_EVENTS } from "@/routes/workflows/ember/emberEvents";
+import { useActiveOrgId } from "@/store/ActiveOrgContext";
 import { usePageSlots } from "@/store/PageSlots";
 import { useFeatureFlag } from "@/hooks/useFeatureFlag";
 import { useWorkflowDocEditorFlag } from "@/hooks/useWorkflowDocEditorFlag";
@@ -33,6 +35,7 @@ import {
 import { SELECTED_BLOCK_SEARCH_PARAM } from "../editor/hooks/useSelectedBlockUrlSync";
 import { useStudioPaneDefaults } from "./StudioPaneDefaultsContext";
 import { useStudioRunId } from "./useStudioRunId";
+import { useStudioRunsProbe } from "./useStudioRunSignals";
 import {
   useStudioGlobalWorkflow,
   useStudioShellContext,
@@ -87,6 +90,39 @@ export function useStudioPaneIds(): readonly StudioPaneId[] {
     : PANE_IDS_WITHOUT_TRIGGERS;
 }
 
+// Agents seen with a run this session; Past Runs never leaves one once shown.
+export const useAgentsWithRunsStore = create<Record<string, true>>(() => ({}));
+
+// Past Runs waits for the agent's first run: it shows once a run is known (now or earlier this session),
+// a run is open in the URL, or the runs probe fails.
+export function useStudioAvailablePaneIds(): readonly StudioPaneId[] {
+  const paneIds = useStudioPaneIds();
+  const runId = useStudioRunId();
+  const workflowPermanentId = useWorkflowPermanentId();
+  const activeOrgId = useActiveOrgId();
+  const agentKey = workflowPermanentId
+    ? `${activeOrgId ?? ""}:${workflowPermanentId}`
+    : undefined;
+  const { knownHasRuns, probeFailed } = useStudioRunsProbe();
+  const seenWithRuns = useAgentsWithRunsStore((agents) =>
+    agentKey ? agents[agentKey] === true : false,
+  );
+  const hasRun = Boolean(runId) || knownHasRuns === true;
+  useEffect(() => {
+    if (hasRun && agentKey && !seenWithRuns)
+      useAgentsWithRunsStore.setState({ [agentKey]: true });
+  }, [hasRun, agentKey, seenWithRuns]);
+  // Once shown in this mount it stays, so a retry that finds no runs cannot close an open Past Runs list.
+  const [shownFor, setShownFor] = useState<string | null>(null);
+  const hideByRuns = !hasRun && !seenWithRuns && !probeFailed;
+  useEffect(() => {
+    if (!hideByRuns && workflowPermanentId && shownFor !== workflowPermanentId)
+      setShownFor(workflowPermanentId);
+  }, [hideByRuns, workflowPermanentId, shownFor]);
+  const hidePastRuns = hideByRuns && shownFor !== workflowPermanentId;
+  return hidePastRuns ? paneIds.filter((id) => id !== "overview") : paneIds;
+}
+
 // Shows an agent's triggers: one trigger's detail, or the add menu for null.
 export function useOpenTriggers() {
   const docShowsTriggers = useDocShowsTriggers();
@@ -99,7 +135,11 @@ export function useOpenTriggers() {
     inDoc,
     open: (triggerId: string | null) => {
       const requestFocus = () =>
-        useTriggerFocusStore.setState({ triggerId, request: Date.now() });
+        useTriggerFocusStore.setState({
+          triggerId,
+          workflowPermanentId: null,
+          request: Date.now(),
+        });
       if (!inDoc) {
         requestFocus();
         openPane("triggers");

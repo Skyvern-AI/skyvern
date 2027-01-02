@@ -63,7 +63,6 @@ from skyvern.forge.sdk.integrations.catalog import (
 from skyvern.forge.sdk.integrations.connected_accounts import (
     IncompleteConnectionRead,
     OrgConnection,
-    agent_step_org_connections,
     as_run_block,
     block_connection_refs,
     connected_account_fields,
@@ -89,7 +88,12 @@ from skyvern.schemas.workflows import DEFAULT_LISTED_WORKFLOW_STATUSES, BlockTyp
 from skyvern.utils.yaml_loader import safe_load_no_dates
 
 from ._shared import _iter_yaml_blocks, _workflow_definition_as_dict
-from .banned_blocks import CREDENTIAL_CODE_ACCESSORS, ONE_TIME_CODE_TOTP_TYPES, credential_code_accessors
+from .banned_blocks import (
+    CREDENTIAL_CODE_ACCESSORS,
+    ONE_TIME_CODE_TOTP_TYPES,
+    _ember_authoring_capability,
+    credential_code_accessors,
+)
 
 LOG = structlog.get_logger()
 
@@ -726,8 +730,6 @@ def _block_can_use(written: Mapping[str, Any], connection: OrgConnection) -> boo
     actions = [(entry, action) for entry in released_integrations() for action in entry.actions if matches(action)]
     if not actions and any(matches(action) for entry in SKYVERN_INTEGRATIONS for action in entry.actions):
         return False
-    if block.get("credential_source") == "nango":
-        return connection.provider == "nango"
     # An action that runs as our own code is judged by itself, since no block type stands for it.
     if written.get("block_type") == BlockType.INTEGRATION_ACTION.value and (
         found := runner_action(str(written.get("integration_id")), str(written.get("action_id")))
@@ -829,7 +831,7 @@ async def _agent_step_connection_ids(
     """The account ids executing agent steps can use, and whether that use may act (send, write, upload)."""
     if agent_tools & ACCOUNT_TOOL_NAMES:
         # Raises IncompleteConnectionRead when a provider cannot be read, so the caller refuses.
-        connections = await agent_step_org_connections(organization_id, request_user_id(organization_id))
+        connections = await org_connections(organization_id, request_user_id(organization_id))
         return [connection.id for connection in connections if connection.active], bool(
             agent_tools & ACTING_ACCOUNT_TOOL_NAMES
         )
@@ -837,7 +839,7 @@ async def _agent_step_connection_ids(
     if text is None:
         return [], True
     try:
-        connections = await agent_step_org_connections(organization_id, request_user_id(organization_id))
+        connections = await org_connections(organization_id, request_user_id(organization_id))
     except IncompleteConnectionRead:
         # A provider that could not be read may hold any id-shaped token, so every one is checked.
         return list(dict.fromkeys(_ACCOUNT_ID_RE.findall(text))), True
@@ -934,7 +936,7 @@ async def run_credential_gate(
         # Off, the gate does not read triggered workflows, so it records every account: a worker already on then
         # still offers a triggered child what main did. What needs approval is unchanged.
         try:
-            connections = await agent_step_org_connections(ctx.organization_id, request_user_id(ctx.organization_id))
+            connections = await org_connections(ctx.organization_id, request_user_id(ctx.organization_id))
         except IncompleteConnectionRead:
             return CredentialGateResult(error=_ACCOUNTS_UNREADABLE)
         agent_step_offer = tuple(connection.id for connection in connections if connection.active)
@@ -1255,7 +1257,10 @@ async def _credential_reference_validation_error(value: Any, ctx: AgentContext) 
 
 
 def _serialize_credential(
-    credential: Credential, agents_by_credential_id: Mapping[str, list[dict[str, str]]] | None = None
+    credential: Credential,
+    agents_by_credential_id: Mapping[str, list[dict[str, str]]] | None = None,
+    *,
+    can_fill_live_page: bool = True,
 ) -> dict[str, Any]:
     entry: dict[str, Any] = {
         "credential_id": credential.credential_id,
@@ -1280,7 +1285,7 @@ def _serialize_credential(
             entry["totp_identifier"] = credential.totp_identifier
         if credential.totp_type in ONE_TIME_CODE_TOTP_TYPES:
             scouting: dict[str, Any]
-            if credential.totp_type == TotpType.AUTHENTICATOR:
+            if credential.totp_type == TotpType.AUTHENTICATOR and can_fill_live_page:
                 scouting = {
                     "tool": "fill_credential_field",
                     "credential_id": credential.credential_id,
@@ -1347,11 +1352,14 @@ async def _resolve_exact_credential(reference: str, ctx: AgentContext) -> dict[s
         if reference in {credential.name, credential.credential_id}
     }
     matches = list(matches_by_id.values())
+    can_fill_live_page = _ember_authoring_capability(ctx).code_blocks
     if len(matches) != 1:
         data: dict[str, Any] = {
             "status": "ambiguous" if matches else "not_found",
             "reference": reference,
-            "candidates": [_serialize_credential(credential) for credential in matches],
+            "candidates": [
+                _serialize_credential(credential, can_fill_live_page=can_fill_live_page) for credential in matches
+            ],
             **_unseen_vault_login_facts(listing),
         }
         return {"ok": False, "data": data}
@@ -1368,7 +1376,7 @@ async def _resolve_exact_credential(reference: str, ctx: AgentContext) -> dict[s
         "data": {
             "status": "resolved",
             "reference": reference,
-            "credential": _serialize_credential(credential),
+            "credential": _serialize_credential(credential, can_fill_live_page=can_fill_live_page),
         },
     }
 
@@ -1385,8 +1393,11 @@ async def _list_credentials(params: dict[str, Any], ctx: AgentContext) -> dict[s
     page_size = min(max(1, params.get("page_size") or 10), LIST_CREDENTIALS_MAX_PAGE_SIZE)
     credentials = await load_credentials(ctx.organization_id, page=page, page_size=page_size)
     agent_usage = await _agents_by_credential_id(ctx)
+    can_fill_live_page = _ember_authoring_capability(ctx).code_blocks
     serialized = [
-        _serialize_credential(credential, agent_usage if isinstance(agent_usage, dict) else None)
+        _serialize_credential(
+            credential, agent_usage if isinstance(agent_usage, dict) else None, can_fill_live_page=can_fill_live_page
+        )
         for credential in credentials
     ]
     _record_discovered_credentials_on_policy(ctx, credentials)

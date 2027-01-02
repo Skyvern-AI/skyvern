@@ -11,6 +11,7 @@ import uuid
 from collections.abc import Awaitable, Callable, Coroutine, Iterable, Iterator, Sequence
 from contextlib import contextmanager
 from datetime import UTC, datetime, timedelta
+from functools import partial
 from typing import Annotated, Any, Literal, TypeVar, cast, get_args
 from urllib.parse import urlparse
 
@@ -30,6 +31,7 @@ from fastapi import (
     status,
 )
 from opentelemetry import trace as otel_trace
+from playwright.async_api import BrowserContext
 from pydantic import ValidationError
 from sse_starlette import EventSourceResponse
 
@@ -37,7 +39,7 @@ from skyvern import analytics
 from skyvern.config import settings
 from skyvern.constants import EMBER_RUN_CREATOR
 from skyvern.exceptions import HttpException as VaultHttpException
-from skyvern.exceptions import SkyvernHTTPException, WorkflowPinnedByRunGroup
+from skyvern.exceptions import InvalidWorkflowReferenceId, SkyvernHTTPException, WorkflowPinnedByRunGroup
 from skyvern.forge import app
 from skyvern.forge.agent_functions import AuditEvent, EmberCancelSignals, record_request_audit_event
 from skyvern.forge.sdk.agents.skills import ember_skill_session
@@ -73,7 +75,7 @@ from skyvern.forge.sdk.ember.ask_user import (
     CredentialDeleteOutcome,
     QuestionInteraction,
     QuestionResponse,
-    credential_deletion_lease_expired,
+    question_claim_lease_expired,
     question_wait_is_live,
 )
 from skyvern.forge.sdk.ember.browser_ablation import EmberEvalMode
@@ -93,6 +95,9 @@ from skyvern.forge.sdk.ember.credential_pause import (
     MANUAL_SIGN_IN_CLAIM_SECONDS,
     MANUAL_SIGN_IN_SAVE_TIMEOUT_SECONDS,
     CredentialPauseRejection,
+    OneTimeCodeClaim,
+    OneTimeCodeFailure,
+    OneTimeCodeSubmitted,
     SignedInProfile,
     SiteChangeClaim,
     ask_credential_site,
@@ -100,12 +105,19 @@ from skyvern.forge.sdk.ember.credential_pause import (
     claim_credential_generation,
     claim_credential_site_change,
     claim_manual_sign_in,
+    claim_one_time_code,
     credential_pause_is_active,
     credential_pause_site_url,
+    email_setup_card_credential_id,
     finish_credential_generation,
     finish_credential_site_change,
     finish_manual_sign_in,
+    finish_one_time_code,
+    longest_credential_pause_seconds,
+    one_time_code_challenge,
+    one_time_code_claim_live,
     pending_credential_requests,
+    read_managed_address_setup,
     resolve_credential_pause,
     sign_in_site,
     start_manual_sign_in,
@@ -122,10 +134,12 @@ from skyvern.forge.sdk.ember.demonstration_recorder import (
     demonstration_cache,
     demonstration_file_ids,
     demonstration_limit_reached,
-    demonstration_owner_is_live,
     demonstration_time_limit_reached,
+    finish_shielded,
     load_demonstration_record,
+    unfinished_computer_demonstration,
     validate_demonstration_for_replay,
+    wait_for_demonstration_stop,
 )
 from skyvern.forge.sdk.ember.enforcement import EXPIRED_TURN_REPLY_SECONDS, TOTAL_TIMEOUT_SECONDS
 from skyvern.forge.sdk.ember.eval_llm_overrides import (
@@ -145,6 +159,7 @@ from skyvern.forge.sdk.ember.interruption import (
 )
 from skyvern.forge.sdk.ember.live_narrative import read_live_turn_narrative
 from skyvern.forge.sdk.ember.llm_config import resolve_main_ember_handler, resolve_raw_secret_safety_handler
+from skyvern.forge.sdk.ember.one_time_code_entry import enter_one_time_code, one_time_code_spellings
 from skyvern.forge.sdk.ember.proposal_accept import (
     _accepted_workflow_title,
     _client_sent_no_proposal_token,
@@ -159,8 +174,13 @@ from skyvern.forge.sdk.ember.recoverable_failure import (
     merge_failure_into_context,
 )
 from skyvern.forge.sdk.ember.repair_origin_run import RepairOriginRefusal, resolve_repair_origin_binding
-from skyvern.forge.sdk.ember.request_policy import raw_secret_safety_log_fields, screen_raw_secret_safety
+from skyvern.forge.sdk.ember.request_policy import (
+    UNSCREENED_MESSAGE_PLACEHOLDER,
+    raw_secret_safety_log_fields,
+    screen_raw_secret_safety,
+)
 from skyvern.forge.sdk.ember.review_gate import parse_execution_receipts, serialize_execution_receipts
+from skyvern.forge.sdk.ember.running_browser import selected_running_browser_id
 from skyvern.forge.sdk.ember.runtime import close_browser_session_quietly
 from skyvern.forge.sdk.ember.steer import STEER_DOORBELL_TTL, ember_steer_key
 from skyvern.forge.sdk.ember.tools.account_groups import recover_account_group_links, single_run_submit_enabled
@@ -169,6 +189,8 @@ from skyvern.forge.sdk.ember.tools.credential_deletion import (
     enforce_credential_delete_access,
 )
 from skyvern.forge.sdk.ember.tools.credentials import UNAPPROVED_CONNECTION_REASON_CODE
+from skyvern.forge.sdk.ember.tools.login_browser import restart_demonstration_for_login
+from skyvern.forge.sdk.ember.tools.workflow_copy import copy_refusal, recheck_workflow_copy
 from skyvern.forge.sdk.ember.tools.workflow_update import (
     _validated_pending_workflow_proposal,
     ember_canvas_fingerprint,
@@ -178,6 +200,7 @@ from skyvern.forge.sdk.ember.tools.workflow_update import (
     proposal_is_displayable,
     proposal_workflow_fingerprint,
     resolve_revision_title,
+    shown_proposal_yaml,
     strip_ember_yaml_headers,
 )
 from skyvern.forge.sdk.ember.turn_outcome import (
@@ -190,10 +213,14 @@ from skyvern.forge.sdk.ember.turn_outcome import (
     with_turn_id,
 )
 from skyvern.forge.sdk.ember.workflow_credential_utils import workflow_connection_ids
+from skyvern.forge.sdk.ember.workflow_yaml import (
+    INHERITED_WORKFLOW_SETTINGS_FIELDS,
+)
 from skyvern.forge.sdk.ember.workflow_yaml import _process_workflow_yaml as _ember_process_workflow_yaml
 from skyvern.forge.sdk.ember.workflow_yaml import _repair_next_block_label_chain as _repair_next_block_label_chain
 from skyvern.forge.sdk.ember.workflow_yaml import (
     dump_workflow_yaml,
+    effective_completion_contract,
     inherited_header_settings,
     merge_private_workflow_settings,
     omits_input_sensitivity,
@@ -201,7 +228,13 @@ from skyvern.forge.sdk.ember.workflow_yaml import (
     submitted_private_workflow_settings,
     with_workflow_yaml_title,
 )
-from skyvern.forge.sdk.forge_log import _generated_log_value
+from skyvern.forge.sdk.forge_log import _generated_log_value, exception_log_fields
+from skyvern.forge.sdk.routes.agent_protocol import (
+    _flatten_workflow_run_timeline,
+    _read_workflow_and_run,
+    client_visible_workflow,
+    create_workflow,
+)
 from skyvern.forge.sdk.routes.browser_profiles import (
     _hard_delete_created_profile_after_store_failure,
     create_profile_from_running_session,
@@ -269,6 +302,7 @@ from skyvern.forge.sdk.schemas.ember import (
     EmberStreamResponseUpdate,
     EmberTurnControl,
     EmberVideoEvidenceArtifact,
+    EmberWorkflowCopyRequest,
     WorkflowYAMLConversionRequest,
     WorkflowYAMLConversionResponse,
     client_visible_proposed_workflow,
@@ -276,6 +310,7 @@ from skyvern.forge.sdk.schemas.ember import (
 )
 from skyvern.forge.sdk.schemas.ember_turn_outcome import (
     EmberRequestBrowserAllocations,
+    EmberRunningBrowserSelection,
     PersistedEmberComposerMode,
     ResponseKind,
     TurnOutcome,
@@ -287,6 +322,7 @@ from skyvern.forge.sdk.services.credential.credential_creation_service import (
     store_new_credential,
 )
 from skyvern.forge.sdk.services.credential.credential_vault_service import CredentialVaultService
+from skyvern.forge.sdk.services.ember_run_evidence import build_run_evidence, evidence_deadline
 from skyvern.forge.sdk.services.request_principal import (
     enforce_principal_role,
     get_request_principal,
@@ -298,11 +334,17 @@ from skyvern.forge.sdk.services.route_authorization import (
     EMBER_UPDATE_ACTION,
     require_request_actions,
 )
+from skyvern.forge.sdk.streaming.user_control import mark_user_ever_controlled
 from skyvern.forge.sdk.workflow.authoring_yaml import runs_in_list_order, workflow_to_authoring_yaml
 from skyvern.forge.sdk.workflow.exceptions import BaseWorkflowHTTPException
 from skyvern.forge.sdk.workflow.models.credential_release import normalize_extra_site_urls
+from skyvern.forge.sdk.workflow.models.parameter import WorkflowParameterSensitivity
 from skyvern.forge.sdk.workflow.models.workflow import Workflow
 from skyvern.forge.sdk.workflow.private_settings import strip_private_workflow_settings
+from skyvern.forge.sdk.workflow.runtime_secret_bridge import (
+    one_time_code_handoff_id,
+    publish_ember_secret_values,
+)
 from skyvern.forge.sdk.workflow.secret_encryption import (
     mask_workflow_for_api,
     preserve_workflow_definition_secrets,
@@ -312,12 +354,14 @@ from skyvern.forge.sdk.workflow.workflow_definition_converter import convert_wor
 from skyvern.schemas.browser_session_close import BrowserSessionCloseReason
 from skyvern.schemas.workflows import (
     WorkflowDefinitionYAML,
+    WorkflowRequest,
 )
 from skyvern.services import uploaded_file_service
 from skyvern.utils.contained_effects import contained_effect
 from skyvern.utils.secret_headers import merge_masked_headers
 from skyvern.utils.url_validators import is_blocked_host, validate_webhook_url
 from skyvern.utils.yaml_loader import safe_load_no_dates
+from skyvern.webeye.browser_state import BrowserState
 
 CHAT_HISTORY_CONTEXT_MESSAGES = 10
 
@@ -360,6 +404,10 @@ _AUTO_ACCEPT_DEFERRED_FOR_FOLDER_ACCESS = (
     "I didn't save this automatically: it names a browser session, profile or workflow in a folder you can't run. "
     "Remove that reference, or ask someone with access to accept it."
 )
+_AUTO_ACCEPT_DEFERRED_FOR_UNKNOWN_REFERENCE = (
+    "I didn't save this automatically: {reason} Choose a workflow or browser profile from this organization, "
+    "then accept the change."
+)
 
 
 async def _resolve_ember_agent_handler(
@@ -394,7 +442,6 @@ def _bind_ember_session_id(chat_id: str | EmberChat | None) -> Iterator[None]:
 
 
 EMBER_CODE_MODE_OPT_OUT_EVENT = "copilot_code_mode_opt_out"
-UNSCREENED_MESSAGE_PLACEHOLDER = "[Message unavailable because safety screening did not complete]"
 EMBER_RECOVERABLE_FAILURE_TERMINAL_REASON = "copilot_recoverable_failure"
 USER_CANCELLED_TERMINAL_REASON = "user_cancelled"
 TEST_END_TO_END_TURN_MESSAGE = "Test this workflow end to end."
@@ -656,6 +703,13 @@ def _ember_cancel_key(organization_id: str, cancel_token: str) -> str:
 EMBER_TURN_RUNNING_REFUSED = "Another Copilot turn is still running on this workflow, so this message was not sent."
 EMBER_SUPERSEDE_REFUSED = (
     "Another member's Copilot turn is still running in this chat. Wait for it to finish, or ask an Admin to stop it."
+)
+EMBER_SWITCHED_OFF = (
+    "Ember is off for your organization, because Ember saves your messages, its answers, and what it does on the pages."
+)
+DEMONSTRATIONS_SWITCHED_OFF = (
+    "Recording a demonstration is off for your organization, because a recording saves what you click and type, and "
+    "the pages that you're on."
 )
 
 
@@ -1208,6 +1262,20 @@ def _build_proposed_workflow_data(updated_workflow: Workflow, agent_result: Agen
     return proposed_data
 
 
+def _input_sensitivities(proposal: dict[str, Any]) -> dict[str, Any]:
+    parameters = (proposal.get("workflow_definition") or {}).get("parameters") or []
+    return {
+        parameter["key"]: parameter.get("sensitivity", WorkflowParameterSensitivity.PERMISSIVE)
+        for parameter in parameters
+    }
+
+
+def _inherited_settings(proposal: dict[str, Any]) -> dict[str, Any]:
+    return {
+        name: proposal.get(name, Workflow.model_fields[name].default) for name in INHERITED_WORKFLOW_SETTINGS_FIELDS
+    }
+
+
 def _client_visible_proposal(proposal: dict[str, Any], stored: Workflow | None) -> dict[str, Any]:
     submitted = private_workflow_settings_from_proposal(proposal)
     private_settings = submitted_private_workflow_settings(stored.model_dump(mode="json")) if stored else {}
@@ -1220,10 +1288,23 @@ def _client_visible_proposal(proposal: dict[str, Any], stored: Workflow | None) 
     for name in ("extra_http_headers", "cdp_connect_headers"):
         if name in submitted and submitted[name] is None:
             private_settings[name] = {}
-    return client_visible_proposed_workflow({**proposal, **private_settings})
+    visible = {**proposal, **private_settings}
+    workflow_yaml, definition = proposal.get(EMBER_PROPOSAL_YAML_KEY), proposal.get("workflow_definition")
+    if workflow_yaml and isinstance(definition, dict):
+        visible["workflow_definition"] = {
+            **definition,
+            "completion_contract": effective_completion_contract(workflow_yaml, stored),
+        }
+    return client_visible_proposed_workflow(visible)
 
 
-async def _client_visible_updated_workflow(updated_workflow: Workflow, agent_result: AgentResult) -> dict[str, Any]:
+async def _client_visible_updated_workflow(
+    updated_workflow: Workflow, agent_result: AgentResult, *, saved: Workflow | None
+) -> dict[str, Any]:
+    if saved is not None:
+        # A draft always says version 1, and the editor's next save names the version that it holds. The latest
+        # version can already be another person's, so this is the row that the turn's own save returned.
+        return (await client_visible_workflow(saved)).model_dump(mode="json")
     return await _client_visible_response_proposal(
         _build_proposed_workflow_data(updated_workflow, agent_result),
         workflow_permanent_id=updated_workflow.workflow_permanent_id,
@@ -1280,6 +1361,8 @@ async def _proposal_ownership_is_current(chat: Any, agent_result: AgentResult) -
 
 
 def _discard_superseded_proposal(agent_result: AgentResult) -> None:
+    if agent_result.narrative_payload is not None:
+        agent_result.narrative_payload.pop("nextStep", None)
     agent_result.updated_workflow = None
     agent_result.has_staged_proposal = False
     agent_result.proposal_disposition = "no_proposal"
@@ -1366,6 +1449,9 @@ async def _persist_proposed_workflow_state(
                 )
                 and private_workflow_settings_from_proposal(chat.proposed_workflow)
                 == private_workflow_settings_from_proposal(proposed_workflow_data)
+                # The YAML can leave a sensitivity or a setting out, so equal bytes can still offer a different one.
+                and _input_sensitivities(chat.proposed_workflow) == _input_sensitivities(proposed_workflow_data)
+                and _inherited_settings(chat.proposed_workflow) == _inherited_settings(proposed_workflow_data)
             )
             if same_bytes:
                 # Same candidate: keep the bytes publication stored and overlay only this turn's
@@ -1755,6 +1841,7 @@ def _interrupted_turn_outcome(
     prior_turn_outcome: TurnOutcome | None,
     effective_mode: PersistedEmberComposerMode | None = None,
     code_available: bool | None = None,
+    running_browser: EmberRunningBrowserSelection | None = None,
 ) -> TurnOutcome:
     return TurnOutcome(
         response_kind=ResponseKind.RECOVER,
@@ -1767,6 +1854,7 @@ def _interrupted_turn_outcome(
         copilot_effective_mode=effective_mode,
         copilot_code_available=code_available or False,
         interrupted_row_final=True,
+        running_browser=running_browser,
     )
 
 
@@ -1783,6 +1871,7 @@ async def _persist_interrupted_turn(
     code_available: bool | None = None,
     request_cancel_token: str | None = None,
     executed_block_fingerprints: dict[str, set[str]] | None = None,
+    running_browser: EmberRunningBrowserSelection | None = None,
 ) -> None:
     """Write the assistant row for a turn that stopped before it finished.
 
@@ -1821,6 +1910,7 @@ async def _persist_interrupted_turn(
             prior_turn_outcome=_latest_assistant_turn_outcome(chat_messages),
             effective_mode=effective_mode,
             code_available=code_available,
+            running_browser=running_browser,
         ),
         narrative_payload=narrative_payload,
         request_cancel_token=request_cancel_token,
@@ -1914,6 +2004,7 @@ async def _persist_cancel_turn(
             copilot_effective_mode=effective_mode,
             copilot_code_available=code_available or False,
             tool_calls=tool_calls,
+            running_browser=ctx_sink[0].running_browser_record if ctx_sink else None,
         )
         response_turn_id = turn_id
         narrative_summary = user_response
@@ -1973,6 +2064,8 @@ async def _persist_cancel_turn(
         response_turn_id = turn_id or agent_result.turn_id
         narrative_summary = agent_result.narrative_summary
         narrative_payload = agent_result.narrative_payload
+        if narrative_payload is not None:
+            narrative_payload.pop("nextStep", None)
         workflow_applied = _staged_commit_landed()
         # An interrupted turn overwrites this notice below with its own, so composing one here
         # would build a string that never ships.
@@ -2017,6 +2110,7 @@ async def _persist_cancel_turn(
             prior_turn_outcome=turn_outcome,
             effective_mode=effective_mode,
             code_available=code_available,
+            running_browser=ctx_sink[0].running_browser_record if ctx_sink else None,
         )
         # Hydration prefers narrativeSummary, so a cancel-rendered summary left in place
         # would outlive the reply it was rendered for.
@@ -2059,7 +2153,9 @@ async def _persist_cancel_turn(
         proposed_workflow_run = await _terminal_proposal_run_facts(chat, proposed_workflow_metadata, organization_id)
         visible_workflow: dict[str, Any] | None = None
         if updated_workflow is not None and agent_result is not None:
-            visible_workflow = await _client_visible_updated_workflow(updated_workflow, agent_result)
+            visible_workflow = await _client_visible_updated_workflow(
+                updated_workflow, agent_result, saved=_staged_commit()
+            )
         elif published_draft is not None:
             visible_workflow = await _client_visible_response_proposal(
                 published_draft, workflow_permanent_id=chat.workflow_permanent_id, organization_id=organization_id
@@ -2200,14 +2296,11 @@ async def _finalise_normal_turn(
                 if agent_result.staged_workflow is not None
                 else None,
                 metadata=ember_proposal_metadata(chat.proposed_workflow),
-                clear_persisted_completion_contract=bool(
-                    getattr(agent_result, "clear_persisted_completion_contract", False)
-                ),
             )
             staged_commit_landed = True
             marker = _STAGED_COMMIT_LANDED.get()
             if marker is not None:
-                marker[0] = True
+                marker[0] = applied_workflow
         except WorkflowPinnedByRunGroup:
             # Nothing landed, so there is nothing to roll back. The draft waits for a manual Accept, which
             # saves a new version and leaves the running group's version alone.
@@ -2233,6 +2326,18 @@ async def _finalise_normal_turn(
             otel_trace.get_current_span().set_attribute("ember.auto_accept_deferred_reason", "workflow_folder_access")
             agent_result.proposal_disposition = "review_tested"
             agent_result.user_response = f"{user_response}\n\n{_AUTO_ACCEPT_DEFERRED_FOR_FOLDER_ACCESS}"
+            user_response = agent_result.user_response
+        except InvalidWorkflowReferenceId as exc:
+            # Rejected before any write, like the folder check above.
+            LOG.info(
+                "ember auto-accept deferred by an unknown reference id",
+                auto_accept_deferred_reason="unknown_reference_id",
+            )
+            otel_trace.get_current_span().set_attribute("ember.auto_accept_deferred_reason", "unknown_reference_id")
+            agent_result.proposal_disposition = "review_tested"
+            agent_result.user_response = (
+                f"{user_response}\n\n{_AUTO_ACCEPT_DEFERRED_FOR_UNKNOWN_REFERENCE.format(reason=exc.message)}"
+            )
             user_response = agent_result.user_response
         except Exception:
             # Undo any mid-turn degraded write so a failed commit fails the turn
@@ -2262,6 +2367,9 @@ async def _finalise_normal_turn(
     # Only the store's write answers this: the staged commit is a turn's one canonical write, and it stays
     # applied even when a newer candidate then supersedes the proposal. Auto-accept state is not a write.
     workflow_applied = staged_commit_landed or _staged_commit_landed()
+    next_step = agent_result.narrative_payload.get("nextStep") if agent_result.narrative_payload else None
+    if updated_workflow is not None and next_step is not None and agent_result.proposal_owner_turn_id is not None:
+        next_step["draftTurnId"] = agent_result.proposal_owner_turn_id
     narrative_payload = _with_terminal_narrative_metadata(
         agent_result.narrative_payload,
         cancelled=False,
@@ -2290,7 +2398,9 @@ async def _finalise_normal_turn(
         "type": EmberStreamMessageType.RESPONSE,
         "workflow_copilot_chat_id": chat.workflow_copilot_chat_id,
         "message": user_response,
-        "updated_workflow": await _client_visible_updated_workflow(updated_workflow, agent_result)
+        "updated_workflow": await _client_visible_updated_workflow(
+            updated_workflow, agent_result, saved=applied_workflow if staged_commit_landed else _staged_commit()
+        )
         if updated_workflow
         else None,
         "response_time": assistant_message.created_at if assistant_message else datetime.now(UTC),
@@ -2358,7 +2468,6 @@ async def _commit_staged_workflow(
     staged_workflow: Workflow | None,
     proposal: dict[str, Any] | None = None,
     metadata: EmberProposalMetadata | None = None,
-    clear_persisted_completion_contract: bool = False,
 ) -> Workflow | None:
     """Overwrite the current workflow version in place (auto-accept path).
 
@@ -2387,6 +2496,10 @@ async def _commit_staged_workflow(
                 )
             }
         )
+        definition = staged_workflow.workflow_definition.model_copy(
+            update={"completion_contract": request.workflow_definition.completion_contract}
+        )
+        staged_workflow = staged_workflow.model_copy(update={"workflow_definition": definition})
     # The staged title was resolved when the turn parsed its YAML; a rename that landed after that
     # outranks it, under the same rule manual Accept applies. This read is not best-effort: writing
     # the staged title without it would silently revert that rename, and the caller rolls back.
@@ -2435,7 +2548,8 @@ async def _commit_staged_workflow(
         sequential_key=staged_workflow.sequential_key,
         edited_by=EMBER_RUN_CREATOR,
         build_source=WorkflowBuildSource.ember,
-        preserve_completion_contract=not clear_persisted_completion_contract,
+        # A resolved proposal already names the contract, also when it names none.
+        preserve_completion_contract=proposal is None,
         validate_code_block_templates=False,
         preserve_redacted_credential_references_from=canonical,
     )
@@ -2446,13 +2560,18 @@ _CANONICAL_ROLLED_BACK: contextvars.ContextVar[list[bool] | None] = contextvars.
     default=None,
 )
 
-# Whether this turn's staged commit actually reached canonical. ``asyncio.shield`` copies the
+# The row that this turn's staged commit wrote, once it reached canonical. ``asyncio.shield`` copies the
 # context, so a ``ContextVar.set`` inside the finalizer is invisible to the handler cleaning up
 # after it raises; mutating a list both contexts already hold is what survives that copy.
-_STAGED_COMMIT_LANDED: contextvars.ContextVar[list[bool] | None] = contextvars.ContextVar(
+_STAGED_COMMIT_LANDED: contextvars.ContextVar[list[Workflow | None] | None] = contextvars.ContextVar(
     "copilot_staged_commit_landed",
     default=None,
 )
+
+
+def _staged_commit() -> Workflow | None:
+    marker = _STAGED_COMMIT_LANDED.get()
+    return marker[0] if marker else None
 
 
 def _staged_commit_landed() -> bool:
@@ -2490,8 +2609,9 @@ async def _restore_workflow_definition(original_workflow: Workflow | None, organ
     await app.WORKFLOW_SERVICE.update_workflow_definition(
         workflow_id=original_workflow.workflow_id,
         organization_id=organization_id,
-        # A rollback restores a state that saved; a file deleted since must not block it.
+        # A rollback restores a state that saved; a file or reference deleted since must not block it.
         validate_block_image_files=False,
+        validate_reference_ids=False,
         title=restored_title,
         description=original_workflow.description,
         workflow_definition=restored_definition,
@@ -2688,7 +2808,7 @@ def _account_pick_test_promotion(
     if chat_request.workflow_yaml and not (
         ember_workflow_yaml_matches(
             chat_request.workflow_yaml,
-            title_exempt_source=proposal_yaml,
+            title_exempt_source=shown_proposal_yaml(proposed_workflow, proposal_yaml),
             inherited_proxy_location=canonical.proxy_location,
             inherited_code_version=canonical.code_version,
         )
@@ -2859,7 +2979,7 @@ async def run_ember_turn(
     _CANONICAL_ROLLED_BACK.set(canonical_rolled_back)
     # Set by the finalizer once ``_commit_staged_workflow`` returns, so it means the commit
     # landed rather than that auto-accept was on when the turn started.
-    staged_commit_landed: list[bool] = [False]
+    staged_commit_landed: list[Workflow | None] = [None]
     _STAGED_COMMIT_LANDED.set(staged_commit_landed)
     cancel_watcher: asyncio.Task[None] | None = None
     current_code_available = False
@@ -3551,6 +3671,7 @@ async def run_ember_turn(
                 eval_entrypoint_url=eval_entrypoint_url,
                 auto_accept=chat.auto_accept,
                 private_workflow_settings=private_workflow_settings,
+                running_browser_session_id=selected_running_browser_id(chat_messages),
                 ctx_sink=turn_ctx_sink,
             )
 
@@ -3829,6 +3950,7 @@ async def run_ember_turn(
                             code_available=current_code_available,
                             request_cancel_token=chat_request.cancel_token,
                             executed_block_fingerprints=_turn_receipts(agent_result, turn_ctx_sink),
+                            running_browser=turn_ctx_sink[0].running_browser_record if turn_ctx_sink else None,
                         )
                     )
             raise
@@ -4127,6 +4249,14 @@ async def _validate_ember_audio_artifact_id(
     return audio_artifact_id
 
 
+# Every route that writes a person's words into a chat takes its organization from here.
+async def _ember_organization(organization: Organization = Depends(org_auth_service.get_current_org)) -> Organization:
+    if not app.AGENT_FUNCTION.may_record_runs(organization.organization_id):
+        # The app and the MCP tools know this refusal by its code.
+        raise SkyvernHTTPException(EMBER_SWITCHED_OFF, status_code=status.HTTP_403_FORBIDDEN, error_code="ember_off")
+    return organization
+
+
 @base_router.post("/ember/chat-audio", include_in_schema=False)
 @base_router.post("/workflow/copilot/chat-audio", include_in_schema=False)
 async def ember_chat_audio(
@@ -4134,7 +4264,7 @@ async def ember_chat_audio(
     workflow_copilot_chat_id: str | None = Form(None),
     ember_chat_id: Annotated[str | None, Form()] = None,
     file: UploadFile = File(...),
-    organization: Organization = Depends(org_auth_service.get_current_org),
+    organization: Organization = Depends(_ember_organization),
 ) -> EmberAudioUploadResponse:
     content_type = (file.content_type or "").split(";", 1)[0].strip().lower()
     if content_type not in ALLOWED_EMBER_AUDIO_CONTENT_TYPES:
@@ -4249,7 +4379,7 @@ def _validated_eval_entrypoint_url(
 async def ember_chat_post(
     request: Request,
     chat_request: EmberChatRequest,
-    organization: Organization = Depends(org_auth_service.get_current_org),
+    organization: Organization = Depends(_ember_organization),
     current_user_id: str | None = Depends(org_auth_service.get_current_user_id_or_none),
 ) -> EventSourceResponse:
     # The client can opt out, but only the server can enable note-aware Copilot behavior.
@@ -4274,7 +4404,7 @@ async def ember_chat_post(
         # Copilot must not offer a demonstration this backend cannot start.
         chat_request.supports_demonstration_offer = False
     if chat_request.product_action == "demonstrate":
-        cache = await _demonstration_cache()
+        cache = await _demonstration_cache(organization.organization_id)
         if not chat_request.demonstration_id:
             raise HTTPException(
                 status_code=status.HTTP_400_BAD_REQUEST,
@@ -4791,9 +4921,9 @@ async def ember_chat_history(
         }.values()
     )
     if chat is not None and any(
-        credential_deletion_lease_expired(item, datetime.now(UTC)) for item in question_interactions
+        question_claim_lease_expired(item, datetime.now(UTC)) for item in question_interactions
     ):
-        question_interactions = await app.DATABASE.workflow_params.expire_ember_credential_deletion_leases(
+        question_interactions = await app.DATABASE.workflow_params.expire_ember_question_claims(
             organization.organization_id, chat.workflow_copilot_chat_id, question_interactions
         )
     if chat is not None:
@@ -4896,13 +5026,39 @@ async def ember_chat_history(
     )
 
 
+@base_router.get("/ember/runs/{workflow_run_id}/evidence", include_in_schema=False)
+async def ember_run_evidence(
+    workflow_run_id: str,
+    request: Request,
+    organization: Organization = Depends(org_auth_service.get_current_org),
+) -> Response:
+    started = asyncio.get_running_loop().time()
+    async with evidence_deadline(started):
+        # First, so a run the caller may not see gets the run endpoint's own refusal.
+        run, captured = await _read_workflow_and_run(workflow_run_id, organization, False)
+        principal = await enforce_principal_role(get_request_principal(), "artifact.read")
+        if not run.ember_session_id:
+            raise HTTPException(status.HTTP_400_BAD_REQUEST, "Evidence is only available for a run that Ember started.")
+        if not run.status.is_final() or run.retry_pending:
+            raise HTTPException(status.HTTP_409_CONFLICT, "Evidence is available once the run has finished.")
+    return await build_run_evidence(
+        run,
+        captured,
+        partial(_flatten_workflow_run_timeline, organization.organization_id, workflow_run_id),
+        organization_id=organization.organization_id,
+        principal=principal,
+        started=started,
+        is_disconnected=request.is_disconnected,
+    )
+
+
 @base_router.post("/ember/question-response", include_in_schema=False)
 @base_router.post("/workflow/copilot/question-response", include_in_schema=False)
 async def ember_question_response(
     request: Request,
     http_response: Response,
     question_response: EmberQuestionResponseRequest,
-    organization: Organization = Depends(org_auth_service.get_current_org),
+    organization: Organization = Depends(_ember_organization),
 ) -> QuestionInteraction:
     chat = await app.DATABASE.workflow_params.get_ember_chat_by_id(
         organization.organization_id, question_response.workflow_copilot_chat_id
@@ -4973,7 +5129,7 @@ async def ember_question_response(
                 if safety.status == "blocked":
                     raise HTTPException(
                         status_code=503,
-                        detail="The safety screen is unavailable. Please retry your answer.",
+                        detail="Your answer was not sent because the check for pasted passwords did not finish. Please try again.",
                         headers=_ember_eval_cost_headers(ledger),
                     )
                 if safety.status == "detected":
@@ -4989,13 +5145,13 @@ async def ember_question_response(
     return await resolve()
 
 
-_DETACHED_CREDENTIAL_DELETE_TASKS: set[asyncio.Task[object]] = set()
+_DETACHED_CLAIMED_TASKS: set[asyncio.Task[object]] = set()
 
 
-def _detach_credential_delete_task(step: Coroutine[Any, Any, _T]) -> asyncio.Task[_T]:
+def _detach_claimed_task(step: Coroutine[Any, Any, _T]) -> asyncio.Task[_T]:
     task = asyncio.create_task(step)
-    _DETACHED_CREDENTIAL_DELETE_TASKS.add(task)
-    task.add_done_callback(_DETACHED_CREDENTIAL_DELETE_TASKS.discard)
+    _DETACHED_CLAIMED_TASKS.add(task)
+    task.add_done_callback(_DETACHED_CLAIMED_TASKS.discard)
     return task
 
 
@@ -5037,8 +5193,8 @@ async def _delete_one_credential(organization_id: str, credential_id: str) -> Cr
         await enforce_credential_delete_access(credential_id)
         await delete_organization_credential(organization_id, credential_id, hooks)
 
-    deletion = _detach_credential_delete_task(delete())
-    deletion.add_done_callback(lambda _: _detach_credential_delete_task(_run_post_delete_hooks(hooks)))
+    deletion = _detach_claimed_task(delete())
+    deletion.add_done_callback(lambda _: _detach_claimed_task(_run_post_delete_hooks(hooks)))
     try:
         await asyncio.wait_for(asyncio.shield(deletion), CREDENTIAL_DELETE_TIMEOUT.total_seconds())
     except Exception as exc:
@@ -5069,18 +5225,27 @@ async def _run_claimed_credential_deletion(
     return await _record_credential_deletion(organization_id, chat_id, interaction_id, outcomes)
 
 
+async def _record_claimed_outcome(
+    interaction_id: str, record: Callable[[], Awaitable[QuestionInteraction]]
+) -> QuestionInteraction:
+    for _ in range(CREDENTIAL_DELETE_RECORD_ATTEMPTS - 1):
+        try:
+            return await record()
+        except Exception:
+            LOG.warning("ember_claimed_outcome_record_retry", interaction_id=interaction_id, exc_info=True)
+            await asyncio.sleep(CREDENTIAL_DELETE_RECORD_RETRY_DELAY.total_seconds())
+    return await record()
+
+
 async def _record_credential_deletion(
     organization_id: str, chat_id: str, interaction_id: str, outcomes: list[CredentialDeleteOutcome]
 ) -> QuestionInteraction:
     repo = app.DATABASE.workflow_params
-    for _ in range(CREDENTIAL_DELETE_RECORD_ATTEMPTS - 1):
-        try:
-            return await repo.record_ember_credential_deletion(organization_id, chat_id, interaction_id, outcomes)
-        except Exception:
-            LOG.warning("ember_credential_deletion_record_retry", interaction_id=interaction_id, exc_info=True)
-            await asyncio.sleep(CREDENTIAL_DELETE_RECORD_RETRY_DELAY.total_seconds())
     try:
-        return await repo.record_ember_credential_deletion(organization_id, chat_id, interaction_id, outcomes)
+        return await _record_claimed_outcome(
+            interaction_id,
+            lambda: repo.record_ember_credential_deletion(organization_id, chat_id, interaction_id, outcomes),
+        )
     except Exception:
         LOG.warning("ember_credential_deletion_record_failed", interaction_id=interaction_id, exc_info=True)
     # If the database itself is down this raises too, and the claim's lease resolves it later.
@@ -5125,12 +5290,95 @@ async def ember_credential_deletion(
     except ValueError as exc:
         raise HTTPException(status_code=status.HTTP_409_CONFLICT, detail=str(exc)) from exc
     # A claim cannot be undone, so the deletes and their receipt finish even if this request is cancelled.
-    task = _detach_credential_delete_task(
+    task = _detach_claimed_task(
         _run_claimed_credential_deletion(
             organization_id,
             deletion_request.workflow_copilot_chat_id,
             deletion_request.interaction_id,
             claimed.claimed_credential_ids,
+        )
+    )
+    return await asyncio.shield(task)
+
+
+async def _save_claimed_workflow_copy(
+    chat_id: str,
+    interaction_id: str,
+    yaml_definition: str,
+    organization: Organization,
+    user_id: str | None,
+    x_user_agent: str | None,
+) -> QuestionInteraction:
+    copy_id: str | None = None
+    failure: str | None = None
+    try:
+        saved = await create_workflow(
+            data=WorkflowRequest(yaml_definition=yaml_definition),
+            folder_id=None,
+            current_org=organization,
+            user_id=user_id,
+            x_user_agent=x_user_agent,
+        )
+        copy_id = saved.workflow_permanent_id
+        LOG.info("ember_workflow_copy_saved", interaction_id=interaction_id, copy_workflow_permanent_id=copy_id)
+    except Exception as exc:
+        failure = copy_refusal(exc)
+        # No traceback: a validation error's text quotes the rejected definition.
+        LOG.warning(
+            "ember_workflow_copy_failed",
+            interaction_id=interaction_id,
+            refused=failure is not None,
+            **exception_log_fields(exc),
+        )
+
+    async def record() -> QuestionInteraction:
+        return await app.DATABASE.workflow_params.record_ember_workflow_copy(
+            organization.organization_id, chat_id, interaction_id, copy_workflow_permanent_id=copy_id, failure=failure
+        )
+
+    return await _record_claimed_outcome(interaction_id, record)
+
+
+@base_router.post("/ember/workflow-copy", include_in_schema=False)
+async def ember_workflow_copy(
+    copy_request: EmberWorkflowCopyRequest,
+    organization: Organization = Depends(org_auth_service.get_current_org),
+    current_user_id: str | None = Depends(org_auth_service.get_current_user_id_or_none),
+    x_user_agent: Annotated[str | None, Header(include_in_schema=False)] = None,
+) -> QuestionInteraction:
+    """Approve a copy card: claim it once, save the copy the user's app prepared, and record the result on it."""
+    organization_id = organization.organization_id
+    chat_id = copy_request.workflow_copilot_chat_id
+    interaction_id = copy_request.interaction_id
+    chat = await app.DATABASE.workflow_params.get_ember_chat_by_id(organization_id, chat_id)
+    turn = _pending_turn_with_question(chat, interaction_id) if chat is not None else None
+    review = next(
+        (
+            item.workflow_copy_review
+            for item in (turn.question_interactions if turn else [])
+            if item.interaction_id == interaction_id
+        ),
+        None,
+    )
+    if turn is None or review is None:
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="This card is no longer active.")
+    await _require_ember_turn_control(organization_id, turn, "approve")
+    await recheck_workflow_copy(get_request_principal(), organization_id, review)
+    try:
+        await app.DATABASE.workflow_params.claim_ember_workflow_copy(
+            organization_id,
+            chat_id,
+            interaction_id,
+            from_starter=human_user_id(get_request_principal(), organization_id) == turn.starter_user_id,
+        )
+    except NotFoundError as exc:
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="This card is no longer active.") from exc
+    except ValueError as exc:
+        raise HTTPException(status_code=status.HTTP_409_CONFLICT, detail=str(exc)) from exc
+    # A claim cannot be undone, so the save and its receipt finish even if this request is cancelled.
+    task = _detach_claimed_task(
+        _save_claimed_workflow_copy(
+            chat_id, interaction_id, copy_request.yaml_definition, organization, current_user_id, x_user_agent
         )
     )
     return await asyncio.shield(task)
@@ -5142,7 +5390,7 @@ async def ember_steer(
     request: Request,
     http_response: Response,
     steer_request: EmberSteerRequest,
-    organization: Organization = Depends(org_auth_service.get_current_org),
+    organization: Organization = Depends(_ember_organization),
 ) -> EmberSteerMessage:
     """Send a message into a running turn; its loop hands the message to the model at the next model call."""
     # Stamped before screening: screens run concurrently, so their finish order is not the send order.
@@ -5192,7 +5440,7 @@ async def ember_steer(
         if safety.status == "blocked":
             raise HTTPException(
                 status_code=503,
-                detail="The safety screen is unavailable. Please retry your message.",
+                detail="Your message was not sent because the check for pasted passwords did not finish. Please try again.",
                 headers=cost_headers,
             )
         screened = EmberSteerMessage(
@@ -5220,7 +5468,7 @@ async def ember_steer(
 @base_router.post("/workflow/copilot/message-feedback", include_in_schema=False)
 async def ember_message_feedback(
     feedback_request: EmberMessageFeedbackRequest,
-    organization: Organization = Depends(org_auth_service.get_current_org),
+    organization: Organization = Depends(_ember_organization),
 ) -> EmberMessageFeedbackResponse:
     """Record whether an assistant turn did what the user asked. A null rating clears it."""
     chat = await app.DATABASE.workflow_params.get_ember_chat_by_id(
@@ -5370,6 +5618,143 @@ async def _resolve_manual_sign_in(
     return EmberCredentialResponseResult(result="signed_in", host=site, browser_profile_id=signed_in.browser_profile_id)
 
 
+_ONE_TIME_CODE_LENGTH = range(4, 33)
+# The code is entered before the claim's deadline with room left to settle the claim under it.
+_ONE_TIME_CODE_CLAIM_MARGIN_SECONDS = 10
+_ONE_TIME_CODE_CONNECT_TIMEOUT_SECONDS = 30
+_ONE_TIME_CODE_RELEASE_TIMEOUT_SECONDS = 10
+_ONE_TIME_CODE_FAILURE_RESULTS: dict[
+    OneTimeCodeFailure, Literal["code_not_accepted", "code_unavailable", "code_expired", "code_unknown"]
+] = {
+    "not_accepted": "code_not_accepted",
+    "not_submitted": "code_not_accepted",
+    "not_entered": "code_unavailable",
+    "expired": "code_expired",
+    "unknown": "code_unknown",
+}
+
+
+async def _one_time_code_for_turn_starter(
+    organization_id: str, response_request: EmberCredentialResponseRequest
+) -> str:
+    code = response_request.one_time_code.get_secret_value() if response_request.one_time_code else ""
+    # The page's own fields are compared with the code ignoring separators, so those do not count toward its length.
+    if (
+        len(code) not in _ONE_TIME_CODE_LENGTH
+        or any(map(str.isspace, code))
+        or sum(map(str.isalnum, code)) < _ONE_TIME_CODE_LENGTH.start
+    ):
+        raise HTTPException(
+            status_code=status.HTTP_422_UNPROCESSABLE_CONTENT,
+            detail="Enter the one-time code as 4 to 32 characters without spaces, with at least 4 letters or digits",
+        )
+    chat = await app.DATABASE.workflow_params.get_ember_chat_by_id(
+        organization_id=organization_id, workflow_copilot_chat_id=response_request.workflow_copilot_chat_id
+    )
+    if chat is None:
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Chat not found")
+    turn = chat.pending_turns.get(response_request.turn_id)
+    if turn is None:
+        raise HTTPException(status_code=status.HTTP_409_CONFLICT, detail="This Copilot turn is no longer running")
+    await _require_ember_turn_control(organization_id, turn, "answer")
+    return code
+
+
+async def _resolve_one_time_code(
+    cache: BaseCache, organization_id: str, response_request: EmberCredentialResponseRequest, code: str
+) -> EmberCredentialResponseResult:
+    pause_ids = {
+        "organization_id": organization_id,
+        "workflow_copilot_chat_id": response_request.workflow_copilot_chat_id,
+        "turn_id": response_request.turn_id,
+    }
+    challenge = await one_time_code_challenge(cache, resume_token=response_request.resume_token, **pause_ids)
+    session_id = challenge.browser_session_id
+    browser_session = await app.DATABASE.browser_sessions.get_persistent_browser_session(session_id, organization_id)
+    if browser_session is None or browser_session.completed_at is not None:
+        return EmberCredentialResponseResult(result="code_unavailable")
+    browser_state: BrowserState | None = None
+    context: BrowserContext | None = None
+    try:
+        # Reached before the claim, so a browser that does not answer leaves the card's one entry unspent.
+        try:
+            # The turn's connection may be in another process; this one arms no second interceptor.
+            browser_state = await asyncio.wait_for(
+                app.PERSISTENT_SESSIONS_MANAGER.get_observer_browser_state(session_id, organization_id),
+                _ONE_TIME_CODE_CONNECT_TIMEOUT_SECONDS,
+            )
+            context = browser_state.browser_context if browser_state is not None else None
+            if context is not None:
+                await mark_user_ever_controlled(organization_id, session_id)
+        except Exception as exc:
+            LOG.warning("ember_one_time_code_browser_unreachable", error_type=type(exc).__name__)
+            context = None
+        if context is None:
+            raise CredentialPauseRejection(
+                status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+                detail="Could not use this browser. Try again.",
+            )
+        claim = await claim_one_time_code(cache, resume_token=response_request.resume_token, **pause_ids)
+        outcome = await _enter_claimed_one_time_code(cache, claim, context, code, **pause_ids)
+    finally:
+        if browser_state is not None:
+            with contained_effect("one-time code browser release"):
+                await asyncio.wait_for(
+                    app.PERSISTENT_SESSIONS_MANAGER.release_observer_browser_state(session_id, browser_state),
+                    _ONE_TIME_CODE_RELEASE_TIMEOUT_SECONDS,
+                )
+    if isinstance(outcome, OneTimeCodeSubmitted):
+        LOG.info("ember_one_time_code_entered", result="submitted", submit_dispatched=outcome.submit_dispatched)
+        return EmberCredentialResponseResult(result="code_submitted")
+    LOG.info("ember_one_time_code_entered", result=outcome)
+    return EmberCredentialResponseResult(result=_ONE_TIME_CODE_FAILURE_RESULTS[outcome])
+
+
+async def _enter_claimed_one_time_code(
+    cache: BaseCache,
+    claim: OneTimeCodeClaim,
+    context: BrowserContext,
+    code: str,
+    *,
+    organization_id: str,
+    workflow_copilot_chat_id: str,
+    turn_id: str,
+) -> OneTimeCodeSubmitted | OneTimeCodeFailure:
+    pause_ids = {
+        "organization_id": organization_id,
+        "workflow_copilot_chat_id": workflow_copilot_chat_id,
+        "turn_id": turn_id,
+    }
+
+    async def claim_live() -> bool:
+        return await one_time_code_claim_live(cache, claim=claim, **pause_ids)
+
+    async def enter() -> OneTimeCodeSubmitted | OneTimeCodeFailure:
+        # Handed over before it is typed, so the turn can hide it from every read of the page that follows.
+        if not await publish_ember_secret_values(
+            organization_id=organization_id,
+            workflow_run_id=one_time_code_handoff_id(turn_id),
+            values=one_time_code_spellings(code),
+            ttl=longest_credential_pause_seconds(),
+        ):
+            return "not_entered"
+        return await enter_one_time_code(context, claim.challenge, code, claim_live)
+
+    # An error or a timeout can land after the code was typed, so it never reads as a code that was not used.
+    outcome: OneTimeCodeSubmitted | OneTimeCodeFailure = "unknown"
+    budget = (claim.deadline - datetime.now(UTC)).total_seconds() - _ONE_TIME_CODE_CLAIM_MARGIN_SECONDS
+    try:
+        outcome = await asyncio.wait_for(enter(), budget)
+    except Exception as exc:
+        # Browser errors can quote the typed value, so only the type is kept.
+        LOG.warning("ember_one_time_code_entry_failed", error_type=type(exc).__name__)
+    finally:
+        finished = await finish_one_time_code(cache, claim=claim, outcome=outcome, **pause_ids)
+    if not finished:
+        raise CredentialPauseRejection(status_code=status.HTTP_409_CONFLICT, detail="Credential pause already resolved")
+    return outcome
+
+
 @base_router.post(
     "/ember/credential-response",
     include_in_schema=False,
@@ -5396,6 +5781,8 @@ async def ember_credential_response(
     active pause matches, 403 on a bad token, and 409 once the pause is consumed.
     ``signing_in`` restarts the countdown once; ``signed_in`` saves the live browser's sign-in as a
     profile and answers ``no_sign_in_found`` (no cookies for the site) or ``save_failed`` without resuming.
+    ``one_time_code`` enters the code into the field the card bound and resumes only once that field leaves the page.
+    ``check_email_setup`` reads the setup of the login an email-setup card names; it ignores ``credential_id``.
     """
     cache = app.AGENT_FUNCTION.ember_credential_pause_cache(response_request.turn_id)
     if cache is None:
@@ -5403,7 +5790,6 @@ async def ember_credential_response(
             status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
             detail="Credential response not supported in this environment",
         )
-
     # Validate the resume token BEFORE the credential-id lookup below: org auth
     # alone doesn't authorize this turn, and checking token validity first avoids
     # using an unauthorized-for-this-turn caller's credential_id as a small
@@ -5431,6 +5817,19 @@ async def ember_credential_response(
             return EmberCredentialResponseResult(result="accepted", expires_at=expires_at)
         if response_request.action == "signed_in":
             return await _resolve_manual_sign_in(cache, organization.organization_id, response_request)
+        if response_request.action == "one_time_code":
+            code = await _one_time_code_for_turn_starter(organization.organization_id, response_request)
+            return await _resolve_one_time_code(cache, organization.organization_id, response_request, code)
+        if response_request.action == "check_email_setup":
+            card_credential_id = await email_setup_card_credential_id(
+                cache,
+                organization_id=organization.organization_id,
+                workflow_copilot_chat_id=response_request.workflow_copilot_chat_id,
+                turn_id=response_request.turn_id,
+                resume_token=response_request.resume_token,
+            )
+            email_setup, _ = await read_managed_address_setup(organization.organization_id, card_credential_id)
+            return EmberCredentialResponseResult(result="email_setup", email_setup=email_setup)
     except CredentialPauseRejection as rejection:
         raise HTTPException(status_code=rejection.status_code, detail=rejection.detail)
 
@@ -5623,13 +6022,16 @@ async def _change_credential_site(
     return EmberCredentialResponseResult(result="accepted" if connected else "site_changed_not_connected")
 
 
-async def _demonstration_cache() -> BaseCache:
+async def _demonstration_cache(organization_id: str, *, discarding: bool = False) -> BaseCache:
+    # A discard only removes data, so a recording that was open when recordings went off can still be thrown away.
+    if not discarding and not app.AGENT_FUNCTION.may_record_runs(organization_id):
+        raise HTTPException(status_code=status.HTTP_501_NOT_IMPLEMENTED, detail=DEMONSTRATIONS_SWITCHED_OFF)
     cache = demonstration_cache()
     if cache is None:
         # 501, not 403: the server's setup refuses this, not the caller's credentials.
         raise HTTPException(
             status_code=status.HTTP_501_NOT_IMPLEMENTED,
-            detail="Run this server as one process to record demonstrations",
+            detail="Run this server as one process to record demonstrations.",
         )
     return cache
 
@@ -5641,7 +6043,7 @@ async def ember_demonstration_record(
     record_request: EmberDemonstrationRecordRequest,
     organization: Organization = Depends(org_auth_service.get_current_org),
 ) -> EventSourceResponse:
-    cache = await _demonstration_cache()
+    cache = await _demonstration_cache(organization.organization_id)
     api_key = await _resolve_ember_api_key(request, organization.organization_id)
     ember_config = await app.AGENT_FUNCTION.get_ember_config_for_request(
         organization.organization_id,
@@ -5677,6 +6079,7 @@ async def ember_demonstration_record(
             demonstration_id=record_request.demonstration_id,
             insertion=record_request.insertion.model_dump() if record_request.insertion is not None else None,
             human_user_id=human_user_id(get_request_principal(), organization.organization_id),
+            computer=record_request.computer and ember_config.authoring_capability.desktop_machines,
             authorize_replace=authorize_replace,
         )
     except DemonstrationRejection as rejection:
@@ -5712,7 +6115,7 @@ async def ember_demonstration_control(
     control_request: EmberDemonstrationControlRequest,
     organization: Organization = Depends(org_auth_service.get_current_org),
 ) -> EmberDemonstrationControlResult:
-    cache = await _demonstration_cache()
+    cache = await _demonstration_cache(organization.organization_id, discarding=control_request.action == "cancel")
     if control_request.action == "navigate":
         try:
             parsed = urlparse(control_request.url or "")
@@ -5766,6 +6169,25 @@ async def ember_demonstration_control(
         except PermissionError as exc:
             raise HTTPException(status_code=status.HTTP_403_FORBIDDEN, detail="You can't use this login") from exc
     try:
+        if (
+            control_request.action == "fill_credential"
+            and control_request.credential_id
+            and control_request.restart_browser
+            and demonstration is not None
+        ):
+            # Shielded, because the old browser closes before the recording moves to the new one.
+            restart = await finish_shielded(
+                restart_demonstration_for_login(
+                    cache,
+                    organization.organization_id,
+                    control_request.demonstration_id,
+                    demonstration,
+                    control_request.credential_id,
+                    agreed=control_request.restart_browser == "yes",
+                )
+            )
+            if restart is not None:
+                return restart
         seq = await append_demonstration_control(
             cache,
             organization_id=organization.organization_id,
@@ -5775,16 +6197,10 @@ async def ember_demonstration_control(
     except DemonstrationRejection as rejection:
         raise HTTPException(status_code=rejection.status_code, detail=rejection.detail) from rejection
     if control_request.action == "stop":
-        deadline = time.monotonic() + 10
-        while time.monotonic() < deadline:
-            record = await load_demonstration_record(
-                cache, organization.organization_id, control_request.demonstration_id
-            )
-            # A dead recorder never commits; Done's preflight settles the record instead of waiting here.
-            if record is None or record.status != "stopping" or not demonstration_owner_is_live(record):
-                break
-            await asyncio.sleep(0.1)
-        if record is not None and record.status == "stopped":
+        record = await wait_for_demonstration_stop(
+            cache, organization.organization_id, control_request.demonstration_id
+        )
+        if record is not None:
             return EmberDemonstrationControlResult(seq=seq, action_count=record.event_count)
     return EmberDemonstrationControlResult(seq=seq)
 
@@ -5804,7 +6220,7 @@ async def ember_demonstration_upload(
     file: UploadFile = File(...),
     organization: Organization = Depends(org_auth_service.get_current_org),
 ) -> EmberDemonstrationControlResult:
-    cache = await _demonstration_cache()
+    cache = await _demonstration_cache(organization.organization_id)
     demonstration = await load_demonstration_record(cache, organization.organization_id, demonstration_id)
     if demonstration is None:
         raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Unknown demonstration")
@@ -5869,12 +6285,17 @@ async def ember_demonstration_active(
     browser_session_id: str,
     organization: Organization = Depends(org_auth_service.get_current_org),
 ) -> EmberDemonstrationActiveResult | None:
-    cache = await _demonstration_cache()
+    cache = await _demonstration_cache(organization.organization_id)
     active = await active_demonstration(
         cache,
         organization_id=organization.organization_id,
         workflow_permanent_id=workflow_permanent_id,
         browser_session_id=browser_session_id,
+    ) or await unfinished_computer_demonstration(
+        cache,
+        organization_id=organization.organization_id,
+        workflow_permanent_id=workflow_permanent_id,
+        human_user_id=human_user_id(get_request_principal(), organization.organization_id),
     )
     if active is None:
         return None
@@ -5900,6 +6321,7 @@ async def ember_demonstration_active(
         insertion=(
             EmberDemonstrationInsertion.model_validate(record.insertion) if record.insertion is not None else None
         ),
+        computer=record.computer,
     )
 
 
@@ -6316,7 +6738,11 @@ async def ember_convert_yaml_to_blocks(
         parsed_yaml = safe_load_no_dates(request.workflow_definition_yaml)
         workflow_definition_yaml = WorkflowDefinitionYAML.model_validate(parsed_yaml)
 
-        _repair_next_block_label_chain(workflow_definition_yaml.blocks, list_ordered=runs_in_list_order(parsed_yaml))
+        _repair_next_block_label_chain(
+            workflow_definition_yaml.blocks,
+            list_ordered=runs_in_list_order(parsed_yaml),
+            finally_block_label=workflow_definition_yaml.finally_block_label,
+        )
 
         # The editor stores this result as its canvas, so an input the YAML lists without a sensitivity
         # must come back at the saved level, not as an explicit permissive the next save would keep.

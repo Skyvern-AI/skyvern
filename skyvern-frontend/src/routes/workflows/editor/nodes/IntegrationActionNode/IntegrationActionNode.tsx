@@ -50,7 +50,6 @@ import {
 } from "@/components/ui/select";
 import { Switch } from "@/components/ui/switch";
 import { useFeatureFlag } from "@/hooks/useFeatureFlag";
-import { useOAuthConnectionOptions } from "@/hooks/useOAuthConnections";
 import { useIntegrationCatalogQuery } from "@/hooks/useIntegrationCatalogQuery";
 import { statusIsRunningOrQueued } from "@/routes/tasks/types";
 import {
@@ -58,6 +57,8 @@ import {
   DriveFileListInput,
 } from "@/routes/workflows/components/DriveFileCombobox";
 import { GoogleOAuthCredentialSelector } from "@/routes/workflows/components/GoogleOAuthCredentialSelector";
+import { GmailLabelCombobox } from "@/routes/workflows/components/GmailLabelCombobox";
+import { refusedAsLabelTarget } from "@/routes/workflows/components/gmailLabelRules";
 import {
   MicrosoftOAuthCredentialSelector,
   MICROSOFT_MAIL_REQUIRED_SCOPES,
@@ -76,6 +77,8 @@ import { useCollapseContext } from "../../collapse/CollapseContext";
 import { NodeBody } from "../../collapse/NodeBody";
 import { useUpdate } from "../../useUpdate";
 import {
+  attachmentsFromText,
+  attachmentsToText,
   getAvailableOutputParameterKeys,
   splitEmailList,
 } from "../../workflowEditorUtils";
@@ -108,8 +111,8 @@ import {
 import { ParametersMultiSelect } from "../TaskNode/ParametersMultiSelect";
 import { BuildModeOnly } from "../BuildModeOnly";
 import { NodeHeader } from "../components/NodeHeader";
+import { ConnectionOptionInput } from "./ConnectionOptionInput";
 import { IntegrationAccountPicker } from "./IntegrationAccountPicker";
-import { knownAccountBackends } from "./knownAccounts";
 import {
   emailInboxDataFromAction,
   sendEmailDataFromAction,
@@ -118,14 +121,15 @@ import {
   triggerEmailInputs,
 } from "./emailProviderBlocks";
 import {
-  actionAcceptsAccount,
   builtInBlockFor,
+  clearDependentPicks,
   editableInputs,
   fieldLabel,
   hasRichActionFields,
-  isGenericActionAvailable,
   isTemplate,
   schemaType,
+  toText,
+  UNSET_OPTION,
   type IntegrationActionSpec,
   type IntegrationActionNode as IntegrationActionNodeType,
   type IntegrationActionNodeData,
@@ -166,13 +170,6 @@ type FieldProps = {
   provider?: string;
   siblingInputs?: Record<string, unknown>;
 };
-
-const UNSET_OPTION = "__unset__";
-
-function toText(value: unknown): string {
-  if (value === undefined || value === null) return "";
-  return typeof value === "string" ? value : JSON.stringify(value, null, 2);
-}
 
 function parseJson(text: string): unknown {
   if (!text.trim()) return undefined;
@@ -230,124 +227,6 @@ function ParsedTextField({
         onChange(parse(next));
       }}
     />
-  );
-}
-
-// A picked section belongs to the picked project, so changing the project drops the section (and anything below it).
-// A {{ template }} is resolved at run time, so it stays.
-function clearDependentPicks(
-  inputs: Record<string, unknown>,
-  properties: Record<string, JsonSchema> | undefined,
-  changed: string,
-) {
-  for (const [field, schema] of Object.entries(properties ?? {})) {
-    if (
-      schema["x-option-parent"] === changed &&
-      field in inputs &&
-      !isTemplate(toText(inputs[field]))
-    ) {
-      delete inputs[field];
-      clearDependentPicks(inputs, properties, field);
-    }
-  }
-}
-
-const MANUAL_OPTION = "__manual__";
-
-// A picker of the connected account's choices that still takes a typed ID, a pasted link or a {{ template }}.
-function ConnectionOptionInput(props: FieldProps) {
-  const requiredAria = useRequiredFieldAria();
-  const { nodeId, name, schema, value, disabled, connectionId, onChange } =
-    props;
-  const kind = schema["x-option-kind"];
-  const parentKey = schema["x-option-parent"];
-  const parentValue = parentKey ? toText(props.siblingInputs?.[parentKey]) : "";
-  const parent = /^[A-Za-z0-9_-]{1,128}$/.test(parentValue)
-    ? parentValue
-    : undefined;
-  const text = toText(value);
-  // Typing by hand belongs to the account it was chosen for; another account starts on its list again.
-  const [manualFor, setManualFor] = useState<string | null>(null);
-  const manual = manualFor !== null && manualFor === connectionId;
-  const setManual = (on: boolean) =>
-    setManualFor(on ? (connectionId ?? null) : null);
-  const waitingForParent = Boolean(parentKey) && !parent;
-  const options = useOAuthConnectionOptions(
-    props.provider,
-    connectionId,
-    kind,
-    parent,
-    !waitingForParent && !manual && !isTemplate(value),
-  );
-  const listed = options.data?.options ?? [];
-  const showText =
-    manual ||
-    isTemplate(value) ||
-    !connectionId ||
-    waitingForParent ||
-    options.isError ||
-    (options.isSuccess &&
-      text !== "" &&
-      !listed.some((option) => option.value === text));
-  if (showText) {
-    return (
-      <WorkflowBlockInputTextarea
-        {...requiredAria}
-        nodeId={nodeId}
-        name={name}
-        value={text}
-        disabled={disabled}
-        placeholder={
-          !connectionId
-            ? "Choose an account first"
-            : waitingForParent && parentValue !== ""
-              ? "Choices load when the field above holds a picked item or a plain ID. Paste an ID or link here"
-              : waitingForParent
-                ? "Choose the field above first, or paste an ID or link"
-                : "Paste an ID or link"
-        }
-        className="nopan text-xs"
-        onChange={(next) => {
-          // Stay in the text box while typing, even once the text matches a listed choice.
-          setManual(next !== "" && Boolean(connectionId));
-          onChange(next === "" ? undefined : next);
-        }}
-      />
-    );
-  }
-  return (
-    <Select
-      value={text || UNSET_OPTION}
-      disabled={disabled || options.isLoading}
-      onValueChange={(selected) => {
-        if (selected === MANUAL_OPTION) {
-          setManual(true);
-          return;
-        }
-        onChange(selected === UNSET_OPTION ? undefined : selected);
-      }}
-    >
-      <SelectTrigger {...requiredAria} className="nopan text-xs">
-        <SelectValue placeholder={options.isLoading ? "Loading…" : "Choose"} />
-      </SelectTrigger>
-      <SelectContent>
-        <SelectItem value={UNSET_OPTION}>None</SelectItem>
-        {text !== "" && !listed.some((option) => option.value === text) ? (
-          // Shows the saved ID while the choices load, instead of a blank field.
-          <SelectItem value={text}>{text}</SelectItem>
-        ) : null}
-        {listed.map((option) => (
-          <SelectItem key={option.value} value={option.value}>
-            {option.label}
-          </SelectItem>
-        ))}
-        <SelectItem value={MANUAL_OPTION}>
-          {options.data?.truncated
-            ? "Not all are listed. Enter an ID or link…"
-            : "Enter an ID or link…"}
-        </SelectItem>
-      </SelectContent>
-    </Select>
   );
 }
 
@@ -545,10 +424,11 @@ function stringInput(value: unknown, fallback = ""): string {
   return typeof value === "string" ? value : fallback;
 }
 
-function listInput(value: unknown): string {
-  return Array.isArray(value)
-    ? value.map(String).join(", ")
-    : stringInput(value);
+function listInput(
+  value: unknown,
+  toText = (list: Array<string>) => list.join(", "),
+): string {
+  return Array.isArray(value) ? toText(value.map(String)) : stringInput(value);
 }
 
 function columnMappingInput(value: unknown): string {
@@ -752,9 +632,13 @@ function EmailInboxActionFields({
         label: data.label,
         editable: data.editable,
         credentialId: data.connectionId,
-        credentialSource:
-          knownAccountBackends().get(data.connectionId) ?? "native",
-        folder: stringInput(data.inputs.folder, "INBOX"),
+        credentialSource: "native",
+        folder: stringInput(
+          data.inputs.folder,
+          data.integrationId === "outlook" && data.inputs.trigger_email === true
+            ? ""
+            : "INBOX",
+        ),
         prompt: stringInput(data.inputs.prompt),
         sender: stringInput(data.inputs.sender),
         subject: stringInput(data.inputs.subject),
@@ -801,6 +685,13 @@ function EmailInboxActionFields({
   const labelField = editableInputs(action.inputs).find(
     ([key]) => key === "organize_label",
   );
+  const updateOrganizeLabel = (value: unknown) =>
+    update((current) => {
+      const inputs = { ...current.inputs };
+      if (value === undefined) delete inputs.organize_label;
+      else inputs.organize_label = value;
+      return { inputs };
+    });
   return (
     <Accordion type="multiple" defaultValue={["data", "filters"]}>
       <AccordionItem value="data" className="border-b-0">
@@ -849,22 +740,31 @@ function EmailInboxActionFields({
                   {labelField[1].description}
                 </p>
               ) : null}
-              <InputField
-                nodeId={blockId}
-                name={labelField[0]}
-                schema={labelField[1]}
-                value={data.inputs.organize_label}
-                disabled={!data.editable}
-                required
-                onChange={(value) =>
-                  update((current) => {
-                    const inputs = { ...current.inputs };
-                    if (value === undefined) delete inputs.organize_label;
-                    else inputs.organize_label = value;
-                    return { inputs };
-                  })
-                }
-              />
+              {editorData.emailClient === "outlook" ? (
+                <InputField
+                  nodeId={blockId}
+                  name={labelField[0]}
+                  schema={labelField[1]}
+                  value={data.inputs.organize_label}
+                  disabled={!data.editable}
+                  required
+                  onChange={updateOrganizeLabel}
+                />
+              ) : (
+                <GmailLabelCombobox
+                  name={labelField[0]}
+                  ariaLabel={fieldLabel(labelField[0], labelField[1])}
+                  nodeId={blockId}
+                  credentialId={editorData.credentialId}
+                  value={stringInput(data.inputs.organize_label)}
+                  disabled={!data.editable}
+                  allowTemplate={false}
+                  isHidden={refusedAsLabelTarget}
+                  onChange={(value) =>
+                    updateOrganizeLabel(value === "" ? undefined : value)
+                  }
+                />
+              )}
             </div>
           ) : null}
         </AccordionContent>
@@ -886,7 +786,7 @@ const GMAIL_SEND_FIELDS: Record<string, string> = {
 
 const LIST_SERIALIZERS = {
   recipients: (value: unknown) => splitEmailList(stringInput(value)),
-  fileAttachments: (value: unknown) => splitEmailList(stringInput(value)),
+  fileAttachments: (value: unknown) => attachmentsFromText(stringInput(value)),
   cc: (value: unknown) => splitEmailList(stringInput(value)),
   bcc: (value: unknown) => splitEmailList(stringInput(value)),
 };
@@ -911,7 +811,10 @@ function GmailSendActionFields({
         subject: stringInput(data.inputs.subject),
         body: stringInput(data.inputs.body),
         bodyFormat: data.inputs.body_format === "html" ? "html" : "text",
-        fileAttachments: listInput(data.inputs.file_attachments),
+        fileAttachments: listInput(
+          data.inputs.file_attachments,
+          attachmentsToText,
+        ),
         cc: listInput(data.inputs.cc),
         bcc: listInput(data.inputs.bcc),
         replyToMessageId: stringInput(data.inputs.reply_to_message_id),
@@ -1006,7 +909,6 @@ function StoredInboxAccount({
       }
       disabled={!data.editable || readOnly}
       ariaLabel="Gmail account"
-      showEmail
     />
   ) : (
     <MicrosoftOAuthCredentialSelector
@@ -1056,7 +958,7 @@ function IntegrationActionEditor({ blockId }: { blockId: string }) {
       item.id === data.actionId ||
       (data.storedAsEmailBlock || entry.id === "outlook"
         ? isEmailAction(entry, item)
-        : isGenericActionAvailable(item) && !builtInBlockFor(item)),
+        : !builtInBlockFor(item)),
   );
   const groups =
     entry.id === "google_drive"
@@ -1147,6 +1049,7 @@ function IntegrationActionEditor({ blockId }: { blockId: string }) {
                 actionKey={`${entry.id}.${data.actionId}`}
                 value={data.connectionId}
                 disabled={!data.editable}
+                replies={!isBlank(stringInput(data.inputs.reply_to_message_id))}
                 onChange={(connectionId) => {
                   const inputs = { ...data.inputs };
                   // A reply target is a message ID from the previous mailbox.
@@ -1169,17 +1072,6 @@ function IntegrationActionEditor({ blockId }: { blockId: string }) {
                       ) {
                         delete inputs[field];
                       }
-                    }
-                  }
-                  // Reading by ID, the triggering email, known senders and the inbox filters need Skyvern's own Google sign-in.
-                  if (knownAccountBackends().get(connectionId) === "nango") {
-                    delete inputs.message_id;
-                    delete inputs.trigger_email;
-                    delete inputs.skip_known_senders;
-                    for (const input of Object.values(
-                      GMAIL_INBOX_FILTER_INPUTS,
-                    )) {
-                      delete inputs[input];
                     }
                   }
                   update({ connectionId, inputs });
@@ -1218,6 +1110,8 @@ function IntegrationActionEditor({ blockId }: { blockId: string }) {
               inputs,
               ...(data.storedAsEmailBlock
                 ? {
+                    // The old action's hidden settings must not come back once somebody chooses it again.
+                    loadedSettings: undefined,
                     storedEmailAction: next,
                     // No action shows these two fields, so a new action must not lose them.
                     storedEmailData: data.storedEmailData?.skipSenders
@@ -1228,12 +1122,6 @@ function IntegrationActionEditor({ blockId }: { blockId: string }) {
                       : undefined,
                   }
                 : {}),
-              ...(actionAcceptsAccount(
-                next,
-                knownAccountBackends().get(data.connectionId),
-              )
-                ? {}
-                : { connectionId: "" }),
             });
           }}
         >

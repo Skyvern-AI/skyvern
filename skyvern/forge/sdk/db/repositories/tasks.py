@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import asyncio
+import json
 from collections.abc import Callable, Sequence
 from datetime import datetime, timedelta
 from decimal import Decimal
@@ -11,6 +12,7 @@ from sqlalchemy import ColumnElement, and_, delete, func, inspect, or_, select, 
 from sqlalchemy.exc import IntegrityError
 
 from skyvern.errors.errors import TARGET_SITE_ERROR_CODE, ErrorType, is_anti_bot_system_error
+from skyvern.forge import app
 from skyvern.forge.failure_classifier import (
     DIAGNOSABLE_FAILURE_STATUSES,
     HAR_ANTI_BOT_DIAGNOSTIC_REASON_CODE,
@@ -23,6 +25,7 @@ from skyvern.forge.failure_classifier import (
     with_final_har_user_match_claim,
     with_final_har_user_match_result,
 )
+from skyvern.forge.sdk.core.skyvern_context import redact_new_account_passwords
 from skyvern.forge.sdk.db._error_handling import db_operation
 from skyvern.forge.sdk.db.base_alchemy_db import read_retry
 from skyvern.forge.sdk.db.base_repository import BaseRepository
@@ -42,6 +45,7 @@ from skyvern.forge.sdk.db.models import (
     WorkflowRunModel,
 )
 from skyvern.forge.sdk.db.repositories.workflow_runs import _folder_access_filter
+from skyvern.forge.sdk.db.unstored_run_texts import recall, remember
 from skyvern.forge.sdk.db.utils import (
     as_stored_json,
     convert_to_step,
@@ -61,7 +65,14 @@ from skyvern.forge.sdk.trace import traced
 from skyvern.forge.sdk.utils.sanitization import sanitize_postgres_text
 from skyvern.schemas.runs import ProxyLocationInput, RunStatus, RunType
 from skyvern.schemas.steps import AgentStepOutput
-from skyvern.utils.run_data_scrub import scrub_failure_category, scrub_run_errors, scrub_run_text
+from skyvern.utils.run_data_scrub import (
+    only_decision,
+    scrub_failure_category,
+    scrub_run_errors,
+    scrub_run_text,
+    stored_run_copy,
+    stored_step_output,
+)
 from skyvern.webeye.actions.action_types import ActionType
 from skyvern.webeye.actions.actions import Action
 
@@ -91,6 +102,21 @@ def _bound_otp_request_error(binding: OTPRequestBindingModel) -> OTPRequestAlrea
     return OTPRequestAlreadyBoundError(owner_type=binding.owner_type, owner_id=owner_id)
 
 
+# In a workflow run's task these are rendered from its inputs, loop values, and pages.
+_RENDERED_TASK_COLUMNS = (
+    "url",
+    "title",
+    "navigation_goal",
+    "data_extraction_goal",
+    "complete_criterion",
+    "terminate_criterion",
+    "workflow_system_prompt",
+    "navigation_payload",
+    "extracted_information_schema",
+    "error_code_mapping",
+)
+
+
 def _task_attempt_filter(attempt_number: int | None) -> tuple[ColumnElement[bool], ...]:
     # Child rows written before attempts existed carry no attempt_number, so they belong to every attempt.
     if attempt_number is None:
@@ -103,6 +129,28 @@ def _step_status_values(status: StepStatus) -> dict[str, Any]:
     if status.is_terminal():
         values["finished_at"] = func.coalesce(StepModel.finished_at, naive_utc_now())
     return values
+
+
+def _step_output_to_store(
+    output: AgentStepOutput, task_id: str, step_id: str, organization_id: str | None
+) -> dict[str, Any]:
+    full = output.to_database_output()
+    stored = stored_step_output(full, organization_id=organization_id)
+    if stored is not full:
+        remember(task_id, step_id, as_stored_json(full))
+    return stored
+
+
+def _answer_to_store(answer: Any, task_id: str) -> Any:
+    """The answer as the task's row holds it. For a task that `stores_only_decision`, the run remembers the whole."""
+    unstored = recall(task_id, task_id) or {}
+    if "extracted_information" not in unstored:
+        return answer
+    whole = as_stored_json(answer)
+    if not isinstance(whole, (dict, list, str)):
+        whole = json.dumps(whole)
+    remember(task_id, task_id, {**unstored, "extracted_information": whole})
+    return only_decision(answer)
 
 
 def _is_diagnostic_entry(category: object) -> bool:
@@ -171,11 +219,12 @@ class TasksRepository(BaseRepository):
         include_extracted_text: bool = True,
         attempt_number: int | None = None,
         requested_by: str | None = None,
+        stores_only_decision: bool = False,
     ) -> Task:
         # Sanitize text fields to remove NUL bytes and control characters
         # that PostgreSQL cannot store in text columns
         def _sanitize(v: str | None) -> str | None:
-            return sanitize_postgres_text(v) if isinstance(v, str) else v
+            return redact_new_account_passwords(sanitize_postgres_text(v)) if isinstance(v, str) else v
 
         navigation_goal = _sanitize(navigation_goal)
         data_extraction_goal = _sanitize(data_extraction_goal)
@@ -186,9 +235,9 @@ class TasksRepository(BaseRepository):
         workflow_system_prompt = _sanitize(workflow_system_prompt)
         # Workflow blocks pass datetimes and NULs in these. Normalizing them to their stored JSON form lets the
         # returned Task match the row without a re-read.
-        navigation_payload = as_stored_json(navigation_payload)
-        extracted_information_schema = as_stored_json(extracted_information_schema)
-        error_code_mapping = as_stored_json(error_code_mapping)
+        navigation_payload = redact_new_account_passwords(as_stored_json(navigation_payload))
+        extracted_information_schema = redact_new_account_passwords(as_stored_json(extracted_information_schema))
+        error_code_mapping = redact_new_account_passwords(as_stored_json(error_code_mapping))
         model = as_stored_json(model)
         extra_http_headers = as_stored_json(extra_http_headers)
         cdp_connect_headers = as_stored_json(cdp_connect_headers)
@@ -258,6 +307,15 @@ class TasksRepository(BaseRepository):
                 attempt_number=attempt_number,
                 requested_by=requested_by,
             )
+            unstored: dict[str, Any] = {}
+            if workflow_run_id is not None and not app.AGENT_FUNCTION.may_record_runs(organization_id):
+                for column in _RENDERED_TASK_COLUMNS:
+                    unstored[column] = getattr(new_task, column)
+                    setattr(new_task, column, stored_run_copy(unstored[column], organization_id=organization_id))
+                new_task.url = ""
+                if stores_only_decision:
+                    # `_answer_to_store` knows the task by this entry and puts the answer here.
+                    unstored["extracted_information"] = None
             session.add(new_task)
             # The flush fills every column default, so the row needs no re-read; convert it before commit expires it.
             await session.flush()
@@ -281,6 +339,8 @@ class TasksRepository(BaseRepository):
                     if existing_binding is None:
                         raise
                     raise _bound_otp_request_error(existing_binding) from exc
+            if unstored:
+                remember(new_task.task_id, new_task.task_id, unstored)
             task = convert_to_task(new_task, self.debug_enabled)
             await session.commit()
             return task
@@ -675,7 +735,7 @@ class TasksRepository(BaseRepository):
         if status is not None:
             values.update(_step_status_values(status))
         if output is not None:
-            values["output"] = output.to_database_output()
+            values["output"] = _step_output_to_store(output, task_id, step_id, organization_id)
         if is_last is not None:
             values["is_last"] = is_last
         if retry_index is not None:
@@ -720,7 +780,8 @@ class TasksRepository(BaseRepository):
         write_authority_for_run: Callable[[str], RunWriteAuthority | None] | None = None,
     ) -> None:
         """`update_step`'s status and output write without reading the row back, for a caller that has no use for it."""
-        values = {**_step_status_values(status), "output": output.to_database_output()}
+        stored_output = _step_output_to_store(output, task_id, step_id, organization_id)
+        values = {**_step_status_values(status), "output": stored_output}
         if write_authority_for_run is not None:
             await self._write_step_outcome(task_id, step_id, organization_id, values, write_authority_for_run)
         else:
@@ -994,7 +1055,7 @@ class TasksRepository(BaseRepository):
             if errors is not None:
                 values["errors"] = (task.errors or []) + scrub_run_errors(errors, task.workflow_run_id)
             if extracted_information is not None:
-                values["extracted_information"] = extracted_information
+                values["extracted_information"] = _answer_to_store(extracted_information, task_id)
             if webhook_failure_reason is not None:
                 values["webhook_failure_reason"] = webhook_failure_reason
 
@@ -1081,7 +1142,7 @@ class TasksRepository(BaseRepository):
                         task.finished_at = naive_utc_now()
                         finish_claimed = True
                 if extracted_information is not None:
-                    task.extracted_information = extracted_information
+                    task.extracted_information = _answer_to_store(extracted_information, task_id)
                 if failure_reason is not None:
                     task.failure_reason = scrub_run_text(failure_reason, task.workflow_run_id)
                 if errors is not None:
@@ -1667,6 +1728,23 @@ class TasksRepository(BaseRepository):
             if task := (await session.scalars(query.order_by(TaskModel.created_at.desc()))).first():
                 return convert_to_task(task, debug_enabled=self.debug_enabled)
             return None
+
+    @db_operation("workflow_run_has_synthetic_sdk_action_task")
+    async def workflow_run_has_synthetic_sdk_action_task(self, workflow_run_id: str, organization_id: str) -> bool:
+        async with self.Session() as session:
+            return bool(
+                await session.scalar(
+                    select(
+                        select(TaskModel.task_id)
+                        .where(
+                            TaskModel.workflow_run_id == workflow_run_id,
+                            TaskModel.organization_id == organization_id,
+                            TaskModel.task_type == TaskType.synthetic_sdk_action.value,
+                        )
+                        .exists()
+                    )
+                )
+            )
 
     @db_operation("get_tasks_by_workflow_run_id")
     async def get_tasks_by_workflow_run_id(self, workflow_run_id: str, attempt_number: int | None = None) -> list[Task]:

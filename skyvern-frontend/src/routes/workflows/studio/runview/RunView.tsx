@@ -1,3 +1,4 @@
+import { parseAccountRefusal } from "../../workflowRun/accountRefusal";
 import {
   getRunAttempt,
   runIsLogicallyFinal,
@@ -11,6 +12,7 @@ import {
   useParams,
   useSearchParams,
 } from "react-router-dom";
+import { usePostHog } from "posthog-js/react";
 
 import { Status, type DownloadedFileInfo } from "@/api/types";
 import { useActiveOrgId } from "@/store/ActiveOrgContext";
@@ -26,17 +28,30 @@ import {
 import { useRunViewStore } from "@/store/RunViewStore";
 import { useStudioBrowserStore } from "@/store/useStudioBrowserStore";
 import { useWorkflowBlockSearchStore } from "@/store/WorkflowBlockSearchStore";
+import {
+  selectEmberComparison,
+  useWorkflowPanelStore,
+} from "@/store/WorkflowPanelStore";
+import {
+  commitYamlDraft,
+  useWorkflowYamlEditorStore,
+} from "@/store/WorkflowYamlEditorStore";
 import { useDocOnScreen } from "../../editor/doc/useDocOnScreen";
 import { useLocateBlockStore } from "../../editor/runValidation/useLocateBlockStore";
 import {
   type WorkflowRunMilestoneCardProps,
   usePageSlots,
 } from "@/store/PageSlots";
-import { isRecord } from "@/util/utils";
+import {
+  HAR_ANTI_BOT_DIAGNOSTIC,
+  lostMailbox,
+} from "@/util/failureCategoryDisplay";
+import { cn, isRecord } from "@/util/utils";
 import {
   FirstRunRecoveryGuidance,
   shouldShowRecoveryGuidance,
 } from "@/components/onboarding/FirstRunRecoveryGuidance";
+import { useCanReconnectMailbox } from "@/hooks/useCanReconnectMailbox";
 import { useFeatureFlag } from "@/hooks/useFeatureFlag";
 import { useOnboardingStateOptional } from "@/store/onboarding/useOnboardingState";
 import {
@@ -49,6 +64,7 @@ import {
 import { useRefreshOnboardingOnRunCompletion } from "../../hooks/useRefreshOnboardingOnRunCompletion";
 import { useWorkflowRunTimelineQuery } from "../../hooks/useWorkflowRunTimelineQuery";
 import { useWorkflowRunWithWorkflowQuery } from "../../hooks/useWorkflowRunWithWorkflowQuery";
+import { RunEvidenceDownload } from "../../workflowRun/RunEvidenceDownload";
 import { WorkflowRunHumanInteraction } from "../../workflowRun/WorkflowRunHumanInteraction";
 import { WorkflowRunTimeline } from "../../workflowRun/WorkflowRunTimeline";
 import { WorkflowRunVerificationCodeForm } from "../../workflowRun/WorkflowRunVerificationCodeForm";
@@ -63,6 +79,7 @@ import {
   findAwaitingHumanInteractionBlock,
   parseActiveIterationParam,
 } from "../../workflowRun/workflowTimelineUtils";
+import { isLoginInput } from "../../templateGuidance";
 import { getOrderedRunParameters, getRerunNavigationState } from "../../utils";
 import {
   buildFilmstrip,
@@ -79,9 +96,15 @@ import {
   SYSTEM_RUN_FOCUS_PARAM,
   toReadableSearch,
 } from "../panes";
+import {
+  useStudioShellContext,
+  useStudioWorkflowDeletedAt,
+} from "../StudioShellContext";
+import { useBrowserPaneView } from "../useBrowserPaneView";
+import { useScrollEdges } from "../useScrollEdges";
 import { useStudioPanes } from "../useStudioPanes";
 import { formatFailureReason } from "../../workflowRun/failureReasonFormat";
-import { matchFailureTips } from "./failureTips";
+import { codeFailureAdvice, matchFailureTips } from "./failureTips";
 import { RunApiWebhooksView } from "./RunApiWebhooksView";
 import { RunInputsSection, type RunInputMeta } from "./RunInputsSection";
 import {
@@ -101,7 +124,10 @@ import { resolveCardSelection } from "./cardSelection";
 import { pruneOutputsBag } from "./pruneBlockOutput";
 import { RunValueSourcesContext, type PillTarget } from "./variableRunValue";
 import { RunPlaceholder } from "./RunPlaceholder";
+import { RunResults } from "./RunResults";
 import { RunFeedback } from "@/components/feedback/RunFeedback";
+import { readRunAnswer } from "./runAnswer";
+import { RunAnswerView } from "./RunAnswerView";
 import { RunHeaderFiles } from "./RunHeaderFiles";
 import { RunSummaryStrip } from "./RunSummaryStrip";
 import { type WorkflowRunBlock } from "../../types/workflowRunTypes";
@@ -111,6 +137,9 @@ import {
   RunFailureLine,
 } from "./RunFailurePresentation";
 import { resolveEditorSelectionPin } from "./editorSelectionPin";
+import { frameOf } from "./blockViews";
+import { valuesStayClosed } from "./markedInputs";
+import { definitionOf, useBlockView } from "./useBlockView";
 import { resolveTimelineBlockJumpNodeId } from "./timelineBlockJump";
 
 const RECOVERY_GUIDANCE_TREATMENT_SURFACE_FLAG =
@@ -121,7 +150,8 @@ function isRunPaneView(value: string | null): value is RunPaneView {
     value === "timeline" ||
     value === "inputs" ||
     value === "outputs" ||
-    value === "api"
+    value === "api" ||
+    value === "results"
   );
 }
 
@@ -158,6 +188,11 @@ function hasExplicitSelection(params: URLSearchParams): boolean {
     Boolean(params.get("active")) ||
     params.has("bl")
   );
+}
+
+// The step that the address names for a picked one. An action without an id of its own has no place in it.
+function activeInUrl(pinnedFrameId: string | null): string | null {
+  return pinnedFrameId && !/:\d+$/.test(pinnedFrameId) ? pinnedFrameId : null;
 }
 
 // Elapsed is derived from Date.now() during render, and nothing re-renders this
@@ -205,8 +240,11 @@ export function RunView({
   useRefreshOnboardingOnRunCompletion(
     runIsPlaceholder ? undefined : workflowRun,
   );
-  const { data: retainedTimeline, isPlaceholderData: timelineIsPlaceholder } =
-    useWorkflowRunTimelineQuery(queryOptions);
+  const {
+    data: retainedTimeline,
+    isPlaceholderData: timelineIsPlaceholder,
+    isPending: timelineIsPending,
+  } = useWorkflowRunTimelineQuery(queryOptions);
   // The timeline payload carries no run id of its own, so keepPreviousData serves
   // the previous run's timeline on both a switch and a clear.
   const timeline =
@@ -229,13 +267,17 @@ export function RunView({
       : currentTimeline) ?? [];
   const pinnedAutomatically = useRunViewStore((s) => s.pinnedAutomatically);
   const activeIteration = useRunViewStore((s) => s.activeIteration);
+  const openedFiles = useRunViewStore((s) => s.openedFiles);
   const pinFrame = useRunViewStore((s) => s.pinFrame);
   const autoPinFrame = useRunViewStore((s) => s.autoPinFrame);
   const jumpToLive = useRunViewStore((s) => s.jumpToLive);
   const resetRunView = useRunViewStore((s) => s.reset);
-  const { panes: studioPanes, preserveNextEntry } = useStudioPanes();
+  const deletedAt = useStudioWorkflowDeletedAt();
+  const { panes: studioPanes, openPane, preserveNextEntry } = useStudioPanes();
   const runPaneOpen = studioPanes.includes("overview");
   const docOnScreen = useDocOnScreen();
+  const reviewsEmber = useWorkflowPanelStore(selectEmberComparison);
+  const postHog = usePostHog();
   const navigate = useNavigate();
   const location = useLocation();
   const [searchParams] = useSearchParams();
@@ -250,6 +292,8 @@ export function RunView({
   const view = useRunPaneViewStore((s) => s.view);
   const setPaneView = useRunPaneViewStore((s) => s.setView);
   const resetPaneView = useRunPaneViewStore((s) => s.reset);
+  // The run whose ?view= has reached the store; until then the store can name another tab.
+  const [viewTakenFor, setViewTakenFor] = useState<string>();
   const selectionIsAutomatic =
     pinnedFrameId === null || pinnedFrameId === "stream" || pinnedAutomatically;
   const [watchedStatuses, setWatchedStatuses] = useState<WatchedRunStatuses>(
@@ -257,9 +301,7 @@ export function RunView({
   );
   const [focusedFileUrl, setFocusedFileUrl] = useState<string | null>(null);
   const [focusedValue, setFocusedValue] = useState<PillTarget | null>(null);
-  const [summaryClosedBlockId, setSummaryClosedBlockId] = useState<
-    string | null
-  >(null);
+  const [closedBlockId, setClosedBlockId] = useState<string | null>(null);
   const activeOrgId = useActiveOrgId();
   const [retryDownload, setRetryDownload] = useState<{
     scope: string;
@@ -327,7 +369,11 @@ export function RunView({
         experimentVersion: recoveryGuidanceAssignment.experiment_version,
         arm: recoveryGuidanceAssignment.arm,
         eligibleRunId: recoveryGuidanceAssignment.eligible_run_id,
-        failureCategory: workflowRun.failure_category?.[0]?.category ?? null,
+        failureCategory:
+          workflowRun.failure_category?.[0]?.reason_code ===
+          HAR_ANTI_BOT_DIAGNOSTIC
+            ? null
+            : (workflowRun.failure_category?.[0]?.category ?? null),
       };
     }, [recoveryGuidanceAssignment, workflowRun]);
   const showFirstFailedRunRecovery = shouldShowRecoveryGuidance({
@@ -456,6 +502,7 @@ export function RunView({
     } else if (requestedView !== "recording") {
       resetPaneView();
     }
+    setViewTakenFor(workflowRunId);
   }, [requestedView, resetPaneView, setPaneView, workflowRunId]);
 
   // Mirror the pinned item to ?active= so selection survives reload. Skip the first
@@ -472,10 +519,7 @@ export function RunView({
       window.location.search || searchParamsRef.current.toString(),
     );
     // Not mirroring also clears a selection left in the URL from before.
-    const desired =
-      mirrorSelectionToUrl && pinnedFrameId && !/:\d+$/.test(pinnedFrameId)
-        ? pinnedFrameId
-        : null;
+    const desired = mirrorSelectionToUrl ? activeInUrl(pinnedFrameId) : null;
     const desiredIteration =
       desired && activeIteration !== null ? String(activeIteration) : null;
     if (
@@ -485,6 +529,12 @@ export function RunView({
       return;
     }
     if (desired) {
+      if (
+        next.get("view") === "recording" &&
+        !useRunViewStore.getState().pinnedAutomatically
+      ) {
+        next.delete("view");
+      }
       next.set("active", desired);
     } else {
       next.delete("active");
@@ -558,17 +608,31 @@ export function RunView({
   const finallyBlockLabel =
     workflowRun?.workflow?.workflow_definition?.finally_block_label ?? null;
   const landingSelectionId = useMemo(
-    () => resolveLandingSelectionId(frames, currentTimeline, finalized),
+    () =>
+      resolveLandingSelectionId(frames, currentTimeline, finalized, (block) =>
+        Boolean(frameOf(block)),
+      ),
     [frames, currentTimeline, finalized],
+  );
+  const lostProvider = lostMailbox(workflowRun?.failure_category);
+  const canReconnect = useCanReconnectMailbox(
+    failed && !embedded ? lostProvider : null,
   );
   const codeFailure = useMemo(
     () =>
-      findRunCodeBlockFailure(
-        workflowRun?.failure_reason,
-        currentTimeline,
-        finallyBlockLabel,
-      ),
-    [workflowRun?.failure_reason, currentTimeline, finallyBlockLabel],
+      lostProvider
+        ? null
+        : findRunCodeBlockFailure(
+            workflowRun?.failure_reason,
+            currentTimeline,
+            finallyBlockLabel,
+          ),
+    [
+      lostProvider,
+      workflowRun?.failure_reason,
+      currentTimeline,
+      finallyBlockLabel,
+    ],
   );
   const failedBlock = useMemo(
     () => failingBlock(currentTimeline, finallyBlockLabel),
@@ -664,6 +728,32 @@ export function RunView({
     timelineIsPlaceholder,
   ]);
 
+  // The run has opened: its first step is picked, and the address names it. The Browser pane reads it there.
+  const [openedRunId, setOpenedRunId] = useState<string>();
+  useEffect(() => {
+    // Read live: the effect above may just have picked it.
+    const { pinnedAutomatically: byItself, pinnedFrameId: picked } =
+      useRunViewStore.getState();
+    const onItsWay =
+      mirrorSelectionToUrl &&
+      byItself &&
+      activeInUrl(picked) !== null &&
+      requestedActive !== picked;
+    if (autoPinDecidedForRunRef.current === workflowRunId && !onItsWay) {
+      setOpenedRunId(workflowRunId);
+    }
+  }, [
+    workflowRunId,
+    workflowRun,
+    timeline,
+    runIsPlaceholder,
+    timelineIsPlaceholder,
+    pinnedFrameId,
+    pinnedAutomatically,
+    requestedActive,
+    mirrorSelectionToUrl,
+  ]);
+
   // This pane never hosts the live stream, so a "stream" pin (or no pin) follows
   // the live edge — the same resolution the Browser pane applies in useRunVisuals.
   const selectedId =
@@ -680,15 +770,43 @@ export function RunView({
       ),
     [timeline, currentTimeline, selectedId, finalized, finallyBlockLabel],
   );
-  const cardBlockId =
-    resolveCardSelection(activeItem, cardTimeline)?.block
-      .workflow_run_block_id ?? null;
+  const cardBlock =
+    resolveCardSelection(activeItem, cardTimeline)?.block ?? null;
+  const cardBlockId = cardBlock?.workflow_run_block_id ?? null;
+  const cardView = useBlockView(cardBlock, cardTimeline, workflowRun);
+  const cardDefinition = definitionOf(cardBlock, workflowRun, cardTimeline);
+  const {
+    blockResult,
+    setView: setBrowserView,
+    visuals,
+  } = useBrowserPaneView();
+  const { isPaneOnScreen } = useStudioShellContext();
+  const inPane =
+    blockResult &&
+    blockResult.block.workflow_run_block_id === cardBlockId &&
+    isPaneOnScreen?.("browser")
+      ? blockResult.frame?.draw === "file" || blockResult.pages === "none"
+        ? "result"
+        : "pages"
+      : null;
+  const pagesOutOfSight =
+    inPane === null &&
+    (visuals.blockResult?.pages === "drawn" ||
+      visuals.blockResult?.pages === "closed") &&
+    visuals.blockResult.block.workflow_run_block_id === cardBlockId;
+  const showPages = () => {
+    openPane("browser");
+    setBrowserView(
+      visuals.blockResult?.frame?.draw === "file" ? "result" : "screenshots",
+    );
+  };
+  const { ref: scrollRef, edges } = useScrollEdges(view);
   if (
-    summaryClosedBlockId !== null &&
+    closedBlockId !== null &&
     cardBlockId !== null &&
-    cardBlockId !== summaryClosedBlockId
+    cardBlockId !== closedBlockId
   ) {
-    setSummaryClosedBlockId(null);
+    setClosedBlockId(null);
   }
 
   // Selecting a block on the editor canvas moves the run selection onto it, so
@@ -932,21 +1050,84 @@ export function RunView({
     [workflowRun?.outputs, outputBlockTypes],
   );
 
+  // Task 2.0 runs carry their output (and any webhook failure) on task_v2,
+  // not on the workflow-run outputs field.
+  const observerOutput = workflowRun?.task_v2?.output ?? null;
+  const answer = useMemo(() => {
+    const { complete, ...found } = readRunAnswer(
+      currentTimeline ?? [],
+      workflowRun?.outputs,
+    );
+    return { ...found, complete: complete && !observerOutput };
+  }, [currentTimeline, workflowRun?.outputs, observerOutput]);
+  // The open Browser pane can show this very answer, large. Of a download it draws only the file, not the values,
+  // and for a picked action it shows the page.
+  const answerFitsPane = Boolean(
+    isPaneOnScreen?.("browser") &&
+    selectedId === answer.step &&
+    cardView?.made.some(({ kind }) => kind !== "files"),
+  );
+
   useRunStatusNotifications({
     run: workflowRun ?? { status: Status.Created },
     title: workflowRun?.workflow?.title,
     watched: watchedStatuses,
   });
 
-  // Task 2.0 runs carry their output (and any webhook failure) on task_v2,
-  // not on the workflow-run outputs field.
-  const observerOutput = workflowRun?.task_v2?.output ?? null;
   const webhookFailureReason =
     workflowRun?.task_v2?.webhook_failure_reason ??
     workflowRun?.webhook_failure_reason ??
     null;
 
   const hasOutputs = runHasOutputs(workflowRun) || downloadedFiles.length > 0;
+
+  const awaitingHumanInteraction = currentTimeline
+    ? findAwaitingHumanInteractionBlock(currentTimeline)
+    : null;
+  const runPrompts = workflowRun ? (
+    <>
+      <WorkflowRunVerificationCodeForm
+        workflowRunId={workflowRun.workflow_run_id}
+      />
+      {awaitingHumanInteraction ? (
+        <WorkflowRunHumanInteraction
+          workflowRunBlock={awaitingHumanInteraction}
+        />
+      ) : null}
+    </>
+  ) : null;
+  const milestoneCard =
+    WorkflowRunMilestoneCard &&
+    workflowRun &&
+    viewTakenFor === workflowRunId &&
+    runPaneOpen &&
+    !runIsPlaceholder &&
+    runIsLogicallyFinal(workflowRun) &&
+    workflowRun.status === Status.Completed ? (
+      <WorkflowRunMilestoneCard
+        workflowRunId={workflowRun.workflow_run_id}
+        hasLoginInput={workflow?.workflow_definition?.parameters?.some(
+          isLoginInput,
+        )}
+        rerun={embedded ? undefined : milestoneRerun}
+        // It waits for the answer above it, which comes with the timeline.
+        hidden={
+          view !== "timeline" || timelineIsPending || timelineIsPlaceholder
+        }
+      />
+    ) : null;
+
+  if (view === "results") {
+    return (
+      <div className="flex h-full min-h-0 flex-col gap-2 p-2">
+        {runPrompts}
+        {milestoneCard}
+        <div className="min-h-0 flex-1">
+          <RunResults runInView={workflowRun} />
+        </div>
+      </div>
+    );
+  }
 
   if (!workflowRun) {
     return (
@@ -993,27 +1174,74 @@ export function RunView({
   const selectTimelineBlock = (block: WorkflowRunBlock) => {
     pinFrame(block.workflow_run_block_id);
     focusCanvasBlock(block);
+    postHog.capture("run.block.opened", { block_type: block.block_type });
   };
-  const failureReason = formatFailureReason(
-    workflowRun.failure_reason ?? "The run failed.",
-  );
+  const refusal = parseAccountRefusal(workflowRun.failure_reason);
+  const openAccountPicker = async (label: string) => {
+    openPane("editor", { selectedBlockLabel: label });
+    // A draft that does not commit keeps YAML open, with its error.
+    if (
+      useWorkflowYamlEditorStore.getState().active &&
+      !(await commitYamlDraft(false))
+    )
+      return;
+    const panel = useWorkflowPanelStore.getState();
+    if (selectEmberComparison(panel)) return;
+    // Two versions side by side leave no step to edit.
+    if (panel.workflowPanelState.data?.showComparison)
+      panel.setWorkflowPanelState({ active: false, content: "history" });
+    // The opened pane, or the view that was under YAML, is on screen in the next frame.
+    requestAnimationFrame(() => {
+      const nodeId = resolveTimelineBlockJumpNodeId({
+        editorOpen: true,
+        targets:
+          useWorkflowBlockSearchStore.getState().handle?.getTargets() ?? [],
+        label,
+      });
+      if (nodeId)
+        useLocateBlockStore
+          .getState()
+          .requestLocate(nodeId, { openSettings: true });
+    });
+  };
+  const failedLabel = failedBlock?.label;
+  // A review of Ember's changes shows no step to edit until the person has answered it.
+  const chooseAccount =
+    !embedded && !deletedAt && !reviewsEmber && failedLabel
+      ? () => void openAccountPicker(failedLabel)
+      : undefined;
+  const failureReason = refusal
+    ? { headline: refusal.title, detail: null }
+    : formatFailureReason(workflowRun.failure_reason ?? "The run failed.");
   const failureHeadline = codeFailure
-    ? codeFailure.title
+    ? cardBlockId === codeFailure.workflowRunBlockId && cardView?.failed
+      ? cardView.sentence
+      : codeFailure.title
     : failureReason.headline;
+  const reasonInPane =
+    inPane === "result" &&
+    cardBlock?.failure_reason &&
+    workflowRun.failure_reason?.includes(cardBlock.failure_reason);
   const failureDetail = failureReason.detail;
+  const adviceInPane = inPane === "result" && cardBlockId === failureBlockId;
   const failureTips = [
-    ...(codeFailure ? [codeFailure.guidance] : []),
-    ...matchFailureTips(workflowRun.failure_reason ?? null),
+    ...(codeFailure && !adviceInPane
+      ? [codeFailureAdvice(codeFailure, workflowRun)]
+      : []),
+    ...matchFailureTips(workflowRun),
   ];
-  // Editing code cannot reach a sandbox that was never available, so a fault the
-  // block did not cause offers a retry alone rather than an Ember session that
-  // would rewrite working code.
-  const showFix = codeFailure === null || codeFailure.recovery !== "retry";
-  const hasFixAction = Boolean(onFix && showFix);
+  // Editing code cannot reach a sandbox that was never available, or an inbox that
+  // Skyvern can't read, so a fault the block did not cause offers no Ember session
+  // that would rewrite working code.
+  const showFix =
+    !lostProvider && (codeFailure === null || codeFailure.recovery !== "retry");
+  const hasFixAction = Boolean(!refusal && onFix && showFix);
   const recovery =
     failed && !embedded ? (
       <>
         <FailureRecoveryActions
+          reconnectProvider={canReconnect ? lostProvider : null}
+          secondaryRetry={!!refusal}
           onFix={
             onFix && hasFixAction
               ? () => onFix(failedBlock?.label ?? null)
@@ -1043,20 +1271,17 @@ export function RunView({
         prompt={null}
       />
     ) : null;
-  const awaitingHumanInteraction = currentTimeline
-    ? findAwaitingHumanInteractionBlock(currentTimeline)
-    : null;
 
   return (
-    <div className="flex h-full min-h-0 min-w-0 flex-col gap-2 overflow-hidden p-2">
-      <WorkflowRunVerificationCodeForm
-        workflowRunId={workflowRun.workflow_run_id}
-      />
-      {awaitingHumanInteraction ? (
-        <WorkflowRunHumanInteraction
-          workflowRunBlock={awaitingHumanInteraction}
-        />
-      ) : null}
+    <div
+      ref={scrollRef}
+      className={cn(
+        "flex h-full min-h-0 min-w-0 flex-col gap-2 overflow-y-auto overflow-x-hidden p-2",
+        edges.bottom &&
+          "max-md:[mask-image:linear-gradient(to_bottom,#000_calc(100%-2.5rem),transparent)]",
+      )}
+    >
+      {runPrompts}
       {embedded ||
       !(
         workflowRun.retried_from_workflow_run_id ||
@@ -1081,19 +1306,11 @@ export function RunView({
           ) : null}
         </div>
       )}
-      {WorkflowRunMilestoneCard &&
-      runPaneOpen &&
-      !runIsPlaceholder &&
-      runIsLogicallyFinal(workflowRun) &&
-      workflowRun.status === Status.Completed ? (
-        <WorkflowRunMilestoneCard
-          workflowRunId={workflowRun.workflow_run_id}
-          rerun={embedded ? undefined : milestoneRerun}
-        />
-      ) : null}
+      {/* On Overview it stands below the answer. */}
+      {view === "timeline" ? null : milestoneCard}
 
       {view === "timeline" ? (
-        <div className="flex min-h-0 flex-1 flex-col gap-2">
+        <div className="flex flex-1 flex-col gap-2">
           <div className="flex shrink-0 flex-col gap-3 rounded-lg bg-slate-elevation3 p-3">
             <RunSummaryStrip
               workflowRun={workflowRun}
@@ -1106,16 +1323,40 @@ export function RunView({
             !statusUnavailable &&
             finalized &&
             workflowRun.status === Status.Completed ? (
-              <RunHeaderFiles
-                files={downloadedFiles.filter((file) => !file.retryOnly)}
-                onOpenFile={openOutputFile}
+              <div className="flex flex-col gap-1.5 empty:hidden">
+                <RunHeaderFiles
+                  files={downloadedFiles.filter((file) => !file.retryOnly)}
+                  onOpenFile={openOutputFile}
+                />
+                {/* Whether the pane does show it is known once the run has opened. Else it comes with the steps. */}
+                {!currentTimeline ||
+                (answerFitsPane && openedRunId !== workflowRunId) ? null : (
+                  <RunAnswerView
+                    key={`${workflowRun.workflow_run_id} ${answer.step} ${isPaneOnScreen?.("browser")}`}
+                    answer={answer}
+                    inPane={answerFitsPane && inPane === "result"}
+                    onSeeOutputs={() => showPaneView("outputs")}
+                  />
+                )}
+              </div>
+            ) : null}
+            {!embedded &&
+            !statusUnavailable &&
+            !runIsPlaceholder &&
+            finalized &&
+            (workflowRun.ember_session_id ?? workflowRun.copilot_session_id) ? (
+              <RunEvidenceDownload
+                key={workflowRun.workflow_run_id}
+                workflowRunId={workflowRun.workflow_run_id}
               />
             ) : null}
             {failed || runIsRetryWaiting(workflowRun) ? (
               <RunFailureLine
+                refusal={refusal}
+                onChooseAccount={chooseAccount}
                 workflowRun={workflowRun}
                 errorCodes={failureErrorCodes}
-                headline={failureHeadline}
+                headline={reasonInPane ? null : failureHeadline}
                 detail={failureDetail}
                 tips={failureTips}
               >
@@ -1123,6 +1364,7 @@ export function RunView({
               </RunFailureLine>
             ) : null}
           </div>
+          {milestoneCard}
           {continuedFailures.length > 0 ? (
             <ContinuedFailuresLine
               count={continuedFailures.length}
@@ -1130,7 +1372,8 @@ export function RunView({
               onJump={() => selectTimelineBlock(continuedFailures[0]!)}
             />
           ) : null}
-          <div className="min-h-0 flex-1 overflow-hidden">
+          {/* Never less than four rows: a pane that is too low for them scrolls. */}
+          <div className="shrink-0 grow basis-32 overflow-hidden">
             <WorkflowRunTimeline
               workflowRunId={workflowRunId}
               hideBorder
@@ -1174,6 +1417,8 @@ export function RunView({
               activeItem,
               outputSections,
               runOutputs: workflowRun.outputs,
+              hidesValuesOf: (workflowRunBlockId) =>
+                valuesStayClosed(workflowRun, openedFiles, workflowRunBlockId),
               showValue: showVariableValue,
             }}
           >
@@ -1181,10 +1426,21 @@ export function RunView({
               activeItem={activeItem}
               timeline={cardTimeline}
               runFinalized={finalized}
-              definitionBlocks={workflow?.workflow_definition?.blocks}
+              definitionBlocks={
+                cardDefinition
+                  ? [cardDefinition]
+                  : workflow?.workflow_definition?.blocks
+              }
               runParameters={runInputs.parameters}
-              summaryClosedBlockId={summaryClosedBlockId}
-              onSummaryClosedBlockIdChange={setSummaryClosedBlockId}
+              view={cardView}
+              inPane={inPane}
+              errorShown={
+                inPane === "result" ||
+                (failed && cardBlockId === failureBlockId)
+              }
+              onShowPages={pagesOutOfSight ? showPages : undefined}
+              closedBlockId={closedBlockId}
+              onClosedBlockIdChange={setClosedBlockId}
             />
           </RunValueSourcesContext.Provider>
         </div>

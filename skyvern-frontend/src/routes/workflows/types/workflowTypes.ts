@@ -1,5 +1,6 @@
 import { JsonObjectExtendable } from "@/types";
 import { ProxyLocation, RunEngine } from "@/api/types";
+import type { AWSSecretParameterYAML } from "./workflowYamlTypes";
 
 export type WorkflowParameterBase = {
   parameter_type: WorkflowParameterType;
@@ -27,6 +28,7 @@ export type BitwardenLoginCredentialParameter = WorkflowParameterBase & {
   bitwarden_collection_id: string | null;
   bitwarden_item_id: string | null;
   url_parameter_key: string | null;
+  totp_identifier?: string | null;
   created_at: string;
   modified_at: string;
   deleted_at: string | null;
@@ -68,6 +70,7 @@ export type OnePasswordCredentialParameter = WorkflowParameterBase & {
   vault_id: string;
   item_id: string;
   totp_field_name: string | null;
+  totp_identifier?: string | null;
   created_at: string;
   modified_at: string;
   deleted_at: string | null;
@@ -414,6 +417,7 @@ export type Taskv2Block = WorkflowBlockBase & {
   totp_verification_url: string | null;
   totp_identifier: string | null;
   max_steps: number | null;
+  max_iterations?: number;
   disable_cache: boolean;
 };
 
@@ -548,6 +552,8 @@ export type ValidationBlock = WorkflowBlockBase & {
   complete_criterion: string | null;
   terminate_criterion: string | null;
   error_code_mapping: Record<string, string> | null;
+  max_steps_per_run?: number | null;
+  without_page_information?: boolean;
   parameters: Array<WorkflowParameter>;
   disable_cache?: boolean;
   engine: RunEngine | null;
@@ -926,6 +932,21 @@ export type WorkflowDefinition = {
   finally_block_label?: string | null;
   workflow_system_prompt?: string | null;
   error_code_mapping?: Record<string, string> | null;
+  completion_contract?: Record<string, unknown> | null;
+  browser_settings?: Record<string, unknown> | null;
+};
+
+/** What a loaded definition holds that the editor has no place for, so that a save can write it back. */
+export type UnshownDefinition = {
+  version?: number | null;
+  /** Inputs that only the API can set, as a save writes them. */
+  parameters: Array<AWSSecretParameterYAML>;
+  /** Agent-wide settings without a field. */
+  settings: Partial<WorkflowDefinition>;
+  /** After a change of Ember's: where `settings` has no entry, a save takes the setting of the stored agent. */
+  isPartial?: boolean;
+  /** How many code steps the agent had: a completion contract in `settings` was made for them. */
+  codeSteps: number;
 };
 
 export type WorkflowApiResponse = {
@@ -1013,6 +1034,7 @@ export type WorkflowSettings = {
   finallyBlockLabel: string | null;
   workflowSystemPrompt: string | null;
   errorCodeMapping: Record<string, string> | null;
+  unshown?: UnshownDefinition;
 };
 
 export type WorkflowModel = JsonObjectExtendable<{ model_name: string }>;

@@ -11,12 +11,14 @@ from sqlalchemy.dialects.postgresql import insert as pg_insert
 from sqlalchemy.dialects.sqlite import insert as sqlite_insert
 from sqlalchemy.ext.asyncio import AsyncSession
 
+from skyvern.exceptions import CredentialFolderNotFound
 from skyvern.forge.sdk.db._error_handling import db_operation
 from skyvern.forge.sdk.db.base_repository import BaseRepository
 from skyvern.forge.sdk.db.datetime_utils import naive_utc_now, to_naive_utc
 from skyvern.forge.sdk.db.exceptions import CredentialSitesChangedError, NotFoundError
 from skyvern.forge.sdk.db.models import (
     BrowserProfileModel,
+    CredentialFolderModel,
     CredentialModel,
     OrganizationBitwardenCollectionModel,
     TOTPCodeModel,
@@ -168,7 +170,7 @@ class CredentialRepository(BaseRepository):
                     result.setdefault(requested_item, set()).add(credential_id)
         return result
 
-    @db_operation("create_credential")
+    @db_operation("create_credential", expected_errors=(CredentialFolderNotFound,))
     async def create_credential(
         self,
         organization_id: str,
@@ -189,6 +191,8 @@ class CredentialRepository(BaseRepository):
         created_by: str | None = None,
         vault_id: str | None = None,
         is_passkey_setup_pending: bool | None = None,
+        folder_id: str | None = None,
+        authorize_create: Callable[[AsyncSession], Awaitable[None]] | None = None,
     ) -> Credential:
         proxy_location, proxy_session_id = normalize_proxy_pin_for_create(
             proxy_location=proxy_location,
@@ -196,6 +200,19 @@ class CredentialRepository(BaseRepository):
         )
         serialized_proxy_location = serialize_proxy_location(proxy_location)
         async with self.Session() as session:
+            if folder_id is not None:
+                folder = await session.scalar(
+                    select(CredentialFolderModel)
+                    .where(
+                        CredentialFolderModel.folder_id == folder_id,
+                        CredentialFolderModel.organization_id == organization_id,
+                    )
+                    .with_for_update()
+                )
+                if folder is None or folder.deleted_at is not None:
+                    raise CredentialFolderNotFound(folder_id)
+                if authorize_create is not None:
+                    await authorize_create(session)
             credential = CredentialModel(
                 organization_id=organization_id,
                 name=name,
@@ -215,6 +232,7 @@ class CredentialRepository(BaseRepository):
                 proxy_session_id=proxy_session_id,
                 created_by=created_by,
                 is_passkey_setup_pending=is_passkey_setup_pending,
+                folder_id=folder_id,
             )
             session.add(credential)
             await session.flush()

@@ -891,7 +891,7 @@ describe("editor and legacy debugger parameter hydration", () => {
             {
               key: "next_input",
               parameter_type: "context",
-              source: { key: "source" },
+              source: { key: "source", parameter_type: "workflow" },
             },
           ],
         },
@@ -2298,13 +2298,24 @@ describe("save failures stop navigation and block runs", () => {
           { applied: true },
         ),
       );
+      const hiddenInputs = () =>
+        canvas.nodes.flatMap((node) =>
+          node.type === "start" && node.data.withWorkflowSettings
+            ? (node.data.unshown?.parameters ?? [])
+            : [],
+        );
       const snapshot = chat.captureEditorState!();
       act(() => chat.onWorkflowUpdate!(proposal, { midTurnDraft: true }));
-      expect(canvas.parameterBaseline).toEqual(
-        proposal.workflow_definition.parameters,
-      );
+      expect(hiddenInputs()).toEqual([]);
       act(() => expect(chat.restoreEditorState!(snapshot!)).toBe("restored"));
-      expect(canvas.parameterBaseline).toEqual([hiddenParameter]);
+      expect(hiddenInputs()).toEqual([
+        {
+          parameter_type: "aws_secret",
+          key: "api_key",
+          aws_key: "edited_reference",
+          description: "Local reference",
+        },
+      ]);
     } finally {
       cleanup();
       client.clear();
@@ -4830,7 +4841,7 @@ describe("A49 metadata authorship through editor actions", () => {
       const selector = screen
         .getAllByRole("combobox")
         .find((element) => element.textContent?.includes("Proposal model"))!;
-      fireEvent.keyDown(selector, { key: " " });
+      fireEvent.click(selector);
       fireEvent.click(
         await screen.findByRole("option", { name: "User model" }),
       );

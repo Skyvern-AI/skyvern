@@ -270,13 +270,19 @@ export function objectContainsJinjaReference(
 }
 
 // Keys never searched or rewritten for jinja references.
-export const SKIP_KEYS_FOR_JINJA_CHECK = new Set([
+export const SKIP_KEYS_FOR_JINJA_RENAME = new Set([
   "label",
   "key",
   "type",
   "id",
   "nodeId",
   "parameterKeys",
+]);
+
+// These repeat what the step shows, so they follow a rename but never count as a use.
+export const SKIP_KEYS_FOR_JINJA_CHECK = new Set([
+  ...SKIP_KEYS_FOR_JINJA_RENAME,
+  "rewrittenSettings",
 ]);
 
 const MAX_TRANSFORM_DEPTH = 50;
@@ -312,6 +318,23 @@ export function transformStringFieldsInObject<T>(
   }
 
   return obj;
+}
+
+/** The settings that an input carries unseen follow a rename or a deletion, as the ones of a step do. */
+export function changeUnshownInputTexts(
+  parameters: ParametersState,
+  change: (text: string) => string,
+): ParametersState {
+  return parameters.map((parameter) => {
+    const { loadedSettings } = parameter;
+    if (!loadedSettings) return parameter;
+    const unshown = transformStringFieldsInObject(
+      loadedSettings.unshown,
+      change,
+      SKIP_KEYS_FOR_JINJA_RENAME,
+    );
+    return { ...parameter, loadedSettings: { ...loadedSettings, unshown } };
+  });
 }
 
 // A delete never edits code, and the backend rebuilds steps from code on save, so both are left.
@@ -423,20 +446,20 @@ export function inputDeleteTarget(input: DeletedInput): ReferenceTarget {
 }
 
 /**
- * Keys a block delete removes for the block and its descendants: each `<label>_output` and raw
- * label, except in {{ }} text where an input or a surviving block has that name.
+ * Keys a block delete removes for the block and its descendants, or for exactly the given ids: each
+ * `<label>_output` and raw label, except in {{ }} text where an input or a surviving block has that name.
  */
 export function blockDeleteTarget<T extends Node>(
   nodes: Array<T>,
-  id: string,
+  deleted: string | Set<string>,
   inputKeys: ReadonlySet<string>,
 ): ReferenceTarget & { deletedIds: Set<string> } {
-  const deleted = nodes
-    .filter((node) => node.id === id)
-    .concat(descendants(nodes, id));
-  const deletedIds = new Set(deleted.map((node) => node.id));
-  const labels = deleted
-    .filter(isReferenceBlock)
+  const deletedIds =
+    typeof deleted === "string"
+      ? new Set([deleted, ...descendants(nodes, deleted).map(({ id }) => id)])
+      : deleted;
+  const labels = nodes
+    .filter((node) => deletedIds.has(node.id) && isReferenceBlock(node))
     .map((node) => node.data.label as string);
   const outputKeys = labels.map((label) => `${label}_output`);
   const survivingNames = new Set(

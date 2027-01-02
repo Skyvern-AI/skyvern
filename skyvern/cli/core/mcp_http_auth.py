@@ -14,6 +14,7 @@ from threading import RLock
 from typing import Any, cast
 from urllib.parse import urlsplit, urlunsplit
 
+import anyio
 import structlog
 from fastapi import HTTPException
 from fastmcp.server.dependencies import get_http_request
@@ -21,11 +22,12 @@ from mcp.server.auth.middleware.bearer_auth import AuthenticatedUser
 from mcp.server.auth.provider import AccessToken
 from starlette.requests import Request
 from starlette.responses import JSONResponse
-from starlette.types import ASGIApp, Receive, Scope, Send
+from starlette.types import ASGIApp, Message, Receive, Scope, Send
 
 from skyvern.config import settings
 from skyvern.forge import app
 from skyvern.forge.agent_functions import AuditEvent
+from skyvern.forge.request_logging import set_request_organization
 from skyvern.forge.sdk.core.aiohttp_helper import aiohttp_request
 from skyvern.forge.sdk.db.agent_db import AgentDB
 from skyvern.forge.sdk.db.enums import OrganizationAuthTokenType
@@ -33,6 +35,8 @@ from skyvern.forge.sdk.services.org_auth_service import (
     _API_KEY_VALIDATION_MAX_RETRIES,
     _API_KEY_VALIDATION_RETRY_DELAY_SECONDS,
     _API_KEY_VALIDATION_RETRY_EXHAUSTED_MESSAGE,
+    _INVALID_API_KEY_DETAIL,
+    record_api_key_hint,
     resolve_org_from_api_key,
     revalidate_api_key_state,
 )
@@ -40,8 +44,10 @@ from skyvern.forge.sdk.services.request_principal import (
     AuthKind,
     RequestPrincipal,
     extract_clerk_impersonator_user_id,
+    resolve_api_key_profile_identity,
 )
 
+from .api_key_errors import rejected_api_key_message
 from .api_key_hash import hash_api_key_for_cache
 from .client import reset_api_key_override, set_api_key_override
 from .mcp_token_claims import MCPOrgRoleRequiredError, get_token_org_id
@@ -64,8 +70,6 @@ HEALTH_PATHS = {"/health", "/healthz"}
 # the TypeScript side.
 SKYVERN_AUTH_TEMPLATE_NAME = "skyvern-auth-template"
 _MCP_ALLOWED_TOKEN_TYPES = (OrganizationAuthTokenType.api,)
-_auth_db: AgentDB | None = None
-_auth_db_lock = RLock()
 _api_key_cache_lock = RLock()
 # Cache entries are namespace-separated by key prefix:
 # `cache_key(...)` stores MCPAPIKeyValidation, `_oauth_cache_key(...)` stores
@@ -95,6 +99,12 @@ class MCPAPIKeyValidation:
     organization_id: str
     token_type: OrganizationAuthTokenType
     token_id: str | None = None
+    scoped: bool = False
+
+    @property
+    def state_owner_id(self) -> str:
+        # Another key in the organization may save state from a session this scoped key cannot connect to.
+        return f"{self.organization_id}/{self.token_id}" if self.scoped else self.organization_id
 
 
 @dataclass(frozen=True)
@@ -384,33 +394,8 @@ _API_KEY_CACHE_MAX_SIZE = _resolve_api_key_cache_max_size()
 
 
 def get_auth_db() -> AgentDB:
-    global _auth_db
-    # Guard singleton init in case HTTP transport is served with threaded workers.
-    with _auth_db_lock:
-        if _auth_db is None:
-            _auth_db = app.AGENT_FUNCTION.build_mcp_auth_db(
-                settings.DATABASE_STRING,
-                debug_enabled=settings.DEBUG_MODE,
-            )
-            LOG.info("MCP auth DB initialized", db_class=type(_auth_db).__name__)
-    return _auth_db
-
-
-async def close_auth_db() -> None:
-    """Dispose the auth DB engine used by HTTP middleware, if initialized."""
-    global _auth_db
-    with _auth_db_lock:
-        db = _auth_db
-        _auth_db = None
-    with _api_key_cache_lock:
-        _api_key_validation_cache.clear()
-    if db is None:
-        return
-
-    try:
-        await db.engine.dispose()
-    except Exception:
-        LOG.warning("Failed to dispose MCP auth DB engine", exc_info=True)
+    # Not an engine of its own: every pool on this login counts against the same pooler client limit.
+    return app.DATABASE
 
 
 def cache_key(api_key: str) -> str:
@@ -460,23 +445,34 @@ async def validate_mcp_api_key(
             await asyncio.sleep(_RETRY_DELAY_SECONDS)
         try:
             if cached_api_key_validation is not None:
+                record_api_key_hint(api_key)
                 await revalidate_api_key_state(
                     get_auth_db(),
                     organization_id=cached_api_key_validation.organization_id,
                     token_id=cached_api_key_validation.token_id or "",
                 )
                 return cached_api_key_validation
+            # A scoped key is safe here: tools reach data and cloud browser sessions only through API requests and
+            # session connections made with this same key, which enforce its scopes, and its state files stay its own.
             validation = await resolve_org_from_api_key(
                 api_key,
                 get_auth_db(),
                 token_types=_MCP_ALLOWED_TOKEN_TYPES,
                 user_agent=user_agent,
                 fern_language=fern_language,
+                allow_scoped_key=True,
             )
+            scoped = False
+            if validation.token.token_type == OrganizationAuthTokenType.api:
+                profile = await resolve_api_key_profile_identity(
+                    validation.organization.organization_id, validation.token.id
+                )
+                scoped = profile.access_mode == "scoped"
             caller_validation = MCPAPIKeyValidation(
                 organization_id=validation.organization.organization_id,
                 token_type=validation.token.token_type,
                 token_id=validation.token.id,
+                scoped=scoped,
             )
             with _api_key_cache_lock:
                 _api_key_validation_cache[key] = (
@@ -655,20 +651,20 @@ def _unauthorized_response(message: str, *, include_oauth_challenge: bool = True
 
 _EMPTY_API_KEY_MESSAGE = (
     "Empty Skyvern API key. Paste your API key from https://app.skyvern.com Settings into your client's Skyvern "
-    "config (Claude Desktop: Settings -> Extensions -> Skyvern -> Configure)."
+    "config (Claude Desktop: Settings -> Desktop app -> Extensions -> Skyvern -> Configure)."
 )
 _EMPTY_BEARER_MESSAGE = (
     "Empty Bearer token. Send a valid OAuth token or use an API key from https://app.skyvern.com Settings "
-    "(Claude Desktop: Settings -> Extensions -> Skyvern -> Configure)."
+    "(Claude Desktop: Settings -> Desktop app -> Extensions -> Skyvern -> Configure)."
 )
 _MISSING_CREDENTIALS_MESSAGE = (
     "Missing credentials. Use an API key from https://app.skyvern.com Settings (Claude Desktop: Settings -> "
-    "Extensions -> Skyvern -> Configure) or connect with an OAuth-capable client. Docs: "
+    "Desktop app -> Extensions -> Skyvern -> Configure) or connect with an OAuth-capable client. Docs: "
     "https://www.skyvern.com/docs/developers/getting-started/mcp"
 )
 _INVALID_API_KEY_MESSAGE = (
     "Invalid Skyvern API key. Check the key from https://app.skyvern.com Settings in your client's Skyvern config "
-    "(Claude Desktop: Settings -> Extensions -> Skyvern -> Configure)."
+    "(Claude Desktop: Settings -> Desktop app -> Extensions -> Skyvern -> Configure)."
 )
 
 
@@ -700,6 +696,24 @@ def request_organization_id() -> str | None:
     return getattr(getattr(request, "state", None), "organization_id", None)
 
 
+def _hide_disconnect(scope: Scope, receive: Receive) -> Receive:
+    """Let a tool finish when its client's connection drops. The SDK would cancel it at any point, and leave a browser
+    connection open or a change without its record."""
+    if scope["method"] != "POST":
+        return receive
+    body_complete = False
+
+    async def receive_body() -> Message:
+        nonlocal body_complete
+        if body_complete:
+            await anyio.sleep_forever()
+        message = await receive()
+        body_complete = message["type"] == "http.request" and not message.get("more_body", False)
+        return message
+
+    return receive_body
+
+
 class MCPAPIKeyMiddleware:
     """Require x-api-key or Authorization: Bearer for MCP HTTP transport."""
 
@@ -714,9 +728,12 @@ class MCPAPIKeyMiddleware:
         *,
         organization_id: str,
         api_key: str,
+        state_owner_id: str | None = None,
     ) -> None:
         scope.setdefault("state", {})
         scope["state"]["organization_id"] = organization_id
+        set_request_organization(organization_id)
+        scope["state"]["state_owner_id"] = state_owner_id or organization_id
         scope["user"] = AuthenticatedUser(
             AccessToken(
                 token="mcp-http-session-owner",
@@ -727,8 +744,9 @@ class MCPAPIKeyMiddleware:
         )
         token = set_api_key_override(api_key)
         try:
-            with request_session_scope(organization_id):
-                await self.app(scope, receive, send)
+            # Keyed like the state files, so on a stateful server a scoped key never inherits another key's browser.
+            with request_session_scope(scope["state"]["state_owner_id"]):
+                await self.app(scope, _hide_disconnect(scope, receive), send)
         finally:
             reset_api_key_override(token)
 
@@ -855,7 +873,9 @@ class MCPAPIKeyMiddleware:
                         oauth_service_error.detail or _OAUTH_SERVICE_UNAVAILABLE_MSG
                     )
                 else:
-                    response = _unauthorized_response(e.detail or "Invalid Bearer token")
+                    # A rejected sign-in token ends here too, and its owner has no API key to copy.
+                    detail = "Could not validate credentials" if e.detail == _INVALID_API_KEY_DETAIL else e.detail
+                    response = _unauthorized_response(detail or "Invalid Bearer token")
             elif e.status_code == 503:
                 response = _service_unavailable_response(e.detail or _VALIDATION_RETRY_EXHAUSTED_MESSAGE)
             else:
@@ -875,6 +895,7 @@ class MCPAPIKeyMiddleware:
             send,
             organization_id=validation.organization_id,
             api_key=bearer_token,
+            state_owner_id=validation.state_owner_id,
         )
 
     async def _handle_api_key(
@@ -896,7 +917,12 @@ class MCPAPIKeyMiddleware:
             )
         except HTTPException as e:
             if e.status_code in {401, 403}:
-                response = _unauthorized_response(_INVALID_API_KEY_MESSAGE, include_oauth_challenge=False)
+                # A key the API cannot read at all keeps the generic message, which also covers keys pasted into
+                # a desktop client's settings.
+                message = rejected_api_key_message(
+                    e.status_code, e.detail, mcp_client=True, expired_or_revoked_only=True
+                )
+                response = _unauthorized_response(message or _INVALID_API_KEY_MESSAGE, include_oauth_challenge=False)
             elif e.status_code == 503:
                 response = _service_unavailable_response(e.detail or _VALIDATION_RETRY_EXHAUSTED_MESSAGE)
             else:
@@ -916,4 +942,5 @@ class MCPAPIKeyMiddleware:
             send,
             organization_id=validation.organization_id,
             api_key=api_key,
+            state_owner_id=validation.state_owner_id,
         )

@@ -216,7 +216,7 @@ MAX_UPLOAD_PAYLOAD_BYTES = 50 * 1024 * 1024
 
 # An in-memory payload has no file on disk for DOM.setFileInputFiles, which would also derive the type from a file
 # name. Playwright builds the File in the page with its declared type and fires the events a real pick fires.
-_SET_INPUT_FILE_PAYLOADS_JS = """
+SET_INPUT_FILE_PAYLOADS_JS = """
 function(payloads) {
   if (this.nodeName.toLowerCase() !== 'input' || (this.getAttribute('type') || '').toLowerCase() !== 'file')
     throw new Error('not an input[type=file] element');
@@ -513,23 +513,9 @@ class ElementHandle(JSHandle):
 
     async def set_input_files(self, files: InputFiles, *, timeout: float | None = None, **_: Any) -> None:
         items = files if isinstance(files, (list, tuple)) else [files]
-        payloads = [item for item in items if isinstance(item, dict)]
-        if payloads:
-            if len(payloads) != len(items):
-                raise CdpError("File paths cannot be mixed with buffers")
-            if sum(len(payload["buffer"]) for payload in payloads) > MAX_UPLOAD_PAYLOAD_BYTES:
-                raise CdpError(
-                    "Cannot set buffer larger than 50Mb, please write it to a file and pass its path instead."
-                )
-            encoded = [
-                {
-                    "name": payload["name"],
-                    "mimeType": payload["mimeType"],
-                    "buffer": base64.b64encode(payload["buffer"]).decode(),
-                }
-                for payload in payloads
-            ]
-            await self._bound(_SET_INPUT_FILE_PAYLOADS_JS, encoded)
+        encoded = encode_file_payloads(items)
+        if encoded is not None:
+            await self._bound(SET_INPUT_FILE_PAYLOADS_JS, encoded)
             return
         paths = [str(item) for item in items]
         # Chrome accepts a path that does not exist and simply attaches nothing, so the upload fails
@@ -549,6 +535,25 @@ class ElementHandle(JSHandle):
 
     async def screenshot(self, **kwargs: Any) -> bytes:
         return await self._frame.page.screenshot(element=self, **kwargs)
+
+
+def encode_file_payloads(items: list[Any] | tuple[Any, ...]) -> list[dict[str, str]] | None:
+    """In-memory payloads base64-encoded for SET_INPUT_FILE_PAYLOADS_JS, or None when every item is a path."""
+    payloads = [item for item in items if isinstance(item, dict)]
+    if not payloads:
+        return None
+    if len(payloads) != len(items):
+        raise CdpError("File paths cannot be mixed with buffers")
+    if sum(len(payload["buffer"]) for payload in payloads) > MAX_UPLOAD_PAYLOAD_BYTES:
+        raise CdpError("Cannot set buffer larger than 50Mb, please write it to a file and pass its path instead.")
+    return [
+        {
+            "name": payload["name"],
+            "mimeType": payload["mimeType"],
+            "buffer": base64.b64encode(payload["buffer"]).decode(),
+        }
+        for payload in payloads
+    ]
 
 
 async def wait_for(

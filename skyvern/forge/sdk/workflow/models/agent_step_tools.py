@@ -9,6 +9,7 @@ from dataclasses import dataclass
 from pydantic import BaseModel
 
 from skyvern.cli.mcp_tools.blocks import BLOCK_SUMMARIES
+from skyvern.forge.sdk.agents.skills import LOAD_SKILL_DESCRIPTION
 from skyvern.forge.sdk.integrations.catalog import (
     SKYVERN_INTEGRATIONS,
     IntegrationAction,
@@ -84,7 +85,9 @@ _CODE_DESCRIPTION = (
     "`await open_page(page, url)` opens another tab. `await page.screenshot()` returns the image's bytes. "
     "`await page.context.request.get(url)` fetches a URL with the "
     "page's cookies; it can't reach loopback or private hosts. `await response.body()` is its bytes. "
-    "`await read_run_file(name)` returns the bytes of one of this run's files (names from read_run_data). "
+    "`await read_run_file(name)` returns the bytes of one of this run's files (names from read_run_data, "
+    "or, for a file this code just downloaded, the name click_and_claim_download returned or the suggested_filename "
+    "of a page.expect_download() download). "
     "`await publish_file(filename, data=<bytes> | text=<str> | folder={path: bytes or text})` saves a new run file "
     "(folder= makes a ZIP) and returns its name and size. Imports: "
     + ", ".join(sorted(SANDBOX_IMPORTABLE_MODULES))
@@ -283,7 +286,6 @@ RUN_BLOCK_TYPES: dict[str, tuple[BlockType, BlockTool]] = {
 
 
 def offered_as_tool(action: IntegrationAction) -> bool:
-    # A step offers only native accounts (OrgConnection.agent_step_usable), so a runner never needs a hop token here.
     return action.agent_step == "tool" and action.runs_via.startswith(("block:", "runner:"))
 
 
@@ -311,12 +313,16 @@ SAVED_BLOCK_ONLY_TOOLS: dict[str, tuple[IntegrationEntry, IntegrationAction]] = 
     for action in entry.actions
     if action.agent_step == "saved_block_only"
 }
-# The step is offered every active account of the run's owner for these tools' marked fields.
-ACCOUNT_TOOL_NAMES: frozenset[str] = frozenset(
-    name
-    for name, (_, tool) in {**DEDICATED_BLOCK_TOOLS, **RUN_BLOCK_TYPES}.items()
-    if len(tool.arguments) > len(tool.fields)
-) | frozenset(CATALOG_ACTION_TOOLS)
+CATALOG_ACCOUNT_ARGUMENT = "connection_id"
+CONNECTED_ACCOUNT_ARGUMENTS: dict[str, tuple[str, ...]] = {
+    **{
+        name: fields
+        for name, (_, tool) in {**DEDICATED_BLOCK_TOOLS, **RUN_BLOCK_TYPES}.items()
+        if (fields := settable_connected_account_fields(tool.yaml_class, tool.fields))
+    },
+    **{name: (CATALOG_ACCOUNT_ARGUMENT,) for name in CATALOG_ACTION_TOOLS},
+}
+ACCOUNT_TOOL_NAMES: frozenset[str] = frozenset(CONNECTED_ACCOUNT_ARGUMENTS)
 ACTING_ACCOUNT_TOOL_NAMES: frozenset[str] = frozenset(
     name
     for name, (_, tool) in {**DEDICATED_BLOCK_TOOLS, **RUN_BLOCK_TYPES}.items()
@@ -336,13 +342,15 @@ RUN_TOOL_DESCRIPTIONS: dict[str, str] = {
     + _NO_SECOND_AGENT
     + _PAGE_EXTRACT_READS
     + " The result also carries the url of the page it read.",
-    "load_skill": "Return the instructions and other file paths of the skill named name. read_skill_resource(name, "
-    "path) returns one of those files. Offered only when this run has skills.",
+    "load_skill": f"{LOAD_SKILL_DESCRIPTION} Offered only when this run has skills.",
 }
-READ_SKILL_RESOURCE_DESCRIPTION = "Return the text of the file at path in the skill named name."
 FILES_DESCRIPTION = (
     "files: names of this run's files (see read_run_data) to hand to the browser agent; it receives their values and "
     "can upload them."
+)
+BROWSER_TASK_DATA_SCHEMA_DESCRIPTION = (
+    "An object is applied to the returned data as a JSON Schema. A string, even one containing JSON, or a list is only "
+    "text for the browser agent."
 )
 FINISH_DESCRIPTION = "Return this step's answer. The arguments are the answer."
 FAIL_DESCRIPTION = "End this step as failed. The block fails with reason as its failure reason."

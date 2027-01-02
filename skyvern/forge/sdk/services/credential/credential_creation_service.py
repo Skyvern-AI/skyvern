@@ -12,6 +12,7 @@ from fastapi import BackgroundTasks, HTTPException
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.ext.asyncio import AsyncSession
 
+from skyvern.exceptions import CredentialFolderNotFound
 from skyvern.exceptions import HttpException as SkyvernHttpException
 from skyvern.forge import app
 from skyvern.forge.agent_functions import record_request_audit_event
@@ -246,6 +247,16 @@ async def finalize_credential_profile_creation(
         )
 
 
+async def authorize_credential_folder(organization_id: str, folder_id: str | None, action: str) -> None:
+    if folder_id is None:
+        return
+    if await app.DATABASE.credential_folders.get_credential_folder(folder_id, organization_id) is None:
+        raise CredentialFolderNotFound(folder_id)
+    await app.AGENT_FUNCTION.enforce_credential_folder_access_for_ids(
+        get_request_principal(), action, {("folder_id", folder_id)}
+    )
+
+
 async def prepare_credential_create(
     organization_id: str,
     data: CreateCredentialRequest,
@@ -260,6 +271,9 @@ async def prepare_credential_create(
     )
     if is_passkey_setup != is_passkey_setup_pending:
         raise HTTPException(status_code=400, detail="Passkey credentials must use the passkey setup route")
+    if data.folder_id is not None and (data.credential_type != CredentialType.PASSWORD or is_passkey_setup):
+        raise HTTPException(status_code=400, detail="folder_id is only supported when creating a password credential")
+    await authorize_credential_folder(organization_id, data.folder_id, "credential.create")
 
     await app.AGENT_FUNCTION.validate_credential_write(
         organization_id=organization_id,

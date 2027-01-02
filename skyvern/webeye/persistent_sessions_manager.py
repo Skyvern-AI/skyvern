@@ -10,6 +10,7 @@ from datetime import datetime
 from typing import Protocol
 
 from skyvern.forge.sdk.schemas.persistent_browser_sessions import (
+    BeforeSessionCommit,
     Extensions,
     FreshExitReceipt,
     PersistentBrowserSession,
@@ -173,6 +174,9 @@ class PersistentSessionsManager(Protocol):
     ) -> BrowserState | None:
         """Get the browser state for a session to watch it, never to drive it.
 
+        None means that there is nothing to watch, for example because the session is still starting or has
+        ended. A browser that cannot be reached raises.
+
         A watcher must not arm request interception on a browser a run is driving, and must not
         publish what it connects into any cache a run could pick up. Pair every call with
         ``release_observer_browser_state`` — whether that releases anything is the implementation's
@@ -241,9 +245,11 @@ class PersistentSessionsManager(Protocol):
         created_for_workflow_run_id: str | None = None,
         created_for_workflow_permanent_id: str | None = None,
         bot_protection: BotProtection | None = None,
+        before_commit: BeforeSessionCommit | None = None,
         workflow_permanent_id: str | None = None,
         routing_task_url: str | None = None,
         enable_external_downloads: bool = False,
+        egress_route_id: str | None = None,
     ) -> PersistentBrowserSession:
         """Create a new browser session.
 

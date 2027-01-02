@@ -171,6 +171,7 @@ _RESPONSES_HOP_FIELDS = frozenset(
         "max_output_tokens",
         "parallel_tool_calls",
         "prompt_cache_key",
+        "store",
         "stream",
         "num_retries",
         "max_retries",

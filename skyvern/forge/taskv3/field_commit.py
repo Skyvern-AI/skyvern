@@ -383,7 +383,9 @@ _TIER_NOTES = {
     Tier.PREFIX: "it is the only option starting with {value}",
 }
 
-RefusalReason = Literal["none", "identical", "ambiguous", "incomplete", "reduced_query", "unsettled", "held"]
+RefusalReason = Literal[
+    "none", "identical", "ambiguous", "incomplete", "reduced_query", "unsettled", "held", "refused_rival"
+]
 
 
 @dataclasses.dataclass(frozen=True)

@@ -9,7 +9,13 @@ import {
   whenRuntimeCredentialReady,
 } from "@/util/env";
 import { useAuthIssueStore } from "@/store/AuthIssueStore";
-import axios, { AxiosHeaders, type InternalAxiosRequestConfig } from "axios";
+import { getErrorCode } from "@/util/getErrorDetail";
+import axios, {
+  AxiosError,
+  AxiosHeaders,
+  type AxiosResponse,
+  type InternalAxiosRequestConfig,
+} from "axios";
 import { isForwardingAccessDenied } from "./emailForwarding";
 
 type ApiVersion = "sans-api-v1" | "v1" | "v2";
@@ -261,6 +267,7 @@ async function requestUiSession(bypassCache = false): Promise<boolean> {
           useAuthIssueStore.getState().reportUiSessionFailure({
             statusCode: response.status,
             detail: failure.detail,
+            reason: failure.reason,
           });
         }
       }
@@ -367,28 +374,68 @@ function getResponseErrorCode(data: unknown): string | undefined {
   return undefined;
 }
 
+// Must match _require_local_access in skyvern/forge/sdk/routes/internal_auth.py.
+const LOCAL_ONLY_DETAILS = new Set([
+  "Endpoint requires localhost access",
+  "Endpoint only available in local env",
+]);
+
+// Some checks answer only callers on the backend's own machine, which no browser is when the backend runs in a
+// container. This refusal says nothing about the API key.
+export function isLocalOnlyRefusal(error: unknown): boolean {
+  return (
+    axios.isAxiosError(error) &&
+    error.response?.status === 403 &&
+    LOCAL_ONLY_DETAILS.has(getResponseDetail(error.response.data) ?? "")
+  );
+}
+
 const NON_AUTH_FORBIDDEN_CODES = new Set([
+  "ember_off",
   "organization_admin_required",
   "picker_owner_only",
   "picker_reconnect_required",
   "picker_token_too_broad",
 ]);
 
+const HTML_RESPONSE_MESSAGE =
+  "The API returned a web page instead of data. Check that /api and /v1 both reach the Skyvern backend.";
+
+function isHtmlResponse(response: AxiosResponse): boolean {
+  return /^\s*text\/html\b/i.test(
+    String(response.headers["content-type"] ?? ""),
+  );
+}
+
 clients.forEach((instance) => {
   instance.interceptors.response.use(
     (response) => {
+      // The UI server answers any unknown path with its own index.html and status 200.
+      if (isHtmlResponse(response)) {
+        throw new AxiosError(
+          HTML_RESPONSE_MESSAGE,
+          AxiosError.ERR_BAD_RESPONSE,
+          response.config,
+          response.request,
+          response,
+        );
+      }
       // Without this a single boot-race 403 pins the "requests are unauthorized" banner for the
       // life of the tab, long after the session token mints and every request succeeds.
       useAuthIssueStore.getState().clearAuthIssue();
       return response;
     },
     async (error) => {
-      if (isForwardingAccessDenied(error)) return Promise.reject(error);
+      if (isForwardingAccessDenied(error) || isLocalOnlyRefusal(error)) {
+        return Promise.reject(error);
+      }
       if (axios.isAxiosError(error)) {
         const statusCode = error.response?.status;
         const detail = getResponseDetail(error.response?.data);
         const isNonAuthForbidden = NON_AUTH_FORBIDDEN_CODES.has(
-          getResponseErrorCode(error.response?.data) ?? "",
+          getResponseErrorCode(error.response?.data) ??
+            getErrorCode(error) ??
+            "",
         );
         const retryConfig = error.config as UISessionRetryConfig | undefined;
         if (
@@ -557,8 +604,10 @@ export type CredentialGetter = () => Promise<string | null>;
 
 // A keepalive request is the one kind the browser finishes after the page is gone; an Axios call
 // started during page teardown is cancelled with it.
-export async function deleteUploadedFileOnPageExit(
-  fileId: string,
+async function requestOnPageExit(
+  url: string,
+  method: "DELETE" | "PUT",
+  body?: unknown,
 ): Promise<boolean> {
   const headers: Record<string, string> = { "x-user-agent": "skyvern-ui" };
   const authorization =
@@ -570,15 +619,34 @@ export async function deleteUploadedFileOnPageExit(
   if (apiKey) {
     headers["X-API-Key"] = apiKey;
   }
+  if (body !== undefined) {
+    headers["Content-Type"] = "application/json";
+  }
   try {
-    const response = await fetch(
-      `${apiSansApiV1BaseUrl}/files/${encodeURIComponent(fileId)}`,
-      { method: "DELETE", headers, keepalive: true },
-    );
+    const response = await fetch(url, {
+      method,
+      headers,
+      body: JSON.stringify(body),
+      keepalive: true,
+    });
     return response.ok;
   } catch {
     return false;
   }
+}
+
+export function deleteUploadedFileOnPageExit(fileId: string): Promise<boolean> {
+  return requestOnPageExit(
+    `${apiSansApiV1BaseUrl}/files/${encodeURIComponent(fileId)}`,
+    "DELETE",
+  );
+}
+
+export async function putOnPageExit(
+  path: string,
+  body: unknown,
+): Promise<void> {
+  await requestOnPageExit(`${apiSansApiV1BaseUrl}${path}`, "PUT", body);
 }
 
 export {

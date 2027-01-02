@@ -178,6 +178,7 @@ LI_SPAN = "skyvern.browser.page_ready.loading_indicators"
 # cardinality tests assert emitted keys never escape this allowlist.
 _ALLOWED_LI_KEYS = {
     "loading_indicator.detected",
+    "loading_indicator.skipped",
     "loading_indicator.poll_count",
     "loading_indicator.selector",
     "loading_indicator.tag",

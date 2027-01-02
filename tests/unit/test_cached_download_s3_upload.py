@@ -162,6 +162,7 @@ def test_render_template_with_label_injects_workflow_run_id():
         secrets={},
         agent_unmasked_platform_secret_ids=set,
         login_identifier_secret_ids=set(),
+        username_secret_ids=set(),
         workflow_title="Cached workflow",
         workflow_id="wf_cached",
         workflow_permanent_id="wpid_cached",
@@ -189,6 +190,7 @@ def test_render_template_with_label_uses_workflow_parameter_over_extra_binding()
         secrets={},
         agent_unmasked_platform_secret_ids=set,
         login_identifier_secret_ids=set(),
+        username_secret_ids=set(),
         workflow_title="Cached workflow",
         workflow_id="wf_cached",
         workflow_permanent_id="wpid_cached",
@@ -762,14 +764,13 @@ async def test_cached_download_recovers_extension_with_dotted_prefix(setup, tmp_
             )
 
         refs["run_cached"].side_effect = mark_cdp_target
-        with patch(f"{MODULE}.recover_download_extension", return_value=".xlsx") as recover_extension:
+        with patch("skyvern.forge.sdk.api.files.guess_extension_from_file", {abs_path: ".xlsx"}.get):
             await download(
                 prompt="Download invoice",
                 download_suffix="Acme.L.P._{{ original_filename }}",
                 label="test_block",
             )
 
-        recover_extension.assert_called_once_with(abs_path, f"Acme.L.P._{ORIGINAL_FILENAME_MARKER}")
         rename_mock.assert_called_once_with(abs_path, f"{target_name}.xlsx")
     finally:
         _cleanup(refs)
@@ -802,7 +803,7 @@ async def test_cached_download_dedupes_recovered_extension_for_already_named_fil
             )
 
         refs["run_cached"].side_effect = mark_cdp_target
-        with patch(f"{MODULE}.recover_download_extension", return_value=".xlsx"):
+        with patch("skyvern.forge.sdk.api.files.guess_extension_from_file", return_value=".xlsx"):
             await download(
                 prompt="Download invoice",
                 download_suffix="ACME_{{ original_filename }}",

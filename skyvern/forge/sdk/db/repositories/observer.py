@@ -1,5 +1,7 @@
 from __future__ import annotations
 
+import dataclasses
+from bisect import bisect_left
 from datetime import datetime
 from typing import TYPE_CHECKING, Any, Callable
 
@@ -8,6 +10,8 @@ from sqlalchemy import and_, delete, func, or_, select, update
 from sqlalchemy.exc import SQLAlchemyError
 from sqlalchemy.orm import aliased, undefer
 
+from skyvern.constants import SCRUBBED_VALUE
+from skyvern.forge import app
 from skyvern.forge.failure_classifier import DIAGNOSABLE_FAILURE_STATUSES, has_classifier_primary, with_diagnostic_entry
 from skyvern.forge.sdk.db._error_handling import db_operation
 from skyvern.forge.sdk.db.base_alchemy_db import read_retry
@@ -21,12 +25,14 @@ if TYPE_CHECKING:
 
 from skyvern.forge.sdk.db.models import (
     RunExecutionLeaseModel,
+    TaskModel,
     TaskV2Model,
     ThoughtModel,
     WorkflowRunBlockModel,
     WorkflowRunModel,
 )
 from skyvern.forge.sdk.db.protocols import TaskReader
+from skyvern.forge.sdk.db.unstored_run_texts import recall, remember
 from skyvern.forge.sdk.db.utils import (
     capped_jsonb_write,
     convert_to_task_v2,
@@ -43,7 +49,13 @@ from skyvern.forge.sdk.services.request_principal import RequestPrincipal
 from skyvern.forge.sdk.utils.sanitization import sanitize_postgres_text
 from skyvern.schemas.runs import ProxyLocationInput, RunEngine, ScriptRunResponse
 from skyvern.schemas.workflows import BlockStatus, BlockType
-from skyvern.utils.run_data_scrub import scrub_block_output, scrub_failure_category, scrub_run_json, scrub_run_text
+from skyvern.utils.run_data_scrub import (
+    scrub_block_output,
+    scrub_failure_category,
+    scrub_run_json,
+    scrub_run_text,
+    stored_run_copy,
+)
 
 LOG = structlog.get_logger()
 
@@ -56,6 +68,47 @@ def _lease_authorizes_block(lease_row: Any, expected_owner: str, block_attempt_n
         and lease_row.owner_id == expected_owner
         and (lease_row.attempt_number or 1) == (block_attempt_number or 1)
     )
+
+
+@dataclasses.dataclass(frozen=True)
+class BlockRow:
+    """The columns of a block's row that say where in its run it ran and how it ended."""
+
+    workflow_run_block_id: str
+    parent_workflow_run_block_id: str | None
+    block_workflow_run_id: str | None
+    task_id: str | None
+    label: str | None
+    block_type: str
+    status: str
+    finish_reason: str | None
+    failure_reason: str | None
+    current_index: int | None
+    created_at: datetime
+
+
+def _block_row(*columns: Any) -> BlockRow:
+    row = BlockRow(*columns)
+    return dataclasses.replace(
+        row,
+        finish_reason=recall(row.task_id, row.workflow_run_block_id) or row.finish_reason,
+        failure_reason=recall(row.workflow_run_block_id, row.failure_reason or "") or row.failure_reason,
+    )
+
+
+@dataclasses.dataclass(frozen=True)
+class BlocksStartedBefore:
+    own: BlockRow
+    # Oldest first, without loops and conditions; `older_left_out` when the limit cut some off.
+    earlier: list[BlockRow]
+    older_left_out: bool
+    # Each loop and condition that started before the task's block, and each block around one of these blocks, by id.
+    containers: dict[str, BlockRow]
+    # A block's tasks, oldest first, by the block's id. One that is tried again keeps its row, which names only the last.
+    task_ids: dict[str, list[str]]
+
+
+_CONTAINER_BLOCK_TYPES = (BlockType.FOR_LOOP.value, BlockType.WHILE_LOOP.value, BlockType.CONDITIONAL.value)
 
 
 class ObserverRepository(BaseRepository):
@@ -226,6 +279,8 @@ class ObserverRepository(BaseRepository):
         organization_id: str | None,
         tool_calls: list[AgentStepToolCall],
     ) -> None:
+        if not app.AGENT_FUNCTION.may_record_runs(organization_id):
+            tool_calls = [call.model_copy(update={"arguments": SCRUBBED_VALUE, "block": None}) for call in tool_calls]
         stored = [call.model_dump(mode="json", exclude_none=True) for call in tool_calls]
         async with self.Session() as session:
             await session.execute(
@@ -265,9 +320,17 @@ class ObserverRepository(BaseRepository):
         cdp_connect_headers: dict[str, str] | None = None,
         browser_address: str | None = None,
         run_with: str | None = None,
+        parent_workflow_run_id: str | None = None,
     ) -> TaskV2:
         if isinstance(workflow_system_prompt, str):
             workflow_system_prompt = sanitize_postgres_text(workflow_system_prompt)
+        unstored: dict[str, Any] = {}
+        if parent_workflow_run_id is not None and not app.AGENT_FUNCTION.may_record_runs(organization_id):
+            # A block of the parent run rendered these.
+            unstored = {"prompt": prompt, "url": url, "workflow_system_prompt": workflow_system_prompt}
+            prompt = stored_run_copy(prompt, organization_id=organization_id)
+            workflow_system_prompt = stored_run_copy(workflow_system_prompt, organization_id=organization_id)
+            url = None
         async with self.Session() as session:
             if workflow_run_id is not None:
                 owner = (
@@ -312,6 +375,8 @@ class ObserverRepository(BaseRepository):
             session.add(new_task_v2)
             await session.commit()
             await session.refresh(new_task_v2)
+            if unstored:
+                remember(new_task_v2.observer_cruise_id, new_task_v2.observer_cruise_id, unstored)
             return convert_to_task_v2(new_task_v2, debug_enabled=self.debug_enabled)
 
     @db_operation("create_thought")
@@ -336,6 +401,10 @@ class ObserverRepository(BaseRepository):
         thought_cost: float | None = None,
         organization_id: str | None = None,
     ) -> Thought:
+        user_input, observation, thought, answer, output = (
+            stored_run_copy(text, organization_id=organization_id)
+            for text in (user_input, observation, thought, answer, output)
+        )
         async with self.Session() as session:
             new_thought = ThoughtModel(
                 observer_cruise_id=task_v2_id,
@@ -382,6 +451,9 @@ class ObserverRepository(BaseRepository):
         organization_id: str | None = None,
         last_llm_model: str | None = None,
     ) -> Thought:
+        observation, thought, answer, output = (
+            stored_run_copy(text, organization_id=organization_id) for text in (observation, thought, answer, output)
+        )
         async with self.Session() as session:
             thought_obj = (
                 await session.scalars(
@@ -600,7 +672,9 @@ class ObserverRepository(BaseRepository):
                 capped_output=output_write.capped_value,
                 continue_on_failure=continue_on_failure,
                 engine=engine,
-                current_value=scrub_run_text(current_value, workflow_run_id),
+                current_value=scrub_run_text(
+                    stored_run_copy(current_value, organization_id=organization_id), workflow_run_id
+                ),
                 current_index=current_index,
                 attempt_number=attempt_number,
                 script_run=ScriptRunResponse(ai_fallback_triggered=ai_fallback_triggered).model_dump(mode="json")
@@ -674,10 +748,25 @@ class ObserverRepository(BaseRepository):
         executed_branch_result: bool | None = None,
         executed_branch_next_block: str | None = None,
         outcome_authority_for_run: Callable[[str], BlockOutcomeAuthority | None] | None = None,
+        short_failure_reason: str | None = None,
     ) -> WorkflowRunBlock:
         # Read before truncation: the jsonb storage guard strips downloaded_files from
         # oversized payloads, which would zero out an otherwise-real count.
         derived_downloaded_file_count = downloaded_file_count_from_output(output)
+        full_finish_reason = finish_reason
+        keeps_texts = app.AGENT_FUNCTION.may_record_runs(organization_id)
+        if not keeps_texts:
+            final_url = None
+            finish_reason = finish_reason and SCRUBBED_VALUE
+            loop_values = recipients = attachments = None
+            current_value = current_value and SCRUBBED_VALUE
+            subject = subject and SCRUBBED_VALUE
+            body = body and SCRUBBED_VALUE
+            prompt = prompt and SCRUBBED_VALUE
+            description = description and SCRUBBED_VALUE
+            http_request_url = http_request_url and SCRUBBED_VALUE
+            http_request_headers = http_request_body = http_request_parameters = None
+            executed_branch_expression = executed_branch_expression and SCRUBBED_VALUE
         # Scrubbed before the session opens: the write below holds the block and lease row locks.
         output_write = None
         if output or failure_reason or loop_values is not None or current_value is not None or prompt:
@@ -695,6 +784,7 @@ class ObserverRepository(BaseRepository):
                     context={"workflow_run_block_id": workflow_run_block_id},
                 )
             failure_reason = scrub_run_text(failure_reason, run_id)
+            short_failure_reason = scrub_run_text(short_failure_reason, run_id)
             loop_values = scrub_run_json(loop_values, run_id)
             current_value = scrub_run_text(current_value, run_id)
             prompt = scrub_run_text(prompt, run_id)
@@ -765,11 +855,16 @@ class ObserverRepository(BaseRepository):
                     workflow_run_block.task_id = task_id
                 if failure_reason:
                     workflow_run_block.failure_reason = failure_reason
+                    if short_failure_reason:
+                        # Stands for this text of this row only: a reason that the row gets later is read whole.
+                        remember(workflow_run_block_id, failure_reason, short_failure_reason)
                 if final_url:
                     workflow_run_block.final_url = final_url
                 if finish_reason is not None:
                     # "" explicitly clears a stale reason from a prior attempt on the same row.
                     workflow_run_block.finish_reason = finish_reason or None
+                    if not keeps_texts:
+                        remember(workflow_run_block.task_id, workflow_run_block_id, full_finish_reason)
                 # Use `is not None` instead of truthiness checks so that falsy
                 # values like current_index=0, empty loop_values=[], or
                 # current_value="" are correctly persisted. Without this,
@@ -949,6 +1044,77 @@ class ObserverRepository(BaseRepository):
                 )
             ).first()
             return RunEngine(engine) if engine else None
+
+    @db_operation("get_blocks_started_before_task")
+    async def get_blocks_started_before_task(
+        self, task_id: str, organization_id: str, limit: int
+    ) -> BlocksStartedBefore | None:
+        """The task's block and the newest `limit` blocks that the same attempt of its run started before it. None when
+        no block has the task."""
+        block = WorkflowRunBlockModel
+        columns = [getattr(block, field.name) for field in dataclasses.fields(BlockRow)]
+        async with self.Session() as session:
+            own = (
+                await session.execute(
+                    select(*columns, block.workflow_run_id, block.attempt_number)
+                    .where(block.task_id == task_id, block.organization_id == organization_id)
+                    .limit(1)
+                )
+            ).first()
+            if own is None:
+                return None
+            newest = (
+                await session.execute(
+                    select(*columns)
+                    .where(
+                        block.organization_id == organization_id,
+                        block.workflow_run_id == own.workflow_run_id,
+                        func.coalesce(block.attempt_number, 1) == (own.attempt_number or 1),
+                        block.created_at < own.created_at,
+                    )
+                    .order_by(block.created_at.desc())
+                    .limit(limit + 1)
+                )
+            ).all()
+            own_row = _block_row(*own[: len(columns)])
+            started = [_block_row(*row) for row in reversed(newest[:limit])]
+            containers = {row.workflow_run_block_id: row for row in started if row.block_type in _CONTAINER_BLOCK_TYPES}
+            earlier = [row for row in started if row.workflow_run_block_id not in containers]
+            level = [own_row, *started]
+            while parent_ids := {row.parent_workflow_run_block_id for row in level} - {None, *containers}:
+                rows = await session.execute(
+                    select(*columns).where(
+                        block.organization_id == organization_id, block.workflow_run_block_id.in_(parent_ids)
+                    )
+                )
+                level = [_block_row(*row) for row in rows]
+                containers.update({row.workflow_run_block_id: row for row in level})
+            oldest = next(iter(started), own_row)
+            tasks = (
+                await session.execute(
+                    select(TaskModel.task_id, TaskModel.created_at)
+                    .where(
+                        TaskModel.organization_id == organization_id,
+                        TaskModel.workflow_run_id == own.workflow_run_id,
+                        or_(TaskModel.attempt_number.is_(None), TaskModel.attempt_number == (own.attempt_number or 1)),
+                        # The AI fallback of a code block makes its task before its row.
+                        or_(TaskModel.created_at >= oldest.created_at, TaskModel.task_id == oldest.task_id),
+                    )
+                    .order_by(TaskModel.created_at)
+                )
+            ).all()
+        run_task_ids, made_at = [made.task_id for made in tasks], [made.created_at for made in tasks]
+        place = {made_id: at for at, made_id in enumerate(run_task_ids)}
+        task_ids: dict[str, list[str]] = {}
+        taken: set[str] = set()
+        # Newest first: an agent step makes its task when it first acts, after those of blocks that ran inside it.
+        for row in (own_row, *reversed(earlier)):
+            if (last := place.get(row.task_id or "")) is not None:
+                first = min(last, bisect_left(made_at, row.created_at))
+                tries = [made_id for made_id in run_task_ids[first : last + 1] if made_id not in taken]
+                taken.update(tries)
+                task_ids[row.workflow_run_block_id] = tries
+        return BlocksStartedBefore(own_row, earlier, len(newest) > limit, containers, task_ids)
 
     @db_operation("set_workflow_run_block_engine_by_task_id")
     async def set_workflow_run_block_engine_by_task_id(

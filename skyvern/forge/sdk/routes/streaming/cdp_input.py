@@ -24,19 +24,39 @@ from opentelemetry import metrics
 from playwright.async_api import CDPSession, Frame, Page
 from websockets.exceptions import ConnectionClosedError, ConnectionClosedOK
 
-from skyvern.exceptions import BlockedNavigationDestination, InvalidUrl, UnresolvableNavigationHost
+from skyvern.exceptions import (
+    BlockedNavigationDestination,
+    FailedToNavigateToUrl,
+    InvalidUrl,
+    UnresolvableNavigationHost,
+)
 from skyvern.forge import app
 from skyvern.forge.sdk.routes.routers import base_router, legacy_base_router
-from skyvern.forge.sdk.routes.streaming.auth import auth, credentials_from_websocket, require_client_id
+from skyvern.forge.sdk.routes.streaming.auth import (
+    auth,
+    browser_embed_open,
+    browser_embed_pass,
+    credentials_from_websocket,
+    require_client_id,
+)
+from skyvern.forge.sdk.routes.streaming.page_moves import (
+    HistoryLoadWatch,
+    finish_history_move,
+    is_navigation_target_loss,
+    open_address,
+    settle_landings,
+    start_history_move,
+)
 from skyvern.forge.sdk.routes.streaming.payload_limits import MAX_CLIPBOARD_PASTE_BYTES
 from skyvern.forge.sdk.routes.streaming.screencast import (
     _resolve_working_page,
     release_browser_state,
     wait_for_browser_state,
+    wait_for_lost_connection,
 )
 from skyvern.forge.sdk.schemas.persistent_browser_sessions import is_final_status
 from skyvern.forge.sdk.services.request_principal import RequestPrincipal, get_request_principal
-from skyvern.forge.sdk.services.stream_embed_token import EmbedPolicy, is_browsing_host_allowed
+from skyvern.forge.sdk.services.stream_embed_token import EmbedPolicy, combined_embed_policy, is_browsing_host_allowed
 from skyvern.forge.sdk.streaming.registries import (
     ChannelKey,
     add_cdp_input_channel,
@@ -48,9 +68,9 @@ from skyvern.forge.sdk.streaming.user_control import mark_user_control, release_
 from skyvern.forge.sdk.workflow.models.workflow import WorkflowRunStatus
 from skyvern.utils.contained_effects import contained_effect
 from skyvern.utils.url_validators import prepend_scheme_and_validate_url
-from skyvern.webeye.browser_errors import is_context_lost_message, is_target_closed_message
+from skyvern.webeye.browser_driver_errors import DRIVER_TIMEOUT_ERROR_TYPES
+from skyvern.webeye.browser_errors import is_context_lost_message
 from skyvern.webeye.browser_state import BrowserState
-from skyvern.webeye.navigation import revalidate_redirect_chain, validate_navigation_destination
 
 LOG = structlog.get_logger()
 
@@ -91,21 +111,15 @@ _MAX_DELTA = 10000
 _MAX_KEY_LEN = 32
 _MAX_CODE_LEN = 32
 _MODIFIER_MASK = 0xF
+_SHIFT_MODIFIER = 8
 # Left, right and middle, as Input.dispatchMouseEvent numbers them.
 _MOUSE_BUTTONS_MASK = 0b111
 _MAX_VK_CODE = 0xFE
 # Matches the length Skyvern's own InvalidUrl exception documents as its supported max.
 _MAX_URL_LEN = 2083
 ACTIVE_PAGE_INPUT_REFRESH_INTERVAL = 0.5
-_NAVIGATION_RESET_TIMEOUT_MS = 5_000
-# Also ends the wait for a history move whose load never ends.
-_HISTORY_LOAD_WAIT_SECONDS = 30.0
-# A history move that sets no frame of the session loading moved a frame of another process, or nothing.
-_HISTORY_NO_LOAD_SECONDS = 2.0
-_HISTORY_SESSION_CHECK_SECONDS = 1.0
 # The client shows a loading sign from each navigation it sends until this or a navigate-error.
 _NAVIGATE_DONE = {"kind": "navigate-done"}
-_TARGET_CLOSED_ERROR_TYPES = frozenset({"TargetClosedError", "CdpTargetClosedError"})
 _PIPELINED_INPUT_KINDS = frozenset({"mouseEvent", "wheelEvent", "keyEvent", "insertText"})
 _MAX_IN_FLIGHT_INPUT_DISPATCHES = 32
 _MAX_FILE_UPLOAD_BYTES = 30 * 1024 * 1024
@@ -242,6 +256,9 @@ class CdpInputChannel:
     websocket: WebSocket
     run_or_session_id: str
     interactor: t.Literal["agent", "user"] = "agent"
+    # The loop waits for the viewer's next message, so it notices a clean close at once, and a computer that vanished
+    # after the ping timeout.
+    listening: bool = False
     console_enabled: bool = False
     console_authorization: t.Callable[[], t.Awaitable[bool]] | None = None
     principal: RequestPrincipal | None = None
@@ -276,7 +293,7 @@ class ActivePageCdpInputSession:
         self.log_id_value = entity_id
         self.refresh_interval = refresh_interval
         self.cdp_session: CDPSession | None = None
-        self.page: object | None = None
+        self.page: Page | None = None
         self.next_refresh_at = 0.0
         self.page_resolution_failed = False
         self.runs_on_macos: bool | None = None
@@ -287,7 +304,11 @@ class ActivePageCdpInputSession:
         hardware_is_mac = await _hardware_is_mac(self.page)
         if hardware_is_mac is not None:
             self.runs_on_macos = hardware_is_mac
-            LOG.info("CDP input: select gate decided by hardware report", runs_on_macos=hardware_is_mac)
+            LOG.info(
+                "CDP input: select gate decided by hardware report",
+                **{self.log_id_key: self.log_id_value},
+                runs_on_macos=hardware_is_mac,
+            )
             return hardware_is_mac
         user_agent_is_mac = await _user_agent_is_mac(cdp_session)
         LOG.info("CDP input: select gate decided by user agent", runs_on_macos=user_agent_is_mac)
@@ -335,13 +356,15 @@ class ActivePageCdpInputSession:
         if self.cdp_session is None:
             self.page = None
             return
-        session = self.cdp_session
+        session, page = self.cdp_session, self.page
         self.cdp_session = None
         self.page = None
         try:
             await session.detach()
         except Exception:
             pass
+        # The browser has answered only now if a step was under way, and its page may have to be left.
+        await settle_landings(page)
 
 
 async def _close_input_session_and_release_browser_state(
@@ -442,6 +465,10 @@ def _validate_key_event(msg: dict) -> dict | None:
     if isinstance(text, str) and len(text) == 1 and text.isprintable() and event_type == "keyDown":
         result["text"] = text
 
+    # Chrome sends a form, starts a new line and presses a button on the character that Enter types.
+    if key == "Enter" and event_type != "keyUp" and result["modifiers"] in (0, _SHIFT_MODIFIER):
+        result.update(type="keyDown", text="\r")
+
     # Forward `windowsVirtualKeyCode` so CDP can resolve non-printable keys
     # (Backspace, Enter, Arrow*, etc.) to actual editing actions.
     vk = msg.get("windowsVirtualKeyCode")
@@ -520,7 +547,7 @@ async def _find_open_select(
     x: int,
     y: int,
     runs_on_macos: t.Callable[[CDPSession], t.Awaitable[bool]],
-    log_context: dict[str, str],
+    failure_context: t.Callable[[], dict[str, object]],
 ) -> tuple[dict, str] | None:
     found = await cdp_session.send(
         "Runtime.evaluate",
@@ -551,9 +578,22 @@ async def _find_open_select(
         if isinstance(popup, dict):
             return {"kind": "selectPopup", **popup}, object_id
         await asyncio.sleep(_SELECT_OPEN_POLL_SECONDS)
-    LOG.info("CDP input: select list not mirrored", **log_context, reason="list_not_open")
+    LOG.info("CDP input: select list not mirrored", **failure_context(), reason="list_not_open")
     await cdp_session.send("Runtime.releaseObjectGroup", {"objectGroup": _SELECT_POPUP_OBJECT_GROUP})
     return None
+
+
+async def _bring_shared_tab_to_front(cdp_session: CDPSession, page: Page | None) -> bool:
+    # Chrome closes a popup as soon as it opens in a background tab, and the tab in view can be one: after a
+    # reconnect, or when a page opened it behind another.
+    if page is None or len(page.context.pages) < 2:
+        return False
+    try:
+        await cdp_session.send("Page.bringToFront")
+    except Exception:
+        LOG.debug("CDP input: could not bring the tab to the front", exc_info=True)
+        return False
+    return True
 
 
 async def _press_key(cdp_session: CDPSession, key: str, virtual_key_code: int) -> None:
@@ -654,6 +694,12 @@ async def _close_ws_safely(websocket: WebSocket, code: int, reason: str = "") ->
         pass
 
 
+async def _close_on_lost_connection(websocket: WebSocket, browser_state: BrowserState, browser_session_id: str) -> None:
+    await wait_for_lost_connection(browser_state, browser_session_id)
+    # Not a final code: the viewer redials, and its new channel gets a new browser connection.
+    await _close_ws_safely(websocket, 1011, "browser-connection-lost")
+
+
 async def _stream_reauthorization_applies(principal: RequestPrincipal | None, organization_id: str) -> bool:
     return await app.AGENT_FUNCTION.browser_session_stream_enforcement_monitor_required(
         principal, organization_id
@@ -748,22 +794,6 @@ def _validate_cdp_dispatch(
     return None
 
 
-async def _reset_page_after_navigation_failure(
-    page: object,
-    log_id_key: str,
-    log_id_value: str,
-) -> None:
-    try:
-        await page.goto("about:blank", timeout=_NAVIGATION_RESET_TIMEOUT_MS)  # type: ignore[attr-defined]
-    except Exception:
-        LOG.exception("CDP input: failed to reset page after navigation failure", **{log_id_key: log_id_value})
-        raise
-
-
-def _is_navigation_target_loss(error: BaseException) -> bool:
-    return type(error).__name__ in _TARGET_CLOSED_ERROR_TYPES or is_target_closed_message(str(error))
-
-
 async def _dispatch_navigate_event(
     page: object,
     msg: dict,
@@ -789,17 +819,18 @@ async def _dispatch_navigate_event(
 
     # Python and Chromium can find different hosts in a URL with a backslash or userinfo, so refuse those.
     parts = urlsplit(url)
-    if allowed_browsing_hosts and (
-        "\\" in url or "@" in parts.netloc or not is_browsing_host_allowed(parts.hostname, allowed_browsing_hosts)
-    ):
-        LOG.info("CDP input: navigate refused by embed policy", **{log_id_key: log_id_value})
-        await websocket.send_json({"kind": "navigate-error", "reason": "blocked"})
-        return
+    if allowed_browsing_hosts:
+        refusal = {"kind": "navigate-error", "reason": "blocked"}
+        off_policy = not is_browsing_host_allowed(parts.hostname, allowed_browsing_hosts)
+        if off_policy:
+            refusal["host"] = parts.hostname or ""
+        if off_policy or "\\" in url or "@" in parts.netloc:
+            LOG.info("CDP input: navigate refused by embed policy", **{log_id_key: log_id_value})
+            await websocket.send_json(refusal)
+            return
 
     try:
-        # Fail closed before any request reaches the remote browser -- the same choke point
-        # every real page.goto in the codebase funnels through (see navigate_with_retry).
-        await asyncio.to_thread(validate_navigation_destination, url)
+        await open_address(page, url)  # type: ignore[arg-type]
     except UnresolvableNavigationHost as error:
         # The guard refuses a host it cannot resolve, but the target having no address record is
         # the target's state, not a policy refusal: report it as a failed navigation, and keep the
@@ -811,37 +842,13 @@ async def _dispatch_navigate_event(
         LOG.info("CDP input: navigate blocked", **{log_id_key: log_id_value}, reason=error.reason)
         await websocket.send_json({"kind": "navigate-error", "reason": "blocked"})
         return
-
-    try:
-        response = await page.goto(url)  # type: ignore[attr-defined]
-    except Exception as error:
-        if _is_navigation_target_loss(error):
-            raise
+    except FailedToNavigateToUrl as error:
         LOG.warning(
             "CDP input: navigation failed",
             **{log_id_key: log_id_value},
-            error_type=type(error).__name__,
+            error_type=type(error.__cause__).__name__,
         )
-        # A timeout does not cancel Chrome's in-flight navigation. Supersede it before preserving
-        # input so a late redirect cannot commit after a one-time page.url validation.
-        await _reset_page_after_navigation_failure(page, log_id_key, log_id_value)
         await websocket.send_json({"kind": "navigate-error", "reason": "failed"})
-        return
-
-    try:
-        # page.goto follows redirects at the network layer, so a validated public entry point
-        # can still land on an internal host -- re-check the followed chain (SKY-13112 pattern).
-        await revalidate_redirect_chain(response, validate_navigation_destination)
-    # The browser already fetched every hop here, so a hop our resolver cannot answer for is a
-    # split-horizon view of a live host rather than a dead one: refused on the same terms.
-    except (BlockedNavigationDestination, UnresolvableNavigationHost) as error:
-        LOG.info(
-            "CDP input: navigate blocked via redirect",
-            **{log_id_key: log_id_value},
-            reason=error.error_message,
-        )
-        await _reset_page_after_navigation_failure(page, log_id_key, log_id_value)
-        await websocket.send_json({"kind": "navigate-error", "reason": "blocked"})
         return
 
     await websocket.send_json(_NAVIGATE_DONE)
@@ -850,210 +857,73 @@ async def _dispatch_navigate_event(
 _HISTORY_EVENT_OFFSETS = {"goBackEvent": -1, "goForwardEvent": 1, "reloadEvent": 0}
 
 
-class _HistoryLoadWatch:
-    """Tells when a back, forward or reload ends. Create it before the command so no page event is missed."""
+async def _send_history_error(
+    error: FailedToNavigateToUrl,
+    kind: str,
+    log_id_key: str,
+    log_id_value: str,
+    websocket: WebSocket,
+) -> None:
+    LOG.info(
+        "CDP input: history navigation refused",
+        **{log_id_key: log_id_value},
+        kind=kind,
+        reason=error.error_message,
+    )
+    # An entry whose host no longer has an address record is a dead target, not a policy refusal,
+    # and neither one may close the channel: the user still has the rest of their history.
+    blocked = isinstance(error, BlockedNavigationDestination)
+    await websocket.send_json({"kind": "navigate-error", "reason": "blocked" if blocked else "failed"})
 
-    def __init__(self, cdp_session: CDPSession, main_frame_id: str | None) -> None:
-        self._cdp_session = cdp_session
-        self._main_frame_id = main_frame_id
-        self._new_document = False
-        self._main_frame_moves = False
-        self._main_frame_loading = False
-        self._inner_frames_loading: set[str] = set()
-        self._inner_frame_loaded = False
-        self._command_answered = False
-        self.saw_a_frame_move = False
-        self.ended: asyncio.Future[None] = asyncio.get_running_loop().create_future()
-        self._listeners = (
-            ("Page.frameStartedNavigating", self._on_move_start),
-            ("Page.frameStartedLoading", self._on_loading_start),
-            ("Page.frameStoppedLoading", self._on_loading_stop),
-            ("Page.frameNavigated", self._on_frame_navigated),
-            ("Page.navigatedWithinDocument", self._on_same_document_move),
-            ("Page.loadEventFired", self._on_load),
+
+async def _report_history_load_end(
+    watch: HistoryLoadWatch,
+    kind: str,
+    log_id_key: str,
+    log_id_value: str,
+    websocket: WebSocket,
+) -> None:
+    try:
+        await finish_history_move(watch)
+    except FailedToNavigateToUrl as error:
+        with contextlib.suppress(Exception):
+            await _send_history_error(error, kind, log_id_key, log_id_value, websocket)
+    except Exception:
+        LOG.warning(
+            "CDP input: failed to finish history navigation; closing input channel",
+            **{log_id_key: log_id_value},
+            kind=kind,
+            exc_info=True,
         )
-        for event, listener in self._listeners:
-            cdp_session.on(event, listener)
-
-    def close(self) -> None:
-        for event, listener in self._listeners:
-            with contextlib.suppress(Exception):
-                self._cdp_session.remove_listener(event, listener)
-
-    def _end(self) -> None:
-        if not self.ended.done():
-            self.ended.set_result(None)
-
-    def _is_main_frame(self, frame_id: object) -> bool:
-        return self._main_frame_id is None or frame_id == self._main_frame_id
-
-    def command_answered(self) -> None:
-        # The browser names the frame that a move sets loading before it answers the command. Only from here can
-        # an inner frame that is done mean that the move was inside that frame.
-        self._command_answered = True
-        self._end_if_only_inner_frames_moved()
-
-    async def session_answers(self) -> bool:
-        """False once the session is closed, as when the input moved to another tab: no page event comes then."""
-        try:
-            await asyncio.wait_for(
-                self._cdp_session.send("Page.getNavigationHistory", {}), _HISTORY_SESSION_CHECK_SECONDS
-            )
-        except TimeoutError:
-            return True
-        except Exception:
-            return False
-        return True
-
-    def _end_if_only_inner_frames_moved(self) -> None:
-        if (
-            self._command_answered
-            and self._inner_frame_loaded
-            and not self._inner_frames_loading
-            and not self._main_frame_moves
-        ):
-            self._end()
-
-    def _on_move_start(self, params: dict) -> None:
-        frame_id = params.get("frameId")
-        self.saw_a_frame_move = True
-        if self._is_main_frame(frame_id):
-            self._main_frame_moves = True
-        elif isinstance(frame_id, str):
-            self._inner_frames_loading.add(frame_id)
-
-    def _on_loading_start(self, params: dict) -> None:
-        self._on_move_start(params)
-        if self._is_main_frame(params.get("frameId")):
-            self._main_frame_loading = True
-
-    def _on_loading_stop(self, params: dict) -> None:
-        frame_id = params.get("frameId")
-        if self._is_main_frame(frame_id):
-            # A load that ends with no new document got no page, as with a download or an answer with no content.
-            if self._main_frame_loading and not self._new_document:
-                self._end()
-        elif frame_id in self._inner_frames_loading:
-            self._inner_frames_loading.discard(frame_id)
-            self._inner_frame_loaded = True
-            self._end_if_only_inner_frames_moved()
-
-    def _on_frame_navigated(self, params: dict) -> None:
-        frame = params.get("frame")
-        if not isinstance(frame, dict) or frame.get("parentId"):
-            return
-        self.saw_a_frame_move = True
-        self._main_frame_moves = True
-        if params.get("type") == "BackForwardCacheRestore":
-            # A page that comes back whole from the back/forward cache fires no load event.
-            self._end()
-        else:
-            self._new_document = True
-
-    def _on_same_document_move(self, params: dict) -> None:
-        # An inner frame of the page being left can change its own address while the main document still loads.
-        if self._main_frame_id is not None and params.get("frameId") != self._main_frame_id:
-            return
-        # A move between two entries of one document loads nothing. After a new document it is the page's own
-        # history call, and the load event is still to come.
-        if not self._new_document:
-            self._end()
-
-    def _on_load(self, params: dict) -> None:
-        # Before the new document this can only be the load event of the page being left.
-        if self._new_document:
-            self._end()
-
-
-async def _main_frame_id(cdp_session: CDPSession) -> str | None:
-    frame_tree = await cdp_session.send("Page.getFrameTree", {})
-    try:
-        frame_id = frame_tree["frameTree"]["frame"]["id"]
-    except (KeyError, TypeError):
-        return None
-    return frame_id if isinstance(frame_id, str) else None
-
-
-async def _report_history_load_end(watch: _HistoryLoadWatch, websocket: WebSocket) -> None:
-    loop = asyncio.get_running_loop()
-    started_at = loop.time()
-    try:
-        while not watch.ended.done():
-            waited = loop.time() - started_at
-            if waited >= _HISTORY_LOAD_WAIT_SECONDS or (
-                waited >= _HISTORY_NO_LOAD_SECONDS and not watch.saw_a_frame_move
-            ):
-                break
-            await asyncio.wait({watch.ended}, timeout=_HISTORY_SESSION_CHECK_SECONDS)
-            if not watch.ended.done() and not await watch.session_answers():
-                break
-    finally:
-        watch.close()
-    with contextlib.suppress(Exception):
-        await websocket.send_json(_NAVIGATE_DONE)
+        await _close_ws_safely(websocket, code=4411, reason="dispatch_failed")
+    else:
+        with contextlib.suppress(Exception):
+            await websocket.send_json(_NAVIGATE_DONE)
 
 
 async def _dispatch_history_event(
     cdp_session: CDPSession,
+    page: object,
     kind: str,
     log_id_key: str,
     log_id_value: str,
     websocket: WebSocket,
 ) -> asyncio.Task[None] | None:
     """Returns the task that reports the end of the load; the caller keeps it until it is done."""
-    history = await cdp_session.send("Page.getNavigationHistory", {})
-    entries = history.get("entries") or [] if isinstance(history, dict) else []
-    current_index = history.get("currentIndex") if isinstance(history, dict) else None
-    if not isinstance(current_index, int):
-        await websocket.send_json(_NAVIGATE_DONE)
+    try:
+        watch = await start_history_move(cdp_session, page, _HISTORY_EVENT_OFFSETS[kind])  # type: ignore[arg-type]
+    except FailedToNavigateToUrl as error:
+        await _send_history_error(error, kind, log_id_key, log_id_value, websocket)
         return None
 
-    target_index = current_index + _HISTORY_EVENT_OFFSETS[kind]
-    if not 0 <= target_index < len(entries):
+    if watch is None:
         # Nothing in that direction. A real browser greys the button out rather than erroring,
         # and the frontend mirrors that from canGoBack/canGoForward.
         await websocket.send_json(_NAVIGATE_DONE)
         return None
 
-    entry = entries[target_index]
-    url = entry.get("url")
-    entry_id = entry.get("id")
-    if not isinstance(url, str) or not isinstance(entry_id, int):
-        await websocket.send_json(_NAVIGATE_DONE)
-        return None
-
-    try:
-        # A destination blocked mid-redirect leaves its entry in the back stack -- the navigate
-        # guard resets the page, not the history -- so replaying an entry unvalidated would
-        # reopen exactly the SSRF that _dispatch_navigate_event closes.
-        await asyncio.to_thread(validate_navigation_destination, url)
-    # An entry whose host no longer has an address record is a dead target, not a policy refusal,
-    # and neither one may close the channel: the user still has the rest of their history.
-    except (BlockedNavigationDestination, UnresolvableNavigationHost) as error:
-        dead_target = isinstance(error, UnresolvableNavigationHost)
-        LOG.info(
-            "CDP input: history navigation refused",
-            **{log_id_key: log_id_value},
-            kind=kind,
-            reason=error.error_message,
-        )
-        await websocket.send_json({"kind": "navigate-error", "reason": "failed" if dead_target else "blocked"})
-        return None
-
-    watch = _HistoryLoadWatch(cdp_session, await _main_frame_id(cdp_session))
-    try:
-        # A CDP session gets page events only after it turns the Page domain on.
-        await cdp_session.send("Page.enable", {})
-        if kind == "reloadEvent":
-            await cdp_session.send("Page.reload", {})
-        else:
-            await cdp_session.send("Page.navigateToHistoryEntry", {"entryId": entry_id})
-    except BaseException:
-        watch.close()
-        raise
-    watch.command_answered()
     # Off the receive loop: unlike a typed address, the user keeps the page while it loads.
-    return asyncio.create_task(_report_history_load_end(watch, websocket))
+    return asyncio.create_task(_report_history_load_end(watch, kind, log_id_key, log_id_value, websocket))
 
 
 async def _dispatch_file_upload_event(page: object, msg: dict, websocket: WebSocket) -> None:
@@ -1177,7 +1047,7 @@ async def _evaluate_console_expression(cdp_session: CDPSession, expression: str)
     except TimeoutError:
         return "timeout", f"No result after {_CONSOLE_EVALUATE_TIMEOUT_MS // 1000} seconds."
     except Exception as error:
-        if _is_navigation_target_loss(error) or is_context_lost_message(str(error)):
+        if is_navigation_target_loss(error) or is_context_lost_message(str(error)):
             return "navigated", "The page navigated before the code finished."
         # Chrome reports a script it stopped at `timeout` as a bare protocol "Internal error".
         if time.monotonic() - started >= _CONSOLE_EVALUATE_TIMEOUT_MS / 1000:
@@ -1285,7 +1155,7 @@ async def _dispatch_event(
         return None
 
     if kind in _HISTORY_EVENT_OFFSETS:
-        return await _dispatch_history_event(cdp_session, kind, log_id_key, log_id_value, websocket)
+        return await _dispatch_history_event(cdp_session, page, kind, log_id_key, log_id_value, websocket)
 
     dispatch = _validate_cdp_dispatch(kind, msg, log_id_key, log_id_value)
     if dispatch is None:
@@ -1384,7 +1254,7 @@ async def _run_input_loop(
     dropped_log_count = 0
     no_active_page_log_count = 0
     dispatch_semaphore = asyncio.Semaphore(_MAX_IN_FLIGHT_INPUT_DISPATCHES)
-    dispatch_tasks: set[asyncio.Task[None]] = set()
+    dispatch_tasks: set[asyncio.Task[None] | asyncio.Task[bool]] = set()
     copy_task: asyncio.Task[None] | None = None
     dispatch_failure_close_started = False
     control_holder = uuid.uuid4().hex
@@ -1400,12 +1270,20 @@ async def _run_input_loop(
         open_select = None
         await _close_select_popup(select_session, object_id, index, log_id_key, log_id_value)
 
-    async def watch_for_select_popup(cdp_session: CDPSession, x: int, y: int) -> None:
+    async def watch_for_select_popup(cdp_session: CDPSession, x: int, y: int, front_task: asyncio.Task[bool]) -> None:
         nonlocal open_select
+
+        def failure_context() -> dict[str, object]:
+            page = input_session.page
+            return {
+                log_id_key: log_id_value,
+                "open_tabs": len(page.context.pages) if page is not None else None,
+                # Playwright's focus emulation makes document.visibilityState "visible" even in a background tab.
+                "brought_to_front": front_task.done() and front_task.result(),
+            }
+
         try:
-            opened = await _find_open_select(
-                cdp_session, x, y, input_session.browser_runs_on_macos, {log_id_key: log_id_value}
-            )
+            opened = await _find_open_select(cdp_session, x, y, input_session.browser_runs_on_macos, failure_context)
         except Exception:
             LOG.debug("CDP input: select lookup failed", **{log_id_key: log_id_value}, exc_info=True)
             return
@@ -1415,6 +1293,7 @@ async def _run_input_loop(
         open_select = (cdp_session, object_id)
         with contextlib.suppress(Exception):
             await websocket.send_json(popup)
+            LOG.info("CDP input: select list mirrored", **{log_id_key: log_id_value})
 
     async def dispatch_pipelined_event(
         cdp_session: CDPSession,
@@ -1433,7 +1312,7 @@ async def _run_input_loop(
             finally:
                 _input_dispatch_seconds.record(time.monotonic() - dispatch_started, attributes)
         except Exception as error:
-            if _is_navigation_target_loss(error):
+            if is_navigation_target_loss(error):
                 LOG.debug(
                     "CDP input: dropped event for detached pipelined session",
                     **{log_id_key: log_id_value},
@@ -1520,10 +1399,13 @@ async def _run_input_loop(
 
     try:
         while True:
+            channel.listening = True
             try:
                 raw = await websocket.receive_text()
             except WebSocketDisconnect:
                 break
+            finally:
+                channel.listening = False
             received_at = time.monotonic()
 
             try:
@@ -1625,6 +1507,9 @@ async def _run_input_loop(
                     # Scheduled ahead of the mouse event so its command is written first on the same session.
                     guard_step = None
                     if validated["type"] == "mousePressed":
+                        front_task = asyncio.create_task(_bring_shared_tab_to_front(cdp_session, input_session.page))
+                        dispatch_tasks.add(front_task)
+                        front_task.add_done_callback(dispatch_tasks.discard)
                         guard_step = drag_guard.press(cdp_session)
                     elif validated["type"] == "mouseReleased":
                         guard_step = drag_guard.release(cdp_session, validated["x"], validated["y"])
@@ -1643,7 +1528,7 @@ async def _run_input_loop(
                     if select_watch is not None:
                         select_watch.cancel()
                     select_watch = asyncio.create_task(
-                        watch_for_select_popup(cdp_session, validated["x"], validated["y"])
+                        watch_for_select_popup(cdp_session, validated["x"], validated["y"], front_task)
                     )
                     dispatch_tasks.add(select_watch)
                     select_watch.add_done_callback(dispatch_tasks.discard)
@@ -1679,8 +1564,8 @@ async def _run_input_loop(
             _input_dispatch_seconds.record(time.monotonic() - dispatch_started, attributes)
     finally:
         pending_tasks = tuple(dispatch_tasks)
-        for task in pending_tasks:
-            task.cancel()
+        for pending_task in pending_tasks:
+            pending_task.cancel()
         if pending_tasks:
             await asyncio.gather(*pending_tasks, return_exceptions=True)
         # A list left open when the viewer goes away would stay open for the agent and other viewers.
@@ -1700,6 +1585,7 @@ async def _install_embed_browsing_guard(
     allowed_hosts: list[str],
     browser_session_id: str,
     on_breach: t.Callable[[], t.Awaitable[None]],
+    on_left: t.Callable[[str], t.Awaitable[None]],
 ) -> t.Callable[[], t.Awaitable[None]]:
     """Keep top-level pages on hosts inside the embed policy for as long as this input channel is open."""
     context = browser_state.browser_context
@@ -1710,25 +1596,34 @@ async def _install_embed_browsing_guard(
         parts = urlsplit(url)
         return parts.scheme in ("http", "https") and not is_browsing_host_allowed(parts.hostname, allowed_hosts)
 
-    async def leave(page: Page) -> bool:
+    async def leave(page: Page, url: str) -> bool:
         LOG.info("CDP input: embed page left an off-policy host", browser_session_id=browser_session_id)
         try:
-            await page.goto("about:blank")
-            return True
+            # Chromium sometimes blanks a new tab without telling Playwright, and page.url stays. A second try helps.
+            with contextlib.suppress(*DRIVER_TIMEOUT_ERROR_TYPES):
+                await page.goto("about:blank", timeout=2000)
+            if off_policy(page.url):
+                await page.goto("about:blank")
         except Exception:
             if page.is_closed():
                 return True
-            LOG.warning(
-                "CDP input: could not move an embed page off an off-policy host",
-                browser_session_id=browser_session_id,
-                exc_info=True,
-            )
-            return False
+            # A late first try can land during the second one, and the driver calls that an error.
+            if off_policy(page.url):
+                LOG.warning(
+                    "CDP input: could not move an embed page off an off-policy host",
+                    browser_session_id=browser_session_id,
+                    exc_info=True,
+                )
+                return False
+        # A viewer who reads no messages must not hold up the check of the other tabs.
+        with contextlib.suppress(Exception):
+            await asyncio.wait_for(on_left(urlsplit(url).hostname or ""), 1)
+        return True
 
     # This is an observer connection, so it must not arm request interception on a browser a run is driving;
     # committed top-level navigations are checked instead.
     async def on_frame_navigated(frame: Frame) -> None:
-        if frame.parent_frame is None and off_policy(frame.url) and not await leave(frame.page):
+        if frame.parent_frame is None and off_policy(frame.url) and not await leave(frame.page, frame.url):
             await on_breach()
 
     watched: list[Page] = []
@@ -1741,7 +1636,7 @@ async def _install_embed_browsing_guard(
     # The context's page event fires after a new tab's first navigation has committed.
     async def on_page(page: Page) -> None:
         watch(page)
-        if off_policy(page.url) and not await leave(page):
+        if off_policy(page.url) and not await leave(page, page.url):
             await on_breach()
 
     async def remove() -> None:
@@ -1755,7 +1650,7 @@ async def _install_embed_browsing_guard(
         context.on("page", on_page)
         for page in list(context.pages):
             watch(page)
-            if off_policy(page.url) and not await leave(page):
+            if off_policy(page.url) and not await leave(page, page.url):
                 raise RuntimeError("an open tab could not be moved off an off-policy host")
     except BaseException:
         await asyncio.shield(remove())
@@ -1993,15 +1888,22 @@ async def cdp_input_browser_session_stream(
     browser_session_id: str,
     client_id: str | None = None,
 ) -> None:
-    organization_id = await auth(
-        websocket=websocket,
-        folder_action="workflow_run.execute",
-        folder_resource={"browser_session_id": browser_session_id},
-        allow_embed=True,
-        browser_session_id=browser_session_id,
-    )
-    if organization_id is None:
-        return
+    credentials = credentials_from_websocket(websocket)
+    stored = browser_embed_pass(credentials, browser_session_id)
+    if stored is not None:
+        await websocket.accept(subprotocol=credentials.subprotocol)
+        organization_id = stored.organization_id
+    else:
+        authenticated_org = await auth(
+            websocket=websocket,
+            folder_action="workflow_run.execute",
+            folder_resource={"browser_session_id": browser_session_id},
+            allow_embed=True,
+            browser_session_id=browser_session_id,
+        )
+        if authenticated_org is None:
+            return
+        organization_id = authenticated_org
 
     if not require_client_id(client_id, browser_session_id=browser_session_id):
         await _close_ws_safely(websocket, 1002)
@@ -2009,19 +1911,30 @@ async def cdp_input_browser_session_stream(
     assert client_id is not None
 
     principal = get_request_principal()
-    embedded = credentials_from_websocket(websocket).embed_token is not None
+    embedded = credentials.embed_token is not None
     embed_policy: EmbedPolicy | None = None
     try:
-        if not await app.AGENT_FUNCTION.authorize_browser_session_stream(
-            principal, organization_id, browser_session_id
-        ):
-            await _close_ws_safely(websocket, 4403, "browser-session-access-denied")
-            return
-        if embedded:
-            embed_policy = await app.DATABASE.browser_sessions.get_embed_policy(organization_id)
-        reauthorization_required = await app.AGENT_FUNCTION.browser_session_stream_reauthorization_required(
-            principal, organization_id
-        )
+        if stored is not None:
+            policy = await app.DATABASE.browser_embeds.stream_policy(stored)
+            if policy is not None:
+                embed_policy = combined_embed_policy(
+                    await app.DATABASE.browser_sessions.get_embed_policy(organization_id), policy
+                )
+            if embed_policy is None:
+                await _close_ws_safely(websocket, 4403, "browser-session-access-denied")
+                return
+            reauthorization_required = True
+        else:
+            if not await app.AGENT_FUNCTION.authorize_browser_session_stream(
+                principal, organization_id, browser_session_id
+            ):
+                await _close_ws_safely(websocket, 4403, "browser-session-access-denied")
+                return
+            if embedded:
+                embed_policy = await app.DATABASE.browser_sessions.get_embed_policy(organization_id)
+            reauthorization_required = await app.AGENT_FUNCTION.browser_session_stream_reauthorization_required(
+                principal, organization_id
+            )
         monitor_hook = getattr(app.AGENT_FUNCTION, "browser_session_stream_enforcement_monitor_required", None)
         monitor_required = (
             not reauthorization_required and monitor_hook is not None and await monitor_hook(principal, organization_id)
@@ -2046,12 +1959,14 @@ async def cdp_input_browser_session_stream(
 
     input_session: ActivePageCdpInputSession | None = None
     browser_state: BrowserState | None = None
-    reauthorization_task: asyncio.Task[None] | None = None
+    side_tasks: list[asyncio.Task[None]] = []
     remove_browsing_guard: t.Callable[[], t.Awaitable[None]] | None = None
     try:
         if reauthorization_required or monitor_required:
 
             async def reauthorize_current_session() -> bool:
+                if stored is not None:
+                    return await browser_embed_open(stored, connected=channel.listening)
                 return await app.AGENT_FUNCTION.reauthorize_browser_session_stream(
                     principal, organization_id, browser_session_id
                 )
@@ -2061,12 +1976,14 @@ async def cdp_input_browser_session_stream(
                     principal, organization_id
                 )
 
-            reauthorization_task = asyncio.create_task(
-                _reauthorize_stream_periodically(
-                    websocket,
-                    reauthorize_current_session,
-                    {"browser_session_id": browser_session_id},
-                    should_reauthorize=should_reauthorize if monitor_required else None,
+            side_tasks.append(
+                asyncio.create_task(
+                    _reauthorize_stream_periodically(
+                        websocket,
+                        reauthorize_current_session,
+                        {"browser_session_id": browser_session_id},
+                        should_reauthorize=should_reauthorize if monitor_required else None,
+                    )
                 )
             )
 
@@ -2092,6 +2009,7 @@ async def cdp_input_browser_session_stream(
             LOG.warning("CDP input: timed out waiting for browser state", browser_session_id=browser_session_id)
             await websocket.close(code=4408, reason="browser_state_timeout")
             return
+        side_tasks.append(asyncio.create_task(_close_on_lost_connection(websocket, browser_state, browser_session_id)))
 
         input_session = ActivePageCdpInputSession(
             browser_state, browser_session_id, "browser_session", organization_id=organization_id
@@ -2102,12 +2020,17 @@ async def cdp_input_browser_session_stream(
             return
 
         if embed_policy is not None and embed_policy.allowed_browsing_hosts:
+
+            async def on_left(host: str) -> None:
+                await websocket.send_json({"kind": "host-blocked", "host": host})
+
             try:
                 remove_browsing_guard = await _install_embed_browsing_guard(
                     browser_state,
                     embed_policy.allowed_browsing_hosts,
                     browser_session_id,
                     lambda: _close_ws_safely(websocket, 1011, "embed-policy-unavailable"),
+                    on_left,
                 )
             except Exception:
                 LOG.warning(
@@ -2151,13 +2074,12 @@ async def cdp_input_browser_session_stream(
         LOG.warning("CDP input: unexpected error", browser_session_id=browser_session_id, exc_info=True)
     finally:
         try:
-            if reauthorization_task is not None:
-                reauthorization_task.cancel()
+            for task in side_tasks:
+                task.cancel()
             if remove_browsing_guard is not None:
                 # Shielded: the guard covers the whole browser context, so a cancelled handler must not leave it installed.
                 await asyncio.shield(remove_browsing_guard())
-            if reauthorization_task is not None:
-                await asyncio.gather(reauthorization_task, return_exceptions=True)
+            await asyncio.gather(*side_tasks, return_exceptions=True)
         finally:
             await _close_input_session_and_release_browser_state(
                 input_session, browser_state, "browser_session", browser_session_id

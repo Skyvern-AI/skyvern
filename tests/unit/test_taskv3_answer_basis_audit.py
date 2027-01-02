@@ -11,6 +11,8 @@ from skyvern.forge.taskv3.loop import (
     TARGET_KIND_DATA_KEY,
     TARGET_LABEL_DATA_KEY,
     TARGET_LABEL_IS_PLACEHOLDER_DATA_KEY,
+    TARGET_QUESTION_DATA_KEY,
+    TargetQuestion,
     ToolRefusal,
     ToolResult,
     ToolSpec,
@@ -29,7 +31,7 @@ class _Audit:
         self.seen.append(answers)
         if self.fail:
             raise TimeoutError
-        return [a for a in answers if a.value in self.flag]
+        return [a for a in answers if a.value in self.flag and not a.no_question]
 
 
 # What each ref resolves to, and whether it is a row of an open list.
@@ -41,12 +43,25 @@ async def _address(args: dict[str, Any]) -> tuple[str, bool]:
     return _REFS.get(selector, (selector, False))
 
 
-async def _answer(args: dict[str, Any]) -> tuple[str, str, str, bool]:
+def _target(args: dict[str, Any], default_label: str = "") -> dict[str, Any]:
+    data = {
+        TARGET_LABEL_DATA_KEY: args.get("_label", default_label),
+        TARGET_KIND_DATA_KEY: args.get("_kind", "textbox"),
+    }
+    if args.get("_placeholder"):
+        data[TARGET_LABEL_IS_PLACEHOLDER_DATA_KEY] = True
+    if "_question" in args:
+        data[TARGET_QUESTION_DATA_KEY] = args["_question"]
+    return data
+
+
+async def _answer(args: dict[str, Any]) -> tuple[str, dict[str, Any]]:
     # What the field reads as before the call acts; `_probed` stands in for a probe that resolves elsewhere or fails.
     if args.get("_probed") == "":
-        return "", "", "", False
-    selector, label = str(args.get("_probed", args.get("selector"))), str(args.get("_label", ""))
-    return selector, label, args.get("_kind", "textbox"), bool(args.get("_placeholder"))
+        return "", {}
+    if "_probed_question" in args:
+        args = {**args, "_question": args["_probed_question"]}
+    return str(args.get("_probed", args.get("selector"))), _target(args)
 
 
 def _tools(dispatched: list[tuple[str, dict[str, Any]]]) -> list[ToolSpec]:
@@ -60,17 +75,14 @@ def _tools(dispatched: list[tuple[str, dict[str, Any]]]) -> list[ToolSpec]:
                 return ToolResult("ok", f"clicked {sel}", {PICKED_OPTION_DATA_KEY: args["_row"]})
             if name == "click" and sel.startswith("#q"):
                 # A question's opener: its menu opens.
-                data = {TARGET_LABEL_DATA_KEY: args.get("_label", DEBARMENT), "menu_note": "listed"}
+                data = {**_target(args, DEBARMENT), "menu_note": "listed"}
                 return ToolResult("ok", f"clicked {sel}", data)
-            label = args.get("_label", "")
+            data = _target(args)
             if name == "select_combobox" and args.get("_no_match"):
                 content = f"opened {sel} but no option matched {args['value']!r}"
-                return ToolResult("error", content, {TARGET_LABEL_DATA_KEY: label}, error_class="list_no_match")
-            data = {TARGET_LABEL_DATA_KEY: label, TARGET_KIND_DATA_KEY: "textbox"}
+                return ToolResult("error", content, data, error_class="list_no_match")
             if "_shown" in args:
                 data[PICKED_OPTION_DATA_KEY] = args["_shown"]
-            if args.get("_placeholder"):
-                data[TARGET_LABEL_IS_PLACEHOLDER_DATA_KEY] = True
             return ToolResult("ok", f"{name} done", data)
 
         probe = _answer if name == "type" else None
@@ -144,18 +156,79 @@ async def test_a_click_let_through_as_a_repair_that_picks_nothing_is_logged_as_a
     assert [e["kind"] for e in logs if e["event"] == "taskv3 answer basis hold passed"] == ["bypass"]
 
 
+def _dropdown(asked: str, element: str = "") -> TargetQuestion:
+    return TargetQuestion(f"Select One Required\n{asked}", asked=asked, shared_name=True, element=element)
+
+
+_GENERIC = _dropdown(DEBARMENT)
+_RELOCATE = _dropdown("Can you relocate?")
+_UNREAD = TargetQuestion("Select One Required")
+_AUTHORIZED = _dropdown("Answer both questions.\nAre you legally authorized and willing to work here?", "first")
+
+
+@pytest.mark.parametrize(
+    ("standing", "second_selector", "second", "repaired"),
+    [
+        (
+            _GENERIC,
+            "#q2",
+            _RELOCATE,
+            TargetQuestion(f"No Required {DEBARMENT} Missing", "No Required", f"{DEBARMENT} Missing"),
+        ),
+        (
+            TargetQuestion(f"{DEBARMENT} Pick", DEBARMENT, "Pick"),
+            "#q2",
+            _RELOCATE,
+            TargetQuestion("", DEBARMENT, "Missing"),
+        ),
+        (_GENERIC, "#q1", _RELOCATE, _GENERIC),
+        (_GENERIC, "#q2", _RELOCATE, _UNREAD),
+        (
+            _AUTHORIZED,
+            "#q1",
+            _dropdown("Answer both questions.\nAre you willing to work here?", "second"),
+            _AUTHORIZED,
+        ),
+        (
+            TargetQuestion(f"{DEBARMENT}\nSelect One Required", asked=f"{DEBARMENT}\nSelect One Required", element="a"),
+            "#q2",
+            _RELOCATE,
+            TargetQuestion(f"{DEBARMENT}\nNo Required", asked=f"{DEBARMENT}\nNo Required", element="a"),
+        ),
+    ],
+    ids=[
+        "name_follows_the_answer",
+        "error_text_in_place_of_the_hint",
+        "one_selector_for_both",
+        "question_unread",
+        "similar_questions_with_a_shared_paragraph",
+        "shown_value_changes",
+    ],
+)
 @pytest.mark.asyncio
-async def test_two_fields_with_the_same_label_are_audited_apart() -> None:
+async def test_two_fields_with_the_same_label_are_audited_apart(
+    standing: TargetQuestion, second_selector: str, second: TargetQuestion, repaired: TargetQuestion
+) -> None:
     tools = _tools([])
-    audit = _Audit(flag={"United States"})
+    audit = _Audit(flag={"No"})
     apply_answer_basis_audit(tools, audit)
     select = _by_name(tools, "select_option").handler
-    await select({"selector": "#citizenship-country", "label": "United States", "_label": "Country"})
-    await select({"selector": "#address-country", "label": "Canada", "_label": "Country"})
+    click = _by_name(tools, "click").handler
+    label = standing.name or "Select One Required"
+    await select({"selector": "#q1", "label": "No", "_label": label, "_question": standing})
+    await select({"selector": second_selector, "label": "Yes", "_label": label, "_question": second})
 
     message = await _held(tools, "click", {"selector": "#submit"})
-    assert "'Country' answered 'United States' (field #citizenship-country)" in message
-    assert "Canada" not in message
+    assert [RecordedAnswer(standing.text, "No", shared_name=standing.shared_name)] in audit.seen
+    assert [RecordedAnswer(second.text, "Yes", shared_name=second.shared_name)] in audit.seen
+    assert f"'{' '.join(standing.text.split())}' answered 'No' (field #q1)" in message
+    assert "#q2" not in message
+
+    await click({"selector": "#q1", "_label": "No Required", "_question": repaired})
+    await click({"selector": '[data-tv3-menu="1"]', "_row": "Yes"})
+    assert (await click({"selector": "#submit"})).status == "ok"
+    judged = RecordedAnswer(repaired.text, "Yes", no_question=not repaired.found, shared_name=repaired.shared_name)
+    assert audit.seen[-1] == [judged]
 
 
 @pytest.mark.asyncio
@@ -221,9 +294,9 @@ async def test_an_unarmed_audit_records_nothing_reads_nothing_and_holds_nothing(
     audit = _Audit(flag={"No"})
     probes: list[dict[str, Any]] = []
 
-    async def probe(args: dict[str, Any]) -> tuple[str, str, str, bool]:
+    async def probe(args: dict[str, Any]) -> tuple[str, dict[str, Any]]:
         probes.append(args)
-        return "#q1", DEBARMENT, "textbox", False
+        return "#q1", _target(args, DEBARMENT)
 
     _by_name(tools, "type").answer_probe = probe
     apply_answer_basis_audit(tools, audit, armed=lambda: False)
@@ -422,22 +495,26 @@ async def test_an_answer_typed_with_enter_is_judged_before_the_call_acts() -> No
 
     # The call's own Enter could submit the form, so a flagged answer never reaches the page, and nothing is recorded
     # for a value the field never held.
-    message = await _held(tools, "type", dict(TYPED))
+    first = {**TYPED, "_question": TargetQuestion(WORK_AUTH, name=WORK_AUTH, element="first")}
+    message = await _held(tools, "type", dict(first))
     assert f"'{WORK_AUTH}' with 'No' (field #work-auth; not typed" in message
     assert dispatched == [] and audit.seen == [[RecordedAnswer(WORK_AUTH, "No")]]
     # Retrying the refused answer is not a second chance at the judge.
     audit.flag = set()
-    await _held(tools, "type", dict(TYPED))
+    await _held(tools, "type", dict(first))
     assert dispatched == [] and len(audit.seen) == 1
+    other = {**TYPED, "_question": TargetQuestion(WORK_AUTH, element="second")}
+    await _by_name(tools, "type").handler(dict(other))
+    assert audit.seen[-1] == [RecordedAnswer(WORK_AUTH, "No", no_question=True)]
     audit.flag = {"No"}
     await _by_name(tools, "click").handler({"selector": "#next"})
 
     # A supported answer goes through once, with the call's own arguments, and is not audited a second time.
-    supported = {**TYPED, "text": "Yes"}
+    supported = {**first, "text": "Yes"}
     await _by_name(tools, "type").handler(dict(supported))
     await _by_name(tools, "click").handler({"selector": "#submit"})
-    assert [args for _, args in dispatched] == [{"selector": "#next"}, supported, {"selector": "#submit"}]
-    assert len(audit.seen) == 2
+    assert [args for _, args in dispatched] == [other, {"selector": "#next"}, supported, {"selector": "#submit"}]
+    assert len(audit.seen) == 3
 
 
 @pytest.mark.asyncio
@@ -486,25 +563,37 @@ async def test_an_answer_appended_with_enter_into_an_empty_field_is_judged_befor
     assert dispatched == []
 
 
+@pytest.mark.parametrize(
+    ("args", "judged", "held"),
+    [
+        ({"_probed": ""}, [RecordedAnswer(WORK_AUTH, "No")], True),
+        ({"_probed": "#elsewhere", "text": "Yes"}, [RecordedAnswer(WORK_AUTH, "Yes")] * 2, False),
+        (
+            {"_label": _UNREAD.text, "_probed_question": _UNREAD, "_question": _GENERIC},
+            [
+                RecordedAnswer(_UNREAD.text, "No", no_question=True),
+                RecordedAnswer(_GENERIC.text, "No", shared_name=True),
+            ],
+            True,
+        ),
+    ],
+    ids=["no_target", "different_target", "question_found_by_handler"],
+)
 @pytest.mark.asyncio
-async def test_a_typed_enter_the_probe_cannot_place_is_still_recorded_after_the_call() -> None:
-    # Unread: the call acts as it did before this check, and its answer is recorded from the result and held.
+async def test_a_typed_enter_the_probe_cannot_place_is_still_recorded_after_the_call(
+    args: dict[str, Any], judged: list[RecordedAnswer], held: bool
+) -> None:
     dispatched: list[tuple[str, dict[str, Any]]] = []
     tools = _tools(dispatched)
     audit = _Audit(flag={"No"})
     apply_answer_basis_audit(tools, audit)
-    await _by_name(tools, "type").handler({**TYPED, "_probed": ""})
-    await _held(tools, "click", {"selector": "#submit"})
-    assert [name for name, _ in dispatched] == ["type"] and len(audit.seen) == 1
-
-    # Read as another field: judged before, and recorded again as the field the call reports.
-    dispatched.clear()
-    tools = _tools(dispatched)
-    audit = _Audit(flag={"No"})
-    apply_answer_basis_audit(tools, audit)
-    await _by_name(tools, "type").handler({**TYPED, "_probed": "#elsewhere", "text": "Yes"})
-    await _by_name(tools, "click").handler({"selector": "#submit"})
-    assert [name for name, _ in dispatched] == ["type", "click"] and len(audit.seen) == 2
+    await _by_name(tools, "type").handler({**TYPED, **args})
+    if held:
+        await _held(tools, "click", {"selector": "#submit"})
+    else:
+        await _by_name(tools, "click").handler({"selector": "#submit"})
+    assert [name for name, _ in dispatched] == (["type"] if held else ["type", "click"])
+    assert audit.seen == [[answer] for answer in judged]
 
 
 @pytest.mark.asyncio
@@ -518,10 +607,17 @@ async def test_the_audit_records_what_the_page_shows_and_where_its_question_came
     # A field named only by its placeholder is still audited; the audit is told the name is a placeholder.
     await type_({"selector": "#country", "text": "Canada", "_label": "Country", "_placeholder": True})
     await type_({"selector": "#visa", "text": "No", "_label": "Visa", "_placeholder": True, "press_enter": True})
+    await select({"selector": "#unnamed", "value": "Yes", "_label": ""})
+    question = TargetQuestion("Country What is your nationality?", asked="What is your nationality?")
+    await type_(
+        {"selector": "#nation", "text": "Canadian", "_label": "Country", "_placeholder": True, "_question": question}
+    )
     await _by_name(tools, "click").handler({"selector": "#submit"})
 
     assert audit.seen == [
         [RecordedAnswer(DEBARMENT, "No")],
-        [RecordedAnswer("Country", "Canada", label_is_placeholder=True)],
-        [RecordedAnswer("Visa", "No", label_is_placeholder=True)],
+        [RecordedAnswer("Country", "Canada", label_is_placeholder=True, no_question=True)],
+        [RecordedAnswer("Visa", "No", label_is_placeholder=True, no_question=True)],
+        [RecordedAnswer("", "Yes", no_question=True)],
+        [RecordedAnswer(question.text, "Canadian")],
     ]

@@ -1096,7 +1096,7 @@ describe("NarrativeView test run cost", () => {
     expect(occurrences("55 credits")).toBe(1);
     expect(
       document.querySelector("[data-test-run-cost]")?.getAttribute("title"),
-    ).toBe("Credits consumed by this run (live + cached)");
+    ).toBe("Credits consumed by this run");
     expect(
       screen.getByRole("button", { name: /Test inputs \(1\)/ }),
     ).toBeTruthy();

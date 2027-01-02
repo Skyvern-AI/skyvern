@@ -30,10 +30,13 @@ export function TriggerCreatedCard({
   onTurnOn,
   turningOn = false,
   source = FALLBACK_SOURCE,
+  note,
 }: {
   trigger: CreatedTrigger;
   // The source's name and logo, supplied by the deployment that knows its sources.
   source?: TriggerSourceDisplay;
+  // Replaces the footer line when the source has something more specific to say.
+  note?: string;
   // Absent outside the Studio, where the agent's triggers can't be opened.
   onOpen?: () => void;
   // The trigger's current state; undefined while it is unknown (loading, deleted, or not visible to this user).
@@ -80,13 +83,14 @@ export function TriggerCreatedCard({
           role="status"
           className="text-[11px] leading-snug text-muted-foreground"
         >
-          {enabled === undefined
-            ? "See whether it is on in Triggers."
-            : enabled
-              ? trigger.firesOnItsOwn
-                ? "On. Each new match starts one run."
-                : "On. Senders need its signing secret from Triggers."
-              : "It starts no runs until you turn it on."}
+          {note ??
+            (enabled === undefined
+              ? "See whether it is on in Triggers."
+              : enabled
+                ? trigger.firesOnItsOwn
+                  ? "On. Each new match starts one run."
+                  : "On. Senders need its signing secret from Triggers."
+                : "It starts no runs until you turn it on.")}
         </span>
         <span className="flex items-center gap-2">
           {onOpen ? (

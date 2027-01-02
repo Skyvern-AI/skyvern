@@ -127,7 +127,7 @@ const answer = await page.prompt("Classify this support ticket as billing, bug o
 ```
 </CodeGroup>
 
-Use `validate` for yes/no checks. It returns a plain boolean. `act` performs one action per call; for a multi-step goal, make several calls or use [`page.agent`](#hand-a-goal-to-the-agent).
+Use `validate` for yes/no checks. It returns a plain boolean, where `False` means the check ran and the answer is no; when the check can't run or doesn't finish, the call raises instead. `act` performs one action per call; for a multi-step goal, make several calls or use [`page.agent`](#hand-a-goal-to-the-agent).
 
 ## Mix selectors and AI
 
@@ -293,7 +293,7 @@ for (const file of result.downloaded_files ?? []) {
 ```
 </CodeGroup>
 
-- **`download_suffix`** sets the saved file name. Without an extension, Skyvern keeps the downloaded file's (`"statement-2026-09"` becomes `statement-2026-09.pdf`). With an extension, it's the full name. Don't pass a bare extension like `".pdf"`; that saves as `pdf.pdf`. Without a suffix, files get a generated name like `download-<timestamp>-<random>.pdf`. To keep the name the site gave the file, use `{{ original_filename }}`, alone or with other text: `"q4_{{ original_filename }}"` saves `q4_statement.pdf` when the site names the file `statement.pdf`. Use it as a plain placeholder, without filters.
+- **`download_suffix`** sets the saved file name. Without a file type at its end, Skyvern adds the downloaded file's (`"statement-2026-09"` becomes `statement-2026-09.pdf`, and `"statement-11.30.2026"` becomes `statement-11.30.2026.pdf`). With one, such as `.csv`, it's the full name. Don't pass a bare extension like `".pdf"`; that saves as `pdf.pdf`. Without a suffix, files get a generated name like `download-<timestamp>-<random>.pdf`. To keep the name the site gave the file, use `{{ original_filename }}`, alone or with other text: `"q4_{{ original_filename }}"` saves `q4_statement.pdf` when the site names the file `statement.pdf`. Use it as a plain placeholder, without filters.
 - **`download_timeout`** is how long, in seconds, to wait for a download in progress to finish. The overall `timeout` is what fails the call.
 - Each file has `url` (presigned, expires), `filename`, `checksum` (SHA-256), `file_size` and `modified_at`. Files stay in Skyvern's storage; fetch the URL to save a copy, as the [worked example](#worked-example-download-invoices-from-a-vendor-portal) does.
 
@@ -386,14 +386,14 @@ Use `page.agent.*` when the run must start from a browser you prepared, for exam
 
 ## Replay agents as cached code
 
-After an agent run succeeds, Skyvern can generate code from the actions it took. On a self-hosted server, later runs can execute that code directly instead of asking the model at each step, which makes them faster and cheaper.
+A self-hosted server can replay a cached script that an earlier version saved, instead of asking the model at each step, which makes runs faster and cheaper. Runs no longer generate new scripts, so an agent without a saved script runs with the AI.
 
 <Note>
-Skyvern Cloud doesn't replay the code it generates from your runs. There, a run with `run_with="code"` runs on the agent.
+Skyvern Cloud doesn't replay cached scripts. There, a run with `run_with="code"` runs on the agent.
 </Note>
 
 - Set `run_with` to `"code"` in the agent's definition. Agents default to `"agent"`, which always uses the model.
-- `ai_fallback` is on by default: if the cached code fails, for example because the page changed, Skyvern falls back to the agent and regenerates the code.
+- `ai_fallback` is on by default: if the cached code fails, for example because the page changed, Skyvern falls back to the agent. The saved script isn't updated.
 - From code, override the setting for one run with `run_with`:
 
 <CodeGroup>

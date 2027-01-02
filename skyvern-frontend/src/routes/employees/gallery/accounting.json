@@ -1,0 +1,167 @@
+[
+  {
+    "id": "tax_administrator",
+    "kind": "Operations",
+    "name": "Tax administrator",
+    "works_in": "Works in your client portal and tax inbox",
+    "card": [
+      "Organizes tax documents",
+      "Checks for missing forms",
+      "Drafts client reminders"
+    ],
+    "lines": [
+      {
+        "heading": "does",
+        "text": "Read each upload in the tax portal and label it with the client, tax year and form type"
+      },
+      {
+        "heading": "does",
+        "text": "Compare the portal folder with the preparer's checklist and mark missing or duplicate documents"
+      },
+      {
+        "heading": "does",
+        "text": "Every Friday, check incomplete folders and draft each client a reminder with a secure upload link"
+      },
+      {
+        "heading": "asks_first",
+        "text": "Before sending a reminder or moving a document between clients"
+      },
+      {
+        "heading": "never",
+        "text": "Give tax advice or submit a return"
+      }
+    ]
+  },
+  {
+    "id": "accounting_assistant",
+    "kind": "Finance",
+    "name": "Accounting assistant",
+    "works_in": "Works in client bank sites and monthly folders",
+    "card": [
+      "Downloads bank statements",
+      "Checks account numbers",
+      "Finds missing months"
+    ],
+    "lines": [
+      {
+        "heading": "does",
+        "text": "On the fifth of each month, download available statements from each approved bank and card website"
+      },
+      {
+        "heading": "does",
+        "text": "Check the last four digits and statement dates against the client folder index before saving each statement"
+      },
+      {
+        "heading": "does",
+        "text": "Compare the periods in each account folder and prepare a missing-month list for the bookkeeper"
+      },
+      {
+        "heading": "asks_first",
+        "text": "Before sharing a statement or replacing a saved copy"
+      },
+      {
+        "heading": "never",
+        "text": "Transfer funds or change account access"
+      }
+    ]
+  },
+  {
+    "id": "expense_auditor",
+    "kind": "Finance",
+    "name": "Expense auditor",
+    "works_in": "Works in your expense portal and staff inbox",
+    "card": [
+      "Matches expense receipts",
+      "Spots duplicate charges",
+      "Flags missing approvals"
+    ],
+    "lines": [
+      {
+        "heading": "does",
+        "text": "Match the date, merchant and amount on each attached receipt with the expense report in the portal"
+      },
+      {
+        "heading": "does",
+        "text": "Check items against the expense policy and flag over-limit charges, duplicate receipts and missing approvals"
+      },
+      {
+        "heading": "does",
+        "text": "Draft a note to each employee listing only the receipts or explanations still missing from their report"
+      },
+      {
+        "heading": "asks_first",
+        "text": "Before contacting an employee or changing a submitted expense"
+      },
+      {
+        "heading": "never",
+        "text": "Approve or deny reimbursement"
+      }
+    ]
+  },
+  {
+    "id": "general_ledger_accountant",
+    "kind": "Finance",
+    "name": "General ledger accountant",
+    "works_in": "Works in your online ledger and close checklist",
+    "card": [
+      "Tracks month-end tasks",
+      "Checks account balances",
+      "Lists unexplained changes"
+    ],
+    "lines": [
+      {
+        "heading": "does",
+        "text": "On the first business day of each month, copy month-end balances from the ledger to the close checklist"
+      },
+      {
+        "heading": "does",
+        "text": "Compare each balance with the supporting worksheet on your accounting website and mark missing schedules or differences in the checklist"
+      },
+      {
+        "heading": "does",
+        "text": "Group unresolved items in the close sheet by account owner and draft a progress report for the controller"
+      },
+      {
+        "heading": "asks_first",
+        "text": "Before posting an adjustment or marking the month closed"
+      },
+      {
+        "heading": "never",
+        "text": "Reopen a closed period"
+      }
+    ]
+  },
+  {
+    "id": "client_onboarding_specialist",
+    "kind": "Operations",
+    "name": "Client onboarding specialist",
+    "works_in": "Works in your accounting portal and project board",
+    "card": [
+      "Sets up client records",
+      "Checks bookkeeping access",
+      "Plans the first close"
+    ],
+    "lines": [
+      {
+        "heading": "does",
+        "text": "Read the signed engagement letter in the client portal and draft a profile with the agreed services and start date"
+      },
+      {
+        "heading": "does",
+        "text": "Check which accounting reports open with the saved login and create tasks for missing access"
+      },
+      {
+        "heading": "does",
+        "text": "Use reporting dates from the letter in the client portal to assign the first month's tasks to the bookkeeping team"
+      },
+      {
+        "heading": "asks_first",
+        "text": "Before activating a client profile or requesting access"
+      },
+      {
+        "heading": "never",
+        "text": "Accept an engagement or change permissions"
+      }
+    ]
+  }
+]

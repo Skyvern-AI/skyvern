@@ -22,12 +22,15 @@ _SQLITE_ADDED_COLUMNS: tuple[tuple[str, str, str], ...] = (
     ("totp_codes", "fields_encrypted", "BOOLEAN"),
     ("organization_inbound_emails", "fields_encrypted", "BOOLEAN"),
     ("organization_inbound_emails", "links_ciphertext", "TEXT"),
+    ("organization_inbound_emails", "original_sender", "TEXT"),
+    ("organization_forwarding_addresses", "identifier_instruction", "TEXT"),
     ("workflows", "requested_by", "VARCHAR"),
     ("organization_auth_tokens", "expires_at", "DATETIME"),
     ("organization_auth_tokens", "last_used_at", "DATETIME"),
     ("organization_auth_tokens", "key_lookup_digest", "VARCHAR"),
     ("workflow_schedules", "requested_by", "VARCHAR"),
     ("workflow_schedules", "desktop_machine_id", "VARCHAR"),
+    ("workflow_schedules", "pause_on_credits_exhausted", "BOOLEAN NOT NULL DEFAULT 0"),
 )
 _SQLITE_ADDED_TOTP_INDEXES = frozenset({"uq_totp_codes_strict_code_digest", "uq_totp_codes_strict_webhook_code_digest"})
 _SQLITE_ADDED_ORGANIZATION_AUTH_TOKEN_INDEXES = frozenset({"uq_organization_auth_tokens_key_lookup_digest"})

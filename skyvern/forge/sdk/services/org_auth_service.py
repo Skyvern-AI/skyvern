@@ -22,13 +22,19 @@ from skyvern.forge.request_logging import (
     clear_request_api_key_telemetry,
     get_request_principal_state,
     set_request_api_key_generation,
+    set_request_api_key_hint,
     set_request_auth_failure_reason,
     set_request_organization,
 )
 from skyvern.forge.sdk.api.llm.us_only import hold_context_to_us_only
 from skyvern.forge.sdk.core import skyvern_context
 from skyvern.forge.sdk.core.organization_age_cache import remember_organization_created_at
-from skyvern.forge.sdk.core.security import ApiKeyGeneration, api_key_generation, api_key_lookup_digest
+from skyvern.forge.sdk.core.security import (
+    ApiKeyGeneration,
+    api_key_generation,
+    api_key_hint,
+    api_key_lookup_digest,
+)
 from skyvern.forge.sdk.db.agent_db import AgentDB
 from skyvern.forge.sdk.db.exceptions import is_connection_failure
 from skyvern.forge.sdk.models import TokenPayload
@@ -51,6 +57,15 @@ CACHE_SIZE = 128
 ALGORITHM = "HS256"
 SKYVERN_UI_USER_AGENT = "skyvern-ui"
 POSTHOG_ATTRIBUTION_HEADER = "X-PostHog-Attribution"
+# Older CLIs recognize these errors by their prefixes.
+_MISSING_API_KEY_DETAIL = (
+    "Invalid credentials. No API key was sent. Send it in the header x-api-key. "
+    "On Skyvern Cloud, you get one at https://app.skyvern.com/settings/api-keys"
+)
+_INVALID_API_KEY_DETAIL = (
+    "Could not validate credentials. This API key isn't valid. "
+    "On Skyvern Cloud, copy it again from https://app.skyvern.com/settings/api-keys"
+)
 _API_KEY_VALIDATION_RETRY_EXHAUSTED_MESSAGE = "API key validation temporarily unavailable"
 _API_KEY_VALIDATION_MAX_RETRIES = 2
 _API_KEY_VALIDATION_RETRY_DELAY_SECONDS = 0.25
@@ -146,6 +161,11 @@ def _normalize_api_key_with_flags(raw_api_key: str) -> tuple[str, dict[str, bool
     return normalized, flags
 
 
+def record_api_key_hint(x_api_key: str | None) -> None:
+    if x_api_key is not None:
+        set_request_api_key_hint(lambda: api_key_hint(_normalize_api_key_with_flags(x_api_key)[0]))
+
+
 def _get_api_key_debug_fields(
     raw_api_key: str | None, normalized_api_key: str | None, flags: dict[str, bool] | None
 ) -> dict[str, bool | int | str | None]:
@@ -233,7 +253,7 @@ async def get_current_org(
     if not x_api_key and not authorization:
         raise HTTPException(
             status_code=status.HTTP_403_FORBIDDEN,
-            detail="Invalid credentials",
+            detail=_MISSING_API_KEY_DETAIL,
         )
     organization = None
     if x_api_key:
@@ -301,7 +321,7 @@ async def get_current_org_with_api_key(
     if not x_api_key:
         raise HTTPException(
             status_code=status.HTTP_403_FORBIDDEN,
-            detail="Invalid credentials",
+            detail=_MISSING_API_KEY_DETAIL,
         )
     return await get_current_org_cached(
         x_api_key,
@@ -382,7 +402,7 @@ async def _get_current_org_for_token_types(
     if not x_api_key:
         raise HTTPException(
             status_code=status.HTTP_403_FORBIDDEN,
-            detail="Invalid credentials",
+            detail=_MISSING_API_KEY_DETAIL,
         )
     validation = await resolve_org_from_api_key(
         x_api_key,
@@ -617,7 +637,12 @@ async def get_current_user_id_or_none(
         return human_user_id(principal, principal.organization_id)
     request_identity = get_request_principal_state()
     api_key_telemetry = (
-        (request_identity.api_key_generation, request_identity.auth_failure_reason)
+        (
+            request_identity.api_key_generation,
+            request_identity.auth_failure_reason,
+            request_identity.api_key_hint,
+            request_identity.api_key_token_id,
+        )
         if request_identity is not None
         else None
     )
@@ -657,7 +682,12 @@ async def get_current_user_id_or_none(
         return None
     finally:
         if request_identity is not None and api_key_telemetry is not None:
-            request_identity.api_key_generation, request_identity.auth_failure_reason = api_key_telemetry
+            (
+                request_identity.api_key_generation,
+                request_identity.auth_failure_reason,
+                request_identity.api_key_hint,
+                request_identity.api_key_token_id,
+            ) = api_key_telemetry
 
 
 async def get_current_user_id_with_authentication(
@@ -731,10 +761,10 @@ async def revalidate_api_key_state(
         return
     valid, expires_at = key_state
     if not valid:
-        set_request_auth_failure_reason(AuthFailureReason.revoked)
+        set_request_auth_failure_reason(AuthFailureReason.revoked, api_key_token_id=token_id)
         raise APIKeyStateRejected(status_code=status.HTTP_403_FORBIDDEN, detail=_revoked_api_key_detail())
     if _api_key_expired(expires_at):
-        set_request_auth_failure_reason(AuthFailureReason.expired)
+        set_request_auth_failure_reason(AuthFailureReason.expired, api_key_token_id=token_id)
         raise APIKeyStateRejected(status_code=status.HTTP_403_FORBIDDEN, detail=_expired_api_key_detail(expires_at))
 
 
@@ -825,6 +855,7 @@ async def resolve_org_from_api_key(
     lookup_digest_resolver: Callable[[str, str], Awaitable[OrganizationAuthToken | None]] | None = None,
 ) -> ApiKeyValidationResult:
     """Decode and validate the API key against the database."""
+    record_api_key_hint(x_api_key)
     try:
         payload = jwt.decode(
             x_api_key,
@@ -856,7 +887,7 @@ async def resolve_org_from_api_key(
             )
         raise HTTPException(
             status_code=status.HTTP_403_FORBIDDEN,
-            detail="Could not validate credentials",
+            detail=_INVALID_API_KEY_DETAIL,
         )
     generation: ApiKeyGeneration | None = None
     if payload.get("token_type") != OrganizationAuthTokenType.ui_session.value:
@@ -910,10 +941,10 @@ async def resolve_org_from_api_key(
         )
 
     if api_key_db_obj.key_lookup_digest is not None and api_key_db_obj.valid is False:
-        set_request_auth_failure_reason(AuthFailureReason.revoked)
+        set_request_auth_failure_reason(AuthFailureReason.revoked, api_key_token_id=api_key_db_obj.id)
         raise APIKeyStateRejected(status_code=status.HTTP_403_FORBIDDEN, detail=_revoked_api_key_detail())
     if api_key_db_obj.token_type == OrganizationAuthTokenType.api and _api_key_expired(api_key_db_obj.expires_at):
-        set_request_auth_failure_reason(AuthFailureReason.expired)
+        set_request_auth_failure_reason(AuthFailureReason.expired, api_key_token_id=api_key_db_obj.id)
         raise APIKeyStateRejected(
             status_code=status.HTTP_403_FORBIDDEN, detail=_expired_api_key_detail(api_key_db_obj.expires_at)
         )
@@ -924,7 +955,7 @@ async def resolve_org_from_api_key(
         # generation is None only for ui_session tokens; every API key, legacy or v2, has one.
         if generation is None:
             raise
-        set_request_auth_failure_reason(AuthFailureReason.expired)
+        set_request_auth_failure_reason(AuthFailureReason.expired, api_key_token_id=api_key_db_obj.id)
         raise HTTPException(
             status_code=status.HTTP_403_FORBIDDEN, detail=_expired_api_key_detail(api_key_data.exp)
         ) from None
@@ -935,7 +966,7 @@ async def resolve_org_from_api_key(
                 status_code=status.HTTP_403_FORBIDDEN,
                 detail="Invalid credentials",
             )
-        set_request_auth_failure_reason(AuthFailureReason.revoked)
+        set_request_auth_failure_reason(AuthFailureReason.revoked, api_key_token_id=api_key_db_obj.id)
         raise HTTPException(
             status_code=status.HTTP_403_FORBIDDEN,
             detail=_revoked_api_key_detail(),
@@ -1032,9 +1063,9 @@ async def _get_current_org_cached(
         return cached_auth
 
     async with _get_current_org_cache_lock(cache_key):
-        try:
-            cached_auth = _current_org_cache[cache_key]
-        except KeyError:
+        # Not `except KeyError`: its message holds the API key, and tracebacks logged below would include it.
+        cached_auth = _current_org_cache.get(cache_key)
+        if cached_auth is None:
             invalidation_generation = _current_org_cache_invalidation_generation
             validation = await resolve_org_from_api_key(
                 x_api_key,
@@ -1077,6 +1108,7 @@ async def get_current_org_cached(
     fern_language: str | None = None,
     authorization: str | None = None,
 ) -> Organization:
+    record_api_key_hint(x_api_key)
     payload = _decode_token_before_cache(x_api_key)
     generation = None if _claims_ui_session(payload) or payload is None else api_key_generation(payload)
     if generation is not None:
@@ -1205,5 +1237,5 @@ async def get_current_caller_context(
 
     raise HTTPException(
         status_code=status.HTTP_403_FORBIDDEN,
-        detail="Invalid credentials",
+        detail="Invalid credentials" if authorization else _MISSING_API_KEY_DETAIL,
     )

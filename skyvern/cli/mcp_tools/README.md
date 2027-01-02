@@ -1,6 +1,6 @@
 # Skyvern MCP Server
 
-The Skyvern MCP server gives AI assistants (Claude, Cursor, Windsurf, Codex) full browser control -- clicking, filling forms, extracting data, navigating pages, uploading files, managing workflows, and more. 75+ tools, one server.
+The Skyvern MCP server gives AI assistants (Claude, Cursor, Devin Desktop, Codex) full browser control -- clicking, filling forms, extracting data, navigating pages, uploading files, managing workflows, and more. 75+ tools, one server.
 
 ## Quickstart
 
@@ -36,12 +36,11 @@ claude mcp add-json skyvern '{"type":"http","url":"https://api.skyvern.com/mcp/"
 }
 ```
 
-**Windsurf** (`~/.codeium/windsurf/mcp_config.json`):
+**Devin Desktop**, formerly Windsurf (`~/.config/devin/mcp_config.json`, on Windows `%APPDATA%\devin\mcp_config.json`):
 ```json
 {
   "mcpServers": {
     "skyvern": {
-      "type": "streamable-http",
       "url": "https://api.skyvern.com/mcp/",
       "headers": { "x-api-key": "YOUR_API_KEY" }
     }
@@ -96,6 +95,9 @@ Supports Skyvern vault, Bitwarden, 1Password, and Azure Key Vault with automatic
 ### Tabs & Frames
 `skyvern_tab_new`, `skyvern_tab_list`, `skyvern_tab_switch`, `skyvern_tab_close`, `skyvern_tab_wait_for_new`, `skyvern_frame_list`, `skyvern_frame_switch`, `skyvern_frame_main`
 
+In extension mode, `skyvern_tab_close(hand_back=True)` gives the tab back to the user and leaves it open in Chrome.
+The default, `hand_back=False`, asks Chrome to close the tab.
+
 ### Network & Console Inspection
 `skyvern_console_messages`, `skyvern_network_requests`, `skyvern_network_request_detail`, `skyvern_network_route`, `skyvern_network_unroute`, `skyvern_get_errors`, `skyvern_har_start`, `skyvern_har_stop`, `skyvern_handle_dialog`
 
@@ -115,7 +117,10 @@ Supports Skyvern vault, Bitwarden, 1Password, and Azure Key Vault with automatic
 `skyvern_folder_create`, `skyvern_folder_list`, `skyvern_folder_get`, `skyvern_folder_update`, `skyvern_folder_delete`
 
 ### Findings
-`skyvern_finding_list`, `skyvern_finding_update`, `skyvern_finding_apply_fix`, `skyvern_finding_automatic_changes` -- read the Findings Skyvern Cloud writes about an organization's agents, then acknowledge, resolve, reopen, or apply a prepared fix, and choose whether Skyvern applies fixes to an agent itself. Self-hosted servers answer that Findings are a Skyvern Cloud feature.
+`skyvern_finding_list`, `skyvern_finding_update`, `skyvern_finding_apply_fix`, `skyvern_finding_automatic_changes` -- read the Findings Skyvern Cloud writes about an organization's agents, then mute, unmute, resolve, reopen, or apply a prepared fix, and choose whether Skyvern applies fixes to an agent itself. Self-hosted servers answer that Findings are a Skyvern Cloud feature.
+
+### Connected Apps
+`skyvern_integration` -- list the apps connected to Skyvern Cloud with their actions, describe one action, or run it, without a browser or a workflow. An MCP server that was added to Skyvern is in the list too; list it by its ID to see its tools. Self-hosted servers answer that connected apps are a Skyvern Cloud feature.
 
 ### Feedback
 

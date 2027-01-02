@@ -115,6 +115,22 @@ def test_action_log_contract_and_privacy_projection() -> None:
     assert secret_scheme_event.source_url == "__redacted__"
     assert scheme_secret not in secret_scheme_event.model_dump_json()
 
+    def logged_key(key: str) -> str | None:
+        return project_action_event(
+            event_id=UUID("00000000-0000-0000-0000-000000000008"),
+            tool="skyvern_press_key",
+            key=key,
+            occurred_at=datetime(2026, 7, 17, tzinfo=timezone.utc),
+            timing_ms={},
+            outcome=ActionLogOutcome.SUCCESS,
+            index=6,
+        ).value
+
+    for key in ("h", "H", "7", "+", " ", "Shift+h", "KeyH", "h+Control", "Option+a", "Control+Alt+q", "not a key"):
+        assert logged_key(key) == "a character", key
+    for key in ("Enter", "ArrowDown", "Shift+Tab", "Alt+F4", "Control+Alt+Delete", "Control+a", "cmd+v", "escape"):
+        assert logged_key(key) == key
+
 
 def test_action_log_batch_and_error_contract_are_strict() -> None:
     event = project_action_event(

@@ -35,7 +35,11 @@ const {
   clearStored: vi.fn(),
   closePopup: vi.fn<(popup?: Window, isPopup?: boolean) => boolean>(() => true),
   storedIntegrationId: { current: "google_sheets" as string | null },
-  submitCallback: vi.fn(async () => ({ credential: {} })),
+  submitCallback: vi.fn(
+    async (): Promise<{ credential: object; is_reconnect?: boolean }> => ({
+      credential: {},
+    }),
+  ),
   toast: vi.fn(),
 }));
 
@@ -117,7 +121,9 @@ describe("GoogleOAuthCallback", () => {
       </QueryClientProvider>,
     );
     await waitFor(() =>
-      expect(results).toEqual([{ state: "state_1", credentialId: "goac_1" }]),
+      expect(results).toEqual([
+        { state: "state_1", credentialId: "goac_1", isNew: false },
+      ]),
     );
   });
 
@@ -177,7 +183,9 @@ describe("GoogleOAuthCallback", () => {
       </QueryClientProvider>,
     );
     await waitFor(() =>
-      expect(results).toEqual([{ state: "forged", credentialId: "goac_1" }]),
+      expect(results).toEqual([
+        { state: "forged", credentialId: "goac_1", isNew: false },
+      ]),
     );
     await act(async () => {
       await Promise.resolve();
@@ -188,7 +196,10 @@ describe("GoogleOAuthCallback", () => {
 
   it("closes a reconnect popup after exchanging the authorization code", async () => {
     storedIntegrationId.current = null;
-    submitCallback.mockResolvedValue({ credential: { id: "goac_1" } });
+    submitCallback.mockResolvedValue({
+      credential: { id: "goac_1" },
+      is_reconnect: true,
+    });
     const results = capturePopupResults();
     const queryClient = new QueryClient({
       defaultOptions: { queries: { retry: false } },
@@ -217,7 +228,9 @@ describe("GoogleOAuthCallback", () => {
       state: "state_1",
     });
     expect(queryByText("Integrations")).toBeNull();
-    expect(results).toEqual([{ state: "state_1", credentialId: "goac_1" }]);
+    expect(results).toEqual([
+      { state: "state_1", credentialId: "goac_1", isNew: false },
+    ]);
   });
 
   it.each([

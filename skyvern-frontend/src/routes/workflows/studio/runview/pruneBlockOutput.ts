@@ -1,5 +1,6 @@
 import { isRecord } from "@/util/utils";
 
+import { keptItems } from "../../workflowRun/responseValueCaps";
 import { isEmptyRunValue } from "../runProjections";
 
 // The Outputs Table view summarizes each block's output; the JSON view keeps
@@ -14,7 +15,7 @@ export type PrunedOutput = {
 
 type BlockTypeLookup = ReadonlyMap<string, string> | undefined;
 
-const TASK_SHAPED = new Set([
+export const TASK_SHAPED: ReadonlySet<string> = new Set([
   "task",
   "navigation",
   "extraction",
@@ -23,6 +24,13 @@ const TASK_SHAPED = new Set([
   "login",
   "file_download",
   "computer_use",
+]);
+// The server adds these to what the code of a block returned when the block saved a file.
+export const SAVED_FILE_KEYS: ReadonlySet<string> = new Set([
+  "downloaded_files",
+  "downloaded_file_urls",
+  "downloaded_file_artifact_ids",
+  "generated_file_artifact_ids",
 ]);
 const TASK_KEYS = [
   "extracted_information",
@@ -72,13 +80,13 @@ function pick(value: Record<string, unknown>, keys: string[]) {
   );
 }
 
-type LoopEntry = {
+export type LoopEntry = {
   loop_value?: unknown;
   output_parameter?: { key?: string } | null;
   output_value?: unknown;
 };
 
-function isLoopShape(value: unknown): value is LoopEntry[][] {
+export function isLoopShape(value: unknown): value is LoopEntry[][] {
   return (
     Array.isArray(value) &&
     value.length > 0 &&
@@ -90,13 +98,13 @@ function isLoopShape(value: unknown): value is LoopEntry[][] {
   );
 }
 
-function isNestedRun(
+export function isNestedRun(
   value: unknown,
 ): value is { workflow_run_id: string; outputs: unknown } {
   return isRecord(value) && "workflow_run_id" in value && "outputs" in value;
 }
 
-function detectBlockType(value: unknown): string | undefined {
+export function detectBlockType(value: unknown): string | undefined {
   if (isLoopShape(value)) return "for_loop";
   if (!isRecord(value)) return undefined;
   if ("status_code" in value && "response_body" in value) return "http_request";
@@ -209,7 +217,7 @@ export function pruneBlockOutput(
         ? value.values
         : null;
     return {
-      rows: rows ? [["row_count", rows.length]] : [],
+      rows: rows ? [["row_count", keptItems(rows).total]] : [],
       groups: [],
     };
   }

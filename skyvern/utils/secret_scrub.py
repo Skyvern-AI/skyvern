@@ -12,6 +12,7 @@ import json
 from urllib.parse import quote, quote_plus
 
 from skyvern.forge.sdk.core import skyvern_context
+from skyvern.utils.strings import page_tree_forms
 
 REDACTED_SECRET_PLACEHOLDER = "[REDACTED_SECRET]"
 
@@ -70,7 +71,8 @@ _CHROMIUM_URL_PATH_REWRITES = str.maketrans({"\\": "/", "\t": None, "\n": None, 
 
 
 def encoded_secret_variants(value: str) -> list[str]:
-    """The forms a page can echo a value in: a URL query or path, escaped markup, a JSON or Python literal."""
+    """The forms a page can echo a value in: a URL query or path, escaped markup, a JSON or Python literal, and each
+    of them as a page tree spells it."""
     try:
         forms = [
             value,
@@ -83,11 +85,13 @@ def encoded_secret_variants(value: str) -> list[str]:
             quote_plus(value, safe=""),
             json.dumps(value, ensure_ascii=True)[1:-1],
             repr(value)[1:-1],
+            # A Python literal of a longer text that holds both quote characters escapes the single one.
+            repr(f'"{value}')[2:-1],
             value.encode("unicode_escape").decode("ascii"),
         ]
     except UnicodeError:
         forms = [value]
-    return list(dict.fromkeys(form for form in forms if form))
+    return sorted(page_tree_forms(set(forms)) - {""})
 
 
 def register_session_scrub_values(session_id: str | None, variants: list[str]) -> None:

@@ -15,6 +15,8 @@ export interface EmailInboxBlockYaml {
     credential_source?: "native" | "nango";
     connection_id?: string;
     credential_id?: string;
+    /** Read one email by ID. With a Gmail trigger, `{{ email.id }}` is the email that started the run. */
+    message_id?: string;
     /** Change only the email that started this run. Use on organize steps when the workflow's Gmail trigger uses the same account, and leave sender, subject and newer_than_days empty. */
     trigger_email?: boolean;
     folder?: string;
@@ -24,6 +26,8 @@ export interface EmailInboxBlockYaml {
     newer_than_days?: number;
     max_results?: number;
     include_body?: boolean;
+    /** Download non-inline attachments from matched emails for downstream blocks. */
+    download_attachments?: boolean;
     organize_action?: EmailOrganizeAction;
     organize_label?: string;
     unread_only?: boolean;

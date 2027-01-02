@@ -14,7 +14,7 @@ from sqlalchemy.exc import SQLAlchemyError
 from skyvern.forge import app
 from skyvern.forge.sdk.db._error_handling import db_operation, register_passthrough_exception
 from skyvern.forge.sdk.db.base_repository import BaseRepository
-from skyvern.forge.sdk.db.datetime_utils import naive_utc_now
+from skyvern.forge.sdk.db.datetime_utils import naive_utc_now, to_naive_utc
 from skyvern.forge.sdk.db.exceptions import ScheduleLimitExceededError
 from skyvern.forge.sdk.db.models import WorkflowModel, WorkflowRunModel, WorkflowScheduleModel
 from skyvern.forge.sdk.db.utils import convert_to_workflow_schedule
@@ -49,6 +49,7 @@ _EDITED_SCHEDULE_FIELDS = {
     "interval_seconds",
     "name",
     "parameters",
+    "pause_on_credits_exhausted",
     "run_at",
     "timezone",
 }
@@ -107,6 +108,7 @@ class SchedulesRepository(BaseRepository):
         interval_seconds: int | None = None,
         first_fire_at: datetime | None = None,
         run_at: datetime | None = None,
+        pause_on_credits_exhausted: bool = False,
     ) -> WorkflowSchedule:
         async with self.Session() as session:
             workflow_schedule = WorkflowScheduleModel(
@@ -125,6 +127,7 @@ class SchedulesRepository(BaseRepository):
                 description=description,
                 created_by=trigger_owner_id(get_request_principal(), organization_id),
                 requested_by=key_requester_id(get_request_principal(), organization_id),
+                pause_on_credits_exhausted=pause_on_credits_exhausted,
             )
             session.add(workflow_schedule)
             await session.commit()
@@ -147,6 +150,7 @@ class SchedulesRepository(BaseRepository):
         first_fire_at: datetime | None = None,
         run_at: datetime | None = None,
         desktop_machine_id: str | None = None,
+        pause_on_credits_exhausted: bool = False,
     ) -> WorkflowSchedule:
         """Create a schedule atomically with org-wide limit enforcement.
 
@@ -177,6 +181,7 @@ class SchedulesRepository(BaseRepository):
                     first_fire_at,
                     run_at,
                     desktop_machine_id,
+                    pause_on_credits_exhausted,
                     use_advisory_lock=False,
                 )
         return await self._create_schedule_with_limit_inner(
@@ -193,6 +198,7 @@ class SchedulesRepository(BaseRepository):
             first_fire_at,
             run_at,
             desktop_machine_id,
+            pause_on_credits_exhausted,
             use_advisory_lock=True,
         )
 
@@ -213,6 +219,7 @@ class SchedulesRepository(BaseRepository):
         first_fire_at: datetime | None,
         run_at: datetime | None,
         desktop_machine_id: str | None,
+        pause_on_credits_exhausted: bool,
         *,
         use_advisory_lock: bool,
     ) -> WorkflowSchedule:
@@ -257,6 +264,7 @@ class SchedulesRepository(BaseRepository):
                 created_by=trigger_owner_id(get_request_principal(), organization_id),
                 requested_by=key_requester_id(get_request_principal(), organization_id),
                 desktop_machine_id=desktop_machine_id,
+                pause_on_credits_exhausted=pause_on_credits_exhausted,
             )
             session.add(workflow_schedule)
             await session.commit()
@@ -285,7 +293,7 @@ class SchedulesRepository(BaseRepository):
                 return None
 
             workflow_schedule.backend_schedule_id = backend_schedule_id
-            workflow_schedule.modified_at = datetime.now(UTC)
+            workflow_schedule.modified_at = naive_utc_now()
             await session.commit()
             await session.refresh(workflow_schedule)
             return convert_to_workflow_schedule(workflow_schedule, self.debug_enabled)
@@ -306,6 +314,7 @@ class SchedulesRepository(BaseRepository):
         first_fire_at: datetime | None | _Unset = _UNSET,
         run_at: datetime | None | _Unset = _UNSET,
         desktop_machine_id: str | None | _Unset = _UNSET,
+        pause_on_credits_exhausted: bool | _Unset = _UNSET,
         only_if_unchanged_from: WorkflowSchedule | None = None,
         expected_desktop_machine_id: str | None | _Unset = _UNSET,
     ) -> WorkflowSchedule | None:
@@ -360,7 +369,9 @@ class SchedulesRepository(BaseRepository):
                 workflow_schedule.description = description
             if desktop_machine_id is not _UNSET:
                 workflow_schedule.desktop_machine_id = desktop_machine_id
-            workflow_schedule.modified_at = datetime.now(UTC)
+            if pause_on_credits_exhausted is not _UNSET:
+                workflow_schedule.pause_on_credits_exhausted = pause_on_credits_exhausted
+            workflow_schedule.modified_at = naive_utc_now()
             await session.commit()
             await session.refresh(workflow_schedule)
             return convert_to_workflow_schedule(workflow_schedule, self.debug_enabled)
@@ -635,10 +646,39 @@ class SchedulesRepository(BaseRepository):
                 raise ScheduleDesktopTargetChanged()
             _adopt_schedule(workflow_schedule, organization_id)
             workflow_schedule.enabled = enabled
-            workflow_schedule.modified_at = datetime.now(UTC)
+            workflow_schedule.modified_at = naive_utc_now()
             await session.commit()
             await session.refresh(workflow_schedule)
             return convert_to_workflow_schedule(workflow_schedule, self.debug_enabled)
+
+    @db_operation("pause_schedule_on_credits_exhausted")
+    async def pause_schedule_on_credits_exhausted(
+        self, workflow_schedule_id: str, organization_id: str, refused_run_created_at: datetime
+    ) -> WorkflowSchedule | None:
+        """None when the schedule is gone, one-time, already paused, not opted in, or was edited or resumed after the
+        refused run was created."""
+        async with self.Session() as session:
+            paused = (
+                await session.scalars(
+                    update(WorkflowScheduleModel)
+                    .where(
+                        WorkflowScheduleModel.workflow_schedule_id == workflow_schedule_id,
+                        WorkflowScheduleModel.organization_id == organization_id,
+                        WorkflowScheduleModel.deleted_at.is_(None),
+                        WorkflowScheduleModel.run_at.is_(None),
+                        WorkflowScheduleModel.enabled.is_(True),
+                        WorkflowScheduleModel.pause_on_credits_exhausted.is_(True),
+                        WorkflowScheduleModel.modified_at <= to_naive_utc(refused_run_created_at),
+                    )
+                    .values(enabled=False, modified_at=naive_utc_now())
+                    .returning(WorkflowScheduleModel)
+                )
+            ).first()
+            if paused is None:
+                return None
+            result = convert_to_workflow_schedule(paused, self.debug_enabled)
+            await session.commit()
+            return result
 
     @db_operation("delete_workflow_schedule")
     async def delete_workflow_schedule(

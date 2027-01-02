@@ -11,7 +11,7 @@ import json
 import re
 import textwrap
 from collections import Counter
-from collections.abc import Callable
+from collections.abc import Callable, Iterator
 from string import Formatter
 from time import struct_time
 from types import SimpleNamespace
@@ -104,6 +104,23 @@ BLOCKED_ATTRS: frozenset[str] = frozenset(
 # The names module_shims binds; importing one binds its shim and loads nothing.
 SANDBOX_IMPORTABLE_MODULES: frozenset[str] = frozenset({"asyncio", "datetime", "html", "json", "re"})
 SANDBOX_MODULES_GLOBAL = "__codeblock_modules__"
+
+# Page operations that hand out another browser, a raw browser session or a host file. A code block may not use them
+# whichever way it runs; the isolated runner refuses more. The twin module holds the same names.
+REFUSED_PAGE_OPERATIONS: frozenset[str] = frozenset(
+    {
+        "browser",
+        "new_browser_cdp_session",
+        "new_cdp_session",
+        "new_context",
+        "route_from_har",
+        "tracing",
+    }
+)
+# Members and keyword arguments that name a host file to write or read.
+DISK_WRITE_METHODS: frozenset[str] = frozenset({"save_as", "saveAs"})
+DISK_WRITE_KWARGS: frozenset[str] = frozenset({"path"})
+
 ALLOWED_SCRIPT_ATTRS: frozenset[str] = frozenset(
     {"format", "listdir", "makedirs", "rmdir", "stderr", "stdin", "stdout"}
 )
@@ -456,18 +473,21 @@ def _format_field_uses_unsafe_traversal(field_name: str) -> bool:
     )
 
 
-def _format_string_uses_unsafe_traversal(format_string: str) -> bool:
+def _format_fields(format_string: str) -> Iterator[str]:
     pending = [format_string]
     while pending:
         try:
             for _, field_name, format_spec, _ in Formatter().parse(pending.pop()):
-                if field_name is not None and _format_field_uses_unsafe_traversal(field_name):
-                    return True
+                if field_name is not None:
+                    yield field_name
                 if format_spec:
                     pending.append(format_spec)
         except ValueError:
             continue
-    return False
+
+
+def _format_string_uses_unsafe_traversal(format_string: str) -> bool:
+    return any(_format_field_uses_unsafe_traversal(field_name) for field_name in _format_fields(format_string))
 
 
 def _script_bindings(
@@ -850,3 +870,51 @@ def is_safe_script_code(
         check_constant_format_fields=True,
         check_unsafe_loaders=True,
     )
+
+
+# Refused only where a stored file is about to run: is_safe_script_code also reads platform modules that open files.
+_REFUSED_STORED_SCRIPT_NAMES: frozenset[str] = frozenset(
+    {
+        "open",
+        "open_code",
+        "fdopen",
+        "FileIO",
+        "read_bytes",
+        "read_text",
+        "write_bytes",
+        "write_text",
+        "environ",
+        "environb",
+        "getenv",
+        "getenvb",
+        "subprocess",
+    }
+)
+
+
+def validate_stored_script_source(code: str) -> None:
+    is_safe_script_code(code)
+    tree = ast.parse(code)
+    assignment_values, _, binding_counts = _script_bindings(tree)
+    for node in ast.walk(tree):
+        names: list[str]
+        if isinstance(node, ast.Name) and isinstance(node.ctx, ast.Load):
+            names = [node.id]
+        elif isinstance(node, ast.Attribute):
+            names = [node.attr]
+        elif isinstance(node, ast.MatchClass):
+            names = node.kwd_attrs
+        elif isinstance(node, ast.alias):
+            names = node.name.split(".")
+        elif isinstance(node, ast.ImportFrom) and node.module:
+            names = node.module.split(".")
+        elif isinstance(node, ast.Call):
+            format_string = _constant_format_string(node, assignment_values, binding_counts) or ""
+            # A field reads an attribute after a dot and a key in brackets.
+            fields = (re.sub(r"\[[^\]]*\]", "", field_name) for field_name in _format_fields(format_string))
+            names = [name for field_name in fields for name in field_name.split(".")[1:]]
+        else:
+            continue
+        for name in names:
+            if name in _REFUSED_STORED_SCRIPT_NAMES:
+                raise InsecureCodeDetected(f"Not allowed to use '{name}' in a stored script")

@@ -45,6 +45,23 @@
       "/privacy",
       "/terms",
       "/blog",
+      "/directory-submission",
+      "/spam-filter",
+      "/recordings",
+      "/rustwright",
+      "/computer",
+      "/phone",
+      "/solutions/bills-and-documents",
+      "/solutions/web-forms",
+      "/solutions/utility-bills",
+      "/solutions/record-updates",
+      "/solutions/software-companies",
+      "/solutions/ai-agencies",
+      "/solutions/outsourcing",
+      "/solutions/private-equity",
+      "/solutions/operations",
+      "/solutions/compliance-teams",
+      "/solutions/cio",
     ]);
     var PRIVATE_QUERY_FIELDS = new Set([
       "gclid",
@@ -68,7 +85,6 @@
       "mc_cid",
       "utm_id",
       "utm_source_platform",
-      "bfcid",
       "ph_keyword",
       "skyvern_referrer",
       "skyvern_landing_path",
@@ -296,16 +312,6 @@
           if (value) properties[key] = value;
         }
         // Infer channels from valid click IDs without retaining their values.
-        var clickIds = params.getAll("bfcid");
-        var clickId = clickIds.length === 1 ? clickIds[0] : undefined;
-        if (
-          !params.has("utm_source") &&
-          clickId &&
-          clickId.length <= 512 &&
-          /^bfc_1\.[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+$/.test(clickId)
-        ) {
-          properties.utm_source = "freebuff";
-        }
         var networks = new Set();
         for (var [key, network] of Object.entries({
           gclid: "google",
@@ -384,7 +390,7 @@
         var normalized = path === "/" ? path : path.replace(/\/$/, "");
         if (
           PUBLIC_PATHS.has(normalized) ||
-          /^\/(?:blog\/(?!preview\/?$)|integrations\/|healthcare\/|finance\/)[a-z0-9]+(?:-[a-z0-9]+)*\/?$/.test(
+          /^\/(?:blog\/(?!preview\/?$)|integrations\/|healthcare\/|finance\/|insurance\/|hr-tech\/|compare\/)[a-z0-9]+(?:-[a-z0-9]+)*\/?$/.test(
             path,
           )
         ) {

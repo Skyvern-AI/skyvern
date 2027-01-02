@@ -21,7 +21,7 @@ from skyvern.forge.sdk.core import skyvern_context
 from skyvern.forge.sdk.core.skyvern_context import MultiFieldTotpAttempt, SkyvernContext
 from skyvern.forge.sdk.schemas.totp_codes import OTPType
 from skyvern.forge.sdk.services.bitwarden import BitwardenConstants
-from skyvern.forge.sdk.workflow.context_manager import WorkflowRunContext
+from skyvern.forge.sdk.workflow.context_manager import WorkflowContextManager, WorkflowRunContext
 from skyvern.forge.sdk.workflow.models.parameter import CredentialParameter
 from skyvern.schemas.run_enums import RunEngine
 from skyvern.services import otp_service
@@ -629,7 +629,13 @@ async def test_handle_potential_verification_code_uses_resolver_without_db_looku
     agent = ForgeAgent.__new__(ForgeAgent)
     await agent.handle_potential_verification_code(task, step, scraped_page, browser_state, json_response)
 
-    resolver.assert_awaited_once_with(task, expected_otp_type=OTPType.TOTP, allowed_credential_parameter_keys=None)
+    resolver.assert_awaited_once_with(
+        task,
+        expected_otp_type=OTPType.TOTP,
+        allowed_credential_parameter_keys=None,
+        page_url=scraped_page.url,
+        otp_caller="agent_step",
+    )
     db_get.assert_not_awaited()
 
 
@@ -646,7 +652,7 @@ async def test_handle_potential_verification_code_resolves_with_should_enter_fal
     from tests.unit.test_multi_field_totp import _box_page, _fake_group_elements
 
     task = _make_task()
-    monkeypatch.setattr(agent_module.app, "WORKFLOW_CONTEXT_MANAGER", SimpleNamespace(workflow_run_contexts={}))
+    monkeypatch.setattr(agent_module.app, "WORKFLOW_CONTEXT_MANAGER", WorkflowContextManager())
     step = MagicMock()
     digits = 6 if from_credential_seed else 8
     scraped_page = _box_page(digits)
@@ -669,13 +675,7 @@ async def test_handle_potential_verification_code_resolves_with_should_enter_fal
     if not initially_armed and from_credential_seed:
         workflow = _real_credential_context(seed=_VALID_TOTP_SEED)
         task.navigation_payload = {"credentials": workflow.values["credentials"]}
-        monkeypatch.setattr(
-            agent_module.app,
-            "WORKFLOW_CONTEXT_MANAGER",
-            SimpleNamespace(
-                workflow_run_contexts={task.workflow_run_id: workflow}, get_workflow_run_context=lambda _: workflow
-            ),
-        )
+        agent_module.app.WORKFLOW_CONTEXT_MANAGER.workflow_run_contexts[task.workflow_run_id] = workflow
     state = MultiFieldTotpAttempt(
         [f"box-{i}" for i in range(6)],
         6,
@@ -916,7 +916,7 @@ async def test_code_fetched_before_the_field_renders_is_still_typed(monkeypatch:
     from tests.unit.test_multi_field_totp import _box_page
 
     task = _make_task()
-    monkeypatch.setattr(agent_module.app, "WORKFLOW_CONTEXT_MANAGER", SimpleNamespace(workflow_run_contexts={}))
+    monkeypatch.setattr(agent_module.app, "WORKFLOW_CONTEXT_MANAGER", WorkflowContextManager())
     step = MagicMock()
     browser_state = MagicMock()
     resolver = AsyncMock(return_value=OTPValue(value="123456", type=OTPType.TOTP))

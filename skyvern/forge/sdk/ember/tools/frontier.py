@@ -4,27 +4,36 @@ from __future__ import annotations
 
 import ast
 import json
+import pickle
 import re
 import textwrap
 from collections import Counter
+from collections.abc import Iterable, Iterator, Mapping
 from copy import deepcopy
-from dataclasses import asdict, dataclass, fields, replace
-from typing import Any, Protocol, runtime_checkable
+from dataclasses import asdict, dataclass, field, fields, replace
+from hashlib import sha256
+from pathlib import PurePosixPath
+from threading import Lock
+from typing import Any, Literal, Protocol, runtime_checkable
 from urllib.parse import urlparse
+from uuid import uuid4
 
 import structlog
+from cachetools import LRUCache, cached
 
 try:
     from bs4 import BeautifulSoup  # type: ignore[import-not-found]
 except ImportError:  # pragma: no cover — bs4 is a transitive dep but discovery degrades gracefully without it.
     BeautifulSoup = None  # type: ignore[assignment, misc]
+from jinja2 import TemplateError
+from jinja2 import nodes as jinja_nodes
 from jinja2.sandbox import SandboxedEnvironment
 from pydantic import JsonValue
 
 from skyvern.constants import SCRUBBED_VALUE
 from skyvern.forge import app
 from skyvern.forge.sdk.ember.agent_context import FrontierStartProvenance
-from skyvern.forge.sdk.ember.build_test_outcome import RecordedBuildTestOutcome
+from skyvern.forge.sdk.ember.build_test_outcome import RecordedBuildTestOutcome, UpstreamOutputNotSupplied
 from skyvern.forge.sdk.ember.code_block_synthesis import code_contains_credential_fill
 from skyvern.forge.sdk.ember.context import EmberContext
 from skyvern.forge.sdk.ember.failure_tracking import (
@@ -43,6 +52,7 @@ from skyvern.forge.sdk.ember.input_references import jinja_roots, keys_named_in,
 from skyvern.forge.sdk.ember.output_contracts import declared_workflow_parameter_keys
 from skyvern.forge.sdk.ember.output_utils import INTERNAL_VALIDATION_FAILURE_PREFIX
 from skyvern.forge.sdk.ember.repair_origin_run import (
+    CompletedOutputSource,
     OriginBlockOutput,
     OriginExecutionSettings,
     OriginInputValue,
@@ -54,8 +64,8 @@ from skyvern.forge.sdk.ember.repair_origin_run import (
     RunOutputCarrier,
     SelectedOutputSource,
     current_named_output_source,
-    drop_named_output_source,
     origin_snapshot,
+    without_named_output_source,
 )
 from skyvern.forge.sdk.ember.runtime import AgentContext, resolve_browser_state_for_context
 from skyvern.forge.sdk.ember.turn_origin import TurnOrigin
@@ -64,7 +74,22 @@ from skyvern.forge.sdk.ember.workflow_yaml import _process_workflow_yaml, ember_
 from skyvern.forge.sdk.workflow.block_goal_wrapping import wrap_workflow_block_goals
 from skyvern.forge.sdk.workflow.block_notes import definition_step_notes
 from skyvern.forge.sdk.workflow.code_block_steps import bind_referenced_parameters_in_yaml
-from skyvern.forge.sdk.workflow.models.block import BlockTypeVar, ForLoopBlock, get_all_blocks
+from skyvern.forge.sdk.workflow.models.block import (
+    _CODE_BLOCK_BROWSER_GLOBALS,
+    Block,
+    BlockTypeVar,
+    CodeBlock,
+    ConditionalBlock,
+    ForLoopBlock,
+    HttpRequestBlock,
+    WhileLoopBlock,
+    WorkflowTriggerBlock,
+    _names_a_loop,
+    extract_file_url_from_block_output,
+    get_all_blocks,
+    jinja_sandbox_env,
+)
+from skyvern.forge.sdk.workflow.models.integration_action_block import runnable_blocks
 from skyvern.forge.sdk.workflow.models.parameter import (
     RESERVED_PARAMETER_KEYS,
     ContextParameter,
@@ -88,6 +113,9 @@ from ._shared import (
 LOG = structlog.get_logger()
 
 
+OutputReferenceKind = Literal["template", "parameter_keys", "loop_over"]
+# The (producer, run) pairs one call already refused, with why; a verified output with no receipt has no run id.
+RejectedOutputSources = dict[tuple[str, str | None], OriginOutputRefusalDetail]
 UnanchoredPlan = tuple[list[str], dict[str, Any], str | None]
 FrontierPlan = tuple[list[str], dict[str, Any], str | None, FrontierStartProvenance]
 
@@ -108,6 +136,78 @@ class FrontierRequest:
 _BLOCK_TYPES_STATE_ESTABLISHER = frozenset({"navigation", "login", "goto_url"})
 
 _BLOCK_TYPES_SIGN_IN = frozenset({"login"})
+
+# Calls that say nothing about the page that is open, so code can make them before it opens its own.
+_PAGE_SETUP_BEFORE_OPENING = frozenset(
+    {"set_default_timeout", "set_default_navigation_timeout", "set_viewport_size", "on", "once", "route"}
+    | {"set_extra_http_headers", "add_init_script", "expect_download", "context"}
+    | {"expect_response", "expect_request", "expect_navigation", "expect_event", "wait_for_timeout"}
+)
+
+_BLOCK_TYPES_ON_THE_PAGE = frozenset(
+    {
+        BlockType.TASK,
+        BlockType.TaskV2,
+        BlockType.VALIDATION,
+        BlockType.ACTION,
+        BlockType.NAVIGATION,
+        BlockType.EXTRACTION,
+        BlockType.LOGIN,
+        BlockType.FILE_DOWNLOAD,
+        BlockType.PRINT_PAGE,
+        BlockType.AGENT_STEP,
+    }
+)
+
+# A step of any other type counts as one that uses the browser.
+_BLOCK_TYPES_WITHOUT_BROWSER_OR_FILES = frozenset(
+    {
+        BlockType.TEXT_PROMPT,
+        BlockType.WAIT,
+        BlockType.WEB_SEARCH,
+        BlockType.GOOGLE_SHEETS_READ,
+        BlockType.GOOGLE_SHEETS_WRITE,
+        BlockType.POWERBI_QUERY,
+        BlockType.TERMINATE,
+    }
+)
+_BLOCK_TYPES_ON_FILES_ONLY = frozenset(
+    {
+        BlockType.DOWNLOAD_TO_S3,
+        BlockType.UPLOAD_TO_S3,
+        BlockType.FILE_UPLOAD,
+        BlockType.SEND_EMAIL,
+        BlockType.FILE_URL_PARSER,
+        BlockType.PDF_PARSER,
+        BlockType.PDF_FILL,
+        BlockType.SPLIT_PDF,
+        BlockType.EMAIL_INBOX,
+        BlockType.DATA_EXPORT,
+    }
+)
+# `globals`, `locals` and `vars` can reach the page without naming it.
+_CODE_NAMES_ON_RUN_STATE = _CODE_BLOCK_BROWSER_GLOBALS | {"globals", "locals", "vars"}
+_CODE_NAMES_ON_FILES_ONLY = frozenset({"read_document_text", "read_run_file", "publish_file"})
+
+# A person can open one in a human interaction step. An integration action has this type only when the block it runs
+# as is not known before the run.
+_BLOCK_TYPES_THAT_OPEN_A_PAGE = (
+    BlockType.GOTO_URL,
+    BlockType.TaskV2,
+    BlockType.AGENT_STEP,
+    BlockType.HUMAN_INTERACTION,
+    BlockType.INTEGRATION_ACTION,
+)
+
+# What code does with `page` that leaves an empty browser empty. Any other use of it could open a page.
+_PAGE_USES_THAT_OPEN_NOTHING = (_PAGE_SETUP_BEFORE_OPENING - {"context"}) | frozenset(
+    {"locator", "frame_locator", "get_by_role", "get_by_text", "get_by_label", "get_by_placeholder", "get_by_test_id"}
+    | {"get_by_title", "get_by_alt_text", "query_selector", "query_selector_all", "wait_for_selector"}
+    | {"wait_for_load_state", "click", "dblclick", "fill", "type", "press", "check", "uncheck", "select_option"}
+    | {"set_input_files", "hover", "focus", "tap", "keyboard", "mouse", "title", "url", "content", "inner_text"}
+    | {"inner_html", "text_content", "get_attribute", "input_value", "is_visible", "is_enabled", "is_checked"}
+    | {"screenshot"}
+)
 
 # Bounds the walk into nested blocks; workflows nest a few levels, not hundreds.
 _MAX_BLOCK_NESTING_DEPTH = 10
@@ -664,16 +764,19 @@ def _name_resume_session_for_plan(
     return True
 
 
-async def _frontier_runtime_page_url(ctx: AgentContext) -> str | None:
+async def _frontier_runtime_page_url(ctx: AgentContext, *, use_chat_browser_page: bool = False) -> str | None:
     """Live page of the browser holding the verified state, or None when it cannot be read.
 
     A head start runs in a browser the chat does not keep, so that browser — not the chat's — is
-    the one whose page can speak for where a resumed frontier would start.
+    the one whose page can speak for where a resumed frontier would start. A test that must run in the
+    chat's browser cannot resume another one, so it gets no page and its labels are not shortened to a resume.
     """
     if not ctx.verified_prefix_block_end_urls:
         return None
     session_id = ctx.verified_prefix_block_end_session_id
     if not session_id:
+        return None
+    if use_chat_browser_page and ctx.running_browser_pin is None and session_id != ctx.browser_session_id:
         return None
     # A self-heal turn resolves its own browser whatever session is asked for, so the page read
     # back would not be the browser named here.
@@ -744,8 +847,148 @@ def _block_can_start_browser_run(block: object) -> bool:
     return _valid_runtime_anchor_url(getattr(block, "url", None)) is not None
 
 
+def _code_needs_an_open_page(code: str | None) -> bool | None:
+    """Whether the code's first use of `page` is anything but opening one; None when it uses no page."""
+    code = code or ""
+    try:
+        tree = ast.parse(textwrap.dedent(code))
+        nodes = list(ast.walk(tree))
+    except (SyntaxError, ValueError, RecursionError, MemoryError):
+        # Code with a Jinja statement is no Python until the run renders it, so its first use of the page is unknown.
+        return True if "{%" in code and re.search(r"\bpage\b", code) else None
+    helpers = {node.name: node.body for node in tree.body if isinstance(node, ast.FunctionDef | ast.AsyncFunctionDef)}
+    setup = {
+        id(node.value) for node in nodes if isinstance(node, ast.Attribute) and node.attr in _PAGE_SETUP_BEFORE_OPENING
+    }
+
+    def page_uses(statements: Iterable[ast.stmt]) -> Iterator[ast.Name]:
+        """In the order they run: a helper's body runs where the helper is first named."""
+        names = [node for statement in statements for node in ast.walk(statement) if isinstance(node, ast.Name)]
+        for name in sorted(names, key=lambda node: (node.lineno, node.col_offset)):
+            if name.id == "page" and id(name) not in setup:
+                yield name
+            elif name.id in helpers:
+                yield from page_uses(helpers.pop(name.id))
+
+    main_code = [node for node in tree.body if not isinstance(node, ast.FunctionDef | ast.AsyncFunctionDef)]
+    first = next(page_uses(main_code), None)
+    if first is None:
+        return None
+    return not any(isinstance(node, ast.Attribute) and node.attr == "goto" and node.value is first for node in nodes)
+
+
+def first_steps_on_the_page(
+    labels: list[str], definition: WorkflowDefinition, *, loops_can_be_empty: bool = False
+) -> dict[str, bool]:
+    """The step that uses the browser's page first, with whether it expects one to be open already. Several steps when
+    a conditional comes before it, because the run can skip any step after that, or when a loop may run zero times."""
+    by_label = {block.label: block for block in get_all_blocks(definition.blocks)}
+    steps: dict[str, bool] = {}
+    after_conditional = False
+    for block in runnable_blocks(get_all_blocks([by_label[label] for label in labels if label in by_label])):
+        needs_open_page: bool | None = None
+        if block.block_type == BlockType.CONDITIONAL:
+            after_conditional = True
+        elif block.block_type == BlockType.GOTO_URL:
+            needs_open_page = False
+        elif block.block_type == BlockType.CODE:
+            needs_open_page = _code_needs_an_open_page(block.code if isinstance(block, _HasCode) else None)
+        elif block.block_type in _BLOCK_TYPES_ON_THE_PAGE:
+            needs_open_page = not getattr(block, "url", None)
+        if needs_open_page is not None:
+            steps[block.label] = needs_open_page
+            if not after_conditional and (block.label in labels or not loops_can_be_empty):
+                break
+    return steps
+
+
+def _code_nodes(code: str) -> list[ast.AST] | None:
+    try:
+        return list(ast.walk(ast.parse(textwrap.dedent(code))))
+    except (SyntaxError, ValueError, RecursionError, MemoryError):
+        return None
+
+
+def _code_can_open_a_page(code: str) -> bool:
+    nodes = _code_nodes(code)
+    if nodes is None or re.search(r"\b(goto|set_content|evaluate\w*|location|open_page|globals|locals|vars)\b", code):
+        return True
+    harmless = {
+        id(node.value)
+        for node in nodes
+        if isinstance(node, ast.Attribute) and node.attr in _PAGE_USES_THAT_OPEN_NOTHING
+    }
+    return any(isinstance(node, ast.Name) and node.id == "page" and id(node) not in harmless for node in nodes)
+
+
+def _as_it_runs(block: Block) -> Block:
+    return next(iter(runnable_blocks([block])), block)
+
+
+def can_open_a_page(block: Block) -> bool:
+    """Whether the step could open a page in an empty browser. Unlike ``first_steps_on_the_page`` it says yes in doubt."""
+    block = _as_it_runs(block)
+    if isinstance(block, CodeBlock):
+        return _code_can_open_a_page(block.code)
+    if isinstance(block, WorkflowTriggerBlock):
+        return block.use_parent_browser_session
+    return block.block_type in _BLOCK_TYPES_THAT_OPEN_A_PAGE or (
+        block.block_type in _BLOCK_TYPES_ON_THE_PAGE and bool(getattr(block, "url", None))
+    )
+
+
+def _loop_list_is_data(listed: str, workflow: Workflow) -> bool:
+    """Whether the run reads the list as one template expression. Any other text, and another loop's output, it takes to
+    the page."""
+    expression = f"{listed.strip(' {}')} | tojson"
+    template = f"{{{{ {expression} }}}}"
+    try:
+        # Unoptimized, so that this check for unknown filters folds no constants.
+        jinja_sandbox_env.overlay(optimized=False).compile_expression(expression)
+        # The filter binds tighter than an operator, so `a or b` comes out as Python text that the run can't read.
+        match jinja_sandbox_env.parse(template).body:
+            case [jinja_nodes.Output(nodes=[jinja_nodes.Filter(name="tojson")])]:
+                return "{{" in listed and not _names_a_loop(template, workflow)
+        return False
+    except (TemplateError, SyntaxError, ValueError, RecursionError, MemoryError):
+        return False
+
+
+def run_state_used(block: Block, workflow: Workflow) -> Literal["browser", "files"] | None:
+    """What the step uses of what earlier steps leave behind. In doubt that is the browser, a desktop's included."""
+    block = _as_it_runs(block)
+    if isinstance(block, CodeBlock):
+        nodes = _code_nodes(block.code)
+        if nodes is None:
+            return "browser"
+        names = {node.id for node in nodes if isinstance(node, ast.Name)} & _CODE_NAMES_ON_RUN_STATE
+        if names - _CODE_NAMES_ON_FILES_ONLY:
+            return "browser"
+        return "files" if names else None
+    if isinstance(block, ForLoopBlock):
+        listed = block.loop_variable_reference
+        return "browser" if listed and not _loop_list_is_data(listed, workflow) else None
+    if isinstance(block, WhileLoopBlock | ConditionalBlock):
+        criteria = (
+            [block.condition]
+            if isinstance(block, WhileLoopBlock)
+            else [branch.criteria for branch in block.branch_conditions if branch.criteria is not None]
+        )
+        # A condition in plain words is read from the page.
+        return "browser" if any(item.criteria_type == "prompt" for item in criteria) else None
+    if isinstance(block, HttpRequestBlock):
+        return "files" if block.files or block.save_response_as_file else None
+    if block.block_type in _BLOCK_TYPES_ON_FILES_ONLY:
+        return "files"
+    return None if block.block_type in _BLOCK_TYPES_WITHOUT_BROWSER_OR_FILES else "browser"
+
+
 def _serialized_frontier_block_configs(frontier_labels: list[str], new_definition: object | None) -> list[str]:
-    by_label = _blocks_by_label(new_definition)
+    by_label = (
+        {block.label: block for block in get_all_blocks(new_definition.blocks)}
+        if isinstance(new_definition, WorkflowDefinition)
+        else _blocks_by_label(new_definition)
+    )
     serialized_configs: list[str] = []
     for label in frontier_labels:
         block = by_label.get(label)
@@ -781,7 +1024,7 @@ def _classify_frontier_jinja_refs(
     first of ``{{ a.output.x ~ b.output.x }}`` would leave ``b`` undefined in the scoped run."""
     if serialized_configs is None:
         serialized_configs = _serialized_frontier_block_configs(frontier_labels, new_definition)
-    known_labels = set(_blocks_by_label(new_definition))
+    known_labels = set(_blocks_by_label(new_definition)) | set(_top_level_labels(new_definition))
     parameter_keys = _workflow_parameter_keys(new_definition)
     output_producers = _declared_output_producers(new_definition)
     known_roots = known_labels | parameter_keys | _TEMPLATE_BUILTIN_ROOTS
@@ -809,6 +1052,13 @@ def _classify_frontier_jinja_refs(
     return suffix_form_refs, block_form_refs, unknown_roots
 
 
+def _top_level_labels(definition: object | None) -> dict[str, str]:
+    """Every block label, nested ones included, with the label of the top-level block it runs inside."""
+    if not isinstance(definition, WorkflowDefinition):
+        return {}
+    return {member.label: block.label for block in definition.blocks for member in get_all_blocks([block])}
+
+
 def _declared_output_producers(definition: object | None) -> dict[str, str]:
     if not isinstance(definition, WorkflowDefinition):
         return {}
@@ -822,31 +1072,42 @@ def _declared_output_producers(definition: object | None) -> dict[str, str]:
     return producers
 
 
+def _output_references(
+    frontier_labels: list[str],
+    new_definition: object | None,
+    serialized_configs: list[str] | None = None,
+) -> dict[str, list[OutputReferenceKind]]:
+    """The blocks whose outputs the frontier reads, each with the ways it is read."""
+    suffix_refs, block_form_refs, _ = _classify_frontier_jinja_refs(frontier_labels, new_definition, serialized_configs)
+    references: dict[str, list[OutputReferenceKind]] = {label: ["template"] for label in suffix_refs | block_form_refs}
+    if isinstance(new_definition, WorkflowDefinition):
+        producers = _declared_output_producers(new_definition)
+        blocks = {block.label: block for block in get_all_blocks(new_definition.blocks)}
+        for label in frontier_labels:
+            block = blocks.get(label)
+            if block is None:
+                continue
+            declared: list[tuple[OutputReferenceKind, Parameter]] = []
+            for member in get_all_blocks([block]):
+                declared.extend(("parameter_keys", item) for item in getattr(member, "parameters", None) or [])
+                if isinstance(member, ForLoopBlock) and member.loop_over is not None:
+                    declared.append(("loop_over", member.loop_over))
+            for kind, parameter in declared:
+                while isinstance(parameter, ContextParameter):
+                    parameter = parameter.source
+                if isinstance(parameter, OutputParameter) and parameter.key in producers:
+                    kinds = references.setdefault(producers[parameter.key], [])
+                    if kind not in kinds:
+                        kinds.append(kind)
+    return references
+
+
 def _referenced_output_labels(
     frontier_labels: list[str],
     new_definition: object | None,
     serialized_configs: list[str] | None = None,
 ) -> set[str]:
-    suffix_refs, block_form_refs, _ = _classify_frontier_jinja_refs(frontier_labels, new_definition, serialized_configs)
-    declared_refs: set[str] = set()
-    if isinstance(new_definition, WorkflowDefinition):
-        producers = _declared_output_producers(new_definition)
-        blocks = {block.label: block for block in new_definition.blocks}
-        for label in frontier_labels:
-            block = blocks.get(label)
-            if block is None:
-                continue
-            parameters: list[Parameter] = []
-            for member in get_all_blocks([block]):
-                parameters.extend(getattr(member, "parameters", None) or [])
-                if isinstance(member, ForLoopBlock) and member.loop_over is not None:
-                    parameters.append(member.loop_over)
-            for parameter in parameters:
-                while isinstance(parameter, ContextParameter):
-                    parameter = parameter.source
-                if isinstance(parameter, OutputParameter) and parameter.key in producers:
-                    declared_refs.add(producers[parameter.key])
-    return suffix_refs | block_form_refs | declared_refs
+    return set(_output_references(frontier_labels, new_definition, serialized_configs))
 
 
 def _unknown_jinja_roots(
@@ -1023,11 +1284,13 @@ def _storage_order_is_traversal_order(new_definition: object | None, before_labe
     With ``before_label`` only that block's prefix has to be ordered, so a workflow that branches
     after a linear sign-in still knows what preceded it. An edge from later in the workflow back
     into the prefix is read too: it means a stored predecessor can run after the frontier instead.
+    A nested block has the prefix of the top-level block it runs inside.
     """
     blocks = list(getattr(new_definition, "blocks", None) or [])
     limit = len(blocks)
     if before_label is not None:
         labels = [getattr(block, "label", None) for block in blocks]
+        before_label = _top_level_labels(new_definition).get(before_label, before_label)
         if before_label not in labels:
             return False
         limit = labels.index(before_label)
@@ -1063,11 +1326,14 @@ def _anchored_plan(
     its own; the chat's browser is a build-test target only for an unanchored start.
 
     The plan never gains a label the caller did not request: an earlier block can submit, send or
-    pay, and replaying one to rebuild state would repeat that effect.
+    pay, and replaying one to rebuild state would repeat that effect. A shortened request stays short here;
+    the dispatch runs the whole one when it can start, which a plan can't tell.
     """
     labels_to_execute, block_outputs_to_seed, frontier_start_label = plan
+    ctx.frontier_needs_whole_request = False
     # Traversal order, not storage order: the finally block runs outside it and is never the head.
     workflow_labels = _executable_workflow_block_labels(new_definition)
+    shortened = bool(requested_labels) and labels_to_execute != requested_labels
     if (
         labels_to_execute
         and frontier_start_label == labels_to_execute[0]
@@ -1076,28 +1342,25 @@ def _anchored_plan(
         # A definition whose stored order is not its run order cannot say which blocks precede
         # this one, so nothing here may claim a prefix ran or that a browser holds its state.
         positional = _storage_order_is_traversal_order(new_definition, frontier_start_label)
-        if positional and _has_verified_prefix_before_frontier(
+        follows_verified_prefix = positional and _has_verified_prefix_before_frontier(
             ctx,
             new_definition,
             frontier_start_label,
             include_recorded_failed_prefix=include_recorded_failed_prefix,
+        )
+        if follows_verified_prefix and _name_resume_session_for_plan(
+            ctx, labels_to_execute, frontier_start_label, new_definition, runtime_page_url
         ):
-            if _name_resume_session_for_plan(
-                ctx, labels_to_execute, frontier_start_label, new_definition, runtime_page_url
-            ):
-                return labels_to_execute, block_outputs_to_seed, frontier_start_label, "resumed"
-            needs_own_browser = True
-        else:
-            needs_own_browser = not positional or _frontier_replays_a_credential_fill(
-                labels_to_execute, frontier_start_label, new_definition
-            )
-        if needs_own_browser:
-            # No browser can be named for this start, so run the whole request in a blank one: a narrowed
-            # slice depends on browser state its earlier blocks set up. Outputs of blocks the restored
-            # request does not run are data, not browser state, so their seeds stay.
-            if requested_labels:
-                labels_to_execute = list(requested_labels)
-                frontier_start_label = requested_labels[0]
+            return labels_to_execute, block_outputs_to_seed, frontier_start_label, "resumed"
+        cannot_borrow_a_browser = not positional or _frontier_replays_a_credential_fill(
+            labels_to_execute, frontier_start_label, new_definition
+        )
+        if follows_verified_prefix or cannot_borrow_a_browser:
+            # No browser can be named for this start, and it depends on browser state that earlier steps set up.
+            ctx.frontier_needs_whole_request = shortened
+            ctx.frontier_requires_own_browser = True
+            if not shortened:
+                # An output that no step reads only stood for browser state, which this browser does not have.
                 executed = (
                     executed_suffix_labels(labels_to_execute, new_definition)
                     if isinstance(new_definition, WorkflowDefinition)
@@ -1115,11 +1378,11 @@ def _anchored_plan(
                 ctx.frontier_origin_reused_labels = [
                     label for label in ctx.frontier_origin_reused_labels if label in block_outputs_to_seed
                 ]
-            ctx.frontier_requires_own_browser = True
             LOG.info(
                 "ember_frontier_start_requires_own_browser",
                 frontier_start_label=frontier_start_label,
                 labels_to_execute=labels_to_execute,
+                needs_whole_request=ctx.frontier_needs_whole_request,
             )
     return (
         labels_to_execute,
@@ -1155,6 +1418,7 @@ def _plan_frontier(
                 "labels_to_execute": list(labels_to_execute),
                 "frontier_start_label": frontier_start_label,
                 "frontier_start_provenance": start_provenance,
+                "needs_whole_request": ctx.frontier_needs_whole_request,
                 "seed_labels": sorted(seed),
                 "origin_reused_labels": list(ctx.frontier_origin_reused_labels),
                 "reused_block_outputs": [
@@ -1180,11 +1444,15 @@ def _plan_frontier_uncaptured(
         source.source == "named" for source in ctx.frontier_selected_output_sources.values()
     ):
         return plan
-    # A named run that supplies no producer leaves the call planned exactly as one that names no run.
-    drop_named_output_source()
+    # A named run that supplies no producer leaves the call planned exactly as one that names no run. It stays on
+    # offer, because dispatch can still run steps this plan left out.
     named_refusal = ctx.frontier_named_output_refusal
-    plan = _plan_frontier_from_sources(ctx, requested_labels, old_definition, new_definition, runtime_page_url)
+    named_reasons = ctx.frontier_output_refusals
+    with without_named_output_source():
+        plan = _plan_frontier_from_sources(ctx, requested_labels, old_definition, new_definition, runtime_page_url)
     ctx.frontier_named_output_refusal = named_refusal
+    # Why the run the caller named could not supply an output says more than why no other run could.
+    ctx.frontier_output_refusals = {**ctx.frontier_output_refusals, **named_reasons}
     return plan
 
 
@@ -1198,6 +1466,7 @@ def _plan_frontier_from_sources(
     ctx.frontier_origin_reused_labels = []
     ctx.frontier_origin_output_refusal = None
     ctx.frontier_named_output_refusal = None
+    ctx.frontier_output_refusals = {}
     ctx.frontier_selected_output_sources = {}
     carrier = ctx.repair_origin_outputs
     if (
@@ -1241,76 +1510,28 @@ def _plan_frontier_from_sources(
             ctx.frontier_resume_session_id = None
             ctx.frontier_requires_own_browser = False
             labels, seed, start = resolve_suffix_outputs(ctx, labels, new_definition, requested_labels)
-            if ctx.frontier_origin_output_refusal is not None:
+            if ctx.frontier_origin_output_refusal is not None and labels == requested_labels:
                 if not _storage_order_is_traversal_order(new_definition, earliest):
                     ctx.frontier_requires_own_browser = True
-                return _anchored_plan(ctx, (labels, seed, start), new_definition, runtime_page_url, requested_labels)
+                if not ctx.frontier_selected_output_sources:
+                    return _anchored_plan(
+                        ctx, (labels, seed, start), new_definition, runtime_page_url, requested_labels
+                    )
             if not ctx.frontier_selected_output_sources:
                 base = _plan_frontier_base(ctx, requested_labels, old_definition, new_definition, runtime_page_url)
                 return _fill_seed_from_origin(ctx, base, new_definition, requested_labels)
-            return _anchor_selected_suffix(
-                ctx, (labels, seed, start), labels, new_definition, runtime_page_url, requested_labels
+            return _anchored_plan(
+                ctx,
+                (labels, seed, start),
+                new_definition,
+                runtime_page_url,
+                requested_labels,
+                # A failed run's completed outputs are parameter facts, not browser-position
+                # evidence. Actual verified prefix evidence still requires its matching browser.
+                include_recorded_failed_prefix=False,
             )
     plan = _plan_frontier_base(ctx, requested_labels, old_definition, new_definition, runtime_page_url)
     return _fill_seed_from_origin(ctx, plan, new_definition, requested_labels)
-
-
-def _anchor_selected_suffix(
-    ctx: AgentContext,
-    resolved: UnanchoredPlan,
-    selected_for_labels: list[str],
-    definition: WorkflowDefinition,
-    runtime_page_url: str | None,
-    requested_labels: list[str],
-) -> FrontierPlan:
-    plan = _anchored_plan(
-        ctx,
-        resolved,
-        definition,
-        runtime_page_url,
-        requested_labels,
-        # A failed run's completed outputs are parameter facts, not browser-position
-        # evidence. Actual verified prefix evidence still requires its matching browser.
-        include_recorded_failed_prefix=not bool(ctx.frontier_selected_output_sources),
-    )
-    if ctx.frontier_resume_session_id and ctx.frontier_origin_reused_labels:
-        ctx.frontier_resume_session_id = None
-        ctx.frontier_requires_own_browser = False
-        ctx.frontier_selected_output_sources = {}
-        ctx.frontier_origin_reused_labels = []
-        return _anchored_plan(
-            ctx,
-            (list(requested_labels), {}, requested_labels[0]),
-            definition,
-            runtime_page_url,
-            requested_labels,
-        )
-    if plan[0] != selected_for_labels:
-        # Outputs were selected for other labels, so the anchored labels need their own.
-        ctx.frontier_selected_output_sources = {}
-        ctx.frontier_origin_reused_labels = []
-        ctx.frontier_origin_output_refusal = None
-        ctx.frontier_named_output_refusal = None
-        return _fill_seed_from_origin(ctx, (plan[0], {}, plan[2], plan[3]), definition, requested_labels)
-    return plan
-
-
-def replan_without_named_source(
-    ctx: AgentContext,
-    request: FrontierRequest | None,
-    refusal: OriginOutputRefusalDetail,
-    selected: dict[str, SelectedOutputSource],
-) -> FrontierPlan | None:
-    """When a dispatch recheck refuses an output the named run supplied, drop that run for the rest of the call and
-    plan it as a call that names no run, leaving the plan on the context for the re-entry."""
-    source = selected.get(refusal.block_label)
-    if request is None or source is None or source.source != "named":
-        return None
-    drop_named_output_source()
-    plan = request.plan(ctx)
-    ctx.frontier_named_output_refusal = refusal
-    ctx.frontier_start_provenance = plan[3]
-    return plan
 
 
 def _without_per_version_parameter_ids(value: JsonValue) -> JsonValue:
@@ -1339,14 +1560,52 @@ def _producer_shape(config: dict[str, JsonValue]) -> JsonValue:
     return _without_per_version_parameter_ids({key: value for key, value in config.items() if key not in ignored})
 
 
+# Ember's save path mints a new id for every branch, so a conditional always counts as changed between two conversions.
+# Remembered shapes repeat their ids and would make it look unchanged.
+def _with_new_branch_ids(shape: JsonValue) -> JsonValue:
+    if not isinstance(shape, dict):
+        return shape
+    renewed = dict(shape)
+    branches = shape.get("branch_conditions")
+    if shape.get("block_type") == "conditional" and isinstance(branches, list):
+        renewed["branch_conditions"] = [
+            {**branch, "id": str(uuid4())} if isinstance(branch, dict) else branch for branch in branches
+        ]
+    loop_blocks = shape.get("loop_blocks")
+    if isinstance(loop_blocks, list):
+        renewed["loop_blocks"] = [_with_new_branch_ids(block) for block in loop_blocks]
+    return renewed
+
+
 def _cross_version_block_shapes(definition: WorkflowDefinition, workflow_id: str) -> dict[str, JsonValue] | None:
-    # Both versions go through Copilot's own save path first, so a version authored elsewhere (the API,
-    # say) is compared by what Copilot would persist rather than by how its author serialized it.
     try:
-        normalized = ember_round_trip_definition(definition, workflow_id=workflow_id)
+        return {
+            label: _with_new_branch_ids(shape)
+            for label, shape in pickle.loads(_pickled_block_shapes(definition, workflow_id)).items()
+        }
     except Exception as exc:
         LOG.info("ember_frontier_origin_producer_shape_unavailable", error_type=type(exc).__name__)
         return None
+
+
+# Block shapes of recent definitions, because normalizing a definition writes and parses it as YAML. Keyed by content,
+# so one edited in place is normalized again, and through repr because model_dump_json rejects a lone surrogate.
+@cached(
+    LRUCache(maxsize=32 * 1024 * 1024, getsizeof=len),
+    key=lambda definition, workflow_id: (
+        workflow_id,
+        sha256(repr(definition.model_dump(mode="json")).encode()).digest(),
+    ),
+    lock=Lock(),
+)
+def _pickled_block_shapes(definition: WorkflowDefinition, workflow_id: str) -> bytes:
+    return pickle.dumps(_normalized_block_shapes(definition, workflow_id))
+
+
+def _normalized_block_shapes(definition: WorkflowDefinition, workflow_id: str) -> dict[str, JsonValue]:
+    # Both versions go through Copilot's own save path first, so a version authored elsewhere (the API,
+    # say) is compared by what Copilot would persist rather than by how its author serialized it.
+    normalized = ember_round_trip_definition(definition, workflow_id=workflow_id)
     return {
         label: _producer_shape(_canonical_block_config(block)) for label, block in _blocks_by_label(normalized).items()
     }
@@ -1359,14 +1618,16 @@ def _upstream_prefix(producer: str, definition: WorkflowDefinition) -> list[str]
 
 
 def _producer_dependencies(producer: str, definition: WorkflowDefinition) -> set[str]:
-    """The producer and the structured output dependencies its value was computed from."""
+    """The producer and the top-level blocks holding the structured outputs its value was computed from."""
+    containers = _top_level_labels(definition)
     dependencies: set[str] = set()
     pending = [producer]
     while pending:
         label = pending.pop()
         if label not in dependencies:
             dependencies.add(label)
-            pending.extend(_referenced_output_labels([label], definition) - dependencies)
+            referenced = _referenced_output_labels([label], definition)
+            pending.extend({containers.get(name, name) for name in referenced} - dependencies)
     return dependencies
 
 
@@ -1414,14 +1675,9 @@ def _eligible_origin_output(
     snapshot = origin_snapshot(ctx.repair_origin_outputs)
     if not isinstance(snapshot, OriginOutputSnapshot):
         return refused(snapshot or OriginOutputRefusal.OUTPUT_UNAVAILABLE)
-    workflow_labels = _executable_workflow_block_labels(new_definition)
-    if (
-        producer not in workflow_labels
-        or first_executed_label not in workflow_labels
-        or workflow_labels.index(producer) >= workflow_labels.index(first_executed_label)
-        or not _storage_order_is_traversal_order(new_definition, first_executed_label)
-        or not _storage_order_is_traversal_order(snapshot.definition, producer)
-    ):
+    if not _reuse_order_provable(
+        producer, first_executed_label, new_definition
+    ) or not _storage_order_is_traversal_order(snapshot.definition, producer):
         return refused(OriginOutputRefusal.ORDER_UNPROVABLE)
     recorded = snapshot.outputs.get(producer)
     if recorded is None:
@@ -1459,12 +1715,40 @@ def _eligible_origin_output(
     # scrub marker, so a stored null cannot be told apart from a scrubbed value.
     if not recorded.has_value or recorded.value is None:
         return refused(OriginOutputRefusal.OUTPUT_UNAVAILABLE)
+    if _names_file_of_run(recorded.value, ctx.repair_origin_outputs_run_id):
+        return refused(OriginOutputRefusal.EARLIER_RUN_FILE_PATH)
     return recorded
 
 
+def _names_file_of_run(value: JsonValue, workflow_run_id: str | None) -> bool:
+    """Whether the value holds an absolute path in the run's own folder, which later runs cannot open. A ``file_path``
+    beside a link to the same file does not count, because a file block reads the link."""
+    if isinstance(value, dict):
+        has_link = bool(value.get("url")) or extract_file_url_from_block_output(value) not in (
+            None,
+            value.get("file_path"),
+        )
+        return any(
+            _names_file_of_run(item, workflow_run_id)
+            for key, item in value.items()
+            if not (has_link and key == "file_path")
+        )
+    if isinstance(value, list):
+        return any(_names_file_of_run(item, workflow_run_id) for item in value)
+    return isinstance(value, str) and value.startswith("/") and workflow_run_id in PurePosixPath(value).parts
+
+
 def executed_suffix_labels(labels: list[str], definition: WorkflowDefinition) -> list[str]:
+    """The labels the run executes: the finally block always runs, and a block runs the blocks nested in it."""
     finally_label = definition.finally_block_label
-    return [*labels, finally_label] if finally_label and finally_label not in labels else list(labels)
+    requested = [*labels, finally_label] if finally_label else list(labels)
+    nested = [
+        member.label
+        for block in get_all_blocks(definition.blocks)
+        if block.label in requested
+        for member in get_all_blocks([block])
+    ]
+    return list(dict.fromkeys([*requested, *nested]))
 
 
 def _select_output_source(
@@ -1472,6 +1756,7 @@ def _select_output_source(
     producer: str,
     first_label: str,
     definition: WorkflowDefinition,
+    rejected: RejectedOutputSources,
 ) -> SelectedOutputSource | OriginOutputRefusalDetail:
     carrier = ctx.repair_origin_outputs
     if not _reuse_order_provable(producer, first_label, definition):
@@ -1480,17 +1765,20 @@ def _select_output_source(
         )
     candidate_shapes = _cross_version_block_shapes(definition, ctx.workflow_id)
     refused_reason = OriginOutputRefusal.UPSTREAM_ABSENT
+    rejection: OriginOutputRefusalDetail | None = None
     if producer in (ctx.verified_block_outputs or {}):
         verified = carrier.verified_sources.get(producer) if isinstance(carrier, RunOutputCarrier) else None
-        if verified is not None:
-            if (
-                _storage_order_is_traversal_order(verified.snapshot.definition, producer)
-                and selected_output_definition_refusal({producer: verified}, definition, ctx.workflow_id) is None
-            ):
-                return verified
-        else:
+        if verified is None:
             # Legacy verified state predates source receipts; retain its selection semantics.
             return OriginOutputRefusalDetail(OriginOutputRefusal.OUTPUT_UNAVAILABLE, producer, None)
+        rejection = rejected.get((producer, verified.workflow_run_id))
+        if not _storage_order_is_traversal_order(verified.snapshot.definition, producer):
+            refused_reason = OriginOutputRefusal.ORDER_UNPROVABLE
+        elif rejection is None:
+            refusal = selected_output_definition_refusal({producer: verified}, definition, ctx.workflow_id)
+            if refusal is None:
+                return verified
+            refused_reason = refusal.reason
     if isinstance(carrier, RunOutputCarrier):
         sources = sorted(
             carrier.sources.values(), key=lambda source: (source.created_at, source.workflow_run_id), reverse=True
@@ -1498,14 +1786,18 @@ def _select_output_source(
         for source in sources:
             if producer not in source.snapshot.outputs:
                 continue
+            if (already_refused := rejected.get((producer, source.workflow_run_id))) is not None:
+                rejection = rejection or already_refused
+                continue
             reason = _recorded_source_refusal(
-                producer, source.snapshot, definition, candidate_shapes, ctx.workflow_id, source="banked"
+                producer, source, definition, candidate_shapes, ctx.workflow_id, kind="banked"
             )
             if reason is None:
                 return SelectedOutputSource(producer, source.workflow_run_id, "banked", source.snapshot)
             refused_reason = reason
     snapshot = origin_snapshot(carrier)
-    if snapshot is not None:
+    origin_run_id = ctx.repair_origin_outputs_run_id
+    if snapshot is not None and (producer, origin_run_id) not in rejected:
         shapes = (
             _cross_version_block_shapes(snapshot.definition, ctx.workflow_id)
             if isinstance(snapshot, OriginOutputSnapshot)
@@ -1514,24 +1806,33 @@ def _select_output_source(
         )
         eligible = _eligible_origin_output(ctx, producer, first_label, definition, shapes)
         if isinstance(eligible, OriginOutputRefusalDetail):
-            return eligible
-        if isinstance(snapshot, OriginOutputSnapshot) and ctx.repair_origin_outputs_run_id is not None:
-            return SelectedOutputSource(producer, ctx.repair_origin_outputs_run_id, "origin", snapshot)
-    return OriginOutputRefusalDetail(refused_reason, producer, ctx.repair_origin_outputs_run_id)
+            return rejection or eligible
+        if isinstance(snapshot, OriginOutputSnapshot) and origin_run_id is not None:
+            return SelectedOutputSource(producer, origin_run_id, "origin", snapshot)
+    return (
+        rejection
+        or rejected.get((producer, origin_run_id))
+        or OriginOutputRefusalDetail(refused_reason, producer, origin_run_id)
+    )
 
 
 def _reuse_order_provable(producer: str, first_label: str, definition: WorkflowDefinition) -> bool:
     workflow_labels = _executable_workflow_block_labels(definition)
+    start = _top_level_labels(definition).get(first_label)
     return (
         producer in workflow_labels
-        and first_label in workflow_labels
-        and workflow_labels.index(producer) < workflow_labels.index(first_label)
-        and _storage_order_is_traversal_order(definition, first_label)
+        and start in workflow_labels
+        and workflow_labels.index(producer) < workflow_labels.index(start)
+        and _storage_order_is_traversal_order(definition, start)
     )
 
 
 def _named_output_source(
-    ctx: AgentContext, producer: str, first_label: str, definition: WorkflowDefinition
+    ctx: AgentContext,
+    producer: str,
+    first_label: str,
+    definition: WorkflowDefinition,
+    rejected: RejectedOutputSources,
 ) -> SelectedOutputSource | OriginOutputRefusalDetail | None:
     named = current_named_output_source()
     if named is None:
@@ -1539,6 +1840,8 @@ def _named_output_source(
     if isinstance(named, RefusedOutputSource):
         owned = named.reason is not OriginOutputRefusal.FOREIGN_OR_MISMATCHED_ORIGIN
         return OriginOutputRefusalDetail(named.reason, producer, named.workflow_run_id if owned else None)
+    if (rejection := rejected.get((producer, named.workflow_run_id))) is not None:
+        return rejection
     if producer not in named.snapshot.outputs:
         reason: OriginOutputRefusal | None = OriginOutputRefusal.OUTPUT_UNAVAILABLE
     elif not _reuse_order_provable(producer, first_label, definition):
@@ -1546,11 +1849,11 @@ def _named_output_source(
     else:
         reason = _recorded_source_refusal(
             producer,
-            named.snapshot,
+            named,
             definition,
             _cross_version_block_shapes(definition, ctx.workflow_id),
             ctx.workflow_id,
-            source="named",
+            kind="named",
         )
     if reason is not None:
         return OriginOutputRefusalDetail(reason, producer, named.workflow_run_id)
@@ -1559,13 +1862,14 @@ def _named_output_source(
 
 def _recorded_source_refusal(
     producer: str,
-    snapshot: OriginOutputSnapshot,
+    source: CompletedOutputSource,
     definition: WorkflowDefinition,
     candidate_shapes: dict[str, JsonValue] | None,
     workflow_id: str,
     *,
-    source: OutputSourceKind,
+    kind: OutputSourceKind,
 ) -> OriginOutputRefusal | None:
+    snapshot = source.snapshot
     observed = snapshot.outputs[producer]
     if not _storage_order_is_traversal_order(snapshot.definition, producer):
         return OriginOutputRefusal.ORDER_UNPROVABLE
@@ -1578,8 +1882,10 @@ def _recorded_source_refusal(
         return OriginOutputRefusal.CHANGED_PRODUCER
     if observed.status != BlockStatus.completed:
         return OriginOutputRefusal.UPSTREAM_FAILED
-    if _recorded_output_unusable(observed, source):
+    if _recorded_output_unusable(observed, kind):
         return OriginOutputRefusal.OUTPUT_UNAVAILABLE
+    if _names_file_of_run(observed.value, source.workflow_run_id):
+        return OriginOutputRefusal.EARLIER_RUN_FILE_PATH
     return None
 
 
@@ -1607,10 +1913,158 @@ def selected_output_definition_refusal(
             reason = OriginOutputRefusal.OUTPUT_UNAVAILABLE
         elif observed.status != BlockStatus.completed:
             reason = OriginOutputRefusal.UPSTREAM_FAILED
+        elif _names_file_of_run(observed.value, source.workflow_run_id):
+            reason = OriginOutputRefusal.EARLIER_RUN_FILE_PATH
         else:
             continue
         return OriginOutputRefusalDetail(reason, producer, source.workflow_run_id)
     return None
+
+
+@dataclass(frozen=True, slots=True)
+class SuffixOutputs:
+    """The outputs a suffix starts with, and why each one it reads but does not get was refused."""
+
+    labels: list[str]
+    seed: dict[str, JsonValue] = field(default_factory=dict, repr=False)
+    selected: dict[str, SelectedOutputSource] = field(default_factory=dict, repr=False)
+    refusals: dict[str, OriginOutputRefusalDetail] = field(default_factory=dict)
+    named_refusals: dict[str, OriginOutputRefusalDetail] = field(default_factory=dict)
+
+    @property
+    def origin_refusal(self) -> OriginOutputRefusalDetail | None:
+        return next(iter(self.refusals.values()), None)
+
+    @property
+    def named_refusal(self) -> OriginOutputRefusalDetail | None:
+        return next(iter(self.named_refusals.values()), None)
+
+    @property
+    def refusal_by_label(self) -> dict[str, OriginOutputRefusalDetail]:
+        return {label: self.named_refusals.get(label, refusal) for label, refusal in self.refusals.items()}
+
+    @property
+    def origin_labels(self) -> list[str]:
+        return [label for label, source in self.selected.items() if source.source == "origin"]
+
+
+def select_suffix_outputs(
+    ctx: AgentContext,
+    labels: list[str],
+    definition: WorkflowDefinition,
+    requested_labels: list[str],
+    rejected: RejectedOutputSources | None = None,
+) -> SuffixOutputs:
+    """Find every output the suffix reads but does not produce. A refused output is left out on its own; the whole
+    request comes back only when it holds the block that produces the refused output, so running it supplies it."""
+    rejected = rejected or {}
+    executed = executed_suffix_labels(labels, definition)
+    if labels != requested_labels and _unknown_jinja_roots(executed, definition):
+        return select_suffix_outputs(ctx, list(requested_labels), definition, requested_labels, rejected)
+    missing = _referenced_output_labels(executed, definition) - set(executed)
+    outputs = SuffixOutputs(list(labels))
+    carrier = ctx.repair_origin_outputs
+    containers = _top_level_labels(definition)
+    # The loops of nested steps that this test runs by themselves, without their loop.
+    opened_loops = {containers[label] for label in labels if label in containers} - set(labels)
+    producer_order = _workflow_definition_block_labels(definition)
+    producer_order.extend(sorted(missing - set(producer_order)))
+    for producer in producer_order:
+        if producer not in missing:
+            continue
+        named = _named_output_source(ctx, producer, labels[0], definition, rejected)
+        if isinstance(named, SelectedOutputSource):
+            outputs.selected[producer] = named
+            outputs.seed[producer] = deepcopy(named.value)
+            continue
+        if named is not None:
+            outputs.named_refusals[producer] = (
+                named if named in rejected.values() else logged_origin_refusal(named, source="named")
+            )
+        if (
+            producer in (ctx.verified_block_outputs or {})
+            # The recorded output of a step in the same loop can be from another iteration.
+            and (producer in opened_loops or containers.get(producer) not in opened_loops)
+            and (not isinstance(carrier, RunOutputCarrier) or producer not in carrier.verified_sources)
+            and (producer, None) not in rejected
+        ):
+            outputs.seed[producer] = deepcopy(ctx.verified_block_outputs[producer])
+            continue
+        source = rejected.get((producer, None)) or _select_output_source(ctx, producer, labels[0], definition, rejected)
+        if isinstance(source, OriginOutputRefusalDetail):
+            outputs.refusals[producer] = source if source in rejected.values() else logged_origin_refusal(source)
+            continue
+        outputs.selected[producer] = source
+        outputs.seed[producer] = deepcopy(source.value)
+    if labels != requested_labels and any(
+        containers.get(producer, producer) in requested_labels for producer in outputs.refusals
+    ):
+        return whole_request_outputs(ctx, outputs, definition, requested_labels, rejected)
+    return outputs
+
+
+def whole_request_outputs(
+    ctx: AgentContext,
+    outputs: SuffixOutputs,
+    definition: WorkflowDefinition,
+    requested_labels: list[str],
+    rejected: RejectedOutputSources,
+) -> SuffixOutputs:
+    restored = select_suffix_outputs(ctx, list(requested_labels), definition, requested_labels, rejected)
+    return replace(
+        restored,
+        refusals={**outputs.refusals, **restored.refusals},
+        named_refusals={**outputs.named_refusals, **restored.named_refusals},
+    )
+
+
+def resumes_with_other_inputs(
+    ctx: AgentContext,
+    start_label: str,
+    workflow: Workflow,
+    given: Mapping[str, Any],
+    resolved_inputs: dict[str, Any],
+    selected: Mapping[str, SelectedOutputSource],
+) -> bool:
+    """Whether the caller gives an input another value than the steps that left the resumable browser had, so its page
+    can show another record. An input the caller leaves out is no request to change it, unless an output of another run
+    is used."""
+    definition = workflow.workflow_definition
+    workflow_keys = _workflow_level_input_keys(definition, workflow.browser_profile_key)
+    carrier = ctx.repair_origin_outputs
+    verified = carrier.verified_sources if isinstance(carrier, RunOutputCarrier) else {}
+    left_by = {label: verified[label] for label in _upstream_prefix(start_label, definition)[:-1] if label in verified}
+    browser_runs = {source.workflow_run_id for source in left_by.values()}
+    asks_for = (
+        given.keys()
+        if {source.workflow_run_id for source in selected.values()} <= browser_runs
+        else resolved_inputs.keys()
+    )
+    return any(
+        not _same_input(source.snapshot.input_values[key], resolved_inputs[key])
+        for label, source in left_by.items()
+        for key in (_producer_input_keys(label, definition) | workflow_keys) & asks_for & resolved_inputs.keys()
+        if key in source.snapshot.input_values
+    )
+
+
+def refused_verified_source(ctx: AgentContext, rejected: RejectedOutputSources) -> bool:
+    """Whether a refused output came from the run that left the resumable browser, so that browser is refused too."""
+    carrier = ctx.repair_origin_outputs
+    verified = carrier.verified_sources if isinstance(carrier, RunOutputCarrier) else {}
+    return any(
+        run_id is None or (producer in verified and verified[producer].workflow_run_id == run_id)
+        for producer, run_id in rejected
+    )
+
+
+def _offer_suffix_outputs(ctx: AgentContext, outputs: SuffixOutputs) -> None:
+    ctx.frontier_selected_output_sources = outputs.selected
+    ctx.frontier_origin_reused_labels = outputs.origin_labels
+    # A plan can be resolved twice, and a refusal from the first pass still explains the one that runs.
+    ctx.frontier_origin_output_refusal = outputs.origin_refusal or ctx.frontier_origin_output_refusal
+    ctx.frontier_named_output_refusal = outputs.named_refusal or ctx.frontier_named_output_refusal
+    ctx.frontier_output_refusals = {**ctx.frontier_output_refusals, **outputs.refusal_by_label}
 
 
 def resolve_suffix_outputs(
@@ -1618,46 +2072,81 @@ def resolve_suffix_outputs(
     labels: list[str],
     definition: WorkflowDefinition,
     requested_labels: list[str],
-) -> tuple[list[str], dict[str, JsonValue], str | None]:
-    actual_labels = executed_suffix_labels(labels, definition)
-    if _unknown_jinja_roots(actual_labels, definition):
-        ctx.frontier_selected_output_sources = {}
-        ctx.frontier_origin_reused_labels = []
-        return list(requested_labels), {}, requested_labels[0] if requested_labels else None
-    missing = _referenced_output_labels(actual_labels, definition) - set(actual_labels)
-    seed: dict[str, JsonValue] = {}
-    selected: dict[str, SelectedOutputSource] = {}
-    # Include dependencies whose producers are nested: top-level receipts cannot
-    # silently satisfy them, but their absence must restore the original request.
-    producer_order = _workflow_definition_block_labels(definition)
-    producer_order.extend(sorted(missing - set(producer_order)))
-    for producer in producer_order:
-        if producer not in missing:
-            continue
-        named = _named_output_source(ctx, producer, labels[0], definition)
-        if isinstance(named, SelectedOutputSource):
-            selected[producer] = named
-            seed[producer] = deepcopy(named.value)
-            continue
-        if named is not None and ctx.frontier_named_output_refusal is None:
-            ctx.frontier_named_output_refusal = logged_origin_refusal(named, source="named")
-        carrier = ctx.repair_origin_outputs
-        if producer in (ctx.verified_block_outputs or {}) and (
-            not isinstance(carrier, RunOutputCarrier) or producer not in carrier.verified_sources
-        ):
-            seed[producer] = deepcopy(ctx.verified_block_outputs[producer])
-            continue
-        source = _select_output_source(ctx, producer, labels[0], definition)
-        if isinstance(source, OriginOutputRefusalDetail):
-            ctx.frontier_origin_output_refusal = logged_origin_refusal(source)
-            ctx.frontier_selected_output_sources = {}
-            ctx.frontier_origin_reused_labels = []
-            return list(requested_labels), {}, requested_labels[0] if requested_labels else None
-        selected[producer] = source
-        seed[producer] = deepcopy(source.value)
-    ctx.frontier_selected_output_sources = selected
-    ctx.frontier_origin_reused_labels = [label for label, source in selected.items() if source.source == "origin"]
-    return list(labels), seed, labels[0] if labels else None
+) -> UnanchoredPlan:
+    outputs = select_suffix_outputs(ctx, labels, definition, requested_labels)
+    _offer_suffix_outputs(ctx, outputs)
+    return outputs.labels, outputs.seed, outputs.labels[0] if outputs.labels else None
+
+
+def recheck_suffix_outputs(
+    ctx: AgentContext,
+    seed: dict[str, JsonValue],
+    selected: dict[str, SelectedOutputSource],
+    workflow: Workflow,
+    resolved_inputs: dict[str, Any],
+    labels: list[str],
+    requested_labels: list[str],
+    rejected: RejectedOutputSources,
+    *,
+    execution_settings: OriginExecutionSettings | None,
+    browser_settings: OriginExecutionSettings | None = None,
+    saved_profile_id: str | None = None,
+    check_settings: bool = True,
+    unproven_input_key: str | None = None,
+) -> SuffixOutputs | None:
+    """None when every reused output still holds. Otherwise each refused one is replaced by its producer's next
+    source until none is refused, and every refused pair is added to ``rejected``. ``unproven_input_key`` refuses
+    all of them, because the run they are for reads an input that no source was compared on."""
+    outputs: SuffixOutputs | None = None
+    while True:
+        if unproven_input_key is not None:
+            refused = {
+                producer: logged_origin_refusal(
+                    OriginOutputRefusalDetail(
+                        OriginOutputRefusal.CHANGED_INPUT,
+                        producer,
+                        selected[producer].workflow_run_id if producer in selected else None,
+                        parameter_key=unproven_input_key,
+                    ),
+                    source=selected[producer].source if producer in selected else None,
+                )
+                for producer in seed
+            }
+        else:
+            refused = selected_output_run_refusals(
+                ctx,
+                selected,
+                workflow,
+                resolved_inputs,
+                labels[0],
+                execution_settings=execution_settings,
+                browser_settings=browser_settings,
+                saved_profile_id=saved_profile_id,
+                check_settings=check_settings,
+            )
+        if not refused:
+            return outputs
+        for producer, refusal in refused.items():
+            rejected[(producer, selected[producer].workflow_run_id if producer in selected else None)] = refusal
+        outputs = select_suffix_outputs(ctx, labels, workflow.workflow_definition, requested_labels, rejected)
+        labels, seed, selected = outputs.labels, outputs.seed, outputs.selected
+
+
+def plan_restored_request(
+    ctx: AgentContext,
+    outputs: SuffixOutputs,
+    definition: WorkflowDefinition,
+    runtime_page_url: str | None,
+) -> FrontierPlan:
+    """Plan the whole request a recheck restored, leaving the plan on the context for the run that takes it."""
+    _offer_suffix_outputs(ctx, outputs)
+    ctx.frontier_resume_session_id = None
+    ctx.frontier_requires_own_browser = False
+    plan = _anchored_plan(
+        ctx, (outputs.labels, outputs.seed, outputs.labels[0]), definition, runtime_page_url, outputs.labels
+    )
+    ctx.frontier_start_provenance = plan[3]
+    return plan
 
 
 def _fill_seed_from_origin(
@@ -1670,7 +2159,6 @@ def _fill_seed_from_origin(
     if (
         (ctx.repair_origin_outputs is None and current_named_output_source() is None)
         or new_definition is None
-        or ctx.frontier_resume_session_id
         or not labels
     ):
         return plan
@@ -1683,36 +2171,97 @@ def _fill_seed_from_origin(
         return _anchored_plan(
             ctx, (resolved_labels, resolved_seed, resolved_start), new_definition, None, requested_labels
         )
-    return labels, {**seed, **resolved_seed}, start, provenance
+    # The base plan copies verified outputs without these checks, so a refused one is still in its seed.
+    kept = {label: value for label, value in seed.items() if label not in ctx.frontier_output_refusals}
+    return labels, {**kept, **resolved_seed}, start, provenance
+
+
+def upstream_outputs_not_supplied(
+    labels: list[str],
+    seed: dict[str, JsonValue],
+    definition: WorkflowDefinition,
+    refusals: dict[str, OriginOutputRefusalDetail],
+) -> list[UpstreamOutputNotSupplied]:
+    """Every earlier output the run reads that neither it produces nor its seed holds. A step wired to a later step's
+    output is not listed, because a saved run lacks that one too."""
+    executed = executed_suffix_labels(labels, definition)
+    containers = _top_level_labels(definition)
+    references: dict[str, list[OutputReferenceKind]] = {}
+    read_by: dict[str, list[str]] = {}
+    order = _workflow_definition_block_labels(definition)
+
+    def runs_after(producer: str, reader: str) -> bool:
+        container = containers.get(producer)
+        return (
+            reader != definition.finally_block_label
+            and container in order
+            and order.index(container) > order.index(containers[reader])
+            and _storage_order_is_traversal_order(definition, container)
+        )
+
+    # A nested step requested by its own label runs without its loop, so it is the one that reads.
+    readers: dict[str, list[str]] = {}
+    for label in executed:
+        if label in containers:
+            readers.setdefault(containers[label] if containers[label] in executed else label, []).append(label)
+    for reader, members in readers.items():
+        for producer, kinds in _output_references(members, definition).items():
+            if runs_after(producer, reader):
+                continue
+            read_by.setdefault(producer, []).append(reader)
+            references[producer] = list(dict.fromkeys([*references.get(producer, []), *kinds]))
+    return [
+        UpstreamOutputNotSupplied.model_validate(
+            {
+                **(
+                    refusals.get(label) or OriginOutputRefusalDetail(OriginOutputRefusal.UPSTREAM_ABSENT, label, None)
+                ).as_payload(),
+                "read_by": read_by[label],
+                "referenced_as": references[label],
+            }
+        )
+        for label in containers
+        if label in references and label not in executed and label not in seed
+    ]
 
 
 def _producer_input_keys(producer: str, definition: WorkflowDefinition) -> set[str]:
-    """Run inputs the producer reads: workflow parameters it binds or its templates name."""
+    """Run inputs the producer reads: workflow parameters it binds, its templates name or its logins take their
+    account from."""
     block = _blocks_by_label(definition).get(producer)
     if block is None:
         return set()
     input_keys = {parameter.key for parameter in definition.parameters if isinstance(parameter, WorkflowParameter)}
-    referenced: set[str] = set()
-    stack: list[JsonValue] = [_canonical_block_config(block)]
+    logins = {
+        parameter.key: parameter.model_dump(mode="json")
+        for parameter in definition.parameters
+        if not isinstance(parameter, WorkflowParameter | OutputParameter)
+    }
+    config = _canonical_block_config(block)
+    login_keys = {root_parameter_key(root, logins) for root in jinja_roots(json.dumps(config, default=str))}
+    stack: list[JsonValue] = [config, *(login for key, login in logins.items() if key in login_keys)]
+    referenced = {
+        key for root in jinja_roots(json.dumps(stack, default=str)) if (key := root_parameter_key(root, input_keys))
+    }
     while stack:
         item = stack.pop()
         if isinstance(item, dict):
-            key = item.get("key")
-            if isinstance(key, str) and key in input_keys and "parameter_type" in item:
-                referenced.add(key)
+            if "parameter_type" in item:
+                # A login can name the input that holds its account, without a template.
+                named = {value for value in item.values() if isinstance(value, str)} & input_keys
+                referenced |= {key for key in named if key == item.get("key")} or named
             stack.extend(item.values())
         elif isinstance(item, list):
             stack.extend(item)
-    for serialized in _serialized_frontier_block_configs([producer], definition):
-        referenced.update(
-            key for root in jinja_roots(serialized) if (key := root_parameter_key(root, input_keys)) is not None
-        )
     return referenced
 
 
-def _workflow_prompt_input_keys(definition: WorkflowDefinition) -> set[str]:
+def _workflow_level_input_keys(definition: WorkflowDefinition, browser_profile_key: str | None) -> set[str]:
+    """Run inputs no block has to name: the workflow prompt reads them, or they pick the saved login."""
     input_keys = {parameter.key for parameter in definition.parameters if isinstance(parameter, WorkflowParameter)}
-    roots = jinja_roots(definition.workflow_system_prompt) if definition.workflow_system_prompt else set()
+    roots = {
+        root for text in (definition.workflow_system_prompt, browser_profile_key) if text for root in jinja_roots(text)
+    }
     return {key for root in roots if (key := root_parameter_key(root, input_keys)) is not None}
 
 
@@ -1756,11 +2305,12 @@ def origin_input_refusal(
     definition: WorkflowDefinition,
     resolved_inputs: dict[str, Any],
     *,
+    browser_profile_key: str | None = None,
     require_recorded_inputs: bool = False,
     source: OutputSourceKind | None = None,
 ) -> OriginOutputRefusalDetail | None:
-    """Refuse a reused origin output when the producer or a block before it would read a different input
-    in this test run than in the origin run, or when the origin input cannot be proven."""
+    """Refuse a reused origin output when the producer, a block before it or the workflow itself would read a
+    different input in this test run than in the origin run, or when the origin input cannot be proven."""
     snapshot = origin_snapshot(ctx.repair_origin_outputs)
     origin_run_id = ctx.repair_origin_outputs_run_id
     origin_parameters = (
@@ -1774,7 +2324,7 @@ def origin_input_refusal(
                 _producer_input_keys(label, definition)
                 for label in set(_upstream_prefix(producer, definition)) | _producer_dependencies(producer, definition)
             ),
-            _workflow_prompt_input_keys(definition),
+            _workflow_level_input_keys(definition, browser_profile_key),
         )
         for key in sorted(upstream_keys):
             origin_parameter = origin_parameters.get(key)
@@ -1804,7 +2354,17 @@ def origin_input_refusal(
     return None
 
 
-def selected_output_run_refusal(
+def _changed_settings(
+    recorded: OriginExecutionSettings | None, candidate: OriginExecutionSettings | None
+) -> tuple[str, ...]:
+    """Every setting that differs. All of them when either side is unknown."""
+    if recorded is None or candidate is None:
+        return tuple(setting.name for setting in fields(OriginExecutionSettings))
+    earlier, current = asdict(recorded), asdict(candidate)
+    return tuple(name for name in earlier if earlier[name] != current[name])
+
+
+def selected_output_run_refusals(
     ctx: AgentContext,
     selected: dict[str, SelectedOutputSource],
     workflow: Workflow,
@@ -1812,52 +2372,83 @@ def selected_output_run_refusal(
     first_executed_label: str,
     *,
     execution_settings: OriginExecutionSettings | None,
+    browser_settings: OriginExecutionSettings | None = None,
+    saved_profile_id: str | None = None,
     check_settings: bool = True,
-) -> OriginOutputRefusalDetail | None:
-    """Recheck recorded producer facts without assigning browser or composition credit."""
-    refusal = selected_output_definition_refusal(selected, workflow.workflow_definition, ctx.workflow_id)
-    if refusal is not None:
-        return logged_origin_refusal(refusal, source=selected[refusal.block_label].source)
+) -> dict[str, OriginOutputRefusalDetail]:
+    """Recheck each recorded producer's facts without assigning browser or composition credit."""
+    refusals: dict[str, OriginOutputRefusalDetail] = {}
     for producer, source in selected.items():
-        source_ctx = replace(
-            ctx, repair_origin_outputs=source.snapshot, repair_origin_outputs_run_id=source.workflow_run_id
-        )
-        labels = [producer]
-        if source.source == "origin":
-            refusal = origin_definition_refusal(source_ctx, labels, first_executed_label, workflow.workflow_definition)
-            if refusal is not None:
-                return refusal
-        if check_settings:
-            recorded = asdict(source.snapshot.settings) if source.snapshot.settings is not None else {}
-            candidate = asdict(execution_settings) if execution_settings is not None else {}
-            changed = tuple(
-                field.name
-                for field in fields(OriginExecutionSettings)
-                if field.name not in candidate
-                or field.name not in recorded
-                or candidate[field.name] != recorded[field.name]
-            )
-            if changed:
-                return logged_origin_refusal(
-                    OriginOutputRefusalDetail(
-                        OriginOutputRefusal.CHANGED_EXECUTION_SETTINGS,
-                        producer,
-                        source.workflow_run_id,
-                        changed_settings=changed,
-                    ),
-                    source=source.source,
-                )
-        refusal = origin_input_refusal(
-            source_ctx,
-            labels,
-            workflow.workflow_definition,
+        refusal = _selected_output_run_refusal(
+            ctx,
+            source,
+            workflow,
             resolved_inputs,
-            require_recorded_inputs=source.source != "origin",
-            source=source.source,
+            first_executed_label,
+            execution_settings=execution_settings,
+            browser_settings=browser_settings,
+            saved_profile_id=saved_profile_id,
+            check_settings=check_settings,
         )
         if refusal is not None:
+            refusals[producer] = refusal
+    return refusals
+
+
+def _selected_output_run_refusal(
+    ctx: AgentContext,
+    source: SelectedOutputSource,
+    workflow: Workflow,
+    resolved_inputs: dict[str, Any],
+    first_executed_label: str,
+    *,
+    execution_settings: OriginExecutionSettings | None,
+    browser_settings: OriginExecutionSettings | None,
+    saved_profile_id: str | None,
+    check_settings: bool,
+) -> OriginOutputRefusalDetail | None:
+    producer = source.block_label
+    refusal = selected_output_definition_refusal({producer: source}, workflow.workflow_definition, ctx.workflow_id)
+    if refusal is not None:
+        return logged_origin_refusal(refusal, source=source.source)
+    source_ctx = replace(
+        ctx, repair_origin_outputs=source.snapshot, repair_origin_outputs_run_id=source.workflow_run_id
+    )
+    if source.source == "origin":
+        refusal = origin_definition_refusal(source_ctx, [producer], first_executed_label, workflow.workflow_definition)
+        if refusal is not None:
             return refusal
-    return None
+    if check_settings:
+        changed = _changed_settings(source.snapshot.settings, execution_settings)
+        if source.snapshot.settings_from_browser and not _changed_settings(source.snapshot.settings, browser_settings):
+            changed = ()
+        # Equal settings can still pick another account's profile, through an input the producer never names.
+        loaded_profile_id = source.snapshot.loaded_profile_id
+        if (
+            not changed
+            and None not in (loaded_profile_id, saved_profile_id)
+            and saved_profile_id not in (loaded_profile_id, source.snapshot.run_sink_profile_id)
+        ):
+            changed = ("browser_profile_id",)
+        if changed:
+            return logged_origin_refusal(
+                OriginOutputRefusalDetail(
+                    OriginOutputRefusal.CHANGED_EXECUTION_SETTINGS,
+                    producer,
+                    source.workflow_run_id,
+                    changed_settings=changed,
+                ),
+                source=source.source,
+            )
+    return origin_input_refusal(
+        source_ctx,
+        [producer],
+        workflow.workflow_definition,
+        resolved_inputs,
+        browser_profile_key=workflow.browser_profile_key,
+        require_recorded_inputs=source.source != "origin",
+        source=source.source,
+    )
 
 
 def origin_definition_refusal(
@@ -2126,20 +2717,21 @@ def _seed_for_frontier(
         prefix_labels = requested_labels[:idx]
     if not prefix_labels:
         return labels_to_execute, {}, frontier
+    if idx and _unknown_jinja_roots(labels_to_execute, new_definition):
+        return _seed_for_frontier(requested_labels, requested_labels[0], verified_outputs, new_definition)
     serialized_configs = _serialized_frontier_block_configs(labels_to_execute, new_definition)
-    suffix_refs, block_form_refs, unknown_roots = _classify_frontier_jinja_refs(
+    suffix_refs, block_form_refs, _ = _classify_frontier_jinja_refs(
         labels_to_execute, new_definition, serialized_configs
     )
     needed = suffix_refs | block_form_refs
-    seed: dict[str, Any] = {}
-    for label in prefix_labels:
-        if label not in needed:
-            continue
-        if label not in verified_outputs:
-            return requested_labels, {}, requested_labels[0]
-        seed[label] = verified_outputs[label]
-    if unknown_roots:
-        return requested_labels, {}, requested_labels[0]
+    containers = _top_level_labels(new_definition)
+    if idx and any(
+        containers.get(label, label) in requested_labels[:idx] for label in needed - verified_outputs.keys()
+    ):
+        return _seed_for_frontier(requested_labels, requested_labels[0], verified_outputs, new_definition)
+    seed: dict[str, Any] = {
+        label: verified_outputs[label] for label in prefix_labels if label in needed and label in verified_outputs
+    }
     by_label = _blocks_by_label(new_definition)
     for label in prefix_labels:
         block = by_label.get(label)
