@@ -45132,14 +45132,33 @@ async def test_a_suggestion_click_that_never_lands_is_not_reported_as_selected(
 @pytest.mark.asyncio
 @pytest.mark.parametrize(
     ("row_click", "error_class", "rows_left_open", "may_hold_it"),
-    [("inert", "did_not_commit", 1, True), ("revert_on_escape", "commit_reverted", 0, False)],
+    [
+        ("inert", "did_not_commit", 1, True),
+        ("inert_and_a_suggestion_leaves", "item_gone", 1, True),
+        ("revert_on_escape", "commit_reverted", 0, False),
+    ],
 )
 async def test_a_coarser_query_click_that_lands_reports_its_own_outcome(
     row_click: str, error_class: str, rows_left_open: int, may_hold_it: bool
 ) -> None:
     # The first click is intercepted; the shield drops when the field is cleared, so the coarser
     # query's row click lands and its own commit outcome is the one to report.
+    suggestion_leaves = row_click == "inert_and_a_suggestion_leaves"
+    row_click = "inert" if suggestion_leaves else row_click
     async with _live_page(_unlanded_click_html("role-option", shield="until_clear", row_click=row_click)) as page:
+        if suggestion_leaves:
+            # The code cannot tell a suggestion that leaves on a pick that landed from an answer that was taken off.
+            await page.evaluate(
+                """(label) => {
+                     const item = document.createElement('div');
+                     item.append(label, document.createElement('button'));
+                     const field = document.createElement('div');
+                     input.before(field);
+                     field.append(input, dd, item);
+                     document.addEventListener('click', (e) => { if (e.target.closest('[role=option]')) item.remove(); }, true);
+                   }""",
+                _UNLANDED_TARGET,
+            )
         tools = build_browser_tools(_fixed_page_provider(page))
         r = await _tool(tools, "select_combobox").handler(_UNLANDED_TOOL_ARGS["select_combobox"])
         # A multi-select drops a chosen row from its list, so after a click nobody could confirm a miss cannot call the
@@ -57273,6 +57292,21 @@ async def test_select_combobox_commits_shadow_form_dropdowns_and_reports_the_mul
         assert await _shadow_form_committed(page, "tools") == ["Glass harp"]
         assert _reports_observed_row(multiple, "Glass harp"), multiple.content
 
+        # The tag's own aria-selected is always "false", so observe leaves it out. Picking the chosen answer again takes
+        # it off, and the tool that did so says it is gone.
+        digest = (await _tool(tools, "observe").handler({})).content
+        assert re.search(r"^ref=\d+ div/option 'Glass harp'(?! selected=)", digest, re.M), digest
+        for name, field in {"select_combobox": "value", "select_option": "label", "type": "text"}.items():
+            again = await _tool(tools, name).handler({"selector": instruments, field: "Glass harp"})
+            assert await _shadow_form_committed(page, "tools") == []
+            assert again.error_class == "item_gone", again.content
+            await _tool(tools, "select_combobox").handler({"selector": instruments, "value": "Glass harp"})
+            assert await _shadow_form_committed(page, "tools") == ["Glass harp"]
+        await _tool(tools, "click").handler({"selector": instruments})
+        clicked = await _tool(tools, "click").handler({"selector": '[data-tv3-menu="2"]'})
+        assert await _shadow_form_committed(page, "tools") == []
+        assert (clicked.data or {}).get("picked_option") == "", clicked.content
+
 
 def _reports_observed_row(r: ToolResult, label: str) -> bool:
     return r.ok_class == "unverified" and (r.data or {}).get("observed_row") is True and f"row '{label}'" in r.content
@@ -57547,6 +57581,7 @@ async def test_select_combobox_reports_a_tag_row_only_its_own_field_gained_and_n
             r = await select({"selector": f"#cr{i}", "value": cfg["pick"]})
             after = await page.evaluate("(i) => window.__chips[i].slice()", i)
             gained = cfg["pick"] in after and cfg["pick"] not in before
+            lost = cfg["pick"] in before and cfg["pick"] not in after
             # A row landing under a recents caption is an observed row: the caption is evidence, never a refusal.
             recents = cfg["effect"].startswith("recents")
             # Main's own verifier reads a light-DOM label slotted into the field's own row outside a nested root as the commit.
@@ -57558,7 +57593,7 @@ async def test_select_combobox_reports_a_tag_row_only_its_own_field_gained_and_n
                     else _reports_observed_row(r, cfg["pick"])
                 )
                 if gained or recents
-                else r.error_class == "did_not_commit"
+                else r.error_class == ("item_gone" if lost else "did_not_commit")
             )
             # The recents row names its caption: the climb reached the scope through the slot it is drawn in.
             right = right and (not recents or "'Recently used:'" in r.content)
