@@ -1,5 +1,6 @@
 """Real implementations of Azure clients (Vault and Storage) and their factories."""
 
+import asyncio
 import contextlib
 import os
 import uuid
@@ -12,8 +13,15 @@ from urllib.parse import quote
 
 import structlog
 from azure.core import MatchConditions
-from azure.core.exceptions import ResourceExistsError, ResourceModifiedError, ResourceNotFoundError
+from azure.core.exceptions import (
+    ClientAuthenticationError,
+    HttpResponseError,
+    ResourceExistsError,
+    ResourceModifiedError,
+    ResourceNotFoundError,
+)
 from azure.identity.aio import ClientSecretCredential, DefaultAzureCredential
+from azure.keyvault.secrets import KeyVaultSecret
 from azure.keyvault.secrets.aio import SecretClient
 from azure.storage.blob import BlobBlock, BlobSasPermissions, ContentSettings, StandardBlobTier, generate_blob_sas
 from azure.storage.blob.aio import BlobServiceClient, StorageStreamDownloader
@@ -37,6 +45,10 @@ add_type("application/zstd", ".zst")
 
 LOG = structlog.get_logger()
 
+# Each call to the SDK makes up to 4 attempts, so a vault that keeps answering 5xx gets at most 12 per read.
+SECRET_READ_MAX_CALLS = 3
+SECRET_READ_TIMEOUT_SECONDS = 95.0
+
 
 class RealAsyncAzureVaultClient(AsyncAzureVaultClient):
     """Real implementation of Azure Vault client using Azure SDK."""
@@ -55,7 +67,7 @@ class RealAsyncAzureVaultClient(AsyncAzureVaultClient):
     async def get_secret(self, secret_name: str, vault_name: str) -> str | None:
         secret_client = await self._get_secret_client(vault_name)
         try:
-            secret = await secret_client.get_secret(secret_name)
+            secret = await self._read_secret(secret_client, secret_name)
             return secret.value
         except ResourceNotFoundError:
             return None
@@ -64,6 +76,30 @@ class RealAsyncAzureVaultClient(AsyncAzureVaultClient):
             raise
         finally:
             await secret_client.close()
+
+    @staticmethod
+    async def _read_secret(secret_client: SecretClient, secret_name: str) -> KeyVaultSecret:
+        # The SDK's own retry_status setting would also add attempts on 429, so only a final 5xx repeats the call.
+        server_error: HttpResponseError | None = None
+        try:
+            async with asyncio.timeout(SECRET_READ_TIMEOUT_SECONDS):
+                for _ in range(SECRET_READ_MAX_CALLS):
+                    try:
+                        return await secret_client.get_secret(secret_name)
+                    except ClientAuthenticationError:
+                        raise
+                    except HttpResponseError as exc:
+                        if exc.status_code is None or exc.status_code < 500:
+                            raise
+                        server_error = exc
+                        LOG.info(
+                            "Azure Key Vault read ended in a server error",
+                            secret_name=secret_name,
+                            status_code=exc.status_code,
+                        )
+        except TimeoutError:
+            pass
+        raise server_error or TimeoutError("Timed out reading the secret from Azure Key Vault")
 
     @staticmethod
     async def _list_enabled_secret_versions(secret_client: SecretClient, secret_name: str) -> tuple[list[str], bool]:
