@@ -5200,6 +5200,7 @@ async def test_observe_result_carries_count_only_summary_for_the_call_record() -
         "short_text_chars",
         "more_text_chars",
         "unlisted_text_chars",
+        "folded_frames",
         "hidden_listed",
         "hidden_dropped",
         "hidden_dropped_off_canvas",
@@ -5344,12 +5345,14 @@ async def test_observe_terminates_when_a_form_clobbers_parent_element() -> None:
     # form.parentElement that input -- form -> input -> form is a 2-cycle. An off-canvas control
     # triggers the horizontally-scrolled-ancestor walk, which must climb via the safe prototype
     # getter; a direct .parentElement read loops forever and hangs the whole observe call (a hang the
-    # per-element try/catch cannot catch). So does the climb that reads which label a code box is in.
+    # per-element try/catch cannot catch). So do the climbs that read which label a code box is in
+    # and whether a frame is folded away.
     html = (
         "<!doctype html><html><body>"
         '<form id="f" name="host">'
         '<input name="parentElement">'
         '<label><input maxlength="1"></label><label><input maxlength="1"></label>'
+        '<iframe src="http://127.0.0.1:9/" width="300" height="200"></iframe>'
         '<button aria-label="CLOBBERMARK" style="position:absolute;left:-9999px">Go</button>'
         "</form></body></html>"
     )

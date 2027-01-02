@@ -14642,10 +14642,9 @@ def test_canonicalization_drops_a_windowed_reads_own_cut_notice_and_head_fragmen
 
 
 @pytest.mark.asyncio
-async def test_loop_undeclared_argument_cannot_split_an_argumentless_tools_key() -> None:
-    # A tool's result can depend on an argument it DECLARES and on nothing else, and the specs are not
-    # emitted strict — so a provider adding one to `look` must not make two calls look like distinct
-    # reads. For `look` that is not merely wasted context: each call disposes the old handles, clears
+async def test_loop_no_argument_can_split_the_key_of_a_tool_that_issues_handles() -> None:
+    # Neither an argument the tool declares nor one a provider adds (the specs are not emitted strict) may keep two
+    # snapshots. For `look` that is not merely wasted context: each call disposes the old handles, clears
     # the mark manifest and renumbers, so a retained older legend addresses controls that have moved,
     # and a click following it acts on the wrong one. It fails open, because the stale legend looks
     # valid. Exactly one look snapshot survives, whatever arrives on the call.
@@ -14656,19 +14655,21 @@ async def test_loop_undeclared_argument_cannot_split_an_argumentless_tools_key()
         calls["n"] += 1
         return ToolResult.ok(f"LEGEND {calls['n']} " + "x" * 300)
 
-    spec = ToolSpec(name="look", description="look", parameters={"type": "object", "properties": {}}, handler=handler)
+    parameters = {"type": "object", "properties": {"wide": {"type": "boolean"}}}
+    spec = ToolSpec(name="look", description="look", parameters=parameters, handler=handler)
     spec.compactable = True
     spec.issues_handles = True
     script = [
         [("look", {})],
         [("look", {"reason": "checking the form"})],
-        [("look", {"reason": "checking again"})],
+        [("look", {"wide": True})],
+        [("look", {})],
         [("finish", {"status": "completed", "reason": "ok"})],
     ]
     outcome, _ = await _run(script, [spec, make_finish_tool()])
     assert outcome.status == "completed"
     looks = [m["content"] for m in outcome.messages if m.get("role") == "tool" and m.get("name") == "look"]
-    assert len(looks) == 3
+    assert len(looks) == 4
     assert len([lk for lk in looks if lk.startswith("LEGEND ")]) == 1, [lk[:30] for lk in looks]
 
 
