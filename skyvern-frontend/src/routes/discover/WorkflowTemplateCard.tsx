@@ -58,6 +58,7 @@ function WorkflowTemplateCard({
         ) : null}
         {image ? (
           <img
+            loading="lazy"
             src={image}
             alt=""
             className="absolute left-1/2 top-9 w-[220px] -translate-x-1/2 -rotate-2 rounded-[10px] shadow-[0_14px_30px_rgba(2,8,23,0.35),0_0_0_1px_rgba(148,163,184,0.18)] transition-transform duration-300 group-hover:-translate-y-1 group-hover:rotate-0 motion-reduce:transition-none md:top-10 md:w-[270px]"

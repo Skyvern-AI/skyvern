@@ -57,6 +57,8 @@ const FIRST_TEMPLATE_IDS: ReadonlyArray<ReadonlyArray<string>> = [
   ["wpid_357290139535158898"], // Fill a shopping cart
 ];
 
+const SAMPLE_MEMBER = { member_id: "SH-20458", birth_date: "07/19/1984" };
+
 // Nobody can read what a Redacted input of ours holds, so its made-up example stands here.
 const REDACTED_EXAMPLES: Readonly<
   Record<string, Readonly<Record<string, string | string[]>>>
@@ -82,10 +84,13 @@ const REDACTED_EXAMPLES: Readonly<
       "BAT-31251",
     ],
   },
+  wpid_614817876703978546: { member_id: "KM-48213-02" }, // Count hours left
+  wpid_614818065682540260: SAMPLE_MEMBER, // Get dental benefits
+  wpid_614817988373128672: SAMPLE_MEMBER, // Find other insurance
 };
 
 function categorizeTemplate(title: string): TemplateCategory | null {
-  if (/\binvoices?\b/i.test(title)) return "finance";
+  if (/\b(invoices?|bills?)\b/i.test(title)) return "finance";
   if (/\b(purchas\w*|checkout|orders?|cart|prices?)\b/i.test(title))
     return "purchasing";
   if (/\b(look\s?-?up|search|verif\w*)\b/i.test(title)) return "lookup";
@@ -96,7 +101,13 @@ function categorizeTemplate(title: string): TemplateCategory | null {
   )
     return "gov";
   if (/\b(application|contact|forms?)\b/i.test(title)) return "forms";
-  if (/^(check|find|watch|screen)\b/i.test(title)) return "lookup";
+  if (
+    /^(check|find|watch|screen|catch|collect|compare|count|download|get|list|read|review|track)\b/i.test(
+      title,
+    )
+  )
+    return "lookup";
+  if (/^(add|ask|book|file|make|move|renew)\b/i.test(title)) return "forms";
   return null;
 }
 
