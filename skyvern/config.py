@@ -488,6 +488,15 @@ class Settings(BaseSettings):
     # warning is logged when "exact_match" would decide otherwise. "exact_match": only by a stored key that equals it.
     # The last two need an AgentFunction that implements resolve_api_key_by_lookup_digest.
     API_KEY_JTI_CHECK: Literal["signature", "compare", "exact_match"] = "signature"
+    # Secrets for everything else that SECRET_KEY signs: one for what only the API signs, one for what the API and the
+    # workers sign for each other. While one is unset, SECRET_KEY does its work.
+    API_ONLY_SIGNING_SECRET: SecretStr | None = None
+    SHARED_SIGNING_SECRET: SecretStr | None = None
+    # Off: the two secrets above only check values, and SECRET_KEY still signs. Turn it on once every process has them.
+    SIGN_WITH_SCOPED_SECRETS: bool = False
+    # An earlier SECRET_KEY, used only to compare with digests stored before it was replaced. It never accepts a login,
+    # a token or a signature that a client sends. Our own deployment keeps it until May 1, 2027 at the earliest.
+    PREVIOUS_DIGEST_SECRET: SecretStr | None = None
     # Strict-Transport-Security value for API responses. Off by default: HSTS binds every port on the host,
     # so a self-hosted install serving anything else there over plain HTTP would be forced onto HTTPS.
     STRICT_TRANSPORT_SECURITY: str | None = None
@@ -1430,9 +1439,15 @@ class Settings(BaseSettings):
     def _empty_workflow_secrets_directory_to_none(cls, value: object) -> object:
         return None if isinstance(value, str) and not value else value
 
-    @field_validator("API_KEY_SIGNING_SECRET", mode="before")
+    @field_validator(
+        "API_KEY_SIGNING_SECRET",
+        "API_ONLY_SIGNING_SECRET",
+        "SHARED_SIGNING_SECRET",
+        "PREVIOUS_DIGEST_SECRET",
+        mode="before",
+    )
     @classmethod
-    def _blank_api_key_signing_secret_to_none(cls, value: object) -> object:
+    def _blank_signing_secret_to_none(cls, value: object) -> object:
         return None if isinstance(value, str) and not value.strip() else value
 
     @field_validator("WORKER_STALL_DUMP_SECONDS", mode="before")

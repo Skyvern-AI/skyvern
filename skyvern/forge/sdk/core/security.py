@@ -145,6 +145,7 @@ def assert_signing_key_usable() -> None:
         raise RuntimeError("SECRET_KEY looks like asymmetric key material; use a plain random string") from e
     if settings.API_KEY_SIGNING_SECRET is not None:
         _assert_api_key_signing_secret_usable(settings.API_KEY_SIGNING_SECRET.get_secret_value())
+    _assert_scoped_signing_secrets_usable()
 
 
 def _assert_api_key_signing_secret_usable(secret: str) -> None:
@@ -158,6 +159,24 @@ def _assert_api_key_signing_secret_usable(secret: str) -> None:
         raise RuntimeError(
             "API_KEY_SIGNING_SECRET looks like asymmetric key material; use a plain random string"
         ) from e
+
+
+def _assert_scoped_signing_secrets_usable() -> None:
+    seen = (
+        {settings.API_KEY_SIGNING_SECRET.get_secret_value()} if settings.API_KEY_SIGNING_SECRET is not None else set()
+    )
+    for name, configured in (
+        ("API_ONLY_SIGNING_SECRET", settings.API_ONLY_SIGNING_SECRET),
+        ("SHARED_SIGNING_SECRET", settings.SHARED_SIGNING_SECRET),
+    ):
+        if configured is None:
+            continue
+        secret = configured.get_secret_value()
+        if len(secret.encode()) < hashlib.sha256().digest_size:
+            raise RuntimeError(f"{name} must be a random string of at least 32 bytes")
+        if secret in seen:
+            raise RuntimeError(f"{name} must differ from the other signing secrets")
+        seen.add(secret)
 
 
 def create_access_token(

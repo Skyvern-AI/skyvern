@@ -4,8 +4,8 @@ import json
 
 import structlog
 
-from skyvern.config import settings
 from skyvern.forge import app
+from skyvern.forge.sdk.core.signing_secrets import SigningScope, signing_secrets
 from skyvern.forge.sdk.encrypt import VERSIONED_CIPHERTEXT_PREFIX, encryptor
 from skyvern.forge.sdk.encrypt.base import DEFAULT_ENCRYPT_METHOD, TokenDecryptionError
 from skyvern.forge.sdk.utils.sanitization import sanitize_postgres_text
@@ -74,5 +74,7 @@ async def decrypt_totp_field(value: str) -> str:
 
 
 def totp_code_digest(organization_id: str, code: str) -> str:
-    key = hmac.new(settings.SECRET_KEY.encode("utf-8"), _TOTP_CODE_DIGEST_DOMAIN, hashlib.sha256).digest()
+    key = hmac.new(
+        signing_secrets(SigningScope.shared)[0].encode("utf-8"), _TOTP_CODE_DIGEST_DOMAIN, hashlib.sha256
+    ).digest()
     return hmac.new(key, f"{organization_id}|{code}".encode(), hashlib.sha256).hexdigest()

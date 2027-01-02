@@ -3,7 +3,6 @@ from __future__ import annotations
 import ast
 import copy
 import hashlib
-import hmac
 import json
 import keyword
 import re
@@ -19,11 +18,11 @@ import yaml
 from pydantic import AliasChoices, BaseModel, Field, TypeAdapter, ValidationError
 from pydantic_core import to_jsonable_python
 
-from skyvern.config import settings as skyvern_settings
 from skyvern.constants import DEFAULT_WORKFLOW_TITLES
 from skyvern.exceptions import SkyvernHTTPException
 from skyvern.forge import app
 from skyvern.forge.sdk.api.llm.schema_validator import validate_schema
+from skyvern.forge.sdk.core.signing_secrets import SigningScope, stored_digests
 from skyvern.forge.sdk.db.exceptions import EmberProposalConflictError, EmberProposalConflictReason
 from skyvern.forge.sdk.ember.agent_context import ScoutedInteraction
 from skyvern.forge.sdk.ember.author_time_block import (
@@ -3821,16 +3820,17 @@ def ember_workflow_yaml_matches(
 EMBER_TEST_CANVAS_FINGERPRINT_DOMAIN = b"skyvern.copilot_test_canvas_fingerprint.v1\0"
 
 
-def ember_canvas_fingerprint(
+def ember_canvas_fingerprints(
     workflow_yaml: str | None,
     *,
     inherited_proxy_location: ProxyLocationInput = None,
     inherited_code_version: int | None = None,
     editor_settings_digest: str | None = None,
-) -> str | None:
+) -> tuple[str, ...]:
+    """Every digest this canvas may be stored under, the one to store now first; empty for a canvas that has none."""
     sanitized = strip_ember_yaml_headers(workflow_yaml)
     if not sanitized:
-        return None
+        return ()
     try:
         canvas = _normalized_canvas_for_proposal_restore(
             sanitized,
@@ -3851,10 +3851,9 @@ def ember_canvas_fingerprint(
             sort_keys=True,
         )
     except Exception:  # noqa: BLE001 - Normalization reparses YAML with the same constructor failures.
-        return None
+        return ()
     # Keyed because the digest is stored with the turn outcome (and copied to the warehouse) and covers raw header values.
-    message = EMBER_TEST_CANVAS_FINGERPRINT_DOMAIN + canonical_json.encode()
-    return hmac.new(skyvern_settings.SECRET_KEY.encode(), message, hashlib.sha256).hexdigest()
+    return stored_digests(SigningScope.api_only, EMBER_TEST_CANVAS_FINGERPRINT_DOMAIN + canonical_json.encode())
 
 
 def proposal_restore_inherited_settings(saved: Workflow) -> dict[str, object]:
@@ -3934,38 +3933,34 @@ def _normalized_canvas_for_proposal_restore(
 EMBER_PROPOSAL_HEADER_DIGEST_DOMAIN = b"skyvern.copilot_proposal_extra_http_headers.v1\0"
 
 
-def _proposal_fingerprint_data(workflow: Workflow, *, keyed_headers: bool) -> dict[str, Any]:
+def _proposal_workflow_fingerprints(workflow: Workflow) -> tuple[str, ...]:
+    """Every fingerprint this workflow may be stored under, the one to store now first."""
     data = workflow.model_dump(mode="json")
-    if "extra_http_headers" in data:
-        # Serialization masks literal values, so a header-only rotation is hashed from the attribute. The fingerprint
-        # reaches clients, so the header map enters it as a keyed digest that cannot be checked against guesses.
-        headers = workflow.extra_http_headers or None
-        if keyed_headers and headers:
-            message = EMBER_PROPOSAL_HEADER_DIGEST_DOMAIN + json.dumps(headers, sort_keys=True).encode()
-            data["extra_http_headers"] = hmac.new(
-                skyvern_settings.SECRET_KEY.encode(), message, hashlib.sha256
-            ).hexdigest()
-        else:
-            data["extra_http_headers"] = headers
     if "cdp_connect_headers" in data:
         data["cdp_connect_headers"] = None
-    return data
+    if "extra_http_headers" not in data:
+        return (workflow_content_fingerprint(data),)
+    # Serialization masks literal values, so a header-only rotation is hashed from the attribute. The fingerprint
+    # reaches clients, so the header map enters it as a keyed digest that cannot be checked against guesses.
+    headers = workflow.extra_http_headers or None
+    variants: tuple[object, ...] = (headers,)
+    if headers:
+        message = EMBER_PROPOSAL_HEADER_DIGEST_DOMAIN + json.dumps(headers, sort_keys=True).encode()
+        # The raw headers come last: fingerprints stored before the keyed digest used them.
+        variants = (*stored_digests(SigningScope.api_only, message), headers)
+    return tuple(workflow_content_fingerprint({**data, "extra_http_headers": variant}) for variant in variants)
 
 
 def proposal_workflow_fingerprint(workflow: Workflow) -> str:
-    return workflow_content_fingerprint(_proposal_fingerprint_data(workflow, keyed_headers=True))
+    return _proposal_workflow_fingerprints(workflow)[0]
 
 
 def proposal_workflow_fingerprint_matches(workflow: Workflow, fingerprint: str) -> bool:
-    # Fingerprints stored before the keyed digest hashed raw extra HTTP headers, without or with the masked CDP map.
+    # The oldest fingerprints hashed the raw extra HTTP headers together with the masked CDP map.
     legacy = workflow.model_dump(mode="json")
     if "extra_http_headers" in legacy:
         legacy["extra_http_headers"] = workflow.extra_http_headers
-    return fingerprint in (
-        proposal_workflow_fingerprint(workflow),
-        workflow_content_fingerprint(_proposal_fingerprint_data(workflow, keyed_headers=False)),
-        workflow_content_fingerprint(legacy),
-    )
+    return fingerprint in (*_proposal_workflow_fingerprints(workflow), workflow_content_fingerprint(legacy))
 
 
 async def proposal_is_displayable(proposal: object, workflow_permanent_id: str, organization_id: str) -> bool:

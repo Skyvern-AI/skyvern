@@ -55,8 +55,8 @@ else:
 
 from skyvern.cli.core.client import get_active_api_key
 from skyvern.cli.mcp_tools.browser import EITHER_STATE_OUTPUT_SCHEMA
-from skyvern.config import settings
 from skyvern.forge.sdk.core.security import secret_key_is_public
+from skyvern.forge.sdk.core.signing_secrets import SigningScope, signing_secrets
 
 from .agent_skill import (
     skyvern_agent_skill_delete,
@@ -308,11 +308,12 @@ def _request_state_security() -> Any:
         return None
     from mcp.server.request_state import RequestStateSecurity  # noqa: PLC0415
 
-    secret = settings.SECRET_KEY
-    key = os.urandom(32)
-    if not secret_key_is_public(secret):
-        key = hmac.digest(secret.encode(), b"skyvern-mcp-request-state", "sha256")
-    return RequestStateSecurity(keys=[key], bind_principal=lambda _: get_active_api_key())
+    keys = [
+        hmac.digest(secret.encode(), b"skyvern-mcp-request-state", "sha256")
+        for secret in signing_secrets(SigningScope.api_only)
+        if not secret_key_is_public(secret)
+    ]
+    return RequestStateSecurity(keys=keys or [os.urandom(32)], bind_principal=lambda _: get_active_api_key())
 
 
 mcp = _FastMCP(

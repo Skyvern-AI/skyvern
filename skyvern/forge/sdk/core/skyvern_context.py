@@ -4,7 +4,6 @@ import asyncio
 import builtins
 import datetime
 import hashlib
-import hmac
 import html
 import os
 import re
@@ -50,6 +49,7 @@ from skyvern.forge.sdk.core.escaped_secrets import (
     escaped_secret,
     shows_escaped_secret,
 )
+from skyvern.forge.sdk.core.signing_secrets import SigningScope, keyed_digest, stored_digests
 from skyvern.schemas.run_enums import RunEngine
 from skyvern.webeye.actions.action_types import ActionType
 from skyvern.webeye.browser_health import BrowserHealth, BrowserOperation, FrameKind
@@ -2311,13 +2311,14 @@ def redact_new_account_passwords_as_note(value: Any) -> Any:
     return _replaced_in_strings(value, dict.fromkeys([*made, *made.values()], NEW_ACCOUNT_PASSWORD_NOTE))
 
 
-def _generated_password_signature(password: str) -> str:
-    message = _GENERATED_PASSWORD_DOMAIN + b"\x00" + password.encode("utf-8", "surrogatepass")
-    return hmac.new(settings.SECRET_KEY.encode(), message, hashlib.sha256).hexdigest()
+def _generated_password_message(password: str) -> bytes:
+    return _GENERATED_PASSWORD_DOMAIN + b"\x00" + password.encode("utf-8", "surrogatepass")
 
 
 def new_account_password_record(passwords: Iterable[str]) -> dict[str, str]:
-    return {_generated_password_signature(password): password for password in passwords}
+    return {
+        keyed_digest(SigningScope.shared, _generated_password_message(password)): password for password in passwords
+    }
 
 
 def recorded_new_account_passwords(outputs: Any) -> frozenset[str]:
@@ -2329,7 +2330,11 @@ def recorded_new_account_passwords(outputs: Any) -> frozenset[str]:
         return frozenset()
     record = outputs.get(GENERATED_PASSWORDS_KEY)
     entries = record.items() if isinstance(record, Mapping) else ()
-    made = [text for sign, text in entries if isinstance(text, str) and sign == _generated_password_signature(text)]
+    made = [
+        text
+        for sign, text in entries
+        if isinstance(text, str) and sign in stored_digests(SigningScope.shared, _generated_password_message(text))
+    ]
     return frozenset(made).union(*map(recorded_new_account_passwords, outputs.values()))
 
 

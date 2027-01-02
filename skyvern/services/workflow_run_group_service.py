@@ -7,7 +7,6 @@ import json
 import uuid
 from collections.abc import Awaitable, Callable, Coroutine, Mapping, Sequence
 from datetime import datetime, timedelta
-from hashlib import sha256
 from http import HTTPStatus
 from typing import Any, TypeVar
 
@@ -19,11 +18,12 @@ from skyvern.config import settings
 from skyvern.exceptions import SkyvernHTTPException, WorkflowHasNoBlocks
 from skyvern.forge import app
 from skyvern.forge.sdk.core.permissions.permission_checker_factory import PermissionCheckerFactory
+from skyvern.forge.sdk.core.signing_secrets import SigningScope, stored_digests
 from skyvern.forge.sdk.db.datetime_utils import naive_utc_now, to_naive_utc
 from skyvern.forge.sdk.db.enums import WorkflowRunTriggerType
 from skyvern.forge.sdk.db.repositories.workflow_run_groups import (
     MAX_PROGRESS_DELIVERY_FAILURES,
-    scrubbed_submission_key,
+    scrubbed_submission_keys,
 )
 from skyvern.forge.sdk.db.repositories.workflows import WorkflowCreationLockTimeout
 from skyvern.forge.sdk.executor import factory as executor_factory
@@ -101,7 +101,7 @@ class ProgressConsumerBusy(Exception):
     """Raised by a progress hook that cannot take the delivery now; it is redelivered without counting as a failure."""
 
 
-def submission_fingerprint(request: WorkflowRunGroupCreateRequest) -> str:
+def _submission_fingerprints(request: WorkflowRunGroupCreateRequest) -> tuple[str, ...]:
     payload = {
         "workflow_id": request.workflow_id,
         "version": request.version,
@@ -111,7 +111,15 @@ def submission_fingerprint(request: WorkflowRunGroupCreateRequest) -> str:
     if request.max_concurrency != DEFAULT_MAX_CONCURRENCY:
         payload["max_concurrency"] = request.max_concurrency
     serialized = json.dumps(payload, sort_keys=True, separators=(",", ":"), ensure_ascii=False)
-    return hmac.new(settings.SECRET_KEY.encode(), _FINGERPRINT_DOMAIN + serialized.encode(), sha256).hexdigest()
+    return stored_digests(SigningScope.api_only, _FINGERPRINT_DOMAIN + serialized.encode())
+
+
+def submission_fingerprint(request: WorkflowRunGroupCreateRequest) -> str:
+    return _submission_fingerprints(request)[0]
+
+
+def submission_fingerprint_matches(request: WorkflowRunGroupCreateRequest, stored: str) -> bool:
+    return any(hmac.compare_digest(stored, fingerprint) for fingerprint in _submission_fingerprints(request))
 
 
 def non_fresh_browser_reason(workflow: Workflow) -> str | None:
@@ -138,9 +146,9 @@ def non_fresh_browser_reason(workflow: Workflow) -> str | None:
 
 
 async def _existing_group_or_conflict(
-    group: WorkflowRunGroup, fingerprint: str, organization_id: str
+    group: WorkflowRunGroup, request: WorkflowRunGroupCreateRequest, organization_id: str
 ) -> WorkflowRunGroupResponse:
-    if not hmac.compare_digest(group.input_fingerprint, fingerprint):
+    if not submission_fingerprint_matches(request, group.input_fingerprint):
         raise SkyvernHTTPException(
             "submission_key was already used with different input",
             status_code=HTTPStatus.CONFLICT,
@@ -153,17 +161,16 @@ async def submit_workflow_run_group(
     request: WorkflowRunGroupCreateRequest,
     *,
     expected_workflow_modified_at: datetime | None = None,
-    expected_latest_groups: tuple[str, Mapping[str, str]] | None = None,
+    expected_latest_groups: tuple[str, Mapping[str, str | None]] | None = None,
 ) -> WorkflowRunGroupResponse:
     organization_id = organization.organization_id
-    fingerprint = submission_fingerprint(request)
     existing = await app.DATABASE.workflow_run_groups.get_group_by_submission_key(
         organization_id, request.submission_key
     )
     if existing is not None:
-        return await _existing_group_or_conflict(existing, fingerprint, organization_id)
-    if await app.DATABASE.workflow_run_groups.get_group_by_submission_key(
-        organization_id, scrubbed_submission_key(request.submission_key)
+        return await _existing_group_or_conflict(existing, request, organization_id)
+    if await app.DATABASE.workflow_run_groups.get_groups_by_submission_keys(
+        organization_id, scrubbed_submission_keys(request.submission_key)
     ):
         raise SkyvernHTTPException(
             "submission_key belongs to a group whose records were removed by the organization's retention policy",
@@ -200,7 +207,7 @@ async def submit_workflow_run_group(
             requested_version=request.version,
             workflow_id=workflow.workflow_id,
             submission_key=request.submission_key,
-            input_fingerprint=fingerprint,
+            input_fingerprint=submission_fingerprint(request),
             items=[(item.key, item.parameters) for item in request.items],
             # Without a reviewed timestamp, bind to the row validation read so an edit landing after it is refused.
             expected_workflow_modified_at=expected_workflow_modified_at or workflow.modified_at,
@@ -213,7 +220,7 @@ async def submit_workflow_run_group(
         )
         if raced is None:
             raise
-        return await _existing_group_or_conflict(raced, fingerprint, organization_id)
+        return await _existing_group_or_conflict(raced, request, organization_id)
 
     LOG.info(
         "Workflow run group submitted",

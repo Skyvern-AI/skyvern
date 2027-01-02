@@ -1,7 +1,6 @@
 import asyncio
 import contextlib
 import contextvars
-import hashlib
 import hmac
 import io
 import json
@@ -50,6 +49,7 @@ from skyvern.forge.sdk.artifact.models import ArtifactType, LogEntityType
 from skyvern.forge.sdk.cache.base import BaseCache
 from skyvern.forge.sdk.core import skyvern_context
 from skyvern.forge.sdk.core.event_source_stream import EventSourceStream, FastAPIEventSourceStream
+from skyvern.forge.sdk.core.signing_secrets import SigningScope, keyed_digest
 from skyvern.forge.sdk.db.enums import WorkflowBuildSource
 from skyvern.forge.sdk.db.exceptions import (
     CredentialSitesChangedError,
@@ -193,7 +193,7 @@ from skyvern.forge.sdk.ember.tools.login_browser import restart_demonstration_fo
 from skyvern.forge.sdk.ember.tools.workflow_copy import copy_refusal, recheck_workflow_copy
 from skyvern.forge.sdk.ember.tools.workflow_update import (
     _validated_pending_workflow_proposal,
-    ember_canvas_fingerprint,
+    ember_canvas_fingerprints,
     ember_workflow_yaml_matches,
     private_workflow_settings_from_proposal,
     proposal_canvas_rename,
@@ -857,7 +857,7 @@ def _ember_idempotency_digest(
     if not idempotency_key:
         return None
     scoped_value = f"{organization_id}\0{workflow_copilot_chat_id}\0{idempotency_key}".encode()
-    return hmac.new(settings.SECRET_KEY.encode(), scoped_value, hashlib.sha256).hexdigest()
+    return keyed_digest(SigningScope.api_only, scoped_value)
 
 
 def _coerce_cancel_source(flag: str | bytes | None) -> EmberCancelSource | None:
@@ -2814,13 +2814,13 @@ def _account_pick_test_promotion(
         )
         or (
             resume.picker_canvas_fingerprint is not None
-            and ember_canvas_fingerprint(
+            and resume.picker_canvas_fingerprint
+            in ember_canvas_fingerprints(
                 chat_request.workflow_yaml,
                 inherited_proxy_location=canonical.proxy_location,
                 inherited_code_version=canonical.code_version,
                 editor_settings_digest=chat_request.editor_settings_digest,
             )
-            == resume.picker_canvas_fingerprint
         )
     ):
         LOG.info("ember_account_pick_test_not_resumed", reason="canvas_edited_since_picker")
@@ -3347,11 +3347,16 @@ async def run_ember_turn(
         if chat_request.product_action == "test_end_to_end":
             # Read before the Test action and the blockless fallback replace the submitted canvas.
             test_canvas_yaml = chat_request.workflow_yaml
-            picker_canvas_fingerprint = ember_canvas_fingerprint(
-                chat_request.workflow_yaml,
-                inherited_proxy_location=original_workflow.proxy_location,
-                inherited_code_version=original_workflow.code_version,
-                editor_settings_digest=chat_request.editor_settings_digest,
+            picker_canvas_fingerprint = next(
+                iter(
+                    ember_canvas_fingerprints(
+                        chat_request.workflow_yaml,
+                        inherited_proxy_location=original_workflow.proxy_location,
+                        inherited_code_version=original_workflow.code_version,
+                        editor_settings_digest=chat_request.editor_settings_digest,
+                    )
+                ),
+                None,
             )
         proposal_context = EmberContext(
             organization_id=organization.organization_id,
