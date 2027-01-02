@@ -35,6 +35,7 @@ def _stub_app(monkeypatch: pytest.MonkeyPatch) -> SimpleNamespace:
         artifacts=[],
         stored_artifacts=[],
         existing_script_file=None,
+        updated_files=[],
         existing_artifact=None,
         fail_store_artifact=False,
     )
@@ -46,6 +47,9 @@ def _stub_app(monkeypatch: pytest.MonkeyPatch) -> SimpleNamespace:
 
         async def get_script_file_by_path(self, **_: object) -> SimpleNamespace | None:
             return state.existing_script_file
+
+        async def update_script_file(self, **kwargs: object) -> None:
+            state.updated_files.append(kwargs)
 
         async def get_workflow_script(self, **kwargs: object) -> None:
             return None
