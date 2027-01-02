@@ -34,7 +34,7 @@ import time
 import unicodedata
 import weakref
 from collections import Counter, defaultdict, deque
-from collections.abc import AsyncIterator, Collection, Iterable, Mapping, Sequence
+from collections.abc import AsyncIterator, Collection, Container, Iterable, Mapping, Sequence
 from contextvars import ContextVar
 from datetime import datetime
 from pathlib import Path
@@ -316,9 +316,9 @@ _OBSERVE_DESCRIPTION_BASE = (
 _OBSERVE_DESCRIPTION_FRAME_REACH = (
     "Elements inside the page's child frames are included in the same list and are acted on by ref "
     "exactly like the page's own — you never need to switch frames or mention one. The iframes line "
-    "reports the frames present, each with its own ref, and names any whose contents could NOT be read, so a "
-    "frame missing from the element list is stated rather than silent, and any frame holding a document that was "
-    "not saved. Call once per page, then act by ref."
+    "reports the frames present, each with its own ref, and names any whose contents could NOT be read or "
+    "are folded away, so a frame missing from the element list is stated rather than silent, and any frame "
+    "holding a document that was not saved. Call once per page, then act by ref."
 )
 
 _DOWNLOAD_DESCRIPTION = (
@@ -2455,8 +2455,8 @@ _OVERFLOW_APPLIES_JS = (
         }
       }
       position = box.position;
-      // Overflow has no effect on an inline box, a table row or a row group; an <svg> is inline and does clip.
-      return !/^inline$|-row$|-group$/.test(box.display) || a instanceof SVGSVGElement;
+      // Overflow has no effect on an inline or ruby box, a table row or a row group; an <svg> is inline and does clip.
+      return !/^(inline|ruby)$|-row$|-group$/.test(box.display) || a instanceof SVGSVGElement;
     };
   };
 })(new WeakMap())"""
@@ -6775,6 +6775,36 @@ _CLIPS_AWAY_JS = r"""  // Taken off the prototype, so neither a property set on 
   };
 """
 
+# The element around `n` on screen, or null. Read off the prototypes: a form's own `parentElement` is its field of that
+# name, and a walk that takes the field for the parent never ends.
+_BOX_PARENT_JS = r"""((n) => {
+  const read = (proto, name, node) => Object.getOwnPropertyDescriptor(proto, name).get.call(node);
+  const parent = read(Element.prototype, 'assignedSlot', n) || read(Node.prototype, 'parentNode', n);
+  const type = parent && read(Node.prototype, 'nodeType', parent);
+  return type === 1 ? parent : type === 11 ? read(ShadowRoot.prototype, 'host', parent) : null;
+})"""
+
+# Whether the frame is in a box with no height or no width that cuts off what is in it: scrolling shows none of it.
+_FRAME_FOLDED_JS = (
+    r"""((frame) => {
+  const applies = """
+    + _OVERFLOW_APPLIES_JS
+    + r"""(frame);
+  const up = """
+    + _BOX_PARENT_JS
+    + r""";
+  const sizeOf = (name, a) => Object.getOwnPropertyDescriptor(Element.prototype, name).get.call(a);
+  for (let a = up(frame); a; a = up(a)) {
+    const cs = getComputedStyle(a);
+    if (!applies(a, cs) || !(a instanceof HTMLElement)) continue;
+    const cuts = (overflow) => overflow !== 'visible' && !(overflow === 'clip' && /[1-9]/.test(cs.overflowClipMargin));
+    if (cuts(cs.overflowY) && sizeOf('clientHeight', a) === 0) return true;
+    if (cuts(cs.overflowX) && sizeOf('clientWidth', a) === 0) return true;
+  }
+  return false;
+})"""
+)
+
 # Every page reader's "not on screen" test, which never throws: aria-hidden="true" (ignored on a `skinned` control
 # itself) or inert, AND wholly outside an ancestor's clip edge, since either alone also fits a scrolled list or a
 # modal's backdrop. `.text` adds what is inside a clip box with no width and no height, but not for controls, since a
@@ -7795,6 +7825,8 @@ _LAYER_CHECK_TIMEOUT_SECONDS = 2.0
 
 # How long a click/focus/hover/fill/type/select waits for Playwright actionability before it raises.
 _ACTION_TIMEOUT_MS = 15000
+# The pointer reaches nothing in a folded frame; the wait is only for a box that is still opening.
+_FOLDED_POINTER_TIMEOUT_MS = 2000
 # How long a filled dropdown's options must stay the same before an option it lacks is reported missing.
 _SELECT_SETTLED_SECONDS = 3.0
 # The browser identity reads a URL's display depends on. A stalled read falls back without waiting out a capture.
@@ -16905,6 +16937,9 @@ async (__tv3TextArgs) => {
   // Bounds the expensive query; not reported, because `peeked` and `peekFailed` already describe
   // the outcomes and this only describes the budget.
   let censusAttempts = 0;
+  const _frameFolded = """
+    + _FRAME_FOLDED_JS
+    + r""";
   // Covers at least the scanner's own `q` set, since an undercount reads as "decorative" and
   // argues against the fix this justifies. Hidden and disabled controls are excluded: a CSRF
   // input is not actionable.
@@ -16989,7 +17024,8 @@ async (__tv3TextArgs) => {
             // layout jitter cannot change the digest of an unchanged page.
             const onW = Math.max(0, Math.min(r.right, vw) - Math.max(r.left, 0));
             const onH = Math.max(0, Math.min(r.bottom, vh) - Math.max(r.top, 0));
-            const viewportPct = vw * vh > 0 ? Math.min(100, Math.round((onW * onH) / (vw * vh) * 10) * 10) : 0;
+            const folded = _frameFolded(f);
+            const viewportPct = vw * vh > 0 && !folded ? Math.min(100, Math.round((onW * onH) / (vw * vh) * 10) * 10) : 0;
             // Same-origin helper frames (tiny or off-screen) are common on ordinary pages; only one the user
             // can see at a meaningful size, or one carrying a challenge signature, is worth a digest entry.
             if (sameOrigin && !isCaptcha && !unreadable && onW * onH < 0.05 * vw * vh) continue;
@@ -16998,7 +17034,7 @@ async (__tv3TextArgs) => {
             iframeInfo.total++;
             if (root !== document) iframeInfo.inComponents++;
             // The address is kept whole for masking and only for a same-origin frame; another origin's is its host alone.
-            const entry = { host: u.host.slice(0, 80), href: sameOrigin ? u.href.slice(0, _RETAIN_WIDTH) : '', title: ttl, captcha: isCaptcha, sameOrigin: sameOrigin, unreadable: unreadable, viewportPct: viewportPct };
+            const entry = { host: u.host.slice(0, 80), href: sameOrigin ? u.href.slice(0, _RETAIN_WIDTH) : '', title: ttl, captcha: isCaptcha, sameOrigin: sameOrigin, unreadable: unreadable, folded: folded, viewportPct: viewportPct };
             if (iframeInfo.entries.length < 8) {
               iframeInfo.entries.push(entry);
               iframeEls.push(f);
@@ -17083,7 +17119,7 @@ async (__tv3TextArgs) => {
     // The texts each field was linked to when a reading first met it: a hint is among them, a message that came or changed
     // is not.
     if (!(window.__tv3_linked instanceof WeakMap)) window.__tv3_linked = new WeakMap();
-    const fields = new Map(), linkedToSecret = new Set();
+    const fields = new Map(), linkedToSecret = new Set(), givenTo = new Map();
     for (const root of allRoots) {
       for (const el of root.querySelectorAll('[aria-invalid],[aria-describedby],[aria-errormessage]')) {
         try {
@@ -17100,6 +17136,7 @@ async (__tv3TextArgs) => {
           const refs = controls.map((c) => _wmGet.call(window.__tv3_refs, c)).filter((ref) => typeof ref === 'number');
           const listedBefore = refs.length > 0;
           const given = new Map(linked.map((m) => [m, textGiven(m, el)]).filter(([, text]) => text));
+          givenTo.set(el, given);
           // A field that an earlier reading listed without any linked text got its text since.
           const atFirst = _wmGet.call(window.__tv3_linked, el)
             || (Math.min(...refs) < firstNewRef ? [] : [...given.values()]);
@@ -17135,6 +17172,10 @@ async (__tv3TextArgs) => {
     // A message can hold a secret field's message, or be part of one, and a label can hold either.
     const holds = (a, b) => Node.prototype.contains.call(a, b);
     const withheld = (m) => [...linkedToSecret].some((s) => holds(m, s) || holds(s, m));
+    const said = (messages) => [...messages].filter(([m]) => !withheld(m)).map(([, text]) => text).join(' ')
+      .slice(0, _RETAIN_WIDTH);
+    // For a folded frame, whose own texts are left out of the reading.
+    for (const r of listed) if (r.invalid === true) r.invalidMessage = said(givenTo.get(elOfRec.get(r)) || []);
     const squash = (t) => t.replace(/\s+/g, '');
     const secretTexts = [...linkedToSecret].map((m) => squash(_contentOf.call(m))).filter(Boolean);
     const counts = new Map();
@@ -17161,7 +17202,7 @@ async (__tv3TextArgs) => {
           for (const m of linked) name = _normText(name).replace(_normText(_contentOf.call(m)), ' ');
           return _normText(name);
         }).find((name) => name && !secretTexts.some((t) => squash(name).includes(t))) || '').slice(0, _RETAIN_WIDTH);
-        field.message = [...messages].filter(([m]) => !withheld(m)).map(([, text]) => text).join(' ').slice(0, _RETAIN_WIDTH);
+        field.message = said(messages);
         const before = listed.filter((r) => _readsBefore(elOfRec.get(r), el)).length;
         field.after = before ? listed[before - 1].ref : null;
         field.before = before < listed.length ? listed[before].ref : null;
@@ -18924,6 +18965,38 @@ async def _target_document_check(realm: Any) -> Callable[[], Awaitable[bool]]:
     return still_current
 
 
+async def _folded_frames(frames: Sequence[Any]) -> set[Any]:
+    """Those of `frames`, parents first, that are folded away, and the frames inside them.
+    One that could not be judged counts as not folded, so its controls stay listed."""
+    folded: set[Any] = set()
+    for frame in frames:
+        host = None
+        try:
+            if frame.parent_frame in folded:
+                folded.add(frame)
+                continue
+            host = await frame.frame_element()
+            if await host.evaluate(_FRAME_FOLDED_JS) is True:
+                folded.add(frame)
+        except Exception:
+            LOG.debug("taskv3 observe could not tell whether a frame is folded away", exc_info=True)
+        finally:
+            if host is not None:
+                try:
+                    await host.dispose()
+                except Exception:
+                    pass
+    return folded
+
+
+async def _hosts_one_of(host: Any, frames: Container[Any]) -> bool:
+    try:
+        return await host.content_frame() in frames
+    except Exception:
+        LOG.debug("taskv3 observe could not tell which frame an element holds", exc_info=True)
+        return False
+
+
 async def _observable_child_frames(page: Any) -> tuple[list[Any], int, int]:
     """The child frames observe reads, in Playwright frame order, plus how many the caps left out and
     how many could not be judged.
@@ -19024,7 +19097,9 @@ _FRAME_SHOWN_PART_JS = (
   const applies = """
     + _OVERFLOW_APPLIES_JS
     + r"""(frame);
-  const up = (n) => n.assignedSlot || n.parentElement || (n.parentNode && n.parentNode.host) || null;
+  const up = """
+    + _BOX_PARENT_JS
+    + r""";
   for (let a = up(frame); a; a = up(a)) {
     const cs = getComputedStyle(a);
     if (!applies(a, cs)) continue;
@@ -19228,6 +19303,9 @@ class _Observation(NamedTuple):
     # Frames left out by the walk's own caps (count or depth), which is a different fact from a frame
     # that refused to be read and is disclosed separately.
     capped_frames: int = 0
+    # Whether any frame is folded away, which leaves its controls out of the list unless `folded_included`.
+    folded_frames: bool = False
+    folded_included: bool = False
     # Whether this reading switched a canvas-drawn app's accessibility tree on, or found it still off after trying.
     semantics: SemanticsActivation | None = None
     # Per entry of `data["iframes"]["entries"]`, the frame element's handle and the realm it was read in.
@@ -19302,6 +19380,48 @@ def _counts_against_element_budget(e: Mapping[str, Any]) -> bool:
     return not (e.get("pointerRoot") or e.get("icon") or e.get("addedRole"))
 
 
+_FOLDED_UNREAD_NOTE = (
+    "a frame in a box folded to no height or width, marked [folded] if it is listed here, has nothing on screen "
+    "and its contents are NOT listed"
+)
+_FOLDED_FRAMES_NOTE = f"{_FOLDED_UNREAD_NOTE}; observe with include_folded=true lists its controls"
+_FOLDED_INCLUDED_NOTE = (
+    "a frame in a box folded to no height or width, marked [folded] if it is listed here, has nothing on screen; its "
+    "controls are listed above and say so"
+)
+
+
+def _folded_note(observation: _Observation) -> str:
+    if not observation.folded_frames:
+        return _FOLDED_UNREAD_NOTE  # Only a frame that is hidden too, which include_folded does not list either.
+    note = _FOLDED_INCLUDED_NOTE if observation.folded_included else _FOLDED_FRAMES_NOTE
+    if any(e.get("folded") and not e.get("read") for e in (observation.data.get("iframes") or {}).get("entries") or []):
+        note += "; of one marked [contents not read] nothing is listed, whatever the arguments"
+    return note
+
+
+def _errors_left_out(elements: Sequence[Mapping[str, Any]]) -> list[dict[str, Any]]:
+    """The fields the page marks invalid among the `elements`, as the page scan gives unshown errors."""
+    fields: dict[Any, dict[str, Any]] = {}
+    for i, e in enumerate(elements):
+        if not e.get("invalid"):
+            continue
+        name = e.get("question") or e.get("label") or ""
+        message = (e.get("invalidMessage") or "") if e["invalid"] is True else e["invalid"]
+        # The options of one radio question are one field.
+        group = (e.get("choice_group") or name or None) if "radio" in (e.get("type"), e.get("role")) else None
+        key = ("group", group) if group else i
+        fields[key] = {
+            "marked": True,
+            "listedBefore": True,
+            "name": name,
+            "message": fields.get(key, {}).get("message") or message,
+            "after": None,
+            "before": None,
+        }
+    return list(fields.values())
+
+
 def _iframe_reach_clause(observation: _Observation) -> str:
     """What the tools can do with this page's frames, as of this reading.
 
@@ -19310,6 +19430,14 @@ def _iframe_reach_clause(observation: _Observation) -> str:
     omission is what turns "I could not see it" into a confident "the form never rendered".
     """
     unread = observation.unreadable_frames + observation.capped_frames
+    entries = (observation.data.get("iframes") or {}).get("entries") or []
+    # A folded frame that is hidden too is among the entries, though the walk never saw it.
+    if observation.folded_frames or any(entry.get("folded") for entry in entries):
+        not_read = f"{unread} frame(s) could not be read and their contents are NOT listed; " if unread else ""
+        return (
+            f"({not_read}{_folded_note(observation)}; contents of the frames below that are not marked [folded] "
+            "are among the elements above and actionable by ref)"
+        )
     if unread:
         return (
             f"(contents of the frames listed below are among the elements above and actionable by ref; "
@@ -20460,10 +20588,10 @@ def build_browser_tools(
             shown_part = await _shown_part_of_frame(frame)
         return await _read_one_realm(frame, shown_part=shown_part)
 
-    async def _read_observation(page: Any) -> _Observation:
+    async def _read_observation(page: Any, include_folded: bool = False) -> _Observation:
         """The page's reading, taken again whenever switching on a canvas-drawn app's accessibility tree may have
         changed the page under the first one."""
-        observation = await _read_settled_observation(page)
+        observation = await _read_settled_observation(page, include_folded)
         first = FlutterSemanticsState.from_raw(observation.data.get("flutter"))
         if not first.needs_activation or _PASSIVE_READ.get():
             return observation
@@ -20474,7 +20602,7 @@ def build_browser_tools(
                 keep_first = True
                 # Clicked earlier in this document, so the note says only what this reading shows.
                 return observation if first.tree else observation._replace(semantics=SemanticsActivation.NOT_ACTIVATED)
-            reading = await _read_settled_observation(page)
+            reading = await _read_settled_observation(page, include_folded)
         finally:
             # Released here, even when the second read raises or is cancelled: the pairing step only ever
             # sees the reading that is returned.
@@ -20500,17 +20628,17 @@ def build_browser_tools(
         )
         return reading._replace(refs_fresh=refs_fresh, semantics=semantics)
 
-    async def _read_settled_observation(page: Any) -> _Observation:
+    async def _read_settled_observation(page: Any, include_folded: bool) -> _Observation:
         """One reading, retried once if a document was replaced while it was being assembled.
 
         A page or frame navigating across a read is ordinary; navigating across two consecutive reads is
         a page the model needs told about rather than handed a reading stitched from two documents.
         """
         try:
-            return await _read_observation_once(page)
+            return await _read_observation_once(page, include_folded)
         except _RealmChangedDuringRead as exc:
             LOG.info("taskv3 observe re-reading: a document changed while the reading was assembled", reason=str(exc))
-        return await _read_observation_once(page)
+        return await _read_observation_once(page, include_folded)
 
     async def _limit_page_wide(
         data: dict[str, Any], handles: list[Any], owners: list[Any]
@@ -20527,7 +20655,7 @@ def build_browser_tools(
                 pass
         return [handles[i] for i in kept], [owners[i] for i in kept]
 
-    async def _read_observation_once(page: Any) -> _Observation:  # noqa: C901
+    async def _read_observation_once(page: Any, include_folded: bool) -> _Observation:  # noqa: C901
         """The page's reading, plus each readable child frame's, merged into one.
 
         Merged rather than frame-switched: v1 hands its model a single tree and routes actions
@@ -20566,6 +20694,7 @@ def build_browser_tools(
                 frame_handles=tuple(frame_handles),
                 frame_owners=tuple(frame_owners),
             )
+        folded = await _folded_frames(frames)
         # Concurrently under one deadline, for the reason captcha_solver.py:153-170 gives for its own
         # frame scan: a sequential walk lets an early wedged frame spend the whole budget before the
         # frame that matters is ever reached.
@@ -20584,6 +20713,20 @@ def build_browser_tools(
                 continue
             frame_data, frame_handles_here, frame_document, nested_handles = result
             documents[frame] = frame_document
+            if frame in folded and include_folded:
+                for e in frame_data.get("elements") or []:
+                    e["foldedFrame"] = True
+            elif frame in folded:
+                await _dispose_all(frame_handles_here)
+                await _dispose_all(nested_handles)
+                frame_handles_here, nested_handles = [], []
+                errors = (frame_data.get("unshownErrors") or []) + _errors_left_out(frame_data.get("elements") or [])
+                frame_data = {
+                    "unshownErrors": [{**field, "folded": True} for field in errors],
+                    "unshownScanFailed": frame_data.get("unshownScanFailed"),
+                    "elements": [],
+                    "refsFresh": frame_data.get("refsFresh"),
+                }
             _merge_frame_entries(main_data, frame_data)
             main_data["unshownErrors"].extend((frame, field) for field in frame_data.get("unshownErrors") or [])
             frame_handles.extend(nested_handles)
@@ -20613,6 +20756,11 @@ def build_browser_tools(
             raise _RealmChangedDuringRead("the page navigated while its frames were being read")
         kept_frames = _cap_frame_entries(main_data)
         await _dispose_all(handle for i, handle in enumerate(frame_handles) if i not in kept_frames)
+        for entry, i in zip((main_data.get("iframes") or {}).get("entries") or [], kept_frames):
+            if entry.get("folded"):
+                entry["read"] = await _hosts_one_of(frame_handles[i], documents)
+                # The controls of a frame that was read follow `folded`, so its tag does too.
+                entry["folded"] = not entry["read"] or await _hosts_one_of(frame_handles[i], folded)
         return _Observation(
             main_data,
             main_handles,
@@ -20621,6 +20769,8 @@ def build_browser_tools(
             documents,
             unreadable,
             skipped,
+            bool(folded),
+            include_folded,
             frame_handles=tuple(frame_handles[i] for i in kept_frames),
             frame_owners=tuple(frame_owners[i] for i in kept_frames),
         )
@@ -20774,7 +20924,7 @@ def build_browser_tools(
         except Exception:
             LOG.info("taskv3 observe could not read every frame's document", exc_info=True)
 
-    async def observe(_args: dict[str, Any]) -> ToolResult:
+    async def observe(args: dict[str, Any]) -> ToolResult:
         page, error = await _resolve_page()
         if error is not None:
             return error
@@ -20782,7 +20932,9 @@ def build_browser_tools(
         # can't hang the turn indefinitely on a later round trip the first bound never covered.
         try:
             async with asyncio.timeout(_OBSERVE_READ_TIMEOUT_SECONDS) as own_wait:
-                observation = await cancellable_driver_call(lambda: _read_observation(page))
+                observation = await cancellable_driver_call(
+                    lambda: _read_observation(page, args.get("include_folded") is True)
+                )
         except TimeoutError:
             if not own_wait.expired():
                 raise
@@ -21025,7 +21177,10 @@ def build_browser_tools(
         if iframe_info.get("failed"):
             # Never "none" and never a count: the scan did not run, so the page's frames are unknown
             # rather than absent.
-            lines.append("iframes: the frame scan failed on this page; frame presence is unknown")
+            lines.append(
+                "iframes: the frame scan failed on this page; frame presence is unknown"
+                + (f"; {_folded_note(observation)}" if observation.folded_frames else "")
+            )
         elif iframe_entries:
             total = iframe_info.get("total", len(iframe_entries))
             parts = []
@@ -21035,6 +21190,8 @@ def build_browser_tools(
                     tags.append("[captcha]")
                 if f.get("sameOrigin"):
                     tags.append("[same-origin]")
+                if f.get("folded"):
+                    tags.append("[folded]" if f.get("read") else "[folded] [contents not read]")
                 viewport_pct = f.get("viewportPct") or 0
                 # Shown from half the viewport, a lower bar than the 80% that ranks a frame for a capped slot:
                 # the fact is worth reading well before it is worth evicting another frame for.
@@ -21061,16 +21218,20 @@ def build_browser_tools(
                 + overflow
                 + (f"; {iframe_hedge}" if iframe_hedge else "")
             )
-        elif observation.unreadable_frames or observation.capped_frames:
+        elif observation.unreadable_frames or observation.capped_frames or observation.folded_frames:
             # The presence channel does not list every frame -- it skips `srcdoc` outright and skips a
             # small same-origin one -- so a frame perception failed to read can be absent from BOTH the
             # element list and the entries above. Without this line the model is told nothing at all
             # about a region of the page, which is the silent omission this whole change exists to end.
             unread = observation.unreadable_frames + observation.capped_frames
-            lines.append(
-                f"iframes: {unread} frame(s) on this page could not be read, so their contents are "
-                "not listed" + (f"; {iframe_hedge}" if iframe_hedge else "")
+            facts = (
+                [f"{unread} frame(s) on this page could not be read, so their contents are not listed"]
+                if unread
+                else []
             )
+            if observation.folded_frames:
+                facts.append(_folded_note(observation))
+            lines.append("iframes: " + "; ".join(facts + ([iframe_hedge] if iframe_hedge else [])))
         elif iframe_hedge:
             lines.append(f"iframes: none found; {iframe_hedge}")
         elif data.get("rootCount"):
@@ -21245,6 +21406,8 @@ def build_browser_tools(
                 extra += " *required"
             if e.get("disabled"):
                 extra += " *disabled"
+            if e.get("foldedFrame"):
+                extra += " *not on screen: in a [folded] frame"
             if e.get("invalid"):
                 extra += (
                     " *invalid"
@@ -21428,6 +21591,8 @@ def build_browser_tools(
                     for side in ("after", "before")
                     if (ref := _public_ref_for_js.get((realm, field[side]), (None, ""))[0]) in captions
                 )
+                if field.get("folded"):
+                    where = f"in a [folded] frame {where}".rstrip()
                 message = ""
                 if field["message"] and listed_before:
                     message = f" ({_field(field['message'], OBSERVE_DISPLAY_WIDTHS['invalid'])})"
@@ -21450,6 +21615,7 @@ def build_browser_tools(
             "short_text_chars": _short_text_chars(short_texts),
             "more_text_chars": sum(more.width or _spelled_length(more.made_of) for more in more_texts),
             "unlisted_text_chars": sum(unlisted.values()),
+            "folded_frames": int(observation.folded_frames),
             "hidden_listed": hidden_kept,
             "hidden_dropped": hidden_dropped,
             "hidden_dropped_off_canvas": int(data.get("hiddenDroppedOffCanvas") or 0),
@@ -23240,6 +23406,18 @@ def build_browser_tools(
         except Exception:
             return False
 
+    async def _in_folded_frame() -> bool:
+        """Whether the element acted on is in a frame that is folded away."""
+        frame = _acted_realm[0] if _acted_realm else None
+        chain: list[Any] = []
+        while frame is not None and frame.parent_frame is not None:
+            chain.insert(0, frame)
+            frame = frame.parent_frame
+        return bool(chain) and chain[-1] in await _folded_frames(chain)
+
+    async def _pointer_timeout_ms() -> int:
+        return _FOLDED_POINTER_TIMEOUT_MS if await _in_folded_frame() else _ACTION_TIMEOUT_MS
+
     async def _diagnose_inert_target(selector: str, exc: Exception) -> ToolResult | None:
         # Only a driver wait that ran out, and the driver's call log is what proves it was one. A bare
         # "Timeout" in the type name is not enough: file_upload fetches its source over the network
@@ -23248,6 +23426,13 @@ def build_browser_tools(
         # the patchright/playwright fork boundary, as the invalid-selector markers above do.
         if "Call log" not in str(exc):
             return None
+        if not is_post_dispatch_click_timeout(exc) and await _in_folded_frame():
+            return ToolResult.error(
+                f"the pointer cannot reach {selector}: it is in a [folded] frame, and nothing in that frame is on "
+                "screen. press_key on it works without the pointer: Enter presses a button, Space ticks a checkbox. So "
+                "does type into a field.",
+                error_class="unreachable",
+            )
         # The element the driver waited on, which is not always the one the caller named.
         acted = _acted_selector.get(selector, selector)
         probe: str | None = acted
@@ -23978,7 +24163,12 @@ def build_browser_tools(
                 return await result("locator")
             try:
                 await input_dispatch.click(
-                    realm, selector, timeout=_ACTION_TIMEOUT_MS, force=True if force else None, read_landing=False
+                    realm,
+                    selector,
+                    timeout=await _pointer_timeout_ms(),
+                    # A forced press in a folded frame lands on the page around it.
+                    force=True if force and not await _in_folded_frame() else None,
+                    read_landing=False,
                 )
                 return await result("locator")
             except Exception as exc:
@@ -24546,6 +24736,7 @@ def build_browser_tools(
                     and reach_probe
                     and reach_probe.get("exists")
                     and not reach_probe.get("disabled")
+                    and not await _in_folded_frame()
                 ):
                     # The driver's hit-target check reads DOM containment, so a control whose visible
                     # label is slotted into its shadow tree reads as intercepted by its own label. The
@@ -24775,7 +24966,7 @@ def build_browser_tools(
             return error
         selector = args["selector"]
         await _require_single_target(page, selector)
-        await input_dispatch.hover(page, selector, timeout=_ACTION_TIMEOUT_MS)
+        await input_dispatch.hover(page, selector, timeout=await _pointer_timeout_ms())
         return ToolResult.ok(f"hovered {selector}")
 
     async def drag(args: dict[str, Any]) -> ToolResult:
@@ -25113,7 +25304,7 @@ def build_browser_tools(
             record_type_without_click()
             return True, None, "held"
         reach: _Reach = "click"
-        if occluded:
+        if occluded and not await _in_folded_frame():
             # Forcing skips the hit-target check but still dispatches at coordinates, so the wrapper
             # can take the event; the focus check below is what makes the outcome deterministic.
             # Failures are NOT swallowed: force already removed the only reason this click was
@@ -25151,7 +25342,7 @@ def build_browser_tools(
                 return False, occluder, "click"
         else:
             try:
-                await input_dispatch.click(page, selector, timeout=_ACTION_TIMEOUT_MS)
+                await input_dispatch.click(page, selector, timeout=await _pointer_timeout_ms())
             except Exception as exc:
                 # A segmented control can keep its real input off-viewport with tabindex=-1 under an
                 # aria-hidden display layer: the probe finds nothing on top of it, but the click's
@@ -28298,14 +28489,17 @@ def build_browser_tools(
             and (field_type == "tel" or ((press_enter or one_write) and field_type == "text"))
         ) and (await _is_one_time_code_field(page, selector, text))
         native_release_url = await _field_release_url(page, selector) if native_one_time_code else None
-        if (
+        # No suggestion can be clicked in a folded frame, so a field there takes the native fill too.
+        typeahead = bool(
             text
             and clear
             and not press_enter
             and not one_write
             and not box_text
             and field_type not in _NON_TYPEAHEAD_TYPES
-        ):
+        )
+        in_folded_frame = typeahead and await _in_folded_frame()
+        if typeahead and not in_folded_frame:
             # A non-typeable anchor (a button/div, not an <input>/<textarea>/contenteditable) can never
             # take page.fill()'s keystrokes — but one that declares list semantics is a click-to-open
             # single-select in disguise, so route it to the same open→enumerate→pick path select_combobox
@@ -28513,6 +28707,11 @@ def build_browser_tools(
         entry = await _hidden_code_outcome(page, selector, text, entry)
         if entry.status == "error":
             return entry
+        if in_folded_frame and await _declares_a_list(page, selector):
+            entry.content += (
+                "; the field declares a suggestion list and no suggestion was picked -- press_key reaches the field, "
+                "but what ArrowDown and Enter do there is up to the page"
+            )
         if password_anchor is not None:
             input_dispatch.note_secret_fill(page, password_anchor)
         if press_enter and entry.ok_class in ("held_differs", "held_international"):
@@ -33404,7 +33603,15 @@ def build_browser_tools(
             _OBSERVE_DESCRIPTION_BASE
             + _OBSERVE_DESCRIPTION_FRAME_REACH
             + (_OBSERVE_DESCRIPTION_SCREENSHOT if observe_screenshot_width else ""),
-            _obj({}),
+            _obj(
+                {
+                    "include_folded": {
+                        "type": "boolean",
+                        "description": "Also list every control of a frame marked [folded], with refs. None of them "
+                        "is on screen. Default false.",
+                    }
+                }
+            ),
             observe,
         ),
         _spec(
