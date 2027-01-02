@@ -127,6 +127,7 @@ class Settings(BaseSettings):
     CDP_CONNECT_RETRY_ATTEMPTS: int = 6
     CDP_CONNECT_RETRY_BACKOFF_SECONDS: list[float] = [1, 2, 3, 4, 5]
     CHROME_EXECUTABLE_PATH: str | None = None
+    BLOOD_BROWSER_PATH: str | None = None
     MAX_SCRAPING_RETRIES: int = 0
     VIDEO_PATH: str | None = "./video"
     VIDEO_COMPRESSION_ENABLED: bool = True
