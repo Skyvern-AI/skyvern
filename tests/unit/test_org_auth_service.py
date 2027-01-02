@@ -1513,6 +1513,7 @@ def _principal_app() -> FastAPI:
             "api_key_scopes",
             "api_key_folder_grants",
             "api_key_reach",
+            "api_key_name",
             "unattended",
         ):
             values.pop(field, None)
@@ -1985,6 +1986,7 @@ async def test_concurrent_principal_resolutions_keep_one_canonical_result(
                     "api_key_scopes",
                     "api_key_folder_grants",
                     "api_key_reach",
+                    "api_key_name",
                     "unattended",
                 }
             }
