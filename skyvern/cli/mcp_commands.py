@@ -28,6 +28,7 @@ from .console import console
 from .lazy import SkyvernTyperGroup
 from .setup_commands import (
     _DEVIN_DESKTOP,
+    _MCP_REMOTE_PACKAGE,
     _backup_config,
     _claude_code_global_config_path,
     _claude_code_project_config_path,
@@ -831,6 +832,8 @@ def _patch_entry_with_profile(
 
     if kind == "mcp-remote bridge":
         args = patched["args"]
+        # Releases before 0.18.0 ignore --no-oauth, so the entry takes the version that setup pins.
+        args[1 if args[0] == "-y" else 0] = _MCP_REMOTE_PACKAGE
         header = args.index("--header") + 1
         args[header - 2] = target_url
         if args[header] == _KEY_FROM_ENV:
@@ -838,6 +841,9 @@ def _patch_entry_with_profile(
             patched["env"].pop("SKYVERN_BASE_URL", None)
         else:
             args[header] = f"x-api-key:{profile.api_key}"
+        if "--no-oauth" not in args:
+            # Without --no-oauth, a 401 sends the key to whatever authorization server the remote names.
+            args.append("--no-oauth")
         return patched
 
     raise ValueError(f"Unsupported Skyvern MCP entry format: {kind}")

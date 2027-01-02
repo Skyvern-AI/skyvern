@@ -131,7 +131,11 @@ def test_patch_entry_with_profile_updates_mcp_remote_bridge(package: list[str]) 
     patched = _patch_entry_with_profile(entry, profile, config_format="json5")
 
     assert _entry_kind(entry) == "mcp-remote bridge"
-    assert patched["args"][: len(package) + 1] == [*package, "https://alt.skyvern.example/mcp/"]
+    assert patched["args"][: len(package) + 1] == [
+        *package[:-1],
+        "mcp-remote@0.19.0",
+        "https://alt.skyvern.example/mcp/",
+    ]
     assert patched["args"].count("--header") == 1
     assert "x-api-key:new-key-1234567890" in patched["args"]
     assert "x-api-key:old-key" not in patched["args"]
@@ -173,7 +177,7 @@ def test_patch_entry_with_profile_updates_mcp_remote_bridge_even_with_env(
     profile = _build_profile("Cloud Alt", "new-key-1234567890", "https://alt.skyvern.example")
     entry = {
         "command": "npx",
-        "args": ["-y", "mcp-remote@0.19.0", "https://api.skyvern.com/mcp/", "--header", header],
+        "args": ["-y", "mcp-remote@0.17.5", "https://api.skyvern.com/mcp/", "--header", header],
         "env": env,
     }
 
@@ -181,7 +185,14 @@ def test_patch_entry_with_profile_updates_mcp_remote_bridge_even_with_env(
     patched = _patch_entry_with_profile(entry, profile, app=app)
 
     assert (source and (source.api_key, source.base_url)) == (source_key and (source_key, "https://api.skyvern.com"))
-    assert patched["args"] == ["-y", "mcp-remote@0.19.0", "https://alt.skyvern.example/mcp/", "--header", new_header]
+    assert patched["args"] == [
+        "-y",
+        "mcp-remote@0.19.0",
+        "https://alt.skyvern.example/mcp/",
+        "--header",
+        new_header,
+        "--no-oauth",
+    ]
     assert patched["env"] == new_env
 
 
