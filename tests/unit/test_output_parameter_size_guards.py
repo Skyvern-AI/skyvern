@@ -1123,6 +1123,7 @@ _EXEMPT_BLOCK_FIELDS = {
     "error_codes",  # enum codes
     "loop_values",  # capped separately, count-preserving
     "actions",  # capped per-action as they are hydrated
+    "action_details",  # short texts, worked out from the capped actions
     "script_run",  # fixed-shape record
     "tool_calls",  # trimmed to 512 KiB when written, oldest calls first
 }
@@ -1237,6 +1238,7 @@ _EXEMPT_ACTION_FIELDS = {
     "element_id",
     "skyvern_element_hash",
     "screenshot_artifact_id",
+    "target_screenshot_artifact_id",
     "tool_call_id",
     "xpath",  # a locator; a truncated one no longer locates anything
     "downloaded_files",  # one short name per file the run actually downloaded
