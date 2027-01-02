@@ -1,6 +1,5 @@
-import os
-import random
 import re
+import secrets
 import string
 import unicodedata
 import uuid
@@ -41,9 +40,8 @@ _AMPERSAND = re.compile(rf"&(?=\w{{3,}}=|#[0-9]{{100}}|((?:{_WORD})\w*;?))", re.
 
 
 def generate_random_string(length: int = 5) -> str:
-    # Use the os.urandom(16) as the seed
-    random.seed(os.urandom(16))
-    return "".join(random.choices(RANDOM_STRING_POOL, k=length))
+    # Draw from the OS entropy source without touching the process-global `random` state.
+    return "".join(secrets.choice(RANDOM_STRING_POOL) for _ in range(length))
 
 
 def is_uuid(string: str) -> bool:
