@@ -123,6 +123,7 @@ import {
   removeJinjaReferenceFromNodes,
   removeKeyFromNodesParameterKeys,
   getWorkflowErrors,
+  withPlacesFrom,
 } from "./workflowEditorUtils";
 import {
   createDimensionConvergenceState,
@@ -715,8 +716,13 @@ function FlowRenderer({
       }
       pendingLayoutRef.current = false;
       const layoutedElements = layout(nodes, edges, targettedBlockLabel);
-      setNodes(layoutedElements.nodes);
-      setEdges(layoutedElements.edges);
+      if (presentation) {
+        // The graph may have been replaced since this layout was asked for, so its own steps are never written back.
+        setNodes((current) => withPlacesFrom(layoutedElements.nodes, current));
+      } else {
+        setNodes(layoutedElements.nodes);
+        setEdges(layoutedElements.edges);
+      }
       return layoutedElements;
     },
     [setNodes, setEdges, targettedBlockLabel, onNodesChange, readOnly],

@@ -206,6 +206,7 @@ import {
   getWorkflowErrors,
   upgradeWorkflowDefinitionToVersionTwo,
   withGoalUndoRecordsFrom,
+  withPlacesFrom,
   workflowEffectiveDefaultEngine,
 } from "./workflowEditorUtils";
 import { replayPersistedCollapseVisibility } from "./collapse/applyDescendantCollapseVisibility";
@@ -1708,8 +1709,8 @@ function Workspace({
         const currentEdges = getEdges();
 
         const layoutedElements = layout(currentNodes, currentEdges, blockLabel);
-        setNodes(layoutedElements.nodes);
-        setEdges(layoutedElements.edges);
+        // React Flow can still show the steps from before an accepted change, so they are never written back.
+        setNodes((current) => withPlacesFrom(layoutedElements.nodes, current));
       }, 10); // Small delay to ensure visibility updates complete
     };
 
@@ -1720,7 +1721,7 @@ function Workspace({
         handleBranchChange,
       );
     };
-  }, [getNodes, getEdges, setNodes, setEdges, blockLabel]);
+  }, [getNodes, getEdges, setNodes, blockLabel]);
 
   function addNode({
     nodeType,
