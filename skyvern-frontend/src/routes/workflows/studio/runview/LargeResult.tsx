@@ -37,7 +37,9 @@ function Field({
   long?: boolean;
 }) {
   return (
-    <div className={cn("min-w-0 space-y-1", !long && "overflow-x-auto")}>
+    <div
+      className={cn("min-w-0 shrink-0 space-y-1", !long && "overflow-x-auto")}
+    >
       {label ? <div className={LABEL}>{label}</div> : null}
       <div
         data-short-value={long ? undefined : ""}
